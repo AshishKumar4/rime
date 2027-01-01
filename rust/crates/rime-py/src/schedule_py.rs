@@ -1038,6 +1038,7 @@ fn parse_op_attachments(
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                     score_cfg: AttentionScoreConfig::default(),
+                    lse_log2: opt_or(d, "lse_log2", false)?,
                 })
             }
             "softmax_bwd_grad" => {
@@ -1057,6 +1058,7 @@ fn parse_op_attachments(
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                     score_cfg: AttentionScoreConfig::default(),
+                    lse_log2: opt_or(d, "lse_log2", false)?,
                 })
             }
             "rms_norm" => {
@@ -1242,7 +1244,7 @@ macro_rules! tpu_bhsd_attention_binding {
             tile_q, tile_kv, dtype, target, scale,
             out_dtype=None, softcap=None, causal=false, window_left=None, window_right=None,
             bias=None, mask=None, sinks="none", has_segment_ids=false, has_q_start=false,
-            causal_group_x=0
+            causal_group_x=0, lse_log2=false
         ))]
         fn $binding<'py>(
             py: Python<'py>, name: &str, batch: u64, num_q_heads: u64, num_kv_heads: u64,
@@ -1251,6 +1253,7 @@ macro_rules! tpu_bhsd_attention_binding {
             causal: bool, window_left: Option<i32>, window_right: Option<i32>,
             bias: Option<(u64, u64, String)>, mask: Option<(u64, u64, String)>,
             sinks: &str, has_segment_ids: bool, has_q_start: bool, causal_group_x: u32,
+            lse_log2: bool,
         ) -> PyResult<Bound<'py, PyDict>> {
             let parsed = parse_bhsd_flash_attrs(dtype, out_dtype, softcap, bias, mask, sinks)?;
             let mut cfg = FlashAttentionConfig {
@@ -1259,7 +1262,7 @@ macro_rules! tpu_bhsd_attention_binding {
                 scale_bits: scale.to_bits(), softcap_bits: parsed.softcap_bits,
                 causal, window_left, window_right,
                 bias: parsed.bias, mask: parsed.mask, sinks: parsed.sinks,
-                has_segment_ids, has_q_start,
+                has_segment_ids, has_q_start, lse_log2,
             };
             if cfg.tile_q == 0 || cfg.tile_kv == 0 {
                 let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;

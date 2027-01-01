@@ -24,8 +24,8 @@ use crate::tile_graph::{
 
 /// Magic prefix for canonical [`TiledFusedDag`] wire payloads (`"RTFD"`).
 pub const MAGIC_TILED_FUSED_DAG: &[u8; 4] = b"RTFD";
-/// Current wire schema version for [`TiledFusedDag`].
-pub const TILED_FUSED_DAG_VERSION: u32 = 1;
+/// Current wire schema version for [`TiledFusedDag`] (`v2` adds `Attention::lse_log2`; `v1` decodes with `lse_log2 = false`).
+pub const TILED_FUSED_DAG_VERSION: u32 = 2;
 
 /// External tensor input slot of a [`TiledFusedDag`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +93,7 @@ pub enum FusedStageKind {
         has_sinks: bool,
         has_seg_ids: bool,
         bshd: bool,
+        lse_log2: bool,
     },
     Recurrence {
         kind: FusedRecurrenceKind,
@@ -324,9 +325,9 @@ impl<'a> Cursor<'a> {
 impl TiledFusedDag {
     /// Validates structural, topological, type, and bridge invariants.
     pub fn validate(&self) -> Result<(), TiledProgramError> {
-        if self.version != TILED_FUSED_DAG_VERSION {
+        if self.version != 1 && self.version != TILED_FUSED_DAG_VERSION {
             return Err(bad_dag(format!(
-                "unsupported TiledFusedDag version {} (expected {})",
+                "unsupported TiledFusedDag version {} (expected 1 or {})",
                 self.version, TILED_FUSED_DAG_VERSION
             )));
         }
@@ -382,9 +383,14 @@ impl TiledFusedDag {
                         return Err(bad_dag(format!("stage {si}: Gemm expects 2 operands and 1 result")));
                     }
                 }
-                FusedStageKind::Attention { heads_q, heads_kv, head_dim, value_dim, .. } => {
+                FusedStageKind::Attention { heads_q, heads_kv, head_dim, value_dim, lse_log2, .. } => {
                     if *heads_q == 0 || *heads_kv == 0 || *head_dim == 0 || *value_dim == 0 {
                         return Err(bad_dag(format!("stage {si}: Attention dims must be positive")));
+                    }
+                    if self.version == 1 && *lse_log2 {
+                        return Err(bad_dag(format!(
+                            "stage {si}: Attention lse_log2=true requires TiledFusedDag version {TILED_FUSED_DAG_VERSION}"
+                        )));
                     }
                 }
                 FusedStageKind::Recurrence { chunk_size, heads_k, heads_v, head_dim, value_dim, ranks, .. } => {
@@ -502,6 +508,7 @@ impl TiledFusedDag {
                 FusedStageKind::Attention {
                     heads_q, heads_kv, head_dim, value_dim, scale_bits, causal, softcap_bits,
                     window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd,
+                    lse_log2,
                 } => {
                     out.push(0);
                     for v in [*heads_q, *heads_kv, *head_dim, *value_dim, *scale_bits, *softcap_bits] {
@@ -516,6 +523,9 @@ impl TiledFusedDag {
                     }
                     for b in [*has_bias, *has_mask, *has_sinks, *has_seg_ids, *bshd] {
                         out.push(u8::from(b));
+                    }
+                    if self.version >= 2 {
+                        out.push(u8::from(*lse_log2));
                     }
                 }
                 FusedStageKind::Recurrence {
@@ -624,6 +634,9 @@ impl TiledFusedDag {
             return Err("invalid TiledFusedDag magic".into());
         }
         let version = c.u32()?;
+        if version != 1 && version != TILED_FUSED_DAG_VERSION {
+            return Err(format!("unsupported TiledFusedDag version {version}"));
+        }
         let accurate = c.bool()?;
         let n_in = c.checked_count(5)?;
         let mut inputs = Vec::with_capacity(n_in);
@@ -659,6 +672,7 @@ impl TiledFusedDag {
                     has_sinks: c.bool()?,
                     has_seg_ids: c.bool()?,
                     bshd: c.bool()?,
+                    lse_log2: if version >= 2 { c.bool()? } else { false },
                 },
                 1 => FusedStageKind::Recurrence {
                     kind: match c.u8()? {
@@ -1526,6 +1540,7 @@ fn build_attention_post_program(
     let FusedStageKind::Attention {
         heads_q, heads_kv, head_dim, value_dim, scale_bits, causal, softcap_bits,
         window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd: false,
+        lse_log2,
     } = dag.stages[0].kind
     else {
         return Err(bad_dag("Attention -> Elementwise currently expects BHSD Attention stage"));
@@ -1580,6 +1595,7 @@ fn build_attention_post_program(
         sinks: SinksKind::None,
         has_segment_ids: false,
         has_q_start: false,
+        lse_log2,
     };
     let mut prog = build_tiled_bhsd_flash_attention_fwd(
         name, cfg, MemorySpace::Smem, 128, GridRemap::Identity,
@@ -1735,7 +1751,7 @@ fn build_attention_gemm_program(
     }
     let FusedStageKind::Attention {
         heads_q, heads_kv, head_dim, value_dim, scale_bits, causal, softcap_bits,
-        window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd,
+        window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd, lse_log2,
     } = dag.stages[0].kind
     else {
         unreachable!()
@@ -1866,6 +1882,7 @@ fn build_attention_gemm_program(
         sinks,
         has_segment_ids: has_seg_ids,
         has_q_start: false,
+        lse_log2,
     };
     let mut prog = build_tiled_bhsd_flash_attention_fwd(
         name, cfg, MemorySpace::Smem, 128, GridRemap::Identity,
@@ -2519,5 +2536,50 @@ mod tests {
             let mat_prog = build_tiled_fused_program("fused_mat", &mat_dag, &b300).unwrap();
             assert_eq!(mat_prog.schedule.grid[1], 1, "OnChipAndMaterialize n2={n2} must have 1 CTA owner per M-tile");
         }
+
+        // RTFD v1/v2 compatibility and representation-sensitive encoding for `Attention.lse_log2`.
+        let mk_attn_v = |version: u32, lse_log2: bool| TiledFusedDag {
+            version,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 1, 8, 8] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 1, 8, 8] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 1, 8, 8] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![8, 8] },
+            ],
+            outputs: vec![
+                FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![8, 8], escapes: true },
+                FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 0, output: 1 }, dtype: ScalarDType::F32, shape: vec![1, 1, 8], escapes: true },
+            ],
+            stages: vec![
+                FusedStage {
+                    kind: FusedStageKind::Attention {
+                        heads_q: 1, heads_kv: 1, head_dim: 8, value_dim: 8,
+                        scale_bits: 0.25f32.to_bits(), causal: false, softcap_bits: 0,
+                        window_left: None, window_right: None,
+                        has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false,
+                        bshd: false, lse_log2,
+                    },
+                    operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2)],
+                    result_dtypes: vec![ScalarDType::Bf16, ScalarDType::F32],
+                    result_shapes: vec![vec![1, 1, 8, 8], vec![1, 1, 8]],
+                },
+                mk_g(8, 8, 8, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(3)], ScalarDType::F32),
+            ],
+            bridges: vec![FusedBridge {
+                producer_stage: 0, producer_output: 0, consumer_stage: 1, consumer_operand: 0,
+                handoff_dtype: ScalarDType::Bf16, placement: BridgePlacement::OnChipOnly, space: BridgeSpace::Smem,
+            }],
+            accurate: false,
+        };
+        let v1_nat = mk_attn_v(1, false);
+        let v1_bytes = v1_nat.encode();
+        let v1_dec = TiledFusedDag::decode(&v1_bytes).unwrap();
+        assert_eq!(v1_dec, v1_nat, "v1 wire must decode with lse_log2=false");
+        assert!(mk_attn_v(1, true).validate().is_err(), "v1 must reject lse_log2=true");
+        let v2_nat = mk_attn_v(2, false);
+        let v2_l2 = mk_attn_v(2, true);
+        assert_eq!(TiledFusedDag::decode(&v2_nat.encode()).unwrap(), v2_nat);
+        assert_eq!(TiledFusedDag::decode(&v2_l2.encode()).unwrap(), v2_l2);
+        assert_ne!(v2_nat.encode(), v2_l2.encode(), "lse_log2 must distinguish canonical RTFD v2 keys");
     }
 }

@@ -1841,7 +1841,7 @@ impl TpuEmitState {
                         return Ok(());
                     }
                     if let Some(rime_schedule::tile_graph::SoftmaxBackward {
-                        dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg,
+                        dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
                     }) = red_kind.softmax_backward() {
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
                         let dst_loc = ctx.view_ssa[dst].clone();
@@ -1886,7 +1886,7 @@ impl TpuEmitState {
                         emit_tpu_softmax_bwd(
                             &mut self.out, indent, &mut next_ssa, &coord_ctx, src_v, dst_v,
                             ctx.view_by_id[&dp_view], ctx.view_by_id[&lse_view], &score_inputs,
-                            vis_arg, grad_arg, &src_loc, &dst_loc, &dp_loc, &lse_loc,
+                            vis_arg, grad_arg, lse_log2, &src_loc, &dst_loc, &dp_loc, &lse_loc,
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         if let ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } = red_kind {
@@ -1900,7 +1900,7 @@ impl TpuEmitState {
                         return Ok(());
                     }
                     if let ReduceKind::FlashSoftmaxFinalize {
-                        max_view, sum_view, lse_view, sinks_view, q_bounds_from,
+                        max_view, sum_view, lse_view, sinks_view, q_bounds_from, lse_log2,
                     } = red_kind
                     {
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
@@ -1913,14 +1913,14 @@ impl TpuEmitState {
                             &mut self.out, indent, &mut next_ssa, &coord_ctx, src_v, dst_v,
                             ctx.view_by_id[&max_view], ctx.view_by_id[&sum_view], ctx.view_by_id[&lse_view],
                             sinks_view.zip(sk_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
-                            q_bounds_from, &src_loc, &dst_loc, &m_loc, &l_loc, &lse_loc,
+                            q_bounds_from, lse_log2, &src_loc, &dst_loc, &m_loc, &l_loc, &lse_loc,
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         self.consumer_ring_slice.remove(&lse_view);
                         return Ok(());
                     }
                     if let ReduceKind::FlashSoftmaxSinkBwd {
-                        lse_view, vis_view, sinks_view, dsinks_view, q_bounds_from,
+                        lse_view, vis_view, sinks_view, dsinks_view, q_bounds_from, lse_log2,
                     } = red_kind
                     {
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
@@ -1934,7 +1934,7 @@ impl TpuEmitState {
                             ctx.view_by_id[&lse_view], ctx.view_by_id[&vis_view],
                             sinks_view.zip(sk_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             dsinks_view.zip(dsk_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
-                            q_bounds_from, &src_loc, &dst_loc, &lse_loc, &vis_loc,
+                            q_bounds_from, lse_log2, &src_loc, &dst_loc, &lse_loc, &vis_loc,
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         if let Some(dsk) = dsinks_view {
@@ -3761,6 +3761,7 @@ mod tests {
                 sinks,
                 has_segment_ids: true,
                 has_q_start: true,
+                lse_log2: sinks == SinksKind::PerHead,
             };
             let fwd = build_tiled_bhsd_flash_attention_fwd(
                 "tpu_bhsd_fa_12pt_fwd",
@@ -3827,6 +3828,7 @@ mod tests {
             sinks: SinksKind::PerHead,
             has_segment_ids: false,
             has_q_start: true,
+            lse_log2: false,
         };
         let dec_fwd = build_tiled_bhsd_flash_attention_fwd(
             "tpu_bhsd_decode_sq1", dec_cfg, MemorySpace::Vmem, 1, GridRemap::Identity,
@@ -3847,7 +3849,7 @@ mod tests {
             tile_q: 128, tile_kv: 64, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
             scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: false,
             window_left: None, window_right: None, bias: None, mask: None,
-            sinks: SinksKind::None, has_segment_ids: true, has_q_start: false,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: false, lse_log2: false,
         };
         let seg_fwd = build_tiled_bhsd_flash_attention_fwd("tpu_bhsd_doc0_fwd", seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
         let seg_bwd = build_tiled_bhsd_flash_attention_bwd("tpu_bhsd_doc0_bwd", seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
@@ -3977,7 +3979,7 @@ mod tests {
             tile_q: 1, tile_kv: 128, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
             scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: true,
             window_left: None, window_right: None, bias: None, mask: None,
-            sinks: SinksKind::None, has_segment_ids: true, has_q_start: true,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: true, lse_log2: false,
         };
         let dec_seg_fwd = build_tiled_bhsd_flash_attention_fwd(
             "tpu_bhsd_decode_sq1_seg_fwd", dec_seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity,

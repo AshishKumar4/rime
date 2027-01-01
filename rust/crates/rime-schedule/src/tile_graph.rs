@@ -200,6 +200,7 @@ pub enum ReduceKind {
         scale_bits: u32,
         kv_bounds_from: Option<(BufferId, usize)>,
         score_cfg: AttentionScoreConfig,
+        lse_log2: bool,
     },
     SoftmaxBwdGrad {
         dp_view: BufferId,
@@ -214,18 +215,21 @@ pub enum ReduceKind {
         scale_bits: u32,
         kv_bounds_from: Option<(BufferId, usize)>,
         score_cfg: AttentionScoreConfig,
+        lse_log2: bool,
     },
     /// Post-KV-loop FlashAttention forward finalization anchored on
     /// `ScheduleOp::Reduce { src: acc_unnorm [M, Dv], dst: o_norm [M, Dv], axis: 1 }`:
     /// folds optional finite `sinks_view` (`[1]` per-head or `[M]` per-query) strictly on rows that
     /// saw at least one visible key (`l_keys > 0`), normalizes `O = acc * alpha / l_final`, and
-    /// writes `LSE = m_final + ln(l_final)` (`O = 0, LSE = -inf` on rows seeing no key or doc-0).
+    /// writes `LSE = m_final + ln(l_final)` (`lse_log2 == false`) or `m_final * log2(e) + log2(l_final)`
+    /// (`lse_log2 == true`), with `O = 0, LSE = -inf` on rows seeing no key or doc-0.
     FlashSoftmaxFinalize {
         max_view: BufferId,
         sum_view: BufferId,
         lse_view: BufferId,
         sinks_view: Option<BufferId>,
         q_bounds_from: Option<(BufferId, usize)>,
+        lse_log2: bool,
     },
     /// Between Pass 1 and Pass 2 in FlashAttention backward, anchored on
     /// `ScheduleOp::Reduce { src: d_acc [M], dst: vis_total [M], axis: 0 }`:
@@ -239,6 +243,7 @@ pub enum ReduceKind {
         sinks_view: Option<BufferId>,
         dsinks_view: Option<BufferId>,
         q_bounds_from: Option<(BufferId, usize)>,
+        lse_log2: bool,
     },
     RmsNorm {
         weight_view: Option<BufferId>,
@@ -347,20 +352,21 @@ pub struct SoftmaxBackward {
     pub scale_bits: u32,
     pub kv_bounds_from: Option<(BufferId, usize)>,
     pub score_cfg: AttentionScoreConfig,
+    pub lse_log2: bool,
 }
 
 impl ReduceKind {
     pub fn softmax_backward(self) -> Option<SoftmaxBackward> {
         match self {
             Self::SoftmaxBwdAccumD {
-                dp_view, lse_view, mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg,
+                dp_view, lse_view, mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
             } => Some(SoftmaxBackward {
-                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view: None, scale_bits, kv_bounds_from, score_cfg,
+                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view: None, scale_bits, kv_bounds_from, score_cfg, lse_log2,
             }),
             Self::SoftmaxBwdGrad {
-                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, ..
+                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2, ..
             } => Some(SoftmaxBackward {
-                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg,
+                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
             }),
             _ => None,
         }
@@ -1356,6 +1362,7 @@ pub fn validate_tiled_program_with_access_plan(
                     lse_view,
                     sinks_view,
                     q_bounds_from,
+                    ..
                 } = *kind
                 {
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
@@ -1414,6 +1421,7 @@ pub fn validate_tiled_program_with_access_plan(
                     sinks_view,
                     dsinks_view,
                     q_bounds_from,
+                    ..
                 } = *kind
                 {
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
@@ -2290,7 +2298,7 @@ pub fn validate_tiled_program_with_access_plan(
                 let o_shape = prog
                     .tile_maps
                     .iter()
-                    .find(|tm| tm.view_id == output)
+                    .find(|tm| tm.view_id == *output)
                     .map_or(ov.shape.as_slice(), |tm| tm.global_shape.as_slice());
                 if *is_tgmm {
                     let ok = av.shape.len() == 2
@@ -3772,6 +3780,7 @@ pub fn build_tiled_flash_attention_bwd_program(
             scale_bits,
             kv_bounds_from: Some((k_g, 0)),
             score_cfg: AttentionScoreConfig::default(),
+            lse_log2: false,
         }),
     );
     ops.push(ScheduleOp::ScanStep { state: d_acc_s, input: d_tile_s, output: d_out_s, role: 0 });
@@ -3797,6 +3806,7 @@ pub fn build_tiled_flash_attention_bwd_program(
             scale_bits,
             kv_bounds_from: Some((k_g, 0)),
             score_cfg: AttentionScoreConfig::default(),
+            lse_log2: false,
         }),
     );
     ops.push(ScheduleOp::ScanStep { state: d_final_acc_s, input: d_tile_s, output: d_final_out_s, role: 0 });
@@ -4126,6 +4136,8 @@ pub struct FlashAttentionConfig {
     pub sinks: SinksKind,
     pub has_segment_ids: bool,
     pub has_q_start: bool,
+    /// `false` = natural-log LSE (`m + ln(l)`); `true` = base-2 LSE (`m * log2(e) + log2(l)`).
+    pub lse_log2: bool,
 }
 
 struct BhsdFlashCommon {
@@ -4722,6 +4734,7 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
             lse_view: lse_s,
             sinks_view: aux.sinks_s,
             q_bounds_from: Some((q_g, 2)),
+            lse_log2: cfg.lse_log2,
         }),
     );
     push_copy(&mut ops, &views, o_s, o_g);
@@ -4863,6 +4876,7 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
             scale_bits: cfg.scale_bits,
             kv_bounds_from: Some((k_g, 2)),
             score_cfg,
+            lse_log2: cfg.lse_log2,
         }),
     );
     ops.push(ScheduleOp::Reduce { src: s_s, dst: d_tile_s, axis: 1, role: 0 });
@@ -4880,6 +4894,7 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
                 sinks_view: aux.sinks_s,
                 dsinks_view: dsinks_s,
                 q_bounds_from: Some((q_g, 2)),
+                lse_log2: cfg.lse_log2,
             }),
         );
         ops.push(ScheduleOp::Reduce { src: d_acc_s, dst: vt_s, axis: 0, role: 0 });
@@ -4911,6 +4926,7 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
             scale_bits: cfg.scale_bits,
             kv_bounds_from: Some((k_g, 2)),
             score_cfg,
+            lse_log2: cfg.lse_log2,
         }),
     );
     ops.push(ScheduleOp::Reduce { src: s_s, dst: ds_s, axis: 1, role: 0 });
@@ -7246,7 +7262,7 @@ mod tests {
             tile_q: 128, tile_kv: 64, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
             scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: false,
             window_left: None, window_right: None, bias: None, mask: None,
-            sinks: SinksKind::None, has_segment_ids: true, has_q_start: false,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: false, lse_log2: false,
         };
         let fwd = build_tiled_bhsd_flash_attention_fwd("bhsd_seg_fwd", cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
         let bwd = build_tiled_bhsd_flash_attention_bwd("bhsd_seg_bwd", cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();

@@ -541,6 +541,7 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
     lse_v: &TensorView,
     sinks_v: Option<(&TensorView, &(String, String))>,
     q_bounds_from: Option<(BufferId, usize)>,
+    lse_log2: bool,
     acc_loc: &(String, String),
     o_loc: &(String, String),
     m_loc: &(String, String),
@@ -652,10 +653,20 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
     let _ = writeln!(out, "{indent}{scale2d} = vector.broadcast {scale1} : {m1_vty} to {o_f32_vty}");
     let _ = writeln!(out, "{indent}{o_val} = arith.mulf {acc_f32}, {scale2d} : {o_f32_vty}");
     let _ = writeln!(out, "{indent}{log2_l} = math.log2 {l_safe} : {m_vty}");
-    let _ = writeln!(out, "{indent}{ln2_s} = arith.constant 0x{ln2_bits:08X} : f32");
-    let _ = writeln!(out, "{indent}{ln2_m} = vector.broadcast {ln2_s} : f32 to {m_vty}");
-    let _ = writeln!(out, "{indent}{ln_l} = arith.mulf {log2_l}, {ln2_m} : {m_vty}");
-    let _ = writeln!(out, "{indent}{lse_raw} = arith.addf {m_final}, {ln_l} : {m_vty}");
+    if lse_log2 {
+        let l2e_s = next_ssa("fn_fl2s");
+        let l2e_m = next_ssa("fn_fl2m");
+        let m_l2 = next_ssa("fn_ml2");
+        let _ = writeln!(out, "{indent}{l2e_s} = arith.constant 0x{log2e_bits:08X} : f32");
+        let _ = writeln!(out, "{indent}{l2e_m} = vector.broadcast {l2e_s} : f32 to {m_vty}");
+        let _ = writeln!(out, "{indent}{m_l2} = arith.mulf {m_final}, {l2e_m} : {m_vty}");
+        let _ = writeln!(out, "{indent}{lse_raw} = arith.addf {m_l2}, {log2_l} : {m_vty}");
+    } else {
+        let _ = writeln!(out, "{indent}{ln2_s} = arith.constant 0x{ln2_bits:08X} : f32");
+        let _ = writeln!(out, "{indent}{ln2_m} = vector.broadcast {ln2_s} : f32 to {m_vty}");
+        let _ = writeln!(out, "{indent}{ln_l} = arith.mulf {log2_l}, {ln2_m} : {m_vty}");
+        let _ = writeln!(out, "{indent}{lse_raw} = arith.addf {m_final}, {ln_l} : {m_vty}");
+    }
     let _ = writeln!(out, "{indent}{lse_val} = arith.select {has_key}, {lse_raw}, {ninf_m} : {m_i1_vty}, {m_vty}");
 
     emit_tpu_store_f32_vec(out, indent, next_ssa, o_v, o_loc, o_val, "fn_ocvt")?;
@@ -681,6 +692,7 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
     sinks_v: Option<(&TensorView, &(String, String))>,
     dsinks_v: Option<(&TensorView, &(String, String))>,
     q_bounds_from: Option<(BufferId, usize)>,
+    lse_log2: bool,
     d_loc: &(String, String),
     vis_total_loc: &(String, String),
     lse_loc: &(String, String),
@@ -744,9 +756,16 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
             let dsk_row = next_ssa("skb_dsk");
             let _ = writeln!(out, "{indent}{l2e_s} = arith.constant 0x{log2e_bits:08X} : f32");
             let _ = writeln!(out, "{indent}{l2e_m} = vector.broadcast {l2e_s} : f32 to {m_vty}");
-            let _ = writeln!(out, "{indent}{diff} = arith.subf {sk_v}, {lse_f32} : {m_vty}");
-            let _ = writeln!(out, "{indent}{sdiff} = arith.select {sk_ok}, {diff}, {z_m} : {m_i1_vty}, {m_vty}");
-            let _ = writeln!(out, "{indent}{dl2} = arith.mulf {sdiff}, {l2e_m} : {m_vty}");
+            if lse_log2 {
+                let sk_l2 = next_ssa("skb_skl2");
+                let _ = writeln!(out, "{indent}{sk_l2} = arith.mulf {sk_v}, {l2e_m} : {m_vty}");
+                let _ = writeln!(out, "{indent}{diff} = arith.subf {sk_l2}, {lse_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{dl2} = arith.select {sk_ok}, {diff}, {z_m} : {m_i1_vty}, {m_vty}");
+            } else {
+                let _ = writeln!(out, "{indent}{diff} = arith.subf {sk_v}, {lse_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{sdiff} = arith.select {sk_ok}, {diff}, {z_m} : {m_i1_vty}, {m_vty}");
+                let _ = writeln!(out, "{indent}{dl2} = arith.mulf {sdiff}, {l2e_m} : {m_vty}");
+            }
             let _ = writeln!(out, "{indent}{praw} = math.exp2 {dl2} : {m_vty}");
             let _ = writeln!(out, "{indent}{psk} = arith.select {sk_ok}, {praw}, {z_m} : {m_i1_vty}, {m_vty}");
             let _ = writeln!(out, "{indent}{neg_d} = arith.negf {d_f32} : {m_vty}");
@@ -787,6 +806,7 @@ pub(crate) fn emit_tpu_softmax_bwd(
     score_inputs: &TpuScoreInputs<'_>,
     vis_v: Option<(&TensorView, &(String, String))>,
     grad_views: Option<TpuSoftmaxBwdGradViews<'_>>,
+    lse_log2: bool,
     src_loc: &(String, String),
     dst_loc: &(String, String),
     dp_loc: &(String, String),
@@ -829,9 +849,16 @@ pub(crate) fn emit_tpu_softmax_bwd(
     let raw_p = next_ssa("sb_rawp");
     let mut p_f32 = next_ssa("sb_p");
     let safe_dp = next_ssa("sb_sdp");
-    let _ = writeln!(out, "{indent}{diff} = arith.subf {}, {lse_2d} : {s_vty}", ev.logits);
-    let _ = writeln!(out, "{indent}{safe_diff} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
-    let _ = writeln!(out, "{indent}{diff_l2} = arith.mulf {safe_diff}, {l2e_v} : {s_vty}");
+    if lse_log2 {
+        let log_l2 = next_ssa("sb_ll2");
+        let _ = writeln!(out, "{indent}{log_l2} = arith.mulf {}, {l2e_v} : {s_vty}", ev.logits);
+        let _ = writeln!(out, "{indent}{diff} = arith.subf {log_l2}, {lse_2d} : {s_vty}");
+        let _ = writeln!(out, "{indent}{diff_l2} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
+    } else {
+        let _ = writeln!(out, "{indent}{diff} = arith.subf {}, {lse_2d} : {s_vty}", ev.logits);
+        let _ = writeln!(out, "{indent}{safe_diff} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
+        let _ = writeln!(out, "{indent}{diff_l2} = arith.mulf {safe_diff}, {l2e_v} : {s_vty}");
+    }
     let _ = writeln!(out, "{indent}{raw_p} = math.exp2 {diff_l2} : {s_vty}");
     let _ = writeln!(out, "{indent}{p_f32} = arith.select {valid}, {raw_p}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
     let _ = writeln!(out, "{indent}{safe_dp} = arith.select {valid}, {dp_f32}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
