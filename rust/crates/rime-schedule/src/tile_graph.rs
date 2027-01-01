@@ -253,11 +253,85 @@ pub enum ReduceKind {
     },
     ChunkDecay {
         g_view: Option<BufferId>,
+        /// Optional staged `[C]` I32 packed-document start flags (`starts[i] != 0` resets state &
+        /// breaks cross-document intra-chunk visibility).
+        starts_view: Option<BufferId>,
         scale_bits: u32,
         mode: ChunkDecayMode,
         /// `false` = natural-log `exp(g)` (generic tiled recurrence), `true` = base-2 `2^g`
         /// matching production `rime.recurrence_chunk_o` (`schema.rs`).
         base2: bool,
+    },
+    /// Intra-chunk inclusive prefix sum (`reverse = false`) or reverse suffix sum (`reverse = true`,
+    /// backward adjoint of inclusive prefix sum) along axis 0 of `[C]` (`PerHead`) or `[C, Dk]`
+    /// (`PerKeyDim`), resetting across document boundaries when `starts_view` (`[C]` I32) is set.
+    ChunkCumsum {
+        starts_view: Option<BufferId>,
+        /// `true` scales by `log2(e)` (forward) or matches base-2 cumsum adjoint (reverse).
+        base2: bool,
+        reverse: bool,
+    },
+    /// Exact unit lower-triangular inversion `dst = (I + strict_tril(src))^{-1}` on square
+    /// `[C, C]` (`C` power of two `>= 2`) via unconditionally well-conditioned block-Schur doubling.
+    UnitLowerTriSolve,
+    /// Per-key-dim (KDA) intra-chunk attention / WY score matrix `dst[i, j]`:
+    /// `scale * (beta[i]?) * sum_d src[i, d] * k[j, d] * exp(g[i, d] - g[j, d])` for `j < i`
+    /// (`strict = true`) or `j <= i` (`strict = false`), respecting optional `starts_view` boundaries.
+    PerKeyIntraScores {
+        k_view: BufferId,
+        g_view: BufferId,
+        beta_view: Option<BufferId>,
+        starts_view: Option<BufferId>,
+        scale_bits: u32,
+        strict: bool,
+        base2: bool,
+    },
+    /// Reverse-mode adjoint of [`Self::PerKeyIntraScores`]: given upstream `src = dS_raw [C, C]`,
+    /// computes `dst = dQ_intra [C, Dk]` and auxiliary write `dk_view = dK_intra [C, Dk]`.
+    PerKeyIntraGrad {
+        q_view: BufferId,
+        k_view: BufferId,
+        g_view: BufferId,
+        beta_view: Option<BufferId>,
+        starts_view: Option<BufferId>,
+        dk_view: BufferId,
+        scale_bits: u32,
+        strict: bool,
+        base2: bool,
+    },
+    /// Row-wise inner product / elementwise product accumulation:
+    /// - `per_col = false`: `dst[i] (+)= scale * sum_j (src[i, j] * rhs[i, j])` (`[R, C] -> [R]`)
+    /// - `per_col = true`:  `dst[i, j] (+)= scale * (src[i, j] * rhs[i, j])` (`[R, C] -> [R, C]`)
+    RowDotSum {
+        rhs_view: BufferId,
+        scale_bits: u32,
+        add_to_dst: bool,
+        per_col: bool,
+    },
+    /// Adds terminal-row (`C - 1`) decay gradients from `K * dK_inter` (summed across chunk rows)
+    /// and `H_dec * dH_next` (summed across state columns) onto `src -> dst` (`[C]` or `[C, Dk]`).
+    TerminalGradAccum {
+        k_view: BufferId,
+        dk_inter_view: BufferId,
+        h_dec_view: BufferId,
+        dh_next_view: BufferId,
+        starts_view: Option<BufferId>,
+    },
+    /// Fused gated RMSNorm epilogue (`Y = (X * rsqrt(mean(X^2) + eps) * weight?) * act(gate)`).
+    GatedRmsNorm {
+        gate_view: BufferId,
+        weight_view: Option<BufferId>,
+        inv_view: Option<BufferId>,
+        eps_bits: u32,
+        activation: GateActivation,
+    },
+    /// Fused Q/K normalization (`l2_norm`: `rsqrt(sum(x^2) + eps)` else RMSNorm) + optional
+    /// NeoX half-split RoPE rotation `(cos_view, sin_view)` on staged `[C, D]` tiles.
+    QkNormRope {
+        cos_view: Option<BufferId>,
+        sin_view: Option<BufferId>,
+        eps_bits: u32,
+        l2_norm: bool,
     },
 }
 
@@ -380,11 +454,77 @@ impl ReduceKind {
                     visit(id, false)?;
                 }
             }
-            Self::ChunkDecay { g_view: Some(id), .. } => read(id)?,
-            Self::ChunkDecay { g_view: None, .. } => {}
+            Self::ChunkDecay { g_view, starts_view, .. } => {
+                for id in g_view.into_iter().chain(starts_view) {
+                    read(id)?;
+                }
+            }
+            Self::ChunkCumsum { starts_view, .. } => {
+                if let Some(id) = starts_view {
+                    read(id)?;
+                }
+            }
+            Self::UnitLowerTriSolve => {}
+            Self::PerKeyIntraScores { k_view, g_view, beta_view, starts_view, .. } => {
+                for id in [k_view, g_view]
+                    .into_iter()
+                    .chain(beta_view)
+                    .chain(starts_view)
+                {
+                    read(id)?;
+                }
+            }
+            Self::PerKeyIntraGrad { q_view, k_view, g_view, beta_view, starts_view, dk_view, .. } => {
+                for id in [q_view, k_view, g_view]
+                    .into_iter()
+                    .chain(beta_view)
+                    .chain(starts_view)
+                {
+                    read(id)?;
+                }
+                visit(dk_view, false)?;
+            }
+            Self::RowDotSum { rhs_view, .. } => read(rhs_view)?,
+            Self::TerminalGradAccum { k_view, dk_inter_view, h_dec_view, dh_next_view, starts_view } => {
+                for id in [k_view, dk_inter_view, h_dec_view, dh_next_view]
+                    .into_iter()
+                    .chain(starts_view)
+                {
+                    read(id)?;
+                }
+            }
+            Self::GatedRmsNorm { gate_view, weight_view, inv_view, .. } => {
+                read(gate_view)?;
+                if let Some(id) = weight_view {
+                    read(id)?;
+                }
+                if let Some(id) = inv_view {
+                    visit(id, false)?;
+                }
+            }
+            Self::QkNormRope { cos_view, sin_view, .. } => {
+                for id in cos_view.into_iter().chain(sin_view) {
+                    read(id)?;
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Gate activation for [`ReduceKind::GatedRmsNorm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateActivation {
+    Silu,
+    Sigmoid,
+}
+
+/// Pointwise binary operator override for [`TileOpAttachment::ElementwiseOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ElementwiseBinOp {
+    Add,
+    Sub,
+    Mul,
 }
 
 /// Decay / causal masking mode for [`ReduceKind::ChunkDecay`] in chunked linear & gated recurrences.
@@ -392,11 +532,15 @@ impl ReduceKind {
 pub enum ChunkDecayMode {
     /// `dst[i, j] = (j <= i) ? src[i, j] * scale * exp(g[i] - g[j]) : 0.0` on `[C, C]`.
     CausalIntra,
-    /// `dst[i, d] = src[i, d] * scale * exp(g[i])` on `[C, D]`.
+    /// `dst[i, j] = (j < i) ? src[i, j] * scale * exp(g[i] - g[j]) : 0.0` on `[C, C]`.
+    StrictCausalIntra,
+    /// `dst[i, d] = src[i, d] * scale * exp(g[i])` (1D `g`) or `exp(g[i, d])` (2D `g`) on `[C, D]`.
     RowForward,
-    /// `dst[j, d] = src[j, d] * scale * exp(g[C - 1] - g[j])` on `[C, D]`.
+    /// `dst[i, d] = src[i, d] * scale * g[i]` (plain row scaling without `exp`, e.g. write gate `beta`).
+    RowScale,
+    /// `dst[j, d] = src[j, d] * scale * exp(g[C - 1] - g[j])` (1D or 2D `g`) on `[C, D]`.
     RowToTerminal,
-    /// `dst[r, c] = src[r, c] * scale * exp(g[C - 1])` on `[Dk, Dv]`.
+    /// `dst[r, c] = src[r, c] * scale * exp(g[C - 1])` (1D `g`) or `exp(g[C - 1, r])` (2D `g`) on `[Dk, Dv]`.
     TileTerminal,
 }
 
@@ -471,6 +615,19 @@ pub enum TileOpAttachment {
     /// writes exact zero; otherwise preserves `data[r, c]`. Used to sanitize doc-0 padding rows
     /// in staged buffers before contractions so `NaN` payloads cannot poison live rows via `0 * NaN`.
     ZeroMaskedRows,
+    /// Override binary operator (`Add`/`Sub`/`Mul`) on `ScheduleOp::Elementwise`.
+    ElementwiseOp(ElementwiseBinOp),
+    /// Dynamic ragged grouped MoE GEMM (`GMM` / `TGMM`) lowered over contiguous packed token
+    /// activations with per-expert `group_sizes [E]` (`I32`) offsets and optional fused Hook epilogue.
+    RaggedGroupedGemm {
+        group_sizes_view: BufferId,
+        is_tgmm: bool,
+        transpose_b: bool,
+        tile_m: u32,
+        tile_n: u32,
+        tile_k: u32,
+        epilogue_hook: Option<String>,
+    },
     /// Unified row-wise `[R, C]` element program attached to `ScheduleOp::Elementwise`, carrying
     /// a canonical `hooks::Program`, typed per-output layout/reduction kinds, `accurate` / `uses_pdl`
     /// flags, target `min_cta_per_sm` occupancy hint, and symbolic `row_width_hint`.
@@ -569,9 +726,19 @@ impl TiledProgram {
                         }
                         ReduceKind::FlashSoftmaxFinalize { lse_view, .. } => aux(lse_view),
                         ReduceKind::FlashSoftmaxSinkBwd { dsinks_view, .. } => dsinks_view.into_iter().for_each(aux),
-                        ReduceKind::RmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
+                        ReduceKind::RmsNorm { inv_view, .. }
+                        | ReduceKind::GatedRmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
                         ReduceKind::RmsNormBwd { dw_view, .. } => dw_view.into_iter().for_each(aux),
-                        ReduceKind::Sum | ReduceKind::Max | ReduceKind::ChunkDecay { .. } => {}
+                        ReduceKind::PerKeyIntraGrad { dk_view, .. } => aux(dk_view),
+                        ReduceKind::Sum
+                        | ReduceKind::Max
+                        | ReduceKind::ChunkDecay { .. }
+                        | ReduceKind::ChunkCumsum { .. }
+                        | ReduceKind::UnitLowerTriSolve
+                        | ReduceKind::PerKeyIntraScores { .. }
+                        | ReduceKind::RowDotSum { .. }
+                        | ReduceKind::TerminalGradAccum { .. }
+                        | ReduceKind::QkNormRope { .. } => {}
                     }
                 }
             }
@@ -1423,6 +1590,7 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 } else if let ReduceKind::ChunkDecay {
                     g_view,
+                    starts_view,
                     scale_bits,
                     mode,
                     base2: _,
@@ -1440,10 +1608,12 @@ pub fn validate_tiled_program_with_access_plan(
                             detail: "ChunkDecay requires finite scale and 2D src view".into(),
                         });
                     }
-                    if mode == ChunkDecayMode::CausalIntra && sv.shape[0] != sv.shape[1] {
+                    if matches!(mode, ChunkDecayMode::CausalIntra | ChunkDecayMode::StrictCausalIntra)
+                        && sv.shape[0] != sv.shape[1]
+                    {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: format!("ChunkDecay::CausalIntra requires square [C, C], got {:?}", sv.shape),
+                            detail: format!("ChunkDecay::{mode:?} requires square [C, C], got {:?}", sv.shape),
                         });
                     }
                     if let Some(gv_id) = g_view {
@@ -1453,20 +1623,428 @@ pub fn validate_tiled_program_with_access_plan(
                                 detail: format!("ChunkDecay unknown g_view {gv_id}"),
                             });
                         };
-                        if gv.shape.len() != 1 || gv.shape[0] == 0 {
+                        let g_1d = gv.shape.len() == 1 && gv.shape[0] > 0;
+                        let g_2d = gv.shape.len() == 2 && gv.shape[0] > 0 && gv.shape[1] > 0;
+                        if !g_1d && !g_2d {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("ChunkDecay g_view {gv_id} must be non-empty 1D [C]"),
+                                detail: format!("ChunkDecay g_view {gv_id} must be non-empty 1D [C] or 2D [C, D]"),
                             });
                         }
-                        if mode != ChunkDecayMode::TileTerminal && gv.shape[0] != sv.shape[0] {
+                        if g_2d
+                            && matches!(
+                                mode,
+                                ChunkDecayMode::CausalIntra
+                                    | ChunkDecayMode::StrictCausalIntra
+                                    | ChunkDecayMode::RowScale
+                            )
+                        {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("ChunkDecay::{mode:?} requires 1D g_view [C], got {:?}", gv.shape),
+                            });
+                        }
+                        if mode == ChunkDecayMode::TileTerminal {
+                            if g_2d && gv.shape[1] != sv.shape[0] {
+                                return Err(TiledProgramError::InvalidAttachment {
+                                    op_idx: *op_idx,
+                                    detail: format!(
+                                        "ChunkDecay::TileTerminal 2D g_view cols {} != src rows {}",
+                                        gv.shape[1], sv.shape[0]
+                                    ),
+                                });
+                            }
+                        } else if gv.shape[0] != sv.shape[0] || (g_2d && gv.shape[1] != sv.shape[1]) {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
                                 detail: format!(
-                                    "ChunkDecay g_view len {} != src rows {}",
-                                    gv.shape[0], sv.shape[0]
+                                    "ChunkDecay g_view shape {:?} mismatches src {:?}",
+                                    gv.shape, sv.shape
                                 ),
                             });
+                        }
+                    }
+                    if let Some(st_id) = starts_view {
+                        let Some(stv) = sched.views.iter().find(|v| v.id == st_id) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("ChunkDecay unknown starts_view {st_id}"),
+                            });
+                        };
+                        if stv.shape.len() != 1 || stv.shape[0] == 0 || stv.dtype != ScalarDType::I32 {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "ChunkDecay starts_view must be non-empty 1D I32 [C]".into(),
+                            });
+                        }
+                        if mode != ChunkDecayMode::TileTerminal && stv.shape[0] != sv.shape[0] {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("ChunkDecay starts_view len {} != src rows {}", stv.shape[0], sv.shape[0]),
+                            });
+                        }
+                    }
+                } else if let ReduceKind::ChunkCumsum { starts_view, .. } = *kind {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("ChunkCumsum unknown src {src}"),
+                        });
+                    };
+                    if axis != 0 || !matches!(sv.shape.len(), 1 | 2) || sv.shape[0] == 0 {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "ChunkCumsum requires axis == 0 and non-empty 1D [C] or 2D [C, D]".into(),
+                        });
+                    }
+                    if let Some(st_id) = starts_view {
+                        let Some(stv) = sched.views.iter().find(|v| v.id == st_id) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("ChunkCumsum unknown starts_view {st_id}"),
+                            });
+                        };
+                        if stv.shape != [sv.shape[0]] || stv.dtype != ScalarDType::I32 {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "ChunkCumsum starts_view must be I32 [C]".into(),
+                            });
+                        }
+                    }
+                } else if matches!(kind, ReduceKind::UnitLowerTriSolve) {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("UnitLowerTriSolve unknown src {src}"),
+                        });
+                    };
+                    if sv.shape.len() != 2
+                        || sv.shape[0] != sv.shape[1]
+                        || sv.shape[0] < 2
+                        || !sv.shape[0].is_power_of_two()
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!(
+                                "UnitLowerTriSolve requires square power-of-two [C, C] (C >= 2), got {:?}",
+                                sv.shape
+                            ),
+                        });
+                    }
+                } else if let ReduceKind::PerKeyIntraScores {
+                    k_view,
+                    g_view,
+                    beta_view,
+                    starts_view,
+                    scale_bits,
+                    ..
+                } = *kind
+                {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("PerKeyIntraScores unknown src {src}"),
+                        });
+                    };
+                    let Some(dv) = sched.views.iter().find(|v| v.id == dst) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("PerKeyIntraScores unknown dst {dst}"),
+                        });
+                    };
+                    if !f32::from_bits(scale_bits).is_finite()
+                        || sv.shape.len() != 2
+                        || dv.shape != [sv.shape[0], sv.shape[0]]
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "PerKeyIntraScores requires finite scale, 2D [C, Dk] src, and [C, C] dst".into(),
+                        });
+                    }
+                    let (c, dk) = (sv.shape[0], sv.shape[1]);
+                    for (vid, want, lbl) in [(k_view, vec![c, dk], "k_view"), (g_view, vec![c, dk], "g_view")] {
+                        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraScores unknown {lbl} {vid}"),
+                            });
+                        };
+                        if v.shape != want {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraScores {lbl} shape {:?} != {want:?}", v.shape),
+                            });
+                        }
+                    }
+                    if let Some(bv) = beta_view {
+                        let Some(v) = sched.views.iter().find(|v| v.id == bv) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraScores unknown beta_view {bv}"),
+                            });
+                        };
+                        if v.shape != [c] {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraScores beta_view shape {:?} != [{c}]", v.shape),
+                            });
+                        }
+                    }
+                    if let Some(stv) = starts_view {
+                        let Some(v) = sched.views.iter().find(|v| v.id == stv) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraScores unknown starts_view {stv}"),
+                            });
+                        };
+                        if v.shape != [c] || v.dtype != ScalarDType::I32 {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "PerKeyIntraScores starts_view must be I32 [C]".into(),
+                            });
+                        }
+                    }
+                } else if let ReduceKind::PerKeyIntraGrad {
+                    q_view,
+                    k_view,
+                    g_view,
+                    beta_view,
+                    starts_view,
+                    dk_view,
+                    scale_bits,
+                    ..
+                } = *kind
+                {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("PerKeyIntraGrad unknown src {src}"),
+                        });
+                    };
+                    let Some(dv) = sched.views.iter().find(|v| v.id == dst) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("PerKeyIntraGrad unknown dst {dst}"),
+                        });
+                    };
+                    if !f32::from_bits(scale_bits).is_finite()
+                        || sv.shape.len() != 2
+                        || sv.shape[0] != sv.shape[1]
+                        || dv.shape.len() != 2
+                        || dv.shape[0] != sv.shape[0]
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "PerKeyIntraGrad requires [C, C] src and [C, Dk] dst".into(),
+                        });
+                    }
+                    let (c, dk) = (dv.shape[0], dv.shape[1]);
+                    for (vid, lbl) in [(q_view, "q_view"), (k_view, "k_view"), (g_view, "g_view"), (dk_view, "dk_view")] {
+                        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraGrad unknown {lbl} {vid}"),
+                            });
+                        };
+                        if v.shape != [c, dk] {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("PerKeyIntraGrad {lbl} shape {:?} != [{c}, {dk}]", v.shape),
+                            });
+                        }
+                    }
+                    if let Some(bv) = beta_view
+                        && sched.views.iter().find(|v| v.id == bv).is_none_or(|v| v.shape != [c])
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "PerKeyIntraGrad beta_view must be [C]".into(),
+                        });
+                    }
+                    if let Some(stv) = starts_view
+                        && sched.views.iter().find(|v| v.id == stv).is_none_or(|v| v.shape != [c] || v.dtype != ScalarDType::I32)
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "PerKeyIntraGrad starts_view must be I32 [C]".into(),
+                        });
+                    }
+                } else if let ReduceKind::RowDotSum { rhs_view, scale_bits, per_col, .. } = *kind {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowDotSum unknown src {src}"),
+                        });
+                    };
+                    let Some(rv) = sched.views.iter().find(|v| v.id == rhs_view) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowDotSum unknown rhs_view {rhs_view}"),
+                        });
+                    };
+                    let Some(dv) = sched.views.iter().find(|v| v.id == dst) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowDotSum unknown dst {dst}"),
+                        });
+                    };
+                    if !f32::from_bits(scale_bits).is_finite() || sv.shape.len() != 2 || rv.shape != sv.shape {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "RowDotSum requires finite scale and matching 2D src/rhs".into(),
+                        });
+                    }
+                    let want = if per_col { sv.shape.as_slice() } else { &sv.shape[..1] };
+                    if dv.shape != want {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowDotSum dst shape {:?} != {want:?}", dv.shape),
+                        });
+                    }
+                } else if let ReduceKind::TerminalGradAccum {
+                    k_view,
+                    dk_inter_view,
+                    h_dec_view,
+                    dh_next_view,
+                    starts_view,
+                } = *kind
+                {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("TerminalGradAccum unknown src {src}"),
+                        });
+                    };
+                    let Some(kv) = sched.views.iter().find(|v| v.id == k_view) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("TerminalGradAccum unknown k_view {k_view}"),
+                        });
+                    };
+                    let Some(dkv) = sched.views.iter().find(|v| v.id == dk_inter_view) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("TerminalGradAccum unknown dk_inter_view {dk_inter_view}"),
+                        });
+                    };
+                    let Some(hv) = sched.views.iter().find(|v| v.id == h_dec_view) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("TerminalGradAccum unknown h_dec_view {h_dec_view}"),
+                        });
+                    };
+                    let Some(dhv) = sched.views.iter().find(|v| v.id == dh_next_view) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("TerminalGradAccum unknown dh_next_view {dh_next_view}"),
+                        });
+                    };
+                    if kv.shape.len() != 2
+                        || dkv.shape != kv.shape
+                        || hv.shape.len() != 2
+                        || dhv.shape != hv.shape
+                        || hv.shape[0] != kv.shape[1]
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "TerminalGradAccum requires K/dK_inter [C, Dk] and H_dec/dH_next [Dk, Dv]".into(),
+                        });
+                    }
+                    let (c, dk) = (kv.shape[0], kv.shape[1]);
+                    if sv.shape != [c] && sv.shape != [c, dk] {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("TerminalGradAccum src shape {:?} must be [{c}] or [{c}, {dk}]", sv.shape),
+                        });
+                    }
+                    if let Some(stv) = starts_view
+                        && sched.views.iter().find(|v| v.id == stv).is_none_or(|v| v.shape != [c] || v.dtype != ScalarDType::I32)
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "TerminalGradAccum starts_view must be I32 [C]".into(),
+                        });
+                    }
+                } else if let ReduceKind::GatedRmsNorm {
+                    gate_view,
+                    weight_view,
+                    inv_view,
+                    eps_bits,
+                    ..
+                } = *kind
+                {
+                    let eps = f32::from_bits(eps_bits);
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("GatedRmsNorm unknown src {src}"),
+                        });
+                    };
+                    if axis != 1 || !eps.is_finite() || eps < 0.0 || sv.shape.len() != 2 {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "GatedRmsNorm requires axis == 1, finite eps >= 0, and 2D [M, K] src".into(),
+                        });
+                    }
+                    let (m, k) = (sv.shape[0], sv.shape[1]);
+                    if sched.views.iter().find(|v| v.id == gate_view).is_none_or(|v| v.shape != [m, k]) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("GatedRmsNorm gate_view {gate_view} must match [{m}, {k}]"),
+                        });
+                    }
+                    if let Some(wv) = weight_view
+                        && sched.views.iter().find(|v| v.id == wv).is_none_or(|v| v.shape != [k])
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("GatedRmsNorm weight_view {wv} must be [{k}]"),
+                        });
+                    }
+                    if let Some(iv) = inv_view
+                        && sched.views.iter().find(|v| v.id == iv).is_none_or(|v| v.shape != [m])
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("GatedRmsNorm inv_view {iv} must be [{m}]"),
+                        });
+                    }
+                } else if let ReduceKind::QkNormRope { cos_view, sin_view, eps_bits, .. } = *kind {
+                    let eps = f32::from_bits(eps_bits);
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("QkNormRope unknown src {src}"),
+                        });
+                    };
+                    if axis != 1 || !eps.is_finite() || eps < 0.0 || sv.shape.len() != 2 {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "QkNormRope requires axis == 1, finite eps >= 0, and 2D [C, D] src".into(),
+                        });
+                    }
+                    if cos_view.is_some() != sin_view.is_some() {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "QkNormRope requires both cos_view and sin_view or neither".into(),
+                        });
+                    }
+                    if let (Some(cv), Some(snv)) = (cos_view, sin_view) {
+                        let (c, d) = (sv.shape[0], sv.shape[1]);
+                        if !d.is_multiple_of(2) {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("QkNormRope RoPE requires even head dim D, got {d}"),
+                            });
+                        }
+                        let half = d / 2;
+                        for (vid, lbl) in [(cv, "cos_view"), (snv, "sin_view")] {
+                            if sched.views.iter().find(|v| v.id == vid).is_none_or(|v| v.shape != [c, half]) {
+                                return Err(TiledProgramError::InvalidAttachment {
+                                    op_idx: *op_idx,
+                                    detail: format!("QkNormRope {lbl} {vid} must be [{c}, {half}]"),
+                                });
+                            }
                         }
                     }
                 }
@@ -1638,6 +2216,120 @@ pub fn validate_tiled_program_with_access_plan(
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
                         detail: detail.into(),
+                    });
+                }
+            }
+            TileOpAttachment::ElementwiseOp(_) => {
+                let ScheduleOp::Elementwise { inputs, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "ElementwiseOp attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if inputs.len() != 2 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!("ElementwiseOp requires exactly 2 inputs, got {}", inputs.len()),
+                    });
+                }
+            }
+            TileOpAttachment::RaggedGroupedGemm {
+                group_sizes_view,
+                is_tgmm,
+                transpose_b,
+                tile_m,
+                tile_n,
+                tile_k,
+                epilogue_hook,
+            } => {
+                let ScheduleOp::Elementwise { inputs, output, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if inputs.len() < 3 || inputs[2] != *group_sizes_view {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm requires inputs [lhs, rhs, group_sizes, sides...]".into(),
+                    });
+                }
+                if *tile_m == 0 || *tile_n == 0 || *tile_k == 0 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm requires positive (tile_m, tile_n, tile_k)".into(),
+                    });
+                }
+                let find = |id: BufferId| sched.views.iter().find(|v| v.id == id);
+                let (Some(av), Some(bv), Some(gsv), Some(ov)) =
+                    (find(inputs[0]), find(inputs[1]), find(*group_sizes_view), find(*output))
+                else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm references unknown view".into(),
+                    });
+                };
+                if av.space != MemorySpace::Gmem
+                    || bv.space != MemorySpace::Gmem
+                    || gsv.space != MemorySpace::Gmem
+                    || ov.space != MemorySpace::Gmem
+                    || !ov.is_output
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm requires GMEM inputs and GMEM output".into(),
+                    });
+                }
+                if gsv.shape.len() != 1 || gsv.shape[0] == 0 || gsv.dtype != ScalarDType::I32 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm group_sizes_view must be 1D I32 [E]".into(),
+                    });
+                }
+                let e = gsv.shape[0];
+                if *is_tgmm {
+                    let ok = av.shape.len() == 2
+                        && bv.shape.len() == 2
+                        && av.shape[0] == bv.shape[0]
+                        && ov.shape.len() == 3
+                        && ov.shape[0] == e
+                        && if *transpose_b {
+                            ov.shape[1] == bv.shape[1] && ov.shape[2] == av.shape[1]
+                        } else {
+                            ov.shape[1] == av.shape[1] && ov.shape[2] == bv.shape[1]
+                        };
+                    if !ok {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!(
+                                "RaggedGroupedGemm TGMM shape mismatch A={:?} dY={:?} E={e} dB={:?} transpose_b={transpose_b}",
+                                av.shape, bv.shape, ov.shape
+                            ),
+                        });
+                    }
+                } else {
+                    let (k_dim, n_dim) = if *transpose_b { (2usize, 1usize) } else { (1usize, 2usize) };
+                    let ok = av.shape.len() == 2
+                        && bv.shape.len() == 3
+                        && bv.shape[0] == e
+                        && bv.shape[k_dim] == av.shape[1]
+                        && ov.shape == [av.shape[0], bv.shape[n_dim]];
+                    if !ok {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!(
+                                "RaggedGroupedGemm GMM shape mismatch A={:?} B={:?} E={e} C={:?} transpose_b={transpose_b}",
+                                av.shape, bv.shape, ov.shape
+                            ),
+                        });
+                    }
+                }
+                if let Some(h) = epilogue_hook
+                    && h.trim().is_empty()
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RaggedGroupedGemm epilogue_hook cannot be empty".into(),
                     });
                 }
             }
@@ -2682,7 +3374,7 @@ pub fn validate_tiled_program_with_access_plan(
 // All single-role builders use the same validation and grid conventions. Synchronization
 // for implicit shared-memory hazards belongs to the backend. No named mbarrier is needed.
 #[allow(clippy::too_many_arguments)]
-fn tiled_program(
+pub(crate) fn tiled_program(
     name: impl Into<String>,
     kernel: (KernelFamily, LaunchVariant),
     grid: [u32; 3],
@@ -2706,10 +3398,10 @@ fn tiled_program(
 }
 
 #[derive(Default)]
-struct TileViews(Vec<TensorView>);
+pub(crate) struct TileViews(pub(crate) Vec<TensorView>);
 
 impl TileViews {
-    fn add(
+    pub(crate) fn add(
         &mut self,
         dtype: ScalarDType,
         shape: Vec<u64>,
@@ -2784,7 +3476,13 @@ fn push_decay(
 ) {
     attachments.insert(
         ops.len(),
-        TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view, scale_bits, mode, base2: false }),
+        TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
+            g_view,
+            starts_view: None,
+            scale_bits,
+            mode,
+            base2: false,
+        }),
     );
     ops.push(ScheduleOp::Reduce { src, dst, axis: 1, role: 0 });
 }

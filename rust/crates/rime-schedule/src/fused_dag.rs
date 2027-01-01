@@ -2285,7 +2285,7 @@ fn build_recurrence_gemm_program(
     let mut atts = BTreeMap::new();
     let q_for_inter = if let Some(qgs) = qg_s {
         if gated || query_tape {
-            atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, scale_bits: one_bits, mode: ChunkDecayMode::RowForward, base2: true }));
+            atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowForward, base2: true }));
             ops.push(ScheduleOp::Reduce { src: q_s, dst: qgs, axis: 1, role: 0 });
             if let Some(qgg) = qg_g {
                 if prod_dt == io_dt {
@@ -2307,7 +2307,7 @@ fn build_recurrence_gemm_program(
     let qk_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: q_s, rhs: k_s, acc: s_raw_s, m: chunk_size, n: chunk_size, k: head_dim, cta_group: 1, role: 0 });
     atts.insert(qk_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
-    atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, scale_bits: one_bits, mode: ChunkDecayMode::CausalIntra, base2: true }));
+    atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::CausalIntra, base2: true }));
     ops.push(ScheduleOp::Reduce { src: s_raw_s, dst: s_dec_s, axis: 1, role: 0 });
     if let Some(sg) = scores_g {
         ops.push(ScheduleOp::AsyncCopy { src: s_dec_s, dst: sg, ring: None, slot: 0, bytes: scores_dt.byte_size_of(c64 * c64), role: 0, multicast_mask: 0 });
