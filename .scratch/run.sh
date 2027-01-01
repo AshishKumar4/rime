@@ -2,6 +2,8 @@
 set -euo pipefail
 mkdir -p .scratch/out
 
+cargo clean --manifest-path rust/Cargo.toml -p rime-ptx || true
+
 echo "=== 1. rime-xla targeted tests ==="
 timeout -k 10 300 cargo test --manifest-path rust/Cargo.toml -p rime-xla --lib -- \
   rewrite_graph_admitted_skips_declined_composites_without_refusal \
