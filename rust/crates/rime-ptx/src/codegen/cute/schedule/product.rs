@@ -8,7 +8,7 @@ use super::{
     TileOpAttachment, TmemPlan, TmemSlice, ViewStorage, emit_cluster_barrier,
     emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_init, emit_mbar_try_wait_spin,
     emit_proxy_fence, emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d,
-    supports_tmem_ops,
+    supports_tmem_ops, supports_wgmma_ops,
 };
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
@@ -782,7 +782,7 @@ impl Products {
                 && tma_ring_views.contains(&rhs);
             let mut a_needs_atom32b = false;
             let mut b_needs_atom32b = false;
-            let atom = if target == TargetSm::Sm90a
+            let atom = if supports_wgmma_ops(target)
                 && cta_group == 1
                 && !a_is_tmem
                 && (!a_is_reg || !a_mn)

@@ -429,7 +429,13 @@ fn supports_mbarrier_parity(target: TargetSm) -> bool {
 }
 
 fn supports_tmem_ops(target: TargetSm) -> bool {
-    matches!(target, TargetSm::Sm100a | TargetSm::Sm103a)
+    crate::codegen::legalize::NvidiaTargetFacts::for_sm(target)
+        .is_ok_and(|f| f.max_tmem_columns > 0)
+}
+
+fn supports_wgmma_ops(target: TargetSm) -> bool {
+    crate::codegen::legalize::NvidiaTargetFacts::for_sm(target)
+        .is_ok_and(|f| matches!(f.family, crate::codegen::legalize::NvidiaIsaFamily::HopperWgmmaTma))
 }
 
 fn is_col_major_2d(view: &TensorView) -> bool {
@@ -4141,7 +4147,7 @@ fn lower_tiled_schedule_impl(
                 let is_tmem_ring_bar = tmem_rings
                     .values()
                     .any(|tr| tr.full_barrier == barrier || tr.empty_barrier == barrier);
-                let is_hopper_2wg_tma = target == TargetSm::Sm90a
+                let is_hopper_2wg_tma = supports_wgmma_ops(target)
                     && role_of(role).span.threads == 256
                     && role_of(role).span.start.is_multiple_of(128)
                     && tma_ring::ring_for_barrier(schedule, barrier)
@@ -4351,7 +4357,7 @@ fn lower_tiled_schedule_impl(
             )
         });
     let uses_hopper_bwd = attn_spec.is_some()
-        && target == TargetSm::Sm90a
+        && supports_wgmma_ops(target)
         && (uses_128_bwd
             || prog.op_attachments.values().any(|a| {
                 matches!(
@@ -5834,7 +5840,7 @@ fn lower_tiled_schedule_impl(
                     matches!(o, ScheduleOp::BarrierArrive { barrier: b, .. } if b == barrier)
                         && prog.op_sub_wg(oi).is_some()
                 });
-                let is_hopper_2wg_empty = target == TargetSm::Sm90a
+                let is_hopper_2wg_empty = supports_wgmma_ops(target)
                     && !bar_has_sub_wg_arrive
                     && tma_ring::ring_for_barrier(schedule, *barrier).is_some_and(|(rid, _, is_full)| {
                         !is_full
@@ -6164,7 +6170,7 @@ fn lower_tiled_schedule_impl(
                 if tmem.columns != 0 && supports_tmem_ops(target) {
                     body.push("tcgen05.fence::before_thread_sync;".into());
                 }
-                let is_hopper_2wg_empty = target == TargetSm::Sm90a
+                let is_hopper_2wg_empty = supports_wgmma_ops(target)
                     && op_sub_wg.is_none()
                     && span.threads == 256
                     && span.start.is_multiple_of(128)

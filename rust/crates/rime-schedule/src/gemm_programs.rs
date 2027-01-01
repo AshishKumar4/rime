@@ -240,6 +240,133 @@ fn single_ring_ws_scaffold(
 type SchedParts = (Vec<RoleSpec>, Vec<TensorView>, Vec<BarrierSpec>, Vec<RingSpec>, Vec<ScheduleOp>);
 type ProgParts = (GridRemap, Vec<ViewTileMap>, BTreeMap<usize, TileOpAttachment>, BTreeMap<u32, u32>);
 
+fn wgmma_or_tmem_acc_space(
+    use_tmem: bool,
+    dtype: ScalarDType,
+    tile_m: u32,
+    tile_n: u32,
+    consumer_threads: u32,
+    allow_wgmma: bool,
+) -> (MemorySpace, bool) {
+    let use_wgmma_reg = !use_tmem
+        && allow_wgmma
+        && matches!(dtype, ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2)
+        && tile_m >= 64
+        && tile_m.is_multiple_of(64)
+        && tile_n >= 8
+        && tile_n <= 256
+        && tile_n.is_multiple_of(8)
+        && (tile_m / 64) <= consumer_threads / 128;
+    let space = if use_tmem {
+        MemorySpace::Tmem
+    } else if use_wgmma_reg {
+        MemorySpace::Reg
+    } else {
+        MemorySpace::Smem
+    };
+    (space, use_wgmma_reg)
+}
+
+fn push_unpipelined_k_scan_loop(
+    ops: &mut Vec<ScheduleOp>,
+    op_attachments: &mut BTreeMap<usize, TileOpAttachment>,
+    stage_space: MemorySpace,
+    k_tiles: u64,
+    (a_bytes, b_bytes): (u64, u64),
+    mnk: [u32; 3],
+    (transpose_lhs, transpose_rhs, predicate_copies): (bool, bool, bool),
+) {
+    ops.push(ScheduleOp::GenericStore { dst: 5, space: stage_space, role: 0 });
+    if stage_space == MemorySpace::Smem {
+        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+    }
+    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
+    let a_cp = ops.len();
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    let b_cp = ops.len();
+    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
+    if predicate_copies {
+        op_attachments.insert(a_cp, TileOpAttachment::PredicatedOob);
+        op_attachments.insert(b_cp, TileOpAttachment::PredicatedOob);
+    }
+    let prod_idx = ops.len();
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: mnk[0], n: mnk[1], k: mnk[2], cta_group: 1, role: 0 });
+    if transpose_lhs || transpose_rhs {
+        op_attachments.insert(prod_idx, TileOpAttachment::Product { transpose_lhs, transpose_rhs });
+    }
+    ops.push(ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
+}
+
+fn dense_b_layout(
+    n: u64,
+    k: u64,
+    local_n: u64,
+    tn64: u64,
+    tk64: u64,
+    k_depth: u32,
+    b_kn: bool,
+    cta_group: u8,
+) -> (Vec<u64>, Vec<u64>, [&'static str; 2], Vec<TileDimMap>) {
+    let mut b_n_maps = vec![TileDimMap {
+        axis: usize::from(b_kn),
+        source: TileIndexSource::Grid(GridAxis::Y),
+        step: tn64,
+    }];
+    if cta_group == 2 {
+        b_n_maps.push(TileDimMap {
+            axis: usize::from(b_kn),
+            source: TileIndexSource::GridMod { axis: GridAxis::X, modulus: 2 },
+            step: local_n,
+        });
+    }
+    let (b_gshape, b_tshape, b_names, mut b_maps) = if b_kn {
+        (
+            vec![k, n],
+            vec![tk64, local_n],
+            ["k", "n"],
+            vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(k_depth), step: tk64 }],
+        )
+    } else {
+        (
+            vec![n, k],
+            vec![local_n, tk64],
+            ["n", "k"],
+            vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 }],
+        )
+    };
+    b_maps.extend(b_n_maps);
+    (b_gshape, b_tshape, b_names, b_maps)
+}
+
+fn dense_tile_maps(
+    dims: [u64; 3],
+    (step_m, tn64, tk64): (u64, u64, u64),
+    k_depth: u32,
+    (b_gshape, b_maps): (Vec<u64>, Vec<TileDimMap>),
+) -> Vec<ViewTileMap> {
+    let [m, n, k] = dims;
+    vec![
+        ViewTileMap {
+            view_id: 0,
+            global_shape: vec![m, k],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: step_m },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
+            ],
+        },
+        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
+        ViewTileMap {
+            view_id: 2,
+            global_shape: vec![m, n],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: step_m },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+            ],
+        },
+    ]
+}
+
 fn finish_gemm_program(
     name: String,
     dims: [[u32; 3]; 3],
@@ -462,17 +589,17 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
 
     let a_bytes = cfg.dtype.byte_size_of(t64 * tk64);
     let c_bytes = ScalarDType::F32.byte_size_of(t64 * t64);
-    let mut ops = vec![ScheduleOp::GenericStore { dst: 5, space: cfg.stage_space, role: 0 }];
-    if cfg.stage_space == MemorySpace::Smem {
-        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    }
-    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
-    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    let prod_idx = ops.len();
-    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: cfg.tile, n: cfg.tile, k: cfg.tile_k, cta_group: 1, role: 0 });
-    ops.push(ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 });
-    ops.push(ScheduleOp::LoopEnd { role: 0 });
+    let mut ops = Vec::new();
+    let mut op_attachments = BTreeMap::new();
+    push_unpipelined_k_scan_loop(
+        &mut ops,
+        &mut op_attachments,
+        cfg.stage_space,
+        k_tiles,
+        (a_bytes, a_bytes),
+        [cfg.tile, cfg.tile, cfg.tile_k],
+        (cfg.a_km, !cfg.a_km, false),
+    );
     let drain_idx = ops.len();
     if cfg.out_dtype == ScalarDType::F32 && !cfg.accumulate {
         ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 0, multicast_mask: 0 });
@@ -483,15 +610,6 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
         }
         ops.push(ScheduleOp::elementwise(ew_inputs, 2, 0));
     }
-
-    let mut op_attachments = BTreeMap::new();
-    op_attachments.insert(
-        prod_idx,
-        TileOpAttachment::Product {
-            transpose_lhs: cfg.a_km,
-            transpose_rhs: !cfg.a_km,
-        },
-    );
     op_attachments.insert(
         drain_idx,
         TileOpAttachment::Drain(DrainMode::SymmetricMirror {
@@ -567,22 +685,7 @@ pub fn build_tiled_syrk_pipelined_program(
         MemorySpace::Smem,
         SwizzleMode::B128,
     );
-    let use_wgmma_reg = !cfg.use_tmem
-        && matches!(
-            cfg.dtype,
-            ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2
-        )
-        && cfg.tile >= 64
-        && cfg.tile <= 256
-        && cfg.tile.is_multiple_of(64)
-        && (cfg.tile / 64) <= cfg.consumer_threads / 128;
-    let acc_space = if cfg.use_tmem {
-        MemorySpace::Tmem
-    } else if use_wgmma_reg {
-        MemorySpace::Reg
-    } else {
-        MemorySpace::Smem
-    };
+    let (acc_space, _) = wgmma_or_tmem_acc_space(cfg.use_tmem, cfg.dtype, cfg.tile, cfg.tile, cfg.consumer_threads, true);
     views.push(TensorView::row_major(5, ScalarDType::F32, vec![t64, t64], &["m", "n"], acc_space, false));
     let acc_in = if cfg.accumulate {
         views[2].aliased_input = Some(6);
@@ -1267,33 +1370,17 @@ pub fn build_tiled_batched_gemm_program(
     let a_bytes = cfg.dtype.byte_size_of(tm64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
     let c_bytes = ScalarDType::F32.byte_size_of(tm64 * tn64);
-    let mut ops = vec![ScheduleOp::GenericStore { dst: 5, space: cfg.stage_space, role: 0 }];
-    if cfg.stage_space == MemorySpace::Smem {
-        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    }
-    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
-    let a_cp_idx = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    let b_cp_idx = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
-    let prod_idx = ops.len();
-    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: cfg.tile_m, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 0 });
-    ops.push(ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 });
-    ops.push(ScheduleOp::LoopEnd { role: 0 });
+    let mut ops = Vec::new();
     let mut op_attachments = BTreeMap::new();
-    if splits > 1 {
-        op_attachments.insert(a_cp_idx, TileOpAttachment::PredicatedOob);
-        op_attachments.insert(b_cp_idx, TileOpAttachment::PredicatedOob);
-    }
-    if cfg.a_km || !cfg.b_kn {
-        op_attachments.insert(
-            prod_idx,
-            TileOpAttachment::Product {
-                transpose_lhs: cfg.a_km,
-                transpose_rhs: !cfg.b_kn,
-            },
-        );
-    }
+    push_unpipelined_k_scan_loop(
+        &mut ops,
+        &mut op_attachments,
+        cfg.stage_space,
+        k_tiles,
+        (a_bytes, b_bytes),
+        [cfg.tile_m, cfg.tile_n, cfg.tile_k],
+        (cfg.a_km, !cfg.b_kn, splits > 1),
+    );
     if let Some(canon) = cfg.epilogue_hook {
         let mut ew_in = vec![5];
         ew_in.extend(side_ids);
@@ -1384,25 +1471,9 @@ pub fn build_tiled_batched_gemm_pipelined_program(
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let tmem_cols = cfg.tile_n.next_power_of_two().clamp(32, 512);
     let out_bytes = cfg.out_dtype.byte_size_of(tm64 * tn64);
-    let use_wgmma_reg = !cfg.use_tmem
-        && cfg.epilogue_hook.is_none()
-        && matches!(
-            cfg.dtype,
-            ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2
-        )
-        && cfg.tile_m >= 64
-        && cfg.tile_m.is_multiple_of(64)
-        && cfg.tile_n >= 8
-        && cfg.tile_n <= 256
-        && cfg.tile_n.is_multiple_of(8)
-        && (cfg.tile_m / 64) <= cfg.consumer_threads / 128;
-    let acc_space = if cfg.use_tmem {
-        MemorySpace::Tmem
-    } else if use_wgmma_reg {
-        MemorySpace::Reg
-    } else {
-        MemorySpace::Smem
-    };
+    let (acc_space, use_wgmma_reg) = wgmma_or_tmem_acc_space(
+        cfg.use_tmem, cfg.dtype, cfg.tile_m, cfg.tile_n, cfg.consumer_threads, cfg.epilogue_hook.is_none(),
+    );
     let acc_id = views.len() as u32;
     views.push(TensorView::row_major(acc_id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], acc_space, false));
     let side_ids = append_batched_hook_sides(&mut views, &mut tile_maps, &cfg.hook_sides, &c_mappings, (tm64, tn64));
@@ -1552,34 +1623,8 @@ pub fn build_tiled_blackwell_dense_gemm_program(
 
     let mut a_smem = TensorView::row_major(3, cfg.dtype, vec![local_m, tk64], &["m", "k"], MemorySpace::Smem, false);
     a_smem.swizzle = best_tma_swizzle(cfg.dtype.byte_size_of(tk64));
-    let mut b_n_maps = vec![TileDimMap {
-        axis: usize::from(cfg.b_kn),
-        source: TileIndexSource::Grid(GridAxis::Y),
-        step: tn64,
-    }];
-    if cfg.cta_group == 2 {
-        b_n_maps.push(TileDimMap {
-            axis: usize::from(cfg.b_kn),
-            source: TileIndexSource::GridMod { axis: GridAxis::X, modulus: 2 },
-            step: local_n,
-        });
-    }
-    let (b_gshape, b_tshape, b_names, mut b_maps) = if cfg.b_kn {
-        (
-            vec![cfg.k, cfg.n],
-            vec![tk64, local_n],
-            ["k", "n"],
-            vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(k_depth), step: tk64 }],
-        )
-    } else {
-        (
-            vec![cfg.n, cfg.k],
-            vec![local_n, tk64],
-            ["n", "k"],
-            vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 }],
-        )
-    };
-    b_maps.extend(b_n_maps);
+    let (b_gshape, b_tshape, b_names, b_maps) =
+        dense_b_layout(cfg.n, cfg.k, local_n, tn64, tk64, k_depth, cfg.b_kn, cfg.cta_group);
     let mut b_smem = TensorView::row_major(4, cfg.dtype, b_tshape.clone(), &b_names, MemorySpace::Smem, false);
     b_smem.swizzle = best_tma_swizzle(cfg.dtype.byte_size_of(b_tshape[1]));
 
@@ -1591,25 +1636,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         b_smem,
         TensorView::row_major(5, ScalarDType::F32, vec![local_m, tn64], &["m", "n"], MemorySpace::Tmem, false),
     ];
-    let tile_maps = vec![
-        ViewTileMap {
-            view_id: 0,
-            global_shape: vec![cfg.m, cfg.k],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: local_m },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
-            ],
-        },
-        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
-        ViewTileMap {
-            view_id: 2,
-            global_shape: vec![cfg.m, cfg.n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: local_m },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        },
-    ];
+    let tile_maps = dense_tile_maps([cfg.m, cfg.n, cfg.k], (local_m, tn64, tk64), k_depth, (b_gshape, b_maps));
 
     let mut barriers = vec![
         BarrierSpec { id: 0, scope: full_scope, expected_arrivals: 1, track_tx_bytes: true },
@@ -1778,46 +1805,8 @@ fn hopper_grid_and_maps(
     let pers_workers = persistent_workers.filter(|&w| w > 0 && u64::from(w) < total_units);
     let k_depth = u32::from(pers_workers.is_some());
     let k_tiles = k.div_ceil(tk64);
-    let (b_gshape, b_tshape, b_names, b_maps) = if b_kn {
-        (
-            vec![k, n],
-            vec![tk64, tn64],
-            ["k", "n"],
-            vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Loop(k_depth), step: tk64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        )
-    } else {
-        (
-            vec![n, k],
-            vec![tn64, tk64],
-            ["n", "k"],
-            vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
-            ],
-        )
-    };
-    let tile_maps = vec![
-        ViewTileMap {
-            view_id: 0,
-            global_shape: vec![m, k],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
-            ],
-        },
-        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
-        ViewTileMap {
-            view_id: 2,
-            global_shape: vec![m, n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        },
-    ];
+    let (b_gshape, b_tshape, b_names, b_maps) = dense_b_layout(n, k, tn64, tn64, tk64, k_depth, b_kn, 1);
+    let tile_maps = dense_tile_maps(dims, (128, tn64, tk64), k_depth, (b_gshape, b_maps));
     let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
         ([workers * cluster_x, 1, 1], GridRemap::Identity)
     } else {
@@ -2187,27 +2176,7 @@ pub fn build_tiled_mma_sync_dense_gemm_program(
     let gx = ceil_u32(cfg.m, tm64, 0, "MmaSyncDenseGemm M")?;
     let gy = ceil_u32(cfg.n, tn64, 1, "MmaSyncDenseGemm N")?;
     let k_tiles = cfg.k.div_ceil(tk64);
-    let (b_gshape, b_tshape, b_names, b_maps) = if cfg.b_kn {
-        (
-            vec![cfg.k, cfg.n],
-            vec![tk64, tn64],
-            ["k", "n"],
-            vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        )
-    } else {
-        (
-            vec![cfg.n, cfg.k],
-            vec![tn64, tk64],
-            ["n", "k"],
-            vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
-            ],
-        )
-    };
+    let (b_gshape, b_tshape, b_names, b_maps) = dense_b_layout(cfg.n, cfg.k, tn64, tn64, tk64, 0, cfg.b_kn, 1);
     let a_bytes = cfg.dtype.byte_size_of(tm64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
     let c_bytes = ScalarDType::F32.byte_size_of(tm64 * tn64);
@@ -2221,40 +2190,18 @@ pub fn build_tiled_mma_sync_dense_gemm_program(
         TensorView::row_major(6, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false),
         TensorView::row_major(7, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false),
     ];
-    let tile_maps = vec![
-        ViewTileMap {
-            view_id: 0,
-            global_shape: vec![cfg.m, cfg.k],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
-            ],
-        },
-        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
-        ViewTileMap {
-            view_id: 2,
-            global_shape: vec![cfg.m, cfg.n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        },
-    ];
-    let mut ops = vec![
-        ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 0 },
-        ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 },
-        ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 },
-        ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
-        ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 },
-    ];
+    let tile_maps = dense_tile_maps([cfg.m, cfg.n, cfg.k], (tm64, tn64, tk64), 0, (b_gshape, b_maps));
+    let mut ops = Vec::new();
     let mut op_attachments = BTreeMap::new();
-    let prod_idx = ops.len();
-    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: cfg.tile_m, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 0 });
-    if !cfg.b_kn {
-        op_attachments.insert(prod_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
-    }
-    ops.push(ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 });
-    ops.push(ScheduleOp::LoopEnd { role: 0 });
+    push_unpipelined_k_scan_loop(
+        &mut ops,
+        &mut op_attachments,
+        MemorySpace::Smem,
+        k_tiles,
+        (a_bytes, b_bytes),
+        [cfg.tile_m, cfg.tile_n, cfg.tile_k],
+        (false, !cfg.b_kn, false),
+    );
     if cfg.out_dtype == ScalarDType::F32 {
         ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 0, multicast_mask: 0 });
     } else {

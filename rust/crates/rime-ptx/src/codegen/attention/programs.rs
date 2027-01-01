@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use rime_schedule::ir::{
-    LaunchVariant, RoleId, RoleKind, ScalarDType, Scope, SwizzleMode,
+    BarrierId, BufferId, LaunchVariant, RingId, RoleId, RoleKind, ScalarDType, Scope, SwizzleMode,
 };
 use rime_schedule::physical_layout::{SmemRegion, SmemSlabMember, TmemColumnLayout, TmemSlicePlacement};
 use rime_schedule::tile_graph::{AttentionCopyKind, AttentionStatsKind, LoopDomain, LoopWalkOrder};
@@ -24,21 +24,94 @@ use crate::codegen::ir::align_up;
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 
 const fn contig(base: u32, cols: u32) -> TmemSlicePlacement {
-    TmemSlicePlacement {
-        alloc_id: 0,
-        physical_base: base,
-        logical_columns: cols,
-        layout: TmemColumnLayout::Contiguous,
-    }
+    TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: TmemColumnLayout::Contiguous }
 }
 
 const fn gapped_128(base: u32) -> TmemSlicePlacement {
-    TmemSlicePlacement {
-        alloc_id: 0,
-        physical_base: base,
-        logical_columns: 64,
-        layout: GAPPED_HALF_K_128,
+    TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: 64, layout: GAPPED_HALF_K_128 }
+}
+
+fn emit_tma_ring_load(
+    b: &mut TiledScheduleBuilder,
+    ring: RingId,
+    bar: BarrierId,
+    role: RoleId,
+    scope: Scope,
+    total_bytes: u64,
+    transfers: &[(BufferId, BufferId, u64)],
+    depth: Option<u8>,
+) {
+    if let Some(d) = depth {
+        b.ring_acquire_cycled(ring, true, role, d);
+        b.bar_arrive_cycled(bar, role, scope, total_bytes, d);
+    } else {
+        b.ring_acquire(ring, true, role);
+        b.bar_arrive(bar, role, scope, total_bytes);
     }
+    for &(src, dst, bytes) in transfers {
+        b.tma_transfer_load(src, dst, ring, bytes, role, depth);
+    }
+    if let Some(d) = depth {
+        b.ring_release_cycled(ring, true, role, d);
+    } else {
+        b.ring_release(ring, true, role);
+    }
+}
+
+fn emit_tma_ring_load_phase(
+    b: &mut TiledScheduleBuilder,
+    ring: RingId,
+    bar: BarrierId,
+    role: RoleId,
+    scope: Scope,
+    phase: u8,
+    (src, dst, bytes): (BufferId, BufferId, u64),
+) {
+    b.ring_acquire_phase(ring, phase, true, role);
+    b.bar_arrive(bar, role, scope, bytes);
+    b.tma_transfer_load(src, dst, ring, bytes, role, None);
+    b.ring_release(ring, true, role);
+}
+
+fn emit_stats_ring_stage(
+    b: &mut TiledScheduleBuilder,
+    ring: RingId,
+    bar: BarrierId,
+    role: RoleId,
+    copies: &[(BufferId, BufferId, u64, AttentionStatsKind)],
+) {
+    b.ring_acquire_cycled(ring, true, role, 0);
+    b.bar_arrive_cycled(bar, role, Scope::Cta, 0, 0);
+    for &(src, dst, bytes, kind) in copies {
+        b.attention_copy_ring(src, dst, ring, bytes, role, AttentionCopyKind::GmemStatsToSmem { kind });
+    }
+    b.ring_release_cycled(ring, true, role, 0);
+}
+
+fn emit_held_kv_consume(
+    b: &mut TiledScheduleBuilder,
+    ring: RingId,
+    bar: BarrierId,
+    role: RoleId,
+    scope: Scope,
+) {
+    b.bar_wait(bar, role, scope);
+    b.ring_acquire(ring, false, role);
+}
+
+fn bind_views(
+    entries: &[(BufferId, &str, bool, AttentionViewCoordRole)],
+    opt: Option<(BufferId, &str, bool, AttentionViewCoordRole)>,
+) -> BTreeMap<BufferId, BoundGmemView> {
+    let mut map = BTreeMap::new();
+    for &(vid, name, is_tma, role) in entries.iter().chain(opt.iter()) {
+        map.insert(vid, BoundGmemView { param_name: name.into(), is_tma, coord_role: Some(role) });
+    }
+    map
+}
+
+fn slab_members(entries: &[(SmemRegion, u64, u64)]) -> Vec<SmemSlabMember> {
+    entries.iter().map(|&(region, byte_offset, extent)| SmemSlabMember { region, byte_offset, extent }).collect()
 }
 
 /// Plans an executable [`PlannedTiledSchedule`] lowered directly through
@@ -91,12 +164,6 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         (0u64, dq_half_bytes)
     } else {
         (ds_bytes, ds_bytes + dq_half_bytes)
-    };
-    let (walk_order, _, _) = kf_loop_mode(spec);
-    let dom_walk = match walk_order {
-        bwd::TileWalkOrder::Forward => LoopWalkOrder::Forward,
-        bwd::TileWalkOrder::CyclicFull => LoopWalkOrder::CyclicFull,
-        bwd::TileWalkOrder::ReverseCausal => LoopWalkOrder::ReverseCausal,
     };
     let aux_bytes = u64::from(
         crate::codegen::cute::schedule::attention::ops::AttentionAuxSmem::required_bytes(spec, 512),
@@ -195,54 +262,31 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     b.tmem_alloc(r_comp, 512);
 
     // 2. Stationary K & V TMA loads held across all Q tiles.
-    b.ring_acquire(r_k_held, true, r_ld);
-    b.bar_arrive(b_k_full, r_ld, Scope::Cta, tile_bytes);
-    b.tma_transfer_load(k_g, k_s, r_k_held, tile_bytes, r_ld, None);
-    b.ring_release(r_k_held, true, r_ld);
-    b.ring_acquire(r_v_held, true, r_ld);
-    b.bar_arrive(b_v_full, r_ld, Scope::Cta, tile_bytes);
-    b.tma_transfer_load(v_g, v_s, r_v_held, tile_bytes, r_ld, None);
-    b.ring_release(r_v_held, true, r_ld);
-
-    b.bar_wait(b_k_full, r_mma, Scope::Cta);
-    b.ring_acquire(r_k_held, false, r_mma);
-    b.bar_wait(b_v_full, r_mma, Scope::Cta);
-    b.ring_acquire(r_v_held, false, r_mma);
+    emit_tma_ring_load(&mut b, r_k_held, b_k_full, r_ld, Scope::Cta, tile_bytes, &[(k_g, k_s, tile_bytes)], None);
+    emit_tma_ring_load(&mut b, r_v_held, b_v_full, r_ld, Scope::Cta, tile_bytes, &[(v_g, v_s, tile_bytes)], None);
+    emit_held_kv_consume(&mut b, r_k_held, b_k_full, r_mma, Scope::Cta);
+    emit_held_kv_consume(&mut b, r_v_held, b_v_full, r_mma, Scope::Cta);
 
     // 3. Dynamic Q-tile loop: 2-stage Q + 1-stage dO + 2-stage LSE + 1-stage D + 5 MMAs + TMA dQ ReduceAdd.
     b.loop_start_domain(
         r_comp,
         2,
         LoopDomain {
-            walk_order: dom_walk,
+            walk_order: dom_walk_order(spec),
             tile_step: 128,
             runtime_bounded: true,
             sparse_bits: false,
             ping_pong_wgs: false,
         },
     );
-    // Warp 12 (TMA Load): 2-stage Q + 1-stage dO
-    b.ring_acquire_cycled(r_q, true, r_ld, 0);
-    b.bar_arrive_cycled(b_q_full, r_ld, Scope::Cta, tile_bytes, 0);
-    b.tma_transfer_load(q_g, q_s, r_q, tile_bytes, r_ld, Some(0));
-    b.ring_release_cycled(r_q, true, r_ld, 0);
-    b.ring_acquire_cycled(r_do, true, r_ld, 0);
-    b.bar_arrive_cycled(b_do_full, r_ld, Scope::Cta, tile_bytes, 0);
-    b.tma_transfer_load(do_g, do_s, r_do, tile_bytes, r_ld, Some(0));
-    b.ring_release_cycled(r_do, true, r_ld, 0);
-
-    // Warp 15 (Stats Stager): 2-stage LSE(+tail) + 1-stage D
-    b.ring_acquire_cycled(r_lse, true, r_st, 0);
-    b.bar_arrive_cycled(b_lse_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(lse_g, lse_s, r_lse, 512, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Lse });
+    emit_tma_ring_load(&mut b, r_q, b_q_full, r_ld, Scope::Cta, tile_bytes, &[(q_g, q_s, tile_bytes)], Some(0));
+    emit_tma_ring_load(&mut b, r_do, b_do_full, r_ld, Scope::Cta, tile_bytes, &[(do_g, do_s, tile_bytes)], Some(0));
+    let mut lse_copies = vec![(lse_g, lse_s, 512, AttentionStatsKind::Lse)];
     if let (Some(lt_g), Some(lt_s)) = (lse_tail_g, lse_tail_s) {
-        b.attention_copy_ring(lt_g, lt_s, r_lse, 512, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::LseTail });
+        lse_copies.push((lt_g, lt_s, 512, AttentionStatsKind::LseTail));
     }
-    b.ring_release_cycled(r_lse, true, r_st, 0);
-    b.ring_acquire_cycled(r_d, true, r_st, 0);
-    b.bar_arrive_cycled(b_d_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(d_row_g, d_s, r_d, 512, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Delta });
-    b.ring_release_cycled(r_d, true, r_st, 0);
+    emit_stats_ring_stage(&mut b, r_lse, b_lse_full, r_st, &lse_copies);
+    emit_stats_ring_stage(&mut b, r_d, b_d_full, r_st, &[(d_row_g, d_s, 512, AttentionStatsKind::Delta)]);
 
     // Warp 13 (MMA Issuer): S^T -> dP^T -> dV -> dK -> dQ
     b.bar_wait_cycled(b_q_full, r_mma, Scope::Cta, 0);
@@ -347,36 +391,36 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     b.attention_copy(t_dv, dv_g, 128 * d * 4, r_comp, AttentionCopyKind::TmemToGmemDkv { is_v: true }, Some(contig(256, head_cols)));
     b.tmem_dealloc(r_comp, 512);
 
-    let mut view_bindings = BTreeMap::new();
-    view_bindings.insert(k_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(v_g, BoundGmemView { param_name: "tmap_v".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(q_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(do_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(dq_p0_g, BoundGmemView { param_name: "tmap_dq".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: None }) });
-    view_bindings.insert(dq_p1_g, BoundGmemView { param_name: "tmap_dq".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::DqPanel { row_offset: 64, col_offset: None }) });
-    view_bindings.insert(dk_g, BoundGmemView { param_name: "ptr_dk".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dv_g, BoundGmemView { param_name: "ptr_dv".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(lse_g, BoundGmemView { param_name: "ptr_lse".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    view_bindings.insert(d_row_g, BoundGmemView { param_name: "ptr_d_row".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    if let Some(lt_g) = lse_tail_g {
-        view_bindings.insert(lt_g, BoundGmemView { param_name: "ptr_lse_tail".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    }
-
+    let view_bindings = bind_views(
+        &[
+            (k_g, "tmap_k", true, AttentionViewCoordRole::KeyValueTile),
+            (v_g, "tmap_v", true, AttentionViewCoordRole::KeyValueTile),
+            (q_g, "tmap_q", true, AttentionViewCoordRole::QueryTile),
+            (do_g, "tmap_do", true, AttentionViewCoordRole::QueryTile),
+            (dq_p0_g, "tmap_dq", true, AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: None }),
+            (dq_p1_g, "tmap_dq", true, AttentionViewCoordRole::DqPanel { row_offset: 64, col_offset: None }),
+            (dk_g, "ptr_dk", false, AttentionViewCoordRole::KeyValueTile),
+            (dv_g, "ptr_dv", false, AttentionViewCoordRole::KeyValueTile),
+            (lse_g, "ptr_lse", false, AttentionViewCoordRole::QueryStats),
+            (d_row_g, "ptr_d_row", false, AttentionViewCoordRole::QueryStats),
+        ],
+        lse_tail_g.map(|g| (g, "ptr_lse_tail", false, AttentionViewCoordRole::QueryStats)),
+    );
     let overlay_off = 5 * tile_bytes;
     b.finish_tiled_schedule(
         ("bwd_128x128_layout", spec.target_sm, Some(1)),
         Some(aux_s),
         view_bindings,
         [Some(q_s), Some(k_s), Some(v_s), Some(do_s), Some(dq_p0_s)],
-        vec![
-            SmemSlabMember { region: SmemRegion::Ring(r_k_held), byte_offset: 0, extent: tile_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_v_held), byte_offset: tile_bytes, extent: tile_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_q), byte_offset: 2 * tile_bytes, extent: 2 * tile_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_do), byte_offset: 4 * tile_bytes, extent: tile_bytes },
-            SmemSlabMember { region: SmemRegion::View(ds_s), byte_offset: overlay_off, extent: ds_bytes },
-            SmemSlabMember { region: SmemRegion::View(dq_p0_s), byte_offset: overlay_off + dq_p0_rel, extent: dq_half_bytes },
-            SmemSlabMember { region: SmemRegion::View(dq_p1_s), byte_offset: overlay_off + dq_p1_rel, extent: dq_half_bytes },
-        ],
+        slab_members(&[
+            (SmemRegion::Ring(r_k_held), 0, tile_bytes),
+            (SmemRegion::Ring(r_v_held), tile_bytes, tile_bytes),
+            (SmemRegion::Ring(r_q), 2 * tile_bytes, 2 * tile_bytes),
+            (SmemRegion::Ring(r_do), 4 * tile_bytes, tile_bytes),
+            (SmemRegion::View(ds_s), overlay_off, ds_bytes),
+            (SmemRegion::View(dq_p0_s), overlay_off + dq_p0_rel, dq_half_bytes),
+            (SmemRegion::View(dq_p1_s), overlay_off + dq_p1_rel, dq_half_bytes),
+        ]),
     )
 }
 
@@ -463,25 +507,17 @@ pub(crate) fn build_blackwell_ws_dq_tiled(
     b.tmem_alloc(r_wg0, tmem_columns);
 
     // 2. Stationary Q & dO TMA loads -> WG0 stages dO into TMEM and frees the SMEM overlay.
-    b.ring_acquire(r_q_held, true, r_ld);
-    b.bar_arrive(b_q_held_full, r_ld, Scope::Cta, q_bytes);
-    b.tma_transfer_load(q_g, q_s, r_q_held, q_bytes, r_ld, None);
-    b.ring_release(r_q_held, true, r_ld);
-    b.ring_acquire(r_do_held, true, r_ld);
-    b.bar_arrive(b_do_held_full, r_ld, Scope::Cta, q_bytes);
-    b.tma_transfer_load(do_g, do_s, r_do_held, q_bytes, r_ld, None);
-    b.ring_release(r_do_held, true, r_ld);
+    emit_tma_ring_load(&mut b, r_q_held, b_q_held_full, r_ld, Scope::Cta, q_bytes, &[(q_g, q_s, q_bytes)], None);
+    emit_tma_ring_load(&mut b, r_do_held, b_do_held_full, r_ld, Scope::Cta, q_bytes, &[(do_g, do_s, q_bytes)], None);
 
-    b.bar_wait(b_do_held_full, r_wg0, Scope::Cta);
-    b.ring_acquire(r_do_held, false, r_wg0);
+    emit_held_kv_consume(&mut b, r_do_held, b_do_held_full, r_wg0, Scope::Cta);
     b.attention_copy(do_s, t_do, q_bytes, r_wg0, AttentionCopyKind::SmemB128ToTmem, Some(contig(head_cols, head_cols / 2)));
     b.ring_release(r_do_held, false, r_wg0);
     b.bar_arrive(b_do_held_empty, r_wg0, Scope::Cta, 0);
     b.bar_arrive(b_do_tmem_ready, r_wg0, Scope::Cta, 0);
     b.bar_wait(b_do_held_empty, r_ld, Scope::Cta);
 
-    b.bar_wait(b_q_held_full, r_mma, Scope::Cta);
-    b.ring_acquire(r_q_held, false, r_mma);
+    emit_held_kv_consume(&mut b, r_q_held, b_q_held_full, r_mma, Scope::Cta);
     b.bar_wait(b_do_tmem_ready, r_mma, Scope::Cta);
 
     // 3. Dynamic KV loop (3K + 2V TMA rings, S/dP/dQ tcgen05 products, TMEM SoftmaxBwdDsOnly).
@@ -496,14 +532,8 @@ pub(crate) fn build_blackwell_ws_dq_tiled(
             ping_pong_wgs: false,
         },
     );
-    b.ring_acquire_cycled(r_k, true, r_ld, 0);
-    b.bar_arrive_cycled(b_k_full, r_ld, Scope::Cta, k_bytes, 0);
-    b.tma_transfer_load(k_g, k_s, r_k, k_bytes, r_ld, Some(0));
-    b.ring_release_cycled(r_k, true, r_ld, 0);
-    b.ring_acquire_cycled(r_v, true, r_ld, 0);
-    b.bar_arrive_cycled(b_v_full, r_ld, Scope::Cta, k_bytes, 0);
-    b.tma_transfer_load(v_g, v_s, r_v, k_bytes, r_ld, Some(0));
-    b.ring_release_cycled(r_v, true, r_ld, 0);
+    emit_tma_ring_load(&mut b, r_k, b_k_full, r_ld, Scope::Cta, k_bytes, &[(k_g, k_s, k_bytes)], Some(0));
+    emit_tma_ring_load(&mut b, r_v, b_v_full, r_ld, Scope::Cta, k_bytes, &[(v_g, v_s, k_bytes)], Some(0));
 
     b.bar_wait_cycled(b_k_full, r_mma, Scope::Cta, 0);
     b.ring_acquire_cycled(r_k, false, r_mma, 0);
@@ -538,18 +568,18 @@ pub(crate) fn build_blackwell_ws_dq_tiled(
     b.tmem_dealloc(r_wg0, tmem_columns);
     b.attention_copy(dq_ep_s, dq_g, dq_ep_bytes, r_wg0, AttentionCopyKind::SmemXorToGmem, None);
 
-    let mut view_bindings = BTreeMap::new();
-    view_bindings.insert(q_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(do_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(k_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(v_g, BoundGmemView { param_name: "tmap_v".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dq_g, BoundGmemView { param_name: "ptr_dq".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(lse_g, BoundGmemView { param_name: "ptr_lse".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    view_bindings.insert(d_row_g, BoundGmemView { param_name: "ptr_d_row".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    if let Some(lt_g) = lse_tail_g {
-        view_bindings.insert(lt_g, BoundGmemView { param_name: "ptr_lse_tail".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    }
-
+    let view_bindings = bind_views(
+        &[
+            (q_g, "tmap_q", true, AttentionViewCoordRole::QueryTile),
+            (do_g, "tmap_do", true, AttentionViewCoordRole::QueryTile),
+            (k_g, "tmap_k", true, AttentionViewCoordRole::KeyValueTile),
+            (v_g, "tmap_v", true, AttentionViewCoordRole::KeyValueTile),
+            (dq_g, "ptr_dq", false, AttentionViewCoordRole::QueryTile),
+            (lse_g, "ptr_lse", false, AttentionViewCoordRole::QueryStats),
+            (d_row_g, "ptr_d_row", false, AttentionViewCoordRole::QueryStats),
+        ],
+        lse_tail_g.map(|g| (g, "ptr_lse_tail", false, AttentionViewCoordRole::QueryStats)),
+    );
     let overlay_off = q_bytes;
     let v_slots_off = overlay_off + 3 * k_bytes;
     b.finish_tiled_schedule(
@@ -557,13 +587,13 @@ pub(crate) fn build_blackwell_ws_dq_tiled(
         Some(aux_s),
         view_bindings,
         [Some(q_s), Some(k_s), Some(v_s), Some(do_s), None],
-        vec![
-            SmemSlabMember { region: SmemRegion::Ring(r_q_held), byte_offset: 0, extent: q_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_do_held), byte_offset: overlay_off, extent: q_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_k), byte_offset: overlay_off, extent: 3 * k_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_v), byte_offset: v_slots_off, extent: 2 * k_bytes },
-            SmemSlabMember { region: SmemRegion::View(dq_ep_s), byte_offset: overlay_off, extent: dq_ep_bytes },
-        ],
+        slab_members(&[
+            (SmemRegion::Ring(r_q_held), 0, q_bytes),
+            (SmemRegion::Ring(r_do_held), overlay_off, q_bytes),
+            (SmemRegion::Ring(r_k), overlay_off, 3 * k_bytes),
+            (SmemRegion::Ring(r_v), v_slots_off, 2 * k_bytes),
+            (SmemRegion::View(dq_ep_s), overlay_off, dq_ep_bytes),
+        ]),
     )
 }
 
@@ -717,14 +747,21 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(
     b.tmem_alloc(r_comp, 512);
 
     // 2. Stationary K_s, K_dq, V paired TMA loads held across all 128Q tiles.
-    b.ring_acquire(r_kv_held, true, r_ld_row);
-    b.bar_arrive(b_kv_full, r_ld_row, Scope::Cluster, kv_total_bytes);
-    b.tma_transfer_load(k_g, k_s, r_kv_held, u64::from(sz.k_s_bytes), r_ld_row, None);
-    b.tma_transfer_load(k_dq_g, k_dq_s, r_kv_held, u64::from(sz.k_dq_bytes), r_ld_row, None);
-    b.tma_transfer_load(v_g, v_s, r_kv_held, u64::from(sz.v_bytes), r_ld_row, None);
-    b.ring_release(r_kv_held, true, r_ld_row);
-    b.bar_wait(b_kv_full, r_mma, Scope::Cluster);
-    b.ring_acquire(r_kv_held, false, r_mma);
+    emit_tma_ring_load(
+        &mut b,
+        r_kv_held,
+        b_kv_full,
+        r_ld_row,
+        Scope::Cluster,
+        kv_total_bytes,
+        &[
+            (k_g, k_s, u64::from(sz.k_s_bytes)),
+            (k_dq_g, k_dq_s, u64::from(sz.k_dq_bytes)),
+            (v_g, v_s, u64::from(sz.v_bytes)),
+        ],
+        None,
+    );
+    emit_held_kv_consume(&mut b, r_kv_held, b_kv_full, r_mma, Scope::Cluster);
 
     // 3. Dynamic 128Q-tile loop (Turn 0 = q+0, Turn 1 = q+64, 5 paired MMAs + WG1 dQ drain).
     b.loop_start_domain(
@@ -738,44 +775,37 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(
             ping_pong_wgs: false,
         },
     );
-    // Warp 8: Turn 0 & Turn 1 Q_row/dO_row paired TMA loads.
-    b.ring_acquire_cycled(r_qr0, true, r_ld_row, 0);
-    b.bar_arrive_cycled(b_qr0_full, r_ld_row, Scope::Cluster, u64::from(sz.row_stage_bytes), 0);
-    b.tma_transfer_load(q_row0_g, q_row0_s, r_qr0, u64::from(sz.q_row_bytes), r_ld_row, Some(0));
-    b.tma_transfer_load(do_row0_g, do_row0_s, r_qr0, u64::from(sz.do_row_bytes), r_ld_row, Some(0));
-    b.ring_release_cycled(r_qr0, true, r_ld_row, 0);
-    b.ring_acquire_cycled(r_qr1, true, r_ld_row, 0);
-    b.bar_arrive_cycled(b_qr1_full, r_ld_row, Scope::Cluster, u64::from(sz.row_stage_bytes), 0);
-    b.tma_transfer_load(q_row1_g, q_row1_s, r_qr1, u64::from(sz.q_row_bytes), r_ld_row, Some(0));
-    b.tma_transfer_load(do_row1_g, do_row1_s, r_qr1, u64::from(sz.do_row_bytes), r_ld_row, Some(0));
-    b.ring_release_cycled(r_qr1, true, r_ld_row, 0);
-
-    // Warp 11: Turn 0 & Turn 1 64-row stats staging.
-    b.ring_acquire_cycled(r_st0, true, r_st, 0);
-    b.bar_arrive_cycled(b_st0_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(stats_g, st0_s, r_st0, stats_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Paired64 { q_row_offset: 0 } });
-    b.ring_release_cycled(r_st0, true, r_st, 0);
-    b.ring_acquire_cycled(r_st1, true, r_st, 0);
-    b.bar_arrive_cycled(b_st1_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(stats_g, st1_s, r_st1, stats_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Paired64 { q_row_offset: 64 } });
-    b.ring_release_cycled(r_st1, true, r_st, 0);
+    for (r_qr, b_qr_f, q_rg, q_rs, do_rg, do_rs) in [
+        (r_qr0, b_qr0_full, q_row0_g, q_row0_s, do_row0_g, do_row0_s),
+        (r_qr1, b_qr1_full, q_row1_g, q_row1_s, do_row1_g, do_row1_s),
+    ] {
+        emit_tma_ring_load(
+            &mut b,
+            r_qr,
+            b_qr_f,
+            r_ld_row,
+            Scope::Cluster,
+            u64::from(sz.row_stage_bytes),
+            &[(q_rg, q_rs, u64::from(sz.q_row_bytes)), (do_rg, do_rs, u64::from(sz.do_row_bytes))],
+            Some(0),
+        );
+    }
+    emit_stats_ring_stage(&mut b, r_st0, b_st0_full, r_st, &[(stats_g, st0_s, stats_bytes, AttentionStatsKind::Paired64 { q_row_offset: 0 })]);
+    emit_stats_ring_stage(&mut b, r_st1, b_st1_full, r_st, &[(stats_g, st1_s, stats_bytes, AttentionStatsKind::Paired64 { q_row_offset: 64 })]);
 
     // Warp 9: Turn 0 S^T/dP^T -> immediately lookahead Turn 1 S^T/dP^T before waiting Turn 0 P!
-    b.bar_wait_cycled(b_qr0_full, r_mma, Scope::Cluster, 0);
-    b.ring_acquire_cycled(r_qr0, false, r_mma, 0);
-    b.tmem_product((k_s, q_row0_s, t_s0), (64, 64, head_cols), r_mma, (None, contig(s0_off, 32)), (false, true, false, true));
-    b.tmem_product((v_s, do_row0_s, t_dp0), (64, 64, value_cols), r_mma, (None, contig(s0_off + 32, 32)), (false, true, false, true));
-    b.ring_release_cycled(r_qr0, false, r_mma, 0);
-    b.tcgen_commit(b_qr0_empty, r_mma, Scope::Cluster, 0);
-    b.tcgen_commit(b_s0_full, r_mma, Scope::Cluster, 0);
-
-    b.bar_wait_cycled(b_qr1_full, r_mma, Scope::Cluster, 0);
-    b.ring_acquire_cycled(r_qr1, false, r_mma, 0);
-    b.tmem_product((k_s, q_row1_s, t_s1), (64, 64, head_cols), r_mma, (None, contig(s1_off, 32)), (false, true, false, true));
-    b.tmem_product((v_s, do_row1_s, t_dp1), (64, 64, value_cols), r_mma, (None, contig(s1_off + 32, 32)), (false, true, false, true));
-    b.ring_release_cycled(r_qr1, false, r_mma, 0);
-    b.tcgen_commit(b_qr1_empty, r_mma, Scope::Cluster, 0);
-    b.tcgen_commit(b_s1_full, r_mma, Scope::Cluster, 0);
+    for (r_qr, b_qr_f, b_qr_e, b_sf, q_rs, do_rs, t_s, t_dp, s_off) in [
+        (r_qr0, b_qr0_full, b_qr0_empty, b_s0_full, q_row0_s, do_row0_s, t_s0, t_dp0, s0_off),
+        (r_qr1, b_qr1_full, b_qr1_empty, b_s1_full, q_row1_s, do_row1_s, t_s1, t_dp1, s1_off),
+    ] {
+        b.bar_wait_cycled(b_qr_f, r_mma, Scope::Cluster, 0);
+        b.ring_acquire_cycled(r_qr, false, r_mma, 0);
+        b.tmem_product((k_s, q_rs, t_s), (64, 64, head_cols), r_mma, (None, contig(s_off, 32)), (false, true, false, true));
+        b.tmem_product((v_s, do_rs, t_dp), (64, 64, value_cols), r_mma, (None, contig(s_off + 32, 32)), (false, true, false, true));
+        b.ring_release_cycled(r_qr, false, r_mma, 0);
+        b.tcgen_commit(b_qr_e, r_mma, Scope::Cluster, 0);
+        b.tcgen_commit(b_sf, r_mma, Scope::Cluster, 0);
+    }
 
     // WG0 Turn 0: S0/dP0 -> P0, dS0, peer ds_dq -> restricted cluster arrival on b_p0_full.
     b.bar_wait_cycled(b_st0_full, r_comp, Scope::Cta, 0);
@@ -786,131 +816,83 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(
     b.ring_release_cycled(r_st0, false, r_comp, 0);
     b.bar_arrive_cycled(b_st0_empty, r_comp, Scope::Cta, 0, 0);
 
+    let emit_pair_dkv_turn = |b: &mut TiledScheduleBuilder,
+                              (b_pf, b_pe): (BarrierId, BarrierId),
+                              (p_ts, ds_ts): (BufferId, BufferId),
+                              (r_doc, b_doc_f, b_dv_d, do_cs): (RingId, BarrierId, BarrierId, BufferId),
+                              (r_qc, b_qc_f, b_dk_d, q_cs): (RingId, BarrierId, BarrierId, BufferId),
+                              phase: Option<u8>| {
+        b.bar_wait(b_pf, r_mma, Scope::Cluster);
+        if let Some(ph) = phase {
+            b.bar_wait_phase(b_doc_f, r_mma, Scope::Cluster, ph);
+            b.ring_acquire_phase(r_doc, ph, false, r_mma);
+            b.tmem_product((p_ts, do_cs, t_dv), (64, value_cols, 64), r_mma, (None, contig(dv_off, sz.half_dv)), (false, false, true, true));
+            b.ring_release(r_doc, false, r_mma);
+            b.tcgen_commit(b_dv_d, r_mma, Scope::Cluster, 0);
+            b.bar_wait_phase(b_qc_f, r_mma, Scope::Cluster, ph);
+            b.ring_acquire_phase(r_qc, ph, false, r_mma);
+            b.tmem_product((ds_ts, q_cs, t_dk), (64, head_cols, 64), r_mma, (None, contig(0, sz.half_d)), (false, false, true, true));
+            b.ring_release(r_qc, false, r_mma);
+        } else {
+            b.bar_wait_cycled(b_doc_f, r_mma, Scope::Cluster, 0);
+            b.ring_acquire_cycled(r_doc, false, r_mma, 0);
+            b.tmem_product((p_ts, do_cs, t_dv), (64, value_cols, 64), r_mma, (None, contig(dv_off, sz.half_dv)), (false, false, true, true));
+            b.ring_release_cycled(r_doc, false, r_mma, 0);
+            b.tcgen_commit(b_dv_d, r_mma, Scope::Cluster, 0);
+            b.bar_wait_cycled(b_qc_f, r_mma, Scope::Cluster, 0);
+            b.ring_acquire_cycled(r_qc, false, r_mma, 0);
+            b.tmem_product((ds_ts, q_cs, t_dk), (64, head_cols, 64), r_mma, (None, contig(0, sz.half_d)), (false, false, true, true));
+            b.ring_release_cycled(r_qc, false, r_mma, 0);
+        }
+        b.tcgen_commit(b_dk_d, r_mma, Scope::Cluster, 0);
+        b.tcgen_commit(b_pe, r_mma, Scope::Cluster, 0);
+    };
+    let emit_turn1_comp = |b: &mut TiledScheduleBuilder, wait_p0_overlay: bool| {
+        b.bar_wait_cycled(b_st1_full, r_comp, Scope::Cta, 0);
+        b.ring_acquire_cycled(r_st1, false, r_comp, 0);
+        b.bar_wait(b_s1_full, r_comp, Scope::Cluster);
+        if wait_p0_overlay {
+            b.bar_wait(b_p0_empty, r_comp, Scope::Cluster);
+            b.proxy_fence(r_comp);
+        }
+        b.reduce_bwd_joint_smem((t_s1, t_dp1, p_t1_s, ds_t1_s), (st1_s, Some(ds_dq_s)), 1, r_comp);
+        b.proxy_fence_scope(r_comp, Scope::Cluster);
+        b.bar_arrive(b_p1_full, r_comp, Scope::Cluster, 0);
+        b.ring_release_cycled(r_st1, false, r_comp, 0);
+        b.bar_arrive_cycled(b_st1_empty, r_comp, Scope::Cta, 0, 0);
+    };
+
     if let (Some((q_col1_s, do_col1_s)), Some((r_doc1, r_qc1, b_doc1_f, b_dv1_d, b_qc1_f, b_dk1_d))) =
         (col1_views, col1_rings)
     {
-        // col_stages == 2 (`D = 128`): independent Turn 0 & Turn 1 Q_col/dO_col rings + disjoint P/dS slabs.
-        b.ring_acquire_cycled(r_doc0, true, r_ld_col, 0);
-        b.bar_arrive_cycled(b_doc0_full, r_ld_col, Scope::Cluster, u64::from(sz.do_col_bytes), 0);
-        b.tma_transfer_load(do_col0_g, do_col0_s, r_doc0, u64::from(sz.do_col_bytes), r_ld_col, Some(0));
-        b.ring_release_cycled(r_doc0, true, r_ld_col, 0);
-        b.ring_acquire_cycled(r_qc0, true, r_ld_col, 0);
-        b.bar_arrive_cycled(b_qc0_full, r_ld_col, Scope::Cluster, u64::from(sz.q_col_bytes), 0);
-        b.tma_transfer_load(q_col0_g, q_col0_s, r_qc0, u64::from(sz.q_col_bytes), r_ld_col, Some(0));
-        b.ring_release_cycled(r_qc0, true, r_ld_col, 0);
-
-        b.ring_acquire_cycled(r_doc1, true, r_ld_col, 0);
-        b.bar_arrive_cycled(b_doc1_f, r_ld_col, Scope::Cluster, u64::from(sz.do_col_bytes), 0);
-        b.tma_transfer_load(do_col1_g, do_col1_s, r_doc1, u64::from(sz.do_col_bytes), r_ld_col, Some(0));
-        b.ring_release_cycled(r_doc1, true, r_ld_col, 0);
-        b.ring_acquire_cycled(r_qc1, true, r_ld_col, 0);
-        b.bar_arrive_cycled(b_qc1_f, r_ld_col, Scope::Cluster, u64::from(sz.q_col_bytes), 0);
-        b.tma_transfer_load(q_col1_g, q_col1_s, r_qc1, u64::from(sz.q_col_bytes), r_ld_col, Some(0));
-        b.ring_release_cycled(r_qc1, true, r_ld_col, 0);
-
-        // Warp 9 Turn 0 dV0/dK0 (runs in parallel with WG0 Turn 1!).
-        b.bar_wait(b_p0_full, r_mma, Scope::Cluster);
-        b.bar_wait_cycled(b_doc0_full, r_mma, Scope::Cluster, 0);
-        b.ring_acquire_cycled(r_doc0, false, r_mma, 0);
-        b.tmem_product((p_t0_s, do_col0_s, t_dv), (64, value_cols, 64), r_mma, (None, contig(dv_off, sz.half_dv)), (false, false, true, true));
-        b.ring_release_cycled(r_doc0, false, r_mma, 0);
-        b.tcgen_commit(b_dv0_done, r_mma, Scope::Cluster, 0);
-        b.bar_wait_cycled(b_qc0_full, r_mma, Scope::Cluster, 0);
-        b.ring_acquire_cycled(r_qc0, false, r_mma, 0);
-        b.tmem_product((ds_t0_s, q_col0_s, t_dk), (64, head_cols, 64), r_mma, (None, contig(0, sz.half_d)), (false, false, true, true));
-        b.ring_release_cycled(r_qc0, false, r_mma, 0);
-        b.tcgen_commit(b_dk0_done, r_mma, Scope::Cluster, 0);
-        b.tcgen_commit(b_p0_empty, r_mma, Scope::Cluster, 0);
-
-        // WG0 Turn 1: S1/dP1 -> P1, dS1, peer ds_dq -> cluster proxy fence -> b_p1_full.
-        b.bar_wait_cycled(b_st1_full, r_comp, Scope::Cta, 0);
-        b.ring_acquire_cycled(r_st1, false, r_comp, 0);
-        b.bar_wait(b_s1_full, r_comp, Scope::Cluster);
-        b.reduce_bwd_joint_smem((t_s1, t_dp1, p_t1_s, ds_t1_s), (st1_s, Some(ds_dq_s)), 1, r_comp);
-        b.proxy_fence_scope(r_comp, Scope::Cluster);
-        b.bar_arrive(b_p1_full, r_comp, Scope::Cluster, 0);
-        b.ring_release_cycled(r_st1, false, r_comp, 0);
-        b.bar_arrive_cycled(b_st1_empty, r_comp, Scope::Cta, 0, 0);
-
-        // Warp 9 Turn 1 dV1/dK1.
-        b.bar_wait(b_p1_full, r_mma, Scope::Cluster);
-        b.bar_wait_cycled(b_doc1_f, r_mma, Scope::Cluster, 0);
-        b.ring_acquire_cycled(r_doc1, false, r_mma, 0);
-        b.tmem_product((p_t1_s, do_col1_s, t_dv), (64, value_cols, 64), r_mma, (None, contig(dv_off, sz.half_dv)), (false, false, true, true));
-        b.ring_release_cycled(r_doc1, false, r_mma, 0);
-        b.tcgen_commit(b_dv1_d, r_mma, Scope::Cluster, 0);
-        b.bar_wait_cycled(b_qc1_f, r_mma, Scope::Cluster, 0);
-        b.ring_acquire_cycled(r_qc1, false, r_mma, 0);
-        b.tmem_product((ds_t1_s, q_col1_s, t_dk), (64, head_cols, 64), r_mma, (None, contig(0, sz.half_d)), (false, false, true, true));
-        b.ring_release_cycled(r_qc1, false, r_mma, 0);
-        b.tcgen_commit(b_dk1_d, r_mma, Scope::Cluster, 0);
-        b.tcgen_commit(b_p1_empty, r_mma, Scope::Cluster, 0);
+        for (r_doc, b_df, d_g, d_s, r_qc, b_qf, q_g, q_s) in [
+            (r_doc0, b_doc0_full, do_col0_g, do_col0_s, r_qc0, b_qc0_full, q_col0_g, q_col0_s),
+            (r_doc1, b_doc1_f, do_col1_g, do_col1_s, r_qc1, b_qc1_f, q_col1_g, q_col1_s),
+        ] {
+            emit_tma_ring_load(&mut b, r_doc, b_df, r_ld_col, Scope::Cluster, u64::from(sz.do_col_bytes), &[(d_g, d_s, u64::from(sz.do_col_bytes))], Some(0));
+            emit_tma_ring_load(&mut b, r_qc, b_qf, r_ld_col, Scope::Cluster, u64::from(sz.q_col_bytes), &[(q_g, q_s, u64::from(sz.q_col_bytes))], Some(0));
+        }
+        emit_pair_dkv_turn(&mut b, (b_p0_full, b_p0_empty), (p_t0_s, ds_t0_s), (r_doc0, b_doc0_full, b_dv0_done, do_col0_s), (r_qc0, b_qc0_full, b_dk0_done, q_col0_s), None);
+        emit_turn1_comp(&mut b, false);
+        emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc1, b_doc1_f, b_dv1_d, do_col1_s), (r_qc1, b_qc1_f, b_dk1_d, q_col1_s), None);
 
         b.bar_wait_reuse(b_p0_empty, r_comp, Scope::Cluster, 0, p_t0_s);
         b.bar_wait_reuse(b_p1_empty, r_comp, Scope::Cluster, 0, p_t1_s);
-        b.bar_wait_cycled(b_dv0_done, r_ld_col, Scope::Cluster, 0);
-        b.bar_wait_cycled(b_dk0_done, r_ld_col, Scope::Cluster, 0);
-        b.bar_wait_cycled(b_dv1_d, r_ld_col, Scope::Cluster, 0);
-        b.bar_wait_cycled(b_dk1_d, r_ld_col, Scope::Cluster, 0);
+        for bar in [b_dv0_done, b_dk0_done, b_dv1_d, b_dk1_d] {
+            b.bar_wait_cycled(bar, r_ld_col, Scope::Cluster, 0);
+        }
     } else {
-        // col_stages == 1 (`D = 256`): 1-stage `r_doc0`/`r_qc0` (phase 0 Turn 0, phase 1 Turn 1) +
-        // overlaid 16 KiB `p_t`/`ds_t` slab formally verified by `physical_layout.rs`.
-        b.ring_acquire_phase(r_doc0, 0, true, r_ld_col);
-        b.bar_arrive(b_doc0_full, r_ld_col, Scope::Cluster, u64::from(sz.do_col_bytes));
-        b.tma_transfer_load(do_col0_g, do_col0_s, r_doc0, u64::from(sz.do_col_bytes), r_ld_col, None);
-        b.ring_release(r_doc0, true, r_ld_col);
-        b.ring_acquire_phase(r_qc0, 0, true, r_ld_col);
-        b.bar_arrive(b_qc0_full, r_ld_col, Scope::Cluster, u64::from(sz.q_col_bytes));
-        b.tma_transfer_load(q_col0_g, q_col0_s, r_qc0, u64::from(sz.q_col_bytes), r_ld_col, None);
-        b.ring_release(r_qc0, true, r_ld_col);
-
-        b.bar_wait(b_p0_full, r_mma, Scope::Cluster);
-        b.bar_wait_phase(b_doc0_full, r_mma, Scope::Cluster, 0);
-        b.ring_acquire_phase(r_doc0, 0, false, r_mma);
-        b.tmem_product((p_t0_s, do_col0_s, t_dv), (64, value_cols, 64), r_mma, (None, contig(dv_off, sz.half_dv)), (false, false, true, true));
-        b.ring_release(r_doc0, false, r_mma);
-        b.tcgen_commit(b_dv0_done, r_mma, Scope::Cluster, 0);
-        b.bar_wait_phase(b_qc0_full, r_mma, Scope::Cluster, 0);
-        b.ring_acquire_phase(r_qc0, 0, false, r_mma);
-        b.tmem_product((ds_t0_s, q_col0_s, t_dk), (64, head_cols, 64), r_mma, (None, contig(0, sz.half_d)), (false, false, true, true));
-        b.ring_release(r_qc0, false, r_mma);
-        b.tcgen_commit(b_dk0_done, r_mma, Scope::Cluster, 0);
-        b.tcgen_commit(b_p0_empty, r_mma, Scope::Cluster, 0);
+        emit_tma_ring_load_phase(&mut b, r_doc0, b_doc0_full, r_ld_col, Scope::Cluster, 0, (do_col0_g, do_col0_s, u64::from(sz.do_col_bytes)));
+        emit_tma_ring_load_phase(&mut b, r_qc0, b_qc0_full, r_ld_col, Scope::Cluster, 0, (q_col0_g, q_col0_s, u64::from(sz.q_col_bytes)));
+        emit_pair_dkv_turn(&mut b, (b_p0_full, b_p0_empty), (p_t0_s, ds_t0_s), (r_doc0, b_doc0_full, b_dv0_done, do_col0_s), (r_qc0, b_qc0_full, b_dk0_done, q_col0_s), Some(0));
 
         b.bar_wait_phase(b_dv0_done, r_ld_col, Scope::Cluster, 0);
-        b.ring_acquire_phase(r_doc0, 1, true, r_ld_col);
-        b.bar_arrive(b_doc0_full, r_ld_col, Scope::Cluster, u64::from(sz.do_col_bytes));
-        b.tma_transfer_load(do_col1_g, do_col0_s, r_doc0, u64::from(sz.do_col_bytes), r_ld_col, None);
-        b.ring_release(r_doc0, true, r_ld_col);
+        emit_tma_ring_load_phase(&mut b, r_doc0, b_doc0_full, r_ld_col, Scope::Cluster, 1, (do_col1_g, do_col0_s, u64::from(sz.do_col_bytes)));
         b.bar_wait_phase(b_dk0_done, r_ld_col, Scope::Cluster, 0);
-        b.ring_acquire_phase(r_qc0, 1, true, r_ld_col);
-        b.bar_arrive(b_qc0_full, r_ld_col, Scope::Cluster, u64::from(sz.q_col_bytes));
-        b.tma_transfer_load(q_col1_g, q_col0_s, r_qc0, u64::from(sz.q_col_bytes), r_ld_col, None);
-        b.ring_release(r_qc0, true, r_ld_col);
+        emit_tma_ring_load_phase(&mut b, r_qc0, b_qc0_full, r_ld_col, Scope::Cluster, 1, (q_col1_g, q_col0_s, u64::from(sz.q_col_bytes)));
 
-        b.bar_wait_cycled(b_st1_full, r_comp, Scope::Cta, 0);
-        b.ring_acquire_cycled(r_st1, false, r_comp, 0);
-        b.bar_wait(b_s1_full, r_comp, Scope::Cluster);
-        b.bar_wait(b_p0_empty, r_comp, Scope::Cluster);
-        b.proxy_fence(r_comp);
-        b.reduce_bwd_joint_smem((t_s1, t_dp1, p_t1_s, ds_t1_s), (st1_s, Some(ds_dq_s)), 1, r_comp);
-        b.proxy_fence_scope(r_comp, Scope::Cluster);
-        b.bar_arrive(b_p1_full, r_comp, Scope::Cluster, 0);
-        b.ring_release_cycled(r_st1, false, r_comp, 0);
-        b.bar_arrive_cycled(b_st1_empty, r_comp, Scope::Cta, 0, 0);
-
-        b.bar_wait(b_p1_full, r_mma, Scope::Cluster);
-        b.bar_wait_phase(b_doc0_full, r_mma, Scope::Cluster, 1);
-        b.ring_acquire_phase(r_doc0, 1, false, r_mma);
-        b.tmem_product((p_t1_s, do_col0_s, t_dv), (64, value_cols, 64), r_mma, (None, contig(dv_off, sz.half_dv)), (false, false, true, true));
-        b.ring_release(r_doc0, false, r_mma);
-        b.tcgen_commit(b_dv0_done, r_mma, Scope::Cluster, 0);
-        b.bar_wait_phase(b_qc0_full, r_mma, Scope::Cluster, 1);
-        b.ring_acquire_phase(r_qc0, 1, false, r_mma);
-        b.tmem_product((ds_t1_s, q_col0_s, t_dk), (64, head_cols, 64), r_mma, (None, contig(0, sz.half_d)), (false, false, true, true));
-        b.ring_release(r_qc0, false, r_mma);
-        b.tcgen_commit(b_dk0_done, r_mma, Scope::Cluster, 0);
-        b.tcgen_commit(b_p1_empty, r_mma, Scope::Cluster, 0);
+        emit_turn1_comp(&mut b, true);
+        emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc0, b_doc0_full, b_dv0_done, do_col0_s), (r_qc0, b_qc0_full, b_dk0_done, q_col0_s), Some(1));
 
         b.bar_wait_reuse(b_p1_empty, r_comp, Scope::Cluster, 0, p_t0_s);
         b.bar_wait_phase(b_dv0_done, r_ld_col, Scope::Cluster, 1);
@@ -942,59 +924,56 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(
     b.cluster_peer_release(r_comp);
     b.tmem_dealloc(r_comp, 512);
 
-    let mut view_bindings = BTreeMap::new();
-    view_bindings.insert(k_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairKeyLocal) });
-    view_bindings.insert(k_dq_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairKeyDqCol) });
-    view_bindings.insert(v_g, BoundGmemView { param_name: "tmap_v".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairKeyLocal) });
-    view_bindings.insert(q_row0_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryRow { row_offset: 0 }) });
-    view_bindings.insert(do_row0_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryRow { row_offset: 0 }) });
-    view_bindings.insert(q_row1_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryRow { row_offset: 64 }) });
-    view_bindings.insert(do_row1_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryRow { row_offset: 64 }) });
-    view_bindings.insert(q_col0_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryCol { row_offset: 0 }) });
-    view_bindings.insert(do_col0_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryCol { row_offset: 0 }) });
-    view_bindings.insert(q_col1_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryCol { row_offset: 64 }) });
-    view_bindings.insert(do_col1_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryCol { row_offset: 64 }) });
-    view_bindings.insert(dk_g, BoundGmemView { param_name: "ptr_dk".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dv_g, BoundGmemView { param_name: "ptr_dv".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dq_g, BoundGmemView { param_name: "ptr_dq".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(stats_g, BoundGmemView { param_name: "ptr_lse".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
+    let view_bindings = bind_views(
+        &[
+            (k_g, "tmap_k", true, AttentionViewCoordRole::PairKeyLocal),
+            (k_dq_g, "tmap_k", true, AttentionViewCoordRole::PairKeyDqCol),
+            (v_g, "tmap_v", true, AttentionViewCoordRole::PairKeyLocal),
+            (q_row0_g, "tmap_q", true, AttentionViewCoordRole::PairQueryRow { row_offset: 0 }),
+            (do_row0_g, "tmap_do", true, AttentionViewCoordRole::PairQueryRow { row_offset: 0 }),
+            (q_row1_g, "tmap_q", true, AttentionViewCoordRole::PairQueryRow { row_offset: 64 }),
+            (do_row1_g, "tmap_do", true, AttentionViewCoordRole::PairQueryRow { row_offset: 64 }),
+            (q_col0_g, "tmap_q", true, AttentionViewCoordRole::PairQueryCol { row_offset: 0 }),
+            (do_col0_g, "tmap_do", true, AttentionViewCoordRole::PairQueryCol { row_offset: 0 }),
+            (q_col1_g, "tmap_q", true, AttentionViewCoordRole::PairQueryCol { row_offset: 64 }),
+            (do_col1_g, "tmap_do", true, AttentionViewCoordRole::PairQueryCol { row_offset: 64 }),
+            (dk_g, "ptr_dk", false, AttentionViewCoordRole::KeyValueTile),
+            (dv_g, "ptr_dv", false, AttentionViewCoordRole::KeyValueTile),
+            (dq_g, "ptr_dq", false, AttentionViewCoordRole::QueryTile),
+            (stats_g, "ptr_lse", false, AttentionViewCoordRole::QueryStats),
+        ],
+        None,
+    );
 
     let qr0_off = kv_total_bytes;
     let qr1_off = qr0_off + u64::from(sz.row_stage_bytes);
     let col_off = qr1_off + u64::from(sz.row_stage_bytes);
-    let mut members = vec![
-        SmemSlabMember { region: SmemRegion::Ring(r_kv_held), byte_offset: 0, extent: kv_total_bytes },
-        SmemSlabMember { region: SmemRegion::Ring(r_qr0), byte_offset: qr0_off, extent: u64::from(sz.row_stage_bytes) },
-        SmemSlabMember { region: SmemRegion::Ring(r_qr1), byte_offset: qr1_off, extent: u64::from(sz.row_stage_bytes) },
-        SmemSlabMember { region: SmemRegion::Ring(r_qc0), byte_offset: col_off, extent: u64::from(sz.q_col_bytes) },
-        SmemSlabMember { region: SmemRegion::Ring(r_doc0), byte_offset: col_off + u64::from(sz.q_col_bytes), extent: u64::from(sz.do_col_bytes) },
-    ];
+    let mut members = slab_members(&[
+        (SmemRegion::Ring(r_kv_held), 0, kv_total_bytes),
+        (SmemRegion::Ring(r_qr0), qr0_off, u64::from(sz.row_stage_bytes)),
+        (SmemRegion::Ring(r_qr1), qr1_off, u64::from(sz.row_stage_bytes)),
+        (SmemRegion::Ring(r_qc0), col_off, u64::from(sz.q_col_bytes)),
+        (SmemRegion::Ring(r_doc0), col_off + u64::from(sz.q_col_bytes), u64::from(sz.do_col_bytes)),
+    ]);
     let p_t_off = if let Some((r_doc1, r_qc1, ..)) = col1_rings {
         let c1 = col_off + u64::from(sz.col_stage_bytes);
-        members.push(SmemSlabMember { region: SmemRegion::Ring(r_qc1), byte_offset: c1, extent: u64::from(sz.q_col_bytes) });
-        members.push(SmemSlabMember { region: SmemRegion::Ring(r_doc1), byte_offset: c1 + u64::from(sz.q_col_bytes), extent: u64::from(sz.do_col_bytes) });
+        members.extend(slab_members(&[
+            (SmemRegion::Ring(r_qc1), c1, u64::from(sz.q_col_bytes)),
+            (SmemRegion::Ring(r_doc1), c1 + u64::from(sz.q_col_bytes), u64::from(sz.do_col_bytes)),
+        ]));
         c1 + u64::from(sz.col_stage_bytes)
     } else {
         col_off + u64::from(sz.col_stage_bytes)
     };
-    let ds_dq_off = if sz.col_stages == 2 {
-        members.extend([
-            SmemSlabMember { region: SmemRegion::View(p_t0_s), byte_offset: p_t_off, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(ds_t0_s), byte_offset: p_t_off + 8_192, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(p_t1_s), byte_offset: p_t_off + 16_384, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(ds_t1_s), byte_offset: p_t_off + 24_576, extent: 8_192 },
-        ]);
-        p_t_off + 32_768
-    } else {
-        members.extend([
-            SmemSlabMember { region: SmemRegion::View(p_t0_s), byte_offset: p_t_off, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(ds_t0_s), byte_offset: p_t_off + 8_192, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(p_t1_s), byte_offset: p_t_off, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(ds_t1_s), byte_offset: p_t_off + 8_192, extent: 8_192 },
-        ]);
-        p_t_off + 16_384
-    };
-    members.push(SmemSlabMember { region: SmemRegion::View(ds_dq_s), byte_offset: ds_dq_off, extent: 16_384 });
+    let t1_off = if sz.col_stages == 2 { p_t_off + 16_384 } else { p_t_off };
+    let ds_dq_off = t1_off + 16_384;
+    members.extend(slab_members(&[
+        (SmemRegion::View(p_t0_s), p_t_off, 8_192),
+        (SmemRegion::View(ds_t0_s), p_t_off + 8_192, 8_192),
+        (SmemRegion::View(p_t1_s), t1_off, 8_192),
+        (SmemRegion::View(ds_t1_s), t1_off + 8_192, 8_192),
+        (SmemRegion::View(ds_dq_s), ds_dq_off, 16_384),
+    ]));
 
     b.finish_tiled_schedule(
         ("bwd_pair_64q_layout", spec.target_sm, Some(1)),
@@ -1103,13 +1082,8 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Pla
     // 1. Prologue: barriers + 2-CTA TMEM allocation + stationary K/V TMA loads.
     b.init_all_bars(r_comp);
     b.tmem_alloc(r_comp, tmem_cols);
-    b.ring_acquire(r_kv_held, true, r_ld_row);
-    b.bar_arrive(b_kv_full, r_ld_row, Scope::Cluster, k_bytes + v_bytes);
-    b.tma_transfer_load(k_g, k_s, r_kv_held, k_bytes, r_ld_row, None);
-    b.tma_transfer_load(v_g, v_s, r_kv_held, v_bytes, r_ld_row, None);
-    b.ring_release(r_kv_held, true, r_ld_row);
-    b.bar_wait(b_kv_full, r_mma, Scope::Cluster);
-    b.ring_acquire(r_kv_held, false, r_mma);
+    emit_tma_ring_load(&mut b, r_kv_held, b_kv_full, r_ld_row, Scope::Cluster, k_bytes + v_bytes, &[(k_g, k_s, k_bytes), (v_g, v_s, v_bytes)], None);
+    emit_held_kv_consume(&mut b, r_kv_held, b_kv_full, r_mma, Scope::Cluster);
 
     // 2. Dynamic 64Q ping-pong loop (2-WG alternating turns + 1-tile-ahead score lookahead).
     b.loop_start_domain(
@@ -1123,28 +1097,9 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Pla
             ping_pong_wgs: true,
         },
     );
-    // Warp 8: Q_row/dO_row paired TMA ring (with 32-token coalesced sparse scan when enabled).
-    b.ring_acquire_cycled(r_qr, true, r_ld_row, 0);
-    b.bar_arrive_cycled(b_qr_full, r_ld_row, Scope::Cluster, half_stage_bytes, 0);
-    b.tma_transfer_load(q_row_g, q_row_s, r_qr, q_row_bytes, r_ld_row, Some(0));
-    b.tma_transfer_load(do_row_g, do_row_s, r_qr, do_row_bytes, r_ld_row, Some(0));
-    b.ring_release_cycled(r_qr, true, r_ld_row, 0);
-
-    // Warp 10: independent Q_col/dO_col paired TMA ring for dV/dK.
-    b.ring_acquire_cycled(r_qc, true, r_ld_col, 0);
-    b.bar_arrive_cycled(b_qc_full, r_ld_col, Scope::Cluster, half_stage_bytes, 0);
-    b.tma_transfer_load(q_col_g, q_col_s, r_qc, q_row_bytes, r_ld_col, Some(0));
-    b.tma_transfer_load(do_col_g, do_col_s, r_qc, do_row_bytes, r_ld_col, Some(0));
-    b.ring_release_cycled(r_qc, true, r_ld_col, 0);
-
-    // Warp 11: 64-row stats staging ring.
-    b.ring_acquire_cycled(r_stats, true, r_st, 0);
-    b.bar_arrive_cycled(b_st_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(
-        stats_g, st_s, r_stats, stats_bytes, r_st,
-        AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Paired64 { q_row_offset: 0 } },
-    );
-    b.ring_release_cycled(r_stats, true, r_st, 0);
+    emit_tma_ring_load(&mut b, r_qr, b_qr_full, r_ld_row, Scope::Cluster, half_stage_bytes, &[(q_row_g, q_row_s, q_row_bytes), (do_row_g, do_row_s, do_row_bytes)], Some(0));
+    emit_tma_ring_load(&mut b, r_qc, b_qc_full, r_ld_col, Scope::Cluster, half_stage_bytes, &[(q_col_g, q_col_s, q_row_bytes), (do_col_g, do_col_s, do_row_bytes)], Some(0));
+    emit_stats_ring_stage(&mut b, r_stats, b_st_full, r_st, &[(stats_g, st_s, stats_bytes, AttentionStatsKind::Paired64 { q_row_offset: 0 })]);
 
     // Warp 9 Phase A (software-pipelined 1 tile ahead): S^T/dP^T into alternating turn slots.
     b.bar_wait_cycled(b_qr_full, r_mma, Scope::Cluster, 0);
@@ -1193,16 +1148,20 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Pla
     b.cluster_peer_release(r_comp);
     b.tmem_dealloc(r_comp, tmem_cols);
 
-    let mut view_bindings = BTreeMap::new();
-    view_bindings.insert(k_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairKeyLocal) });
-    view_bindings.insert(v_g, BoundGmemView { param_name: "tmap_v".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairKeyLocal) });
-    view_bindings.insert(q_row_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryRow { row_offset: 0 }) });
-    view_bindings.insert(do_row_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryRow { row_offset: 0 }) });
-    view_bindings.insert(q_col_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryCol { row_offset: 0 }) });
-    view_bindings.insert(do_col_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::PairQueryCol { row_offset: 0 }) });
-    view_bindings.insert(dk_g, BoundGmemView { param_name: "ptr_dk".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dv_g, BoundGmemView { param_name: "ptr_dv".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(stats_g, BoundGmemView { param_name: "ptr_lse".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
+    let view_bindings = bind_views(
+        &[
+            (k_g, "tmap_k", true, AttentionViewCoordRole::PairKeyLocal),
+            (v_g, "tmap_v", true, AttentionViewCoordRole::PairKeyLocal),
+            (q_row_g, "tmap_q", true, AttentionViewCoordRole::PairQueryRow { row_offset: 0 }),
+            (do_row_g, "tmap_do", true, AttentionViewCoordRole::PairQueryRow { row_offset: 0 }),
+            (q_col_g, "tmap_q", true, AttentionViewCoordRole::PairQueryCol { row_offset: 0 }),
+            (do_col_g, "tmap_do", true, AttentionViewCoordRole::PairQueryCol { row_offset: 0 }),
+            (dk_g, "ptr_dk", false, AttentionViewCoordRole::KeyValueTile),
+            (dv_g, "ptr_dv", false, AttentionViewCoordRole::KeyValueTile),
+            (stats_g, "ptr_lse", false, AttentionViewCoordRole::QueryStats),
+        ],
+        None,
+    );
 
     let kv_bytes = k_bytes + v_bytes;
     let p_off = kv_bytes;
@@ -1220,13 +1179,13 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Pla
             (spec.packed_heads <= 1).then_some(do_row_s),
             None,
         ],
-        vec![
-            SmemSlabMember { region: SmemRegion::Ring(r_kv_held), byte_offset: 0, extent: kv_bytes },
-            SmemSlabMember { region: SmemRegion::View(p_t_s), byte_offset: p_off, extent: 8_192 },
-            SmemSlabMember { region: SmemRegion::View(ds_t_s), byte_offset: p_off + 8_192, extent: 24_576 },
-            SmemSlabMember { region: SmemRegion::Ring(r_qr), byte_offset: qr_off, extent: ring_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_qc), byte_offset: qc_off, extent: ring_bytes },
-        ],
+        slab_members(&[
+            (SmemRegion::Ring(r_kv_held), 0, kv_bytes),
+            (SmemRegion::View(p_t_s), p_off, 8_192),
+            (SmemRegion::View(ds_t_s), p_off + 8_192, 24_576),
+            (SmemRegion::Ring(r_qr), qr_off, ring_bytes),
+            (SmemRegion::Ring(r_qc), qc_off, ring_bytes),
+        ]),
     )
 }
 
@@ -1330,13 +1289,8 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(
     b.init_all_bars(r_comp);
 
     // Stationary K + V TMA loads held across the Q loop.
-    b.ring_acquire(r_kv_held, true, r_ld);
-    b.bar_arrive(b_kv_full, r_ld, Scope::Cta, 2 * kv_tile_bytes);
-    b.tma_transfer_load(k_g, k_s, r_kv_held, kv_tile_bytes, r_ld, None);
-    b.tma_transfer_load(v_g, v_s, r_kv_held, kv_tile_bytes, r_ld, None);
-    b.ring_release(r_kv_held, true, r_ld);
-    b.bar_wait(b_kv_full, r_comp, Scope::Cta);
-    b.ring_acquire(r_kv_held, false, r_comp);
+    emit_tma_ring_load(&mut b, r_kv_held, b_kv_full, r_ld, Scope::Cta, 2 * kv_tile_bytes, &[(k_g, k_s, kv_tile_bytes), (v_g, v_s, kv_tile_bytes)], None);
+    emit_held_kv_consume(&mut b, r_kv_held, b_kv_full, r_comp, Scope::Cta);
 
     // Dynamic Q-tile loop.
     b.loop_start_domain(
@@ -1350,22 +1304,15 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(
             ping_pong_wgs: false,
         },
     );
-    // Warp 0 (TMA Load): `eff_stages`-deep Q + dO ring.
-    b.ring_acquire_cycled(r_q, true, r_ld, 0);
-    b.bar_arrive_cycled(b_q_full, r_ld, Scope::Cta, stage_stride, 0);
-    b.tma_transfer_load(q_g, q_s, r_q, q_tile_bytes, r_ld, Some(0));
-    b.tma_transfer_load(do_g, do_s, r_q, q_tile_bytes, r_ld, Some(0));
-    b.ring_release_cycled(r_q, true, r_ld, 0);
-
-    // Warp 2 (Stats Stager): 2-stage LSE / D / optional lse_tail ring.
-    b.ring_acquire_cycled(r_stats, true, r_st, 0);
-    b.bar_arrive_cycled(b_st_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(lse_g, lse_s, r_stats, stats_vec_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Lse });
-    b.attention_copy_ring(d_row_g, d_s, r_stats, stats_vec_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Delta });
+    emit_tma_ring_load(&mut b, r_q, b_q_full, r_ld, Scope::Cta, stage_stride, &[(q_g, q_s, q_tile_bytes), (do_g, do_s, q_tile_bytes)], Some(0));
+    let mut st_copies = vec![
+        (lse_g, lse_s, stats_vec_bytes, AttentionStatsKind::Lse),
+        (d_row_g, d_s, stats_vec_bytes, AttentionStatsKind::Delta),
+    ];
     if let (Some(lt_g), Some(lt_s)) = (lse_tail_g, lse_tail_s) {
-        b.attention_copy_ring(lt_g, lt_s, r_stats, stats_vec_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::LseTail });
+        st_copies.push((lt_g, lt_s, stats_vec_bytes, AttentionStatsKind::LseTail));
     }
-    b.ring_release_cycled(r_stats, true, r_st, 0);
+    emit_stats_ring_stage(&mut b, r_stats, b_st_full, r_st, &st_copies);
 
     // WG1 + WG2 (`r_comp`): S^T -> dP^T -> P^T -> RS dV -> dS^T -> stmatrix dS -> RS dK -> SS dQ.
     b.bar_wait_cycled(b_q_full, r_comp, Scope::Cta, 0);
@@ -1413,20 +1360,20 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(
     b.attention_copy(reg_dk, dk_g, 128 * d * 4, r_comp, AttentionCopyKind::RegToGmemDkv { is_v: false }, None);
     b.attention_copy(reg_dv, dv_g, 128 * d * 4, r_comp, AttentionCopyKind::RegToGmemDkv { is_v: true }, None);
 
-    let mut view_bindings = BTreeMap::new();
-    view_bindings.insert(k_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(v_g, BoundGmemView { param_name: "tmap_v".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(q_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(do_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(dq_g, BoundGmemView { param_name: "tmap_dq".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: None }) });
-    view_bindings.insert(dk_g, BoundGmemView { param_name: "ptr_dk".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dv_g, BoundGmemView { param_name: "ptr_dv".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(lse_g, BoundGmemView { param_name: "ptr_lse".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    view_bindings.insert(d_row_g, BoundGmemView { param_name: "ptr_d_row".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    if let Some(lt_g) = lse_tail_g {
-        view_bindings.insert(lt_g, BoundGmemView { param_name: "ptr_lse_tail".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    }
-
+    let view_bindings = bind_views(
+        &[
+            (k_g, "tmap_k", true, AttentionViewCoordRole::KeyValueTile),
+            (v_g, "tmap_v", true, AttentionViewCoordRole::KeyValueTile),
+            (q_g, "tmap_q", true, AttentionViewCoordRole::QueryTile),
+            (do_g, "tmap_do", true, AttentionViewCoordRole::QueryTile),
+            (dq_g, "tmap_dq", true, AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: None }),
+            (dk_g, "ptr_dk", false, AttentionViewCoordRole::KeyValueTile),
+            (dv_g, "ptr_dv", false, AttentionViewCoordRole::KeyValueTile),
+            (lse_g, "ptr_lse", false, AttentionViewCoordRole::QueryStats),
+            (d_row_g, "ptr_d_row", false, AttentionViewCoordRole::QueryStats),
+        ],
+        lse_tail_g.map(|g| (g, "ptr_lse_tail", false, AttentionViewCoordRole::QueryStats)),
+    );
     let q_off = 2 * kv_tile_bytes;
     let ds_off = q_off + u64::from(eff_stages) * stage_stride;
     let dq_off = ds_off + 2 * ds_bytes;
@@ -1435,12 +1382,12 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(
         Some(aux_s),
         view_bindings,
         [Some(q_s), Some(k_s), Some(v_s), Some(do_s), Some(dq_s)],
-        vec![
-            SmemSlabMember { region: SmemRegion::Ring(r_kv_held), byte_offset: 0, extent: 2 * kv_tile_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_q), byte_offset: q_off, extent: u64::from(eff_stages) * stage_stride },
-            SmemSlabMember { region: SmemRegion::Ring(r_ds), byte_offset: ds_off, extent: 2 * ds_bytes },
-            SmemSlabMember { region: SmemRegion::View(dq_s), byte_offset: dq_off, extent: dq_bytes },
-        ],
+        slab_members(&[
+            (SmemRegion::Ring(r_kv_held), 0, 2 * kv_tile_bytes),
+            (SmemRegion::Ring(r_q), q_off, u64::from(eff_stages) * stage_stride),
+            (SmemRegion::Ring(r_ds), ds_off, 2 * ds_bytes),
+            (SmemRegion::View(dq_s), dq_off, dq_bytes),
+        ]),
     )
 }
 
@@ -1519,13 +1466,8 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.init_all_bars(r_comp);
 
     // Stationary K + V TMA loads.
-    b.ring_acquire(r_kv_held, true, r_ld);
-    b.bar_arrive(b_kv_full, r_ld, Scope::Cta, 2 * kv_bytes);
-    b.tma_transfer_load(k_g, k_s, r_kv_held, kv_bytes, r_ld, None);
-    b.tma_transfer_load(v_g, v_s, r_kv_held, kv_bytes, r_ld, None);
-    b.ring_release(r_kv_held, true, r_ld);
-    b.bar_wait(b_kv_full, r_comp, Scope::Cta);
-    b.ring_acquire(r_kv_held, false, r_comp);
+    emit_tma_ring_load(&mut b, r_kv_held, b_kv_full, r_ld, Scope::Cta, 2 * kv_bytes, &[(k_g, k_s, kv_bytes), (v_g, v_s, kv_bytes)], None);
+    emit_held_kv_consume(&mut b, r_kv_held, b_kv_full, r_comp, Scope::Cta);
 
     // Dynamic Q-tile loop.
     b.loop_start_domain(
@@ -1539,20 +1481,15 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
             ping_pong_wgs: false,
         },
     );
-    b.ring_acquire_cycled(r_q, true, r_ld, 0);
-    b.bar_arrive_cycled(b_q_full, r_ld, Scope::Cta, stage_stride, 0);
-    b.tma_transfer_load(q_g, q_s, r_q, q_tile_bytes, r_ld, Some(0));
-    b.tma_transfer_load(do_g, do_s, r_q, q_tile_bytes, r_ld, Some(0));
-    b.ring_release_cycled(r_q, true, r_ld, 0);
-
-    b.ring_acquire_cycled(r_stats, true, r_st, 0);
-    b.bar_arrive_cycled(b_st_full, r_st, Scope::Cta, 0, 0);
-    b.attention_copy_ring(lse_g, lse_s, r_stats, stats_vec_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Lse });
-    b.attention_copy_ring(d_row_g, d_s, r_stats, stats_vec_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::Delta });
+    emit_tma_ring_load(&mut b, r_q, b_q_full, r_ld, Scope::Cta, stage_stride, &[(q_g, q_s, q_tile_bytes), (do_g, do_s, q_tile_bytes)], Some(0));
+    let mut st_copies = vec![
+        (lse_g, lse_s, stats_vec_bytes, AttentionStatsKind::Lse),
+        (d_row_g, d_s, stats_vec_bytes, AttentionStatsKind::Delta),
+    ];
     if let (Some(lt_g), Some(lt_s)) = (lse_tail_g, lse_tail_s) {
-        b.attention_copy_ring(lt_g, lt_s, r_stats, stats_vec_bytes, r_st, AttentionCopyKind::GmemStatsToSmem { kind: AttentionStatsKind::LseTail });
+        st_copies.push((lt_g, lt_s, stats_vec_bytes, AttentionStatsKind::LseTail));
     }
-    b.ring_release_cycled(r_stats, true, r_st, 0);
+    emit_stats_ring_stage(&mut b, r_stats, b_st_full, r_st, &st_copies);
 
     // Both WGs acquire Q/dO -> WG0 launches S^T, WG1 launches dP^T in parallel.
     b.bar_wait_cycled(b_q_full, r_comp, Scope::Cta, 0);
@@ -1594,30 +1531,25 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     if let (Some((dq_h0_g, dq_h1_g, _, dq_s, reg_dq)), Some([b_dq0_full, b_dq0_empty, b_dq1_full, b_dq1_empty, _])) =
         (dq_views, dq_bars)
     {
-        // Phase A: WG0 stages dQ[0..128] -> TMA ReduceAdd half 0.
-        b.attention_copy(reg_dq, dq_s, 32_768, r_comp, AttentionCopyKind::RegToSmemB128Dq, None);
-        b.sub_wg_last(0);
-        b.proxy_fence(r_comp);
-        b.sub_wg_last(0);
-        b.bar_arrive(b_dq0_full, r_comp, Scope::Cta, 0);
-        b.sub_wg_last(0);
-        b.bar_wait(b_dq0_full, r_tdq, Scope::Cta);
-        b.tma_reduce_deferred(dq_s, dq_h0_g, 32_768, r_tdq);
-        b.tma_bulk_wait(r_tdq, 0);
-        b.bar_arrive(b_dq0_empty, r_tdq, Scope::Cta, 0);
-        // Phase B: WG1 waits half-0 empty -> stages dQ[128..256] -> TMA ReduceAdd half 1.
-        b.bar_wait(b_dq0_empty, r_comp, Scope::Cta);
-        b.sub_wg_last(1);
-        b.attention_copy(reg_dq, dq_s, 32_768, r_comp, AttentionCopyKind::RegToSmemB128Dq, None);
-        b.sub_wg_last(1);
-        b.proxy_fence(r_comp);
-        b.sub_wg_last(1);
-        b.bar_arrive(b_dq1_full, r_comp, Scope::Cta, 0);
-        b.sub_wg_last(1);
-        b.bar_wait(b_dq1_full, r_tdq, Scope::Cta);
-        b.tma_reduce_deferred(dq_s, dq_h1_g, 32_768, r_tdq);
-        b.tma_bulk_wait(r_tdq, 0);
-        b.bar_arrive(b_dq1_empty, r_tdq, Scope::Cta, 0);
+        for (wg, dq_hg, wait_prev, b_full, b_empty) in [
+            (0u8, dq_h0_g, None, b_dq0_full, b_dq0_empty),
+            (1u8, dq_h1_g, Some(b_dq0_empty), b_dq1_full, b_dq1_empty),
+        ] {
+            if let Some(prev) = wait_prev {
+                b.bar_wait(prev, r_comp, Scope::Cta);
+                b.sub_wg_last(wg);
+            }
+            b.attention_copy(reg_dq, dq_s, 32_768, r_comp, AttentionCopyKind::RegToSmemB128Dq, None);
+            b.sub_wg_last(wg);
+            b.proxy_fence(r_comp);
+            b.sub_wg_last(wg);
+            b.bar_arrive(b_full, r_comp, Scope::Cta, 0);
+            b.sub_wg_last(wg);
+            b.bar_wait(b_full, r_tdq, Scope::Cta);
+            b.tma_reduce_deferred(dq_s, dq_hg, 32_768, r_tdq);
+            b.tma_bulk_wait(r_tdq, 0);
+            b.bar_arrive(b_empty, r_tdq, Scope::Cta, 0);
+        }
         b.bar_wait_reuse(b_dq1_empty, r_comp, Scope::Cta, 0, p_f32_s);
         b.sub_wg_last(0);
     }
@@ -1636,33 +1568,41 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.attention_copy(reg_dkv, dk_g, 64 * 256 * 4, r_comp, AttentionCopyKind::RegToGmemDkv { is_v: false }, None);
     b.sub_wg_last(1);
 
-    let mut view_bindings = BTreeMap::new();
-    view_bindings.insert(k_g, BoundGmemView { param_name: "tmap_k".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(v_g, BoundGmemView { param_name: "tmap_v".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(q_g, BoundGmemView { param_name: "tmap_q".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(do_g, BoundGmemView { param_name: "tmap_do".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::QueryTile) });
-    view_bindings.insert(dk_g, BoundGmemView { param_name: "ptr_dk".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(dv_g, BoundGmemView { param_name: "ptr_dv".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::KeyValueTile) });
-    view_bindings.insert(lse_g, BoundGmemView { param_name: "ptr_lse".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    view_bindings.insert(d_row_g, BoundGmemView { param_name: "ptr_d_row".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    if let Some(lt_g) = lse_tail_g {
-        view_bindings.insert(lt_g, BoundGmemView { param_name: "ptr_lse_tail".into(), is_tma: false, coord_role: Some(AttentionViewCoordRole::QueryStats) });
-    }
+    let mut view_bindings = bind_views(
+        &[
+            (k_g, "tmap_k", true, AttentionViewCoordRole::KeyValueTile),
+            (v_g, "tmap_v", true, AttentionViewCoordRole::KeyValueTile),
+            (q_g, "tmap_q", true, AttentionViewCoordRole::QueryTile),
+            (do_g, "tmap_do", true, AttentionViewCoordRole::QueryTile),
+            (dk_g, "ptr_dk", false, AttentionViewCoordRole::KeyValueTile),
+            (dv_g, "ptr_dv", false, AttentionViewCoordRole::KeyValueTile),
+            (lse_g, "ptr_lse", false, AttentionViewCoordRole::QueryStats),
+            (d_row_g, "ptr_d_row", false, AttentionViewCoordRole::QueryStats),
+        ],
+        lse_tail_g.map(|g| (g, "ptr_lse_tail", false, AttentionViewCoordRole::QueryStats)),
+    );
     if let Some((dq_h0_g, dq_h1_g, ..)) = dq_views {
-        view_bindings.insert(dq_h0_g, BoundGmemView { param_name: "tmap_dq".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: Some(0) }) });
-        view_bindings.insert(dq_h1_g, BoundGmemView { param_name: "tmap_dq".into(), is_tma: true, coord_role: Some(AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: Some(128) }) });
+        view_bindings.extend(bind_views(
+            &[
+                (dq_h0_g, "tmap_dq", true, AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: Some(0) }),
+                (dq_h1_g, "tmap_dq", true, AttentionViewCoordRole::DqPanel { row_offset: 0, col_offset: Some(128) }),
+            ],
+            None,
+        ));
     }
 
     let q_off = 2 * kv_bytes;
     let overlay_off = q_off + 2 * stage_stride;
-    let mut members = vec![
-        SmemSlabMember { region: SmemRegion::Ring(r_kv_held), byte_offset: 0, extent: 2 * kv_bytes },
-        SmemSlabMember { region: SmemRegion::Ring(r_q), byte_offset: q_off, extent: 2 * stage_stride },
-        SmemSlabMember { region: SmemRegion::View(p_f32_s), byte_offset: overlay_off, extent: 16_384 },
-    ];
+    let mut members = slab_members(&[
+        (SmemRegion::Ring(r_kv_held), 0, 2 * kv_bytes),
+        (SmemRegion::Ring(r_q), q_off, 2 * stage_stride),
+        (SmemRegion::View(p_f32_s), overlay_off, 16_384),
+    ]);
     if let Some((_, _, ds_s, dq_s, _)) = dq_views {
-        members.push(SmemSlabMember { region: SmemRegion::View(ds_s), byte_offset: overlay_off + 16_384, extent: 8_192 });
-        members.push(SmemSlabMember { region: SmemRegion::View(dq_s), byte_offset: overlay_off, extent: 32_768 });
+        members.extend(slab_members(&[
+            (SmemRegion::View(ds_s), overlay_off + 16_384, 8_192),
+            (SmemRegion::View(dq_s), overlay_off, 32_768),
+        ]));
     }
     b.finish_tiled_schedule(
         ("hopper_fa3_d256_overlay", spec.target_sm, Some(1)),

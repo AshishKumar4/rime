@@ -2199,25 +2199,6 @@ fn plan_sinkhorn_inner(
     Ok((plan, planned))
 }
 
-/// Element-aligned scalar fallback store loop for small row-summary drains (`%rd_ptr` base).
-fn emit_unaligned_row_stores(
-    body: &mut Vec<String>,
-    refs: &[&str],
-    scratch_ptr: &str,
-    elem_bytes: u32,
-    mut emit_one: impl FnMut(&mut Vec<String>, &str, &str),
-) {
-    for (i, &r) in refs.iter().enumerate() {
-        let ptr = if i == 0 {
-            "%rd_ptr"
-        } else {
-            body.push(format!("add.u64 {scratch_ptr}, %rd_ptr, {};", (i as u32) * elem_bytes));
-            scratch_ptr
-        };
-        emit_one(body, ptr, r);
-    }
-}
-
 /// Plans a Stage 4 Sinkhorn kernel without emitting PTX or auditing.
 pub fn plan_sinkhorn_with_facts(
     spec: SinkhornSpec,
