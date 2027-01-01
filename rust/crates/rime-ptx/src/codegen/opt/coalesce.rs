@@ -85,7 +85,7 @@ pub(super) fn allocate(code: &mut Function) {
         let mut order = Vec::new();
         for (i, s) in block.ops.iter().enumerate() {
             for &r in s.reads.iter().chain(&s.writes) {
-                if local(r) && ranges.insert(r, i).is_none() {
+                if local(r) && !regs.named.contains(&r) && ranges.insert(r, i).is_none() {
                     order.push((i, r));
                 }
             }

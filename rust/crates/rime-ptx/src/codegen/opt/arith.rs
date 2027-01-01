@@ -127,7 +127,8 @@ impl Values {
                     S::AddU32 | S::AddU64 | S::SubU32 | S::SubU64 | S::OrB32 | S::OrB64 | S::XorB32 | S::XorB64 if n == 0 => copy(a),
                     S::AndB32 | S::AndB64 if low(width, self.mask(a, facts)) & !n == 0 => copy(a),
                     S::MulLoU32 | S::MulLoU64 | S::DivU32 | S::DivU64 if n == 1 => copy(a),
-                    S::MulLoU32 | S::MulLoU64 if n.is_power_of_two() => replace(if wide { S::ShlB64 } else { S::ShlB32 }, shift()),
+                    // Keep the stride on products. PTXAS can select either a
+                    // shift or an integer multiply-add at their consumers.
                     S::DivU32 | S::DivU64 if n.is_power_of_two() => replace(if wide { S::ShrU64 } else { S::ShrU32 }, shift()),
                     S::RemU32 | S::RemU64 if n.is_power_of_two() => replace(if wide { S::AndB64 } else { S::AndB32 }, vec![a.clone(), Arg::Imm(Imm::Hex(n - 1))]),
                     _ => None,

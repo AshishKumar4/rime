@@ -91,6 +91,9 @@ pub(super) struct Registers {
     /// Simultaneous operands, async lifetimes and template operands cannot
     /// participate in ordinary scalar copy propagation or coloring.
     pub fixed: HashSet<Id>,
+    /// Explicit names carry the emitter's externally inspected values.
+    /// Only banks and fresh temporaries supply anonymous colors.
+    pub named: HashSet<Id>,
     pub descriptors: HashSet<Id>,
     pub index: HashMap<String, Id>,
     original: usize,
@@ -102,10 +105,12 @@ impl Registers {
         let mut names = Vec::new();
         let mut ty = Vec::new();
         let mut index = HashMap::new();
+        let mut named = HashSet::new();
         let mut declare = |name: String, t| {
             names.push(Reg::from(name.as_str()));
             index.insert(name, ty.len());
             ty.push(t);
+            ty.len() - 1
         };
         for decl in decls {
             match decl {
@@ -116,14 +121,14 @@ impl Registers {
                 }
                 PtxRegDecl::Named { ty, names } => {
                     for name in names {
-                        declare(name.clone(), *ty);
+                        named.insert(declare(name.clone(), *ty));
                     }
                 }
             }
         }
         Self {
             original: ty.len(), names, ty, index, next: 0,
-            fixed: HashSet::new(), descriptors: HashSet::new(),
+            fixed: HashSet::new(), descriptors: HashSet::new(), named,
         }
     }
 

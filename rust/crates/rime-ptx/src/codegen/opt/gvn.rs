@@ -13,7 +13,6 @@ use super::memory::Loads;
 use crate::codegen::inst::{Access, Imm, ScalarOp as S, SpecialReg};
 use crate::codegen::ir::PtxType;
 use crate::codegen::legalize::NvidiaTargetFacts;
-use crate::codegen::typing::Basic;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum Input {
@@ -47,30 +46,6 @@ impl Values {
                 if access == Access::Use { copy(r).unwrap_or(r) } else { r }
             });
         }
-        // Never introduce a special register, predicate literal, or a
-        // two-immediate comparison. Float constants retain their bit radix.
-        let Inst::Scalar { op, dst, srcs } = &mut s.inst else { return };
-        if s.guard.is_some() || op.typing().compare.is_some() || is_move(*op) || regs.fixed.contains(dst) {
-            return;
-        }
-        let mut changed = false;
-        for (x, input) in srcs.iter_mut().zip(&op.typing().inputs) {
-            if let Arg::Reg(r) = x && !regs.fixed.contains(r)
-                && let Some((kind, [Arg::Imm(imm)])) = self.expression(x) && is_move(kind)
-                && input.bits == kind.typing().result.bits
-                && match input.basic {
-                    Basic::Bits | Basic::Signed | Basic::Unsigned => matches!(imm, Imm::Dec(_) | Imm::Hex(_) | Imm::Neg(_)),
-                    Basic::Float => matches!(imm, Imm::F32(_)),
-                    _ => false,
-                }
-            {
-                *x = Arg::Imm(*imm);
-                changed = true;
-            }
-        }
-        if changed {
-            *s = Op::scalar(*op, *dst, std::mem::take(srcs));
-        }
     }
 }
 
@@ -86,7 +61,9 @@ impl Region {
     fn number(&mut self, s: &Op, regs: &mut Registers) -> Option<Op> {
         let Inst::Scalar { op, dst, srcs } = &s.inst else { return None };
         let ty = regs.ty[*dst];
-        if regs.fixed.contains(dst) || is_move(*op) && matches!(srcs.first(), Some(Arg::Reg(_))) {
+        // A literal move needs no live source. Sharing one turns independent
+        // initializers into a register broadcast across their consumers.
+        if regs.fixed.contains(dst) || is_move(*op) {
             return None;
         }
         let v = &mut self.values;
@@ -95,7 +72,10 @@ impl Region {
             S::RemU64 => Some((S::DivU64, S::MulLoU64, S::SubU64)),
             _ => None,
         };
-        if let Some((divide, mul, sub)) = div
+        // PTXAS lowers constant division and remainder as a pair. Preserve
+        // that choice, especially for 64-bit divisors where an explicit
+        // product would require another register pair.
+        if let Some((divide, mul, sub)) = div && matches!(srcs.last(), Some(Arg::Reg(_)))
             && let Some(&q) = self.known.get(&v.key(divide, ty, srcs)) && v.current(q)
         {
             let product = regs.fresh(ty);

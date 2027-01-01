@@ -44,7 +44,7 @@ fn compare_all(lines: &str, check: impl Fn(&[PtxStmt])) {
     let raw = kernel(lines);
     let expected = execute(&raw);
     for sm in TARGETS {
-        let optimized = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
+        let optimized = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap(), &[]).unwrap();
         audit_kernel_ir(&optimized).unwrap();
         assert_eq!(execute(&optimized), expected, "{sm:?}");
         check(optimized.body.stmts().unwrap());
@@ -210,7 +210,7 @@ fn accumulator_initialization_stays_in_the_consumer_role() {
         ")]),
         ..kernel("")
     };
-    let result = optimize_kernel(k, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap()).unwrap();
+    let result = optimize_kernel(k, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), &[]).unwrap();
     audit_kernel_ir(&result).unwrap();
     let body = result.body.stmts().unwrap();
     assert_eq!(scalar_count(body, ScalarOp::MovF32), 4);

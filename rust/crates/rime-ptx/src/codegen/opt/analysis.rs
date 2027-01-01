@@ -4,7 +4,47 @@
 use std::collections::{HashMap, HashSet};
 
 use super::cfg::{Block, Function};
-use super::ir::{Id, Op};
+use super::ir::{Arg, Id, Inst, Op};
+use crate::codegen::inst::Space;
+
+/// Address bounds depend on identities beyond the last machine use. In
+/// particular, AbsState::invalidate detaches an index from a predicate if
+/// its name is reused between the comparison and a guarded reduction.
+/// Keep the backward slice of addresses and their controlling predicates,
+/// including through joins, in the vocabulary of the affine verifier.
+pub(super) fn retain_bounds(code: &mut Function) {
+    let mut inputs = vec![Vec::new(); code.regs.ty.len()];
+    let mut pending = Vec::new();
+    for s in code.blocks.iter().flat_map(|block| &block.ops) {
+        if s.pure() {
+            for &dst in &s.writes {
+                inputs[dst].extend(s.reads.iter().copied());
+            }
+        }
+        let addr = match &s.inst {
+            Inst::CpAsync { src: addr, .. } | Inst::BulkLoad { src: addr, .. }
+            | Inst::Load { space: Space::Global, addr, .. }
+            | Inst::Store { space: Space::Global, addr, .. }
+            | Inst::RedGlobal { addr, .. }
+            | Inst::AtomGlobalCas { addr, .. }
+            | Inst::AtomGlobalAddU32 { addr, .. }
+            | Inst::LoadAcquireU32 { addr, .. }
+            | Inst::StoreReleaseU32 { addr, .. } => Some(addr),
+            Inst::Bra { .. } | Inst::Ret => None,
+            _ => continue,
+        };
+        if let Some(Arg::Reg(base)) = addr.map(|a| &a.base) {
+            pending.push(*base);
+        }
+        if let Some(g) = &s.guard {
+            pending.push(g.pred);
+        }
+    }
+    while let Some(r) = pending.pop() {
+        code.regs.fixed.insert(r);
+        pending.append(&mut inputs[r]);
+    }
+}
 
 pub(super) fn live_out(blocks: &[Block]) -> Vec<HashSet<Id>> {
     let mut kill = vec![HashSet::<Id>::new(); blocks.len()];
@@ -44,7 +84,9 @@ pub(super) fn remove_dead(code: &mut Function) {
         }
         block.ops.reverse();
         block.ops.retain(|s| {
-            if s.pure() && s.writes.iter().all(|r| !live.contains(r)) {
+            if s.copy(&code.regs).is_some_and(|(dst, src)| dst == src)
+                || (s.pure() && s.writes.iter().all(|r| !live.contains(r)))
+            {
                 return false;
             }
             if s.guard.is_none() {

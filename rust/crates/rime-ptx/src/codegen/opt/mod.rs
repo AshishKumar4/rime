@@ -36,13 +36,21 @@ mod ir;
 mod memory;
 mod placement;
 
+use crate::codegen::abi::FormalScratchSpec;
 use crate::codegen::ir::{PtxKernel, audit_kernel_ir};
 use crate::codegen::legalize::NvidiaTargetFacts;
 
 /// Keep malformed input observable even when the offending statement is dead.
-pub fn optimize_kernel(mut kernel: PtxKernel, facts: NvidiaTargetFacts) -> Result<PtxKernel, String> {
+pub fn optimize_kernel(
+    mut kernel: PtxKernel,
+    facts: NvidiaTargetFacts,
+    scratch: &[FormalScratchSpec],
+) -> Result<PtxKernel, String> {
     audit_kernel_ir(&kernel)?;
     let mut code = cfg::Function::lift(&kernel)?;
+    if !scratch.is_empty() {
+        analysis::retain_bounds(&mut code);
+    }
     memory::idle_barriers(&mut code);
     convergence::common_prefixes(&mut code);
     convergence::test_ahead(&mut code);
