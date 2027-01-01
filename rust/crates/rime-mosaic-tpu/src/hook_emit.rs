@@ -659,7 +659,7 @@ fn emit_load_and_broadcast_side(
             let sc = next_ssa("hks_ecs");
             let _ = writeln!(
                 out,
-                "{indent}{ex} = vector.extract_strided_slice {val} {{offsets = [0, {e}], sizes = [{rows}, 1], strides = [1, 1]}} : {vty} to {slice_ty}"
+                "{indent}{ex} = vector.extract_strided_slice {val} offsets = [0, {e}], sizes = [{rows}, 1], strides = [1, 1] : {vty} to {slice_ty}"
             );
             let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {ex} : {slice_ty} to {flat_ty}");
             val = sc;
