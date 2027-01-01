@@ -335,7 +335,7 @@ struct ScheduledWorkSummary {
 fn hook_has_sfu(hook: &str) -> bool {
     use rime_ptx::codegen::hooks::{Binary, Node, Program, Unary};
     Program::parse(hook).is_ok_and(|p| {
-        p.nodes.iter().any(|n| {
+        p.nodes().iter().any(|n| {
             matches!(
                 n,
                 Node::Unary(
@@ -538,12 +538,7 @@ fn scheduled_work(
                 if has_cvt {
                     summary.conversions += out_elems * loop_mult * programs;
                 }
-                if any_hook_sfu
-                    || matches!(
-                        prog.op_attachments.get(&op_idx),
-                        Some(TileOpAttachment::FlashSoftmaxFinalize { .. })
-                    )
-                {
+                if any_hook_sfu {
                     summary.exponentials += out_elems * loop_mult * programs;
                 }
                 summary.chain.span += (out_elems / threads_f) * loop_mult;
@@ -575,7 +570,7 @@ fn scheduled_work(
                 summary.chain.span += (out_elems / threads_f) * loop_mult;
                 summary.chain.barriers += loop_mult;
             }
-            ScheduleOp::Barrier { .. } => {
+            ScheduleOp::BarrierWait { .. } => {
                 summary.chain.barriers += loop_mult;
             }
             ScheduleOp::GenericStore { dst, .. } => {
@@ -1096,7 +1091,8 @@ mod tests {
             let PlanOutcome::Accepted(f32_plan) = plan_region(&f32_req).unwrap() else {
                 panic!("F32 RowReduce(RmsNorm)->Gemm must admit");
             };
-            let desc = crate::compile::describe_plan(&f32_plan.backend_config).expect("describe f32 tiled_fused");
+            let desc = crate::compile::describe_plan_bytes(&f32_plan.backend_config)
+                .expect("describe f32 tiled_fused");
             assert_eq!(desc.arithmetic, Some("f32"), "scalar F32 tiled_fused must not be labeled tf32");
             let b300_facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let built_f32 = build_and_lower_tiled_fused(&f32_dag, b300_facts).unwrap();
@@ -1259,7 +1255,11 @@ mod tests {
             let facts_b300 = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let dag_ord = mk_gemm_chain(256, 512);
             let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300).unwrap();
-            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0);
+            let sw_ord = scheduled_work(
+                &dag_ord,
+                &prog_ord.0,
+                &LoweredExecProfile::from_lowered(&prog_ord.1),
+            );
             assert_eq!(sw_ord.tf32_flops, 0.0, "BF16 handoff into F32-output Gemm2 must never price as TF32");
             let dag_perm = fused_dag_2stage(
                 vec![slot(ScalarDType::Bf16, &[64, 512]), slot(ScalarDType::Bf16, &[256, 64]), slot(ScalarDType::Bf16, &[64, 64])],
@@ -1271,7 +1271,11 @@ mod tests {
                 BridgeSpace::Auto,
             );
             let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300).unwrap();
-            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0);
+            let sw_perm = scheduled_work(
+                &dag_perm,
+                &prog_perm.0,
+                &LoweredExecProfile::from_lowered(&prog_perm.1),
+            );
             assert_eq!(sw_ord.l2_bytes, sw_perm.l2_bytes, "scheduled_work L2 must be invariant to ExternalInput order");
             assert_eq!(sw_ord.std_flops, sw_perm.std_flops);
             let plan_rep = Stage4TiledFusedPlan {
