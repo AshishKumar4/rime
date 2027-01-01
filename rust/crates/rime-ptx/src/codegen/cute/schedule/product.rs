@@ -1124,10 +1124,10 @@ impl Products {
                 if let ScheduleOp::AsyncCopy { src, dst, ring: None, bytes, role: c_role, .. } = ops[c_idx]
                     && src == state
                     && c_role == l_role
-                    && bytes == st_v.bytes()
+                    && bytes == views[&dst].bytes()
                     && views[&dst].space == MemorySpace::Gmem
                     && views[&dst].is_output
-                    && views[&dst].dtype == st_v.dtype
+                    && matches!(views[&dst].dtype, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
                     && views[&dst].shape == st_v.shape
                     && views[&dst].major_to_minor == st_v.major_to_minor
                     && views[&dst].aliased_input.is_none()

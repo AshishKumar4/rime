@@ -12568,6 +12568,7 @@ mod tests {
                     cluster_x,
                     shared_epilogue_bank: true,
                     dtype: ScalarDType::Bf16,
+                    out_dtype: ScalarDType::F32,
                     b_kn: true,
                     grid_remap: GridRemap::Identity,
                 })

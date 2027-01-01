@@ -1914,6 +1914,7 @@ pub struct HopperPingPongGemmConfig {
     pub cluster_x: u32,
     pub shared_epilogue_bank: bool,
     pub dtype: ScalarDType,
+    pub out_dtype: ScalarDType,
     pub b_kn: bool,
     pub grid_remap: GridRemap,
 }
@@ -1958,7 +1959,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
 
     let a_bytes = cfg.dtype.byte_size_of(64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
-    let c_bytes = ScalarDType::F32.byte_size_of(64 * tn64);
+    let c_bytes = cfg.out_dtype.byte_size_of(64 * tn64);
     // TMA rings always use CTA-local barrier specs: `cute/schedule.rs` automatically promotes
     // cluster multicast wait scopes, leader `mbar.init` arrival counts, and `mapa` peer arrivals
     // whenever any `AsyncCopy` on the ring carries a non-zero `multicast_mask`.
@@ -2003,18 +2004,27 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     //  5, 6: Ring 1 SMEM A_1, B_1 (elided outside ring)
     //  7: GMEM A_wg1 [64, tile_k] at Grid(X)*128 + Const(64) (shares backing 0)
     //  8: GMEM C_wg1 [64, tile_n] at Grid(X)*128 + Const(64) (shares backing 2)
+    //  9, 10, 11: WG0 fused K-loop SMEM accum state/partial/scan (elided to 0 B by `detect_fused_k_loops`)
+    // 12, 13, 14: WG1 fused K-loop SMEM accum state/partial/scan (elided to 0 B by `detect_fused_k_loops`)
     // Zero SMEM accumulator staging: WGMMA accumulates in-place in `%f_wg*` across the entire
-    // K-loop and drains directly to GMEM on the final K iteration (`accumulate_after_first: true`).
+    // K-loop, signals MMA-order barrier 2 BEFORE draining, and overlaps WG0's GMEM epilogue drain
+    // with WG1's WGMMA K-loop!
     let views = vec![
         TensorView::row_major(0, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(1, cfg.dtype, b_tshape, &b_names, MemorySpace::Gmem, false),
-        TensorView::row_major(2, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(2, cfg.out_dtype, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
         a_smem0,
         b_smem0,
         a_smem1,
         b_smem1,
         TensorView::row_major(7, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Gmem, false),
-        TensorView::row_major(8, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(8, cfg.out_dtype, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(9, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(10, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(11, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(12, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(13, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(14, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
     ];
     let tile_maps = vec![
         ViewTileMap {
@@ -2108,8 +2118,9 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
         ops.push(op);
     };
-    let _ = c_bytes;
-    // Turn 0 (WG0, rows [0..64)) in-place WGMMA K-loop on Ring 0 (final iteration drains directly to C_wg0)
+    // Turn 0 (WG0, rows [0..64)) fused zero-SMEM WGMMA K-loop on Ring 0: arrives on MMA-order
+    // barrier 2 IMMEDIATELY after K-loop completion so WG1 starts WGMMA while WG0 drains to GMEM!
+    ops.push(ScheduleOp::GenericStore { dst: 9, space: MemorySpace::Smem, role: 1 });
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
@@ -2125,19 +2136,22 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         TileOpAttachment::ProductAccum {
             transpose_lhs: false,
             transpose_rhs: !cfg.b_kn,
-            accumulate_after_first: true,
+            accumulate_after_first: false,
             defer_wait: true,
         },
     );
-    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 1 });
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 10, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 1 });
+    ops.push(ScheduleOp::ScanStep { state: 9, input: 10, output: 11, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope, slot: 0, tx_bytes: 0, masked_drain: false });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 1 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    ops.push(ScheduleOp::AsyncCopy { src: 9, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    // Turn 1 (WG1, rows [64..128)) waits MMA order barrier 2, executes in-place WGMMA K-loop on Ring 1
-    // (Producer already prefilled Ring 1 while WG0 computed), waits EPI barrier 3, drains directly to C_wg1.
+    // Turn 1 (WG1, rows [64..128)) waits MMA order barrier 2, executes fused WGMMA K-loop on Ring 1
+    // overlapped with WG0's GMEM drain, then waits EPI barrier 3 and drains directly to C_wg1.
+    ops.push(ScheduleOp::GenericStore { dst: 12, space: MemorySpace::Smem, role: 2 });
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 });
@@ -2154,16 +2168,18 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         TileOpAttachment::ProductAccum {
             transpose_lhs: false,
             transpose_rhs: !cfg.b_kn,
-            accumulate_after_first: true,
+            accumulate_after_first: false,
             defer_wait: true,
         },
     );
-    ops.push(ScheduleOp::Product { lhs: 5, rhs: 6, acc: 8, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 2 });
+    ops.push(ScheduleOp::Product { lhs: 5, rhs: 6, acc: 13, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 2 });
+    ops.push(ScheduleOp::ScanStep { state: 12, input: 13, output: 14, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 5, role: 2, scope, slot: 0, tx_bytes: 0, masked_drain: false });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 5, role: 0, scope, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 2 });
     ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::AsyncCopy { src: 12, dst: 8, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
 
     let schedule = KernelSchedule {
         name: cfg.name,
@@ -2383,6 +2399,7 @@ mod tests {
             cluster_x: 2,
             shared_epilogue_bank: true,
             dtype: ScalarDType::Bf16,
+            out_dtype: ScalarDType::Bf16,
             b_kn: true,
             grid_remap: GridRemap::SwizzleGroup { group_x: 2 },
         })

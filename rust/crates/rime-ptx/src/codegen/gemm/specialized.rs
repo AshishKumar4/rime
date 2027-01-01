@@ -111,10 +111,15 @@ fn lower_specialized_tiled(
     mut plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     b_kn_swz: Option<SwizzleMode>,
+    ret_dims: &[[DimConstraint; 5]],
 ) -> Result<(PlannedGemmKernel, LoweredSchedule), EmitError<GemmPlanError>> {
-    let lowered = NvidiaPtxLowerer
+    let mut lowered = NvidiaPtxLowerer
         .lower_tiled(prog, &target_sm)
         .map_err(|e| EmitError::Internal(format!("specialized tiled lowering failed: {e:?}")))?;
+    for (ret_spec, &dims) in lowered.abi.ret_specs.iter_mut().zip(ret_dims) {
+        ret_spec.dims = dims;
+    }
+    lowered.abi.validate_self().map_err(EmitError::Internal)?;
     let threads_per_block = lowered.abi.required_block[0];
     let tmem_columns = lowered.peak_tmem_columns;
     plan.smem_bytes = lowered.smem_bytes;
@@ -427,7 +432,20 @@ fn prepare_syrk_tiled(
         .map_err(|e| EmitError::Internal(format!("build_tiled_syrk_program: {e:?}")))?
     };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
-    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, a_km_swz)
+    let m_dim = u8::from(spec.batch.is_some()) + u8::from(spec.a_km);
+    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: m_dim };
+    let syrk_ret_dims = if spec.batch.is_some() {
+        [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            eq_m,
+            eq_m,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ]
+    } else {
+        [eq_m, eq_m, DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos]
+    };
+    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, a_km_swz, &[syrk_ret_dims])
 }
 
 /// Plans symmetric `C = A @ A^T` or `A^T @ A` (2D or 3D batched) under explicit
@@ -779,7 +797,19 @@ fn prepare_chained_gemm_tiled(
         .map_err(|e| EmitError::Internal(format!("build_tiled_chained_gemm_program: {e:?}")))?
     };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, base_req, plan, exec_family, facts)?;
-    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, None)
+    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let chained_ret_dims: Vec<[DimConstraint; 5]> = (0..p_cnt)
+        .map(|p| {
+            [
+                eq_m,
+                DimConstraint::EqArgDim { arg: (1 + p) as u8, dim: 0 },
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ]
+        })
+        .collect();
+    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, None, &chained_ret_dims)
 }
 
 /// Plans shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`] without running `audit_protocol`.
@@ -1114,7 +1144,20 @@ fn prepare_batched_gemm_tiled(
         prog.schedule.precision = PrecisionMode::Accurate;
     }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
-    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, b_kn_swz)
+    let ret_dims: Vec<[DimConstraint; 5]> = if ordered_partials {
+        Vec::new()
+    } else {
+        let a_m = if spec.a_km { 2 } else { 1 };
+        let b_n = if spec.b_kn { 2 } else { 1 };
+        vec![[
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::EqArgDim { arg: 0, dim: a_m },
+            DimConstraint::EqArgDim { arg: 1, dim: b_n },
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ]]
+    };
+    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, &ret_dims)
 }
 
 /// Plans 3D Batched GEMM under explicit [`NvidiaTargetFacts`] without running `audit_protocol`.
