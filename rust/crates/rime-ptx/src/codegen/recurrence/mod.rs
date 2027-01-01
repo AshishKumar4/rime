@@ -50,6 +50,7 @@ pub use step::{
     plan_recurrence_step_staged_with_facts, plan_recurrence_step_with_facts,
 };
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_cute::LayoutError;
 use rime_facts::TargetSm;
 
@@ -57,7 +58,7 @@ use crate::codegen::abi::{FormalKernelAbi, GridDimRule};
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl,
+    GeneratedKernel, MmaDType, PtxParam, PtxRegDecl,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::legalize::{
@@ -300,19 +301,11 @@ pub(crate) fn finalize_planned_recurrence_kernel(
     if facts.target_sm != planned.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([planned.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_cta_per_sm),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [planned.threads_per_block, 1, 1],
+        (Some(min_cta_per_sm), None), extern_shared_sym,
+        reg_decls, body.into(),
+    );
     certify_kernel(
         emitter,
         facts,

@@ -10,6 +10,7 @@
 //! `u16` staging for arbitrary unaligned `D >= 1`, propagates NaNs through `max.NaN.f32` ReLU while masking invalid
 //! keys to exact `0.0`, and fast-skips key blocks past `live[b]`.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use std::num::NonZeroU32;
 
 use rime_cute::SmemStorage;
@@ -28,7 +29,7 @@ use crate::codegen::cute;
 use crate::codegen::cute::schedule::builder::{KernelAbiBuilder, buf_spec_slice};
 use crate::codegen::gemm::derive_gemm_swizzle;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxRegDecl, PtxType, SwizzleMode,
+    GeneratedKernel, MmaDType, PtxKernel, PtxRegDecl, PtxType, SwizzleMode,
     align_up, checked_align_up, emit_smem_desc_step, emit_tcgen05_local_row_map, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -1835,19 +1836,11 @@ fn finish_ws_indexer_kernel(
     if !vec8 {
         reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%h_v"]));
     }
-    PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives {
-            reqntid: Some([lay.threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(indexer_cta_resident(lay, facts)),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        planned.kernel_name.clone(), planned.params.clone(), [lay.threads, 1, 1],
+        (Some(indexer_cta_resident(lay, facts)), None), Some("smem".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// Shared warp-specialized indexer pipeline flags (`q_tma`, `vec8`, `q_refills`, `need_k_full`,
@@ -2652,19 +2645,11 @@ fn emit_indexer_scores_ptx_for_layout(
     if !vec8 {
         reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%h_v"]));
     }
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([lay.threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: None,
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem".into()),
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [lay.threads, 1, 1],
+        (None, None), Some("smem".into()),
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::AttentionForward, eff_facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 

@@ -2903,15 +2903,15 @@ mod tests {
         }
     }
 
-    fn bind_dense_gemm_params<'a>(
-        kernel: &'a GeneratedKernel,
+    fn bind_dense_gemm_params(
+        kernel: &GeneratedKernel,
         m: usize,
         n: usize,
         k: usize,
         out_n: usize,
         b_kn: bool,
         out_eb: usize,
-    ) -> Vec<(&'a str, crate::codegen::machine::launch::ParamVal)> {
+    ) -> Vec<(&str, crate::codegen::machine::launch::ParamVal)> {
         use crate::codegen::abi::FormalParamRole;
         use crate::codegen::machine::launch::ParamVal;
         let tma = |index: usize, buf: usize, rows: usize, cols: usize, eb: u32, writable: bool| {

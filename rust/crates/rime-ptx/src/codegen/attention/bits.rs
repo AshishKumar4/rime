@@ -11,6 +11,7 @@
 //! register, and stores its words, consecutive threads consecutive queries. With documents, a CTA whose queries' ids
 //! and keys' ids share no id (by the bounds of the ids that are not 0) stores zeros without reading the selection.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 use rime_facts::work::{Work, launch_seconds};
 
@@ -19,7 +20,7 @@ use crate::codegen::attention::decode::{PlannedAttentionKernel, legalize_attenti
 use crate::codegen::attention::plan::{AttentionLaunchPlan, AttentionPlanError, CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ};
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cost;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode};
+use crate::codegen::ir::{GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode};
 use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::BufferDType;
@@ -487,14 +488,11 @@ fn certify_packing_kernel(
     reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
-        extern_shared_sym: Some("smem_bits".into()),
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [THREADS, 1, 1],
+        (None, None), Some("smem_bits".into()),
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::PackedBits, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 

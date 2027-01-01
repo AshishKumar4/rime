@@ -19,6 +19,7 @@ use crate::codegen::tma::{TmaCopy, emit_elected_tma_issue, emit_tma_tile_atoms_r
 /// determined by the schedule, independently of the launch ABI.
 pub(crate) trait Coordinates {
     fn origin(&self, body: &mut Vec<String>, order: LoopWalkOrder);
+    fn batch_origin(&self, body: &mut Vec<String>);
     fn mask_addresses(&self, body: &mut Vec<String>);
     fn row_mask(&self, body: &mut Vec<String>, scratch: u32, op: usize);
     fn column_predicate(&self, body: &mut Vec<String>, col: u32, reg: &str) -> &'static str;
@@ -52,10 +53,6 @@ pub(crate) struct Domain<'a> {
     pub tile_rows: u32,
     pub packed: u32,
     pub group: u32,
-    pub group_stride: u32,
-    pub partitions: u32,
-    pub inner_count: u32,
-    pub indexed: bool,
     pub walk_columns: bool,
     pub max_tiles: u32,
     pub uses_pdl: bool,
@@ -443,11 +440,11 @@ fn emit_sparse_scan_start(
         ]);
         match spec.mask {
             TileMask::Full => {}
-            TileMask::Causal => body.extend([
+            TileMask::LowerTriangle => body.extend([
                 "add.u32 %r_step_b, %r_q_tok, 1;".into(),
                 "min.u32 %r_bt_hi, %r_bt_hi, %r_step_b;".into(),
             ]),
-            TileMask::SlidingWindow { window_size } => body.extend([
+            TileMask::LowerBand { width: window_size } => body.extend([
                 "add.u32 %r_step_b, %r_q_tok, 1;".into(),
                 "min.u32 %r_bt_hi, %r_bt_hi, %r_step_b;".into(),
                 format!("sub.u32 %r_step_a, %r_step_b, {window_size};"),
@@ -559,21 +556,7 @@ fn emit_sparse_scan_start(
     ]);
     if batch > 1 {
         let sub_mask = (1u32 << tile_tokens) - 1;
-        if spec.packed > 1 {
-            body.extend([
-                format!("mul.lo.u32 %r_q_head, %r_kv_head, {};", spec.group_stride),
-                format!("mad.lo.u32 %r_bid_bh, %r_batch, {}, %r_q_head;", spec.inner_count),
-            ]);
-        } else {
-            let kv_base = if spec.partitions > 1 { "%r_bid_dkv" } else { "%r_bid_kv" };
-            body.push(format!("mov.u32 %r_bid_bh, {kv_base};"));
-            if spec.indexed {
-                body.extend([
-                    format!("mul.lo.u32 %r_q_head, %r_batch, {};", spec.inner_count),
-                    "sub.u32 %r_q_head, %r_bid_bh, %r_q_head;".into(),
-                ]);
-            }
-        }
+        spec.coordinates.batch_origin(body);
         body.extend([
             "mov.u32 %r_bt_lo, 0;".into(),
             format!("L_SPARSE_SUB_{loop_id}:"),

@@ -42,7 +42,7 @@ use crate::codegen::abi::{
     GridDimRule, ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
 };
 use crate::codegen::ir::{
-    KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
+    PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
     audit_kernel_ir,
 };
 use crate::codegen::tma::BufferDType;
@@ -11043,19 +11043,11 @@ fn lower_tiled_schedule_impl(
     } else {
         None
     };
-    let raw_kernel = PtxKernel {
-        name: schedule.name.clone(),
-        params: final_params,
-        directives: KernelDirectives {
-            reqntid: Some(schedule.block),
-            maxntid: None,
-            minnctapersm: min_ctas_per_sm,
-            reqnctapercluster: (cluster_ctas > 1).then_some(schedule.cluster),
-        },
-        extern_shared_sym: (smem_bytes > 0).then(|| smem_sym_name.into()),
-        reg_decls,
-        body: raw_body,
-    };
+    let raw_kernel = builder::block_kernel(
+        schedule.name.clone(), final_params, schedule.block,
+        (min_ctas_per_sm, (cluster_ctas > 1).then_some(schedule.cluster)), (smem_bytes > 0).then(|| smem_sym_name.into()),
+        reg_decls, raw_body,
+    );
     let kernel = if used_hook
         || schedule.views.iter().any(|v| matches!(v.dtype, ScalarDType::F8E4M3 | ScalarDType::F8E5M2))
     {

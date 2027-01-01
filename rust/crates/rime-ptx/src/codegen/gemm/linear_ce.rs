@@ -14,6 +14,7 @@
 //! - Companion `emit_linear_ce_merge_ptx`: merges `[col_tiles, M]` summaries into exact per-row
 //!   `(loss, peak, l, rest[, best])` of shape `[M]`, handling out-of-range/padded targets cleanly.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -48,7 +49,7 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
+    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
     SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
     hopper_setmaxnreg_budgets,
 };
@@ -915,19 +916,11 @@ fn build_linear_ce_blackwell(
     ]);
 
     let min_cta = blackwell_min_cta_per_sm(plan, facts);
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_cta),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls: staging.with_registers(reg_decls),
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(min_cta), None), Some("smem_pool".into()),
+        staging.with_registers(reg_decls), body.into(),
+    )
 }
 
 /// Hopper (`sm_90a`) warp-specialized TMA + `wgmma.mma_async` + 4-lane butterfly `LinearCe`.
@@ -1147,19 +1140,11 @@ fn build_linear_ce_hopper(
         ),
     ];
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls: staging.with_registers(reg_decls),
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        staging.with_registers(reg_decls), crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` + 4-lane shuffle + SMEM two-half merge `LinearCe`.
@@ -1494,19 +1479,11 @@ fn build_linear_ce_mma_sync(
         ),
     ]);
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// Emits a Stage 4 vocab-tiled fused `linear_ce` forward kernel across ALL NVIDIA GPU families
@@ -1865,19 +1842,11 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         ),
     ];
 
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [threads, 1, 1],
+        (Some(1), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(
         Emitter::LinearCeMerge,
         facts,

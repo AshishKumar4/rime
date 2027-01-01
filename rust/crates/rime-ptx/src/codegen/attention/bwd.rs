@@ -1,5 +1,6 @@
 //! Backward attention plans, mask projection, and gradient transforms.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_schedule::physical_layout::TmemColumnLayout;
 
 pub(crate) const BWD128_HDR_BYTES: u32 = 3072;
@@ -228,7 +229,7 @@ use crate::codegen::cute;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
+    MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_mn_major_lbo_sbo,
 };
@@ -2074,39 +2075,50 @@ pub(crate) fn emit_tile_origin_order(
     active_q_off: Option<u32>,
     order: TileWalkOrder,
 ) {
-    // A tile of keys: its first key in `q`, of the CTA's key head (`bh`, `head`).
+    let index = if !spec.walks_keys() && spec.bwd_gqa_group() > 1 {
+        body.extend([
+            format!("div.u32 {bh}, {tile}, %r_q_tiles;"),
+            format!("mul.lo.u32 {q}, {bh}, %r_q_tiles;"),
+            format!("sub.u32 {q}, {tile}, {q};"),
+        ]);
+        q
+    } else { tile };
+    let index = if let Some(off) = active_q_off {
+        body.extend([
+            format!("shl.b32 {q}, {index}, 2;"),
+            format!("add.u32 {q}, {q}, %r_smem32;"),
+            format!("ld.shared.u32 {q}, [{q} + {off}];"),
+        ]);
+        q
+    } else { index };
     if spec.walks_keys() {
-        let index = match active_q_off {
-            Some(off) => {
-                body.extend([
-                    format!("shl.b32 {q}, {tile}, 2;"),
-                    format!("add.u32 {q}, {q}, %r_smem32;"),
-                    format!("ld.shared.u32 {q}, [{q} + {off}];"),
-                ]);
-                q
-            }
-            None => tile,
-        };
-        body.extend([format!("mad.lo.u32 {q}, {index}, {}, %r_q0;", spec.block_kv), format!("mov.u32 {bh}, %r_bid_kv;")]);
-        if spec.reads_rows() {
-            body.push(format!("mov.u32 {head}, %r_kv_head;"));
+        emit_key_origin(body, spec, index, (q, bh, head));
+    } else {
+        if active_q_off.is_some() {
+            body.push(format!("mad.lo.u32 {q}, {index}, {}, %r_q0;", spec.tile_tokens()));
+        } else {
+            emit_walk_q_origin(body, spec, index, q, order);
         }
-        return;
+        emit_query_group(body, spec, bh, (bh, head));
     }
-    let tokens = spec.tile_tokens();
+}
+
+fn emit_key_origin(
+    body: &mut Vec<String>, spec: &AttentionCodegenSpec,
+    index: &str, (q, bh, head): (&str, &str, &str),
+) {
+    body.extend([format!("mad.lo.u32 {q}, {index}, {}, %r_q0;", spec.block_kv), format!("mov.u32 {bh}, %r_bid_kv;")]);
+    if spec.reads_rows() {
+        body.push(format!("mov.u32 {head}, %r_kv_head;"));
+    }
+}
+
+pub(crate) fn emit_query_group(
+    body: &mut Vec<String>, spec: &AttentionCodegenSpec, g: &str, (bh, head): (&str, &str),
+) {
     let group = spec.bwd_gqa_group();
     let kv_base = if spec.bwd_gqa_splits() > 1 { "%r_bid_dkv" } else { "%r_bid_kv" };
     if group == 1 {
-        if let Some(off) = active_q_off {
-            body.extend([
-                format!("shl.b32 {q}, {tile}, 2;"),
-                format!("add.u32 {q}, {q}, %r_smem32;"),
-                format!("ld.shared.u32 {q}, [{q} + {off}];"),
-                format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
-            ]);
-        } else {
-            emit_walk_q_origin(body, spec, tile, q, order);
-        }
         if spec.packed_heads > 1 {
             body.extend([
                 format!("mul.lo.u32 {head}, %r_kv_head, {};", spec.gqa_ratio),
@@ -2116,22 +2128,7 @@ pub(crate) fn emit_tile_origin_order(
         }
         body.push(format!("mov.u32 {bh}, {kv_base};"));
     } else {
-        body.extend([
-            format!("div.u32 {bh}, {tile}, %r_q_tiles;"),
-            format!("mul.lo.u32 {q}, {bh}, %r_q_tiles;"),
-            format!("sub.u32 {q}, {tile}, {q};"),
-        ]);
-        if let Some(off) = active_q_off {
-            body.extend([
-                format!("shl.b32 {q}, {q}, 2;"),
-                format!("add.u32 {q}, {q}, %r_smem32;"),
-                format!("ld.shared.u32 {q}, [{q} + {off}];"),
-                format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
-            ]);
-        } else {
-            emit_walk_q_origin(body, spec, q, q, order);
-        }
-        body.push(format!("mad.lo.u32 {bh}, {kv_base}, {group}, {bh};"));
+        body.push(format!("mad.lo.u32 {bh}, {kv_base}, {group}, {g};"));
     }
     if spec.reads_rows() {
         body.extend([
@@ -2190,32 +2187,10 @@ fn emit_tile_origin_stepped(
     order: TileWalkOrder,
 ) {
     if spec.walks_keys() {
-        body.extend([format!("mad.lo.u32 {q}, {qt}, {}, %r_q0;", spec.block_kv), format!("mov.u32 {bh}, %r_bid_kv;")]);
-        if spec.reads_rows() {
-            body.push(format!("mov.u32 {head}, %r_kv_head;"));
-        }
-        return;
-    }
-    emit_walk_q_origin(body, spec, qt, q, order);
-    let group = spec.bwd_gqa_group();
-    let kv_base = if spec.bwd_gqa_splits() > 1 { "%r_bid_dkv" } else { "%r_bid_kv" };
-    if group == 1 {
-        if spec.packed_heads > 1 {
-            body.extend([
-                format!("mul.lo.u32 {head}, %r_kv_head, {};", spec.gqa_ratio),
-                format!("mad.lo.u32 {bh}, %r_batch, {}, {head};", spec.surface.heads),
-            ]);
-            return;
-        }
-        body.push(format!("mov.u32 {bh}, {kv_base};"));
+        emit_key_origin(body, spec, qt, (q, bh, head));
     } else {
-        body.push(format!("mad.lo.u32 {bh}, {kv_base}, {group}, {g};"));
-    }
-    if spec.reads_rows() {
-        body.extend([
-            format!("mul.lo.u32 {head}, %r_batch, {};", spec.surface.heads),
-            format!("sub.u32 {head}, {bh}, {head};"),
-        ]);
+        emit_walk_q_origin(body, spec, qt, q, order);
+        emit_query_group(body, spec, g, (bh, head));
     }
 }
 
@@ -5449,11 +5424,9 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     super::emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 0;"));
 
-    blackwell_bwd_ptx_kernel(
-        spec,
-        threads_per_block,
-        None,
-        false,
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, true, false), [threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_buf".into()),
         with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec, threads_per_block), f16_ds_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
@@ -5576,32 +5549,13 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_s", s_bank_len),
             PtxRegDecl::bank(PtxType::F32, "%f_p", p_bank_len),
             bwd_blackwell_f32_regs(),
+            PtxRegDecl::named(PtxType::Pred, &["%p_zero_more"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_zero_left"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_zero_dst"]),
         ], surface::causal_grid_remap_registers(causal_remap), if dp_bank_len > 0 { vec![PtxRegDecl::bank(PtxType::F32, "%f_dp", dp_bank_len)] } else { Vec::new() }, if spec.surface.bias_grads { vec![PtxRegDecl::bank(PtxType::F32, "%f_pu", 8)] } else { Vec::new() }]
         .concat()),
-        body,
+        body.into(),
     )
-}
-
-/// Wraps a general Blackwell `BackwardDq` PTX body and register declarations into a `PtxKernel`.
-fn blackwell_dq_ptx_kernel(
-    spec: &AttentionCodegenSpec,
-    threads: u32,
-    reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
-) -> PtxKernel {
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, true, false),
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls,
-        body: body.into(),
-    }
 }
 
 /// General Blackwell `tcgen05` `BackwardDq` emitter for non-BF16/bias/dropout/split-grad/softcap surfaces.
@@ -6066,9 +6020,9 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     );
     super::emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 0;"));
 
-    blackwell_dq_ptx_kernel(
-        spec,
-        threads,
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, true, false), [threads, 1, 1],
+        (Some(1), None), Some("smem_buf".into()),
         with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec, threads), key_walk_registers(spec), f16_ds_registers(spec), vec![
             PtxRegDecl::named(PtxType::Pred, &[
                 "%p_w0", "%p_alloc", "%p_done", "%p_active_q", "%p_acc_zero", "%p_acc_one", "%p_acc_dq",
@@ -6100,7 +6054,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
             PtxRegDecl::bank(PtxType::F32, "%f_p", if f16_ds { 8 } else { 1 }),
             bwd_blackwell_f32_regs(),
         ], surface::causal_grid_remap_registers(dq_causal_remap)].concat()),
-        body,
+        body.into(),
     )
 }
 
@@ -6144,35 +6098,6 @@ pub(crate) fn emit_pair_tmem_grad_out(
         |body, done| emit_empty_gradient(body, (ptr, store_op), (in_pred, done), ("%f_s", 0), 0, half_w),
     );
     drained.unwrap_or(body.len())
-}
-
-/// Shared `PtxKernel` wrapper for Blackwell `tcgen05` backward kernels (`1-CTA`, `Tcgen05KeysFirst`, `cta_group::2`).
-pub(crate) fn blackwell_bwd_ptx_kernel(
-    spec: &AttentionCodegenSpec,
-    threads_per_block: u32,
-    reqnctapercluster: Option<[u32; 3]>,
-    tma_dq: bool,
-    mut reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
-) -> PtxKernel {
-    reg_decls.extend([
-        PtxRegDecl::named(PtxType::Pred, &["%p_zero_more"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_zero_left"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_zero_dst"]),
-    ]);
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, true, tma_dq),
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster,
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls,
-        body: body.into(),
-    }
 }
 
 /// Stages 64 query rows of negated normalized `LSE`, negated `D`, and (when `spec.keeps_tail()`)
@@ -7734,113 +7659,61 @@ pub(crate) fn emit_query_grads_out(
     (scratch, stage_off): (&str, u32),
     threads: u32,
 ) {
-    emit_query_grads_out_bar(body, spec, grid, d_parts, (scratch, stage_off), threads, "bar.sync 0;", false, None);
+    emit_gradient_tile(body, spec, grid, d_parts, GradientTile::Query { scratch, split_by_width: false },
+        (stage_off, threads, "bar.sync 0;"), None);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_query_grads_out_bar(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    grid: WarpGrid,
-    d_parts: &ColumnParts,
-    (scratch, stage_off): (&str, u32),
-    threads: u32,
-    bar: &str,
-    split_by_width: bool,
-    dk_overlap_off: Option<u32>,
+enum GradientTile<'a> {
+    Query { scratch: &'a str, split_by_width: bool },
+    Key,
+}
+
+/// Stage a gradient in free epilogue SMEM so rotary pullback and 16-byte global
+/// writes use one coalesced layout even across column-split warpgroups.
+fn emit_gradient_tile(
+    body: &mut Vec<String>, spec: &AttentionCodegenSpec, grid: WarpGrid,
+    d_parts: &ColumnParts, tile: GradientTile<'_>,
+    (stage_off, threads, bar): (u32, u32, &str), dk_overlap_off: Option<u32>,
 ) {
-    body.push(bar.into());
-    // A row's four lanes share a group, which its first leads (as a walk of the queries' steps set it).
-    if surface::bias_sums_rows(spec) {
-        body.push("setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into());
+    let (side, src, tag, split_by_width, dest, rows) = match tile {
+        GradientTile::Query { scratch, split_by_width } => {
+            body.push(bar.into());
+            if surface::bias_sums_rows(spec) {
+                body.push("setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into());
+            }
+            emit_two_row_bias_rows_bar(body, spec, grid, scratch, "QG", bar);
+            (Side::Query, "%f_dq", "QG_ST", split_by_width, ("%rd_dq_base", "%r_q", "%r_bid_bh", "%r_q_head"), spec.block_q)
+        }
+        GradientTile::Key => (Side::Key, "%f_dk", "KG_ST", true,
+            ("%rd_dk_base", "%r_kv_base", "%r_bid_kv", "%r_kv_head"), spec.block_kv),
+    };
+    let pitch = query_grads_pitch(spec.head_cols());
+    body.extend([
+        bar.into(),
+        format!("add.u32 %r_go_stage, %r_smem32, {stage_off};"),
+        "shl.b32 %r_go_t, %r_col_lane, 3;".into(),
+        format!("mad.lo.u32 %r_go_row0, %r_local_q, {pitch}, %r_go_stage;"),
+        "add.u32 %r_go_row0, %r_go_row0, %r_go_t;".into(),
+        format!("add.u32 %r_go_row1, %r_go_row0, {};", 8 * pitch),
+    ]);
+    grid.emit_parts(body, d_parts, tag, |body, first, len| {
+        let (bank, reg_off) = match dk_overlap_off {
+            Some(off) => (src.to_owned(), if first > 0 { off } else { 0 }),
+            None => (part_bank_prefix(src, d_parts, len, split_by_width), 0),
+        };
+        for g in 0..len / 8 {
+            let at = 4 * (first + 8 * g);
+            let r0 = reg_off + 4 * g;
+            body.extend([
+                format!("st.shared.v2.f32 [%r_go_row0 + {at}], {{{bank}{r0}, {bank}{}}};", r0 + 1),
+                format!("st.shared.v2.f32 [%r_go_row1 + {at}], {{{bank}{}, {bank}{}}};", r0 + 2, r0 + 3),
+            ]);
+        }
+    });
+    if matches!(side, Side::Key) {
+        crate::codegen::cute::schedule::builder::emit_load_global_ptr(body, "%rd_dk_base", "ptr_dk");
     }
-    emit_two_row_bias_rows_bar(body, spec, grid, scratch, "QG", bar);
-    let pitch = query_grads_pitch(spec.head_cols());
-    body.extend([
-        bar.into(),
-        format!("add.u32 %r_go_stage, %r_smem32, {stage_off};"),
-        "shl.b32 %r_go_t, %r_col_lane, 3;".into(),
-        format!("mad.lo.u32 %r_go_row0, %r_local_q, {pitch}, %r_go_stage;"),
-        "add.u32 %r_go_row0, %r_go_row0, %r_go_t;".into(),
-        format!("add.u32 %r_go_row1, %r_go_row0, {};", 8 * pitch),
-    ]);
-    grid.emit_parts(body, d_parts, "QG_ST", |body, first, len| {
-        let (bank, reg_off) = match dk_overlap_off {
-            Some(off) => ("%f_dq".to_string(), if first > 0 { off } else { 0 }),
-            None => (part_bank_prefix("%f_dq", d_parts, len, split_by_width), 0),
-        };
-        for g in 0..len / 8 {
-            let at = 4 * (first + 8 * g);
-            let r0 = reg_off + 4 * g;
-            body.extend([
-                format!("st.shared.v2.f32 [%r_go_row0 + {at}], {{{bank}{r0}, {bank}{}}};", r0 + 1),
-                format!("st.shared.v2.f32 [%r_go_row1 + {at}], {{{bank}{}, {bank}{}}};", r0 + 2, r0 + 3),
-            ]);
-        }
-    });
-    emit_staged_grads_bar(
-        body,
-        spec,
-        Side::Query,
-        ("%rd_dq_base", "%r_q", "%r_bid_bh", "%r_q_head"),
-        spec.block_q,
-        threads,
-        bar,
-        false,
-    );
-}
-
-/// Stages Table-139 `[rows, head_cols]` `dK` registers (`%f_dk`) into free epilogue SMEM at `stage_off`, then
-/// rotates and writes `dK` once in coalesced 16-byte `st.global.v4.f32` transactions (zero HBM reload, zero
-/// `%f_dk` live registers during RoPE pullback, works even when `rotary_dim` spans `col_split` warpgroups).
-#[allow(clippy::too_many_arguments)]
-fn emit_staged_key_grads_out_bar(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    grid: WarpGrid,
-    d_parts: &ColumnParts,
-    stage_off: u32,
-    threads: u32,
-    bar: &str,
-    dk_overlap_off: Option<u32>,
-) {
-    let pitch = query_grads_pitch(spec.head_cols());
-    body.extend([
-        bar.into(),
-        format!("add.u32 %r_go_stage, %r_smem32, {stage_off};"),
-        "shl.b32 %r_go_t, %r_col_lane, 3;".into(),
-        format!("mad.lo.u32 %r_go_row0, %r_local_q, {pitch}, %r_go_stage;"),
-        "add.u32 %r_go_row0, %r_go_row0, %r_go_t;".into(),
-        format!("add.u32 %r_go_row1, %r_go_row0, {};", 8 * pitch),
-    ]);
-    grid.emit_parts(body, d_parts, "KG_ST", |body, first, len| {
-        let (bank, reg_off) = match dk_overlap_off {
-            Some(off) => ("%f_dk".to_string(), if first > 0 { off } else { 0 }),
-            None => (part_bank_prefix("%f_dk", d_parts, len, true), 0),
-        };
-        for g in 0..len / 8 {
-            let at = 4 * (first + 8 * g);
-            let r0 = reg_off + 4 * g;
-            body.extend([
-                format!("st.shared.v2.f32 [%r_go_row0 + {at}], {{{bank}{r0}, {bank}{}}};", r0 + 1),
-                format!("st.shared.v2.f32 [%r_go_row1 + {at}], {{{bank}{}, {bank}{}}};", r0 + 2, r0 + 3),
-            ]);
-        }
-    });
-    body.extend([
-        "ld.param.u64 %rd_dk_base, [ptr_dk];".into(),
-        "cvta.to.global.u64 %rd_dk_base, %rd_dk_base;".into(),
-    ]);
-    emit_staged_grads_bar(
-        body,
-        spec,
-        Side::Key,
-        ("%rd_dk_base", "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
-        spec.block_kv,
-        threads,
-        bar,
-        false,
-    );
+    emit_staged_grads_bar(body, spec, side, dest, rows, threads, bar, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10794,9 +10667,11 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide);
     if keys_walk {
         body.push(format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"));
-        emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar, true, dk_overlap_off);
+        emit_gradient_tile(&mut body, spec, wg_grid, &d_parts, GradientTile::Query { scratch: "%r_ds_addr", split_by_width: true },
+            (held_off, consumer_threads, &consumer_bar), dk_overlap_off);
     } else if staged_dk_rope {
-        emit_staged_key_grads_out_bar(&mut body, spec, wg_grid, &d_parts, held_off, consumer_threads, &consumer_bar, dk_overlap_off);
+        emit_gradient_tile(&mut body, spec, wg_grid, &d_parts, GradientTile::Key,
+            (held_off, consumer_threads, &consumer_bar), dk_overlap_off);
     } else if two_walk_wide {
         emit_two_row_dk_write_bar(&mut body, spec, wg_grid, &d_parts, "L_HP", &consumer_bar, true, dk_overlap_off);
     } else {
@@ -10823,17 +10698,10 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
         banks.push(PtxRegDecl::bank(PtxType::B32, "%r_ds", rs_regs));
     }
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, true, reduces),
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, true, reduces), [threads, 1, 1],
+        (Some(1), None), Some("smem_buf".into()),
+        with_query_ring([
             surface::surface_registers(spec, &["0", "1"]),
             halves_registers(spec, consumer_threads),
             f16_ds_registers(spec),
@@ -10938,9 +10806,8 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
             surface::causal_grid_remap_registers(hopper_causal_remap),
             if staged_dk_rope { staged_grad_registers() } else { key_walk_registers(spec) },
         ]
-        .concat()),
-        body: body.into(),
-    }
+        .concat()), body.into(),
+    )
 }
 
 /// The parts of a product's columns that a warp grid's column groups take, `(first, len)` each (`WarpGrid::parts`).
@@ -13858,17 +13725,10 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
     }
     super::emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 0;"));
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, uses_tma, false),
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), halves_registers(spec, threads_per_block), f16_ds_registers(spec), vec![
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, uses_tma, false), [threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_buf".into()),
+        with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), halves_registers(spec, threads_per_block), f16_ds_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -13975,9 +13835,8 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
                 ],
             ),
         ], grid_registers().to_vec(), key_walk_registers(spec)]
-        .concat()),
-        body: body.into(),
-    }
+        .concat()), body.into(),
+    )
 }
 
 /// The bytes of a backward's tile of `P` or `dS` (`[block_q, block_kv]`), each staged for the products of gradients.
@@ -14330,17 +14189,10 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         Vec::new()
     };
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls: [
+    block_kernel(
+        spec.symbol.clone(), params, [threads, 1, 1],
+        (Some(1), None), None,
+        [
             surface::surface_registers(spec, &["0"]),
             dg_bank,
             vec![
@@ -14373,9 +14225,8 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                 PtxRegDecl::named(PtxType::F32, &["%f_dsum", "%f_dinit", "%f_tmp"]),
             ],
         ]
-        .concat(),
-        body: body.into(),
-    }
+        .concat(), body.into(),
+    )
 }
 
 pub(crate) fn build_attention_delta_kernel(
@@ -14614,12 +14465,10 @@ pub(crate) fn build_attention_delta_kernel(
     }
     super::emit_pdl_exit(&mut body, spec.uses_pdl, None);
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params,
-        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), halves_registers(spec, threads), vec![
+    block_kernel(
+        spec.symbol.clone(), params, [threads, 1, 1],
+        (Some(1), None), Some("smem_buf".into()),
+        [surface::surface_registers(spec, &["0"]), tf32_registers(spec), halves_registers(spec, threads), vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_mma_acc", "%p_mma_k", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",
@@ -14644,9 +14493,8 @@ pub(crate) fn build_attention_delta_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_x", 32),
             PtxRegDecl::named(PtxType::F32, &["%f_d0", "%f_d1", "%f_terms"]),
         ], grid_registers().to_vec()]
-        .concat(),
-        body: body.into(),
-    }
+        .concat(), body.into(),
+    )
 }
 
 /// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of

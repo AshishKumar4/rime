@@ -14,6 +14,7 @@
 //!   Deterministic LSE split reduction upgraded to `LDG.E.128` (`ld.global.v4.f32`) + vectorized
 //!   output stores (`st.global.v2.b32` / `st.global.v4.f32`) when `Dv % 4 == 0`.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -34,7 +35,7 @@ use crate::codegen::attention::{
     emit_softcap_prologue_f32, emit_softcap_tanh_f32, surface,
 };
 use crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl, PtxType};
+use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxParam, PtxRegDecl, PtxType};
 use crate::codegen::legalize::{IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts, legalize_nvidia_request_with_facts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
@@ -1864,19 +1865,11 @@ fn build_vec_gqa_decode_kernel(
         }
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(MIN_CTAS),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_dec".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [threads, 1, 1],
+        (Some(MIN_CTAS), None), Some("smem_dec".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// A merge of a split decode's partials (`[BH, Sq, splits, Dv]` `f32`, each normalized with its LSE `[BH, Sq, splits]`,
@@ -2350,14 +2343,11 @@ pub fn emit_decode_merge_ptx_with_facts(
             PtxRegDecl::named(PtxType::Pred, &surface::GATE_ACT_PREDS),
         ]);
     }
-    let kernel = PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
-        extern_shared_sym: Some("smem_mrg".into()),
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name.clone(), planned.params.clone(), [threads, 1, 1],
+        (None, None), Some("smem_mrg".into()),
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::Decode, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 

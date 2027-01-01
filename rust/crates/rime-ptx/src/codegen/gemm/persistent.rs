@@ -1,5 +1,6 @@
 //! Dense products with persistent work distribution and shared-memory staging.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 use rime_schedule::gemm_programs::{ClusterProduct, Distribution, build_cluster_product};
 use rime_schedule::tile_graph::{GridRemap, TiledScheduleLowerer};
@@ -48,7 +49,7 @@ use crate::codegen::gemm::staging::{
     emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
@@ -2488,19 +2489,11 @@ fn build_stage4_hopper_wgmma(
     }
     let reg_decls = staging.with_registers(reg_decls);
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Emits Stage 4 `2×2` warp-grid `mma.sync` persistent GEMM for Ampere (`sm_80`/`sm_86`),
@@ -4144,19 +4137,11 @@ fn build_stage4_mma_sync(
         }
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_ctas_per_sm),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(min_ctas_per_sm), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Emits a complete, hardware-certified Stage 4 dense/persistent GEMM kernel across `sm_80`..`sm_120a`.

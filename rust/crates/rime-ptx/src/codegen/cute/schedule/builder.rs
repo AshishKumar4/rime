@@ -26,6 +26,26 @@ use crate::codegen::cute;
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
+/// Form the launch from the verified block and any explicitly requested residency and cluster.
+/// The body owns its audit samples and synchronization evidence.
+pub(crate) fn block_kernel(
+    name: String,
+    params: Vec<PtxParam>,
+    block: [u32; 3],
+    (minnctapersm, reqnctapercluster): (Option<u32>, Option<[u32; 3]>),
+    extern_shared_sym: Option<String>,
+    reg_decls: Vec<crate::codegen::ir::PtxRegDecl>,
+    body: crate::codegen::inst::PtxBody,
+) -> crate::codegen::ir::PtxKernel {
+    crate::codegen::ir::PtxKernel {
+        name, params,
+        directives: crate::codegen::ir::KernelDirectives {
+            reqntid: Some(block), maxntid: None, minnctapersm, reqnctapercluster,
+        },
+        extern_shared_sym, reg_decls, body,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KernelAbiBuilder {
     pub params: Vec<PtxParam>,

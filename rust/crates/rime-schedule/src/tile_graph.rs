@@ -718,24 +718,12 @@ pub use crate::physical_layout::{
     TmemSlicePlacement,
 };
 
-/// Masking mode for attention score tiles.
+/// Region of an indexed tile participating in a row reduction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TileMask {
     Full,
-    Causal,
-    SlidingWindow { window_size: u32 },
-}
-
-impl TileMask {
-    /// Canonical string parser shared by `rime-py` and `rime-xla`.
-    pub fn from_str_name(mask: &str, window_size: u32) -> Result<Self, String> {
-        match mask {
-            "full" => Ok(Self::Full),
-            "causal" => Ok(Self::Causal),
-            "sliding_window" => Ok(Self::SlidingWindow { window_size }),
-            other => Err(format!("unknown TileMask {other:?}")),
-        }
-    }
+    LowerTriangle,
+    LowerBand { width: u32 },
 }
 
 /// Iteration walk order for [`LoopDomain`] attached to `ScheduleOp::LoopStart`.

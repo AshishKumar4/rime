@@ -10,6 +10,7 @@
 //!   or NVFP4 codes or through its program): 16 columns a block, each thread's four columns' 16-byte W words loaded
 //!   at once and reduced across its K-lanes by one warp butterfly; a gated pair's halves 8 K-lanes × 2 columns.
 //!   Routed rows take zero-copy `src_row = m / slots`, a dropped route (`expert >= G`) sums nothing.
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -32,7 +33,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::staging::emit_read_lanes;
 use crate::codegen::hooks::Extent;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxRegDecl, PtxType,
+    GeneratedKernel, PtxRegDecl, PtxType,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
@@ -1133,19 +1134,11 @@ pub fn emit_splitk_gemv_ptx_hooked(
     }
 
     let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, req.scale_mode));
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(resident),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [threads, 1, 1],
+        (Some(resident), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 
@@ -1413,19 +1406,11 @@ fn emit_tensor_gemv(
         ),
     ];
     let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, req.scale_mode));
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(resident),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [plan.threads_per_block, 1, 1],
+        (Some(resident), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 
@@ -1771,19 +1756,11 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         ),
     ];
 
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(2),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [threads, 1, 1],
+        (Some(2), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(
         Emitter::SplitKGemvMerge,
         facts,

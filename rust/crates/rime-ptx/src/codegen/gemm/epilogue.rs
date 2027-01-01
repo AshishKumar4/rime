@@ -5,6 +5,7 @@
 //! MXFP8/NVFP4 scale derivation, and Blackwell 128×4 scale-tile addressing so dense, persistent,
 //! and grouped GEMMs use one audited implementation across `sm_80`..`sm_120a`.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -25,7 +26,7 @@ use crate::codegen::gemm::persistent::{
 };
 use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
+    MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
 };
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
@@ -118,29 +119,6 @@ pub(crate) fn gemm_finish_aux_isa_req(
         smem_bytes: 0, tmem_columns: 0, threads_per_block, cluster_ctas: 1,
         allow_nonportable_cluster: false, uses_tma: false, uses_mma: false,
         uses_cta_group_2: false, uses_clc: false, uses_pdl: false,
-    }
-}
-
-/// Assembles a flat non-shared-memory `PtxKernel` for split-K finish / merge passes.
-pub(crate) fn finish_ptx_kernel(
-    name: String,
-    params: Vec<PtxParam>,
-    threads: u32,
-    reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
-) -> PtxKernel {
-    PtxKernel {
-        name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: None,
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
     }
 }
 
@@ -5341,7 +5319,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
             ],
         ),
     ];
-    let mut kernel = finish_ptx_kernel(kernel_name, params, threads, reg_decls, body);
+    let mut kernel = block_kernel(kernel_name, params, [threads, 1, 1], (None, None), None, reg_decls, body.into());
     kernel.directives.minnctapersm = minnctapersm;
     kernel
 }

@@ -18,6 +18,7 @@
 //!   `min(kt, S - 1)` stages into the global ring, issuing prefetch `k + S - 1` ahead of wait `k`,
 //!   and ending every slot with `epilogue::emit_slot_release`.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::cute::{
@@ -64,7 +65,7 @@ use crate::codegen::gemm::staging::{
     Coords, SETTLE_THREADS, Staging, at, stage_atom_bytes, stage_lbo_sbo, staged_reads,
 };
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
+    MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_smem_desc,
     encode_tcgen05_smem_desc_abs, encode_tcgen05_smem_desc_b128_atom32b, swizzle_lbo_sbo,
     swizzle_mn_major_b128_atom32b_lbo_sbo, swizzle_mn_major_lbo_sbo,
@@ -6889,19 +6890,11 @@ fn finish_ws_tcgen05_kernel(
     if has_gather4 {
         reg_decls.extend(gather4_registers());
     }
-    PtxKernel {
-        name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_ctas_per_sm.max(1)),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        name, params, [plan.threads_per_block, 1, 1],
+        (Some(min_ctas_per_sm.max(1)), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
+        reg_decls, body.into(),
+    )
 }
 
 fn dense_ws_config(

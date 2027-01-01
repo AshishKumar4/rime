@@ -18,6 +18,7 @@
 //! (`grid_block_n = 1` on `GatheredSteps`), fused activations/bias/residual/`SwiGLU`/`GeGLU`,
 //! and `FormalKernelAbi` v2.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -72,7 +73,7 @@ use crate::codegen::gemm::staging::{
     staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
+    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
     SwizzleMode, core_matrix_lbo_sbo, encode_smem_matrix_desc, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -1617,19 +1618,11 @@ fn build_gmm_hopper(
     }
     let reg_decls = staging.with_registers(reg_decls);
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` MoE grouped GEMM (`gmm`), supporting 3D TMA
@@ -2400,19 +2393,11 @@ fn build_gmm_mma_sync(
         reg_decls.push(NMinorB::registers());
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// A grouped `mma.sync` stage of blockwise FP8 (`StepScales1x128`, one 128-deep step a stage) added into its sums:
@@ -3356,19 +3341,11 @@ fn build_gmm_weight_only(
         reg_decls.extend(scatter_registers());
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(ctas_per_sm),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [threads_per_block, 1, 1],
+        (Some(ctas_per_sm), None), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Emits ragged MoE forward / input-gradient grouped GEMM (`emit_grouped_gmm_ptx`):
@@ -5375,19 +5352,11 @@ fn build_tgmm_hopper(
         ]);
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` split-K `tgmm`.
@@ -5768,19 +5737,11 @@ fn build_tgmm_mma_sync(
         reg_decls
     };
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// Emits MoE weight-gradient grouped GEMM (`emit_grouped_tgmm_ptx`):

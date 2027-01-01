@@ -4,6 +4,7 @@
 //! non-power-of-2 tail loads/stores, exact cast-site rounding, fast-vs-accurate activations,
 //! warp/half-warp/CTA reductions, Blackwell 128×4 scale-tile addressing, and kernel finalization.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -11,7 +12,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel_turning};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
+use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxRegDecl};
 use crate::codegen::legalize::{
     IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
@@ -1303,18 +1304,10 @@ pub fn finalize_planned_row_kernel_turning(
     if facts.target_sm != planned.target_sm {
         return Err(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable).into());
     }
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([planned.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(planned.min_cta_per_sm),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        kernel_name, planned.params, [planned.threads_per_block, 1, 1],
+        (Some(planned.min_cta_per_sm), None), extern_shared_sym,
+        reg_decls, body.into(),
+    );
     certify_kernel_turning(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi, turns)
 }

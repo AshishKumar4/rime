@@ -37,6 +37,7 @@ pub use surface::{
     QueryPrologue, Rope, RopePullback, Rounds, Sinks,
 };
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_cute::ComposedLayout;
 use rime_facts::TargetSm;
 
@@ -44,7 +45,7 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
     swizzle_mn_major_lbo_sbo,
@@ -82,7 +83,25 @@ pub enum AttentionDirection {
     BackwardDq,
 }
 
-pub use rime_schedule::tile_graph::TileMask as AttentionMask;
+/// Masking mode for attention score tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionMask {
+    Full,
+    Causal,
+    SlidingWindow { window_size: u32 },
+}
+
+impl AttentionMask {
+    /// Canonical string parser shared by the Python and XLA frontends.
+    pub fn from_str_name(mask: &str, window_size: u32) -> Result<Self, String> {
+        match mask {
+            "full" => Ok(Self::Full),
+            "causal" => Ok(Self::Causal),
+            "sliding_window" => Ok(Self::SlidingWindow { window_size }),
+            other => Err(format!("unknown AttentionMask {other:?}")),
+        }
+    }
+}
 
 /// O(1) loop-free exact check for whether [`max_walked_tiles_for_mask`] exceeds `1` (used by
 /// Kani-verified `to_isa_request_with_facts` and backward TMEM/ring helpers without loop unwinding).
@@ -2800,31 +2819,23 @@ pub fn emit_attention_row_support_ptx(
             "%r_rem", "%r_qid", "%r_kid",
         ]);
     }
-    let mut kernel = PtxKernel {
-        name: format!(
+    let mut kernel = block_kernel(
+        format!(
             "rime_attn_row_support_{mask_tag}_r{}_i{}_b{}_h{h_eff}",
             spans.runs,
             u8::from(spans.ids),
             u8::from(spans.bits),
-        ),
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: None,
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls: vec![
+        ), params, [threads, 1, 1],
+        (None, None), None,
+        vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_skip", "%p_two", "%p_t", "%p_in", "%p_single"]),
             PtxRegDecl::named(PtxType::B32, &b32_regs),
             PtxRegDecl::named(
                 PtxType::U64,
                 &["%rd_bq", "%rd_off", "%rd_ptr", "%rd_start", "%rd_end", "%rd_kids", "%rd_bits", "%rd_sup_ptr", "%rd_sup_off", "%rd_sup_q"],
             ),
-        ],
-        body: body.into(),
-    };
+        ], body.into(),
+    );
     if spans.bits && !spans.ids && needs_bits_loop {
         if mask != AttentionMask::Full {
             kernel.body.samples.turns.push((0, 1, 1025));
@@ -2993,19 +3004,16 @@ pub fn emit_gathered_bias_sum(
         u32_regs.push("%r_s");
         u64_regs.push("%rd_gs");
     }
-    let kernel = PtxKernel {
-        name: format!("rime_attn_bias_sum_{}", if rows { if by_head { "own" } else { "heads" } } else if by_head { "rows" } else { "all" }),
-        params: vec![pointer("ptr_init"), pointer("ptr_out"), pointer("ptr_gathered")],
-        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), ..KernelDirectives::default() },
-        extern_shared_sym: None,
-        reg_decls: vec![
+    let kernel = block_kernel(
+        format!("rime_attn_bias_sum_{}", if rows { if by_head { "own" } else { "heads" } } else if by_head { "rows" } else { "all" }), vec![pointer("ptr_init"), pointer("ptr_out"), pointer("ptr_gathered")], [threads, 1, 1],
+        (None, None), None,
+        vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_done", "%p_more"]),
             PtxRegDecl::named(PtxType::U32, &u32_regs),
             PtxRegDecl::named(PtxType::U64, &u64_regs),
             PtxRegDecl::named(PtxType::F32, &["%f_sum", "%f_v"]),
-        ],
-        body: body.into(),
-    };
+        ], body.into(),
+    );
     let gradient = FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::F32),
         rank: Some(dims.len() as u8),
@@ -8940,19 +8948,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         let names: Vec<&str> = b16s.iter().map(String::as_str).collect();
         reg_decls.push(PtxRegDecl::named(PtxType::B16, &names));
     }
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, true, false),
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(if two_cta_resident { 2 } else { 1 }),
-            reqnctapercluster,
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, true, false), [threads_per_block, 1, 1],
+        (Some(if two_cta_resident { 2 } else { 1 }), reqnctapercluster), Some("smem_buf".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// Packs 16 probabilities `%f_s{base}..` into the `%r_p` words from `word` on, `32 / bits` a word with the lowest key in the
@@ -9028,9 +9028,25 @@ fn emit_two_row_fwd_prologue(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     causal_remap
 }
 
-/// Shared F32/B32 register declarations for 2-row forward attention kernels (Hopper WGMMA and `mma.sync`).
-fn two_row_fwd_f32_regs() -> Vec<PtxRegDecl> {
+/// Two-row softmax and product fragments share the same lane and row coordinates.
+fn two_row_fwd_regs(p_regs: u32, s_regs: u32, o_regs: u32) -> Vec<PtxRegDecl> {
     vec![
+        PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
+        PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
+        PtxRegDecl::bank(PtxType::F32, "%f_o", o_regs),
+        PtxRegDecl::named(PtxType::Pred, &[
+            "%p_mask", "%p_m2", "%p_all_masked0", "%p_all_masked1", "%p_zero_l", "%p_lse_w", "%p_in_q",
+            "%p_pos_scale",
+        ]),
+        PtxRegDecl::named(PtxType::U32, &[
+            "%r_tid", "%r_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base", "%r_q_last", "%r_win_hi",
+            "%r_group", "%r_col_lane", "%r_local_q", "%r_q_tok", "%r_q_tok1", "%r_kv_col", "%r_kv_tok", "%r_seq_q",
+            "%r_seq_kv", "%r_kv_end", "%r_smem32", "%r_q_addr", "%r_kv", "%r_k_addr", "%r_v_addr", "%r_col_base",
+            "%r_col_cur",
+        ]),
+        PtxRegDecl::named(PtxType::U64, &[
+            "%rd_smem", "%rd_tmp", "%rd_lse", "%rd_out", "%rd_bh_off", "%rd_off", "%rd_ptr",
+        ]),
         PtxRegDecl::named(
             PtxType::F32,
             &[
@@ -10101,125 +10117,27 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("bra L_H_DONE;".into());
     }
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, true, false),
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
-            PtxRegDecl::named(
-                PtxType::Pred,
-                &[
-                    "%p_w0",
-                    "%p_prod",
-                    "%p_done",
-                    "%p_arr",
-                    "%p_prefill",
-                    "%p_not_pre",
-                    "%p_flip",
-                    "%p_mask",
-                    "%p_m2",
-                    "%p_all_masked0",
-                    "%p_all_masked1",
-                    "%p_wrap",
-                    "%p_zero_l",
-                    "%p_lse_w",
-                    "%p_in_q",
-                    "%p_first_kv",
-                    "%p_pos_scale",
-                    "%p_warp_active",
-                    "%p_bt_any",
-                    "%p_bt_qok",
-                    "%p_bt_ld",
-                ],
-            ),
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, true, false), [threads_per_block, 1, 1],
+        (Some(1), (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1])), Some("smem_buf".into()),
+        [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
+            PtxRegDecl::named(PtxType::Pred, &[
+                "%p_w0", "%p_prod", "%p_done", "%p_arr", "%p_prefill", "%p_not_pre", "%p_flip", "%p_wrap",
+                "%p_first_kv", "%p_warp_active", "%p_bt_any", "%p_bt_qok", "%p_bt_ld",
+            ]),
             PtxRegDecl::named(PtxType::B32, &["%r_warp_act"]),
-            PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
-            PtxRegDecl::named(
-                PtxType::U32,
-                &[
-                    "%r_tid",
-                    "%r_lane",
-                    "%r_bid_q",
-                    "%r_bid_bh",
-                    "%r_bid_kv",
-                    "%r_q_row_base",
-                    "%r_q_last",
-                    "%r_win_hi",
-                    "%r_v_prev",
-                    "%r_empty_prev",
-                    "%r_cons_tid",
-                    "%r_cons_warp",
-                    "%r_group",
-                    "%r_col_lane",
-                    "%r_local_q",
-                    "%r_q_r0",
-                    "%r_q_r1",
-                    "%r_q_tok",
-                    "%r_q_tok1",
-                    "%r_kv_col",
-                    "%r_kv_tok",
-                    "%r_wg",
-                    "%r_seq_q",
-                    "%r_seq_kv",
-                    "%r_kv_end",
-                    "%r_smem32",
-                    "%r_q_addr",
-                    "%r_kv",
-                    "%r_iter",
-                    "%r_phase",
-                    "%r_stage",
-                    "%r_kv_bar",
-                    "%r_empty_bar",
-                    "%r_k_addr",
-                    "%r_v_addr",
-                    "%r_step_a",
-                    "%r_step_b",
-                    "%r_col_base",
-                    "%r_row_cur",
-                    "%r_col_cur",
-                    "%r_bt_w0",
-                    "%r_bt_sh",
-                    "%r_bt_any",
-                    "%r_bt_q",
-                    "%r_bt_t",
-                    "%r_bt_prev",
-                    "%r_bt_next",
-                    "%r_bt_v",
-                    "%r_bt_bal",
-                ],
-            ),
-            PtxRegDecl::named(
-                PtxType::U64,
-                &[
-                    "%rd_smem",
-                    "%rd_tmap_q",
-                    "%rd_tmap_k",
-                    "%rd_tmap_v",
-                    "%rd_dq",
-                    "%rd_dk",
-                    "%rd_tmp",
-                    "%rd_lse",
-                    "%rd_out",
-                    "%rd_bh_off",
-                    "%rd_off",
-                    "%rd_ptr",
-                    "%rd_bt_wstride",
-                    "%rd_bt_cur",
-                    "%rd_bt_tmp",
-                ],
-            ),
-            PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_o", o_regs),
-        ], two_row_fwd_f32_regs(), surface::causal_grid_remap_registers(causal_remap)]
-        .concat(),
-        body: body.into(),
-    }
+            PtxRegDecl::named(PtxType::U32, &[
+                "%r_v_prev", "%r_empty_prev", "%r_cons_tid", "%r_cons_warp", "%r_q_r0", "%r_q_r1", "%r_wg", "%r_iter",
+                "%r_phase", "%r_stage", "%r_kv_bar", "%r_empty_bar", "%r_step_a", "%r_step_b", "%r_row_cur", "%r_bt_w0",
+                "%r_bt_sh", "%r_bt_any", "%r_bt_q", "%r_bt_t", "%r_bt_prev", "%r_bt_next", "%r_bt_v", "%r_bt_bal",
+            ]),
+            PtxRegDecl::named(PtxType::U64, &[
+                "%rd_tmap_q", "%rd_tmap_k", "%rd_tmap_v", "%rd_dq", "%rd_dk", "%rd_bt_wstride", "%rd_bt_cur",
+                "%rd_bt_tmp",
+            ]),
+        ], two_row_fwd_regs(p_regs, s_regs, o_regs), surface::causal_grid_remap_registers(causal_remap)]
+        .concat(), body.into(),
+    )
 }
 
 /// Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) and Consumer Blackwell (`sm_120a`) full-tile register-resident
@@ -11172,17 +11090,10 @@ fn build_mma_sync_attn_kernel(
     }
     emit_pdl_exit(&mut body, spec.uses_pdl, None);
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, uses_tma, false),
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), packed_q_tail_registers(spec), key_load_registers(spec, KeyPagePrefetch::None, &[
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, uses_tma, false), [threads_per_block, 1, 1],
+        (Some(1), (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1])), Some("smem_buf".into()),
+        with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), packed_q_tail_registers(spec), key_load_registers(spec, KeyPagePrefetch::None, &[
             "%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%rd_k", "%rd_v", "%rd_ptr",
             "%rd_tmp", "%p_cp_done", "%p_cp_in",
         ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(),
@@ -11207,120 +11118,26 @@ fn build_mma_sync_attn_kernel(
         } else {
             Vec::new()
         }, tf32_registers(spec), vec![
-            PtxRegDecl::named(
-                PtxType::Pred,
-                &[
-                    "%p_w0",
-                    "%p_done",
-                    "%p_t0",
-                    "%p_kdone",
-                    "%p_wait",
-                    "%p_arr",
-                    "%p_mask",
-                    "%p_m2",
-                    "%p_all_masked0",
-                    "%p_all_masked1",
-                    "%p_wrap",
-                    "%p_cp_done",
-                    "%p_cp_in",
-                    "%p_zero_l",
-                    "%p_lse_w",
-                    "%p_in_q",
-                    "%p_pos_scale",
-                ],
-            ),
-            PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
-            PtxRegDecl::named(
-                PtxType::U32,
-                &[
-                    "%r_tid",
-                    "%r_lane",
-                    "%r_warp",
-                    "%r_group",
-                    "%r_col_lane",
-                    "%r_bid_q",
-                    "%r_bid_bh",
-                    "%r_bid_kv",
-                    "%r_q_row_base",
-                    "%r_q_last",
-                    "%r_win_hi",
-                    "%r_local_q",
-                    "%r_q_r1",
-                    "%r_q_tok",
-                    "%r_q_tok1",
-                    "%r_kv_col",
-                    "%r_kv_tok",
-                    "%r_seq_q",
-                    "%r_seq_kv",
-                    "%r_kv_end",
-                    "%r_smem32",
-                    "%r_q_addr",
-                    "%r_kv",
-                    "%r_kv0",
-                    "%r_kv_tiles",
-                    "%r_kv_steps",
-                    "%r_kv_smem",
-                    "%r_kv_bars",
-                    "%r_load_kv",
-                    "%r_kidx",
-                    "%r_par",
-                    "%r_boff",
-                    "%r_sbase",
-                    "%r_stage",
-                    "%r_kv_bar",
-                    "%r_k_addr",
-                    "%r_v_addr",
-                    "%r_cp",
-                    "%r_cp_bytes",
-                    "%r_cp_row",
-                    "%r_cp_col",
-                    "%r_g_row",
-                    "%r_src_size",
-                    "%r_dst",
-                    "%r_lm_arow",
-                    "%r_lm_acol",
-                    "%r_lm_brow",
-                    "%r_lm_b4row",
-                    "%r_lm_bcol",
-                    "%r_q_warp_row",
-                    "%r_k_row",
-                    "%r_ld_a",
-                    "%r_ld_b",
-                    "%r_swz",
-                    "%r_v_row",
-                    "%r_col_base",
-                    "%r_row_cur",
-                    "%r_col_cur",
-                ],
-            ),
+            PtxRegDecl::named(PtxType::Pred, &[
+                "%p_w0", "%p_done", "%p_t0", "%p_kdone", "%p_wait", "%p_arr", "%p_wrap", "%p_cp_done", "%p_cp_in",
+            ]),
+            PtxRegDecl::named(PtxType::U32, &[
+                "%r_warp", "%r_q_r1", "%r_kv0", "%r_kv_tiles", "%r_kv_steps", "%r_kv_smem", "%r_kv_bars", "%r_load_kv",
+                "%r_kidx", "%r_par", "%r_boff", "%r_sbase", "%r_stage", "%r_kv_bar", "%r_cp", "%r_cp_bytes",
+                "%r_cp_row", "%r_cp_col", "%r_g_row", "%r_src_size", "%r_dst", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow",
+                "%r_lm_b4row", "%r_lm_bcol", "%r_q_warp_row", "%r_k_row", "%r_ld_a", "%r_ld_b", "%r_swz", "%r_v_row",
+                "%r_row_cur",
+            ]),
             PtxRegDecl::named(
                 PtxType::B32,
                 &["%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1", "%r_b2", "%r_b3", "%r_b4", "%r_b5", "%r_b6", "%r_b7"],
             ),
-            PtxRegDecl::named(
-                PtxType::U64,
-                &[
-                    "%rd_smem",
-                    "%rd_tmap_q",
-                    "%rd_tmap_k",
-                    "%rd_tmap_v",
-                    "%rd_q",
-                    "%rd_k",
-                    "%rd_v",
-                    "%rd_bh_off",
-                    "%rd_lse",
-                    "%rd_out",
-                    "%rd_off",
-                    "%rd_tmp",
-                    "%rd_ptr",
-                ],
-            ),
-            PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_o", o_regs),
-        ], two_row_fwd_f32_regs(), surface::causal_grid_remap_registers(causal_remap)]
-        .concat()),
-        body: body.into(),
-    }
+            PtxRegDecl::named(PtxType::U64, &[
+                "%rd_tmap_q", "%rd_tmap_k", "%rd_tmap_v", "%rd_q", "%rd_k", "%rd_v",
+            ]),
+        ], two_row_fwd_regs(p_regs, s_regs, o_regs), surface::causal_grid_remap_registers(causal_remap)]
+        .concat()), body.into(),
+    )
 }
 
 /// Whether a dense `[tile_rows, row_bytes]` 16-byte `cp.async.cg` tile load can use the unrolled
@@ -12179,42 +11996,22 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     }
     emit_pdl_exit(&mut body, spec.uses_pdl, None);
 
-    PtxKernel {
-        name: spec.symbol.clone(),
-        params: attention_params(spec, false, false),
-        directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [
+    block_kernel(
+        spec.symbol.clone(), attention_params(spec, false, false), [threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_buf".into()),
+        [
             surface::surface_registers(spec, &["0", "1"]),
             vec![
-                PtxRegDecl::named(
-                    PtxType::Pred,
-                    &[
-                        "%p_kdone", "%p_more", "%p_mask", "%p_m2", "%p_all_masked0", "%p_all_masked1",
-                        "%p_cp_done", "%p_cp_in", "%p_zero_l", "%p_lse_w", "%p_in_q", "%p_pos_scale",
-                    ],
-                ),
-                PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
+                PtxRegDecl::named(PtxType::Pred, &[
+                    "%p_kdone", "%p_more", "%p_cp_done", "%p_cp_in",
+                ]),
                 PtxRegDecl::bank(PtxType::B32, "%r_q", if two_frag { p_regs } else { 1 }),
-                PtxRegDecl::named(
-                    PtxType::U32,
-                    &[
-                        "%r_tid", "%r_zero", "%r_lane", "%r_warp", "%r_group", "%r_col_lane",
-                        "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base", "%r_q_last", "%r_win_hi",
-                        "%r_local_q", "%r_q_tok", "%r_q_tok1", "%r_q_tok2", "%r_q_tok3",
-                        "%r_kv_col", "%r_kv_tok", "%r_seq_q", "%r_seq_kv", "%r_kv_end",
-                        "%r_smem32", "%r_q_addr", "%r_k_addr", "%r_v_addr", "%r_kv", "%r_kv_next",
-                        "%r_cp", "%r_cp_bytes", "%r_cp_row", "%r_cp_col", "%r_g_row", "%r_src_size", "%r_dst",
-                        "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_b4row", "%r_lm_bcol",
-                        "%r_q_warp_row", "%r_q_warp_row1", "%r_k_row", "%r_v_row", "%r_ld_a", "%r_ld_b", "%r_swz",
-                        "%r_col_base", "%r_col_cur",
-                    ],
-                ),
+                PtxRegDecl::named(PtxType::U32, &[
+                    "%r_zero", "%r_warp", "%r_q_tok2", "%r_q_tok3", "%r_kv_next", "%r_cp", "%r_cp_bytes", "%r_cp_row",
+                    "%r_cp_col", "%r_g_row", "%r_src_size", "%r_dst", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow",
+                    "%r_lm_b4row", "%r_lm_bcol", "%r_q_warp_row", "%r_q_warp_row1", "%r_k_row", "%r_v_row", "%r_ld_a",
+                    "%r_ld_b", "%r_swz",
+                ]),
                 PtxRegDecl::named(
                     PtxType::B32,
                     &[
@@ -12223,32 +12020,26 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
                         "%r_sfa", "%r_sfb",
                     ],
                 ),
-                PtxRegDecl::named(
-                    PtxType::U64,
-                    &[
-                        "%rd_smem", "%rd_q", "%rd_k", "%rd_v", "%rd_q0", "%rd_k0", "%rd_v0",
-                        "%rd_bh_off", "%rd_lse", "%rd_out", "%rd_off", "%rd_tmp", "%rd_ptr", "%rd_safe", "%rd_use",
-                    ],
-                ),
-                PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
+                PtxRegDecl::named(PtxType::U64, &[
+                    "%rd_q", "%rd_k", "%rd_v", "%rd_q0", "%rd_k0", "%rd_v0", "%rd_safe", "%rd_use",
+                ]),
                 PtxRegDecl::bank(PtxType::F32, "%f_t", if two_frag { s_regs } else { 1 }),
-                PtxRegDecl::bank(PtxType::F32, "%f_o", o_regs),
                 PtxRegDecl::bank(PtxType::F32, "%f_u", if two_frag { o_regs } else { 1 }),
                 PtxRegDecl::named(
                     PtxType::F32,
                     &["%f_m2", "%f_m3", "%f_l2", "%f_l3", "%f_row_max2", "%f_row_max3"],
                 ),
             ],
-            two_row_fwd_f32_regs(),
+            two_row_fwd_regs(p_regs, s_regs, o_regs),
             surface::causal_grid_remap_registers(causal_remap),
         ]
-        .concat(),
-        body: body.into(),
-    }
+        .concat(), body.into(),
+    )
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::codegen::ir::KernelDirectives;
     /// The merge of the vector kernels' split decode `req` plans for `target_sm` (its splits), of no sinks or carried
     /// state.
     fn merge_of(

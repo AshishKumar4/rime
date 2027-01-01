@@ -19,6 +19,7 @@
 //! - Parallel SMEM expert prefix sum (`(G + 1) * 4 B` trailer) + branch-free `ceil(log2(G))`-step
 //!   binary search replaces the serial `L_GRP_LOOP` global scan across empty experts for arbitrary `G`.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_cute::{
     BlockScaleKind, MmaAtom, MmaOperandType, SwizzleMode, TiledMma,
     encode_tcgen05_smem_desc, swizzle_lbo_sbo,
@@ -46,7 +47,7 @@ use crate::codegen::gemm::plan::{
     WEIGHT_ONLY_TMEM_TURNS, weight_only_tcgen05_resolved_layout, weight_only_tcgen05_stage_layout,
 };
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
+    MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
     emit_smem_desc_base, emit_smem_desc_steps, emit_tcgen05_local_row_map,
 };
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -886,19 +887,11 @@ fn finish_was_a_kernel(
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(ctas_per_sm),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(ctas_per_sm), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// Emits the Blackwell (`sm_100a`/`sm_103a`) `tcgen05` weight-only grouped GEMM kernel.

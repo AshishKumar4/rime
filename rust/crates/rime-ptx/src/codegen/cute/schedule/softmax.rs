@@ -124,12 +124,12 @@ fn emit_column_64col_vis_mask(body: &mut Vec<String>, spec: &Domain<'_>, q_reg: 
             format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
             "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
         ]),
-        TileMask::Causal => body.extend([
+        TileMask::LowerTriangle => body.extend([
             format!("max.u32 %r_vm_lo, {q_reg}, %r_kv_tok;"),
             format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
             "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
         ]),
-        TileMask::SlidingWindow { window_size } => body.extend([
+        TileMask::LowerBand { width: window_size } => body.extend([
             format!("max.u32 %r_vm_lo, {q_reg}, %r_kv_tok;"),
             format!("add.u32 %r_vm_t, %r_kv_tok, {window_size};"),
             format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
@@ -157,16 +157,16 @@ fn emit_column_64col_vis_mask(body: &mut Vec<String>, spec: &Domain<'_>, q_reg: 
                 "not.pred %p_m2, %p_any_sg;".into(),
                 "and.pred %p_vm, %p_vm, %p_m2;".into(),
             ]),
-            TileMask::Causal => body.extend([
+            TileMask::LowerTriangle => body.extend([
                 format!("setp.eq.u32 %p_any_sg, {sg_q_reg}, 0;"),
                 "or.pred %p_any_sg, %p_any_sg, %p_kv_le1;".into(),
                 "not.pred %p_m2, %p_any_sg;".into(),
                 "and.pred %p_vm, %p_vm, %p_m2;".into(),
             ]),
-            TileMask::SlidingWindow { window_size: 1 } => {
+            TileMask::LowerBand { width: 1 } => {
                 body.push("setp.lt.u32 %p_vm, %r_tid, 0;".into());
             }
-            TileMask::SlidingWindow { .. } => body.extend([
+            TileMask::LowerBand { .. } => body.extend([
                 format!("setp.eq.u32 %p_any_sg, {sg_q_reg}, 0;"),
                 "or.pred %p_any_sg, %p_any_sg, %p_kv_le1;".into(),
                 format!("add.u32 %r_vm_t, {sg_q_reg}, {};", if single_word { 31 } else { 63 }),
@@ -218,14 +218,14 @@ fn emit_column_mask_8col(
             let c = reg_off + i;
             match spec.mask {
                 TileMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_dp{c}, 0f00000000;")),
-                TileMask::Causal => {
+                TileMask::LowerTriangle => {
                     let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
                     body.push(format!("@{pred} mov.f32 %f_dp{c}, 0f00000000;"));
                 }
-                TileMask::SlidingWindow { window_size: 1 } => {
+                TileMask::LowerBand { width: 1 } => {
                     body.push(format!("mov.f32 %f_dp{c}, 0f00000000;"));
                 }
-                TileMask::SlidingWindow { .. } => body.extend([
+                TileMask::LowerBand { .. } => body.extend([
                     format!("add.u32 %r_vm_t, {q_base_reg}, {col};"),
                     "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
                     "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
@@ -375,11 +375,11 @@ fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Domain<'_>) {
     ]);
     match spec.mask {
         TileMask::Full => {}
-        TileMask::Causal => body.extend([
+        TileMask::LowerTriangle => body.extend([
             "setp.le.u32 %p_m2, %r_step_a, %r_q;".into(),
             "and.pred %p_whole, %p_whole, %p_m2;".into(),
         ]),
-        TileMask::SlidingWindow { window_size } => body.extend([
+        TileMask::LowerBand { width: window_size } => body.extend([
             "setp.le.u32 %p_m2, %r_step_a, %r_q;".into(),
             "and.pred %p_whole, %p_whole, %p_m2;".into(),
             format!("add.u32 %r_step_a, %r_kv_wg_base, {window_size};"),
@@ -523,11 +523,11 @@ pub(super) fn emit_softmax_gradient(
                             ]);
                             match spec.mask {
                                 TileMask::Full => {}
-                                TileMask::Causal => body.extend([
+                                TileMask::LowerTriangle => body.extend([
                                     format!("setp.le.u32 %p_m2, {k_reg}, %r_q_tok;"),
                                     "and.pred %p_mask, %p_mask, %p_m2;".into(),
                                 ]),
-                                TileMask::SlidingWindow { window_size } => body.extend([
+                                TileMask::LowerBand { width: window_size } => body.extend([
                                     format!("setp.le.u32 %p_m2, {k_reg}, %r_q_tok;"),
                                     "and.pred %p_mask, %p_mask, %p_m2;".into(),
                                     format!("sub.u32 %r_step_a, %r_q_tok, {k_reg};"),
@@ -584,8 +584,8 @@ pub(super) fn emit_softmax_gradient(
                             body.push(format!("@%p_whole bra {skip};"));
                             match spec.mask {
                                 TileMask::Full => body.push(format!("@%p_kv_le1 mov.f32 {dp_bank}{i}, 0f00000000;")),
-                                TileMask::SlidingWindow { window_size: 1 } => body.push(format!("mov.f32 {dp_bank}{i}, 0f00000000;")),
-                                TileMask::Causal | TileMask::SlidingWindow { .. } => {
+                                TileMask::LowerBand { width: 1 } => body.push(format!("mov.f32 {dp_bank}{i}, 0f00000000;")),
+                                TileMask::LowerTriangle | TileMask::LowerBand { .. } => {
                                     body.extend([
                                         "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
                                         format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
@@ -593,7 +593,7 @@ pub(super) fn emit_softmax_gradient(
                                         "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
                                         "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
                                     ]);
-                                    if matches!(spec.mask, TileMask::SlidingWindow { .. }) {
+                                    if matches!(spec.mask, TileMask::LowerBand { .. }) {
                                         body.extend([
                                             "setp.ge.u32 %p_mask, %r_q_tok, %r_sg_cut;".into(),
                                             "or.pred %p_m2, %p_m2, %p_mask;".into(),
@@ -703,9 +703,9 @@ pub(super) fn emit_softmax_gradient(
                             let col = c8 + i;
                             match spec.mask {
                                 TileMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_s{col}, 0f00000000;")),
-                                TileMask::Causal => body.push(format!("@{} mov.f32 %f_s{col}, 0f00000000;", if col == 0 { "%p_any_sg" } else { "%p_kv_le1" })),
-                                TileMask::SlidingWindow { window_size: 1 } => body.push(format!("mov.f32 %f_s{col}, 0f00000000;")),
-                                TileMask::SlidingWindow { .. } => body.extend([
+                                TileMask::LowerTriangle => body.push(format!("@{} mov.f32 %f_s{col}, 0f00000000;", if col == 0 { "%p_any_sg" } else { "%p_kv_le1" })),
+                                TileMask::LowerBand { width: 1 } => body.push(format!("mov.f32 %f_s{col}, 0f00000000;")),
+                                TileMask::LowerBand { .. } => body.extend([
                                     format!("add.u32 %r_vm_t, %r_q_tok, {col};"),
                                     "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
                                     "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),

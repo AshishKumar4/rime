@@ -12389,7 +12389,7 @@ private theorem blackwell_dense_swapped_ab_eligible_spec
         cases req.uses_clc
         · simp only [WP.spec_ok]; intro _; exact ⟨hk, hsc, hfam, htma, trivial⟩
         · simp only [WP.spec_ok]; intro h; exact absurd h (by decide)
-      · simp only [↓reduceIte, WP.spec_ok]; intro h; exact False.elim h
+      · simp only [↓reduceIte, WP.spec_ok]; exact fun h => absurd h Bool.false_ne_true
     cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · exact hacc
     · exact hacc

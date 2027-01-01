@@ -1,7 +1,7 @@
 //! External tensor coordinates and gradient boundary expressions.
 
 use rime_schedule::ir::BufferId;
-use rime_schedule::tile_graph::LoopWalkOrder;
+use rime_schedule::tile_graph::{LoopWalkOrder, TileMask};
 use crate::codegen::cute::schedule::{
     PtxLaunchInterface, builder as tb,
     fragment::{Coordinates, Domain, FragmentSource, IndexSlots, LaneLayout, emit_tmem_row_at},
@@ -49,10 +49,14 @@ impl<'a> Surface<'a> {
             minnctapersm: pt.minnctapersm,
             aux_smem_view: pt.aux_smem_view,
             domain: Domain {
-                coordinates: self, mask: spec.walk_mask(), tile_rows: spec.block_q,
+                coordinates: self,
+                mask: match spec.walk_mask() {
+                    AttentionMask::Full => TileMask::Full,
+                    AttentionMask::Causal => TileMask::LowerTriangle,
+                    AttentionMask::SlidingWindow { window_size } => TileMask::LowerBand { width: window_size },
+                },
+                tile_rows: spec.block_q,
                 packed: spec.packed_heads, group: spec.bwd_gqa_group(),
-                group_stride: spec.gqa_ratio, partitions: spec.bwd_gqa_splits(),
-                inner_count: spec.surface.heads, indexed: spec.reads_rows(),
                 walk_columns: spec.walks_keys(), max_tiles: spec.most_tiles(),
                 uses_pdl: spec.uses_pdl, accurate: spec.surface.accurate, output_only: spec.surface.output_only,
                 softcap: spec.softcap, exact_softcap: attn::exact_softcap(spec), residual: spec.keeps_tail(),
@@ -65,6 +69,11 @@ impl<'a> Surface<'a> {
 impl Coordinates for Surface<'_> {
     fn origin(&self, body: &mut Vec<String>, order: LoopWalkOrder) {
         emit_tile_origin_order(body, self.spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, order);
+    }
+
+    fn batch_origin(&self, body: &mut Vec<String>) {
+        // All lanes of an index batch are inside one query group.
+        super::bwd::emit_query_group(body, self.spec, "0", ("%r_bid_bh", "%r_q_head"));
     }
 
     fn mask_addresses(&self, body: &mut Vec<String>) {
