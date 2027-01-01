@@ -4860,13 +4860,13 @@ mod tests {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
         // With register carry, automatic selection fits 2 stages and 2 CTAs/SM at `bv=32`.
         linear.req.batch = facts.multiprocessors;
-        let (auto_planned, auto_layout) = plan_chunk_fwd_h_internal(linear, facts).unwrap();
+        let (auto_planned, auto_layout, _) = plan_chunk_fwd_h_internal(linear, facts).unwrap();
         let auto_plan = auto_planned.launch_plan.unwrap();
         assert_eq!((auto_plan.value_block, auto_plan.stages, auto_layout.total_bytes), (32, 2, 45 * 1024));
         // Requesting the whole 128-value block still fits in 99 KiB without the delta rule's `h16` copy
         // (whereas delta rule at `bv=128` exceeds 99 KiB).
         linear.req.requested_value_block = 128;
-        let (planned, layout) = plan_chunk_fwd_h_internal(linear, facts).unwrap();
+        let (planned, layout, _) = plan_chunk_fwd_h_internal(linear, facts).unwrap();
         let plan = planned.launch_plan.unwrap();
         assert_eq!((plan.value_block, plan.stages, layout.total_bytes), (128, 1, 99 * 1024));
         let mut delta = linear;
@@ -7844,7 +7844,7 @@ mod tests {
                     max_smem_bytes: 64 * 1024,
                     ..NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap()
                 };
-                let (_, _, o256_dk_tile) = plan_chunk_fwd_o_internal(o256_bf16_spec, tight_sm120).unwrap();
+                let (_, _, o256_dk_tile, _) = plan_chunk_fwd_o_internal(o256_bf16_spec, tight_sm120).unwrap();
                 assert_eq!(o256_dk_tile, CHUNK, "tight Sm120a BF16 Dk=256 cfwd_o must stream dk_tile=64");
                 let o256_tight = emit_recurrence_chunk_fwd_o_ptx_with_facts(o256_bf16_spec, tight_sm120).unwrap();
                 assert!(o256_tight.formal_abi.tma_expectations.is_empty(), "streamed-dk BF16 cfwd_o must stay non-TMA");
@@ -10222,7 +10222,6 @@ mod tests {
                     ReductionIoDType::Bf16,
                     RecurrencePlanRequest {
                         kind,
-                        target_sm: TargetSm::Sm103a,
                         dtype: MmaDType::Bf16,
                         decay: DecayKind::PerHead,
                         batch: BATCH as u32,
@@ -10254,11 +10253,10 @@ mod tests {
             };
 
             let hk = emit_recurrence_chunk_fwd_h_ptx(mk_r(RecurrenceKernelKind::ChunkState, true, false)).unwrap();
-            let hbv = hk.launch_plan.unwrap().value_block;
-            let (hx, hy) = if matches!(hk.formal_abi.grid_rules[0], GridDimRule::Fixed(_)) {
-                (dv as u32 / hbv, ROWS as u32)
-            } else {
-                (ROWS as u32, dv as u32 / hbv)
+            let (hx, hy) = match (hk.formal_abi.grid_rules[0], hk.formal_abi.grid_rules[1]) {
+                (GridDimRule::Fixed(vb), _) => (vb, ROWS as u32),
+                (_, GridDimRule::Fixed(vb)) => (ROWS as u32, vb),
+                _ => (ROWS as u32, 1),
             };
             let h_out = run_chunk_test_kernel(
                 &hk,
@@ -10279,11 +10277,10 @@ mod tests {
             let hc_b = h_out[5].clone();
 
             let dqk = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_r(RecurrenceKernelKind::ChunkBwdDqDh, false, false)).unwrap();
-            let dbv = dqk.launch_plan.unwrap().value_block;
-            let (dx, dy) = if matches!(dqk.formal_abi.grid_rules[0], GridDimRule::Fixed(_)) {
-                (dv as u32 / dbv, ROWS as u32)
-            } else {
-                (ROWS as u32, dv as u32 / dbv)
+            let (dx, dy) = match (dqk.formal_abi.grid_rules[0], dqk.formal_abi.grid_rules[1]) {
+                (GridDimRule::Fixed(vb), _) => (vb, ROWS as u32),
+                (_, GridDimRule::Fixed(vb)) => (ROWS as u32, vb),
+                _ => (ROWS as u32, 1),
             };
             let dq_out = run_chunk_test_kernel(
                 &dqk,
