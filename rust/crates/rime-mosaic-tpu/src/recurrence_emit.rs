@@ -44,7 +44,7 @@ pub(crate) fn emit_tpu_matmul_op(
     );
 }
 
-/// Emits 2D `(row_idx, col_idx)` as `vector<m x n x i32>` without any 1D `i1` broadcast.
+/// Emits 2D `(row_idx, col_idx)` as `vector<m x n x i32>` via hardware-native `tpu.iota`.
 fn emit_2d_coords_i32(
     out: &mut String,
     indent: &str,
@@ -52,33 +52,8 @@ fn emit_2d_coords_i32(
     m: u64,
     n: u64,
 ) -> (String, String) {
-    let r_idx_vty = format!("vector<{m}xindex>");
-    let c_idx_vty = format!("vector<{n}xindex>");
-    let r_i32_vty = format!("vector<{m}xi32>");
-    let r1_i32_vty = format!("vector<{m}x1xi32>");
-    let c_i32_vty = format!("vector<{n}xi32>");
-    let mn_i32_vty = format!("vector<{m}x{n}xi32>");
-    let rs = next_ssa("rc_rs");
-    let r32 = next_ssa("rc_r32");
-    let r1 = next_ssa("rc_r1");
-    let r2 = next_ssa("rc_r2");
-    let _ = writeln!(out, "{indent}{rs} = vector.step : {r_idx_vty}");
-    let _ = writeln!(out, "{indent}{r32} = arith.index_cast {rs} : {r_idx_vty} to {r_i32_vty}");
-    let _ = writeln!(out, "{indent}{r1} = vector.shape_cast {r32} : {r_i32_vty} to {r1_i32_vty}");
-    let _ = writeln!(out, "{indent}{r2} = vector.broadcast {r1} : {r1_i32_vty} to {mn_i32_vty}");
-    let c2 = if m == n {
-        let c = next_ssa("rc_c2");
-        let _ = writeln!(out, "{indent}{c} = vector.broadcast {r32} : {c_i32_vty} to {mn_i32_vty}");
-        c
-    } else {
-        let cs = next_ssa("rc_cs");
-        let c32 = next_ssa("rc_c32");
-        let c = next_ssa("rc_c2");
-        let _ = writeln!(out, "{indent}{cs} = vector.step : {c_idx_vty}");
-        let _ = writeln!(out, "{indent}{c32} = arith.index_cast {cs} : {c_idx_vty} to {c_i32_vty}");
-        let _ = writeln!(out, "{indent}{c} = vector.broadcast {c32} : {c_i32_vty} to {mn_i32_vty}");
-        c
-    };
+    let r2 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], 0, "rc_r2");
+    let c2 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], 1, "rc_c2");
     (r2, c2)
 }
 
@@ -1108,19 +1083,12 @@ pub(crate) fn emit_tpu_terminal_grad_accum(
         let c_vty = format_mlir_vector(&[c], ScalarDType::F32);
         let row1_dk_vty = format_mlir_vector(&[1, dk], ScalarDType::F32);
         let v1_vty = format_mlir_vector(&[1], ScalarDType::F32);
-        let c_idx_vty = format!("vector<{c}xindex>");
-        let c_i32_vty = format!("vector<{c}xi32>");
-        let c_i1_vty = format!("vector<{c}xi1>");
         let t2 = next_ssa("tg_t2");
         let z1 = next_ssa("tg_z1");
         let r1 = next_ssa("tg_r1");
         let t_s = next_ssa("tg_ts");
         let t_v = next_ssa("tg_tv");
-        let zc = next_ssa("tg_zc");
-        let st = next_ssa("tg_st");
-        let st32 = next_ssa("tg_s32");
-        let cl = next_ssa("tg_cl");
-        let is_last = next_ssa("tg_il");
+        let one_hot = next_ssa("tg_oh");
         let delta = next_ssa("tg_dl");
         let out_v = next_ssa("tg_out");
         let _ = writeln!(out, "{indent}{t2} = vector.shape_cast {term_dk} : {dk_vty} to {row1_dk_vty}");
@@ -1128,12 +1096,9 @@ pub(crate) fn emit_tpu_terminal_grad_accum(
         let _ = writeln!(out, "{indent}{r1} = vector.multi_reduction <add>, {t2}, {z1} [1] : {row1_dk_vty} to {v1_vty}");
         let _ = writeln!(out, "{indent}{t_s} = vector.extract {r1}[0] : f32 from {v1_vty}");
         let _ = writeln!(out, "{indent}{t_v} = vector.broadcast {t_s} : f32 to {c_vty}");
-        let _ = writeln!(out, "{indent}{zc} = arith.constant dense<0.0> : {c_vty}");
-        let _ = writeln!(out, "{indent}{st} = vector.step : {c_idx_vty}");
-        let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : {c_idx_vty} to {c_i32_vty}");
-        let _ = writeln!(out, "{indent}{cl} = arith.constant dense<{c_last}> : {c_i32_vty}");
-        let _ = writeln!(out, "{indent}{is_last} = arith.cmpi eq, {st32}, {cl} : {c_i32_vty}");
-        let _ = writeln!(out, "{indent}{delta} = arith.select {is_last}, {t_v}, {zc} : {c_i1_vty}, {c_vty}");
+        let oh_elems = (0..c).map(|i| if i == c_last { "1.0" } else { "0.0" }).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "{indent}{one_hot} = arith.constant dense<[{oh_elems}]> : {c_vty}");
+        let _ = writeln!(out, "{indent}{delta} = arith.mulf {t_v}, {one_hot} : {c_vty}");
         let _ = writeln!(out, "{indent}{out_v} = arith.addf {dg_in}, {delta} : {c_vty}");
         out_v
     } else {

@@ -555,6 +555,33 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
     })
 }
 
+/// Emits a Mosaic TPU `i32` coordinate ramp `0..shape[dim]` with ZERO `vector.step` (which
+/// `libtpu`'s `infer-vector-layout` rejects):
+/// - Rank >= 2: hardware-native `tpu.iota {dimension = dim : i32} : vector<...xi32>` already
+///   broadcast across all other axes (avoiding 1D `i1` reshapes/broadcasts too).
+/// - Rank == 1: inline `arith.constant dense<[0, 1, ..., len-1]> : vector<{len}xi32>` so 1D
+///   ramps lower cleanly without requiring 2D `tpu.iota` rank.
+pub(crate) fn emit_tpu_iota_i32(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    shape: &[u64],
+    dim: usize,
+    prefix: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let i32_vty = format_mlir_vector(shape, ScalarDType::I32);
+    let r = next_ssa(prefix);
+    if shape.len() >= 2 {
+        let _ = writeln!(out, "{indent}{r} = tpu.iota {{dimension = {dim} : i32}} : {i32_vty}");
+    } else {
+        let len = shape[0];
+        let elems = (0..len).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "{indent}{r} = arith.constant dense<[{elems}]> : {i32_vty}");
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
