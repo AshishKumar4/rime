@@ -1603,6 +1603,19 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
                             | crate::tile_graph::ReduceKind::RmsNormBwd { .. }
                             | crate::tile_graph::ReduceKind::ChunkDecay { .. }
+                            | crate::tile_graph::ReduceKind::ChunkCumsum { .. }
+                            | crate::tile_graph::ReduceKind::UnitLowerTriSolve
+                            | crate::tile_graph::ReduceKind::RowDotSum { per_col: true, .. }
+                            | crate::tile_graph::ReduceKind::TerminalGradAccum { .. }
+                            | crate::tile_graph::ReduceKind::GatedRmsNorm { .. }
+                            | crate::tile_graph::ReduceKind::QkNormRope { .. }
+                    )
+                );
+                let custom_shape = matches!(
+                    red_att,
+                    Some(
+                        crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
+                            | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
                     )
                 );
                 if preserves_shape {
@@ -1612,6 +1625,8 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             detail: format!("dst({}) shape {:?} != src shape {:?}", dv.id, dv.shape, sv.shape),
                         });
                     }
+                } else if custom_shape {
+                    // Exact [C, Dk] <-> [C, C] shape validated by `validate_tiled_program`.
                 } else {
                     let expected = sv.elements() / sv.shape[ax].max(1);
                     if dv.elements() != expected {
@@ -1905,17 +1920,59 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             }
                         }
                     }
-                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view: Some(g_id), .. }) => {
-                        if canonical_root(*dst) == canonical_root(g_id) {
-                            return Err(ScheduleContractError::AliasConflict {
-                                op: "ChunkDecay",
-                                output: *dst,
-                                input: g_id,
-                            });
+                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view, starts_view, .. }) => {
+                        for r_id in g_view.into_iter().chain(starts_view) {
+                            if canonical_root(*dst) == canonical_root(r_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "ChunkDecay",
+                                    output: *dst,
+                                    input: r_id,
+                                });
+                            }
+                            let rv = find_view(r_id)?;
+                            check_readable(&initialized, &consumer_active, rv, "ChunkDecay aux")?;
+                            hb.check_read(&consumer_active, rv, role, epoch)?;
                         }
-                        let gv = find_view(g_id)?;
-                        check_readable(&initialized, &consumer_active, gv, "ChunkDecay g_view")?;
-                        hb.check_read(&consumer_active, gv, role, epoch)?;
+                    }
+                    Some(
+                        k @ (crate::tile_graph::ReduceKind::ChunkCumsum { .. }
+                        | crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
+                        | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
+                        | crate::tile_graph::ReduceKind::RowDotSum { .. }
+                        | crate::tile_graph::ReduceKind::TerminalGradAccum { .. }
+                        | crate::tile_graph::ReduceKind::GatedRmsNorm { .. }
+                        | crate::tile_graph::ReduceKind::QkNormRope { .. }),
+                    ) => {
+                        if let crate::tile_graph::ReduceKind::RowDotSum { add_to_dst: true, .. } = k
+                        {
+                            check_readable(&initialized, &consumer_active, dv, "RowDotSum dst")?;
+                            hb.check_read(&consumer_active, dv, role, epoch)?;
+                        }
+                        k.visit_auxiliary_views(|vid, is_read| {
+                            if is_read {
+                                if canonical_root(*dst) == canonical_root(vid) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "Reduce",
+                                        output: *dst,
+                                        input: vid,
+                                    });
+                                }
+                                let rv = find_view(vid)?;
+                                check_readable(&initialized, &consumer_active, rv, "Reduce aux read")?;
+                                hb.check_read(&consumer_active, rv, role, epoch)?;
+                            } else {
+                                let wv = find_view(vid)?;
+                                check_writable(wv, "Reduce aux write")?;
+                                if canonical_root(vid) == canonical_root(*src) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "Reduce",
+                                        output: vid,
+                                        input: *src,
+                                    });
+                                }
+                            }
+                            Ok(())
+                        })?;
                     }
                     _ => {}
                 }
@@ -2016,6 +2073,14 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     | Some(crate::tile_graph::ReduceKind::RmsNormBwd {
                         dw_view: Some(i_id),
                         ..
+                    })
+                    | Some(crate::tile_graph::ReduceKind::GatedRmsNorm {
+                        inv_view: Some(i_id),
+                        ..
+                    })
+                    | Some(crate::tile_graph::ReduceKind::PerKeyIntraGrad {
+                        dk_view: i_id,
+                        ..
                     }) => {
                         let iv = find_view(i_id)?;
                         hb.check_write(iv, role, epoch, None)?;
@@ -2083,7 +2148,11 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     }
                     _ => Vec::new(),
                 };
-                let is_row_prog = !extra_row_outs.is_empty();
+                let is_ragged_gemm = matches!(
+                    attachments.get(&op_idx),
+                    Some(crate::tile_graph::TileOpAttachment::RaggedGroupedGemm { .. })
+                );
+                let is_row_prog = !extra_row_outs.is_empty() || is_ragged_gemm;
                 for (i, &inp) in inputs.iter().enumerate() {
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;

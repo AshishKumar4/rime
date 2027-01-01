@@ -1272,9 +1272,11 @@ fn work_of(
             let req = plan.req;
             let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
             let flops = 2.0 * products;
-            let grouped = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
-            let exact_group = (grouped && req.groups == 1)
-                .then(|| (1 + u32::from(plan.b_parts), req.m));
+            let offsets_idx = plan.grouped_offsets_arg_index();
+            let grouped = offsets_idx.is_some();
+            let exact_group = offsets_idx
+                .filter(|_| req.groups == 1)
+                .map(|idx| (u32::from(idx), req.m));
             (
                 products,
                 KernelCost {
@@ -1696,6 +1698,25 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     assert!(routed_cost.bounded);
     assert_eq!(routed_cost.exact_group, Some((2, 128)));
     assert_eq!(routed_cost.hardware_flops, 2.0 * 128.0 * 128.0 * 128.0);
+    // `k_parts=2` 1-group GMM places `(a1, w1)` at operands 2..4 so `offsets` is operand 4
+    // (`exact_group == Some((4, 128))`) and total logical K is 256.
+    request.composite_name = COMPOSITE_GROUPED_GMM.into();
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[128, 128]),
+        tensor(Dtype::Bf16, &[1, 128, 128]),
+        tensor(Dtype::Bf16, &[128, 128]),
+        tensor(Dtype::Bf16, &[1, 128, 128]),
+        tensor(Dtype::S32, &[2]),
+    ];
+    request.results = vec![tensor(Dtype::F32, &[128, 128])];
+    request.attrs = vec![
+        ("k_parts".into(), AttrValue::I64(2)),
+        ("output_dtype".into(), AttrValue::Str("f32".into())),
+    ];
+    let (_, _, kp_cost) = work_full(&request);
+    assert!(kp_cost.bounded);
+    assert_eq!(kp_cost.exact_group, Some((4, 128)));
+    assert_eq!(kp_cost.hardware_flops, 2.0 * 128.0 * 128.0 * 256.0);
     // Each token has one independent four-tap product per channel.
     request.composite_name = COMPOSITE_DEPTHWISE_CONV1D_FWD.into();
     let x = tensor(Dtype::Bf16, &[2, 64, 256]);

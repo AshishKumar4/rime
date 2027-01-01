@@ -4736,11 +4736,24 @@ pub fn lower_tiled_schedule(
                 }
                 if let ReduceKind::ChunkDecay {
                     g_view,
+                    starts_view,
                     scale_bits,
                     mode,
                     base2,
                 } = red_kind
                 {
+                    if starts_view.is_some() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(
+                            "ChunkDecay starts_view is not yet lowered on NVIDIA PTX".into(),
+                        ));
+                    }
+                    if let Some(gv_id) = g_view
+                        && view_by_id[&gv_id].shape.len() != 1
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(
+                            "ChunkDecay 2D PerKeyDim g_view is not yet lowered on NVIDIA PTX".into(),
+                        ));
+                    }
                     used_softmax = true;
                     let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("ChunkDecay M exceeds u32".into())
@@ -4808,17 +4821,21 @@ pub fn lower_tiled_schedule(
                                 &mut body, gv, gst, gring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                             )?;
                             emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_m")?;
-                            if mode != ChunkDecayMode::CausalIntra {
-                                let exponent = if mode == ChunkDecayMode::RowToTerminal {
-                                    body.push("sub.f32 %f_alpha, %f_l, %f_m;".into());
-                                    "%f_alpha"
+                            if !matches!(mode, ChunkDecayMode::CausalIntra | ChunkDecayMode::StrictCausalIntra) {
+                                if mode == ChunkDecayMode::RowScale {
+                                    body.push("mul.f32 %f_alpha, %f_m, %f_sc;".into());
                                 } else {
-                                    "%f_m"
-                                };
-                                emit_exp_reg(&mut body, "%f_alpha", exponent);
-                                body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
+                                    let exponent = if mode == ChunkDecayMode::RowToTerminal {
+                                        body.push("sub.f32 %f_alpha, %f_l, %f_m;".into());
+                                        "%f_alpha"
+                                    } else {
+                                        "%f_m"
+                                    };
+                                    emit_exp_reg(&mut body, "%f_alpha", exponent);
+                                    body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
+                                }
                             }
-                        } else if mode != ChunkDecayMode::CausalIntra {
+                        } else if !matches!(mode, ChunkDecayMode::CausalIntra | ChunkDecayMode::StrictCausalIntra) {
                             body.push("mov.f32 %f_alpha, %f_sc;".into());
                         }
                     }
@@ -4827,10 +4844,11 @@ pub fn lower_tiled_schedule(
                     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {n_cols};"));
                     body.push(format!("@%p_kdone bra {l_ke};"));
                     body.push("add.u32 %r_idx, %r_off, %r_k;".into());
-                    if mode == ChunkDecayMode::CausalIntra {
-                        // Guard `j <= i` BEFORE evaluating `exp(g[i] - g[j])` so positive
-                        // upper-triangular differences can never overflow to +inf and yield NaN.
-                        body.push("setp.le.u32 %p_vld, %r_k, %r_row;".into());
+                    if matches!(mode, ChunkDecayMode::CausalIntra | ChunkDecayMode::StrictCausalIntra) {
+                        // Guard `j <= i` (or `j < i` for StrictCausalIntra) BEFORE evaluating
+                        // `exp(g[i] - g[j])` so upper-triangular differences never overflow.
+                        let cmp = if mode == ChunkDecayMode::StrictCausalIntra { "lt" } else { "le" };
+                        body.push(format!("setp.{cmp}.u32 %p_vld, %r_k, %r_row;"));
                         body.push("mov.f32 %f_a, 0f00000000;".into());
                         body.push(format!("@!%p_vld bra {l_st};"));
                         let (sg, sp) = emit_view_elem_addr(
@@ -4873,6 +4891,11 @@ pub fn lower_tiled_schedule(
                         body.push(format!("{skip}:"));
                     }
                     continue;
+                }
+                if !matches!(red_kind, ReduceKind::Sum | ReduceKind::Max) {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "ReduceKind::{red_kind:?} is not yet lowered on NVIDIA PTX"
+                    )));
                 }
                 let ax = *axis as usize;
                 let reduce_len = u32::try_from(src_v.shape[ax]).map_err(|_| {
@@ -5235,17 +5258,50 @@ pub fn lower_tiled_schedule(
                     if same_phys {
                         body.push(format!("{l_zdone}:"));
                     }
+                } else if matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::RaggedGroupedGemm { .. })) {
+                    return Err(ScheduleLowerError::UnsupportedFeature(
+                        "RaggedGroupedGemm is not yet lowered via cute/schedule NVIDIA PTX".into(),
+                    ));
                 } else {
-                    body.push("mov.f32 %f_acc, 0f00000000;".into());
-                    for inp in inputs {
-                        let iv = view_by_id[inp];
-                        let ist = view_storage[inp];
-                        let iring = consumer_ring_view_off.get(inp).copied();
-                        let (ig, ip) = emit_view_elem_addr(
-                            &mut body, iv, ist, iring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_load_elem_f32(&mut body, ig, ip, if ig { "%rd_a" } else { "%r_saddr" }, iv.dtype, "%f_a")?;
-                        body.push("add.f32 %f_acc, %f_acc, %f_a;".into());
+                    let bin_op = match prog.op_attachments.get(&op_idx) {
+                        Some(TileOpAttachment::ElementwiseOp(op)) => Some(*op),
+                        _ => None,
+                    };
+                    if let Some(op) = bin_op {
+                        for (idx, inp) in inputs.iter().enumerate() {
+                            let iv = view_by_id[inp];
+                            let ist = view_storage[inp];
+                            let iring = consumer_ring_view_off.get(inp).copied();
+                            let (ig, ip) = emit_view_elem_addr(
+                                &mut body, iv, ist, iring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(
+                                &mut body,
+                                ig,
+                                ip,
+                                if ig { "%rd_a" } else { "%r_saddr" },
+                                iv.dtype,
+                                if idx == 0 { "%f_acc" } else { "%f_a" },
+                            )?;
+                        }
+                        let ptx_op = match op {
+                            rime_schedule::tile_graph::ElementwiseBinOp::Add => "add.f32",
+                            rime_schedule::tile_graph::ElementwiseBinOp::Sub => "sub.f32",
+                            rime_schedule::tile_graph::ElementwiseBinOp::Mul => "mul.f32",
+                        };
+                        body.push(format!("{ptx_op} %f_acc, %f_acc, %f_a;"));
+                    } else {
+                        body.push("mov.f32 %f_acc, 0f00000000;".into());
+                        for inp in inputs {
+                            let iv = view_by_id[inp];
+                            let ist = view_storage[inp];
+                            let iring = consumer_ring_view_off.get(inp).copied();
+                            let (ig, ip) = emit_view_elem_addr(
+                                &mut body, iv, ist, iring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(&mut body, ig, ip, if ig { "%rd_a" } else { "%r_saddr" }, iv.dtype, "%f_a")?;
+                            body.push("add.f32 %f_acc, %f_acc, %f_a;".into());
+                        }
                     }
                     consumer_ring_view_off.remove(output);
                     let (og, op) = emit_view_elem_addr(

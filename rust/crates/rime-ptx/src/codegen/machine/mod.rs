@@ -5843,9 +5843,9 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::BulkLoad { dst, src, bytes, bar } => {
+            PtxInst::BulkLoad { dst, src, bytes, bar, cluster } => {
                 for lane in lanes(mask) {
-                    self.bulk_load((c, w, lane), pc, (dst, src, bytes, bar))?;
+                    self.bulk_load((c, w, lane), pc, (dst, src, bytes, bar), *cluster)?;
                 }
                 Ok(Next::Advance)
             }
@@ -7368,12 +7368,7 @@ impl<'a> Machine<'a> {
         // (non-multicast: `bar_cta`; multicast: `(target / 2) * 2 + (bar_cta % 2)`). Standard TMA
         // delivers onto each destination CTA's own barrier at `bar`.
         let (bar_cta, bar_off) = if cta_group_2 {
-            let raw_bar = self.known_operand(place, &bar.base, "a barrier address")?;
-            if (raw_bar >> 32) > 0 {
-                self.cluster_addr(place, bar)?
-            } else {
-                (c, (raw_bar as u32).wrapping_add(bar.offset as u32))
-            }
+            self.resolve_cluster_or_local_addr(place, bar, "a barrier address")?
         } else {
             (c, self.shared_addr(place, bar)?)
         };
@@ -7409,14 +7404,32 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// 1D TMA bulk copy (`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`):
-    /// copies `bytes` (positive multiple of 16) from global `src` into CTA shared `dst` and delivers
-    /// `bytes` of `complete_tx` onto `bar`.
+    /// Resolves a `.shared::cluster` operand that may hold either a `mapa`-tagged cluster address
+    /// (upper 32 bits nonzero) or an ordinary CTA-local shared offset (upper 32 bits zero, targeting
+    /// the issuing CTA).
+    pub(super) fn resolve_cluster_or_local_addr(
+        &self,
+        place: (usize, usize, usize),
+        addr: &Addr<u32>,
+        what: &str,
+    ) -> Step<(usize, u32)> {
+        let raw = self.known_operand(place, &addr.base, what)?;
+        if (raw >> 32) > 0 {
+            self.cluster_addr(place, addr)
+        } else {
+            Ok((place.0, (raw as u32).wrapping_add(addr.offset as u32)))
+        }
+    }
+
+    /// 1D TMA bulk copy (`cp.async.bulk.shared::{cta,cluster}.global.mbarrier::complete_tx::bytes`):
+    /// copies `bytes` (positive multiple of 16) from global `src` into CTA/cluster shared `dst`
+    /// and delivers `bytes` of `complete_tx` onto `bar`.
     fn bulk_load(
         &mut self,
         place: (usize, usize, usize),
         pc: usize,
         (dst, src, bytes, bar): (&Addr<u32>, &Addr<u32>, &Operand<u32>, &Addr<u32>),
+        cluster: bool,
     ) -> Step<()> {
         let (c, w, lane) = place;
         let nbytes_u64 = self.known_operand(place, bytes, "a bulk copy byte count")?;
@@ -7436,16 +7449,32 @@ impl<'a> Machine<'a> {
             }
             tally.record_shared(SharedRequest::BulkCopy { bytes: u64::from(nbytes), ctas: 1 });
         }
-        let at = self.shared_addr(place, dst)?;
+        let (dst_cta, at) = if cluster {
+            self.resolve_cluster_or_local_addr(place, dst, "a bulk destination address")?
+        } else {
+            (c, self.shared_addr(place, dst)?)
+        };
         self.check_aligned(at, 16)?;
-        let bar_off = self.shared_addr(place, bar)?;
+        let (bar_cta, bar_off) = if cluster {
+            self.resolve_cluster_or_local_addr(place, bar, "a bulk barrier address")?
+        } else {
+            (c, self.shared_addr(place, bar)?)
+        };
+        if cluster && dst_cta != bar_cta {
+            return Err(format!(
+                "1D cp.async.bulk requires dst (CTA {dst_cta}) and mbarrier (CTA {bar_cta}) in the same CTA (PTX ISA §9.7.8.24.5)"
+            ));
+        }
+        if dst_cta != c || bar_cta != c {
+            self.ctas[c].warps[w].touch_cluster(1 << lane);
+        }
         let by = self.agent(c, w, lane, Proxy::Async);
-        let index = self.visible_barrier(c, by, bar_off)?;
+        let index = self.visible_barrier(bar_cta, by, bar_off)?;
         let pieces = [(at, nbytes)];
-        self.note_load(place, pc, index, &pieces, (nbytes, 1 << c))?;
+        self.note_load(place, pc, index, &pieces, (nbytes, 1 << dst_cta))?;
         let access = self.phase_access(index);
-        self.shared_write(c, by, (at, nbytes), access, None, Val::unknown(pc))?;
-        self.deliver(c, by, bar_off, nbytes, false)?;
+        self.shared_write(dst_cta, by, (at, nbytes), access, None, Val::unknown(pc))?;
+        self.deliver(bar_cta, by, bar_off, nbytes, false)?;
         Ok(())
     }
 
@@ -8113,6 +8142,114 @@ mod tests {
         // Another warp learns what whoever waited knew.
         assert_eq!(ticket.shown(0b01, 4), [((3, 8), true), ((5, 2), true)]);
         assert_eq!(ticket.shown(0b11, 3), [((40, 1), false), ((40, 2), false), ((5, 2), true)]);
+    }
+
+    /// 1D `cp.async.bulk.shared::cluster` accepts ordinary untagged local shared offsets (resolving
+    /// to the issuing CTA) and rejects cross-CTA `dst != bar` (PTX ISA §9.7.8.24.5).
+    #[test]
+    fn bulk_load_cluster_accepts_local_untagged_and_rejects_cross_cta_mismatch() {
+        use crate::codegen::machine::launch::{ParamVal, parse_ptx_kernel_body, try_run_ptx_stmts};
+        let local_ptx = r#"
+.version 8.7
+.target sm_100a
+.address_size 64
+.visible .entry bulk_local(.param .u64 p_src, .param .u64 p_dst)
+.reqnctapercluster 2, 1, 1
+{
+    .extern .shared .align 128 .b8 smem[];
+    .reg .u64 %rd_src, %rd_dst, %rd_smem, %rd_off;
+    .reg .u32 %r_tid, %r_rank, %r_smem, %r_bar, %r_v0, %r_v1, %r_v2, %r_v3;
+    .reg .pred %p0, %p_wait;
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_rank, %cluster_ctarank;
+    ld.param.u64 %rd_src, [p_src];
+    cvta.to.global.u64 %rd_src, %rd_src;
+    ld.param.u64 %rd_dst, [p_dst];
+    cvta.to.global.u64 %rd_dst, %rd_dst;
+    mul.wide.u32 %rd_off, %r_rank, 16;
+    add.u64 %rd_dst, %rd_dst, %rd_off;
+    mov.u64 %rd_smem, smem;
+    cvt.u32.u64 %r_smem, %rd_smem;
+    add.u32 %r_bar, %r_smem, 64;
+    setp.eq.u32 %p0, %r_tid, 0;
+    @%p0 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+    fence.proxy.async.shared::cta;
+    fence.mbarrier_init.release.cluster;
+    bar.sync 0;
+    @!%p0 bra L_LOCAL_SKIP;
+    mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 16;
+    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_bar];
+L_LOCAL_SKIP:
+L_WAIT:
+    mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], 0;
+    @!%p_wait bra L_WAIT;
+    @%p0 ld.shared.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%r_smem];
+    @%p0 st.global.v4.b32 [%rd_dst], {%r_v0, %r_v1, %r_v2, %r_v3};
+    ret;
+}
+"#;
+        let src_bytes: Vec<u8> = (1u8..=16u8).collect();
+        let parsed = parse_ptx_kernel_body(local_ptx).unwrap();
+        let res = try_run_ptx_stmts(
+            &parsed.stmts,
+            parsed.shared,
+            [2, 1, 1],
+            parsed.cluster,
+            32,
+            128,
+            &[("p_src", ParamVal::Buf(0)), ("p_dst", ParamVal::Buf(1))],
+            vec![src_bytes.clone(), vec![0u8; 32]],
+        )
+        .expect("local untagged .shared::cluster bulk load must succeed");
+        assert_eq!(&res.buffers[1][..16], src_bytes.as_slice());
+        assert_eq!(&res.buffers[1][16..32], src_bytes.as_slice());
+
+        let cross_ptx = r#"
+.version 8.7
+.target sm_100a
+.address_size 64
+.visible .entry bulk_cross(.param .u64 p_src)
+.reqnctapercluster 2, 1, 1
+{
+    .extern .shared .align 128 .b8 smem[];
+    .reg .u64 %rd_src, %rd_smem;
+    .reg .u32 %r_tid, %r_smem, %r_bar, %r_peer_bar, %r_rank, %r_peer;
+    .reg .pred %p0;
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_rank, %cluster_ctarank;
+    xor.b32 %r_peer, %r_rank, 1;
+    ld.param.u64 %rd_src, [p_src];
+    cvta.to.global.u64 %rd_src, %rd_src;
+    mov.u64 %rd_smem, smem;
+    cvt.u32.u64 %r_smem, %rd_smem;
+    add.u32 %r_bar, %r_smem, 64;
+    setp.eq.u32 %p0, %r_tid, 0;
+    @%p0 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+    fence.proxy.async.shared::cta;
+    fence.mbarrier_init.release.cluster;
+    barrier.cluster.arrive.release.aligned;
+    barrier.cluster.wait.acquire.aligned;
+    mapa.shared::cluster.u32 %r_peer_bar, %r_bar, %r_peer;
+    @!%p0 bra L_CROSS_SKIP;
+    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_peer_bar];
+L_CROSS_SKIP:
+    ret;
+}
+"#;
+        let parsed_cross = parse_ptx_kernel_body(cross_ptx).unwrap();
+        let Err(err) = try_run_ptx_stmts(
+            &parsed_cross.stmts,
+            parsed_cross.shared,
+            [2, 1, 1],
+            parsed_cross.cluster,
+            32,
+            128,
+            &[("p_src", ParamVal::Buf(0))],
+            vec![src_bytes],
+        ) else {
+            panic!("cross-CTA dst != bar on 1D cp.async.bulk must be rejected");
+        };
+        assert!(err.contains("9.7.8.24.5"), "unexpected error: {err}");
     }
 
     /// An `.aligned` barrier is one instruction that every thread of the block runs, a count or not: two of a block's
