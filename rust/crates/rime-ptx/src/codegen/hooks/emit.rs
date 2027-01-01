@@ -558,8 +558,11 @@ pub fn emit_where_preloaded_entries(
             Node::Binary(op, a, b) => {
                 let (a, b) = (of(a), of(b));
                 let line = match op {
+                    Binary::Add if site.accurate => format!("add.rn.f32 {dst}, {a}, {b};"),
                     Binary::Add => format!("add.f32 {dst}, {a}, {b};"),
+                    Binary::Sub if site.accurate => format!("sub.rn.f32 {dst}, {a}, {b};"),
                     Binary::Sub => format!("sub.f32 {dst}, {a}, {b};"),
+                    Binary::Mul if site.accurate => format!("mul.rn.f32 {dst}, {a}, {b};"),
                     Binary::Mul => format!("mul.f32 {dst}, {a}, {b};"),
                     Binary::Div if site.accurate => format!("div.rn.f32 {dst}, {a}, {b};"),
                     Binary::Div => format!("div.approx.f32 {dst}, {a}, {b};"),
@@ -1395,5 +1398,61 @@ mod tests {
         let want_88 = (-88.0_f64 / (1.0 + 88.0_f64.exp())) as f32;
         assert!(got[0] < 0.0 && (got[0] - want_88).abs() <= 1e-2 * want_88.abs(), "silu(-88)={:e} want={:e}", got[0], want_88);
         assert_eq!(got[1], 0.0);
+
+        // Accurate binary mul/add/sub emit explicit `.rn.f32` (forbidding ptxas FFMA contraction),
+        // preserving exact separate-op rounding on cancellation inputs while default mode keeps
+        // contractible `mul.f32`/`add.f32`/`sub.f32`.
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let s_mul = b.side(Dtype::F32, Index::COL).unwrap();
+        let s_off = b.side(Dtype::F32, Index::COL).unwrap();
+        let p = b.binary(Binary::Mul, x, s_mul).unwrap();
+        let added = b.binary(Binary::Add, p, s_off).unwrap();
+        let diff = b.binary(Binary::Sub, added, s_off).unwrap();
+        b.output(diff, Dtype::F32).unwrap();
+        let nc_prog = b.finish().unwrap();
+
+        let xv = f32::from_bits(0x3F80_0001); // 1 + 2^-23
+        let mv = f32::from_bits(0x3F80_0001);
+        let ov = -(xv * mv);
+        let to_bytes = |v: f32| v.to_le_bytes().to_vec();
+        let got_acc = run(&nc_prog, 1, 1, &[xv], vec![to_bytes(mv), to_bytes(ov)], true);
+        assert_eq!(got_acc[0].to_bits(), ((xv * mv) + ov - ov).to_bits());
+
+        let mut acc_body = Vec::new();
+        let mut fast_body = Vec::new();
+        let mk_site = |accurate| Site {
+            lanes: &["%f0"],
+            row: "%r0",
+            col: "%r1",
+            group: None,
+            rows: "1",
+            cols: "1",
+            sides: &["%rd0", "%rd1"],
+            accurate,
+        };
+        emit(&mut acc_body, &nc_prog, &mk_site(true)).unwrap();
+        emit(&mut fast_body, &nc_prog, &mk_site(false)).unwrap();
+        let parse_ops = |lines: &[String]| -> Vec<crate::codegen::inst::ScalarOp> {
+            lines
+                .iter()
+                .filter_map(|ln| match crate::codegen::inst::PtxStmt::parse(ln) {
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Scalar { op, .. },
+                        ..
+                    } => Some(op),
+                    _ => None,
+                })
+                .collect()
+        };
+        let acc_ops = parse_ops(&acc_body);
+        assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::MulRnF32));
+        assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::AddRnF32));
+        assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::SubRnF32));
+        assert!(!acc_ops.contains(&crate::codegen::inst::ScalarOp::MulF32));
+        let fast_ops = parse_ops(&fast_body);
+        assert!(fast_ops.contains(&crate::codegen::inst::ScalarOp::MulF32));
+        assert!(fast_ops.contains(&crate::codegen::inst::ScalarOp::AddF32));
+        assert!(fast_ops.contains(&crate::codegen::inst::ScalarOp::SubF32));
     }
 }

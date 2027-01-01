@@ -233,14 +233,14 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::AbsF64 => sem::abs(F64, a),
         ScalarOp::NegF32 => sem::neg(F32, x),
         ScalarOp::NegF64 => sem::neg(F64, a),
-        ScalarOp::AddF32 => sem::add(F32, Nearest, x, y),
+        ScalarOp::AddF32 | ScalarOp::AddRnF32 => sem::add(F32, Nearest, x, y),
         ScalarOp::AddF32x2 => {
             let high = sem::add(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32));
             let low = sem::add(F32, Nearest, x, y);
             sem::joined(32, high, low)
         }
         ScalarOp::AddF64 => sem::add(F64, Nearest, a, b),
-        ScalarOp::SubF32 => sem::sub(F32, Nearest, x, y),
+        ScalarOp::SubF32 | ScalarOp::SubRnF32 => sem::sub(F32, Nearest, x, y),
         ScalarOp::SubF64 => sem::sub(F64, Nearest, a, b),
         ScalarOp::MulF32 | ScalarOp::MulRnF32 => sem::mul(F32, Nearest, x, y),
         ScalarOp::MulRnF32x2 => {
