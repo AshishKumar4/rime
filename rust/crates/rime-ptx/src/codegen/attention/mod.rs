@@ -15616,14 +15616,14 @@ pub(crate) mod tests {
             );
             let k_pb256 = emit_attention_ptx(&pb_d256_spec).unwrap();
             assert_eq!(k_pb256.threads_per_block, 384);
-            let tma_p = |buf: usize| ParamVal::Tma4d { buf, batches: 1, rows: s_p as u32, heads: 1, cols: hd_p as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 };
+            let tma_p = |buf: usize, box_rows: u32| ParamVal::Tma4d { buf, batches: 1, rows: s_p as u32, heads: 1, cols: hd_p as u32, box_rows, box_cols: 64, elem_bytes: 2 };
             let res_pb256 = run_ptx_grid_3d(
                 &k_pb256.ptx_text,
                 [4, 1, 1],
                 k_pb256.threads_per_block,
                 k_pb256.smem_bytes,
                 &[
-                    ("tmap_q", tma_p(0)), ("tmap_k", tma_p(1)), ("tmap_v", tma_p(2)), ("tmap_do", tma_p(3)),
+                    ("tmap_q", tma_p(0, 32)), ("tmap_k", tma_p(1, 64)), ("tmap_v", tma_p(2, 64)), ("tmap_do", tma_p(3, 32)),
                     ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
                     ("ptr_dq", ParamVal::Buf(7)), ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
                     ("seq_q", ParamVal::U32(s_p as u32)), ("seq_kv", ParamVal::U32(s_p as u32)),
