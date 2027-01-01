@@ -30,7 +30,6 @@ const DMA_SEM_TY: &str = "memref<!tpu.dma_semaphore, #tpu.memory_space<semaphore
 pub(crate) struct RaggedHookSideScratch {
     pub ssa: String,
     pub ty: String,
-    pub shape: Vec<u64>,
     pub dtype: ScalarDType,
     pub index: HookIndex,
 }
@@ -133,7 +132,6 @@ pub(crate) fn plan_ragged_gemm_scratches(
                 side_scratches.push(RaggedHookSideScratch {
                     ssa,
                     ty,
-                    shape: tile_sh,
                     dtype: sv.dtype,
                     index: side.index,
                 });
