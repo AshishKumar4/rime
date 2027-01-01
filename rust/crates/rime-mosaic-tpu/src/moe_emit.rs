@@ -10,9 +10,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use rime_schedule::hook_ir::Program as HookProgram;
 use rime_schedule::ir::{BufferId, MemorySpace, ScalarDType, ScheduleOp, TensorView, TpuCapabilities};
 use rime_schedule::tile_graph::{TileOpAttachment, TiledProgram};
+
+use crate::hook_emit::emit_tpu_inline_f32_hook;
 
 use crate::layout::{
     derive_tpu_tile_layout, format_mlir_vector, format_tpu_memref_shape, format_tpu_smem_scalar,
@@ -252,129 +253,6 @@ fn emit_zero_ragged_tile_2d(
     let _ = writeln!(out, "{indent}vector.store {cln}, {vmem_ssa}[%c0, %c0] : {vmem_ty}, {vty}");
 }
 
-/// Evaluates an optional simple side-free canonical `HookProgram` (e.g. SiLU, GELU, ReLU², scale,
-/// clamp) directly on an F32 accumulator vector before storing to HBM.
-fn emit_optional_hook_f32(
-    out: &mut String,
-    indent: &str,
-    next_ssa: &mut dyn FnMut(&str) -> String,
-    acc_ssa: String,
-    vty: &str,
-    epilogue_hook: Option<&str>,
-) -> Result<String, TpuLowerError> {
-    let Some(canon) = epilogue_hook else {
-        return Ok(acc_ssa);
-    };
-    let hprog = HookProgram::parse(canon)
-        .map_err(|e| TpuLowerError::Lower(format!("invalid RaggedGroupedGemm epilogue hook: {e}")))?;
-    if !hprog.sides().is_empty() || hprog.lanes() != 1 || hprog.outputs().len() != 1 {
-        return Err(TpuLowerError::Lower(
-            "RaggedGroupedGemm inline epilogue hook currently supports 1-lane side-free unary/binary activations".into(),
-        ));
-    }
-    use rime_schedule::hook_ir::{Binary, Node, Unary};
-    let mut vals: Vec<String> = Vec::with_capacity(hprog.nodes().len());
-    for node in hprog.nodes() {
-        let s = match *node {
-            Node::Lane(0) => acc_ssa.clone(),
-            Node::Const(bits) => {
-                let cs = next_ssa("rgh_cs");
-                let cv = next_ssa("rgh_cv");
-                let _ = writeln!(out, "{indent}{cs} = arith.constant 0x{bits:08X} : f32");
-                let _ = writeln!(out, "{indent}{cv} = vector.broadcast {cs} : f32 to {vty}");
-                cv
-            }
-            Node::Unary(u, a) => {
-                let va = &vals[a as usize];
-                match u {
-                    Unary::Neg => {
-                        let r = next_ssa("rgh_u");
-                        let _ = writeln!(out, "{indent}{r} = arith.negf {va} : {vty}");
-                        r
-                    }
-                    Unary::Abs => {
-                        let r = next_ssa("rgh_u");
-                        let _ = writeln!(out, "{indent}{r} = math.absf {va} : {vty}");
-                        r
-                    }
-                    Unary::Exp => {
-                        let r = next_ssa("rgh_u");
-                        let _ = writeln!(out, "{indent}{r} = math.exp {va} : {vty}");
-                        r
-                    }
-                    Unary::Tanh => {
-                        let r = next_ssa("rgh_u");
-                        let _ = writeln!(out, "{indent}{r} = math.tanh {va} : {vty}");
-                        r
-                    }
-                    Unary::Rsqrt => {
-                        let r = next_ssa("rgh_u");
-                        let _ = writeln!(out, "{indent}{r} = math.rsqrt {va} : {vty}");
-                        r
-                    }
-                    Unary::Sqrt => {
-                        let r = next_ssa("rgh_u");
-                        let _ = writeln!(out, "{indent}{r} = math.sqrt {va} : {vty}");
-                        r
-                    }
-                    Unary::Silu | Unary::Sigmoid => {
-                        let ng = next_ssa("rgh_ng");
-                        let ex = next_ssa("rgh_ex");
-                        let o = next_ssa("rgh_1");
-                        let dn = next_ssa("rgh_dn");
-                        let sg = next_ssa("rgh_sg");
-                        let _ = writeln!(out, "{indent}{ng} = arith.negf {va} : {vty}");
-                        let _ = writeln!(out, "{indent}{ex} = math.exp {ng} : {vty}");
-                        let _ = writeln!(out, "{indent}{o} = arith.constant dense<1.0> : {vty}");
-                        let _ = writeln!(out, "{indent}{dn} = arith.addf {o}, {ex} : {vty}");
-                        let _ = writeln!(out, "{indent}{sg} = arith.divf {o}, {dn} : {vty}");
-                        if matches!(u, Unary::Silu) {
-                            let sl = next_ssa("rgh_sl");
-                            let _ = writeln!(out, "{indent}{sl} = arith.mulf {va}, {sg} : {vty}");
-                            sl
-                        } else {
-                            sg
-                        }
-                    }
-                    Unary::Relu => {
-                        let z = next_ssa("rgh_z");
-                        let r = next_ssa("rgh_rl");
-                        let _ = writeln!(out, "{indent}{z} = arith.constant dense<0.0> : {vty}");
-                        let _ = writeln!(out, "{indent}{r} = arith.maximumf {va}, {z} : {vty}");
-                        r
-                    }
-                    other => {
-                        return Err(TpuLowerError::Lower(format!(
-                            "RaggedGroupedGemm epilogue hook unary op {other:?} not yet lowered"
-                        )));
-                    }
-                }
-            }
-            Node::Binary(b, x, y) => {
-                let (vx, vy) = (&vals[x as usize], &vals[y as usize]);
-                let op = match b {
-                    Binary::Add => "arith.addf",
-                    Binary::Sub => "arith.subf",
-                    Binary::Mul => "arith.mulf",
-                    Binary::Div => "arith.divf",
-                    Binary::Max => "arith.maximumf",
-                    Binary::Min => "arith.minimumf",
-                };
-                let r = next_ssa("rgh_b");
-                let _ = writeln!(out, "{indent}{r} = {op} {vx}, {vy} : {vty}");
-                r
-            }
-            _ => {
-                return Err(TpuLowerError::Lower(
-                    "RaggedGroupedGemm epilogue hook node requires full Hook op".into(),
-                ));
-            }
-        };
-        vals.push(s);
-    }
-    Ok(vals[hprog.outputs()[0].value as usize].clone())
-}
-
 /// Emits complete Mosaic TPU MLIR for one `TileOpAttachment::RaggedGroupedGemm` (`GMM` or `TGMM`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tpu_ragged_grouped_gemm(
@@ -418,7 +296,9 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
         let idxs = repeated_tokens("%c0", acc_sh.len());
         let mut val = nssa("rg_accl");
         let _ = writeln!(out, "{ind}{val} = vector.load {}[{idxs}] : {}, {f32_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
-        val = emit_optional_hook_f32(out, ind, nssa, val, &f32_vty, epilogue_hook)?;
+        if let Some(canon) = epilogue_hook {
+            val = emit_tpu_inline_f32_hook(out, ind, nssa, val, acc_sh, canon)?;
+        }
         if ov.dtype != ScalarDType::F32 {
             let cvt = scalar_cast_op(ScalarDType::F32, ov.dtype)?;
             let c = nssa("rg_ocvt");
