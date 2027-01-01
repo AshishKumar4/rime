@@ -511,12 +511,16 @@ impl TmaSchedulePlan {
             // Match consumer `Matrix::swizzle` strictly for GMEM <-> SMEM transfers; for direct
             // chunked `TMEM -> GMEM` TMA stores, choose the widest bank-conflict-free TMA swizzle
             // dividing `row_bytes` (e.g. `B128` -> 16 KiB staging per chunk for BF16/F16/F32).
+            let eff_inner_elems = if layout_b_tmem { inner_elems / 2 } else { inner_elems };
+            let eff_row_bytes = eff_inner_elems.checked_mul(elem_bytes).ok_or_else(|| {
+                ScheduleLowerError::UnsupportedFeature("TmaTransfer effective row bytes overflow".into())
+            })?;
             let swizzle = if is_staged_store {
-                if row_bytes.is_multiple_of(128) {
+                if eff_row_bytes.is_multiple_of(128) {
                     SwizzleMode::B128
-                } else if row_bytes.is_multiple_of(64) {
+                } else if eff_row_bytes.is_multiple_of(64) {
                     SwizzleMode::B64
-                } else if row_bytes.is_multiple_of(32) {
+                } else if eff_row_bytes.is_multiple_of(32) {
                     SwizzleMode::B32
                 } else {
                     SwizzleMode::None
@@ -530,7 +534,7 @@ impl TmaSchedulePlan {
             // `FormalTmaExpectation` (`abi.rs::derive_expected_tma_spec_with_dtype`), preventing
             // any descriptor/emitter box mismatch (e.g. unswizzled F32 [8, 64] stays 1×64).
             let (atom_elems, num_atoms, _) = select_inner_box_swizzle_with_override(
-                inner_elems,
+                eff_inner_elems,
                 data_type,
                 Some(swizzle_mode_to_tma_swizzle(swizzle)),
             )

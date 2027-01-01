@@ -3605,10 +3605,59 @@ pub fn lower_tiled_schedule(
     let mut hazards = RoleSmemHazards::new(supports_mbarrier_parity(target));
     let mut dirty_cp_async_slots: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
     let mut unawaited_cp_commits: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    struct WgmmaRingPipe {
+        arr_idx: usize,
+        bar_base_off: u32,
+        stages: u32,
+        depth: u8,
+        outer_k: u64,
+        tracked: Option<usize>,
+        scope: Scope,
+        mcast_empty_issuer: Option<u32>,
+        loop_depth: usize,
+    }
+    let emit_wgmma_prev_empty_arrive = |body: &mut Vec<String>,
+                                        p: &WgmmaRingPipe,
+                                        role_ctx: RoleCtx,
+                                        skip_lbl: &str|
+     -> Result<(), ScheduleLowerError> {
+        emit_role_sync(body, role_ctx)?;
+        body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", role_ctx.span.start));
+        body.push(format!("@!%p_r0 bra {skip_lbl};"));
+        if let Some(ci) = p.tracked {
+            body.push(format!("setp.eq.u32 %p_rskip, %r_rs{ci}, 0;"));
+            body.push(format!("sub.u32 %r_rslot, %r_rs{ci}, 1;"));
+            body.push(format!("selp.u32 %r_rslot, {}, %r_rslot, %p_rskip;", p.stages - 1));
+        } else {
+            body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{};", p.depth));
+            if p.outer_k > 0 {
+                body.push("cvt.u32.u64 %r_rpar, %rd_lp0;".into());
+                body.push(format!("mad.lo.u32 %r_rcur, %r_rpar, {}, %r_rcur;", p.outer_k));
+            }
+            body.push("sub.u32 %r_rcur, %r_rcur, 1;".into());
+            if p.stages.is_power_of_two() {
+                body.push(format!("and.b32 %r_rslot, %r_rcur, {};", p.stages - 1));
+            } else {
+                body.push(format!("rem.u32 %r_rslot, %r_rcur, {};", p.stages));
+            }
+        }
+        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", p.bar_base_off));
+        body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
+        emit_mbar_arrive(body, "%r_bar", p.scope, None, None)
+            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        if let Some(issuer) = p.mcast_empty_issuer {
+            body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+            body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
+            body.push(format!("@%p_tma bra {skip_lbl};"));
+            emit_cluster_peer_mbar_arrive(body, "%r_bar", issuer, "%rd_tmp");
+        }
+        Ok(())
+    };
     let mut pending_unringed_cp: BTreeMap<u32, Vec<(BufferId, usize)>> = BTreeMap::new();
     let mut pending_tcgen_wait: Option<PendingTcgen> = None;
     let mut async_tcgen_empty_bar: Option<(usize, u8)> = None;
     let mut pending_wgmma_wait: Option<PendingWgmma> = None;
+    let mut pending_wgmma_ring_pipe: Option<WgmmaRingPipe> = None;
     let mut active_tmem_turn_reg: Option<&'static str> = None;
     let mut spliced_tmem_empty_arrives: BTreeSet<usize> = BTreeSet::new();
     let ring_outer_k = |d: u8| if d > 0 { persistent_k_tiles } else { 0 };
@@ -3677,6 +3726,7 @@ pub fn lower_tiled_schedule(
             pending_tcgen_wait = None;
             async_tcgen_empty_bar = None;
             pending_wgmma_wait = None;
+            pending_wgmma_ring_pipe = None;
             active_tmem_turn_reg = None;
             spliced_tmem_empty_arrives.clear();
             for &ci in tracked_ring_idx.values() {
@@ -3947,6 +3997,25 @@ pub fn lower_tiled_schedule(
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
                     product::emit_tcgen_empty_commit(&mut body, p.cta_group, &format!("TF_{op_idx}"), None, None);
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                    continue;
+                }
+                if let Some(ref p) = pending_wgmma_ring_pipe
+                    && p.arr_idx == op_idx
+                {
+                    // Pipelined Hopper WGMMA (`wgmma.wait_group.sync.aligned 1`): keep step `k`
+                    // running in the tensor cores while draining step `k - 1` and releasing its
+                    // SMEM ring slot (`k == 0` holds slot 0 with zero stall).
+                    let wgp_skip = format!("L_WGP_SKIP_{op_idx}");
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    body.push(format!("setp.eq.u64 %p_done, %rd_lp{}, 0;", p.depth));
+                    body.push(format!("@%p_done bra {wgp_skip};"));
+                    product::emit_wgmma_wait_flush(&mut body, 1)?;
+                    emit_wgmma_prev_empty_arrive(&mut body, p, role_ctx, &wgp_skip)?;
+                    body.push(format!("{wgp_skip}:"));
+                    hazards.clear_role(role);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -5611,11 +5680,38 @@ pub fn lower_tiled_schedule(
                         } else if matches!(product.atom.kind, rime_cute::MmaAtomKind::Wgmma)
                             && (in_fused_loop || product.reg_dst)
                         {
-                            pending_wgmma_wait = Some(PendingWgmma {
-                                input_views,
-                                ring_slots,
-                                acc_views: BTreeSet::from([*acc]),
-                            });
+                            let mut piped = false;
+                            if let Some(&(_, _, cur_trips, _)) = active_loops.last()
+                                && cur_trips > 1
+                                && let Some(&rel_idx) = op_indices.get(seg_pos + 1)
+                                && let Some(&arr_idx) = op_indices.get(seg_pos + 2)
+                                && let ScheduleOp::RingRelease { ring: rid, for_producer: false, .. } = schedule.ops[rel_idx]
+                                && let ScheduleOp::BarrierArrive { barrier: ebar, scope: escp, tx_bytes: 0, .. } = schedule.ops[arr_idx]
+                                && let Some(rs) = ring_specs.get(&rid)
+                                && rs.empty_barrier == ebar
+                                && rs.stages >= 2
+                                && let Some(depth) = tma_ring::op_ring_cycle_depth(prog, arr_idx)
+                            {
+                                pending_wgmma_ring_pipe = Some(WgmmaRingPipe {
+                                    arr_idx,
+                                    bar_base_off: barrier_offsets[&ebar],
+                                    stages: rs.stages,
+                                    depth,
+                                    outer_k: ring_outer_k(depth),
+                                    tracked: tracked_ring_idx.get(&rid).copied(),
+                                    scope: escp,
+                                    mcast_empty_issuer: tma_plan.ring_multicast_issuer(rid),
+                                    loop_depth: active_loops.len(),
+                                });
+                                piped = true;
+                            }
+                            if !piped {
+                                pending_wgmma_wait = Some(PendingWgmma {
+                                    input_views,
+                                    ring_slots,
+                                    acc_views: BTreeSet::from([*acc]),
+                                });
+                            }
                         }
                     }
                 } else if *cta_group == 2
@@ -7869,6 +7965,35 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u64 %rd_lp{depth}, %rd_lp{depth}, 1;"));
                     body.push(format!("bra L_LP_{id};"));
                     body.push(format!("L_LPE_{id}:"));
+                    if pending_wgmma_ring_pipe
+                        .as_ref()
+                        .is_some_and(|p| p.loop_depth == active_loops.len() + 1)
+                    {
+                        let p = pending_wgmma_ring_pipe.take().unwrap();
+                        // CUTLASS sm90 ping-pong: signal any immediate post-loop MMA-order barrier
+                        // BEFORE draining the final WGMMA group (`wait_group 0`), so the peer WG
+                        // starts issuing WGMMA while our final K-step finishes in hardware.
+                        if let Some(&next_idx) = op_indices.get(seg_pos + 1)
+                            && let ScheduleOp::BarrierArrive { barrier: obar, scope: oscp, slot: oslot, tx_bytes: 0, role: orole, .. } = schedule.ops[next_idx]
+                            && orole == role
+                            && tma_ring::ring_for_barrier(schedule, obar).is_none()
+                            && !tmem_rings.values().any(|tr| tr.full_barrier == obar || tr.empty_barrier == obar)
+                        {
+                            let ord_skip = format!("L_WGP_ORD_{next_idx}");
+                            emit_role_sync(&mut body, role_ctx)?;
+                            body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
+                            body.push(format!("@!%p_r0 bra {ord_skip};"));
+                            emit_mbar_slot_addr(&mut body, barrier_offsets[&obar], oslot, None);
+                            emit_mbar_arrive(&mut body, "%r_bar", oscp, None, None)
+                                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                            body.push(format!("{ord_skip}:"));
+                            spliced_tmem_empty_arrives.insert(next_idx);
+                        }
+                        let wgp_end = format!("L_WGP_END_{op_idx}");
+                        product::emit_wgmma_wait_flush(&mut body, 0)?;
+                        emit_wgmma_prev_empty_arrive(&mut body, &p, role_ctx, &wgp_end)?;
+                        body.push(format!("{wgp_end}:"));
+                    }
                     if let Some(dsts) = auto_cp_end_dsts.get(&op_idx) {
                         for vid in dsts {
                             consumer_ring_view_off.remove(vid);
