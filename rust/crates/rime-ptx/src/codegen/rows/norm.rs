@@ -1487,7 +1487,7 @@ fn build_row_norm_bwd_tiled_program(
                     b.output(t.dg_after.expect("gate_after dg"), HookDtype::F32)?;
                 }
             }
-            b.finish()
+            b.finish_projected(&mut pass1_side_indices)
         })()
         .map_err(|_| RowSpecError::InvalidChainConfig)?;
         prog.canonical()
@@ -1519,7 +1519,7 @@ fn build_row_norm_bwd_tiled_program(
             let x = b.side(io_dt, Index::ELEMENT)?;
             let dx = b.binary(Binary::Mul, corr, x)?;
             emit_p2_outputs(&mut b, &mut pass2_side_indices, dx, None, None, None)?;
-            return b.finish();
+            return b.finish_projected(&mut pass2_side_indices);
         }
         let (mean, msq, inv, mult) = read_stats(&mut b, &mut pass2_side_indices, is_ln)?;
         let t = build_col_terms(&mut b, &mut pass2_side_indices, mean, inv, mult)?;
@@ -1533,7 +1533,7 @@ fn build_row_norm_bwd_tiled_program(
             t.dg_after
         };
         emit_p2_outputs(&mut b, &mut pass2_side_indices, dx, dg, Some(t.dy), Some(t.xhat))?;
-        b.finish()
+        b.finish_projected(&mut pass2_side_indices)
     })()
     .map_err(|_| RowSpecError::InvalidChainConfig)?
     .canonical();
@@ -1578,7 +1578,7 @@ fn build_row_norm_bwd_tiled_program(
                 None
             };
             emit_p2_outputs(&mut b, &mut single_reg_pass2_side_indices, dx, dg, Some(dy), Some(xhat))?;
-            b.finish()
+            b.finish_projected(&mut single_reg_pass2_side_indices)
         })()
         .map_err(|_| RowSpecError::InvalidChainConfig)?;
         prog.canonical()

@@ -7995,7 +7995,8 @@ fn backward_attention_work_with_grid_waves(
             plan.head_dim,
         );
     let dq_asym = bwd_dq_asym_staged(req, plan, walks_keys);
-    let hopper_two_walk = !walks_keys
+    let hopper_fa3_d256 = is_hopper_fa3_d256_bwd(req, plan, walks_keys, surface);
+    let hopper_two_walk = !walks_keys && !hopper_fa3_d256
         && plan.family == NvidiaIsaFamily::HopperWgmmaTma
         && crate::codegen::attention::hopper_bwd_two_walk_wide(
             req.dtype,
@@ -8344,7 +8345,6 @@ fn backward_attention_work_with_grid_waves(
                 // Key-stationary single-pass (`BackwardDkvDq`): `q_split` (`block_q == 128`) splits query rows
                 // across its 2 WGs so `S`/`dP` reads `Q + dO` once total, and Hopper `D=256` FA3 (`64×64 st>=2`)
                 // splits `S^T` (WG 1) vs `dP^T` (WG 2) so each reads once total too.
-                let hopper_fa3_d256 = is_hopper_fa3_d256_bwd(req, plan, false, surface);
                 let s_dp_reads = (if plan.block_q == 128 || hopper_fa3_d256 { 1.0 } else { consumers }) * stage_bytes;
                 let dkv_reads = if !makes.key_grads {
                     0.0
@@ -8464,7 +8464,7 @@ fn backward_attention_work_with_grid_waves(
     // overlap TMA copies with compute despite `plan.stages == 1`; WS `3K+2V` `BackwardDq` runs 3 K stages.
     let eff_stages = if bw_ws_dq {
         3
-    } else if keys_first_stages.is_some() || pair_ws_3wg {
+    } else if keys_first_stages.is_some() {
         2
     } else if split_bf16_128 || dq_asym || asym_q_ring {
         plan.stages.max(2)
@@ -8839,6 +8839,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     let pair_smem = crate::codegen::attention::bwd::blackwell_pair_64q_smem(
                         plan.head_dim,
                         plan.value_dim,
+                        plan.stages,
                         facts.max_smem_bytes,
                     );
                     (pair_smem.map_or(base_tmem, |_| 512), pair_smem.unwrap_or(plan.smem_bytes), 384, false)

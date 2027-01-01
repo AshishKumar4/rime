@@ -934,9 +934,9 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_aliases: Vec::new(),
             expect_bindings: vec![
                 Operand(0),
+                Operand(1),
                 Res(0),
                 Res(1),
-                Operand(1),
                 ScalarU32(512),
                 ScalarU32(2560),
                 ScalarF32Bits((1e-6_f32).to_bits()),

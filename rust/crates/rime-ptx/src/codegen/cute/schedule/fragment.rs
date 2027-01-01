@@ -24,7 +24,7 @@ pub(crate) trait Coordinates {
     fn row_mask(&self, body: &mut Vec<String>, scratch: u32, op: usize);
     fn column_predicate(&self, body: &mut Vec<String>, col: u32, reg: &str) -> &'static str;
     fn interleave(&self, body: &mut Vec<String>, row: &str, op: usize);
-    fn store(&self, body: &mut Vec<String>, dst: BufferId, src: FragmentSource, op: usize);
+    fn store(&self, body: &mut Vec<String>, dst: BufferId, src: FragmentSource, op: usize) -> Option<usize>;
     fn grid(&self, body: &mut Vec<String>, threads: u32, scratch: u32, group: u8, issuer: u32);
     fn lanes(&self, body: &mut Vec<String>, layout: LaneLayout, first: u32, peer: Option<u32>, sparse: bool);
     fn registers(&self, regs: &mut Vec<PtxRegDecl>, layouts: &[LaneLayout], sparse: bool);
@@ -153,9 +153,15 @@ pub(super) fn emit_window_load(
         crate::codegen::tma::TmaDataType::Float32 => MmaDType::Tf32,
         dt => return Err(ScheduleLowerError::UnsupportedFeature(format!("window load dtype {dt:?}"))),
     };
-    let copy = if window.partition.is_some() { TmaCopy::PairedLoad("%r_bar") } else { TmaCopy::Load("%r_bar") };
-    emit_elected_tma_issue(body, "%p_tma", &format!("L_WINDOW_{op}"), role.span.threads == 32,
-        |b| emit_window(b, binding, copy, dtype, layout));
+    emit_elected_tma_issue(body, "%p_tma", &format!("L_WINDOW_{op}"), role.span.threads == 32, |b| {
+        let copy = if window.partition.is_some() {
+            super::tma_ring::direct_completion_to_leader(b);
+            TmaCopy::PairedLoad("%r_bar")
+        } else {
+            TmaCopy::Load("%r_bar")
+        };
+        emit_window(b, binding, copy, dtype, layout);
+    });
     Ok(())
 }
 
@@ -1126,7 +1132,7 @@ pub(super) fn emit_copy(
         Option<u32>, Option<u32>, Option<RingBinding>, Option<u32>,
     ),
     (tmem_slice, loop_depth_for_acc): (Option<&TmemSlice>, Option<usize>),
-) -> Result<(), ScheduleLowerError> {
+) -> Result<Option<usize>, ScheduleLowerError> {
     use MemorySpace::{Gmem, Smem, Reg, Tmem};
     let head_cols = *src_v.shape.last().expect("fragment has an axis") as u32;
     let req_tmem = |msg: &str| tmem_slice.map(|s| s.start).ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
@@ -1196,7 +1202,7 @@ pub(super) fn emit_copy(
             let src_off = req_off(src_smem_off, "fragment requires SMEM src offset")?;
             body.push(format!("add.u32 %r_go_stage, %r_smem, {src_off};"));
             let source = FragmentSource::Shared { barrier: role_ctx.idx + 1, threads: role_ctx.span.threads };
-            spec.coordinates.store(body, dst_v.id, source, op_idx);
+            return Ok(spec.coordinates.store(body, dst_v.id, source, op_idx));
         }
         (Gmem, Smem, FragmentMap::InterleaveRows { offset: q_row_offset }) => {
             emit_ring_or_static_smem_addr(body, "%r_st_addr", dst_smem_off.unwrap_or(0), dst_ring);
@@ -1290,7 +1296,7 @@ pub(super) fn emit_copy(
         }
         (Tmem, Gmem, _) => {
             let column = req_tmem("missing global drain source")?;
-            spec.coordinates.store(body, dst_v.id, FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc }, op_idx);
+            return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc }, op_idx));
         }
         (Reg, Smem, FragmentMap::Transpose) => {
             let block_q = spec.tile_rows;
@@ -1351,8 +1357,8 @@ pub(super) fn emit_copy(
                 }
             }
         }
-        (Reg, Gmem, _) => spec.coordinates.store(body, dst_v.id, FragmentSource::Registers(src_v.id), op_idx),
+        (Reg, Gmem, _) => return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Registers(src_v.id), op_idx)),
         _ => return Err(ScheduleLowerError::Emit(format!("invalid fragment transfer {map:?}"))),
     }
-    Ok(())
+    Ok(None)
 }

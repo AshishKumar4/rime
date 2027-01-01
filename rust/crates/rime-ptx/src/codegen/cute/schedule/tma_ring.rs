@@ -1258,6 +1258,11 @@ pub(super) fn emit_tma_expect_tx_arrive(
     Ok(())
 }
 
+/// Both partners credit the same full barrier on the pair leader.
+pub(super) fn direct_completion_to_leader(body: &mut Vec<String>) {
+    body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+}
+
 /// Emits converged single-lane elected `cp.async.bulk.tensor.{2d,3d,4d}` load targeting a ring stage.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_ring_load(
@@ -1357,7 +1362,7 @@ pub(super) fn emit_tma_ring_load(
     }
     let do_load = |b: &mut Vec<String>| {
         if paired {
-            b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+            direct_completion_to_leader(b);
         }
         emit_tma_atoms(b, vp, TmaCopyMode::Load { bar: "%r_bar", cluster }, tma_reg);
     };

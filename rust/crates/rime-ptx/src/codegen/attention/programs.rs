@@ -104,7 +104,6 @@ pub(super) fn plan_tiled_exec_program(
     spec: &AttentionCodegenSpec,
     family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
-    allocated_smem: u32,
 ) -> Option<PlannedTiledSchedule> {
     match (spec.direction, family) {
         (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
@@ -122,7 +121,7 @@ pub(super) fn plan_tiled_exec_program(
             }
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::HopperWgmmaTma) => {
-            if let Some(eff_stages) = hopper_fa3_bwd_for(spec, allocated_smem) {
+            if let Some(eff_stages) = hopper_fa3_bwd_for(spec, facts.max_smem_bytes) {
                 Some(build_hopper_fa3_bwd_tiled(spec, eff_stages))
             } else if hopper_fa3_d256_smem_for(spec, facts.max_smem_bytes).is_some() {
                 Some(build_hopper_fa3_d256_bwd_tiled(spec))
@@ -454,7 +453,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, max_smem_
 /// Blackwell 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) 5-MMA single-pass `128K × 64Q`-turn backward.
 pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> PlannedTiledSchedule {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
-    let sz = Pair64qTileSizes::try_of(head_cols, value_cols, max_smem_bytes).expect("legalized pair 64Q SMEM fits");
+    let sz = Pair64qTileSizes::try_of(head_cols, value_cols, spec.stages, max_smem_bytes).expect("legalized pair 64Q SMEM fits");
     let (d, dv, hd, hdv) = (u64::from(head_cols), u64::from(value_cols), u64::from(sz.half_d), u64::from(sz.half_dv));
     let stats_bytes = u64::from(KF_STATS_STAGE_BYTES);
     let aux_bytes = u64::from(super::projection::scratch_bytes(spec, 384));

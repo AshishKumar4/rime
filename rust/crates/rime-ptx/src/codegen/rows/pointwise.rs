@@ -549,6 +549,16 @@ pub fn plan_mhc_collapsed_norm_hooked(
     plan_mhc_collapsed_norm_with_options(spec, MhcCollapsedOptions::default(), hooks, facts)
 }
 
+fn stream_weights(b: &mut Builder, count: u16) -> Result<Vec<Value>, HookError> {
+    if count == 1 {
+        // A singleton stream still has a [rows, 1] table.
+        let index = Index { group: false, row: Axis::Member { span: 1, at: 0, count }, col: Axis::Broadcast };
+        return Ok(vec![b.side(Dtype::F32, index)?]);
+    }
+    let side = b.declare(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Slots(count) })?;
+    (0..count).map(|entry| b.entry(side, entry)).collect()
+}
+
 fn mhc_collapsed_kernel_name(
     spec: MhcCollapsedNormSpec,
     opts: MhcCollapsedOptions,
@@ -630,9 +640,7 @@ fn build_mhc_collapsed_fwd_tiled_program(
     let mut post_side_indices = Vec::new();
 
     let (stream_vals, pre_vals): (Vec<Value>, Vec<Value>) = if let Some(fp) = hooks.formed {
-        let s_pre = pre_b
-            .declare(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Slots(s_u16) })
-            .map_err(|_| RowSpecError::InvalidChainConfig)?;
+        let pres = stream_weights(&mut pre_b, s_u16).map_err(|_| RowSpecError::InvalidChainConfig)?;
         inputs.push((rime_schedule::ir::ScalarDType::F32, RowInputAxis::Elem2D));
         pre_side_indices.push(0);
         if spec.has_weight {
@@ -662,10 +670,6 @@ fn build_mhc_collapsed_fwd_tiled_program(
             };
             rounded.push(rv);
         }
-        let pres: Vec<Value> = (0..s_u16)
-            .map(|i| pre_b.entry(s_pre, i))
-            .collect::<Result<_, _>>()
-            .map_err(|_| RowSpecError::InvalidChainConfig)?;
         (rounded, pres)
     } else {
         let st_idx = if s_u16 > 1 {
@@ -676,9 +680,7 @@ fn build_mhc_collapsed_fwd_tiled_program(
         let s_st = pre_b
             .declare(io_dt, st_idx)
             .map_err(|_| RowSpecError::InvalidChainConfig)?;
-        let s_pre = pre_b
-            .declare(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Slots(s_u16) })
-            .map_err(|_| RowSpecError::InvalidChainConfig)?;
+        let pres = stream_weights(&mut pre_b, s_u16).map_err(|_| RowSpecError::InvalidChainConfig)?;
         inputs.push((hook_dtype_to_scalar(io_dt), RowInputAxis::Elem2D));
         inputs.push((rime_schedule::ir::ScalarDType::F32, RowInputAxis::Elem2D));
         pre_side_indices.extend([0, 1]);
@@ -694,10 +696,6 @@ fn build_mhc_collapsed_fwd_tiled_program(
         } else {
             vec![pre_b.read(s_st).map_err(|_| RowSpecError::InvalidChainConfig)?]
         };
-        let pres: Vec<Value> = (0..s_u16)
-            .map(|i| pre_b.entry(s_pre, i))
-            .collect::<Result<_, _>>()
-            .map_err(|_| RowSpecError::InvalidChainConfig)?;
         (sts, pres)
     };
     let mut read_acc = pre_b
@@ -901,7 +899,6 @@ fn build_mhc_collapsed_bwd_tiled_program(
     } else {
         Index::ELEMENT
     };
-    let pre_idx = Index { group: false, row: Axis::EACH, col: Axis::Slots(s_u16) };
 
     // Declare kernel GMEM inputs in exact backward MhcCollapsedNorm ABI order:
     // - without formed: `[streams, pre, dy, msq, (w), (dread), (cot_sides...), (ep_sides...)]`
@@ -990,8 +987,7 @@ fn build_mhc_collapsed_bwd_tiled_program(
         let mult = if opts.inverse_rounded { round_if(b, out_dt, inv)? } else { inv };
 
         sides.push(pre_arg);
-        let s_pre = b.declare(Dtype::F32, pre_idx)?;
-        let pres: Vec<Value> = (0..s_u16).map(|i| b.entry(s_pre, i)).collect::<Result<_, _>>()?;
+        let pres = stream_weights(b, s_u16)?;
         let streams: Vec<Value> = if let Some(fp) = hooks.formed {
             let mut fp_sides = Vec::with_capacity(fp.sides().len());
             for (side, &arg_idx) in fp.sides().iter().zip(&formed_side_args) {
@@ -1074,7 +1070,7 @@ fn build_mhc_collapsed_bwd_tiled_program(
             b.binary(Binary::Mul, t.m, vi)?
         };
         b.output(r0, Dtype::F32)?;
-        b.finish()
+        b.finish_projected(&mut pass1_side_indices)
     })()
     .map_err(|_| RowSpecError::InvalidChainConfig)?
     .canonical();
@@ -1156,7 +1152,7 @@ fn build_mhc_collapsed_bwd_tiled_program(
                 b.output(v, o.dtype)?;
             }
         }
-        b.finish()
+        b.finish_projected(&mut pass2_side_indices)
     })()
     .map_err(|_| RowSpecError::InvalidChainConfig)?
     .canonical();

@@ -1367,12 +1367,19 @@ pub fn plan_attention_with_facts(
     }
     // Packed heads of none are one, as every emitter reads them. Persistent decode rings carry tiles across batch
     // items, so their stage depth is preserved even when one item's window walks a single tile (`window_size == 1`).
-    let normalized_spec = AttentionCodegenSpec {
+    let mut normalized_spec = AttentionCodegenSpec {
         stages: if spec.persistent_decode() { spec.stages } else { spec.stages.min(spec.most_tiles()) },
         swizzle,
         packed_heads: packed,
         ..spec.clone()
     };
+    if normalized_spec.supports_blackwell_pair_bwd() && !normalized_spec.surface.separate_dq
+        && let Some(layout) = bwd::Pair64qTileSizes::try_of(
+            spec.head_cols(), spec.value_cols(), normalized_spec.stages, facts.max_smem_bytes,
+        )
+    {
+        normalized_spec.stages = layout.col_stages;
+    }
     if normalized_spec.backward()
         && normalized_spec.cluster_ctas > 1
         && !(matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && normalized_spec.supports_blackwell_pair_bwd())
@@ -1484,7 +1491,7 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts, smem_bytes);
+    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts);
     let smem_bytes = tiled_exec
         .as_ref()
         .map(|t| t.smem_bytes)
@@ -8029,7 +8036,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     } else {
         p_chunk_cols
     };
-    let use_x32 = o_chunks >= 2 && o_chunks.is_multiple_of(2) && s_regs >= 64;
+    let use_x32 = double_buf_o && o_chunks.is_multiple_of(2) && s_regs >= 64;
     if fast_f32x2_p {
         // Packed `f32x2` softmax + wide `STTM.x32`: compute Half 0 (`cols 0..64`) ahead of `wait_prev_o`
         // to hide previous `PV` latency, run warp-uniform rescale without branching across any sync op,
@@ -8077,16 +8084,16 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
             arrive_on_leader(&mut body, "%r_bar");
             body.push("L_SM_H0_DONE:".into());
-            if skip_dead_warps {
-                body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
-            }
+        }
+        if skip_dead_warps {
+            body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
+        }
+        if spec.block_kv > 64 {
             body.extend([
                 "mov.b64 %rd_tmp2, {%f_tmp, %f_tmp};".into(),
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
             crate::codegen::cute::schedule::builder::emit_tmem_probabilities_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
-        } else if skip_dead_warps {
-            body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
         }
         body.extend([
             "add.rn.f32x2 %rd_rsum0, %rd_rsum0, %rd_rsum1;".into(),
@@ -14311,7 +14318,7 @@ pub(crate) mod tests {
                 run_bwd6("Sm90a d64 bwd remap+fwd", &mk6("rime_c6_h_d64_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
             } else {
                 let k_kf128 = run_bwd6("Sm103a d128 128x128 tiled bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, true);
-                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 232_448), "D=128 128x128 must select 512t 232,448 B tiled 128x128 backward");
+                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 232_320), "the held K/V pair shares a single completion and a compact barrier table");
                 run_fwd6("Sm103a d128 256x128 3k2v corr fwd", &mk6("rime_c6_bw_d128_2wg", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 2), false, bshd_surf), 256, 128, 128, 64, 1);
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 32, 64, 4, false);

@@ -2221,21 +2221,6 @@ fn emit_sub_wg_guard(body: &mut Vec<String>, span: RoleSpan, wg: u8, skip_label:
     body.push(format!("@%p_r0 bra {skip_label};"));
 }
 
-fn emit_deferred_sub_wg_wait(
-    body: &mut Vec<String>,
-    op_idx: usize,
-    span: RoleSpan,
-    wait: Option<(u8, u32)>,
-) -> Result<Option<String>, ScheduleLowerError> {
-    wait.map(|(wg, rem)| {
-        let l = format!("L_WGF_SWG_{op_idx}_{wg}");
-        emit_sub_wg_guard(body, span, wg, &l);
-        product::emit_wgmma_wait_flush(body, rem, true)?;
-        Ok(l)
-    })
-    .transpose()
-}
-
 fn emit_tmem_exit_splice(
     body: &mut Vec<String>,
     rel: &mut Vec<String>,
@@ -5533,7 +5518,6 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("{p_skip}:"));
                 }
             }
-            let mut deferred_sub_wg_wait: Option<(u8, u32)> = None;
             if !pending_wgmma_fifo.is_empty() {
                 let raw_att = prog.op_attachment(op_idx);
                 let num_wgs = (span.threads / 128).max(1) as u8;
@@ -5564,68 +5548,16 @@ fn lower_tiled_schedule_impl(
                         ),
                     }
                 };
-                let mut wg_waits: Vec<(u8, u32, usize)> = Vec::new();
-                let target_wgs: Vec<u8> = match op_sub_wg {
-                    Some(wg) => {
-                        let hits_shared = num_wgs > 1
-                            && pending_wgmma_fifo
-                                .iter()
-                                .any(|p| p.wg_mask == all_wgs_mask && op_conflicts_entry(p));
-                        if hits_shared { (0..num_wgs).collect() } else { vec![wg] }
-                    }
-                    None => (0..num_wgs).collect(),
-                };
-                for wg in target_wgs {
-                    let bit = 1u8 << wg;
-                    let wg_indices: Vec<usize> = pending_wgmma_fifo
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| (p.wg_mask & bit) != 0)
-                        .map(|(i, _)| i)
-                        .collect();
-                    if let Some(pos) = wg_indices.iter().rposition(|&i| op_conflicts_entry(&pending_wgmma_fifo[i])) {
-                        let rem = (wg_indices.len() - 1 - pos) as u32;
-                        wg_waits.push((wg, rem, wg_indices[pos]));
-                    }
-                }
-                if !wg_waits.is_empty() {
-                    let uniform = wg_waits.len() == usize::from(num_wgs)
-                        && wg_waits.iter().all(|&(_, r, _)| r == wg_waits[0].1);
-                    let is_reg_tma_copy = matches!(
-                        prog.op_attachment(op_idx),
-                        Some(TileOpAttachment::TmaTransfer { .. })
-                    ) && matches!(
-                        op,
-                        ScheduleOp::AsyncCopy { dst, .. }
-                            if matches!(view_storage.get(dst), Some(ViewStorage::Tma { .. }))
-                    );
-                    let fuse_into_op_guard = !uniform
-                        && wg_waits.len() == 1
-                        && op_sub_wg == Some(wg_waits[0].0)
-                        && ((products.reg_drain_copies.contains_key(&op_idx) && !is_reg_tma_copy
-                            && !matches!(prog.op_attachment(op_idx), Some(TileOpAttachment::FragmentCopy { .. })))
-                            || products.by_op.contains_key(&op_idx));
-                    if uniform {
-                        product::emit_wgmma_wait_flush(&mut body, wg_waits[0].1, true)?;
-                    } else if fuse_into_op_guard {
-                        deferred_sub_wg_wait = Some((wg_waits[0].0, wg_waits[0].1));
-                    } else {
-                        for &(wg, rem, _) in &wg_waits {
-                            let l_skip = format!("L_WGF_SWG_{op_idx}_{wg}");
-                            emit_sub_wg_guard(&mut body, span, wg, &l_skip);
-                            product::emit_wgmma_wait_flush(&mut body, rem, true)?;
-                            body.push(format!("{l_skip}:"));
-                        }
-                    }
-                    for &(wg, _, drain_to) in &wg_waits {
-                        let bit = 1u8 << wg;
-                        for (i, p) in pending_wgmma_fifo.iter_mut().enumerate() {
-                            if i <= drain_to {
-                                p.wg_mask &= !bit;
-                            }
-                        }
-                    }
-                    pending_wgmma_fifo.retain(|p| p.wg_mask != 0);
+                let active = op_sub_wg.map_or(all_wgs_mask, |wg| 1u8 << wg);
+                if let Some(conflict) = pending_wgmma_fifo.iter()
+                    .rposition(|pending| pending.wg_mask & active != 0 && op_conflicts_entry(pending))
+                {
+                    // Only commits executed by every warpgroup count toward the
+                    // guaranteed FIFO suffix after a divergent issue rejoins.
+                    let keep = pending_wgmma_fifo.iter().skip(conflict + 1)
+                        .rev().take_while(|p| p.wg_mask == all_wgs_mask).count();
+                    product::emit_wgmma_wait_flush(&mut body, keep as u32, true)?;
+                    pending_wgmma_fifo.drain(..pending_wgmma_fifo.len() - keep);
                 }
             }
             // Coalesce consecutive independent unringed `Gmem -> Smem` `cp.async` ops into one
@@ -6708,7 +6640,7 @@ fn lower_tiled_schedule_impl(
                         }
                     });
                     let tmem_sl = tmem.slices.get(&op_idx);
-                    fragment::emit_copy(
+                    let drained = fragment::emit_copy(
                         &mut body,
                         coords,
                         (map, op_idx, role_ctx, op_sub_wg),
@@ -6716,6 +6648,9 @@ fn lower_tiled_schedule_impl(
                         (src_smem_off, dst_smem_off, dst_ring, panel1_smem_off),
                         (tmem_sl, runtime.is_some().then_some(0)),
                     )?;
+                    if active_loops.is_empty() && !guarded && ac_sub_skip.is_none() {
+                        seg_last_tmem_wait = drained;
+                    }
                     if let Some(l) = ac_sub_skip {
                         body.push(format!("{l}:"));
                     }
@@ -6822,7 +6757,6 @@ fn lower_tiled_schedule_impl(
                             pairs,
                         )
                     };
-                    let swg_drain_skip = emit_deferred_sub_wg_wait(&mut body, op_idx, span, deferred_sub_wg_wait)?;
                     emit_fused_product_drain_common(
                         &mut body,
                         (prod, prod_op, role_ctx),
@@ -6832,9 +6766,6 @@ fn lower_tiled_schedule_impl(
                         (&mut arg_starts, &mut ret_starts),
                         wg_pair_ok.then_some(&wg_pair_closure as product::StoreWgmmaRowPairsFn<'_>),
                     )?;
-                    if let Some(l) = swg_drain_skip {
-                        body.push(format!("{l}:"));
-                    }
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -8124,7 +8055,6 @@ fn lower_tiled_schedule_impl(
                             })
                         })
                         .flatten();
-                    let swg_prod_skip = emit_deferred_sub_wg_wait(&mut body, lbl_id, span, deferred_sub_wg_wait)?;
                     product.emit(
                         &mut body,
                         lbl_id,
@@ -8138,9 +8068,6 @@ fn lower_tiled_schedule_impl(
                         emit_prod_store,
                         v4_ok.then_some(&acc_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                     )?;
-                    if let Some(l) = swg_prod_skip {
-                        body.push(format!("{l}:"));
-                    }
                     if product.defer_wait {
                         let mut input_views = BTreeSet::new();
                         let mut ring_slots = BTreeSet::new();

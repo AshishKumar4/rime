@@ -124,7 +124,7 @@ impl Coordinates for Surface<'_> {
             layouts.contains(&LaneLayout::Columns) || regs_pair || paired, regs_pair, paired, sparse);
     }
 
-    fn store(&self, body: &mut Vec<String>, dst: BufferId, src: FragmentSource, op_idx: usize) {
+    fn store(&self, body: &mut Vec<String>, dst: BufferId, src: FragmentSource, op_idx: usize) -> Option<usize> {
         let spec = self.spec;
         let is_v = self.plan.bindings.value == Some(dst);
         match src {
@@ -170,7 +170,7 @@ impl Coordinates for Surface<'_> {
                 };
                 emit_tmem_row_at(body, row_reg, src_col, false);
                 if cta_group == 2 {
-                    let _ = emit_pair_tmem_grad_out(
+                    let drained = emit_pair_tmem_grad_out(
                         body, spec, Side::Key, (row_reg, ptr_reg, base_reg),
                         (("%r_kv_tok", "%r_seq_kv"), ("%r_bid_kv", "%r_kv_head")), (dim, 32),
                         (&tag, (Some("%p_acc_kv"), "%p_in_kv"), store_op),
@@ -181,13 +181,18 @@ impl Coordinates for Surface<'_> {
                         }
                         emit_key_rope_pullback_rows(body, spec, !atomic_dkv, 64, "%r_kv_local_base", None, &tag);
                     }
+                    return Some(drained);
                 } else {
-                    let _ = emit_blackwell_tmem_grad_out(
+                    let drained = emit_blackwell_tmem_grad_out(
                         body, spec, Side::Key, (row_reg, ptr_reg, base_reg), ("%r_kv_tok", "%r_seq_kv"),
                         ("%r_bid_kv", "%r_kv_head"), dim, &tag, 32, [("%f_s", 0), ("%f_s", 32)],
                         Some("%p_acc_kv"), "%p_in_kv", store_op, false, None,
                     );
-                    body.push(format!("{skip_wg1}:"));
+                    // Non-owners must join the release as soon as the final load retires.
+                    body.insert(drained, format!("{skip_wg1}:"));
+                    body.insert(drained + 1, format!("@%p_is_wg1 bra {skip_wg1}_DONE;"));
+                    body.push(format!("{skip_wg1}_DONE:"));
+                    return Some(drained + 1);
                 }
             }
             FragmentSource::Registers(id) => {
@@ -213,6 +218,7 @@ impl Coordinates for Surface<'_> {
             }
 
         }
+        None
     }
 }
 

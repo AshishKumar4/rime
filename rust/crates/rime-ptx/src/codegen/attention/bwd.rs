@@ -3,7 +3,9 @@
 use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_schedule::physical_layout::TmemColumnLayout;
 
-pub(crate) const BWD128_HDR_BYTES: u32 = 3072;
+// Two 128-row [LSE, tail] stages, one D panel, warp slots, ring
+// barriers and the TMEM cell share a single compact tail allocation.
+const BWD128_HDR_BYTES: u32 = align_up(5 * 128 * 4 + 16 + (512 / 32 + 27) * 8 + 16, 128);
 pub(crate) const DQWS_HDR_BYTES: u32 = 2048;
 // Two 64-row statistic panels, per-warp handoff slots, 24 common barriers
 // plus four for the second column stage, and the tensor memory control word.
@@ -95,7 +97,7 @@ pub(crate) struct Pair64qTileSizes {
 }
 
 impl Pair64qTileSizes {
-    pub(crate) const fn try_of(head_cols: u32, value_cols: u32, max_smem_bytes: u32) -> Option<Self> {
+    pub(crate) const fn try_of(head_cols: u32, value_cols: u32, stages: u32, max_smem_bytes: u32) -> Option<Self> {
         if head_cols < 128 || value_cols < 128 || head_cols > 256 || value_cols > 256 {
             return None;
         }
@@ -111,7 +113,7 @@ impl Pair64qTileSizes {
         let col_stage_bytes = q_col_bytes + do_col_bytes;
         let base_fixed = PAIR64Q_HDR_BYTES + k_s_bytes + k_dq_bytes + v_bytes + 2 * row_stage_bytes + 16_384;
         let double_total = base_fixed + 2 * (col_stage_bytes + 16_384);
-        let (col_stages, total_bytes) = if double_total <= max_smem_bytes {
+        let (col_stages, total_bytes) = if stages >= 2 && double_total <= max_smem_bytes {
             (2, double_total)
         } else {
             let single_total = base_fixed + col_stage_bytes + 16_384;
@@ -128,8 +130,8 @@ impl Pair64qTileSizes {
     }
 }
 
-pub(crate) const fn blackwell_pair_64q_smem(head_cols: u32, value_cols: u32, max_smem_bytes: u32) -> Option<u32> {
-    match Pair64qTileSizes::try_of(head_cols, value_cols, max_smem_bytes) {
+pub(crate) const fn blackwell_pair_64q_smem(head_cols: u32, value_cols: u32, stages: u32, max_smem_bytes: u32) -> Option<u32> {
+    match Pair64qTileSizes::try_of(head_cols, value_cols, stages, max_smem_bytes) {
         Some(sz) => Some(sz.total_bytes),
         None => None,
     }
@@ -139,7 +141,7 @@ pub(crate) fn blackwell_pair_64q_smem_for(spec: &AttentionCodegenSpec, max_smem_
     if !blackwell_pair_bwd_ws_3wg(spec) || spec.supports_blackwell_paired_keys64() {
         return None;
     }
-    blackwell_pair_64q_smem(spec.head_cols(), spec.value_cols(), max_smem_bytes)
+    blackwell_pair_64q_smem(spec.head_cols(), spec.value_cols(), spec.stages, max_smem_bytes)
 }
 
 pub(crate) const fn hopper_fa3_hdr_bytes(block_q: u32) -> u32 {

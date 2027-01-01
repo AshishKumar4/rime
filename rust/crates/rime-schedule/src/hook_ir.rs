@@ -1171,6 +1171,20 @@ impl Builder {
     }
 
     pub fn finish(self) -> Result<Program, HookError> {
+        self.finish_with_bindings(None)
+    }
+
+    /// Project this pass onto its reachable inputs. Indices in `bindings` refer
+    /// to the enclosing kernel ABI and retain declaration order. The kernel
+    /// itself may still need an omitted argument in a different pass.
+    pub fn finish_projected(self, bindings: &mut Vec<usize>) -> Result<Program, HookError> {
+        if bindings.len() != self.sides.len() {
+            return Err(HookError::NoSuchSide);
+        }
+        self.finish_with_bindings(Some(bindings))
+    }
+
+    fn finish_with_bindings(mut self, bindings: Option<&mut Vec<usize>>) -> Result<Program, HookError> {
         if self.outputs.is_empty() {
             return Err(HookError::NoOutput);
         }
@@ -1209,10 +1223,30 @@ impl Builder {
             nodes.push(kept);
             kinds.push(self.kinds[at]);
         }
-        for side in 0..self.sides.len() {
-            let side = side as u8;
-            if !nodes.iter().any(|node| matches!(*node, Node::Side(read) | Node::Entry(read, _) if read == side)) {
-                return Err(HookError::UnreadSide);
+        let mut live = vec![false; self.sides.len()];
+        for node in &nodes {
+            if let Node::Side(id) | Node::Entry(id, _) = *node {
+                live[usize::from(id)] = true;
+            }
+        }
+        if live.contains(&false) {
+            let Some(bindings) = bindings else { return Err(HookError::UnreadSide) };
+            let mut indices = vec![0; live.len()];
+            let mut next = 0;
+            for (old, used) in live.into_iter().enumerate() {
+                if used {
+                    indices[old] = next as u8;
+                    self.sides[next] = self.sides[old];
+                    bindings[next] = bindings[old];
+                    next += 1;
+                }
+            }
+            bindings.truncate(next);
+            self.sides.truncate(next);
+            for node in &mut nodes {
+                if let Node::Side(id) | Node::Entry(id, _) = node {
+                    *id = indices[usize::from(*id)];
+                }
             }
         }
         let outputs = self
@@ -1231,5 +1265,29 @@ impl Builder {
             kinds,
             outputs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_retains_live_entry_indices_and_kernel_bindings() {
+        let mut builder = Builder::new(0);
+        let _unused = builder.side(Dtype::F32, Index::ROW).unwrap();
+        let x = builder.side(Dtype::F32, Index::ELEMENT).unwrap();
+        let table = builder.declare(Dtype::Bf16, Index { col: Axis::Parts(3), ..Index::ELEMENT }).unwrap();
+        let part = builder.entry(table, 2).unwrap();
+        let y = builder.binary(Binary::Mul, x, part).unwrap();
+        builder.output(y, Dtype::F32).unwrap();
+        assert_eq!(builder.clone().finish(), Err(HookError::UnreadSide));
+        let mut bindings = vec![7, 3, 11];
+        let projected = builder.finish_projected(&mut bindings).unwrap();
+        assert_eq!(bindings, [3, 11]);
+        assert_eq!(projected.sides().len(), 2);
+        assert!(projected.nodes().contains(&Node::Side(0)));
+        assert!(projected.nodes().contains(&Node::Entry(1, 2)));
+        assert_eq!(Program::parse(&projected.canonical()).unwrap(), projected);
     }
 }
