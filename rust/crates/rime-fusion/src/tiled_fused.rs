@@ -1818,7 +1818,12 @@ mod tests {
             assert!(
                 matches!(
                     &dag.stages[1].kind,
-                    FusedStageKind::Elementwise { hook_program } if hook_program.contains("round bf16")
+                    FusedStageKind::Elementwise { hook_program }
+                        if rime_ptx::codegen::hooks::Program::parse(hook_program)
+                            .is_ok_and(|p| p.nodes().iter().any(|n| matches!(
+                                n,
+                                rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, _)
+                            )))
                 ),
                 "Elementwise hook must round to bf16, got {:?}",
                 dag.stages[1].kind
