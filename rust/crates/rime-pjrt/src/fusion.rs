@@ -1566,13 +1566,24 @@ mod tests {
             &s.action,
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
         )));
-        // Default `use_cost_gate: true` keeps SMEM/mma.sync ChunkO+Gemm on faster standalone kernels.
-        let co_standalone = compile(Program::read(co_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+        // Standalone reference: protect the `dot_general` with `rime_no_fusion` so
+        // `rime.recurrence_chunk_o` and `rime.gemm` compile as separate launches, and compare
+        // both explicit opt-in fused and default `Options::default()` against standalone bit-for-bit.
+        let mut co_standalone_prog = Program::read(co_mlir.as_bytes()).unwrap();
+        let co_main = co_standalone_prog.main().body;
+        for n in &co_standalone_prog.bodies[co_main].nodes {
+            if matches!(n.op, super::Op::Dot(_)) {
+                co_standalone_prog.no_fusion.insert(n.results[0]);
+            }
+        }
+        let co_standalone = compile(co_standalone_prog, &Options::default(), &target)
             .expect("compile standalone ChunkO + Gemm");
         assert!(!co_standalone.steps.iter().any(|s| matches!(
             &s.action,
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
         )));
+        let co_default = compile(Program::read(co_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+            .expect("compile default ChunkO + Gemm");
         let q_bytes: Vec<u8> = (0..128 * 64).flat_map(|_| 0x3f80u16.to_le_bytes()).collect();
         let z_bf16 = vec![0u8; 128 * 64 * 2];
         let mut h_vals = vec![0.0f32; 2 * 64 * 64];
@@ -1587,8 +1598,10 @@ mod tests {
         let wo_bytes: Vec<u8> = wo_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let co_in = vec![vec![q_bytes, z_bf16.clone(), z_bf16, h_bytes, wo_bytes]];
         let co_got = run(&co_fused, &co_in);
+        let co_def = run(&co_default, &co_in);
         let co_want = run(&co_standalone, &co_in);
         assert_eq!(co_got, co_want, "fused ChunkO->Gemm must match standalone ChunkO + Gemm bit-for-bit");
+        assert_eq!(co_def, co_want, "default ChunkO->Gemm must match standalone ChunkO + Gemm bit-for-bit");
         let y_f32: Vec<f32> = co_got[0][0]
             .as_chunks::<4>()
             .0
