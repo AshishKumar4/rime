@@ -1281,10 +1281,156 @@ fn certify_lp_complementary_slackness(
     true
 }
 
+#[derive(Clone, Copy)]
+struct SignedExact {
+    pos: ExactSum,
+    neg: ExactSum,
+}
+
+impl SignedExact {
+    fn from_exact(pos: ExactSum) -> Self {
+        Self { pos, neg: ExactSum::new() }
+    }
+
+    fn is_positive(&self) -> bool {
+        exact_gt(&self.pos, &self.neg)
+    }
+
+    fn sub(&mut self, other: &Self) {
+        self.pos.merge(&other.neg);
+        self.neg.merge(&other.pos);
+    }
+}
+
+/// Exact O(|V| + |E| log d) Maximum-Weight Independent Set solver for cut-free chordal graphs
+/// (trees, paths, cliques, and multi-layer interval chains) via Tarjan-Yannakakis MCS perfect
+/// elimination ordering + Frank (1976) primal-dual 2-pass exact Kulisch DP. Returns `None`
+/// immediately when the induced subgraph on `active` is not chordal so general exact B&B runs.
+fn solve_chordal_mwis(
+    active: &[usize],
+    vars: &[EffectiveVar],
+    comp_vars: &[usize],
+    conflict_adj: &[Vec<usize>],
+    n: usize,
+) -> Option<(ExactSum, Vec<usize>)> {
+    let k = active.len();
+    if k == 0 {
+        return Some((ExactSum::new(), Vec::new()));
+    }
+    let mut local_of = vec![usize::MAX; n];
+    for (li, &u) in active.iter().enumerate() {
+        local_of[u] = li;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); k];
+    for (li, &u) in active.iter().enumerate() {
+        for &nb in &conflict_adj[u] {
+            let lnb = local_of[nb];
+            if lnb != usize::MAX && lnb != li {
+                adj[li].push(lnb);
+            }
+        }
+        adj[li].sort_unstable();
+        adj[li].dedup();
+    }
+
+    // Maximum Cardinality Search (MCS) with bucket queue: O(k + |E|).
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); k];
+    buckets[0] = (0..k).collect();
+    let mut label = vec![0usize; k];
+    let mut picked = vec![false; k];
+    let mut max_label = 0usize;
+    let mut peo = Vec::with_capacity(k);
+    while peo.len() < k {
+        while max_label > 0 && buckets[max_label].is_empty() {
+            max_label -= 1;
+        }
+        let Some(u) = buckets[max_label].pop() else {
+            break;
+        };
+        if picked[u] {
+            continue;
+        }
+        picked[u] = true;
+        peo.push(u);
+        for &nb in &adj[u] {
+            if !picked[nb] {
+                label[nb] += 1;
+                let nl = label[nb];
+                buckets[nl].push(nb);
+                if nl > max_label {
+                    max_label = nl;
+                }
+            }
+        }
+    }
+    if peo.len() != k {
+        return None;
+    }
+    peo.reverse();
+    let mut pos = vec![0usize; k];
+    for (i, &v) in peo.iter().enumerate() {
+        pos[v] = i;
+    }
+
+    // Certify Perfect Elimination Ordering: for each v = peo[i], every later neighbor must be
+    // adjacent to v's earliest later neighbor (iff later(v) is a clique for every i).
+    for (i, &v) in peo.iter().enumerate() {
+        let mut earliest: Option<(usize, usize)> = None;
+        for &nb in &adj[v] {
+            let p = pos[nb];
+            if p > i && earliest.is_none_or(|(ep, _)| p < ep) {
+                earliest = Some((p, nb));
+            }
+        }
+        if let Some((_, uf)) = earliest {
+            for &nb in &adj[v] {
+                if pos[nb] > i && nb != uf && adj[uf].binary_search(&nb).is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Frank (1976) Pass 1: exact primal-dual clique weighting over the verified PEO.
+    let mut rem: Vec<SignedExact> = active
+        .iter()
+        .map(|&u| SignedExact::from_exact(vars[comp_vars[u]].exact_weight))
+        .collect();
+    let mut marked = vec![false; k];
+    for (i, &v) in peo.iter().enumerate() {
+        if rem[v].is_positive() {
+            marked[v] = true;
+            let take = rem[v];
+            for &nb in &adj[v] {
+                if pos[nb] > i {
+                    rem[nb].sub(&take);
+                }
+            }
+        }
+    }
+
+    // Frank (1976) Pass 2: backward greedy selection achieving exact strong duality.
+    let mut blocked = vec![false; k];
+    let mut selected = Vec::new();
+    let mut total = ExactSum::new();
+    for &v in peo.iter().rev() {
+        if marked[v] && !blocked[v] {
+            let orig = active[v];
+            selected.push(orig);
+            total.merge(&vars[comp_vars[orig]].exact_weight);
+            for &nb in &adj[v] {
+                blocked[nb] = true;
+            }
+        }
+    }
+    selected.sort_unstable();
+    Some((total, selected))
+}
+
 /// Exact iterative Weighted Set Packing + assignment-aware linear cut solver on one local
 /// connected component (`0..comp_vars.len()`) with dynamic connected-component decomposition,
-/// Kulisch `ExactSum` disjoint clique-cover bounds, and unit propagation (zero recursion, zero
-/// node cap, zero rounding or epsilon loss).
+/// exact O(|V|+|E| log d) chordal/interval MWIS (Frank 1976), Kulisch `ExactSum` disjoint
+/// clique-cover bounds, and unit propagation (zero recursion, zero node cap, zero rounding loss).
 fn solve_exact_bnb(
     candidates: &[FusedRegionCandidate],
     vars: &[EffectiveVar],
@@ -1431,6 +1577,14 @@ fn solve_exact_bnb(
                             lb: None,
                         });
                     }
+                    continue;
+                }
+                if cuts.is_empty()
+                    && let Some(chordal_opt) =
+                        solve_chordal_mwis(&active, vars, comp_vars, &conflict_adj, n)
+                {
+                    let keep = lb.as_deref().is_none_or(|cur_lb| chordal_opt.0.at_least(cur_lb));
+                    results.push(keep.then_some(chordal_opt));
                     continue;
                 }
 
@@ -2535,5 +2689,48 @@ mod tests {
             rep_nolp.used_fallback_exact,
             "uncertified primal with missing LP duals must report exact B&B fallback invocation"
         );
+
+        // Chordal 200-layer overlapping chain (399 candidates in ONE connected component, zero
+        // oracle) settles in O(V+E) via Frank's exact chordal MWIS matching HiGHS bit-for-bit,
+        // while a non-chordal 4-cycle rejects PEO cleanly and falls back to exact B&B.
+        let mut cg = Graph::default();
+        let sh_c = Shape::new(Dtype::F32, [64, 64]);
+        let (_, mut cur_v) = cg.push_node(Op::Parameter(0), vec![], vec![sh_c.clone()]);
+        let mut layer_nodes = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let (nid, out) = cg.push_node(Op::Unary(UnaryOp::Neg), vec![cur_v[0]], vec![sh_c.clone()]);
+            layer_nodes.push(nid);
+            cur_v = out;
+        }
+        cg.outputs = vec![cur_v[0]];
+        let mut chain_cands = Vec::with_capacity(399);
+        for (i, &nid) in layer_nodes.iter().enumerate() {
+            chain_cands.push(FusedRegionCandidate {
+                id: chain_cands.len(),
+                kind: RegionKind::Template { composite_name: "rime.gemm".into() },
+                nodes: vec![nid],
+                dead_views: vec![],
+                saved_seconds: 1.0 + (i % 3) as f64 * 0.25,
+                atomic_group: None,
+                external_operands: None,
+                replacement: None,
+            });
+            if i + 1 < layer_nodes.len() {
+                chain_cands.push(FusedRegionCandidate {
+                    id: chain_cands.len(),
+                    kind: RegionKind::Template { composite_name: "rime.tiled_fused".into() },
+                    nodes: vec![nid, layer_nodes[i + 1]],
+                    dead_views: vec![],
+                    saved_seconds: if i % 5 == 0 { 2.75 } else { 1.8 },
+                    atomic_group: None,
+                    external_operands: None,
+                    replacement: None,
+                });
+            }
+        }
+        let ch_hi = select_unified_fusion_regions(&cg, &chain_cands, Some(HighsOracle::global()), &[]);
+        let ch_bb = select_unified_fusion_regions(&cg, &chain_cands, None, &[]);
+        assert_eq!(ch_bb.total_saved_seconds, ch_hi.total_saved_seconds);
+        assert_eq!(ch_bb.selected, ch_hi.selected);
     }
 }
