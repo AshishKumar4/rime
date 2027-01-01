@@ -149,13 +149,15 @@ impl BatchedChunkRecurrenceConfig {
     }
 }
 
+type RecurrenceRingSetup = (bool, Option<(BufferId, usize)>, StagedRingBuilder);
+
 fn resolve_recurrence_rings_and_bounds(
     cfg: &BatchedChunkRecurrenceConfig,
     num_chunks: u64,
     c64: u64,
     stage_space: MemorySpace,
     q_g: BufferId,
-) -> Result<(bool, Option<(BufferId, usize)>, StagedRingBuilder), TiledProgramError> {
+) -> Result<RecurrenceRingSetup, TiledProgramError> {
     let use_rings = if cfg.ring_stages <= 1 {
         false
     } else if stage_space != MemorySpace::Vmem || num_chunks < 2 || !cfg.seq_len.is_multiple_of(c64) {
