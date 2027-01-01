@@ -5528,6 +5528,22 @@ fn restricted_async_generic_proxy_fence_enforces_direction_warp_sync_and_tmem_ep
     run_mut(ws_idx, "bar.warp.sync before lane-0 restricted release fence");
     run_mut(tmem_f_idx, "tcgen05.fence::before_thread_sync before restricted release");
 
+    // 1b. Warp-wide restricted release WITHOUT `bar.warp.sync` followed by lane-0 relaxed arrival
+    //     must still fail (lane 0 cannot inherit lanes 1..31's unsynchronized stores).
+    {
+        assert_eq!(ws_idx + 2, rel_idx, "expected [bar.warp.sync, @!%p_l0 bra, release fence]");
+        let mut mutated = base.clone();
+        let mut stmts = base_stmts.to_vec();
+        stmts.swap(ws_idx + 1, rel_idx);
+        stmts.remove(ws_idx);
+        let rings = mutated.body.rings().to_vec();
+        mutated.body = crate::codegen::inst::PtxBody::from(stmts).with_rings(&rings);
+        mutated.body.samples = base.body.samples.clone();
+        let err = audit_protocol(&mutated, &generated.formal_abi, facts, generated.turns)
+            .expect_err("warp-wide restricted release without bar.warp.sync before lane-0 relaxed arrive must fail");
+        assert!(!err.is_empty());
+    }
+
     // 2. Directional restricted generic->async fence pair must NEVER publish generic SMEM writes
     //    to a generic `ld.shared` consumer across `.relaxed.cluster` arrival.
     let cluster_abi = FormalKernelAbi { required_cluster: [2, 1, 1], ..row_of_floats(2) };

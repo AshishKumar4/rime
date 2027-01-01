@@ -5849,32 +5849,66 @@ impl<'a> Machine<'a> {
                 // Directional generic->async release restricted to CTA-local `shared::cta` writes
                 // and already-fenced CTA-local TMEM epochs (`tcgen05.fence::before_thread_sync`),
                 // kept unacquired until a matching `.acquire.sync_restrict::shared::cluster.cluster`.
+                // Preserve per-issuing-lane provenance whenever lanes have unsynchronized touches
+                // or distinct partial clocks so a warp-wide release without `bar.warp.sync` never
+                // leaks lanes 1..31's stores into lane 0's relaxed arrival.
                 let warps = (self.ctas.len() * self.n_warps()) as u32;
                 let cta_start = (c * self.n_warps()) as u32;
                 let cta_end = cta_start + self.n_warps() as u32;
                 let own_comp = self.warp_comp(c, w);
                 let (tmem_start, tmem_end) = (warps + cta_start, warps + cta_end);
                 let warp = &mut self.ctas[c].warps[w];
-                let own_lanes: [u32; LANES] = std::array::from_fn(|l| warp.touches.until(l, mask, warp.now));
-                let known = warp.observed(mask);
-                warp.close_time();
-                warp.observe(mask, |clock| {
-                    clock.hear_async_generic_lanes(own_comp, own_lanes);
-                    for comp in cta_start..cta_end {
-                        if comp != own_comp {
-                            let time = at(&known.sync, comp);
-                            if time > 0 {
-                                raise(&mut clock.async_generic, comp, time);
+                let now = warp.now;
+                let uniform = warp.touches.lanes == 0 && warp.partial.is_empty();
+                if uniform {
+                    let known = warp.observed(mask);
+                    warp.close_time();
+                    warp.observe(mask, |clock| {
+                        raise(&mut clock.async_generic, own_comp, now);
+                        for comp in cta_start..cta_end {
+                            if comp != own_comp {
+                                let time = at(&known.sync, comp);
+                                if time > 0 {
+                                    raise(&mut clock.async_generic, comp, time);
+                                }
                             }
                         }
-                    }
-                    for comp in tmem_start..tmem_end {
-                        let time = at(&known.sync, comp);
-                        if time > 0 {
-                            raise(&mut clock.async_generic_tmem, comp, time);
+                        for comp in tmem_start..tmem_end {
+                            let time = at(&known.sync, comp);
+                            if time > 0 {
+                                raise(&mut clock.async_generic_tmem, comp, time);
+                            }
                         }
+                    });
+                } else {
+                    let per_lane: Vec<(usize, [u32; LANES], Clock)> = lanes(mask)
+                        .map(|lane| {
+                            let bit = 1u32 << lane;
+                            let own_lanes = std::array::from_fn(|k| warp.touches.until(k, bit, now));
+                            (lane, own_lanes, warp.observed(bit))
+                        })
+                        .collect();
+                    warp.close_time();
+                    for (lane, own_lanes, known) in per_lane {
+                        warp.observe(1u32 << lane, |clock| {
+                            clock.hear_async_generic_lanes(own_comp, own_lanes);
+                            for comp in cta_start..cta_end {
+                                if comp != own_comp {
+                                    let time = at(&known.sync, comp);
+                                    if time > 0 {
+                                        raise(&mut clock.async_generic, comp, time);
+                                    }
+                                }
+                            }
+                            for comp in tmem_start..tmem_end {
+                                let time = at(&known.sync, comp);
+                                if time > 0 {
+                                    raise(&mut clock.async_generic_tmem, comp, time);
+                                }
+                            }
+                        });
                     }
-                });
+                }
                 Ok(Next::Advance)
             }
             PtxInst::AsyncGenericFence { acquire: true } => {
