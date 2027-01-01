@@ -39,28 +39,31 @@ export PYTHONPATH="$PKG_DIR"
   2>&1 | tee "$OUT_DIR/mosaic_py.txt"
 "$VIRTUAL_ENV/bin/python" - <<'PY' 2>&1 | tee "$OUT_DIR/libtpu_compile.txt"
 import jax
-import jax.numpy as jnp
+from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lib.mlir import ir
 from jax.experimental import mosaic, topologies
 from jax.experimental.mosaic.dialects import tpu as tpu_dialect
-from jaxlib.mlir import ir
 import numpy as np
 import rime
 
 def compile_kernel(res, topo_name):
-    assert "vector.step" not in res["mlir"], f"vector.step leaked in {res['name']}"
+    assert "vector.step" not in res["mlir_text"], f"vector.step leaked in {res['kernel_name']}"
     devs = topologies.get_topology_desc(topo_name, "tpu").devices
     mesh = jax.sharding.Mesh(np.array(devs[:1]), ("d",))
     sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    dmap = {"f32": jnp.float32, "bf16": jnp.bfloat16, "f16": jnp.float16, "i32": jnp.int32, "i8": jnp.int8, "bool": jnp.bool_}
-    in_specs = [jax.ShapeDtypeStruct(tuple(t["shape"]), dmap[t["dtype"]], sharding=sh) for t in res["inputs"]]
-    out_specs = [jax.ShapeDtypeStruct(tuple(t["shape"]), dmap[t["dtype"]]) for t in res["outputs"]]
-    ctx = ir.Context()
-    ctx.allow_unregistered_dialects = False
+    in_specs = [jax.ShapeDtypeStruct(tuple(t["shape"]), t["dtype"], sharding=sh) for t in res["inputs"]]
+    out_specs = tuple(jax.ShapeDtypeStruct(tuple(t["shape"]), t["dtype"]) for t in res["outputs"])
+    ctx = jax_mlir.make_ir_context()
     tpu_dialect.register_dialect(ctx)
     with ctx:
-        mod = ir.Module.parse(res["mlir"])
-        mod.operation.verify()
-    k = mosaic.as_tpu_kernel(mod, out_specs, kernel_name=res["name"])
+        mod = ir.Module.parse(res["mlir_text"], context=ctx)
+        assert mod.operation.verify()
+    k = mosaic.as_tpu_kernel(
+        mod,
+        out_specs,
+        kernel_name=res["kernel_name"],
+        input_output_aliases=tuple(res["input_output_aliases"]),
+    )
     def fn(*xs):
         return k(*xs)
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
