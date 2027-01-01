@@ -272,6 +272,7 @@ pub struct PlanHooks {
 fn stored_as(packing: Option<&str>, dtype: Dtype) -> Option<Stored> {
     match (packing, dtype) {
         (Some(text), Dtype::U32) => Packing::parse(text).map(Stored::Packed),
+        (None, Dtype::S8) => Some(Stored::SignedI8),
         (None, dtype) => wire_dtype_to_mma_dtype(dtype).map(Stored::Elements),
         (Some(_), _) => None,
     }
@@ -296,6 +297,7 @@ impl WireCodec for Stored {
                     write_wire(out, &plane.offset)?;
                 }
             }
+            Stored::SignedI8 => out.push(2),
         }
         Ok(())
     }
@@ -315,6 +317,7 @@ impl WireCodec for Stored {
                 }
                 Ok(Stored::Packed(Packing { group, words, planes }))
             }
+            2 => Ok(Stored::SignedI8),
             tag => Err(XlaError::Wire(format!("unknown GEMM read operand tag {tag}"))),
         }
     }

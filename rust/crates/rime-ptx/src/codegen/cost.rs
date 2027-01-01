@@ -3139,7 +3139,7 @@ fn gemm_work_slices(
                             )
                             .0,
                         )),
-                        Stored::Elements(_) => None,
+                        Stored::Elements(_) | Stored::SignedI8 => None,
                     })
                 } else {
                     None
@@ -3300,6 +3300,10 @@ fn gemm_work_slices(
                         };
                         // Loop coords + `mad.lo.u32` + `selp.f32` (`emit_read_fragment` scalar path).
                         (wi + 7.0, wf, wc + narrow_conv, 0.0)
+                    }
+                    (Some(Stored::SignedI8), _) => {
+                        // Sign-extending shift (`shl.b32` + `shr.s32`) + `cvt.rn.f32.s32`.
+                        (9.0, 0.0, 1.0 + narrow_conv, 0.0)
                     }
                     (Some(Stored::Packed(packing)), _) => {
                         let planes = f64::from(packing.planes().count() as u32);

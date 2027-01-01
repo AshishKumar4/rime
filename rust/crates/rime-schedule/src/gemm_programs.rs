@@ -609,15 +609,11 @@ pub fn build_tiled_chained_gemm_program(
     let mut st_smems = Vec::with_capacity(p_cnt);
     let mut part_smems = Vec::with_capacity(p_cnt);
     let mut scan_smems = Vec::with_capacity(p_cnt);
-    let mut out_smems = Vec::with_capacity(p_cnt);
     for _ in 0..p_cnt {
         w_smems.push(add_view(cfg.dtype, vec![tn64, tk64], &["n", "k"], cfg.stage_space, false));
         st_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
         part_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
         scan_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
-        if cfg.has_bias {
-            out_smems.push(add_view(cfg.out_dtype, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
-        }
     }
 
     let hook_out_dt = match cfg.out_dtype {
@@ -658,9 +654,6 @@ pub fn build_tiled_chained_gemm_program(
     for &st in &st_smems {
         ops.push(ScheduleOp::GenericStore { dst: st, space: cfg.stage_space, role: 0 });
     }
-    for &os in &out_smems {
-        ops.push(ScheduleOp::GenericStore { dst: os, space: cfg.stage_space, role: 0 });
-    }
     if cfg.stage_space == MemorySpace::Smem {
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     }
@@ -700,34 +693,12 @@ pub fn build_tiled_chained_gemm_program(
     for p in 0..p_cnt {
         let narrower = cfg.n_dims[p] < max_n;
         if let Some(ref canon) = bias_hook_canonical {
-            if narrower {
-                ops.push(ScheduleOp::MaskedStart { role: 0 });
-            }
             let ew_idx = ops.len();
-            ops.push(ScheduleOp::elementwise(vec![st_smems[p], b_gmems[p]], out_smems[p], 0));
+            ops.push(ScheduleOp::elementwise(vec![st_smems[p], b_gmems[p]], y_gmems[p], 0));
             op_attachments.insert(
                 ew_idx,
                 TileOpAttachment::Hook { program_canonical: canon.clone() },
             );
-            if narrower {
-                ops.push(ScheduleOp::MaskedEnd { role: 0 });
-            }
-            if cfg.stage_space == MemorySpace::Smem {
-                ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-            }
-            let store_idx = ops.len();
-            ops.push(ScheduleOp::AsyncCopy {
-                src: out_smems[p],
-                dst: y_gmems[p],
-                ring: None,
-                slot: 0,
-                bytes: c_bytes,
-                role: 0,
-                multicast_mask: 0,
-            });
-            if narrower {
-                op_attachments.insert(store_idx, TileOpAttachment::PredicatedOob);
-            }
         } else if cfg.out_dtype == ScalarDType::F32 {
             let store_idx = ops.len();
             ops.push(ScheduleOp::AsyncCopy {

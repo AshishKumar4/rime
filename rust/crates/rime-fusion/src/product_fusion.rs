@@ -2205,7 +2205,7 @@ fn try_fuse_matmul_inner(
         // transposed weights on GEMMs claimed by `rms_split_fusion` or `product_fusion`.
         let b_root = cb.map_or(mm.b_val, |b| b.root_val);
         let can_unwrap_b_tr = cb.is_none_or(|b| {
-            matches!(b.root_stored, Stored::Elements(_))
+            matches!(b.root_stored, Stored::Elements(_) | Stored::SignedI8)
                 && is_coordinate_free_elementwise(&b.hook.program)
         });
         let (eff_b_val, eff_b_kn, b_tr_node) = if can_unwrap_b_tr {
@@ -3228,7 +3228,12 @@ pub(crate) fn resolve_existing_prologues_and_dtype(
         None => None,
         Some(prog) => {
             multiplied_as(&prog)?;
-            Some((Stored::Elements(a_dt.to_stored_mma_dtype()?), prog))
+            let stored = if a_dt == Dtype::S8 {
+                Stored::SignedI8
+            } else {
+                Stored::Elements(a_dt.to_stored_mma_dtype()?)
+            };
+            Some((stored, prog))
         }
     };
     let read_b = match (common.prologue_b, common.prologue_b_packing) {
@@ -3238,6 +3243,7 @@ pub(crate) fn resolve_existing_prologues_and_dtype(
             multiplied_as(&prog)?;
             let stored = match (packing, b_dt) {
                 (Some(text), Dtype::U32) => Stored::Packed(Packing::parse(text)?),
+                (None, Dtype::S8) => Stored::SignedI8,
                 (None, dt) => Stored::Elements(dt.to_stored_mma_dtype()?),
                 _ => return None,
             };

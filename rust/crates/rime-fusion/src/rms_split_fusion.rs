@@ -1504,6 +1504,7 @@ fn match_existing_product(
                 let b_dt = graph.value_shape(node.operands[1]).dtype;
                 let stored = match (packing, b_dt) {
                     (Some(text), Dtype::U32) => Stored::Packed(Packing::parse(text)?),
+                    (None, Dtype::S8) => Stored::SignedI8,
                     (None, dt) => Stored::Elements(dt.to_stored_mma_dtype()?),
                     _ => return None,
                 };
@@ -1518,7 +1519,12 @@ fn match_existing_product(
                     return None;
                 }
                 let a_dt = graph.value_shape(node.operands[0]).dtype;
-                Some((Stored::Elements(a_dt.to_stored_mma_dtype()?), prog))
+                let stored = if a_dt == Dtype::S8 {
+                    Stored::SignedI8
+                } else {
+                    Stored::Elements(a_dt.to_stored_mma_dtype()?)
+                };
+                Some((stored, prog))
             }
         }
     };

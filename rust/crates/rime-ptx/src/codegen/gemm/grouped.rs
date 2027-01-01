@@ -50,7 +50,7 @@ use crate::codegen::gemm::persistent::{
     finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
 use crate::codegen::gemm::plan::GemmReads;
-use crate::codegen::hooks::emit::{defect, emit_load_in};
+use crate::codegen::hooks::emit::{defect, emit_load_in, emit_load_s8_in};
 use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -4721,10 +4721,11 @@ pub(crate) fn emit_tgmm_transpose_stage(
     ] {
         // An element read through a program lies as its own type, the program making the product's.
         let stored = read.and_then(|read| match read.stored {
-            Stored::Elements(dtype) => element_type(dtype),
+            Stored::Elements(dtype) => element_type(dtype).map(Some),
+            Stored::SignedI8 => Some(None),
             Stored::Packed(_) => None,
         });
-        let load_bytes = stored.map_or(elem_bytes, |dtype| dtype.bytes());
+        let load_bytes = stored.map_or(elem_bytes, |dtype| dtype.map_or(1, Dtype::bytes));
         let vec_cols: u32 = if read.is_none()
             && elem_bytes < 4
             && tile_cols.is_multiple_of(4 / elem_bytes)
@@ -4904,7 +4905,10 @@ pub(crate) fn emit_tgmm_transpose_stage(
             (Some(read), Some(stored)) => {
                 // The element widened, its program at its row (where it lies, a table's entry where gathered)
                 // and column, the made element rounded to the product's type.
-                emit_load_in(body, "global", stored, "%rd_ep_ptr", "%f_tg_e");
+                match stored {
+                    Some(dt) => emit_load_in(body, "global", dt, "%rd_ep_ptr", "%f_tg_e"),
+                    None => emit_load_s8_in(body, "global", "%rd_ep_ptr", "%f_tg_e"),
+                }
                 let element = Element {
                     row: "%r_gt",
                     col: "%r_gc",
@@ -5079,10 +5083,11 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
 ) {
     let elem_bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
     let stored = op.read.and_then(|read| match read.stored {
-        Stored::Elements(dt) => element_type(dt),
+        Stored::Elements(dt) => element_type(dt).map(Some),
+        Stored::SignedI8 => Some(None),
         Stored::Packed(_) => None,
     });
-    let load_bytes = stored.map_or(elem_bytes, |dt| dt.bytes());
+    let load_bytes = stored.map_or(elem_bytes, |dt| dt.map_or(1, Dtype::bytes));
     let per_piece = 16 / elem_bytes;
     let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
     let cp_bytes = asynchronous.then(|| op.cp_async_bytes()).flatten();
@@ -5341,7 +5346,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 let pair_out = if made_as == Dtype::Bf16 { "bf16x2" } else { "f16x2" };
                 for w in 0..4u32 {
                     let word = format!("%r_mc_w{w}");
-                    if stored == Dtype::Bf16 {
+                    if stored == Some(Dtype::Bf16) {
                         body.push(format!("shl.b32 %r_mc_e, {word}, 16;"));
                         body.push("mov.b32 %f_tg_e, %r_mc_e;".into());
                     } else {
@@ -5353,7 +5358,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     read.hooked.load_col_vector_sides(body, current, &vec_sides, 2 * w, tag);
                     let made0 = emit_el_pre(body, 2 * w);
                     body.push(format!("mov.f32 %f_mc_lo, {made0};"));
-                    if stored == Dtype::Bf16 {
+                    if stored == Some(Dtype::Bf16) {
                         body.push(format!("and.b32 %r_mc_e, {word}, 0xFFFF0000;"));
                         body.push("mov.b32 %f_tg_e, %r_mc_e;".into());
                     } else {
@@ -5378,7 +5383,10 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 } else {
                     body.push("mov.u64 %rd_mc_ep, %rd_mc_src;".into());
                 }
-                emit_load_in(body, "global", stored, "%rd_mc_ep", "%f_tg_e");
+                match stored {
+                    Some(dt) => emit_load_in(body, "global", dt, "%rd_mc_ep", "%f_tg_e"),
+                    None => emit_load_s8_in(body, "global", "%rd_mc_ep", "%f_tg_e"),
+                }
                 let made = emit_el(body);
                 emit_tgmm_made_element(body, made_as, &made);
                 match elem_bytes {
