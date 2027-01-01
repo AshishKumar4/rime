@@ -2673,11 +2673,16 @@ pub fn lower_tiled_schedule(
                     continue;
                 }
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                // Any generic-proxy SMEM reader (e.g. `mma.sync` or scalar/hook consumer) releasing
-                // a TMA ring slot must fence its generic reads to the async proxy before lane 0
-                // arrives on `empty_barrier`, so the producer's TMA refill never races generic reads.
-                if let Some((rid, _, false)) = tma_ring::ring_for_barrier(schedule, *barrier)
-                    && tma_ring::ring_is_tma(&tma_plan, rid)
+                // Any generic-proxy SMEM writer or reader in a TMA kernel must fence its generic
+                // SMEM accesses to the async proxy before lane 0 arrives on an mbarrier, so a
+                // cross-role TMA store (`cp.async.bulk.tensor.global.shared`) or TMA ring refill
+                // observes every generic SMEM store/load across proxies (PTX §9.7.12.4).
+                let role_touched_smem = hazards.writes.get(&role).is_some_and(|s| !s.is_empty())
+                    || hazards.reads.get(&role).is_some_and(|s| !s.is_empty());
+                if tma_plan.uses_tma
+                    && (role_touched_smem
+                        || tma_ring::ring_for_barrier(schedule, *barrier)
+                            .is_some_and(|(rid, _, is_full)| !is_full && tma_ring::ring_is_tma(&tma_plan, rid)))
                 {
                     emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
@@ -3382,6 +3387,7 @@ pub fn lower_tiled_schedule(
                             body.push(format!("bra {l_cp};"));
                             body.push(format!("{l_cpe}:"));
                             product::emit_tmem_role_sync(&mut body, tmem.group, role_ctx)?;
+                            hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                             if guarded {
                                 body.push(format!("{skip}:"));
                             }
