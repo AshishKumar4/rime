@@ -14,6 +14,11 @@ for side in base head; do
 done
 trap 'cd "$harness"; git worktree remove -f "$work/base"; git worktree remove -f "$work/head"' EXIT
 cd "$work/head"
+export DEW_VERIFY_HOME=$RIME_SCRATCH_CACHE/lean-rime-ptx-opt/verify
+export LAKE_CACHE_DIR=$RIME_SCRATCH_CACHE/lean-rime-ptx-opt/lake
+mkdir -p "$DEW_VERIFY_HOME" "$LAKE_CACHE_DIR"
+sh tools/aeneas_lean.sh --proofs > "$REPORT/lean.txt" 2>&1 & lean=$!
+python3 tools/duplicates.py --base "$base" > "$REPORT/duplicates.txt" 2>&1 & dup=$!
 uv venv -p 3.12 "$work/cuda"
 uv pip install --python "$work/cuda/bin/python" --no-deps \
     nvidia-cuda-runtime==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-curand==10.4.4.72 \
@@ -24,6 +29,10 @@ export LIBCLANG_PATH="$site/clang/native" NCCL_PATH="$site/nvidia/nccl" PATH="$s
 export BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
 export CARGO_BUILD_JOBS=$(((NVGPU_LEAN_WORKERS+1)/2))
 export RUST_TEST_THREADS=$(((NVGPU_LEAN_WORKERS+3)/4))
+sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --release --locked --all-targets -- -D warnings > "$REPORT/clippy.txt" 2>&1 & lint=$!
+sh tools/rust_toolchain.sh cargo rustc --manifest-path rust/Cargo.toml -p rime-ptx --lib --profile check --locked -- --cfg rime_auditor -A warnings > "$REPORT/auditor.txt" 2>&1 & audit=$!
+RIME_AUDIT=1 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --exclude rime-runtime --exclude rime-pjrt-cuda --release --locked --no-fail-fast > "$REPORT/workspace.txt" 2>&1 & workspace=$!
+sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh > "$REPORT/runtime.txt" 2>&1 & runtime=$!
 fetch_simulator() {
     curl -fsSL -o "$work/bundle.tar.gz" https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-d023d0bb7290/nvgpu-lean-bundle.tar.gz
     echo "987555cb3c26e4f740f520c3dd78081b8e5108177f9fa6cbe795e67905a2803c  $work/bundle.tar.gz" | sha256sum -c -
@@ -98,32 +107,35 @@ PY
         ln -s "$bin" "$work/$target-$side"
     done
 )
-python3 - <<'PY'
-from pathlib import Path
-p=Path('rust/crates/rime-ptx/src/codegen/opt/mod.rs')
-s=p.read_text();start=s.index('    memory::idle_barriers');end=s.index('    code.lower',start)
-body='''    let report = |stage: &str, code: &cfg::Function| {
-        if let Ok(prefix) = std::env::var("HISTORY") {
-            let mut snapshot = kernel.clone();
-            code.lower(&mut snapshot);
-            let module = crate::codegen::ir::PtxModule {
-                ptx_version: (9, 0), target_sm: facts.target_sm,
-                kernels: vec![snapshot], mma_throughput: false,
-            };
-            std::fs::write(format!("{prefix}-{stage}.ptx"), module.emit_text().unwrap()).unwrap();
-        }
-    };
-    report("entry", &code);
-'''
-for line in s[start:end].splitlines():
-    body+=line+'\n'
-    body+='    report("'+line.split('::')[-1].split('(')[0]+'", &code);\n'
-p.write_text(s[:start]+body+s[end:])
-cfg=p.with_name('cfg.rs')
-cfg.write_text(cfg.read_text().replace('pub fn lower(self,', 'pub fn lower(&self,').replace('for block in self.blocks {','for block in self.blocks.iter().cloned() {').replace('#[derive(Default)]','#[derive(Clone, Default)]'))
-PY
-measure head > "$REPORT/build-head.txt" 2>&1
-wait "$simulator"
-. "$work/nvgpu-lean/env.sh"
-python3 "$harness/stages.py" "$work/bench-head" > "$REPORT/stages.txt" 2>&1
-cat "$REPORT/stages.txt"
+measure base > "$REPORT/build-base.txt" 2>&1 & parent=$!
+measure head > "$REPORT/build-head.txt" 2>&1 & optimized=$!
+status=0
+for name in parent optimized simulator; do
+    result=0; wait "${!name}" || result=$?
+    echo "$name $result" | tee -a "$REPORT/status.txt"
+    if (( result )); then status=1; fi
+done
+if (( status )); then
+    tail -n 35 "$REPORT"/build-*.txt "$REPORT/bundle.txt"
+    exit "$status"
+fi
+"$work/offline-base" --nocapture --test-threads=1 > "$REPORT/assembly-base.txt" 2>&1 & asm_base=$!
+"$work/offline-head" --nocapture --test-threads=1 > "$REPORT/assembly-head.txt" 2>&1 & asm_head=$!
+if [[ -x $work/bench-base && -x $work/bench-head && -f $work/nvgpu-lean/env.sh ]]; then
+    ( . "$work/nvgpu-lean/env.sh"; python3 "$harness/matrix.py" "$work/bench-base" "$work/bench-head" ) > "$REPORT/matrix.txt" 2>&1 & cycles=$!
+else
+    false & cycles=$!
+fi
+for name in asm_base asm_head; do
+    result=0; wait "${!name}" || result=$?
+    echo "$name $result" | tee -a "$REPORT/status.txt"
+    if (( result )); then status=1; fi
+done
+python3 "$harness/assembly.py" > "$REPORT/assembly.txt" 2>&1 & assembly=$!
+for name in dup lint audit workspace runtime lean assembly cycles; do
+    result=0; wait "${!name}" || result=$?
+    echo "$name $result" | tee -a "$REPORT/status.txt"
+    if (( result )); then status=1; fi
+done
+for file in assembly matrix; do tail -n 12 "$REPORT/$file.txt"; done
+exit "$status"
