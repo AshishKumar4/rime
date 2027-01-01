@@ -43,6 +43,11 @@ pub(crate) struct RaggedGemmScratch {
     pub rhs_slots: [(String, String); 2],
     pub acc_vmem: (String, String),
     pub out_vmem: (String, String),
+    /// Dedicated tail VMEM scratches when `total_tokens % tile_m` is not divisible by TPU sublanes
+    /// (`8`, e.g. `M=257 -> rem=1`), avoiding illegal sub-sublane `tpu.memref_slice` on full VMEM tiles.
+    pub lhs_m_tail: Option<(String, String)>,
+    pub rhs_m_tail: Option<(String, String)>,
+    pub out_m_tail: Option<(String, String)>,
     pub dmas_lhs: [String; 2],
     pub dmas_rhs: [String; 2],
     pub sync_sem: String,
@@ -99,6 +104,38 @@ pub(crate) fn plan_ragged_gemm_scratches(
         let rhs_ty1 = account(&rhs_sh, bv.dtype)?;
         let acc_ty = account(&acc_sh, ScalarDType::F32)?;
         let out_ty = account(&acc_sh, ov.dtype)?;
+        let rem_m = av.shape[0] % tm;
+        let k_total = av.shape[1];
+        let n_total = if *is_tgmm || *transpose_b { bv.shape[1] } else { bv.shape[2] };
+        let rem_k = k_total % tk;
+        let rem_n = n_total % tn;
+        let lanes = u64::from(caps.vreg_lanes);
+        if (rem_k > 0 && !rem_k.is_multiple_of(lanes)) || (rem_n > 0 && !rem_n.is_multiple_of(lanes)) {
+            return Err(TpuLowerError::Lower(format!(
+                "TPU RaggedGroupedGemm K/N tail ({rem_k}/{rem_n}) must be divisible by {lanes} lanes"
+            )));
+        }
+        let sub_m_tail = rem_m > 0 && !rem_m.is_multiple_of(u64::from(caps.vreg_sublanes));
+        if sub_m_tail && (rem_k > 0 || rem_n > 0) {
+            return Err(TpuLowerError::Lower(
+                "TPU RaggedGroupedGemm simultaneous sub-sublane M tail and K/N tail is unsupported".into(),
+            ));
+        }
+        let lhs_m_tail = if sub_m_tail {
+            Some((format!("%rg_lt_{op_idx}"), account(&[rem_m, tk], av.dtype)?))
+        } else {
+            None
+        };
+        let rhs_m_tail = if sub_m_tail && *is_tgmm {
+            Some((format!("%rg_rt_{op_idx}"), account(&[rem_m, tn], bv.dtype)?))
+        } else {
+            None
+        };
+        let out_m_tail = if sub_m_tail && !*is_tgmm {
+            Some((format!("%rg_ot_{op_idx}"), account(&[rem_m, tn], ov.dtype)?))
+        } else {
+            None
+        };
         let gs_ty = format!("memref<{}xi32, #tpu.memory_space<smem>>", gsv.shape[0]);
         let cur_ty = format_tpu_smem_scalar(ScalarDType::I32);
 
@@ -154,6 +191,9 @@ pub(crate) fn plan_ragged_gemm_scratches(
                 ],
                 acc_vmem: (format!("%rg_acc_{op_idx}"), acc_ty),
                 out_vmem: (format!("%rg_out_{op_idx}"), out_ty),
+                lhs_m_tail,
+                rhs_m_tail,
+                out_m_tail,
                 dmas_lhs: [format!("%rg_dl0_{op_idx}"), format!("%rg_dl1_{op_idx}")],
                 dmas_rhs: [format!("%rg_dr0_{op_idx}"), format!("%rg_dr1_{op_idx}")],
                 sync_sem: format!("%rg_ssem_{op_idx}"),
@@ -237,8 +277,10 @@ fn emit_sync_dma_sem(
     );
 }
 
-/// Completes one bounded HBM <-> VMEM DMA transfer for an already-sliced HBM view `h_ssa`,
-/// slicing VMEM to `live_shape` on ragged tails and zeroing inactive VMEM lanes on loads.
+/// Completes one bounded HBM <-> VMEM DMA transfer for an already-sliced HBM view `h_ssa`.
+/// When `tail_vmem` is supplied for sub-sublane dim-0 tails (`live_r % 8 != 0`, e.g. `M=257 -> 1`),
+/// DMAs directly into/out of the dedicated `[live_r, tile_c]` tail scratch and scatters/gathers
+/// rows in pure VPU registers so `tpu.memref_slice` never slices unaligned sublanes of VMEM.
 #[allow(clippy::too_many_arguments)]
 fn emit_bounded_vmem_xfer(
     out: &mut String,
@@ -252,9 +294,108 @@ fn emit_bounded_vmem_xfer(
     dtype: ScalarDType,
     tile_shape: &[u64],
     live_shape: &[u64],
+    tail_vmem: Option<(&str, &str)>,
     is_store: bool,
 ) -> Result<(), TpuLowerError> {
     let is_tail = live_shape != tile_shape;
+    if is_tail
+        && tile_shape.len() == 2
+        && live_shape[1] == tile_shape[1]
+        && !live_shape[0].is_multiple_of(8)
+        && let Some((t_ssa, t_ty)) = tail_vmem
+    {
+        let (tr, tc, lr) = (tile_shape[0], tile_shape[1], live_shape[0]);
+        let full_vty = format_mlir_vector(&[tr, tc], dtype);
+        let tail_vty = format_mlir_vector(&[lr, tc], dtype);
+        let row1_vty = format_mlir_vector(&[1, tc], dtype);
+        let i32_full = format!("vector<{tr}x{tc}xi32>");
+        let i1_full = format!("vector<{tr}x{tc}xi1>");
+        if is_store {
+            let full_f32 = format_mlir_vector(&[tr, tc], ScalarDType::F32);
+            let row1d_f32 = format_mlir_vector(&[tc], ScalarDType::F32);
+            let row1_f32 = format_mlir_vector(&[1, tc], ScalarDType::F32);
+            let mut vfull = nssa("rg_tsf");
+            let _ = writeln!(out, "{ind}{vfull} = vector.load {vmem_ssa}[%c0, %c0] : {vmem_ty}, {full_vty}");
+            if dtype != ScalarDType::F32 {
+                let cvt = scalar_cast_op(dtype, ScalarDType::F32)?;
+                let c = nssa("rg_tsc");
+                let _ = writeln!(out, "{ind}{c} = {cvt} {vfull} : {full_vty} to {full_f32}");
+                vfull = c;
+            }
+            let rio = crate::layout::emit_tpu_iota_i32(out, ind, nssa, &[tr, tc], 0, "rg_tsio");
+            let z2 = nssa("rg_tsz2");
+            let z1 = nssa("rg_tsz1");
+            let _ = writeln!(out, "{ind}{z2} = arith.constant dense<0.0> : {full_f32}");
+            let _ = writeln!(out, "{ind}{z1} = arith.constant dense<0.0> : {row1d_f32}");
+            let mut row_vecs = Vec::with_capacity(lr as usize);
+            for r in 0..lr {
+                let cr = nssa("rg_tsr");
+                let eq = nssa("rg_tseq");
+                let sel = nssa("rg_tssl");
+                let red = nssa("rg_tsrd");
+                let r1 = nssa("rg_ts1");
+                let _ = writeln!(out, "{ind}{cr} = arith.constant dense<{r}> : {i32_full}");
+                let _ = writeln!(out, "{ind}{eq} = arith.cmpi eq, {rio}, {cr} : {i32_full}");
+                let _ = writeln!(out, "{ind}{sel} = arith.select {eq}, {vfull}, {z2} : {i1_full}, {full_f32}");
+                let _ = writeln!(out, "{ind}{red} = vector.multi_reduction <add>, {sel}, {z1} [0] : {full_f32} to {row1d_f32}");
+                let _ = writeln!(out, "{ind}{r1} = vector.shape_cast {red} : {row1d_f32} to {row1_f32}");
+                let out_r = if dtype != ScalarDType::F32 {
+                    let cvt = scalar_cast_op(ScalarDType::F32, dtype)?;
+                    let c = nssa("rg_tsb");
+                    let _ = writeln!(out, "{ind}{c} = {cvt} {r1} : {row1_f32} to {row1_vty}");
+                    c
+                } else {
+                    r1
+                };
+                row_vecs.push(out_r);
+            }
+            let packed = if lr == 1 {
+                row_vecs.pop().unwrap()
+            } else {
+                let p = nssa("rg_tspk");
+                let tys: Vec<&str> = vec![row1_vty.as_str(); lr as usize];
+                let _ = writeln!(
+                    out,
+                    "{ind}{p} = \"tpu.concatenate\"({}) <{{dimension = 0 : i32}}> : ({}) -> {tail_vty}",
+                    row_vecs.join(", "),
+                    tys.join(", ")
+                );
+                p
+            };
+            let _ = writeln!(out, "{ind}vector.store {packed}, {t_ssa}[%c0, %c0] : {t_ty}, {tail_vty}");
+            emit_sync_dma_sem(out, ind, t_ssa, t_ty, h_ssa, h_ty, sem);
+        } else {
+            emit_sync_dma_sem(out, ind, h_ssa, h_ty, t_ssa, t_ty, sem);
+            let vtail = nssa("rg_tlt");
+            let _ = writeln!(out, "{ind}{vtail} = vector.load {t_ssa}[%c0, %c0] : {t_ty}, {tail_vty}");
+            let rio = crate::layout::emit_tpu_iota_i32(out, ind, nssa, &[tr, tc], 0, "rg_tlio");
+            let mut acc = nssa("rg_tlz");
+            let _ = writeln!(out, "{ind}{acc} = arith.constant dense<0.0> : {full_vty}");
+            for r in 0..lr {
+                let r1 = if lr == 1 {
+                    vtail.clone()
+                } else {
+                    let s = nssa("rg_tl1");
+                    let _ = writeln!(
+                        out,
+                        "{ind}{s} = vector.extract_strided_slice {vtail} offsets = [{r}, 0], sizes = [1, {tc}], strides = [1, 1] : {tail_vty} to {row1_vty}"
+                    );
+                    s
+                };
+                let bc = nssa("rg_tlbc");
+                let cr = nssa("rg_tlr");
+                let eq = nssa("rg_tleq");
+                let nx = nssa("rg_tlnx");
+                let _ = writeln!(out, "{ind}{bc} = vector.broadcast {r1} : {row1_vty} to {full_vty}");
+                let _ = writeln!(out, "{ind}{cr} = arith.constant dense<{r}> : {i32_full}");
+                let _ = writeln!(out, "{ind}{eq} = arith.cmpi eq, {rio}, {cr} : {i32_full}");
+                let _ = writeln!(out, "{ind}{nx} = arith.select {eq}, {bc}, {acc} : {i1_full}, {full_vty}");
+                acc = nx;
+            }
+            let _ = writeln!(out, "{ind}vector.store {acc}, {vmem_ssa}[%c0, %c0] : {vmem_ty}, {full_vty}");
+        }
+        return Ok(());
+    }
     let (v_ssa, v_ty) = if is_tail {
         let v_sl_ty = format_tpu_memref_shape(live_shape, dtype, MemorySpace::Vmem, None)
             .map_err(TpuLowerError::Lower)?;
@@ -290,6 +431,7 @@ fn emit_bounded_2d_or_expert_dma(
     (e_opt, r_off, c_off): (Option<&str>, &str, &str),
     (tile_r, tile_c): (u64, u64),
     (live_r, live_c): (u64, u64),
+    tail_vmem: Option<(&str, &str)>,
     is_store: bool,
 ) -> Result<(), TpuLowerError> {
     let h2_ty = format_tpu_memref_shape(&[live_r, live_c], dtype, MemorySpace::Gmem, None)
@@ -309,7 +451,7 @@ fn emit_bounded_2d_or_expert_dma(
     };
     emit_bounded_vmem_xfer(
         out, ind, nssa, &h_ssa, &h2_ty, vmem_ssa, vmem_ty, sem, dtype,
-        &[tile_r, tile_c], &[live_r, live_c], is_store,
+        &[tile_r, tile_c], &[live_r, live_c], tail_vmem, is_store,
     )
 }
 
@@ -403,7 +545,9 @@ fn emit_tile_overlap_rel(
     (rel_lo, rel_hi, is_partial)
 }
 
-/// Branches cleanly over full vs ragged-tail extent along one tiled axis `(dim, tile)`.
+/// Branches cleanly over full vs ragged-tail extent along one tiled axis `(dim, tile)`,
+/// binding the compile-time constant `total_dim - rem` inside the tail branch so `libtpu`
+/// statically verifies both tile-aligned start and end-of-buffer boundary slices.
 #[allow(clippy::too_many_arguments)]
 fn emit_dim_tail_branch(
     out: &mut String,
@@ -412,24 +556,27 @@ fn emit_dim_tail_branch(
     off_i32: &str,
     total_dim: u64,
     tile_dim: u64,
-    mut body: impl FnMut(&mut String, &str, &mut dyn FnMut(&str) -> String, u64) -> Result<(), TpuLowerError>,
+    mut body: impl FnMut(&mut String, &str, &mut dyn FnMut(&str) -> String, &str, u64) -> Result<(), TpuLowerError>,
 ) -> Result<(), TpuLowerError> {
     let rem = total_dim % tile_dim;
     if rem == 0 {
-        body(out, ind, nssa, tile_dim)
+        body(out, ind, nssa, off_i32, tile_dim)
     } else if total_dim < tile_dim {
-        body(out, ind, nssa, rem)
+        body(out, ind, nssa, "%c0_i32", rem)
     } else {
         let lim = total_dim - tile_dim;
+        let tail_off = total_dim - rem;
         let c_lim = nssa("rg_tlm");
         let is_full = nssa("rg_tfl");
         let _ = writeln!(out, "{ind}{c_lim} = arith.constant {lim} : i32");
         let _ = writeln!(out, "{ind}{is_full} = arith.cmpi sle, {off_i32}, {c_lim} : i32");
         let _ = writeln!(out, "{ind}scf.if {is_full} {{");
         let sub = format!("{ind}  ");
-        body(out, &sub, nssa, tile_dim)?;
+        body(out, &sub, nssa, off_i32, tile_dim)?;
         let _ = writeln!(out, "{ind}}} else {{");
-        body(out, &sub, nssa, rem)?;
+        let c_tail = nssa("rg_tof");
+        let _ = writeln!(out, "{sub}{c_tail} = arith.constant {tail_off} : i32");
+        body(out, &sub, nssa, &c_tail, rem)?;
         let _ = writeln!(out, "{ind}}}");
         Ok(())
     }
@@ -468,7 +615,7 @@ fn emit_load_1d_hook_side(
     };
     emit_bounded_vmem_xfer(
         out, ind, nssa, &h_sl_ssa, &h1_ty, &ss.ssa, &ss.ty, sem, ss.dtype,
-        &[tile_d], &[live_d], false,
+        &[tile_d], &[live_d], None, false,
     )?;
     let raw_vty = format_mlir_vector(&[tile_d], ss.dtype);
     let f32_1d = format_mlir_vector(&[tile_d], ScalarDType::F32);
@@ -553,7 +700,7 @@ fn emit_load_ragged_hook_sides(
                 emit_bounded_2d_or_expert_dma(
                     out, ind, nssa, (h_ssa, h_ty), (&ss.ssa, &ss.ty), sem, ss.dtype,
                     (e_opt.filter(|_| ss.index.group), r_off, c_off),
-                    (acc_sh[0], acc_sh[1]), (live_r, live_c), false,
+                    (acc_sh[0], acc_sh[1]), (live_r, live_c), None, false,
                 )?;
                 let raw_vty = format_mlir_vector(acc_sh, ss.dtype);
                 let mut v = nssa("rg_sdl");
@@ -714,8 +861,8 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
         let emit_tgmm_k_n = |out: &mut String,
                              ind: &str,
                              nssa: &mut dyn FnMut(&str) -> String,
-                             live_k: u64,
-                             live_n: u64|
+                             (k_eff, live_k): (&str, u64),
+                             (n_eff, live_n): (&str, u64)|
          -> Result<(), TpuLowerError> {
             let fast_full = m_total.is_multiple_of(tm) && live_k == tk && live_n == tn;
             let nonempty = nssa("rg_ne");
@@ -759,10 +906,10 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
                 let bsl0 = nssa("rg_b0");
                 let asl1 = nssa("rg_a1");
                 let bsl1 = nssa("rg_b1");
-                let _ = writeln!(out, "{li}{asl0} = tpu.memref_slice {a_hbm}[{m0_row}, {k_off}] : {a_ty} -> {a_sl_ty}");
-                let _ = writeln!(out, "{li}{bsl0} = tpu.memref_slice {b_hbm}[{m0_row}, {n_off}] : {b_ty} -> {b_sl_ty}");
-                let _ = writeln!(out, "{li}{asl1} = tpu.memref_slice {a_hbm}[{m1_row}, {k_off}] : {a_ty} -> {a_sl_ty}");
-                let _ = writeln!(out, "{li}{bsl1} = tpu.memref_slice {b_hbm}[{m1_row}, {n_off}] : {b_ty} -> {b_sl_ty}");
+                let _ = writeln!(out, "{li}{asl0} = tpu.memref_slice {a_hbm}[{m0_row}, {k_eff}] : {a_ty} -> {a_sl_ty}");
+                let _ = writeln!(out, "{li}{bsl0} = tpu.memref_slice {b_hbm}[{m0_row}, {n_eff}] : {b_ty} -> {b_sl_ty}");
+                let _ = writeln!(out, "{li}{asl1} = tpu.memref_slice {a_hbm}[{m1_row}, {k_eff}] : {a_ty} -> {a_sl_ty}");
+                let _ = writeln!(out, "{li}{bsl1} = tpu.memref_slice {b_hbm}[{m1_row}, {n_eff}] : {b_ty} -> {b_sl_ty}");
                 emit_double_buf_dma_pair(
                     out, &li, nssa, scratch,
                     [(&asl0, &a_sl_ty), (&asl1, &a_sl_ty)],
@@ -779,8 +926,8 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
                 let _ = writeln!(out, "{oi}{o_i32} = arith.index_cast {even_cnt} : index to i32");
                 let _ = writeln!(out, "{oi}{t_o} = arith.addi {t_first_i32}, {o_i32} : i32");
                 let o_row = emit_aligned_offset(out, &oi, nssa, &t_o, &c_tm, tm, "rg_or");
-                emit_bounded_2d_or_expert_dma(out, &oi, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, &o_row, &k_off), (tm, tk), (tm, tk), false)?;
-                emit_bounded_2d_or_expert_dma(out, &oi, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (None, &o_row, &n_off), (tm, tn), (tm, tn), false)?;
+                emit_bounded_2d_or_expert_dma(out, &oi, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, &o_row, k_eff), (tm, tk), (tm, tk), None, false)?;
+                emit_bounded_2d_or_expert_dma(out, &oi, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (None, &o_row, n_eff), (tm, tn), (tm, tn), None, false)?;
                 emit_tgmm_slot(out, &oi, nssa, 0, &o_row);
                 let _ = writeln!(out, "{bi}}}");
             } else {
@@ -793,9 +940,11 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
                 let _ = writeln!(out, "{li}{d0_i32} = arith.index_cast {miv} : index to i32");
                 let _ = writeln!(out, "{li}{t0} = arith.addi {t_first_i32}, {d0_i32} : i32");
                 let m_row = emit_aligned_offset(out, &li, nssa, &t0, &c_tm, tm, "rg_mr");
-                emit_dim_tail_branch(out, &li, nssa, &m_row, m_total, tm, |out, mi, m_ssa, live_m| {
-                    emit_bounded_2d_or_expert_dma(out, mi, m_ssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, &m_row, &k_off), (tm, tk), (live_m, live_k), false)?;
-                    emit_bounded_2d_or_expert_dma(out, mi, m_ssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (None, &m_row, &n_off), (tm, tn), (live_m, live_n), false)?;
+                let lt = scratch.lhs_m_tail.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
+                let rt = scratch.rhs_m_tail.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
+                emit_dim_tail_branch(out, &li, nssa, &m_row, m_total, tm, |out, mi, m_ssa, m_eff, live_m| {
+                    emit_bounded_2d_or_expert_dma(out, mi, m_ssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, m_eff, k_eff), (tm, tk), (live_m, live_k), lt, false)?;
+                    emit_bounded_2d_or_expert_dma(out, mi, m_ssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (None, m_eff, n_eff), (tm, tn), (live_m, live_n), rt, false)?;
                     Ok(())
                 })?;
                 emit_tgmm_slot(out, &li, nssa, 0, &m_row);
@@ -803,20 +952,20 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
             }
             let _ = writeln!(out, "{ind}}}");
             let (o1, o2, lr, lc) = if transpose_b {
-                (&n_off, &k_off, live_n, live_k)
+                (n_eff, k_eff, live_n, live_k)
             } else {
-                (&k_off, &n_off, live_k, live_n)
+                (k_eff, n_eff, live_k, live_n)
             };
             emit_cast_and_store_out(out, ind, nssa, &acc_sh, Some(e_i32), o1, o2, (lr, lc))?;
             emit_bounded_2d_or_expert_dma(
                 out, ind, nssa, (o_hbm, o_ty), (&scratch.out_vmem.0, &scratch.out_vmem.1),
-                &scratch.sync_sem, ov.dtype, (Some(e_i32), o1, o2), (acc_sh[0], acc_sh[1]), (lr, lc), true,
+                &scratch.sync_sem, ov.dtype, (Some(e_i32), o1, o2), (acc_sh[0], acc_sh[1]), (lr, lc), None, true,
             )
         };
 
-        emit_dim_tail_branch(out, indent, next_ssa, &k_off, k_total, tk, |out, ki, k_ssa, live_k| {
-            emit_dim_tail_branch(out, ki, k_ssa, &n_off, n_total, tn, |out, ni, n_ssa, live_n| {
-                emit_tgmm_k_n(out, ni, n_ssa, live_k, live_n)
+        emit_dim_tail_branch(out, indent, next_ssa, &k_off, k_total, tk, |out, ki, k_ssa, k_eff, live_k| {
+            emit_dim_tail_branch(out, ki, k_ssa, &n_off, n_total, tn, |out, ni, n_ssa, n_eff, live_n| {
+                emit_tgmm_k_n(out, ni, n_ssa, (k_eff, live_k), (n_eff, live_n))
             })
         })?;
         return Ok(());
@@ -865,8 +1014,8 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
     let emit_gmm_tile = |out: &mut String,
                          ind: &str,
                          nssa: &mut dyn FnMut(&str) -> String,
-                         live_m: u64,
-                         live_n: u64|
+                         (m_eff, live_m): (&str, u64),
+                         (n_eff, live_n): (&str, u64)|
      -> Result<(), TpuLowerError> {
         let (start_smem, start_smem_ty) = (&scratch.start_smem.0, &scratch.start_smem.1);
         let _ = writeln!(out, "{ind}memref.store %c0_i32, {start_smem}[%c0] : {start_smem_ty}");
@@ -918,12 +1067,12 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
                 let asl1 = nssa("rg_a1");
                 let bsl1_3 = nssa("rg_b31");
                 let bsl1 = nssa("rg_b1");
-                let _ = writeln!(out, "{ki}{asl0} = tpu.memref_slice {a_hbm}[{m_start}, {k0_off}] : {a_ty} -> {a_sl_ty}");
-                let (b0a, b0b) = if transpose_b { (&n_off, &k0_off) } else { (&k0_off, &n_off) };
-                let (b1a, b1b) = if transpose_b { (&n_off, &k1_off) } else { (&k1_off, &n_off) };
+                let _ = writeln!(out, "{ki}{asl0} = tpu.memref_slice {a_hbm}[{m_eff}, {k0_off}] : {a_ty} -> {a_sl_ty}");
+                let (b0a, b0b) = if transpose_b { (n_eff, k0_off.as_str()) } else { (k0_off.as_str(), n_eff) };
+                let (b1a, b1b) = if transpose_b { (n_eff, k1_off.as_str()) } else { (k1_off.as_str(), n_eff) };
                 let _ = writeln!(out, "{ki}{bsl0_3} = tpu.memref_slice {b_hbm}[{e_i32}, {b0a}, {b0b}] : {b_ty} -> {b_3d_ty}");
                 let _ = writeln!(out, "{ki}{bsl0} = tpu.memref_squeeze {bsl0_3} : {b_3d_ty} -> {b_2d_ty}");
-                let _ = writeln!(out, "{ki}{asl1} = tpu.memref_slice {a_hbm}[{m_start}, {k1_off}] : {a_ty} -> {a_sl_ty}");
+                let _ = writeln!(out, "{ki}{asl1} = tpu.memref_slice {a_hbm}[{m_eff}, {k1_off}] : {a_ty} -> {a_sl_ty}");
                 let _ = writeln!(out, "{ki}{bsl1_3} = tpu.memref_slice {b_hbm}[{e_i32}, {b1a}, {b1b}] : {b_ty} -> {b_3d_ty}");
                 let _ = writeln!(out, "{ki}{bsl1} = tpu.memref_squeeze {bsl1_3} : {b_3d_ty} -> {b_2d_ty}");
                 emit_double_buf_dma_pair(
@@ -937,9 +1086,9 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
             if !full_k_tiles.is_multiple_of(2) {
                 let ko = nssa("rg_kod");
                 let _ = writeln!(out, "{bi}{ko} = arith.constant {} : i32", even_k * tk);
-                let (ba, bb) = if transpose_b { (&n_off, &ko) } else { (&ko, &n_off) };
-                emit_bounded_2d_or_expert_dma(out, &bi, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, &m_start, &ko), (tm, tk), (tm, tk), false)?;
-                emit_bounded_2d_or_expert_dma(out, &bi, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (Some(&e_i32), ba, bb), (rhs_sh[0], rhs_sh[1]), (rhs_sh[0], rhs_sh[1]), false)?;
+                let (ba, bb) = if transpose_b { (n_eff, ko.as_str()) } else { (ko.as_str(), n_eff) };
+                emit_bounded_2d_or_expert_dma(out, &bi, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, m_eff, &ko), (tm, tk), (tm, tk), None, false)?;
+                emit_bounded_2d_or_expert_dma(out, &bi, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (Some(&e_i32), ba, bb), (rhs_sh[0], rhs_sh[1]), (rhs_sh[0], rhs_sh[1]), None, false)?;
                 emit_gmm_mma(out, &bi, nssa, 0, &is_partial, &rel_lo, &rel_hi);
             }
         } else if full_k_tiles > 0 {
@@ -951,33 +1100,36 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
             let k_i32 = nssa("rg_ki");
             let _ = writeln!(out, "{ki}{k_i32} = arith.index_cast {kiv} : index to i32");
             let k_off = emit_aligned_offset(out, &ki, nssa, &k_i32, &c_tk, tk, "rg_ko");
-            let (ba, bb, br, bc) = if transpose_b { (&n_off, &k_off, live_n, tk) } else { (&k_off, &n_off, tk, live_n) };
-            emit_bounded_2d_or_expert_dma(out, &ki, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, &m_start, &k_off), (tm, tk), (live_m, tk), false)?;
-            emit_bounded_2d_or_expert_dma(out, &ki, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (Some(&e_i32), ba, bb), (rhs_sh[0], rhs_sh[1]), (br, bc), false)?;
+            let (ba, bb, br, bc) = if transpose_b { (n_eff, k_off.as_str(), live_n, tk) } else { (k_off.as_str(), n_eff, tk, live_n) };
+            let lt = scratch.lhs_m_tail.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
+            emit_bounded_2d_or_expert_dma(out, &ki, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, m_eff, &k_off), (tm, tk), (live_m, tk), lt, false)?;
+            emit_bounded_2d_or_expert_dma(out, &ki, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (Some(&e_i32), ba, bb), (rhs_sh[0], rhs_sh[1]), (br, bc), None, false)?;
             emit_gmm_mma(out, &ki, nssa, 0, &is_partial, &rel_lo, &rel_hi);
             let _ = writeln!(out, "{bi}}}");
         }
         if rem_k > 0 {
             let ko = nssa("rg_kr");
             let _ = writeln!(out, "{bi}{ko} = arith.constant {} : i32", full_k_tiles * tk);
-            let (ba, bb, br, bc) = if transpose_b { (&n_off, &ko, live_n, rem_k) } else { (&ko, &n_off, rem_k, live_n) };
-            emit_bounded_2d_or_expert_dma(out, &bi, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, &m_start, &ko), (tm, tk), (live_m, rem_k), false)?;
-            emit_bounded_2d_or_expert_dma(out, &bi, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (Some(&e_i32), ba, bb), (rhs_sh[0], rhs_sh[1]), (br, bc), false)?;
+            let (ba, bb, br, bc) = if transpose_b { (n_eff, ko.as_str(), live_n, rem_k) } else { (ko.as_str(), n_eff, rem_k, live_n) };
+            let lt = scratch.lhs_m_tail.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
+            emit_bounded_2d_or_expert_dma(out, &bi, nssa, (a_hbm, a_ty), (&scratch.lhs_slots[0].0, &scratch.lhs_slots[0].1), &scratch.sync_sem, av.dtype, (None, m_eff, &ko), (tm, tk), (live_m, rem_k), lt, false)?;
+            emit_bounded_2d_or_expert_dma(out, &bi, nssa, (b_hbm, b_ty), (&scratch.rhs_slots[0].0, &scratch.rhs_slots[0].1), &scratch.sync_sem, bv.dtype, (Some(&e_i32), ba, bb), (rhs_sh[0], rhs_sh[1]), (br, bc), None, false)?;
             emit_gmm_mma(out, &bi, nssa, 0, &is_partial, &rel_lo, &rel_hi);
         }
         let _ = writeln!(out, "{ei}}}");
         let _ = writeln!(out, "{ind}}}");
 
-        emit_cast_and_store_out(out, ind, nssa, &[tm, tn], None, &m_start, &n_off, (live_m, live_n))?;
+        emit_cast_and_store_out(out, ind, nssa, &[tm, tn], None, m_eff, n_eff, (live_m, live_n))?;
+        let ot = scratch.out_m_tail.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
         emit_bounded_2d_or_expert_dma(
             out, ind, nssa, (o_hbm, o_ty), (&scratch.out_vmem.0, &scratch.out_vmem.1),
-            &scratch.sync_sem, ov.dtype, (None, &m_start, &n_off), (tm, tn), (live_m, live_n), true,
+            &scratch.sync_sem, ov.dtype, (None, m_eff, n_eff), (tm, tn), (live_m, live_n), ot, true,
         )
     };
 
-    emit_dim_tail_branch(out, indent, next_ssa, &m_start, m_total, tm, |out, mi, m_ssa, live_m| {
-        emit_dim_tail_branch(out, mi, m_ssa, &n_off, n_total, tn, |out, ni, n_ssa, live_n| {
-            emit_gmm_tile(out, ni, n_ssa, live_m, live_n)
+    emit_dim_tail_branch(out, indent, next_ssa, &m_start, m_total, tm, |out, mi, m_ssa, m_eff, live_m| {
+        emit_dim_tail_branch(out, mi, m_ssa, &n_off, n_total, tn, |out, ni, n_ssa, n_eff, live_n| {
+            emit_gmm_tile(out, ni, n_ssa, (m_eff, live_m), (n_eff, live_n))
         })
     })
 }

@@ -967,6 +967,48 @@ fn emit_per_key_diag_decay(
 /// via overflow-safe sub-chunk anchored MXU matmuls on off-diagonal blocks (`a > b`, anchored at
 /// `g[a*B, :]` so both `g_i - g_p <= 0` and `g_p - g_j <= 0`) plus exact row-anchored diagonal
 /// `B×B` blocks (`B = min(16, C)`).
+/// Builds a 1D `vector<{c}xf32>` document/liveness ID vector when `starts_arg` and/or ragged
+/// `valid_rows` is present: live rows carry their document ID `>= 0.0`, while zero-padded tail
+/// rows (`r >= valid_rows`) carry sentinel `-1.0` so cross-doc and padded-anchor differences are
+/// gated to `0.0` BEFORE `exp`/`exp2` in both `PerKeyIntraScores` and `PerKeyIntraGrad`.
+fn emit_chunk_live_doc_ids_f32(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    starts_arg: Option<(&TensorView, &(String, String))>,
+    valid_rows: Option<&str>,
+    c: u64,
+    tag: &str,
+) -> Option<String> {
+    if starts_arg.is_none() && valid_rows.is_none() {
+        return None;
+    }
+    let c_vty = format_mlir_vector(&[c], ScalarDType::F32);
+    let mut doc = match starts_arg {
+        Some((stv, stloc)) => emit_chunk_doc_ids_f32(out, indent, next_ssa, stv, stloc, c),
+        None => {
+            let z = next_ssa(&format!("{tag}_d0"));
+            let _ = writeln!(out, "{indent}{z} = arith.constant dense<0.0> : {c_vty}");
+            z
+        }
+    };
+    if let Some(vr_i32) = valid_rows {
+        let c_i32 = format!("vector<{c}xi32>");
+        let c_i1 = format!("vector<{c}xi1>");
+        let rio = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[c], 0, &format!("{tag}_io"));
+        let vrv = next_ssa(&format!("{tag}_vr"));
+        let in_b = next_ssa(&format!("{tag}_ib"));
+        let neg1 = next_ssa(&format!("{tag}_m1"));
+        let sel = next_ssa(&format!("{tag}_ld"));
+        let _ = writeln!(out, "{indent}{vrv} = vector.broadcast {vr_i32} : i32 to {c_i32}");
+        let _ = writeln!(out, "{indent}{in_b} = arith.cmpi slt, {rio}, {vrv} : {c_i32}");
+        let _ = writeln!(out, "{indent}{neg1} = arith.constant dense<-1.0> : {c_vty}");
+        let _ = writeln!(out, "{indent}{sel} = arith.select {in_b}, {doc}, {neg1} : {c_i1}, {c_vty}");
+        doc = sel;
+    }
+    Some(doc)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tpu_per_key_intra_scores(
     out: &mut String,
@@ -978,6 +1020,7 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     g_v: &TensorView,
     beta_arg: Option<(&TensorView, &(String, String))>,
     starts_arg: Option<(&TensorView, &(String, String))>,
+    valid_rows: Option<&str>,
     src_loc: &(String, String),
     dst_loc: &(String, String),
     k_loc: &(String, String),
@@ -1007,10 +1050,8 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
 
     let (q_blks, k_blks, g_blks) =
         extract_per_key_blocks(out, indent, next_ssa, &q_all, &k_all, &g_all, c, dk, b, nb, "pk");
-    let doc_blks = starts_arg.map(|(stv, stloc)| {
-        let doc_id = emit_chunk_doc_ids_f32(out, indent, next_ssa, stv, stloc, c);
-        extract_doc_blocks(out, indent, next_ssa, &doc_id, (c, b, nb), "pk")
-    });
+    let doc_blks = emit_chunk_live_doc_ids_f32(out, indent, next_ssa, starts_arg, valid_rows, c, "pk")
+        .map(|doc_id| extract_doc_blocks(out, indent, next_ssa, &doc_id, (c, b, nb), "pk"));
 
     let nbu = nb as usize;
     let mut grid_blks: Vec<Vec<String>> = vec![vec![z_bb.clone(); nbu]; nbu];
@@ -1107,6 +1148,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
     g_v: &TensorView,
     beta_arg: Option<(&TensorView, &(String, String))>,
     starts_arg: Option<(&TensorView, &(String, String))>,
+    valid_rows: Option<&str>,
     ds_loc: &(String, String),
     dq_loc: &(String, String),
     dk_loc: &(String, String),
@@ -1124,9 +1166,8 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
 
     let ds_raw = emit_tpu_load_f32_vec(out, indent, next_ssa, ds_v, ds_loc, "pkg_ds")?;
     let mut ds_all = emit_scale_and_beta_2d(out, indent, next_ssa, ds_raw, (c, c), scale_bits, beta_arg, "pkg")?;
-    let doc_blks = starts_arg.map(|(stv, stloc)| {
+    let doc_blks = emit_chunk_live_doc_ids_f32(out, indent, next_ssa, starts_arg, valid_rows, c, "pkg").map(|doc_id| {
         let cc_i1_vty = format!("vector<{c}x{c}xi1>");
-        let doc_id = emit_chunk_doc_ids_f32(out, indent, next_ssa, stv, stloc, c);
         let sdoc = emit_same_doc_2d(out, indent, next_ssa, &doc_id, c);
         let z_cc = next_ssa("pkg_zcc");
         let gated = next_ssa("pkg_sg");
