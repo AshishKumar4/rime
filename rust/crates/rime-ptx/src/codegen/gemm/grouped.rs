@@ -5099,108 +5099,135 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
         // Contiguous `copy_bytes`-wide lane mapping (`row_pieces` lanes per row): eliminates strided
         // half-width cache-line gaps for 4B/8B-aligned rows (e.g. K=260 BF16 -> 16 contiguous 8B lanes
         // = one 128B cache line per half-warp) and hoists invariant columns, strides, and swizzles.
-        if op.gathered.is_none()
+        // Supports both `threads >= row_pieces` (`col_passes = 1`, multiple rows per iter) and
+        // `row_pieces > threads` (`col_passes = row_pieces / threads <= 4`, e.g. 32t copier on
+        // `tile_n = 256` 8B-aligned K=260 rows -> 2 hoisted passes × 8 unrolled rows).
+        let fast_shape = if op.gathered.is_none()
             && threads.is_multiple_of(row_pieces)
             && tile_k.is_multiple_of(threads / row_pieces)
         {
-            let rows_per_iter = threads / row_pieces;
+            Some((1u32, threads / row_pieces))
+        } else if op.gathered.is_none()
+            && row_pieces > threads
+            && row_pieces.is_multiple_of(threads)
+            && (row_pieces / threads) <= 4
+        {
+            Some((row_pieces / threads, 1u32))
+        } else {
+            None
+        };
+        if let Some((col_passes, rows_per_iter)) = fast_shape {
             let gcd8 = 1u32 << rows_per_iter.trailing_zeros().min(3);
             let unroll = 8 / gcd8;
             let unroll_swz = unroll <= 8 && tile_k.is_multiple_of(rows_per_iter * unroll);
-            if row_pieces.is_power_of_two() {
-                body.push(format!("shr.u32 %r_mc_row, %r_tid, {};", row_pieces.trailing_zeros()));
-                body.push(format!("and.b32 %r_mc_ck, %r_tid, {};", row_pieces - 1));
-            } else {
-                body.push(format!("div.u32 %r_mc_row, %r_tid, {row_pieces};"));
-                body.push(format!("rem.u32 %r_mc_ck, %r_tid, {row_pieces};"));
-            }
-            body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {copy_elems}, {};", op.first));
-            body.push(format!("setp.lt.u32 %p_mc_v, %r_mc_col, {};", op.extent));
-            body.push(format!("sub.u32 %r_mc_e, {}, %r_mc_col;", op.extent));
-            body.push(format!("min.u32 %r_mc_e, %r_mc_e, {copy_elems};"));
-            if elem_bytes > 1 {
-                body.push(format!("mul.lo.u32 %r_mc_e, %r_mc_e, {elem_bytes};"));
-            }
-            body.push("selp.u32 %r_mc_e, %r_mc_e, 0, %p_mc_v;".into());
-            body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
-            body.push("selp.u32 %r_mc_col, %r_mc_col, 0, %p_mc_v;".into());
-            body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
-            body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
-            body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
-            if elem_bytes > 1 {
-                body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
-            }
-            body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
-            body.push(format!("selp.b64 %rd_mc_src, %rd_mc_src, {}, %p_mc_v;", op.src));
-            body.push(format!(
-                "mul.wide.u32 %rd_mc_ep, {}, {};",
-                op.extent,
-                rows_per_iter * elem_bytes
-            ));
-            body.push("selp.b64 %rd_mc_ep, %rd_mc_ep, 0, %p_mc_v;".into());
-            body.push(format!("shl.b32 %r_mc_n, %r_mc_ck, {copy_shift};"));
-            body.push(format!("shr.u32 %r_mc_at, %r_mc_n, {};", atom.trailing_zeros()));
-            body.push(format!("and.b32 %r_mc_n, %r_mc_n, {};", atom - 1));
-            body.push(format!("mad.lo.u32 %r_mc_at, %r_mc_at, {}, {stage};", tile_k * atom));
-            if op.at > 0 {
-                body.push(format!("add.u32 %r_mc_at, %r_mc_at, {};", op.at));
-            }
-            body.push("mov.u32 %r_mc_i, 0;".into());
-            if unroll_swz {
-                for u in 0..unroll {
-                    let dst_reg = format!("%r_mc_w{u}");
-                    if u == 0 {
-                        body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_row, {atom}, %r_mc_n;"));
+            for pass in 0..col_passes {
+                let ptag = if col_passes == 1 {
+                    tag.to_string()
+                } else {
+                    format!("{tag}_P{pass}")
+                };
+                if col_passes > 1 {
+                    body.push("mov.u32 %r_mc_row, 0;".into());
+                    if pass == 0 {
+                        body.push("mov.u32 %r_mc_ck, %r_tid;".into());
                     } else {
-                        body.push(format!("add.u32 %r_mc_dst, %r_mc_row, {};", u * rows_per_iter));
-                        body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_dst, {atom}, %r_mc_n;"));
+                        body.push(format!("add.u32 %r_mc_ck, %r_tid, {};", pass * threads));
                     }
-                    emit_tma_swizzle(body, &dst_reg, "%r_mc_dst", op.swizzle);
-                    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_mc_at;"));
+                } else if row_pieces.is_power_of_two() {
+                    body.push(format!("shr.u32 %r_mc_row, %r_tid, {};", row_pieces.trailing_zeros()));
+                    body.push(format!("and.b32 %r_mc_ck, %r_tid, {};", row_pieces - 1));
+                } else {
+                    body.push(format!("div.u32 %r_mc_row, %r_tid, {row_pieces};"));
+                    body.push(format!("rem.u32 %r_mc_ck, %r_tid, {row_pieces};"));
                 }
-                let step_rows = unroll * rows_per_iter;
-                let step_bytes = step_rows * atom;
-                if tile_k > step_rows {
-                    body.push(format!("L_MC_{tag}:"));
+                body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {copy_elems}, {};", op.first));
+                body.push(format!("setp.lt.u32 %p_mc_v, %r_mc_col, {};", op.extent));
+                body.push(format!("sub.u32 %r_mc_e, {}, %r_mc_col;", op.extent));
+                body.push(format!("min.u32 %r_mc_e, %r_mc_e, {copy_elems};"));
+                if elem_bytes > 1 {
+                    body.push(format!("mul.lo.u32 %r_mc_e, %r_mc_e, {elem_bytes};"));
                 }
-                for u in 0..unroll {
-                    let dst_reg = format!("%r_mc_w{u}");
+                body.push("selp.u32 %r_mc_e, %r_mc_e, 0, %p_mc_v;".into());
+                body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
+                body.push("selp.u32 %r_mc_col, %r_mc_col, 0, %p_mc_v;".into());
+                body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
+                body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
+                body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
+                if elem_bytes > 1 {
+                    body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
+                }
+                body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
+                body.push(format!("selp.b64 %rd_mc_src, %rd_mc_src, {}, %p_mc_v;", op.src));
+                body.push(format!(
+                    "mul.wide.u32 %rd_mc_ep, {}, {};",
+                    op.extent,
+                    rows_per_iter * elem_bytes
+                ));
+                body.push("selp.b64 %rd_mc_ep, %rd_mc_ep, 0, %p_mc_v;".into());
+                body.push(format!("shl.b32 %r_mc_n, %r_mc_ck, {copy_shift};"));
+                body.push(format!("shr.u32 %r_mc_at, %r_mc_n, {};", atom.trailing_zeros()));
+                body.push(format!("and.b32 %r_mc_n, %r_mc_n, {};", atom - 1));
+                body.push(format!("mad.lo.u32 %r_mc_at, %r_mc_at, {}, {stage};", tile_k * atom));
+                if op.at > 0 {
+                    body.push(format!("add.u32 %r_mc_at, %r_mc_at, {};", op.at));
+                }
+                body.push("mov.u32 %r_mc_i, 0;".into());
+                if unroll_swz {
+                    for u in 0..unroll {
+                        let dst_reg = format!("%r_mc_w{u}");
+                        if u == 0 {
+                            body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_row, {atom}, %r_mc_n;"));
+                        } else {
+                            body.push(format!("add.u32 %r_mc_dst, %r_mc_row, {};", u * rows_per_iter));
+                            body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_dst, {atom}, %r_mc_n;"));
+                        }
+                        emit_tma_swizzle(body, &dst_reg, "%r_mc_dst", op.swizzle);
+                        body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_mc_at;"));
+                    }
+                    let step_rows = unroll * rows_per_iter;
+                    let step_bytes = step_rows * atom;
+                    if tile_k > step_rows {
+                        body.push(format!("L_MC_{ptag}:"));
+                    }
+                    for u in 0..unroll {
+                        let dst_reg = format!("%r_mc_w{u}");
+                        body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
+                        body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
+                        body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
+                        cute::emit_cp_async(body, atom_op, &dst_reg, "%rd_mc_off", Some("%r_mc_n"));
+                        if tile_k > step_rows || u + 1 < unroll {
+                            body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
+                            body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
+                        }
+                        if tile_k > step_rows {
+                            body.push(format!("add.u32 {dst_reg}, {dst_reg}, {step_bytes};"));
+                        }
+                    }
+                    if tile_k > step_rows {
+                        body.push(format!("add.u32 %r_mc_i, %r_mc_i, {step_rows};"));
+                        body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
+                        body.push(format!("@%p_mc bra L_MC_{ptag};"));
+                    }
+                } else {
+                    body.push(format!("mad.lo.u32 %r_mc_w0, %r_mc_row, {atom}, %r_mc_n;"));
+                    if tile_k > rows_per_iter {
+                        body.push(format!("L_MC_{ptag}:"));
+                    }
+                    body.push("mov.u32 %r_mc_dst, %r_mc_w0;".into());
+                    emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_col", op.swizzle);
+                    body.push("add.u32 %r_mc_dst, %r_mc_dst, %r_mc_at;".into());
                     body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
                     body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
                     body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
-                    cute::emit_cp_async(body, atom_op, &dst_reg, "%rd_mc_off", Some("%r_mc_n"));
-                    if tile_k > step_rows || u + 1 < unroll {
+                    cute::emit_cp_async(body, atom_op, "%r_mc_dst", "%rd_mc_off", Some("%r_mc_n"));
+                    if tile_k > rows_per_iter {
+                        body.push(format!("add.u32 %r_mc_w0, %r_mc_w0, {};", rows_per_iter * atom));
                         body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
                         body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
+                        body.push(format!("add.u32 %r_mc_i, %r_mc_i, {rows_per_iter};"));
+                        body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
+                        body.push(format!("@%p_mc bra L_MC_{ptag};"));
                     }
-                    if tile_k > step_rows {
-                        body.push(format!("add.u32 {dst_reg}, {dst_reg}, {step_bytes};"));
-                    }
-                }
-                if tile_k > step_rows {
-                    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {step_rows};"));
-                    body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
-                    body.push(format!("@%p_mc bra L_MC_{tag};"));
-                }
-            } else {
-                body.push(format!("mad.lo.u32 %r_mc_w0, %r_mc_row, {atom}, %r_mc_n;"));
-                if tile_k > rows_per_iter {
-                    body.push(format!("L_MC_{tag}:"));
-                }
-                body.push("mov.u32 %r_mc_dst, %r_mc_w0;".into());
-                emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_col", op.swizzle);
-                body.push("add.u32 %r_mc_dst, %r_mc_dst, %r_mc_at;".into());
-                body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
-                body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
-                body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
-                cute::emit_cp_async(body, atom_op, "%r_mc_dst", "%rd_mc_off", Some("%r_mc_n"));
-                if tile_k > rows_per_iter {
-                    body.push(format!("add.u32 %r_mc_w0, %r_mc_w0, {};", rows_per_iter * atom));
-                    body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
-                    body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
-                    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {rows_per_iter};"));
-                    body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
-                    body.push(format!("@%p_mc bra L_MC_{tag};"));
                 }
             }
             return;
