@@ -103,15 +103,15 @@ pub(super) struct TmaSchedulePlan {
     pub(super) uses_ring_cycle: bool,
 }
 
-/// Checks in O(1) with zero allocations whether any cluster in `sched.grid` contains two physical
-/// CTA ranks whose remapped grid-driven origin coordinates for `tm` disagree.
+/// Checks with zero allocations and no grid-size cap whether any cluster in `sched.grid` contains
+/// two physical CTA ranks whose remapped grid-driven origin coordinates for `tm` disagree.
 fn multicast_origin_varies(
     sched: &KernelSchedule,
     grid_remap: rime_schedule::tile_graph::GridRemap,
     tm: &ViewTileMap,
 ) -> bool {
-    let [gx, gy, gz] = sched.grid;
-    let [cx, cy, cz] = sched.cluster;
+    let [gx, gy, _] = sched.grid;
+    let [cx, cy, _] = sched.cluster;
     let group_x = match grid_remap {
         rime_schedule::tile_graph::GridRemap::Identity => 1,
         rime_schedule::tile_graph::GridRemap::SwizzleGroup { group_x }
@@ -123,6 +123,8 @@ fn multicast_origin_varies(
     let gy64 = u64::from(gy);
     let tail_w = u64::from(gx % group_x);
     let panel_tiles = g64 * gy64;
+    let ncx = (gx / cx.max(1)).max(1);
+    let ncy = (gy / cy.max(1)).max(1);
 
     tm.mappings.iter().any(|m| {
         let (ax, div) = match m.source {
@@ -140,27 +142,41 @@ fn multicast_origin_varies(
         if ax == 2 || !swizzled_2d {
             return cdim > 1 && !div.is_multiple_of(cdim);
         }
+        // O(1) sufficient fast path for cluster-aligned 2D swizzle panels.
         let div64 = u64::from(div);
-        if ax == 1 {
-            // Under `swizzle_2d`, `linear = ry * gx + rx`, `rem = linear % (g * gy)`, `ly = rem / panel_w`.
-            // Across X-cluster `[L .. L + cx)`, `ly / div` is constant iff every panel & `div`-row
-            // stripe aligns with `cx`. Across Y-cluster (`cy > 1`), `linear` steps by `gx`, which
-            // preserves `ly` iff `gx` is a multiple of `panel_tiles`.
+        let fast_ok = if ax == 1 {
             let x_ok = cx <= 1
                 || (panel_tiles.is_multiple_of(cx64)
                     && (div64 * g64).is_multiple_of(cx64)
                     && (tail_w == 0 || (div64 * tail_w).is_multiple_of(cx64)));
             let y_ok = cy <= 1 || u64::from(gx).is_multiple_of(panel_tiles);
-            !(x_ok && y_ok)
+            x_ok && y_ok
         } else {
-            // Logical X (`lx = panel * g + rem % panel_w`, or `gx - 1 - lx` when `longest_first`):
-            // across X-cluster (`cx > 1`), `lx / div` is invariant iff `g` and `div` both align
-            // with `cx` (since `cx | gx` then aligns `tail_w` and `gx - 1 - lx` too). Across
-            // Y-cluster (`cy > 1`), `linear` jumps by `gx` across distinct `lx` panels.
             let x_ok = cx <= 1 || (group_x.is_multiple_of(cx) && div.is_multiple_of(cx));
             let y_ok = cy <= 1;
-            !(x_ok && y_ok)
+            x_ok && y_ok
+        };
+        if fast_ok {
+            return false;
         }
+        // Exact zero-allocation `GridRemap::eval` verification for remaining quotient alignments
+        // (e.g. `GridDiv(X, 3)` under `SwizzleGroup(3)` or `GridDiv(Y, 4)` under `cluster=[1,2,1]`).
+        let eval_one = |rx: u32, ry: u32| grid_remap.eval(sched.grid, [rx, ry, 0])[ax] / div;
+        for byc in 0..ncy {
+            let by0 = byc * cy;
+            for bxc in 0..ncx {
+                let bx0 = bxc * cx;
+                let base = eval_one(bx0, by0);
+                for dy in 0..cy {
+                    for dx in 0..cx {
+                        if (dx != 0 || dy != 0) && eval_one(bx0 + dx, by0 + dy) != base {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     })
 }
 

@@ -9992,6 +9992,13 @@ mod tests {
                     NvidiaPtxLowerer.lower_tiled(&bad_remap, &TargetSm::Sm103a),
                     Err(ScheduleLowerError::UnsupportedFeature(_))
                 ));
+                // Valid quotient alignment under SwizzleGroup(3): `x / 3` is constant per X-pair.
+                let mut swz_div_ok = bad_remap.clone();
+                swz_div_ok.tile_maps[1].mappings = vec![
+                    rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 64 },
+                    rime_schedule::tile_graph::TileDimMap { axis: 1, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 3 }, step: 64 },
+                ];
+                assert!(NvidiaPtxLowerer.lower_tiled(&swz_div_ok, &TargetSm::Sm103a).is_ok());
             }
             let mlow = NvidiaPtxLowerer.lower_tiled(&mprog, &TargetSm::Sm103a).unwrap();
             let maud = audit_protocol(&mlow.kernel, &mlow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
