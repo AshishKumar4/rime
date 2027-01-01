@@ -584,6 +584,7 @@ impl Step {
     /// token while leaving collectives, host transfers, and barriers concurrent.
     pub fn serial_compute(mut self) -> Self {
         self.serial_compute = true;
+        self.physical_order = false;
         self
     }
 
@@ -599,7 +600,7 @@ impl Step {
     /// Plans as [`Self::serial_compute`] does, each launch, fill, copy and local row land placed as though it ran after
     /// the one before, so that workspace is reused as a serial run would; but the graph orders them only as the bytes
     /// each touches where the plan placed it need (and by the step's real tokens): operations that touch none of each
-    /// other's bytes run at once.
+    /// other's bytes run at once. Of it and [`Self::serial_compute`], the one called last holds.
     pub fn serial_placement(mut self) -> Self {
         self.serial_compute = true;
         self.physical_order = true;
