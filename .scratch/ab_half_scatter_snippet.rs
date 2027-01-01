@@ -80,24 +80,23 @@
   }) : () -> ()
 }) : () -> ()"#;
         let attn_gemm_mlir = r#""builtin.module"() ({
-  "func.func"() <{sym_name = "main", function_type = (tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>}> ({
-  ^bb0(%q: tensor<1x2x64x64xbf16>, %k: tensor<1x2x64x64xbf16>, %v: tensor<1x2x64x64xbf16>, %wo: tensor<128x64xbf16>):
+  "func.func"() <{sym_name = "main", function_type = (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>}> ({
+  ^bb0(%q: tensor<1x64x2x64xbf16>, %k: tensor<1x64x2x64xbf16>, %v: tensor<1x64x2x64xbf16>, %wo: tensor<128x64xbf16>):
     %o:2 = "stablehlo.composite"(%q, %k, %v) <{
-      composite_attributes = {direction = "forward", layout = "bhsd", mask = "causal", scale = 0.125 : f64},
+      composite_attributes = {direction = "forward", layout = "bshd", mask = "causal", scale = 0.125 : f64},
       decomposition = @att_fb, name = "rime.attention", version = 1 : i32
-    }> : (tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>) -> (tensor<1x2x64x64xbf16>, tensor<1x2x64xf32>)
-    %ot = "stablehlo.transpose"(%o#0) <{permutation = array<i64: 0, 2, 1, 3>}> : (tensor<1x2x64x64xbf16>) -> tensor<1x64x2x64xbf16>
-    %o2 = "stablehlo.reshape"(%ot) : (tensor<1x64x2x64xbf16>) -> tensor<64x128xbf16>
+    }> : (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>) -> (tensor<1x64x2x64xbf16>, tensor<1x2x64xf32>)
+    %o2 = "stablehlo.reshape"(%o#0) : (tensor<1x64x2x64xbf16>) -> tensor<64x128xbf16>
     %y = "stablehlo.dot_general"(%o2, %wo) <{
       dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
       precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
     }> : (tensor<64x128xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>
     "func.return"(%y) : (tensor<64x64xf32>) -> ()
   }) : () -> ()
-  "func.func"() <{sym_name = "att_fb", function_type = (tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>) -> (tensor<1x2x64x64xbf16>, tensor<1x2x64xf32>), sym_visibility = "private"}> ({
-  ^bb0(%q: tensor<1x2x64x64xbf16>, %k: tensor<1x2x64x64xbf16>, %v: tensor<1x2x64x64xbf16>):
+  "func.func"() <{sym_name = "att_fb", function_type = (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>) -> (tensor<1x64x2x64xbf16>, tensor<1x2x64xf32>), sym_visibility = "private"}> ({
+  ^bb0(%q: tensor<1x64x2x64xbf16>, %k: tensor<1x64x2x64xbf16>, %v: tensor<1x64x2x64xbf16>):
     %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<1x2x64xf32>}> : () -> tensor<1x2x64xf32>
-    "func.return"(%q, %z) : (tensor<1x2x64x64xbf16>, tensor<1x2x64xf32>) -> ()
+    "func.return"(%q, %z) : (tensor<1x64x2x64xbf16>, tensor<1x2x64xf32>) -> ()
   }) : () -> ()
 }) : () -> ()"#;
         let chunk_o_gemm_mlir = r#""builtin.module"() ({
@@ -287,9 +286,9 @@
             let wo_b = mk_bf16(128 * 64, 0.125);
             eprintln!("=== BEGIN_SIM {tag} attn_gemm ===");
             let c_prog = cuda.compile(attn_gemm_mlir.as_bytes(), &[]).unwrap();
-            let cq = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 2, 64, 64] }, &q_b).unwrap();
-            let ck = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 2, 64, 64] }, &k_b).unwrap();
-            let cv = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 2, 64, 64] }, &v_b).unwrap();
+            let cq = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 64, 2, 64] }, &q_b).unwrap();
+            let ck = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 64, 2, 64] }, &k_b).unwrap();
+            let cv = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 64, 2, 64] }, &v_b).unwrap();
             let cwo = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![128, 64] }, &wo_b).unwrap();
             let (co, cd) = c_prog.execute(&[&cq, &ck, &cv, &cwo], &[], &[]).unwrap().remove(0);
             cd.wait().unwrap();

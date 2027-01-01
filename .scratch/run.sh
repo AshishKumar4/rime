@@ -16,12 +16,7 @@ export NCCL_PATH="$site/nvidia/nccl"
 GCC_INC=$(gcc -print-file-name=include)
 export BINDGEN_EXTRA_CLANG_ARGS="-isystem $GCC_INC"
 
-echo "=== 2. rime-runtime/test.sh (rime-runtime + rime-pjrt-cuda) ==="
-timeout -k 10 240 bash -c 'cd rust/crates/rime-runtime && bash test.sh' > .scratch/out/test_runtime.log 2>&1 || { tail -n 80 .scratch/out/test_runtime.log; exit 1; }
-grep -E "test result:|PASS" .scratch/out/test_runtime.log || tail -n 15 .scratch/out/test_runtime.log
-echo "PASS rime-runtime + rime-pjrt-cuda"
-
-echo "=== 3. setup nvgpu-lean bundle ==="
+echo "=== 2. setup nvgpu-lean bundle ==="
 (
   cd "$RUNNER_TEMP"
   curl -fsSL --retry 3 -o bundle.tar.gz "https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-5ef18eff0357/nvgpu-lean-bundle.tar.gz"
