@@ -1315,11 +1315,7 @@ mod tests {
             let facts_b300 = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let dag_ord = mk_gemm_chain(256, 512);
             let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300).unwrap();
-            let sw_ord = scheduled_work(
-                &dag_ord,
-                &prog_ord.0,
-                &LoweredExecProfile::from_lowered(&prog_ord.1),
-            );
+            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0, &prog_ord.1);
             assert_eq!(sw_ord.tf32_flops, 0.0, "BF16 handoff into F32-output Gemm2 must never price as TF32");
             let dag_perm = fused_dag_2stage(
                 vec![slot(ScalarDType::Bf16, &[64, 512]), slot(ScalarDType::Bf16, &[256, 64]), slot(ScalarDType::Bf16, &[64, 64])],
@@ -1331,11 +1327,7 @@ mod tests {
                 BridgeSpace::Auto,
             );
             let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300).unwrap();
-            let sw_perm = scheduled_work(
-                &dag_perm,
-                &prog_perm.0,
-                &LoweredExecProfile::from_lowered(&prog_perm.1),
-            );
+            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0, &prog_perm.1);
             assert_eq!(sw_ord.l2_bytes, sw_perm.l2_bytes, "scheduled_work L2 must be invariant to ExternalInput order");
             assert_eq!(sw_ord.std_flops, sw_perm.std_flops);
             let plan_rep = Stage4TiledFusedPlan {
