@@ -48,9 +48,9 @@ use super::copy::{
     emit_tcgen05_ld, emit_tcgen05_st, emit_tcgen05_wait_ld, emit_tcgen05_wait_st,
 };
 use super::sync::{
-    emit_bar_sync, emit_cluster_barrier, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
-    emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_dealloc,
-    emit_tmem_sync_barrier, emit_warp_sync,
+    emit_bar_sync, emit_cluster_barrier, emit_cluster_peer_mbar_arrive,
+    emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_init, emit_mbar_try_wait_spin,
+    emit_proxy_fence, emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
 };
 
 /// Structured error returned by [`lower_verified_schedule`].
@@ -2371,25 +2371,44 @@ pub fn lower_tiled_schedule(
                 let bar_spec = barrier_specs[barrier];
                 let base_off = barrier_offsets[barrier];
                 let slots = barrier_slots.get(barrier).copied().unwrap_or(1);
+                let mcast_ring = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
+                    tma_plan.ring_multicast_issuer(rid).map(|iss| (iss, is_full))
+                });
                 for s in 0..slots {
                     let pidx = barrier_parity_reg[&(*barrier, s)];
                     body.push(format!("mov.u32 %r_bpar{pidx}, 0;"));
                 }
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                 body.push(format!("@!%p_r0 bra {skip};"));
-                for s in 0..slots {
-                    let off = base_off + s * 8;
-                    body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
-                    emit_mbar_init(
-                        &mut body,
-                        "%r_bar",
-                        &bar_spec.expected_arrivals.to_string(),
-                        None,
-                    );
+                if let Some((issuer, false)) = mcast_ring {
+                    let leader_cnt = bar_spec.expected_arrivals.checked_mul(cluster_ctas).ok_or_else(|| {
+                        ScheduleLowerError::UnsupportedFeature("multicast empty_barrier arrival count overflow".into())
+                    })?;
+                    body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+                    body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
+                    for s in 0..slots {
+                        let off = base_off + s * 8;
+                        body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
+                        emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), Some("%p_tma"));
+                        emit_mbar_init(&mut body, "%r_bar", &bar_spec.expected_arrivals.to_string(), Some("!%p_tma"));
+                    }
+                } else {
+                    for s in 0..slots {
+                        let off = base_off + s * 8;
+                        body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
+                        emit_mbar_init(
+                            &mut body,
+                            "%r_bar",
+                            &bar_spec.expected_arrivals.to_string(),
+                            None,
+                        );
+                    }
                 }
                 body.push(format!("{skip}:"));
-                if bar_spec.scope == Scope::Cluster && cluster_ctas > 1 {
+                if (bar_spec.scope == Scope::Cluster || mcast_ring.is_some()) && cluster_ctas > 1 {
                     emit_fence_mbarrier_init_cluster(&mut body);
+                    emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     emit_cluster_barrier(&mut body);
                 } else {
                     emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
@@ -2410,13 +2429,16 @@ pub fn lower_tiled_schedule(
                 let dyn_cycle = dyn_depth.and_then(|d| {
                     tma_ring::ring_for_barrier(schedule, *barrier).map(|(_, stages, _)| (d, stages))
                 });
+                let mcast_empty_issuer = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
+                    (!is_full).then(|| tma_plan.ring_multicast_issuer(rid)).flatten()
+                });
                 if let Some((exp_idx, tc_group)) = async_tcgen_empty_bar
                     && exp_idx == op_idx
                 {
                     async_tcgen_empty_bar = None;
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
-                    product::emit_tcgen_empty_commit(&mut body, tc_group, &format!("{op_idx}"));
+                    product::emit_tcgen_empty_commit(&mut body, tc_group, &format!("{op_idx}"), mcast_empty_issuer);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -2457,6 +2479,12 @@ pub fn lower_tiled_schedule(
                 emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
                 emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                if let Some(issuer) = mcast_empty_issuer {
+                    body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+                    body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
+                    body.push(format!("@%p_tma bra {skip};"));
+                    emit_cluster_peer_mbar_arrive(&mut body, "%r_bar", issuer, "%rd_tmp");
+                }
                 body.push(format!("{skip}:"));
             }
             ScheduleOp::BarrierWait { barrier, scope, slot, phase, .. } => {
@@ -2513,6 +2541,9 @@ pub fn lower_tiled_schedule(
                     body.push(format!("@!%p_leader bra {paired_skip};"));
                 }
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
+                let is_mcast_ring_bar = tma_ring::ring_for_barrier(schedule, *barrier)
+                    .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some());
+                let wait_scope = if is_mcast_ring_bar { Scope::Cluster } else { *scope };
                 if let Some(depth) = dyn_depth
                     && let Some((_, stages, is_full)) = tma_ring::ring_for_barrier(schedule, *barrier)
                 {
@@ -2539,7 +2570,7 @@ pub fn lower_tiled_schedule(
                         "%p_wait",
                         "%r_bar",
                         "%r_rpar",
-                        *scope,
+                        wait_scope,
                     )
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     if !is_full {
@@ -2555,7 +2586,7 @@ pub fn lower_tiled_schedule(
                         "%p_wait",
                         "%r_bar",
                         &format!("%r_bpar{pidx}"),
-                        *scope,
+                        wait_scope,
                     )
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     body.push(format!("xor.b32 %r_bpar{pidx}, %r_bpar{pidx}, 1;"));
@@ -5304,6 +5335,21 @@ pub fn lower_tiled_schedule(
                         let prod_guarded = !in_disjoint_role && prod_ctx.is_partial();
                         let prod_skip = format!("L_FUSED_SKIP_{op_idx}");
                         emit_role_guard_enter(&mut body, prod_ctx, prod_guarded, &prod_skip);
+                        // Flush any loop-carried deferred `tcgen05` / `wgmma` product right at the
+                        // loop exit label BEFORE `emit_fused_drain` reads TMEM/accumulator state
+                        // (covering both SMEM-state and direct-copy fused drains).
+                        if let Some(p) = pending_tcgen_wait.take() {
+                            product::emit_tcgen_wait_flush(
+                                &mut body,
+                                p.cta_group,
+                                p.role_ctx,
+                                &format!("FL_{op_idx}"),
+                                true,
+                            )?;
+                        }
+                        if pending_wgmma_wait.take().is_some() {
+                            product::emit_wgmma_wait_flush(&mut body, 0)?;
+                        }
                         let dst_id = fl.drain_dst_view;
                         let dst_v = view_by_id[&dst_id];
                         let dst_st = view_storage[&dst_id];
@@ -9883,6 +9929,144 @@ mod tests {
                 for c in [0usize, 31, 32, 63] {
                     let want: f32 = (0..pk as usize).map(|k| a[r * pk as usize + k] * b[k * pn as usize + c]).sum();
                     assert_eq!(got[r * pn as usize + c], want, "paired 2-CTA TMA ({r},{c})");
+                }
+            }
+        }
+
+        // 1c. Multi-lap (4 laps / 2 stages) cluster multicast TMA GEMM (`cluster=[2,1,1]`,
+        //     local per-CTA `A` + multicast `B` with `mask=3`) verifying all-recipient cluster
+        //     `empty_barrier` release across distinct per-lap data + `GridDiv(X,3)`/`GridRemap` rejection.
+        {
+            let (mc_m, mc_n, mc_k) = (256usize, 64usize, 256usize);
+            let mut mprog = build_tiled_pipelined_gemm_program(
+                "p2_mcast_tma_4lap",
+                (mc_m as u64, mc_n as u64, mc_k as u64),
+                (128, 64, 64),
+                ScalarDType::Bf16,
+                2,
+                true,
+                false,
+                GridRemap::Identity,
+            )
+            .unwrap();
+            mprog.schedule.cluster = [2, 1, 1];
+            for op in &mut mprog.schedule.ops {
+                if let ScheduleOp::AsyncCopy { src: 1, multicast_mask, .. } = op {
+                    *multicast_mask = 3;
+                }
+            }
+            // Reject non-divisible `GridDiv(X, 3)` on `grid=[6,1,1], cluster=[2,1,1]` and non-identity `GridRemap`.
+            {
+                let mut bad_div = mprog.clone();
+                bad_div.schedule.grid = [6, 1, 1];
+                bad_div.tile_maps[1].global_shape = vec![mc_k as u64, 128];
+                bad_div.tile_maps[1].mappings = vec![
+                    rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 64 },
+                    rime_schedule::tile_graph::TileDimMap { axis: 1, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 3 }, step: 64 },
+                ];
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_div, &TargetSm::Sm103a).is_err());
+                let mut bad_remap = mprog.clone();
+                bad_remap.grid_remap = GridRemap::SwizzleM { group_m: 2 };
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_remap, &TargetSm::Sm103a).is_err());
+            }
+            let mlow = NvidiaPtxLowerer.lower_tiled(&mprog, &TargetSm::Sm103a).unwrap();
+            let maud = audit_protocol(&mlow.kernel, &mlow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(maud.defects.is_empty(), "multicast 4-lap overlap defects: {:?}", maud.defects);
+            let a_mc: Vec<f32> = (0..mc_m * mc_k).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.25).collect();
+            let b_mc: Vec<f32> = (0..mc_k * mc_n).map(|i| (((i * 3 + 2) % 7) as f32 - 3.0) * 0.25).collect();
+            let ma = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: mc_m as u32, cols: mc_k as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
+            let mb = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: mc_k as u32, cols: mc_n as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
+            let mrun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                mlow.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 256,
+                mlow.smem_bytes, &[("tma_arg_0", ma), ("tma_arg_1", mb), ("p_ret_0", ParamVal::Buf(2))],
+                vec![bf16_bytes(&a_mc), bf16_bytes(&b_mc), vec![0u8; mc_m * mc_n * 4]],
+            ).unwrap();
+            let mgot = read_f32s(&mrun.buffers[2]);
+            for r in [0usize, 127, 128, 255] {
+                for c in [0usize, 31, 63] {
+                    let want: f32 = (0..mc_k).map(|kk| a_mc[r * mc_k + kk] * b_mc[kk * mc_n + c]).sum();
+                    assert_eq!(mgot[r * mc_n + c], want, "multicast 4-lap GEMM ({r},{c})");
+                }
+            }
+        }
+
+        // 1d. Uniform M128 pipelined A+B ring with `GenericStore(state)` -> deferred `Product(partial)`
+        //     -> `ScanStep` -> `RingRelease -> BarrierArrive(empty)` -> `LoopEnd` (verifies `pending_tcgen_wait`
+        //     flushes right at loop exit BEFORE `emit_fused_drain` reads TMEM).
+        {
+            let (fm, fn_, fk) = (128u64, 64u64, 128u64);
+            let (ab, bb, cb) = (fm * 64 * 2, 64 * fn_ * 2, fm * fn_ * 4);
+            let fviews = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![fm, 64], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![64, fn_], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![fm, fn_], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![fm, 64], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![64, fn_], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![fm, fn_], &["m", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(6, ScalarDType::F32, vec![fm, fn_], &["m", "n"], MemorySpace::Smem, false),
+            ];
+            let fops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::GenericStore { dst: 5, role: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: bb, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: 128, n: 64, k: 64, cta_group: 1, role: 0 },
+                ScheduleOp::ScanStep { state: 5, input: 6, output: 5, role: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: cb, role: 0, multicast_mask: 0 },
+            ];
+            let mut fsched = KernelSchedule::uniform_single_role(
+                "p2_fused_deferred_tcgen_drain", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, fviews, fops,
+            );
+            fsched.barriers.push(rime_schedule::ir::BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true });
+            fsched.barriers.push(rime_schedule::ir::BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
+            fsched.rings.push(rime_schedule::ir::RingSpec {
+                id: 0, space: MemorySpace::Smem, stages: 2, bytes_per_stage: (ab + bb).next_multiple_of(128),
+                full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0,
+            });
+            let mut fatts = BTreeMap::new();
+            for idx in [4usize, 5, 8, 9, 10, 13, 14, 15] {
+                fatts.insert(idx, TileOpAttachment::RingCycle { loop_depth: 0 });
+            }
+            fatts.insert(6, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+            fatts.insert(7, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+            fatts.insert(11, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true });
+            let fprog = TiledProgram {
+                schedule: fsched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap { view_id: 0, global_shape: vec![fm, fk], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 64 }] },
+                    ViewTileMap { view_id: 1, global_shape: vec![fk, fn_], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 64 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![fm, fn_], mappings: vec![] },
+                ],
+                op_attachments: fatts,
+            };
+            let flow = NvidiaPtxLowerer.lower_tiled(&fprog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&flow.kernel, &flow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let fa: Vec<f32> = (0..(fm * fk) as usize).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+            let fb: Vec<f32> = (0..(fk * fn_) as usize).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+            let fta = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: fm as u32, cols: fk as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
+            let ftb = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: fk as u32, cols: fn_ as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
+            let frun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                flow.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                flow.smem_bytes, &[("tma_arg_0", fta), ("tma_arg_1", ftb), ("p_ret_0", ParamVal::Buf(2))],
+                vec![bf16_bytes(&fa), bf16_bytes(&fb), vec![0u8; cb as usize]],
+            ).unwrap();
+            let fgot = read_f32s(&frun.buffers[2]);
+            for r in [0usize, 63, 127] {
+                for c in [0usize, 31, 63] {
+                    let want: f32 = (0..fk as usize).map(|kk| fa[r * fk as usize + kk] * fb[kk * fn_ as usize + c]).sum();
+                    assert_eq!(fgot[r * fn_ as usize + c], want, "fused deferred tcgen drain ({r},{c})");
                 }
             }
         }

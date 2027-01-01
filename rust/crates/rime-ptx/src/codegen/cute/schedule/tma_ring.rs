@@ -97,6 +97,8 @@ impl RingBinding {
 pub(super) struct TmaSchedulePlan {
     pub(super) views: BTreeMap<BufferId, TmaViewPlan>,
     pub(super) tma_rings: BTreeSet<u32>,
+    /// Multicast full-cluster masks keyed by ring ID (`cta_group == 1`, `cluster_ctas > 1`).
+    pub(super) multicast_rings: BTreeMap<u32, u16>,
     pub(super) uses_tma: bool,
     pub(super) uses_ring_cycle: bool,
 }
@@ -168,6 +170,14 @@ impl TmaSchedulePlan {
                 }
                 // All cluster CTAs receiving a multicast tile must share the same global origin.
                 if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src) {
+                    let has_grid_map = tm.mappings.iter().any(|m| {
+                        matches!(m.source, TileIndexSource::Grid(_) | TileIndexSource::GridDiv { .. })
+                    });
+                    if has_grid_map && !matches!(prog.grid_remap, rime_schedule::tile_graph::GridRemap::Identity) {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast TMA view {src} with non-identity GridRemap may vary across cluster CTA ranks"
+                        )));
+                    }
                     let varies_across_cluster = tm.mappings.iter().any(|m| match m.source {
                         TileIndexSource::Grid(ga) => {
                             let cdim = match ga {
@@ -178,12 +188,12 @@ impl TmaSchedulePlan {
                             cdim > 1
                         }
                         TileIndexSource::GridDiv { axis: ga, div } => {
-                            let cdim = match ga {
-                                GridAxis::X => sched.cluster[0],
-                                GridAxis::Y => sched.cluster[1],
-                                GridAxis::Z => sched.cluster[2],
+                            let (cdim, gdim) = match ga {
+                                GridAxis::X => (sched.cluster[0], sched.grid[0]),
+                                GridAxis::Y => (sched.cluster[1], sched.grid[1]),
+                                GridAxis::Z => (sched.cluster[2], sched.grid[2]),
                             };
-                            cdim > 1 && div < cdim
+                            cdim > 1 && !(div > 0 && (div.is_multiple_of(cdim) || div >= gdim))
                         }
                         _ => false,
                     });
@@ -193,6 +203,19 @@ impl TmaSchedulePlan {
                         )));
                     }
                 }
+                let Some(rid) = ring else {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: multicast TMA requires a GMEM -> SMEM ring"
+                    )));
+                };
+                if let Some(&prev_mask) = plan.multicast_rings.get(&rid)
+                    && prev_mask != multicast_mask
+                {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: ring {rid} has conflicting multicast masks ({prev_mask:#x} vs {multicast_mask:#x})"
+                    )));
+                }
+                plan.multicast_rings.insert(rid, multicast_mask);
             }
             let sv = view_by_id[&src];
             let dv = view_by_id[&dst];
@@ -519,6 +542,10 @@ impl TmaSchedulePlan {
         Ok(plan)
     }
 
+    pub(super) fn ring_multicast_issuer(&self, ring: u32) -> Option<u32> {
+        self.multicast_rings.get(&ring).map(|m| m.trailing_zeros())
+    }
+
     pub(super) fn registers(&self, regs: &mut Vec<PtxRegDecl>) {
         if self.uses_ring_cycle {
             regs.push(PtxRegDecl::named(
@@ -533,6 +560,9 @@ impl TmaSchedulePlan {
                 &["%r_tma_dst", "%r_tmac0", "%r_tmac1", "%r_tmac2", "%r_tmac3", "%r_tmarow"],
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
+        }
+        if !self.multicast_rings.is_empty() {
+            regs.push(PtxRegDecl::named(PtxType::B16, &["%rh_tmamc"]));
         }
     }
 }
@@ -814,11 +844,11 @@ pub(super) fn emit_tma_ring_load(
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
     let done = format!("L_TMA_LD_DONE_{op_idx}");
     let paired = cta_group == 2;
-    let mcast_str = format!("{multicast_mask}");
     let cluster = if paired {
         TmaClusterMode::Paired2Cta
     } else if multicast_mask != 0 {
-        TmaClusterMode::Multicast(&mcast_str)
+        body.push(format!("mov.b16 %rh_tmamc, {multicast_mask};"));
+        TmaClusterMode::Multicast("%rh_tmamc")
     } else {
         TmaClusterMode::Local
     };
