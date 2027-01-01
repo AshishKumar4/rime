@@ -20,7 +20,7 @@ use rime_fusion::tiled_fused::{decode_dag_hex, target_capabilities_for};
 #[cfg(not(miri))]
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::certify::{EmitError, certify_kernel};
-use rime_ptx::codegen::cute::{LoweredSchedule, ProductExecKind, lower_tiled_schedule};
+use rime_ptx::codegen::cute::{CopyExecKind, LoweredSchedule, ProductExecKind, lower_tiled_schedule};
 use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::legalize::{LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::ratchet::Emitter;
@@ -290,6 +290,7 @@ struct ScheduledWorkSummary {
     fp8_flops: f64,
     tf32_flops: f64,
     fused_multiply_adds: f64,
+    integer_operations: f64,
     operations: f64,
     exponentials: f64,
     conversions: f64,
@@ -327,15 +328,35 @@ fn hook_has_sfu(hook: &str) -> bool {
 }
 
 /// Derives exact executed hardware work (per-product tensor-core vs `mma.sync` vs scalar FMA,
-/// per-copy hardware TMA/`cp.async` vs scalar loop, SFU/pointwise/reduce ops, and GMEM/L2/SMEM
-/// traffic) directly from `prog.schedule.{ops, views}` and `lowered`'s exact per-op emission kinds.
+/// per-copy hardware TMA/`cp.async`/TMEM vs scalar byte-loop, SFU/pointwise/reduce ops, and
+/// GMEM/L2/SMEM traffic) directly from `prog.schedule.{ops, views}`, `lowered`'s exact per-op
+/// emission kinds, and `facts`' pinned hardware latencies (`smem_latency`, `l2_near_hit_latency`,
+/// `loaded_clock_hz`).
 fn scheduled_work(
     dag: &TiledFusedDag,
     prog: &TiledProgram,
     lowered: &LoweredSchedule,
+    facts: NvidiaTargetFacts,
 ) -> ScheduledWorkSummary {
     let grid = prog.schedule.grid;
     let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
+    let threads_f = f64::from(
+        prog.schedule
+            .block
+            .iter()
+            .copied()
+            .fold(1u32, u32::saturating_mul)
+            .max(32),
+    );
+    let clock_hz = rime_facts::catalog::target_for_sm(facts.target_sm)
+        .ok()
+        .and_then(|spec| spec.loaded_clock_hz())
+        .filter(|&c| c > 0.0)
+        .unwrap_or(1.8e9);
+    let pinned = rime_facts::quote::sku_of(facts.target_sm)
+        .and_then(rime_facts::catalog::pinned_facts_for);
+    let smem_lat_s = f64::from(pinned.and_then(|p| p.smem_latency).unwrap_or(30)) / clock_hz;
+    let l2_lat_s = f64::from(pinned.and_then(|p| p.l2_near_hit_latency).unwrap_or(280)) / clock_hz;
     let views: HashMap<u32, &TensorView> = prog.schedule.views.iter().map(|v| (v.id, v)).collect();
     let any_hook_sfu = dag.stages.iter().any(|s| match &s.kind {
         FusedStageKind::Elementwise { hook_program } => hook_has_sfu(hook_program),
@@ -464,36 +485,66 @@ fn scheduled_work(
                         _ => {}
                     }
                 }
-                if src_space == Some(MemorySpace::Gmem) {
-                    if !lowered.hw_async_copy_ops.contains(&op_idx) {
-                        in_async_batch = false;
-                        let elems = view_elems(*src).max(1.0);
-                        summary.chain.whole_copies += loop_mult;
-                        summary.chain.whole_copy_bytes += tile_b * loop_mult;
-                        summary.operations += elems * loop_mult * programs;
-                        summary.chain.barriers += loop_mult;
-                    } else if ring.is_none() {
-                        // `cute/schedule.rs` coalesces consecutive unringed `Gmem -> Smem`
-                        // `cp.async` copies into one shared wait group (`pending_unringed_cp`).
-                        if !in_async_batch {
-                            summary.chain.copies += loop_mult;
-                            in_async_batch = true;
+                let copy_kind = lowered
+                    .copy_exec_kinds
+                    .get(&op_idx)
+                    .copied()
+                    .unwrap_or(CopyExecKind::ByteLoop { with_div_rem: false });
+                match copy_kind {
+                    CopyExecKind::HardwareAsync => {
+                        if src_space == Some(MemorySpace::Gmem) {
+                            if ring.is_none() {
+                                // `cute/schedule.rs` coalesces consecutive unringed `Gmem -> Smem`
+                                // `cp.async` copies into one shared wait group (`pending_unringed_cp`).
+                                if !in_async_batch {
+                                    summary.chain.copies += loop_mult;
+                                    in_async_batch = true;
+                                }
+                                summary.chain.copy_bytes += tile_b * loop_mult;
+                            } else {
+                                in_async_batch = false;
+                                summary.chain.copies += loop_mult;
+                                summary.chain.copy_bytes += tile_b * loop_mult;
+                            }
                         }
-                        summary.chain.copy_bytes += tile_b * loop_mult;
-                    } else {
-                        in_async_batch = false;
-                        summary.chain.copies += loop_mult;
-                        summary.chain.copy_bytes += tile_b * loop_mult;
+                        if dst_space == Some(MemorySpace::Gmem) {
+                            in_async_batch = false;
+                            summary.chain.stores += loop_mult;
+                            summary.chain.store_bytes += tile_b * loop_mult;
+                        }
                     }
-                }
-                if dst_space == Some(MemorySpace::Gmem) {
-                    in_async_batch = false;
-                    if is_reduce_add {
+                    CopyExecKind::VectorizedTmem => {
+                        in_async_batch = false;
+                        if dst_space == Some(MemorySpace::Gmem) {
+                            summary.chain.stores += loop_mult;
+                            summary.chain.store_bytes += tile_b * loop_mult;
+                        }
+                    }
+                    CopyExecKind::ElementReduceAdd => {
+                        in_async_batch = false;
                         summary.chain.reduced_stores += loop_mult;
                         summary.chain.reduced_store_bytes += tile_b * loop_mult;
-                    } else {
-                        summary.chain.stores += loop_mult;
-                        summary.chain.store_bytes += tile_b * loop_mult;
+                        let iters = ((tile_b / 4.0) / threads_f).ceil() * loop_mult;
+                        summary.operations += (tile_b / 4.0) * loop_mult * programs;
+                        summary.chain.seconds += iters * smem_lat_s;
+                    }
+                    CopyExecKind::ByteLoop { with_div_rem } => {
+                        // Scalar 1-byte/iteration `ld.u8 -> st.u8` fallback loop (`ILP = 1` per
+                        // thread, optional `div.u32`+`rem.u32` per byte for mapped views).
+                        in_async_batch = false;
+                        let iters = (tile_b / threads_f).ceil() * loop_mult;
+                        let load_lat_s = if src_space == Some(MemorySpace::Gmem) {
+                            l2_lat_s
+                        } else {
+                            smem_lat_s
+                        };
+                        let div_rem_lat_s = if with_div_rem { 2.0 * smem_lat_s } else { 0.0 };
+                        summary.chain.seconds += iters * (load_lat_s + div_rem_lat_s);
+                        summary.operations += 4.0 * tile_b * loop_mult * programs;
+                        if with_div_rem {
+                            summary.integer_operations += 24.0 * tile_b * loop_mult * programs;
+                        }
+                        summary.chain.barriers += loop_mult;
                     }
                 }
             }
@@ -513,8 +564,12 @@ fn scheduled_work(
                 if has_cvt {
                     summary.conversions += out_elems * loop_mult * programs;
                 }
+                let ew_iters = (out_elems / threads_f).ceil() * loop_mult;
                 if any_hook_sfu {
                     summary.exponentials += out_elems * loop_mult * programs;
+                    summary.chain.seconds += ew_iters * 2.0 * smem_lat_s;
+                } else {
+                    summary.chain.seconds += ew_iters * smem_lat_s;
                 }
                 summary.chain.barriers += loop_mult;
             }
@@ -585,7 +640,7 @@ pub fn tiled_fused_flops(plan: &Stage4TiledFusedPlan) -> Result<(f64, f64), XlaE
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
     let built = build_and_lower_tiled_fused(&plan.dag, facts)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let sw = scheduled_work(&plan.dag, &built.0, &built.1);
+    let sw = scheduled_work(&plan.dag, &built.0, &built.1, facts);
     let hardware_flops =
         sw.std_flops + sw.fp8_flops + sw.tf32_flops + 2.0 * sw.fused_multiply_adds;
     Ok((model_flops, hardware_flops))
@@ -628,12 +683,13 @@ fn estimate_tiled_fused_seconds(
         .div_ceil(u64::from(facts.multiprocessors.max(1)));
     let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
 
-    let sw = scheduled_work(dag, prog, lowered);
+    let sw = scheduled_work(dag, prog, lowered, facts);
     let work = rime_facts::work::Work {
         flops: sw.std_flops,
         fp8_flops: sw.fp8_flops,
         tf32_flops: sw.tf32_flops,
         fused_multiply_adds: sw.fused_multiply_adds,
+        integer_operations: sw.integer_operations,
         operations: sw.operations,
         exponentials: sw.exponentials,
         conversions: sw.conversions,
@@ -1076,7 +1132,7 @@ mod tests {
                 "F32 RowReduce->Gemm must record ScalarFma per product: {:?}",
                 built_f32.1.product_exec_kinds
             );
-            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &built_f32.1);
+            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &built_f32.1, b300_facts);
             assert_eq!(sw_f32.tf32_flops, 0.0, "scalar F32 product must never charge tf32_flops");
             assert!(sw_f32.fused_multiply_adds > 0.0 && sw_f32.shuffles > 0.0 && sw_f32.exponentials > 0.0);
 
@@ -1147,7 +1203,7 @@ mod tests {
                 "mixed Sq=64,Skv=40,D=64 BF16 attention+proj must record both tensor-core and scalar-FMA products: {:?}",
                 built_mix.1.product_exec_kinds
             );
-            let sw_mix = scheduled_work(&mix_dag, &built_mix.0, &built_mix.1);
+            let sw_mix = scheduled_work(&mix_dag, &built_mix.0, &built_mix.1, b300_facts);
             let want_pv_fmas = 64.0 * 64.0 * 40.0;
             let want_tc_flops = 2.0 * (64.0 * 40.0 * 64.0 + 64.0 * 64.0 * 64.0);
             assert!(
@@ -1315,7 +1371,7 @@ mod tests {
             let facts_b300 = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let dag_ord = mk_gemm_chain(256, 512);
             let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300).unwrap();
-            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0, &prog_ord.1);
+            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0, &prog_ord.1, facts_b300);
             assert_eq!(sw_ord.tf32_flops, 0.0, "BF16 handoff into F32-output Gemm2 must never price as TF32");
             let dag_perm = fused_dag_2stage(
                 vec![slot(ScalarDType::Bf16, &[64, 512]), slot(ScalarDType::Bf16, &[256, 64]), slot(ScalarDType::Bf16, &[64, 64])],
@@ -1327,7 +1383,7 @@ mod tests {
                 BridgeSpace::Auto,
             );
             let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300).unwrap();
-            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0, &prog_perm.1);
+            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0, &prog_perm.1, facts_b300);
             assert_eq!(sw_ord.l2_bytes, sw_perm.l2_bytes, "scheduled_work L2 must be invariant to ExternalInput order");
             assert_eq!(sw_ord.std_flops, sw_perm.std_flops);
             let plan_rep = Stage4TiledFusedPlan {
