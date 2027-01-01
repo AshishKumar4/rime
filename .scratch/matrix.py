@@ -1,5 +1,6 @@
 import concurrent.futures as cf
 import csv
+import json
 import hashlib
 import itertools
 import os
@@ -18,20 +19,30 @@ cases += [f'{kind}_{stage}' for kind in ['gdn','kda'] for stage in ['h','wu','o'
 sides = ['base','head']
 bins = dict(zip(sides,sys.argv[1:],strict=True))
 workers = int(os.environ['NVGPU_LEAN_WORKERS'])
+cache=Path(os.environ['RIME_SCRATCH_CACHE'])/'ptx-opt-cycles'
+cache.mkdir(exist_ok=True)
+bench_id=hashlib.sha256((Path(__file__).parent/'bench.rs').read_bytes()).hexdigest()
 
 def run(side,gpu,case,dump):
     stem=f'{side}-{gpu}-{case}'
     env=dict(os.environ, CASE=case, OUT=str(root/stem), NVGPU_LEAN_GPU=gpu, NVGPU_LEAN_WORKERS='2', NVGPU_LEAN_VERBOSE='1', NVGPU_LEAN_TIMED='1')
     if dump: env['DUMP']='1'
     log=out/(stem+('.dump' if dump else '.log'))
+    ptx=root/f'{stem}.ptx'
+    if not dump:
+        key=hashlib.sha256(ptx.read_bytes()).hexdigest()
+        saved=cache/f'{gpu}-{case}-{bench_id}-{key}-d023d0bb7290.json'
+        if saved.exists():
+            return tuple(json.loads(saved.read_text()))
     with log.open('w') as f:
         subprocess.run([bins[side],'--exact','launch','--nocapture'],env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
     if not dump:
         data=(root/f'{stem}.raw').read_bytes()
         cycles=re.findall(r'(\d+)\s+device cycles', log.read_text())
         assert data and len(cycles)==1, (stem,cycles)
-        return int(cycles[0]),hashlib.sha256(data).hexdigest()
-    ptx=root/f'{stem}.ptx'
+        result=int(cycles[0]),hashlib.sha256(data).hexdigest()
+        saved.write_text(json.dumps(result))
+        return result
     start=time.perf_counter_ns()
     p=subprocess.run([os.environ['DEW_PTXAS'],'-v','--gpu-name='+arch[gpu],'-o','/dev/null',ptx],capture_output=True,text=True)
     elapsed=time.perf_counter_ns()-start
@@ -53,7 +64,7 @@ bad=[]
 with (out/'cycles.csv').open('w') as f, cf.ThreadPoolExecutor(max_workers=max(1,workers//2)) as pool:
     w=csv.writer(f)
     w.writerow(['gpu','case']+[s+'_'+v for s in sides for v in ['ptx','regs','spill','ns']]+['base_cycles','head_cycles','base_bits','head_bits'])
-    jobs={pool.submit(pair,key):key for key in itertools.product(arch,cases)}
+    jobs={pool.submit(pair,(gpu,case)):(gpu,case) for case,gpu in itertools.product(sorted(cases,key=lambda case: not case.startswith('bwd')),arch)}
     for j in cf.as_completed(jobs):
         try: row=j.result()
         except Exception as err:
