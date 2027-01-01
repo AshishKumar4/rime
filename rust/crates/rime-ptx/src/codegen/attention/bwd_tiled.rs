@@ -708,7 +708,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
         "elect.sync _|%p_done, 0xffffffff;".into(),
         "@!%p_done bra L_128_ROLE_EXIT;".into(),
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
-        "@%p_done bra L_128_MMA_EMPTY;".into(),
+        "@%p_done bra L_128_MMA_DONE;".into(),
         "setp.ne.u32 %p_acc_zero, %r_tid, %r_tid;".into(),
         "setp.eq.u32 %p_acc_one, %r_tid, %r_tid;".into(),
         "setp.ne.u32 %p_acc_kv, %r_tid, %r_tid;".into(),
@@ -782,12 +782,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
         format!("add.u32 %r_bar, %r_smem32, {BWD128_DK_DONE_BAR};"),
     ]);
     cute::emit_tcgen05_commit(&mut body, 1, None, "%r_bar", None);
-    body.extend([
-        "bra L_128_ROLE_EXIT;".into(),
-        "L_128_MMA_EMPTY:".into(),
-        format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {BWD128_DK_DONE_BAR}];"),
-        "bra L_128_ROLE_EXIT;".into(),
-    ]);
+    body.push("bra L_128_ROLE_EXIT;".into());
 
     // ---- Role 5: Warp 14 (TMA dQ ReduceAdd: Panel 0 + Panel 1 -> wait_group.read 1 / 0) ----
     body.extend([
@@ -1934,7 +1929,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
         "elect.sync _|%p_done, 0xffffffff;".into(),
         "@!%p_done bra L_DQWS_ROLE_EXIT;".into(),
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
-        "@%p_done bra L_DQWS_MMA_EMPTY;".into(),
+        "@%p_done bra L_DQWS_MMA_FIN;".into(),
         "setp.ne.u32 %p_acc_zero, %r_tid, %r_tid;".into(),
         "setp.eq.u32 %p_acc_one, %r_tid, %r_tid;".into(),
         "setp.ne.u32 %p_acc_dq, %r_tid, %r_tid;".into(),
@@ -1960,7 +1955,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
             "@!%p_done bra L_DQWS_MMA_K0_GO;".into(),
             format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {DQWS_S_FULL_BAR}];"),
             format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {DQWS_DP_FULL_BAR}];"),
-            "bra L_DQWS_MMA_EMPTY;".into(),
+            "bra L_DQWS_MMA_FIN;".into(),
             "L_DQWS_MMA_K0_GO:".into(),
         ]);
     }
@@ -2033,12 +2028,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
         format!("add.u32 %r_bar, %r_smem32, {DQWS_DQ_DONE_BAR};"),
     ]);
     cute::emit_tcgen05_commit(&mut body, 1, None, "%r_bar", None);
-    body.extend([
-        "bra L_DQWS_ROLE_EXIT;".into(),
-        "L_DQWS_MMA_EMPTY:".into(),
-        format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {DQWS_DQ_DONE_BAR}];"),
-        "bra L_DQWS_ROLE_EXIT;".into(),
-    ]);
+    body.push("bra L_DQWS_ROLE_EXIT;".into());
 
     // ---- Role 0: WG0 (`warps 0..3`, 208 regs — copy dO->TMEM once, softmax/dS loop, XOR-swizzled dQ epilogue) ----
     body.extend([
