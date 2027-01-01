@@ -16,6 +16,32 @@ use crate::mlir::{
     TpuLowerError, emit_tpu_load_f32_vec, emit_tpu_load_i32_vec, emit_tpu_store_f32_vec,
 };
 
+/// Emits hardware-native `tpu.concatenate` along `dim` (avoiding `vector.insert_strided_slice`,
+/// which `libtpu`'s `infer-vector-layout` pass does not implement).
+#[allow(clippy::too_many_arguments)]
+fn emit_tpu_concat(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    srcs: &[String],
+    src_vty: &str,
+    dst_vty: &str,
+    dim: i32,
+    tag: &str,
+) -> String {
+    if srcs.len() == 1 {
+        return srcs[0].clone();
+    }
+    let res = next_ssa(tag);
+    let ops = srcs.join(", ");
+    let tys = vec![src_vty; srcs.len()].join(", ");
+    let _ = writeln!(
+        out,
+        "{indent}{res} = \"tpu.concatenate\"({ops}) <{{dimension = {dim} : i32}}> : ({tys}) -> {dst_vty}"
+    );
+    res
+}
+
 /// Emits a hardware-native `tpu.matmul` fusing optional `(transpose_lhs, transpose_rhs)` directly
 /// into `#tpu.dot_dimension_numbers` (zero VPU `vector.transpose` overhead).
 #[allow(clippy::too_many_arguments)]
@@ -753,17 +779,20 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     let k_all = emit_tpu_load_f32_vec(out, indent, next_ssa, k_v, k_loc, "pk_k")?;
     let g_all = emit_tpu_load_f32_vec(out, indent, next_ssa, g_v, g_loc, "pk_g")?;
 
-    let mut acc_cc = next_ssa("pk_acc");
-    let _ = writeln!(out, "{indent}{acc_cc} = arith.constant dense<0.0> : {cc_vty}");
     let z_bb = next_ssa("pk_zbb");
     let _ = writeln!(out, "{indent}{z_bb} = arith.constant dense<0.0> : {bb_vty}");
     let z_b = next_ssa("pk_zb");
     let _ = writeln!(out, "{indent}{z_b} = arith.constant dense<0.0> : {b_f32_vty}");
+    let z_1b = next_ssa("pk_z1b");
+    let _ = writeln!(out, "{indent}{z_1b} = arith.constant dense<0.0> : {row1_b_vty}");
 
     let (q_blks, k_blks, g_blks) =
         extract_per_key_blocks(out, indent, next_ssa, &q_all, &k_all, &g_all, c, dk, b, nb, "pk");
 
-    // 1. Off-diagonal strictly-lower blocks (a > b): anchored at g_p = g[a*B, :], 1 MXU matmul each.
+    let nbu = nb as usize;
+    let mut grid_blks: Vec<Vec<String>> = vec![vec![z_bb.clone(); nbu]; nbu];
+
+    // 1. Off-diagonal strictly-lower blocks (a > j): anchored at g_p = g[a*B, :], 1 MXU matmul each.
     for a in 1..nb {
         let (gp2, _eg_q, q_dec) = emit_per_key_anchor_q(
             out, indent, next_ssa, &q_blks[a as usize], &g_blks[a as usize], dk, &bd_vty, &row1_dk_vty, exp_op, "pk",
@@ -773,22 +802,15 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             let eg_k = next_ssa("pk_egk");
             let k_dec = next_ssa("pk_kdc");
             let blk_s = next_ssa("pk_bs");
-            let ins = next_ssa("pk_ins");
             let _ = writeln!(out, "{indent}{dg_k} = arith.subf {gp2}, {} : {bd_vty}", g_blks[j as usize]);
             let _ = writeln!(out, "{indent}{eg_k} = {exp_op} {dg_k} : {bd_vty}");
             let _ = writeln!(out, "{indent}{k_dec} = arith.mulf {}, {eg_k} : {bd_vty}", k_blks[j as usize]);
             emit_tpu_matmul_op(out, indent, &blk_s, &q_dec, &k_dec, &z_bb, &bd_vty, &bd_vty, &bb_vty, false, true);
-            let _ = writeln!(
-                out,
-                "{indent}{ins} = vector.insert_strided_slice {blk_s}, {acc_cc} offsets = [{}, {}], strides = [1, 1] : {bb_vty} into {cc_vty}",
-                a * b,
-                j * b
-            );
-            acc_cc = ins;
+            grid_blks[a as usize][j as usize] = blk_s;
         }
     }
 
-    // 2. Diagonal B×B blocks: exact row-anchored exp(g[r] - g[c]) masked BEFORE exp (zero overflow).
+    // 2. Diagonal B×B blocks: exact row-anchored exp(g[r] - g[c]) masked BEFORE exp, assembled via `tpu.concatenate`.
     let (dr2, _) = emit_2d_coords_i32(out, indent, next_ssa, b, dk);
     let bd_i32_vty = format!("vector<{b}x{dk}xi32>");
     let bd_i1_vty = format!("vector<{b}x{dk}xi1>");
@@ -796,12 +818,13 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     let _ = writeln!(out, "{indent}{z_bd} = arith.constant dense<0.0> : {bd_vty}");
     let cmp_diag = if strict { "slt" } else { "sle" };
     for a in 0..nb {
-        let mut diag_bb = z_bb.clone();
         let qa = &q_blks[a as usize];
         let ka = &k_blks[a as usize];
         let ga = &g_blks[a as usize];
+        let mut diag_rows = Vec::with_capacity(b as usize);
         for r in 0..b {
             if strict && r == 0 {
+                diag_rows.push(z_1b.clone());
                 continue;
             }
             let (qr2, ok, eg) = emit_per_key_diag_decay(
@@ -813,28 +836,26 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             let mprod = next_ssa("pk_mpr");
             let rsum = next_ssa("pk_rs");
             let rsum1 = next_ssa("pk_rs1");
-            let ins_r = next_ssa("pk_ir");
             let _ = writeln!(out, "{indent}{kg} = arith.mulf {ka}, {eg} : {bd_vty}");
             let _ = writeln!(out, "{indent}{prod} = arith.mulf {qr2}, {kg} : {bd_vty}");
             let _ = writeln!(out, "{indent}{mprod} = arith.select {ok}, {prod}, {z_bd} : {bd_i1_vty}, {bd_vty}");
             let _ = writeln!(out, "{indent}{rsum} = vector.multi_reduction <add>, {mprod}, {z_b} [1] : {bd_vty} to {b_f32_vty}");
             let _ = writeln!(out, "{indent}{rsum1} = vector.shape_cast {rsum} : {b_f32_vty} to {row1_b_vty}");
-            let _ = writeln!(out, "{indent}{ins_r} = vector.insert_strided_slice {rsum1}, {diag_bb} offsets = [{r}, 0], strides = [1, 1] : {row1_b_vty} into {bb_vty}");
-            diag_bb = ins_r;
+            diag_rows.push(rsum1);
         }
-        if nb == 1 {
-            acc_cc = diag_bb;
-        } else {
-            let ins_d = next_ssa("pk_id");
-            let _ = writeln!(
-                out,
-                "{indent}{ins_d} = vector.insert_strided_slice {diag_bb}, {acc_cc} offsets = [{}, {}], strides = [1, 1] : {bb_vty} into {cc_vty}",
-                a * b,
-                a * b
-            );
-            acc_cc = ins_d;
-        }
+        grid_blks[a as usize][a as usize] =
+            emit_tpu_concat(out, indent, next_ssa, &diag_rows, &row1_b_vty, &bb_vty, 0, "pk_dcat");
     }
+
+    let mut acc_cc = if nb == 1 {
+        grid_blks[0][0].clone()
+    } else {
+        let bc_vty = format_mlir_vector(&[b, c], ScalarDType::F32);
+        let row_strips: Vec<String> = (0..nbu)
+            .map(|a| emit_tpu_concat(out, indent, next_ssa, &grid_blks[a], &bb_vty, &bc_vty, 1, "pk_rcat"))
+            .collect();
+        emit_tpu_concat(out, indent, next_ssa, &row_strips, &bc_vty, &cc_vty, 0, "pk_ccat")
+    };
 
     if let Some((stv, stloc)) = starts_arg {
         let cc_i1_vty = format!("vector<{c}x{c}xi1>");
@@ -951,6 +972,8 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
     let row1_b_vty = format_mlir_vector(&[1, b], ScalarDType::F32);
     let b1_vty = format_mlir_vector(&[b, 1], ScalarDType::F32);
     let cmp_diag = if strict { "slt" } else { "sle" };
+    let z_1dk = next_ssa("pkg_z1d");
+    let _ = writeln!(out, "{indent}{z_1dk} = arith.constant dense<0.0> : {row1_dk_vty}");
     for a in 0..nb {
         let qa = &q_blks[a as usize];
         let ka = &k_blks[a as usize];
@@ -967,8 +990,10 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             );
             s
         };
+        let mut dq_diag_rows = Vec::with_capacity(b as usize);
         for r in 0..b {
             if strict && r == 0 {
+                dq_diag_rows.push(z_1dk.clone());
                 continue;
             }
             let dsr1 = next_ssa("pkg_dr1");
@@ -986,9 +1011,6 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let dq_terms = next_ssa("pkg_dqt");
             let dq_r = next_ssa("pkg_dqr");
             let dq_r1 = next_ssa("pkg_dqr1");
-            let dq_old1 = next_ssa("pkg_dqo1");
-            let dq_new1 = next_ssa("pkg_dqn1");
-            let dq_ins = next_ssa("pkg_dqi");
             let dk_inc = next_ssa("pkg_dki");
             let dk_sum = next_ssa("pkg_dks");
             let _ = writeln!(out, "{indent}{w_bd} = arith.mulf {dsr_2}, {eg} : {bd_vty}");
@@ -996,35 +1018,20 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let _ = writeln!(out, "{indent}{dq_terms} = arith.mulf {w_m}, {ka} : {bd_vty}");
             let _ = writeln!(out, "{indent}{dq_r} = vector.multi_reduction <add>, {dq_terms}, {z_dk} [0] : {bd_vty} to {dk_f32_vty}");
             let _ = writeln!(out, "{indent}{dq_r1} = vector.shape_cast {dq_r} : {dk_f32_vty} to {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{dq_old1} = vector.extract_strided_slice {} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}", dq_blks[a as usize]);
-            let _ = writeln!(out, "{indent}{dq_new1} = arith.addf {dq_old1}, {dq_r1} : {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{dq_ins} = vector.insert_strided_slice {dq_new1}, {} offsets = [{r}, 0], strides = [1, 1] : {row1_dk_vty} into {bd_vty}", dq_blks[a as usize]);
-            dq_blks[a as usize] = dq_ins;
+            dq_diag_rows.push(dq_r1);
 
             let _ = writeln!(out, "{indent}{dk_inc} = arith.mulf {w_m}, {qr2} : {bd_vty}");
             let _ = writeln!(out, "{indent}{dk_sum} = arith.addf {}, {dk_inc} : {bd_vty}", dk_blks[a as usize]);
             dk_blks[a as usize] = dk_sum;
         }
+        let dq_diag = emit_tpu_concat(out, indent, next_ssa, &dq_diag_rows, &row1_dk_vty, &bd_vty, 0, "pkg_dqd");
+        let dq_sum = next_ssa("pkg_dqas");
+        let _ = writeln!(out, "{indent}{dq_sum} = arith.addf {}, {dq_diag} : {bd_vty}", dq_blks[a as usize]);
+        dq_blks[a as usize] = dq_sum;
     }
 
-    let (dq_out, dk_out) = if nb == 1 {
-        (dq_blks.pop().expect("dq"), dk_blks.pop().expect("dk"))
-    } else {
-        let mut dq_acc = next_ssa("pkg_dqo");
-        let mut dk_acc = next_ssa("pkg_dko");
-        let _ = writeln!(out, "{indent}{dq_acc} = arith.constant dense<0.0> : {cd_vty}");
-        let _ = writeln!(out, "{indent}{dk_acc} = arith.constant dense<0.0> : {cd_vty}");
-        for blk in 0..nb {
-            let off = blk * b;
-            let nq = next_ssa("pkg_iq");
-            let nk = next_ssa("pkg_ik");
-            let _ = writeln!(out, "{indent}{nq} = vector.insert_strided_slice {}, {dq_acc} offsets = [{off}, 0], strides = [1, 1] : {bd_vty} into {cd_vty}", dq_blks[blk as usize]);
-            let _ = writeln!(out, "{indent}{nk} = vector.insert_strided_slice {}, {dk_acc} offsets = [{off}, 0], strides = [1, 1] : {bd_vty} into {cd_vty}", dk_blks[blk as usize]);
-            dq_acc = nq;
-            dk_acc = nk;
-        }
-        (dq_acc, dk_acc)
-    };
+    let dq_out = emit_tpu_concat(out, indent, next_ssa, &dq_blks, &bd_vty, &cd_vty, 0, "pkg_dqo");
+    let dk_out = emit_tpu_concat(out, indent, next_ssa, &dk_blks, &bd_vty, &cd_vty, 0, "pkg_dko");
     emit_tpu_store_f32_vec(out, indent, next_ssa, dq_v, dq_loc, dq_out, "pkg_dqc")?;
     emit_tpu_store_f32_vec(out, indent, next_ssa, dk_v, dk_loc, dk_out, "pkg_dkc")
 }
@@ -1146,37 +1153,52 @@ pub(crate) fn emit_tpu_terminal_grad_accum(
     let c_last = c - 1;
     let out_val = if src_v.shape.len() == 1 {
         let c_vty = format_mlir_vector(&[c], ScalarDType::F32);
+        let r1c_f32 = format_mlir_vector(&[1, c], ScalarDType::F32);
+        let r1c_i32 = format!("vector<1x{c}xi32>");
+        let r1c_i1 = format!("vector<1x{c}xi1>");
         let row1_dk_vty = format_mlir_vector(&[1, dk], ScalarDType::F32);
         let v1_vty = format_mlir_vector(&[1], ScalarDType::F32);
         let t2 = next_ssa("tg_t2");
         let z1 = next_ssa("tg_z1");
         let r1 = next_ssa("tg_r1");
         let t_s = next_ssa("tg_ts");
-        let t_v = next_ssa("tg_tv");
-        let one_hot = next_ssa("tg_oh");
+        let tv2 = next_ssa("tg_tv2");
+        let z2 = next_ssa("tg_z2");
+        let io2 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[1, c], 1, "tg_io");
+        let cl2 = next_ssa("tg_cl2");
+        let is_last = next_ssa("tg_il");
+        let d2 = next_ssa("tg_d2");
         let delta = next_ssa("tg_dl");
         let out_v = next_ssa("tg_out");
         let _ = writeln!(out, "{indent}{t2} = vector.shape_cast {term_dk} : {dk_vty} to {row1_dk_vty}");
         let _ = writeln!(out, "{indent}{z1} = arith.constant dense<0.0> : {v1_vty}");
         let _ = writeln!(out, "{indent}{r1} = vector.multi_reduction <add>, {t2}, {z1} [1] : {row1_dk_vty} to {v1_vty}");
         let _ = writeln!(out, "{indent}{t_s} = vector.extract {r1}[0] : f32 from {v1_vty}");
-        let _ = writeln!(out, "{indent}{t_v} = vector.broadcast {t_s} : f32 to {c_vty}");
-        let oh_elems = (0..c).map(|i| if i == c_last { "1.0" } else { "0.0" }).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(out, "{indent}{one_hot} = arith.constant dense<[{oh_elems}]> : {c_vty}");
-        let _ = writeln!(out, "{indent}{delta} = arith.mulf {t_v}, {one_hot} : {c_vty}");
+        let _ = writeln!(out, "{indent}{tv2} = vector.broadcast {t_s} : f32 to {r1c_f32}");
+        let _ = writeln!(out, "{indent}{z2} = arith.constant dense<0.0> : {r1c_f32}");
+        let _ = writeln!(out, "{indent}{cl2} = arith.constant dense<{c_last}> : {r1c_i32}");
+        let _ = writeln!(out, "{indent}{is_last} = arith.cmpi eq, {io2}, {cl2} : {r1c_i32}");
+        let _ = writeln!(out, "{indent}{d2} = arith.select {is_last}, {tv2}, {z2} : {r1c_i1}, {r1c_f32}");
+        let _ = writeln!(out, "{indent}{delta} = vector.shape_cast {d2} : {r1c_f32} to {c_vty}");
         let _ = writeln!(out, "{indent}{out_v} = arith.addf {dg_in}, {delta} : {c_vty}");
         out_v
     } else {
-        let row1_vty = format_mlir_vector(&[1, dk], ScalarDType::F32);
-        let t_1 = next_ssa("tg_t1");
-        let old_1 = next_ssa("tg_o1");
-        let new_1 = next_ssa("tg_n1");
-        let ins = next_ssa("tg_ins");
-        let _ = writeln!(out, "{indent}{t_1} = vector.shape_cast {term_dk} : {dk_vty} to {row1_vty}");
-        let _ = writeln!(out, "{indent}{old_1} = vector.extract_strided_slice {dg_in} offsets = [{c_last}, 0], sizes = [1, {dk}], strides = [1, 1] : {cd_vty} to {row1_vty}");
-        let _ = writeln!(out, "{indent}{new_1} = arith.addf {old_1}, {t_1} : {row1_vty}");
-        let _ = writeln!(out, "{indent}{ins} = vector.insert_strided_slice {new_1}, {dg_in} offsets = [{c_last}, 0], strides = [1, 1] : {row1_vty} into {cd_vty}");
-        ins
+        let cd_i32 = format!("vector<{c}x{dk}xi32>");
+        let cd_i1 = format!("vector<{c}x{dk}xi1>");
+        let io2 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[c, dk], 0, "tg_r2");
+        let cl2 = next_ssa("tg_cl2");
+        let is_last = next_ssa("tg_il");
+        let tv2 = next_ssa("tg_tv2");
+        let z2 = next_ssa("tg_z2");
+        let delta = next_ssa("tg_dl");
+        let out_v = next_ssa("tg_out");
+        let _ = writeln!(out, "{indent}{cl2} = arith.constant dense<{c_last}> : {cd_i32}");
+        let _ = writeln!(out, "{indent}{is_last} = arith.cmpi eq, {io2}, {cl2} : {cd_i32}");
+        let _ = writeln!(out, "{indent}{tv2} = vector.broadcast {term_dk} : {dk_vty} to {cd_vty}");
+        let _ = writeln!(out, "{indent}{z2} = arith.constant dense<0.0> : {cd_vty}");
+        let _ = writeln!(out, "{indent}{delta} = arith.select {is_last}, {tv2}, {z2} : {cd_i1}, {cd_vty}");
+        let _ = writeln!(out, "{indent}{out_v} = arith.addf {dg_in}, {delta} : {cd_vty}");
+        out_v
     };
     emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, out_val, "tg_cvt")
 }
@@ -1326,8 +1348,6 @@ pub(crate) fn emit_tpu_qk_norm_rope(
         let a1 = next_ssa("qkr_a1");
         let b1 = next_ssa("qkr_b1");
         let r1 = next_ssa("qkr_r1");
-        let p0 = next_ssa("qkr_p0");
-        let p1 = next_ssa("qkr_p1");
         let _ = writeln!(out, "{indent}{x0} = vector.extract_strided_slice {y} offsets = [0, 0], sizes = [{c}, {half}], strides = [1, 1] : {cd_vty} to {ch_vty}");
         let _ = writeln!(out, "{indent}{x1} = vector.extract_strided_slice {y} offsets = [0, {half}], sizes = [{c}, {half}], strides = [1, 1] : {cd_vty} to {ch_vty}");
         let _ = writeln!(out, "{indent}{a0} = arith.mulf {x0}, {cos_f} : {ch_vty}");
@@ -1336,9 +1356,7 @@ pub(crate) fn emit_tpu_qk_norm_rope(
         let _ = writeln!(out, "{indent}{a1} = arith.mulf {x1}, {cos_f} : {ch_vty}");
         let _ = writeln!(out, "{indent}{b1} = arith.mulf {x0}, {sin_f} : {ch_vty}");
         let _ = writeln!(out, "{indent}{r1} = arith.addf {a1}, {b1} : {ch_vty}");
-        let _ = writeln!(out, "{indent}{p0} = vector.insert_strided_slice {r0}, {y} offsets = [0, 0], strides = [1, 1] : {ch_vty} into {cd_vty}");
-        let _ = writeln!(out, "{indent}{p1} = vector.insert_strided_slice {r1}, {p0} offsets = [0, {half}], strides = [1, 1] : {ch_vty} into {cd_vty}");
-        y = p1;
+        y = emit_tpu_concat(out, indent, next_ssa, &[r0, r1], &ch_vty, &cd_vty, 1, "qkr_cat");
     }
     emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, y, "qkr_cvt")
 }

@@ -427,9 +427,10 @@ pub fn plan_tpu_chunk_recurrence_tiles(
     }
     let spec = rime_facts::catalog::target_for_sm(target).map_err(|e| e.to_string())?;
     let caps = TpuCapabilities::from_target_spec(target, &spec).map_err(str::to_owned)?;
-    // Derive preferred chunk ceiling directly from `rime-facts` MXU row height (half the systolic
-    // array so `[C, C]` intra-chunk matrices + `[C, D]` stages double-buffer cleanly inside VMEM).
-    let pref_max = (caps.mxu_rows / 2).max(caps.vreg_sublanes);
+    // Derive preferred chunk ceiling from `rime-facts` MXU row height and VREG lane width (`128`),
+    // ensuring 32-bit `f32`/`i32` minor-axis slices (`g`/`beta`/`starts`) meet 4096-bit HBM word
+    // alignment on `v5e`/`v5p` while double-buffering cleanly inside scoped VMEM on all SKUs.
+    let pref_max = caps.mxu_rows.max(caps.vreg_lanes).min(128);
     let min_chunk = (caps.vreg_sublanes * 2).min(pref_max);
     let cands: Vec<u32> = if cfg.chunk_size > 0 {
         vec![cfg.chunk_size]
@@ -514,11 +515,7 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
         }
         out
     };
-    let m_cands = if cfg.tile_m > 0 {
-        vec![cfg.tile_m]
-    } else {
-        pow2_tile_candidates(cfg.total_tokens, mxu_r, sub, sub)
-    };
+    let m_cands = pick_div(cfg.total_tokens, cfg.tile_m, mxu_r);
     let n_cands = pick_div(cfg.n, cfg.tile_n, mxu_c);
     let k_cands = pick_div(cfg.k, cfg.tile_k, mxu_r);
     let preferred_budget = caps.scoped_vmem_bytes / 2;
@@ -559,12 +556,11 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
     })
 }
 
-/// Emits a Mosaic TPU `i32` coordinate ramp `0..shape[dim]` with ZERO `vector.step` (which
-/// `libtpu`'s `infer-vector-layout` rejects):
-/// - Rank >= 2: hardware-native `tpu.iota {dimension = dim : i32} : vector<...xi32>` already
-///   broadcast across all other axes (avoiding 1D `i1` reshapes/broadcasts too).
-/// - Rank == 1: inline `arith.constant dense<[0, 1, ..., len-1]> : vector<{len}xi32>` so 1D
-///   ramps lower cleanly without requiring 2D `tpu.iota` rank.
+/// Emits a Mosaic TPU `i32` coordinate ramp `0..shape[dim]` with ZERO `vector.step` (rejected by
+/// `libtpu`'s `infer-vector-layout`) and ZERO large 1D non-splat constants (rejected by `libtpu`):
+/// - Rank >= 2: hardware-native `tpu.iota <{dimensions = array<i32: dim>}> : vector<...xi32>`.
+/// - Rank == 1: 2D `tpu.iota <{dimensions = array<i32: 1>}> : vector<1x{len}xi32>` followed by
+///   `vector.shape_cast` to `vector<{len}xi32>` (exact Pallas `_1d_iota_helper` lowering).
 pub(crate) fn emit_tpu_iota_i32(
     out: &mut String,
     indent: &str,
@@ -580,8 +576,10 @@ pub(crate) fn emit_tpu_iota_i32(
         let _ = writeln!(out, "{indent}{r} = tpu.iota <{{dimensions = array<i32: {dim}>}}> : {i32_vty}");
     } else {
         let len = shape[0];
-        let elems = (0..len).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(out, "{indent}{r} = arith.constant dense<[{elems}]> : {i32_vty}");
+        let v2_ty = format!("vector<1x{len}xi32>");
+        let io2 = next_ssa(&format!("{prefix}_2d"));
+        let _ = writeln!(out, "{indent}{io2} = tpu.iota <{{dimensions = array<i32: 1>}}> : {v2_ty}");
+        let _ = writeln!(out, "{indent}{r} = vector.shape_cast {io2} : {v2_ty} to {i32_vty}");
     }
     r
 }
