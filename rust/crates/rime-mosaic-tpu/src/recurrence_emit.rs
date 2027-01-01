@@ -743,9 +743,8 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     strict: bool,
     base2: bool,
 ) -> Result<(), TpuLowerError> {
-    let ty = PerKeyBlockTypes::new(src_v.shape[0], src_v.shape[1], base2);
-    let (exp_op, c, dk, b, nb) = (ty.exp_op, ty.c, ty.dk, ty.b, ty.nb);
-    let (cc_vty, bd_vty, bb_vty, row1_dk_vty) = (&ty.cc_vty, &ty.bd_vty, &ty.bb_vty, &ty.row1_dk_vty);
+    let PerKeyBlockTypes { exp_op, c, dk, b, nb, cc_vty, bd_vty, bb_vty, row1_dk_vty } =
+        PerKeyBlockTypes::new(src_v.shape[0], src_v.shape[1], base2);
     let b_f32_vty = format_mlir_vector(&[b], ScalarDType::F32);
     let row1_b_vty = format_mlir_vector(&[1, b], ScalarDType::F32);
 
@@ -877,9 +876,8 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
     strict: bool,
     base2: bool,
 ) -> Result<(), TpuLowerError> {
-    let ty = PerKeyBlockTypes::new(dq_v.shape[0], dq_v.shape[1], base2);
-    let (exp_op, c, dk, b, nb) = (ty.exp_op, ty.c, ty.dk, ty.b, ty.nb);
-    let (cc_vty, bd_vty, bb_vty, row1_dk_vty) = (&ty.cc_vty, &ty.bd_vty, &ty.bb_vty, &ty.row1_dk_vty);
+    let PerKeyBlockTypes { exp_op, c, dk, b, nb, cc_vty, bd_vty, bb_vty, row1_dk_vty } =
+        PerKeyBlockTypes::new(dq_v.shape[0], dq_v.shape[1], base2);
     let cd_vty = format_mlir_vector(&[c, dk], ScalarDType::F32);
     let dk_f32_vty = format_mlir_vector(&[dk], ScalarDType::F32);
 
