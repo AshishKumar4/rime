@@ -9959,15 +9959,23 @@ mod tests {
             {
                 let mut bad_div = mprog.clone();
                 bad_div.schedule.grid = [6, 1, 1];
+                bad_div.tile_maps[0].global_shape[0] = 6 * 128;
+                bad_div.tile_maps[2].global_shape[0] = 6 * 128;
                 bad_div.tile_maps[1].global_shape = vec![mc_k as u64, 128];
                 bad_div.tile_maps[1].mappings = vec![
                     rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 64 },
                     rime_schedule::tile_graph::TileDimMap { axis: 1, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 3 }, step: 64 },
                 ];
-                assert!(NvidiaPtxLowerer.lower_tiled(&bad_div, &TargetSm::Sm103a).is_err());
+                assert!(matches!(
+                    NvidiaPtxLowerer.lower_tiled(&bad_div, &TargetSm::Sm103a),
+                    Err(ScheduleLowerError::UnsupportedFeature(_))
+                ));
                 let mut bad_remap = mprog.clone();
-                bad_remap.grid_remap = GridRemap::SwizzleM { group_m: 2 };
-                assert!(NvidiaPtxLowerer.lower_tiled(&bad_remap, &TargetSm::Sm103a).is_err());
+                bad_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                assert!(matches!(
+                    NvidiaPtxLowerer.lower_tiled(&bad_remap, &TargetSm::Sm103a),
+                    Err(ScheduleLowerError::UnsupportedFeature(_))
+                ));
             }
             let mlow = NvidiaPtxLowerer.lower_tiled(&mprog, &TargetSm::Sm103a).unwrap();
             let maud = audit_protocol(&mlow.kernel, &mlow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -9991,8 +9999,8 @@ mod tests {
         }
 
         // 1d. Uniform M128 pipelined A+B ring with `GenericStore(state)` -> deferred `Product(partial)`
-        //     -> `ScanStep` -> `RingRelease -> BarrierArrive(empty)` -> `LoopEnd` (verifies `pending_tcgen_wait`
-        //     flushes right at loop exit BEFORE `emit_fused_drain` reads TMEM).
+        //     -> `ScanStep(state, partial -> out)` -> `RingRelease -> BarrierArrive(empty)` -> `LoopEnd`
+        //     (verifies `pending_tcgen_wait` flushes right at loop exit BEFORE `emit_fused_drain` reads TMEM).
         {
             let (fm, fn_, fk) = (128u64, 64u64, 128u64);
             let (ab, bb, cb) = (fm * 64 * 2, 64 * fn_ * 2, fm * fn_ * 4);
@@ -10004,11 +10012,13 @@ mod tests {
                 TensorView::row_major(4, ScalarDType::Bf16, vec![64, fn_], &["k", "n"], MemorySpace::Smem, false),
                 TensorView::row_major(5, ScalarDType::F32, vec![fm, fn_], &["m", "n"], MemorySpace::Smem, false),
                 TensorView::row_major(6, ScalarDType::F32, vec![fm, fn_], &["m", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(7, ScalarDType::F32, vec![fm, fn_], &["m", "n"], MemorySpace::Smem, false),
             ];
             let fops = vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-                ScheduleOp::GenericStore { dst: 5, role: 0 },
+                ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 0 },
+                ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 },
                 ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
@@ -10018,7 +10028,7 @@ mod tests {
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: 128, n: 64, k: 64, cta_group: 1, role: 0 },
-                ScheduleOp::ScanStep { state: 5, input: 6, output: 5, role: 0 },
+                ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
@@ -10035,12 +10045,12 @@ mod tests {
                 full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0,
             });
             let mut fatts = BTreeMap::new();
-            for idx in [4usize, 5, 8, 9, 10, 13, 14, 15] {
+            for idx in [5usize, 6, 9, 10, 11, 14, 15, 16] {
                 fatts.insert(idx, TileOpAttachment::RingCycle { loop_depth: 0 });
             }
-            fatts.insert(6, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
             fatts.insert(7, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
-            fatts.insert(11, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true });
+            fatts.insert(8, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+            fatts.insert(12, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true });
             let fprog = TiledProgram {
                 schedule: fsched,
                 grid_remap: GridRemap::Identity,

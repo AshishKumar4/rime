@@ -562,7 +562,7 @@ impl TmaSchedulePlan {
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
         }
         if !self.multicast_rings.is_empty() {
-            regs.push(PtxRegDecl::named(PtxType::B16, &["%rh_tmamc"]));
+            regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_tmamc"]));
         }
     }
 }
@@ -847,7 +847,7 @@ pub(super) fn emit_tma_ring_load(
     let cluster = if paired {
         TmaClusterMode::Paired2Cta
     } else if multicast_mask != 0 {
-        body.push(format!("mov.b16 %rh_tmamc, {multicast_mask};"));
+        body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));
         TmaClusterMode::Multicast("%rh_tmamc")
     } else {
         TmaClusterMode::Local
