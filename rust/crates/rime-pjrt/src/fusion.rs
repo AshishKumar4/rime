@@ -1484,7 +1484,8 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let round_orig = Program::read(round_mlir.as_bytes()).expect("read round witness mlir");
-        let round_read = super::Read::of(&round_orig, round_orig.main().body);
+        let mut round_opt = round_orig.clone();
+        let round_read = super::Read::of(&mut round_opt, round_orig.main().body);
         let b200_facts = rime_xla::loops::facts(&B200).expect("B200 facts");
         let round_reps = rime_fusion::tiled_fused::fuse_tiled_regions(
             &round_read.graph,
@@ -1492,10 +1493,9 @@ mod tests {
             b200_facts,
             &opt_in,
             &|_| true,
-            &mut HashSet::new(),
+            &mut std::collections::HashSet::new(),
         );
         assert_eq!(round_reps.len(), 1, "tiled_fused must recognize F16->BF16->F16 chain: {round_reps:?}");
-        let mut round_opt = round_orig.clone();
         let splice = round_read.splice(&mut round_opt, &round_reps[0]).expect("splice tiled_fused round");
         round_opt.bodies[round_read.body].nodes = splice.nodes;
         let round_compiled = compile(round_opt, &Options::default(), &target).expect("compile round witness");
