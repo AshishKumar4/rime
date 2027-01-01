@@ -1,37 +1,35 @@
-//! FA3-matched `TiledProgram` + `rime-cute` Hopper (`sm_90a`) Backward (`D ∈ {64, 128, 256}`, BF16, B128):
-//! - **384 threads (`3` WGs, `setmaxnreg` `32 / 232 / 232`):**
-//!   - WG 0: Warp 0 TMA loader (`K`/`V` stationary + `Q`/`dO` ring), Warp 1 async `tmap_dq` `ReduceAdd`,
-//!     Warp 2 dedicated 2-stage `LSE`/`D`/`lse_tail` stager.
-//!   - **`D ∈ {64, 128}` (`128K × 64Q` / `128K × 128Q`):** WG 1 (`K[0..64)`) & WG 2 (`K[64..128)`)
-//!     compute `S^T`/`dP^T`, keep `P^T`/`dS^T` register-resident for RS `dV`/`dK`, transpose `dS^T -> dS`
-//!     via `stmatrix.m8n8.x4.trans`, and compute disjoint halves of `dQ` (0 merge, 0 bank conflicts).
-//!   - **`D = 256` (`64K × 64Q`, 5-MMA single-pass or 4-MMA two-pass `dKV`):** WG 1 owns stationary `dV`
-//!     (`128` regs) + computes `S^T -> P^T` (stored bank-conflict-free in FP32 `p_f32_buf`) + RS `dV` +
-//!     disjoint `dQ[0..128]`; WG 2 owns stationary `dK` (`128` regs) + simultaneously computes `dP^T -> dS^T`
-//!     + RS `dK` + disjoint `dQ[128..256]` (zero duplicate `S^T`/`dP^T` across WGs, `32 KiB` `SmemOverlaySlab`
-//!     for 2-half zero-conflict `tmap_dq` `ReduceAdd` inside `231,424 B`).
+//! Hopper (`sm_90a`) FA3 `TiledProgram` backward lowerer (`D ∈ {64, 128, 256}`, BF16, B128).
+//! Reads all SMEM slab offsets and TMA box shapes directly from [`VerifiedAttentionProgram`].
 
 use rime_cute::CopyAtom;
-use rime_facts::TargetSm;
-use rime_schedule::ir::{LaunchVariant, RoleKind, ScalarDType, Scope};
-use rime_schedule::physical_layout::{SmemRegion, SmemSlabMember};
+use rime_schedule::ir::Scope;
 
-use super::super as attn;
-use super::super::tiled_core as tc;
-use super::*;
+use super::{self as tc, VerifiedAttentionProgram};
+use crate::codegen::attention::bwd::*;
+use crate::codegen::attention::surface::{self, Side};
+use crate::codegen::attention::{self as attn, AttentionCodegenSpec, AttentionMask, attention_params};
+use crate::codegen::cute;
+use crate::codegen::ir::{
+    KernelDirectives, MmaDType, PtxKernel, PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc,
+    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+};
+use crate::codegen::tma::{
+    TmaCopy, emit_tma_desc, emit_tma_expect_tx, emit_tma_tile_atoms_copy,
+    emit_tma_tile_atoms_offset, tma_atom_loop_registers, tma_atom_subtile_offset,
+};
 
 const HFA3_KV_BAR: u32 = 0;
 const HFA3_DQ_SMEM_FULL_BAR: u32 = 8;
 const HFA3_DQ_SMEM_EMPTY_BAR: u32 = 16;
 const HFA3_DQ_DONE_BAR: u32 = 24;
-const HFA3_STATS_FULL_OFF: u32 = 32;  // 2 stages (32, 40)
-const HFA3_STATS_EMPTY_OFF: u32 = 48; // 2 stages (48, 56)
-const HFA3_Q_FULL_OFF: u32 = 64;      // up to 3 stages (64, 72, 80); D=256 (st=2) uses 80 for DQ_H1_FULL
+const HFA3_STATS_FULL_OFF: u32 = 32;
+const HFA3_STATS_EMPTY_OFF: u32 = 48;
+const HFA3_Q_FULL_OFF: u32 = 64;
 const HFA3_DQ_H1_FULL_BAR: u32 = 80;
-const HFA3_Q_EMPTY_OFF: u32 = 88;     // up to 3 stages (88, 96, 104); D=256 (st=2) uses 104 for DQ_H1_EMPTY
+const HFA3_Q_EMPTY_OFF: u32 = 88;
 const HFA3_DQ_H1_EMPTY_BAR: u32 = 104;
-const HFA3_SLOTS_OFF: u32 = 112;      // 12 warps x 8 B = 96 B -> [112..208)
-const HFA3_STATS_OFF: u32 = 256;      // 2 x (3 * block_q * 4 B)
+const HFA3_SLOTS_OFF: u32 = 112;
+const HFA3_STATS_OFF: u32 = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct HopperFa3SmemLayout {
@@ -46,296 +44,21 @@ struct HopperFa3SmemLayout {
     stats_stage_bytes: u32,
 }
 
-const fn hopper_fa3_hdr_bytes(block_q: u32) -> u32 {
-    if block_q <= 64 { 2048 } else { 4096 }
-}
-
-const fn hopper_fa3_smem_bytes(head_cols: u32, block_q: u32, stages: u32) -> u32 {
-    let hdr = hopper_fa3_hdr_bytes(block_q);
-    let kv_bytes = 128 * head_cols * 2;
-    let q_bytes = block_q * head_cols * 2;
-    let ds_bytes = block_q * 128 * 2;
-    let dq_bytes = block_q * head_cols * 4;
-    hdr + 2 * kv_bytes + stages * 2 * q_bytes + 2 * ds_bytes + dq_bytes
-}
-
-/// Const physical SMEM derivation for Hopper `D=256` (`64Q × 64K`, `stages = 2`) 5-MMA single-pass
-/// (`231,424 B` with `32 KiB` `SmemOverlaySlab`) or 4-MMA two-pass `dKV` (`215,040 B`).
-pub(crate) const fn hopper_fa3_d256_smem(adds_dq: bool, max_smem_bytes: u32) -> Option<u32> {
-    let overlay = if adds_dq { 32_768 } else { 16_384 };
-    let total = 2048 + 2 * 32_768 + 2 * 65_536 + overlay;
-    if total <= max_smem_bytes { Some(total) } else { None }
-}
-
-fn hopper_fa3_common_surface_ok(spec: &AttentionCodegenSpec) -> bool {
-    let Ok((family, _)) = spec.tile_family() else {
-        return false;
-    };
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-        && !spec.walks_keys()
-        && spec.head_dim == spec.head_cols()
-        && spec.value_dim == spec.value_cols()
-        && matches!(spec.dtype, MmaDType::Bf16)
-        && matches!(spec.swizzle, SwizzleMode::B128)
-        && spec.stages >= 2
-        && spec.packed_heads == 1
-        && spec.makes_key_grads()
-        && !spec.surface.delta
-        && !spec.surface.split_grads
-        && !spec.surface.bias_grads
-        && spec.surface.bias.is_none()
-        && spec.surface.dropout.is_none()
-        && spec.surface.spans.is_none()
-        && !spec.surface.fill
-        && !spec.softcap
-        && !spec.surface.deterministic
-        && spec.surface.rope_pullback.is_none()
-        && spec.surface.sinks.is_none()
-}
-
-/// Whether `spec` runs the FA3-matched `S^T`/`dP^T` RS `dV`/`dK` + disjoint-`dQ` Hopper backward path
-/// (`D ∈ {64, 128}`). Returns `Some(eff_stages)` (`2` or `3`) fitting inside `allocated_smem`.
-pub(super) fn hopper_fa3_bwd_for(spec: &AttentionCodegenSpec, allocated_smem: u32) -> Option<u32> {
-    let (d, dv, bq, bkv) = (spec.head_cols(), spec.value_cols(), spec.block_q, spec.block_kv);
-    let geom_ok = bkv == 128 && ((d == 128 && dv == 128 && bq == 64) || (d == 64 && dv == 64 && bq == 128));
-    if !geom_ok || !hopper_fa3_common_surface_ok(spec) || !walk_adds_dq(spec) || !hopper_reduces_dq_spec(spec) {
-        return None;
-    }
-    let want = spec.stages.min(3);
-    if hopper_fa3_smem_bytes(d, bq, want) <= allocated_smem {
-        Some(want)
-    } else if hopper_fa3_smem_bytes(d, bq, 2) <= allocated_smem {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-/// Whether `spec` runs the Hopper `D=256` (`64Q × 64K`, `stages >= 2`) WG1-`dV`/WG2-`dK` 5-MMA
-/// single-pass (`adds_dq = true`, `231,424 B`) or 4-MMA two-pass `dKV` (`adds_dq = false`, `215,040 B`).
-pub(crate) fn hopper_fa3_d256_smem_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<u32> {
-    let (d, dv, bq, bkv) = (spec.head_cols(), spec.value_cols(), spec.block_q, spec.block_kv);
-    if d != 256 || dv != 256 || bq != 64 || bkv != 64 || !hopper_fa3_common_surface_ok(spec) {
-        return None;
-    }
-    let adds_dq = walk_adds_dq(spec);
-    if adds_dq && !hopper_reduces_dq_spec(spec) {
-        return None;
-    }
-    hopper_fa3_d256_smem(adds_dq, max_smem_bytes)
-}
-
-/// Formally verifies the FA3 Hopper backward physical SMEM layout & deferred `tmap_dq` `ReduceAdd`
-/// lifecycle through `TiledProgram::prepare_access` (`D ∈ {64, 128}`).
-fn verify_hopper_fa3_tiled_layout(
-    head_cols: u32,
-    block_q: u32,
-    eff_stages: u32,
-    target_sm: TargetSm,
-) -> HopperFa3SmemLayout {
-    let (d, bq) = (u64::from(head_cols), u64::from(block_q));
-    let hdr_bytes = u64::from(hopper_fa3_hdr_bytes(block_q));
-    let kv_bytes = 128 * d * 2;
-    let q_tile_bytes = bq * d * 2;
-    let stage_stride = 2 * q_tile_bytes;
-    let ds_bytes = bq * 128 * 2;
-    let dq_bytes = bq * d * 4;
-
-    let mut b = tc::TiledScheduleBuilder::new(
-        format!("hopper_fa3_bwd_d{head_cols}_q{block_q}"),
-        LaunchVariant::Backward,
-        384,
-        1,
-        1,
-    );
-    let (k_g, v_g, q_g, do_g) = (
-        b.gmem(ScalarDType::Bf16, vec![128, d], &["k", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![128, d], &["k", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![bq, d], &["q", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![bq, d], &["q", "d"], false),
-    );
-    let dq_g = b.gmem(ScalarDType::F32, vec![bq, d], &["q", "d"], true);
-    let hdr_s = b.smem(ScalarDType::U32, vec![hdr_bytes / 4], &["hdr"]);
-    let (k_s, v_s, qdo_s) = (
-        b.smem(ScalarDType::Bf16, vec![128, d], &["k", "d"]),
-        b.smem(ScalarDType::Bf16, vec![128, d], &["k", "d"]),
-        b.smem(ScalarDType::Bf16, vec![2 * bq, d], &["qdo", "d"]),
-    );
-    let ds_s = b.smem(ScalarDType::Bf16, vec![2 * bq, 128], &["q", "k"]);
-    let dq_s = b.smem(ScalarDType::F32, vec![bq, d], &["q", "d"]);
-
-    let [r_ld, r_tdq, r_st, _r_idle, r_wg1, _r_wg2] = b.roles([
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Consumer, 128, Some(232)),
-        (RoleKind::Consumer, 128, Some(232)),
-    ]);
-    let [b_q_full, b_q_empty, b_dq_full, b_dq_empty] = b.bars([
-        (Scope::Cta, 1, true),
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, false),
-    ]);
-    let r_q = b.ring(eff_stages, stage_stride, b_q_full, b_q_empty, r_ld, r_wg1);
-
-    b.init_all_bars(r_ld);
-    b.init_hdr_and_kv(hdr_s, r_st, (k_g, k_s, kv_bytes), (v_g, v_s, kv_bytes), r_ld);
-    b.loop_start(r_wg1, 2);
-    b.tma_ring_load_pair(r_q, b_q_full, r_ld, (q_g, qdo_s, q_tile_bytes), (do_g, qdo_s, q_tile_bytes));
-    b.bar_wait(b_q_full, r_wg1, Scope::Cta);
-    b.ring_acquire(r_q, false, r_wg1);
-    b.generic_store(ds_s, r_wg1);
-    b.proxy_fence(r_wg1);
-    b.ring_release(r_q, false, r_wg1);
-    b.bar_arrive(b_q_empty, r_wg1, Scope::Cta, 0);
-    b.bar_wait(b_q_empty, r_ld, Scope::Cta);
-    b.generic_store(dq_s, r_wg1);
-    b.proxy_fence(r_wg1);
-    b.bar_arrive(b_dq_full, r_wg1, Scope::Cta, 0);
-    b.bar_wait(b_dq_full, r_tdq, Scope::Cta);
-    b.tma_reduce_deferred(dq_s, dq_g, dq_bytes, r_tdq);
-    b.tma_bulk_wait(r_tdq, 0);
-    b.bar_arrive(b_dq_empty, r_tdq, Scope::Cta, 0);
-    b.bar_wait(b_dq_empty, r_wg1, Scope::Cta);
-    b.loop_end(r_wg1);
-
-    let k_off = hdr_bytes;
-    let v_off = k_off + kv_bytes;
-    let q_slots_off = v_off + kv_bytes;
-    let ds_off = q_slots_off + u64::from(eff_stages) * stage_stride;
-    let dq_buf_off = ds_off + 2 * ds_bytes;
-    let slab = b.verify_slab(
-        "hopper_fa3_bwd_layout",
-        target_sm,
-        vec![
-            SmemSlabMember { region: SmemRegion::View(hdr_s), byte_offset: 0, extent: hdr_bytes },
-            SmemSlabMember { region: SmemRegion::View(k_s), byte_offset: k_off, extent: kv_bytes },
-            SmemSlabMember { region: SmemRegion::View(v_s), byte_offset: v_off, extent: kv_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_q), byte_offset: q_slots_off, extent: u64::from(eff_stages) * stage_stride },
-            SmemSlabMember { region: SmemRegion::View(ds_s), byte_offset: ds_off, extent: 2 * ds_bytes },
-            SmemSlabMember { region: SmemRegion::View(dq_s), byte_offset: dq_buf_off, extent: dq_bytes },
-        ],
-    );
-    debug_assert_eq!(slab.total_bytes, hopper_fa3_smem_bytes(head_cols, block_q, eff_stages));
-    HopperFa3SmemLayout {
-        k_off: slab.offset(SmemRegion::View(k_s)),
-        v_off: slab.offset(SmemRegion::View(v_s)),
-        q_slots_off: slab.offset(SmemRegion::Ring(r_q)),
-        ds_off: slab.offset(SmemRegion::View(ds_s)),
-        dq_buf_off: slab.offset(SmemRegion::View(dq_s)),
-        q_tile_bytes: q_tile_bytes as u32,
-        stage_stride: stage_stride as u32,
-        ds_bytes: ds_bytes as u32,
-        stats_stage_bytes: 3 * block_q * 4,
-    }
-}
-
-/// Formally verifies Hopper `D=256` (`64Q × 64K`, `stages = 2`) `SmemOverlaySlab` (`p_f32[16K] + dS[8K]`
-/// overlaid with 2-half `dq_half[32K]` inside `231,424 B`, or `215,040 B` for two-pass `dKV`).
-fn verify_hopper_fa3_d256_tiled_layout(adds_dq: bool, target_sm: TargetSm) -> HopperFa3SmemLayout {
-    let (hdr_bytes, kv_bytes, q_tile_bytes, stage_stride) = (2048u64, 32_768u64, 32_768u64, 65_536u64);
-    let mut b = tc::TiledScheduleBuilder::new("hopper_fa3_bwd_d256_q64", LaunchVariant::Backward, 384, 1, 1);
-    let (k_g, v_g, q_g, do_g) = (
-        b.gmem(ScalarDType::Bf16, vec![64, 256], &["k", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![64, 256], &["k", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![64, 256], &["q", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![64, 256], &["q", "d"], false),
-    );
-    let dq_g = b.gmem(ScalarDType::F32, vec![64, 128], &["q", "d"], true);
-    let hdr_s = b.smem(ScalarDType::U32, vec![hdr_bytes / 4], &["hdr"]);
-    let (k_s, v_s, qdo_s) = (
-        b.smem(ScalarDType::Bf16, vec![64, 256], &["k", "d"]),
-        b.smem(ScalarDType::Bf16, vec![64, 256], &["k", "d"]),
-        b.smem(ScalarDType::Bf16, vec![128, 256], &["qdo", "d"]),
-    );
-    let p_f32_s = b.smem(ScalarDType::F32, vec![64, 64], &["k", "q"]);
-    let ds_s = b.smem(ScalarDType::Bf16, vec![64, 64], &["q", "k"]);
-    let dq_s = b.smem(ScalarDType::F32, vec![64, 128], &["q", "d"]);
-
-    let [r_ld, r_tdq, r_st, _r_idle, r_wg1, r_wg2] = b.roles([
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Consumer, 128, Some(232)),
-        (RoleKind::Consumer, 128, Some(232)),
-    ]);
-    let [b_q_full, b_q_empty, b_p_ready, b_ds_ready, b_slab_free, b_dq0_full, b_dq0_empty, b_dq1_full, b_dq1_empty] =
-        b.bars([
-            (Scope::Cta, 1, true), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
-            (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
-            (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
-        ]);
-    let r_q = b.ring(2, stage_stride, b_q_full, b_q_empty, r_ld, r_wg1);
-
-    b.init_all_bars(r_ld);
-    b.init_hdr_and_kv(hdr_s, r_st, (k_g, k_s, kv_bytes), (v_g, v_s, kv_bytes), r_ld);
-    b.loop_start(r_wg1, 2);
-    b.tma_ring_load_pair(r_q, b_q_full, r_ld, (q_g, qdo_s, q_tile_bytes), (do_g, qdo_s, q_tile_bytes));
-    b.bar_wait(b_q_full, r_wg1, Scope::Cta);
-    b.bar_wait(b_q_full, r_wg2, Scope::Cta);
-    b.ring_acquire(r_q, false, r_wg1);
-    b.generic_store(p_f32_s, r_wg1);
-    b.bar_arrive(b_p_ready, r_wg1, Scope::Cta, 0);
-    b.bar_wait(b_p_ready, r_wg2, Scope::Cta);
-    if adds_dq {
-        b.generic_store(ds_s, r_wg2);
-        b.proxy_fence(r_wg2);
-        b.bar_arrive(b_ds_ready, r_wg2, Scope::Cta, 0);
-        b.bar_wait(b_ds_ready, r_wg1, Scope::Cta);
-    }
-    b.ring_release(r_q, false, r_wg1);
-    b.bar_arrive(b_q_empty, r_wg1, Scope::Cta, 0);
-    b.bar_wait(b_q_empty, r_ld, Scope::Cta);
-    b.bar_arrive(b_slab_free, r_wg2, Scope::Cta, 0);
-    b.bar_wait(b_slab_free, r_wg1, Scope::Cta);
-    if adds_dq {
-        b.generic_store(dq_s, r_wg1);
-        b.proxy_fence(r_wg1);
-        b.bar_arrive(b_dq0_full, r_wg1, Scope::Cta, 0);
-        b.bar_wait(b_dq0_full, r_tdq, Scope::Cta);
-        b.tma_reduce_deferred(dq_s, dq_g, 32_768, r_tdq);
-        b.tma_bulk_wait(r_tdq, 0);
-        b.bar_arrive(b_dq0_empty, r_tdq, Scope::Cta, 0);
-        b.bar_wait(b_dq0_empty, r_wg2, Scope::Cta);
-        b.generic_store(dq_s, r_wg2);
-        b.proxy_fence(r_wg2);
-        b.bar_arrive(b_dq1_full, r_wg2, Scope::Cta, 0);
-        b.bar_wait(b_dq1_full, r_tdq, Scope::Cta);
-        b.tma_reduce_deferred(dq_s, dq_g, 32_768, r_tdq);
-        b.tma_bulk_wait(r_tdq, 0);
-        b.bar_arrive(b_dq1_empty, r_tdq, Scope::Cta, 0);
-        b.bar_wait(b_dq1_empty, r_wg1, Scope::Cta);
-    }
-    b.loop_end(r_wg1);
-
-    let (k_off, v_off, q_slots_off) = (hdr_bytes, hdr_bytes + kv_bytes, hdr_bytes + 2 * kv_bytes);
-    let overlay_off = q_slots_off + 2 * stage_stride;
-    let mut members = vec![
-        SmemSlabMember { region: SmemRegion::View(hdr_s), byte_offset: 0, extent: hdr_bytes },
-        SmemSlabMember { region: SmemRegion::View(k_s), byte_offset: k_off, extent: kv_bytes },
-        SmemSlabMember { region: SmemRegion::View(v_s), byte_offset: v_off, extent: kv_bytes },
-        SmemSlabMember { region: SmemRegion::Ring(r_q), byte_offset: q_slots_off, extent: 2 * stage_stride },
-        SmemSlabMember { region: SmemRegion::View(p_f32_s), byte_offset: overlay_off, extent: 16_384 },
-    ];
-    if adds_dq {
-        members.push(SmemSlabMember { region: SmemRegion::View(ds_s), byte_offset: overlay_off + 16_384, extent: 8_192 });
-        members.push(SmemSlabMember { region: SmemRegion::View(dq_s), byte_offset: overlay_off, extent: 32_768 });
-    }
-    let slab = b.verify_slab("hopper_fa3_d256_overlay", target_sm, members);
-    debug_assert_eq!(Some(slab.total_bytes), hopper_fa3_d256_smem(adds_dq, slab.max_smem_bytes));
-    HopperFa3SmemLayout {
-        k_off: slab.offset(SmemRegion::View(k_s)),
-        v_off: slab.offset(SmemRegion::View(v_s)),
-        q_slots_off: slab.offset(SmemRegion::Ring(r_q)),
-        ds_off: if adds_dq { slab.offset(SmemRegion::View(ds_s)) } else { overlay_off as u32 },
-        dq_buf_off: overlay_off as u32,
-        q_tile_bytes: q_tile_bytes as u32,
-        stage_stride: stage_stride as u32,
-        ds_bytes: 8_192,
-        stats_stage_bytes: 3 * 64 * 4,
+impl HopperFa3SmemLayout {
+    fn from_verified(verified: &VerifiedAttentionProgram, head_cols: u32, block_q: u32) -> Self {
+        let q_tile_bytes = block_q * head_cols * 2;
+        let ds_cols = if head_cols == 256 { 64 } else { 128 };
+        Self {
+            k_off: verified.req_offset(verified.handles.k_region),
+            v_off: verified.req_offset(verified.handles.v_region),
+            q_slots_off: verified.req_offset(verified.handles.q_region),
+            ds_off: verified.req_offset(verified.handles.ds_region),
+            dq_buf_off: verified.req_offset(verified.handles.dq_region),
+            q_tile_bytes,
+            stage_stride: 2 * q_tile_bytes,
+            ds_bytes: block_q * ds_cols * 2,
+            stats_stage_bytes: 3 * block_q * 4,
+        }
     }
 }
 
@@ -949,10 +672,14 @@ fn emit_hfa3_cons_entry(body: &mut Vec<String>) {
 }
 
 /// Builds the FA3-matched Hopper (`sm_90a`) backward kernel (`D ∈ {64, 128}`, BF16, B128, `384t`).
-pub(super) fn build_hopper_fa3_bwd_kernel(spec: &AttentionCodegenSpec, eff_stages: u32) -> PtxKernel {
+pub(super) fn lower_fa3_d64_d128(
+    verified: &VerifiedAttentionProgram,
+    spec: &AttentionCodegenSpec,
+    eff_stages: u32,
+) -> PtxKernel {
     let head_cols = spec.head_cols();
     let block_q = spec.block_q;
-    let lay = verify_hopper_fa3_tiled_layout(head_cols, block_q, eff_stages, spec.target_sm);
+    let lay = HopperFa3SmemLayout::from_verified(verified, head_cols, block_q);
     let walk_order = TileWalkOrder::of(spec);
     let causal_remap = can_causal_bwd_grid_remap(spec);
     let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
@@ -1152,9 +879,12 @@ pub(super) fn build_hopper_fa3_bwd_kernel(spec: &AttentionCodegenSpec, eff_stage
 /// (`adds_dq = true`) or 4-MMA two-pass `dKV` (`adds_dq = false`) backward kernel:
 /// - WG 1 (`232r`): `S^T = K @ Q^T` -> `P^T` -> FP32 `p_f32_buf` -> RS `dV` (`2×N=128`) -> SS `dQ[0..128]`.
 /// - WG 2 (`232r`): `dP^T = V @ dO^T` -> loads FP32 `p_f32_buf` -> `dS^T` -> `dS` -> RS `dK` (`2×N=128`) -> SS `dQ[128..256]`.
-pub(super) fn build_hopper_fa3_d256_bwd_kernel(spec: &AttentionCodegenSpec) -> PtxKernel {
-    let adds_dq = walk_adds_dq(spec);
-    let lay = verify_hopper_fa3_d256_tiled_layout(adds_dq, spec.target_sm);
+pub(super) fn lower_fa3_d256(
+    verified: &VerifiedAttentionProgram,
+    spec: &AttentionCodegenSpec,
+    adds_dq: bool,
+) -> PtxKernel {
+    let lay = HopperFa3SmemLayout::from_verified(verified, 256, 64);
     let walk_order = TileWalkOrder::of(spec);
     let causal_remap = can_causal_bwd_grid_remap(spec);
     let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };

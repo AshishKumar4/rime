@@ -13,6 +13,7 @@
 //! 3. `FormalKernelAbi` is derived mechanically from typed `TensorView`s and validated via
 //!    `audit_kernel_ir`, `abi.validate_self()`, and `verify_ptx_header_matches_abi()`.
 
+pub(crate) mod attention;
 mod product;
 pub(crate) mod rows;
 mod tma_ring;

@@ -174,13 +174,13 @@ impl Bias {
     /// Whether its gradient sums the logits' gradients of each key over the rows, which a CTA's warps each add their part
     /// of into the same word (`emit_bias_grad_columns`; in order where the call is deterministic,
     /// `bwd::emit_ordered_columns`): a key's bias, and a separable bias's columns.
-    pub(super) const fn grads_sum_columns(self) -> bool {
+    pub(crate) const fn grads_sum_columns(self) -> bool {
         matches!(self, Self::Key { .. } | Self::Separable)
     }
 
     /// Whether batch rows or heads share its terms, so that CTAs of several of them add into one place of its gradient:
     /// a key's bias, a dense one or a band of no batch rows or heads of its own.
-    pub(super) const fn shared(self) -> bool {
+    pub(crate) const fn shared(self) -> bool {
         match self {
             Self::Key { rows, heads } | Self::Dense { rows, heads } | Self::Band { rows, heads, .. } => !rows || !heads,
             Self::Separable => false,
@@ -189,7 +189,7 @@ impl Bias {
 
     /// Whether the queries share a band's terms: the column `k - origin` of one is reached by the keys of several tiles,
     /// and by several rows of one tile, which add into it in no order.
-    pub(super) const fn shared_by_queries(self) -> bool {
+    pub(crate) const fn shared_by_queries(self) -> bool {
         matches!(self, Self::Band { queries: false, .. })
     }
 }
@@ -240,7 +240,7 @@ impl Rounds {
 
     /// Whether every code from 0 to `floor(bound)` stays exact as `P` packs it for the product with the values, in
     /// `dtype`: up to `2^(p + 1)` for `p` bits of mantissa.
-    pub(super) fn codes_exact_in(self, dtype: crate::codegen::ir::MmaDType) -> bool {
+    pub(crate) fn codes_exact_in(self, dtype: crate::codegen::ir::MmaDType) -> bool {
         use crate::codegen::ir::MmaDType;
         let mantissa = match dtype {
             MmaDType::Bf16 => 7,
@@ -451,7 +451,7 @@ impl Default for AttentionSurface {
 
 /// Whether `key_id_heads` obeys the per-head key-ID contract: unset unless `spans.ids`, and when set
 /// must be `1` or `heads` (`heads > 0`). Shared by `plan_attention_with_facts` and `emit_attention_row_support_ptx`.
-pub(super) const fn valid_key_id_heads(
+pub(crate) const fn valid_key_id_heads(
     spans: Option<KeySpans>,
     key_id_heads: Option<u32>,
     heads: u32,
@@ -470,7 +470,7 @@ pub(super) const fn valid_key_id_heads(
 
 /// Effective head planes in `ptr_row_support` (`heads` when per-head `key_ids` `[B, Hq, K]` have `n > 1`, else `1`),
 /// shared by `AttentionSurface::support_heads` and `emit_attention_row_support_ptx`.
-pub(super) const fn support_heads_of(key_id_heads: Option<u32>, heads: u32) -> u32 {
+pub(crate) const fn support_heads_of(key_id_heads: Option<u32>, heads: u32) -> u32 {
     match key_id_heads {
         Some(n) if n > 1 => heads,
         _ => 1,
@@ -564,32 +564,32 @@ const LOG2E: &str = "0f3FB8AA3B";
 
 /// Which operands' rows an address names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Side {
+pub(crate) enum Side {
     Query,
     Key,
 }
 
 impl AttentionCodegenSpec {
     /// Key heads of a batch row, where an operand reads batch rows (whose heads are then whole groups of them).
-    pub(super) fn kv_heads(&self) -> u32 {
+    pub(crate) fn kv_heads(&self) -> u32 {
         self.surface.heads / self.gqa_ratio
     }
 
     /// Whether a delta call forms `D` over the backward's walk (`AttentionSurface::delta_products`), reading no `O`.
-    pub(super) fn delta_walks(&self) -> bool {
+    pub(crate) fn delta_walks(&self) -> bool {
         self.surface.delta && self.surface.delta_products
     }
 
     /// Whether the call's statistics carry the part of `m + log2(l)` the rounded LSE lost (`lse_tail`), which its forward
     /// returns after the LSE and its backward subtracts after it (`P = 2^((s - lse) - lse_tail)`): every call but a
     /// cache's, whose LSE meets only a merge.
-    pub(super) fn keeps_tail(&self) -> bool {
+    pub(crate) fn keeps_tail(&self) -> bool {
         self.surface.cache.is_none()
     }
 
     /// Whether some operand gives each batch row its own: its index is then needed. Rotations' tables of each batch row
     /// are such operands.
-    pub(super) fn reads_rows(&self) -> bool {
+    pub(crate) fn reads_rows(&self) -> bool {
         let s = &self.surface;
         let row_tables = s.query_prologue.and_then(|prologue| prologue.rope).is_some_and(|rope| rope.rows)
             || s.rope_pullback.is_some_and(|back| back.rope.rows);
@@ -603,20 +603,20 @@ impl AttentionCodegenSpec {
     }
 
     /// The mask that decides which tiles a CTA walks: every one where a fill gives hidden keys a logit.
-    pub(super) fn walk_mask(&self) -> super::AttentionMask {
+    pub(crate) fn walk_mask(&self) -> super::AttentionMask {
         if self.surface.fill { super::AttentionMask::Full } else { self.mask }
     }
 
     /// A packed forward reads several query heads in one tile. A
     /// backward can traverse several query heads for one KV head.
     /// In either case their ID tables need not agree.
-    pub(super) fn varying_key_ids(&self) -> bool {
+    pub(crate) fn varying_key_ids(&self) -> bool {
         self.surface.key_id_heads.is_some_and(|n| n > 1)
             && (self.packed_heads > 1 || !self.walks_keys() && self.bwd_gqa_group() > 1)
     }
 
     /// Whether a tile that each row sees whole can skip the mask: ids and bits cut any tile.
-    pub(super) fn tiles_may_be_whole(&self) -> bool {
+    pub(crate) fn tiles_may_be_whole(&self) -> bool {
         self.surface.spans.is_none_or(|spans| !spans.ids && !spans.bits)
     }
 
@@ -624,20 +624,20 @@ impl AttentionCodegenSpec {
     /// of fewer than 8 keys or not lined up with the tiles.
     /// Whether the loader gathers a cache's rows by their addresses: those that no box of a tensor map places, and every
     /// cache of codes, which lands its rows past the stage's tiles before the loader takes them in (`codes`).
-    pub(super) fn gathers_keys(&self) -> bool {
+    pub(crate) fn gathers_keys(&self) -> bool {
         self.surface.cache.is_some_and(|cache| {
             cache.codes.is_some() || cache.pages.is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
         })
     }
 
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
-    pub(super) fn bit_words(&self) -> u32 {
+    pub(crate) fn bit_words(&self) -> u32 {
         self.block_kv.div_ceil(32)
     }
 }
 
 /// The device pointers the surface adds, after the outputs and before the scalars.
-pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
+pub(crate) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut params = Vec::new();
     if spec.surface.gate.is_some() {
@@ -723,7 +723,7 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
 }
 
 /// The registers the surface's PTX uses, for row slots `slots` (`"0"`, or `"0"` and `"1"` for two-row fragments).
-pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> Vec<PtxRegDecl> {
+pub(crate) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> Vec<PtxRegDecl> {
     let mut u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
     if spec.bwd_gqa_splits() > 1 {
         u32s.extend(["%r_bid_dkv", "%r_dkv_head"].map(String::from));
@@ -1090,7 +1090,7 @@ pub(crate) fn balanced_l2_band_partition(
 }
 
 /// Registers used by [`emit_causal_tile_outer_remap_banded`].
-pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
+pub(crate) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
     if active {
         vec![
             PtxRegDecl::named(
@@ -1118,7 +1118,7 @@ pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
 /// `min_band_ctas` logical tiles when `min_band_ctas > 0` (`[q+1, ..., q]` balanced division).
 ///
 /// Outputs logical tile index (`tile * inner_x + group`) into `dst_x` and logical `(y, z)` into `(%r_cg_y, %r_cg_z)`.
-pub(super) fn emit_causal_tile_outer_remap_banded(
+pub(crate) fn emit_causal_tile_outer_remap_banded(
     body: &mut Vec<String>,
     group_x: u32,
     inner_x: u32,
@@ -1254,7 +1254,7 @@ pub(super) fn emit_causal_tile_outer_remap_banded(
     ]);
 }
 
-pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let (q_axis, b_axis) = if spec.swaps_decode_grid() {
         ("%ctaid.y", "%ctaid.x")
     } else {
@@ -1263,7 +1263,7 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
     emit_forward_heads_on(body, spec, q_axis, b_axis, "%ctaid.z");
 }
 
-pub(super) fn emit_forward_heads_on(
+pub(crate) fn emit_forward_heads_on(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     q_axis: &str,
@@ -1365,7 +1365,7 @@ pub(super) fn emit_forward_heads_on(
 }
 
 /// A query row's coordinates in registers (`emit_query_row`).
-pub(super) struct QueryRow {
+pub(crate) struct QueryRow {
     /// Its query's index, which the operands take.
     pub tok: String,
     /// Its query's position among the keys, which the static mask compares (signed): its index, or past a cache's
@@ -1377,7 +1377,7 @@ pub(super) struct QueryRow {
 }
 
 /// The registers of row slot `slot`'s coordinates (`"0"`, or `"0"` and `"1"` for two-row fragments).
-pub(super) fn query_row(spec: &AttentionCodegenSpec, slot: &str) -> QueryRow {
+pub(crate) fn query_row(spec: &AttentionCodegenSpec, slot: &str) -> QueryRow {
     let tok = if slot == "0" { "%r_q_tok".to_string() } else { format!("%r_q_tok{slot}") };
     let positioned = spec.surface.cache.is_some() && spec.walk_mask() != super::AttentionMask::Full;
     let packed = spec.packed_heads > 1;
@@ -1391,7 +1391,7 @@ pub(super) fn query_row(spec: &AttentionCodegenSpec, slot: &str) -> QueryRow {
 
 /// Emits the coordinates of row slot `slot`, the tile's row `local`: `tile_tokens` queries of `packed_heads` heads each,
 /// row `t * packed_heads + g` query `t` of head `g`.
-pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, local: &str) -> QueryRow {
+pub(crate) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, local: &str) -> QueryRow {
     let row = query_row(spec, slot);
     let p = spec.packed_heads;
     if p > 1 {
@@ -1425,12 +1425,12 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 
 /// Emits `%r_bid_kv`, `%r_batch` and `%r_kv_head` of a backward CTA, whose grid is `(key tiles, BH_kv)` for `[BH, S, D]`
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
-pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     emit_backward_heads_on(body, spec, &y, &z);
 }
 
-pub(super) fn emit_backward_heads_on(body: &mut Vec<String>, spec: &AttentionCodegenSpec, y: &str, z: &str) {
+pub(crate) fn emit_backward_heads_on(body: &mut Vec<String>, spec: &AttentionCodegenSpec, y: &str, z: &str) {
     let kv_heads = spec.kv_heads();
     let gqa_splits = spec.bwd_gqa_splits();
     match spec.surface.layout {
@@ -1473,11 +1473,11 @@ pub(super) fn emit_backward_heads_on(body: &mut Vec<String>, spec: &AttentionCod
 /// (`AttentionCodegenSpec::walks_keys`), which holds a tile of one head's queries: its grid is a forward's of no split or
 /// part, `(query tiles, BH, 1)` for `[BH, S, D]` and `(query tiles, B, Hq)` for `[B, S, H, D]`, and its key head that of
 /// its query head's group.
-pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     emit_query_heads_on(body, spec, "%ctaid.y", "%ctaid.z");
 }
 
-pub(super) fn emit_query_heads_on(
+pub(crate) fn emit_query_heads_on(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     y_axis: &str,
@@ -1518,14 +1518,14 @@ pub(super) fn emit_query_heads_on(
 
 /// Zeroes the sums of a separable bias's gradient over a thread's two rows (`%f_grow0`, `%f_grow1`), which a walk of the
 /// keys adds every tile's part into (`bwd::emit_query_grads_out`).
-pub(super) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if bias_sums_rows(spec) {
         body.extend(["mov.f32 %f_grow0, 0f00000000;".into(), "mov.f32 %f_grow1, 0f00000000;".into()]);
     }
 }
 
 /// `dst = src / by` for a constant `by`.
-pub(super) fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
+pub(crate) fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     if by == 1 {
         body.push(format!("mov.u32 {dst}, {src};"));
     } else if by.is_power_of_two() {
@@ -1536,7 +1536,7 @@ pub(super) fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32)
 }
 
 /// `(q, r) = (src / by, src % by)` for a constant `by > 0` (`q` and `r` must be distinct; either may alias `src`).
-pub(super) fn emit_div_rem_const(body: &mut Vec<String>, (q, r): (&str, &str), src: &str, by: u32) {
+pub(crate) fn emit_div_rem_const(body: &mut Vec<String>, (q, r): (&str, &str), src: &str, by: u32) {
     debug_assert_ne!(q, r, "quotient and remainder must be distinct registers");
     debug_assert!(by > 0, "divisor must be positive");
     if by == 1 {
@@ -1561,7 +1561,7 @@ pub(super) fn emit_div_rem_const(body: &mut Vec<String>, (q, r): (&str, &str), s
 
 /// Where the rows of a tile from token `row` on lie in a tensor map: head `bh` (flattened) of `[BH, S, D]`, or head
 /// `head` of batch row `%r_batch` of `[B, S, H, D]`.
-pub(super) fn tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str, bh: &'a str, head: &'a str) -> TileRows<'a> {
+pub(crate) fn tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str, bh: &'a str, head: &'a str) -> TileRows<'a> {
     match spec.surface.layout {
         AttentionLayout::Bhsd => TileRows::Heads { row, bh },
         AttentionLayout::Bshd => TileRows::Tokens { head, row, batch: "%r_batch" },
@@ -1571,7 +1571,7 @@ pub(super) fn tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str, bh: &'a s
 /// Emits `dst = base + (row of token `token`) * row_bytes`: of head `bh` (flattened) of `[BH, S, W]`, or of head `head`
 /// of batch row `%r_batch` of `[B, S, H, W]`, `H` the heads of `side`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_row_address(
+pub(crate) fn emit_row_address(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     side: Side,
@@ -1605,7 +1605,7 @@ pub(super) fn emit_row_address(
 /// (`emit_span_pointers`).
 /// Emits the consumer-side surface pointers and constants (bias, bias grads, fill, LSE tail, dropout, cache)
 /// without span pointers, so warp-specialized Hopper kernels can keep these out of the producer's register budget.
-pub(super) fn emit_consumer_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_consumer_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let pointer = |body: &mut Vec<String>, dst: &str, param: &str| {
         body.extend([format!("ld.param.u64 {dst}, [{param}];"), format!("cvta.to.global.u64 {dst}, {dst};")]);
     };
@@ -1703,7 +1703,7 @@ pub(super) fn emit_consumer_surface_setup(body: &mut Vec<String>, spec: &Attenti
 /// Emits batch-invariant cache setup ONCE before a persistent decode CTA's batch loop: loads
 /// `%rd_kv_lens_base`, `%r_kv_reach` (full cache capacity), and (when paged/sourced) `%rd_pages_base`,
 /// `%r_table_cols`, `%r_table_last`, `%r_pool_pages`, or `%rd_sources_base` / `%r_pool_rows`.
-pub(super) fn emit_persistent_cache_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_persistent_cache_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     body.extend([
         "ld.param.u64 %rd_kv_lens_base, [ptr_kv_lens];".into(),
         "cvta.to.global.u64 %rd_kv_lens_base, %rd_kv_lens_base;".into(),
@@ -1749,7 +1749,7 @@ fn emit_persistent_batch_load_prefetched(body: &mut Vec<String>, batch_reg: &str
 
 /// Prefetches the initial batch item's `kv_lens` (and optional `sources` for key-table loaders) into
 /// `(%r_pf_len, %r_pf_src)` before entering a persistent decode role's batch loop.
-pub(super) fn emit_persistent_batch_prefetch_init(
+pub(crate) fn emit_persistent_batch_prefetch_init(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     needs_key_tables: bool,
@@ -1766,7 +1766,7 @@ pub(super) fn emit_persistent_batch_prefetch_init(
 /// Consumes the prefetched `(%r_pf_len, %r_pf_src)` for the current `%r_batch` (`%r_batch < %r_batch_total`)
 /// into `%r_seq_kv`, `%r_q_shift` (plus `%rd_pages` / `%r_kv_batch` when `needs_key_tables`), and immediately
 /// prefetches `%r_batch + %r_batch_stride` so next-item global loads hide behind the current item's tile loop.
-pub(super) fn emit_persistent_batch_consume_and_prefetch(
+pub(crate) fn emit_persistent_batch_consume_and_prefetch(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     needs_key_tables: bool,
@@ -1799,7 +1799,7 @@ pub(super) fn emit_persistent_batch_consume_and_prefetch(
     emit_persistent_batch_load_prefetched(body, "%r_batch_next", sources);
 }
 
-pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     emit_consumer_surface_setup(body, spec);
     emit_span_pointers(body, spec);
     if spec.surface.cache.is_some() {
@@ -1819,7 +1819,7 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
 
 /// The coordinates of the rows of a tile of keys from key `row` on, in a forward's tensor map of keys or values,
 /// reading a paged cache's physical page from `page` and within-page row from `within`.
-pub(super) fn key_tile_rows_placed<'a>(
+pub(crate) fn key_tile_rows_placed<'a>(
     spec: &AttentionCodegenSpec,
     row: &'a str,
     page: &'a str,
@@ -1839,7 +1839,7 @@ pub(super) fn key_tile_rows_placed<'a>(
 }
 
 /// Keys a forward's tensor map loads at once: a page's where a tile of keys takes several, else the tile.
-pub(super) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
+pub(crate) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
     match spec.surface.cache {
         Some(KeyCache { pages: Some(pages), .. }) => tile.min(pages.size),
         _ => tile,
@@ -1859,7 +1859,7 @@ fn emit_page_divmod(body: &mut Vec<String>, size: u32, kv: &str, page_dst: &str)
 
 /// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows_placed` and `emit_key_row_address`:
 /// the page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
-pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+pub(crate) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
@@ -1874,7 +1874,7 @@ pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 }
 
 /// Initializes the same-page cache (`%r_kv_pidx_cur` sentinel and `%r_kv_page`) before a paged tile loop.
-pub(super) fn emit_key_place_cached_init(body: &mut Vec<String>) {
+pub(crate) fn emit_key_place_cached_init(body: &mut Vec<String>) {
     body.extend([
         "mov.u32 %r_kv_pidx_cur, 0xFFFFFFFF;".into(),
         "mov.u32 %r_kv_page, 0;".into(),
@@ -1883,7 +1883,7 @@ pub(super) fn emit_key_place_cached_init(body: &mut Vec<String>) {
 
 /// Places key `kv` in a multi-tile-per-page pool (`pages.size > block_kv`), carrying `%r_kv_page` across
 /// consecutive tiles inside the same clamped page so only page crossings hit global memory.
-pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+pub(crate) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
@@ -1900,14 +1900,14 @@ pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCode
 
 /// Typed page offset relative to `%r_kv_pidx` for [`emit_key_place_page_offset`].
 #[derive(Clone, Copy)]
-pub(super) enum PageOffset<'a> {
+pub(crate) enum PageOffset<'a> {
     Imm(u32),
     Reg(&'a str),
 }
 
 /// Loads clamped page-table entry `min(%r_kv_pidx + page_off, %r_table_last)` into `dst` (after
 /// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`).
-pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: PageOffset<'_>, dst: &str) {
+pub(crate) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: PageOffset<'_>, dst: &str) {
     match page_off {
         PageOffset::Imm(0) => body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;")),
         PageOffset::Imm(off) => body.extend([
@@ -1928,7 +1928,7 @@ pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: PageO
 
 /// Batch-prefetches `prefetched` (`>= 1`) consecutive clamped page-table entries starting at key `kv` into
 /// `%r_kv_pg0..prefetched`, computing `%r_kv_pidx` and `%r_kv_in` once (`(kv + p * page_size) % page_size == kv % page_size`).
-pub(super) fn emit_key_place_pages_batch(
+pub(crate) fn emit_key_place_pages_batch(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     kv: &str,
@@ -1945,7 +1945,7 @@ pub(super) fn emit_key_place_pages_batch(
 
 /// Emits `dst = base + (row of key `kv`) * row_bytes` for the keys or values a forward reads, which a cache lays out
 /// as `emit_key_place` finds (run first for `kv`): its page and offset in a pool of `%r_pool_pages`, or its row.
-pub(super) fn emit_key_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, base: &str, kv: &str, row_bytes: u32) {
+pub(crate) fn emit_key_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, base: &str, kv: &str, row_bytes: u32) {
     let kv_heads = spec.kv_heads();
     match spec.surface.cache {
         Some(KeyCache { pages: Some(pages), .. }) => {
@@ -2028,7 +2028,7 @@ fn emit_drop_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str
 
 /// Emits the dropout's weight of row slot `slot` and key `kv_tok` into `%f_drop`: `scale` for a key it keeps, 0 for one
 /// it drops. A key past the keys reads the first key's place; its probability is 0 either way.
-pub(super) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
+pub(crate) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
     let Some(dropout) = spec.surface.dropout else {
         return;
     };
@@ -2054,7 +2054,7 @@ pub(super) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
 /// Materializes only `[span_start, span_end)` (and optional doc-id) row pointers, without key-bit
 /// pointers, so warp-specialized prologues that compute tile counts before role dispatch do not
 /// keep `%rd_sf_bits` / `%r_sf_words` live in non-bitmask warps.
-pub(super) fn emit_span_bound_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_span_bound_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
@@ -2077,7 +2077,7 @@ pub(super) fn emit_span_bound_pointers(body: &mut Vec<String>, spec: &AttentionC
 
 /// Materializes `%r_sf_words` and `%rd_sf_bits` for `spans.bits` (the key-bitmask word count and
 /// batch-row base pointer).
-pub(super) fn emit_span_bit_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_span_bit_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if !spec.surface.spans.is_some_and(|s| s.bits) {
         return;
     }
@@ -2098,7 +2098,7 @@ pub(super) fn emit_span_bit_pointers(body: &mut Vec<String>, spec: &AttentionCod
 /// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
 /// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
 /// row, and `%r_sf_kv_last`, the last key.
-pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     emit_span_bound_pointers(body, spec);
     emit_span_bit_pointers(body, spec);
 }
@@ -2106,7 +2106,7 @@ pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegen
 /// Materializes `%rd_sf_kids` (batch row's `ptr_key_ids`) and `%r_sf_kv_last` (`%r_seq_kv - 1`),
 /// allowing callers under tight register pressure (e.g., Hopper `D=256` `split_grads` backward) to keep
 /// those 3 registers dead across WGMMA stages and rematerialize once per tile before softmax.
-pub(super) fn emit_key_ids_pointer(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_key_ids_pointer(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if !spec.surface.spans.is_some_and(|spans| spans.ids) {
         return;
     }
@@ -2137,7 +2137,7 @@ fn emit_id_plane(body: &mut Vec<String>, dest: &str, row: &str) {
 
 /// Emits the spans of row `q_tok` into slot `slot`: its runs `%r_sf_lo{slot}_{r}..%r_sf_hi{slot}_{r}`, its id and its
 /// bits' address. A row past the queries sees no key.
-pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str, tag: &str) {
+pub(crate) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str, tag: &str) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
@@ -2205,7 +2205,7 @@ pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 
 /// Emits the bits of slot `slot`'s row over `words` 32-key words from `kv0` on, as `%r_sf_m{slot}_{j}`,
 /// shifted right by `col` where a thread's columns start there. A word past the row's holds no key.
-pub(super) fn emit_span_bits_words(
+pub(crate) fn emit_span_bits_words(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     slot: &str,
@@ -2254,7 +2254,7 @@ pub(super) fn emit_span_bits_words(
 /// Emits the bits of slot `slot`'s row over the tile of keys from `kv0` on, as `bit_words` masks
 /// `%r_sf_m{slot}_{j}` of 32 keys from `kv0 + 32 j` on, shifted right by `col` where a thread's columns start there. A
 /// word past the row's holds no key.
-pub(super) fn emit_span_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, col: Option<&str>) {
+pub(crate) fn emit_span_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, col: Option<&str>) {
     emit_span_bits_words(body, spec, slot, kv0, col, spec.bit_words());
 }
 
@@ -2277,7 +2277,7 @@ fn key_terms(spec: &AttentionCodegenSpec, slot: &str) -> String {
 
 /// The register of the keys an operand along a row's keys lays out: a cache's whole reach (`%r_kv_reach`), each batch
 /// row walking its own keys of it, and the call's keys otherwise.
-pub(super) fn key_extent(spec: &AttentionCodegenSpec) -> &'static str {
+pub(crate) fn key_extent(spec: &AttentionCodegenSpec) -> &'static str {
     if spec.surface.cache.is_some() { "%r_kv_reach" } else { "%r_seq_kv" }
 }
 
@@ -2285,7 +2285,7 @@ pub(super) fn key_extent(spec: &AttentionCodegenSpec) -> &'static str {
 /// ([`emit_drop_row`]) and what its bias reads: the pointer to the terms of its keys (`key_terms`, a key's or a separable
 /// bias's columns), its own row of a dense bias or a band (`%rd_bias_row{slot}`, with `%p_bias_q{slot}` whether the
 /// query exists), its term of a separable bias (`%f_bias_row{slot}`) and its band's origin (`%r_bias_o{slot}`).
-pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+pub(crate) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
     let row = query_row(spec, slot);
     let (q_tok, head) = (row.tok.as_str(), row.head.as_str());
     emit_drop_row(body, spec, slot, &row);
@@ -2479,7 +2479,7 @@ fn emit_key_scale_of(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok
 
 /// Emits key `kv_tok`'s scale into `%f_ks` for every row of the tile, which share a head unless the tile packs heads
 /// (whose rows read their own in `emit_scales`).
-pub(super) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
+pub(crate) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
     if spec.surface.key_scales && spec.packed_heads == 1 {
         emit_key_scale_of(body, spec, kv_tok, "0");
     }
@@ -2487,7 +2487,7 @@ pub(super) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 
 /// Multiplies score `s` of row slot `slot` and key `kv_tok` by its query's scale and its key's (`emit_key_scale`, or the
 /// row's own of a tile of packed heads), before the cap.
-pub(super) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
+pub(crate) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
     if spec.surface.query_scales {
         body.push(format!("mul.f32 {s}, {s}, %f_qs{slot};"));
     }
@@ -2502,7 +2502,7 @@ pub(super) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 /// A call that rounds its probabilities walks its keys twice, the first walk finding each row's peak logit. The walk's
 /// coordinate `%r_walk` runs over `[%r_kv, %r_kv_end + W)`, `W` the keys' tiles, and a coordinate before `%r_kv_wrap`
 /// is the first walk's; this widens `%r_kv_end` to the walk's end. A call that does not round walks `[%r_kv, %r_kv_end)`.
-pub(super) fn emit_double_walk(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_double_walk(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if spec.surface.rounds.is_none() {
         return;
     }
@@ -2520,7 +2520,7 @@ pub(super) fn emit_double_walk(body: &mut Vec<String>, spec: &AttentionCodegenSp
 
 /// Emits the keys' position `at` of walk coordinate `walk` (`emit_double_walk`), with `%p_peak` where its tile is the
 /// first walk's.
-pub(super) fn emit_walk_position(body: &mut Vec<String>, walk: &str, at: &str) {
+pub(crate) fn emit_walk_position(body: &mut Vec<String>, walk: &str, at: &str) {
     body.extend([
         format!("setp.lt.u32 %p_peak, {walk}, %r_kv_wrap;"),
         format!("selp.u32 {at}, 0, %r_kv_shift, %p_peak;"),
@@ -2529,7 +2529,7 @@ pub(super) fn emit_walk_position(body: &mut Vec<String>, walk: &str, at: &str) {
 }
 
 /// Emits `codes = min(round(bound * p), floor(bound))` of probability `p`, in place, where the call rounds them.
-pub(super) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSpec, p: &str) {
+pub(crate) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSpec, p: &str) {
     if let Some(rounds) = spec.surface.rounds {
         body.extend([
             format!("mul.f32 {p}, {p}, 0f{:08X};", rounds.bound),
@@ -2541,19 +2541,19 @@ pub(super) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSp
 
 /// Whether the bias's gradient sums the logits' gradients of each key over the rows (a key's, a separable bias's
 /// columns).
-pub(super) fn bias_sums_columns(spec: &AttentionCodegenSpec) -> bool {
+pub(crate) fn bias_sums_columns(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.bias_grads && spec.surface.bias.is_some_and(Bias::grads_sum_columns)
 }
 
 /// Whether the bias's gradient sums the logits' gradients of each row over the keys (a separable bias's rows).
-pub(super) fn bias_sums_rows(spec: &AttentionCodegenSpec) -> bool {
+pub(crate) fn bias_sums_rows(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.bias_grads && spec.surface.bias == Some(Bias::Separable)
 }
 
 /// Adds `g`, the gradient of the logit of row slot `slot` and key `kv_tok` (`P (dP - D)`), into the bias's gradient
 /// where each logit has a term of its own: a dense bias's and a band's. A key past the keys or outside the band, and a
 /// query past the queries, add nothing.
-pub(super) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, g: &str) {
+pub(crate) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, g: &str) {
     if !spec.surface.bias_grads || spec.surface.orders_band_grads() {
         return;
     }
@@ -2584,7 +2584,7 @@ pub(super) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodeg
 /// row's aligned places, which its phase `h` (`%r_bias_h`, the columns before its first aligned one) fixes for every
 /// chunk. The window that straddles two chunks takes the tail of one (`%f_gc`) with the head of the next; the row's first
 /// head and last tail go one term at a time, as does a window that a band's edge or the keys' end cuts.
-pub(super) fn emit_bias_grad_points(
+pub(crate) fn emit_bias_grad_points(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     slot: &str,
@@ -2710,7 +2710,7 @@ pub(super) fn emit_bias_grad_points(
 
 /// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane: the
 /// lane `%r_lane` of thread `tid`, which no map of rows need have made.
-pub(super) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
+pub(crate) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
     body.extend([
         format!("and.b32 %r_lane, {tid}, 31;"),
         "and.b32 %r_gcol, %r_lane, 3;".into(),
@@ -2727,7 +2727,7 @@ pub(super) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
 /// holds a row, over the warp's 32 rows: each exchange sends the half of the columns a lane's partner keeps, so a
 /// fourth lane ends with column `(lane >> 2) & 7` ([`emit_lane_columns`]), which it adds into the gradient of a key's
 /// bias or a separable bias's columns, or keeps in `keep` for a deterministic call to add in order. Leaves `g` spent.
-pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str, keep: Option<&str>) {
+pub(crate) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str, keep: Option<&str>) {
     for (lane, half) in [(16u32, 4u32), (8, 2), (4, 1)] {
         for j in 0..half {
             let (low, high) = (format!("{g}{j}"), format!("{g}{}", j + half));
@@ -2753,7 +2753,7 @@ pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: 
 
 /// Adds `sum`, the logits' gradients of key `kv_tok` summed over rows, into the gradient of a key's bias or a separable
 /// bias's columns, from the threads `lead` names.
-pub(super) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &str, lead: &str) {
+pub(crate) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &str, lead: &str) {
     body.extend([
         format!("setp.lt.u32 %p_bias, {kv_tok}, %r_seq_kv;"),
         format!("and.pred %p_bias, %p_bias, {lead};"),
@@ -2765,7 +2765,7 @@ pub(super) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &
 
 /// Adds `sum`, the logits' gradients of row slot `slot` (query `q_tok`) summed over keys, into the gradient of a
 /// separable bias's rows, from the threads `lead` names.
-pub(super) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str, sum: &str, lead: &str) {
+pub(crate) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str, sum: &str, lead: &str) {
     body.extend([
         format!("setp.lt.u32 %p_bias, {q_tok}, %r_seq_q;"),
         format!("and.pred %p_bias, %p_bias, {lead};"),
@@ -2775,7 +2775,7 @@ pub(super) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str
 
 /// Sums `value` over the lanes that `lanes` (the xor distances, in turn) pair, through `%f_gshfl`; every lane of the warp
 /// runs it.
-pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) {
+pub(crate) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) {
     for lane in lanes {
         body.extend([
             format!("mov.b32 %r_gsh_in, {value};"),
@@ -2789,13 +2789,13 @@ pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) 
 /// Whether a row-a-thread tile takes its keys' terms of a bias (a key's, a separable bias's columns) a tile ahead
 /// (`emit_key_terms_ahead`): the rows of a warp share them, as those of one head and batch row do, every tile's but a
 /// packed one's.
-pub(super) fn key_terms_ahead(spec: &AttentionCodegenSpec) -> bool {
+pub(crate) fn key_terms_ahead(spec: &AttentionCodegenSpec) -> bool {
     matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable)) && spec.packed_heads <= 1
 }
 
 /// Emits `words` 32-key blocks of bias terms from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s
 /// in `%r_kb{w}` (none past the keys): `emit_key_bias_ahead` hands each row its key's by shuffle.
-pub(super) fn emit_key_terms_ahead_words(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str, words: u32) {
+pub(crate) fn emit_key_terms_ahead_words(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str, words: u32) {
     if !key_terms_ahead(spec) {
         return;
     }
@@ -2814,13 +2814,13 @@ pub(super) fn emit_key_terms_ahead_words(body: &mut Vec<String>, spec: &Attentio
 
 /// Emits the terms of the tile's keys from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s in `%r_kb{w}` (none
 /// past the keys), loads that meet no score: `emit_key_bias_ahead` hands each row its key's by shuffle.
-pub(super) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
+pub(crate) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
     emit_key_terms_ahead_words(body, spec, kv0, spec.bit_words());
 }
 
 /// `emit_bias` of key column `col` of a tile whose terms `emit_key_terms_ahead` loaded, into score `s` of row slot `slot`:
 /// the term from the lane that holds it.
-pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, col: u32, s: &str) {
+pub(crate) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, col: u32, s: &str) {
     body.extend([
         format!("shfl.sync.idx.b32 %r_kb_col, %r_kb{}, {}, 31, 0xffffffff;", col / 32, col % 32),
         "mov.b32 %f_bias, %r_kb_col;".into(),
@@ -2900,7 +2900,7 @@ fn emit_band_quad_fallback(
 ///   4 four-byte alignments for F32 on interior tiles (`%r_bias_c <= width - block_kv`) using aligned
 ///   128-bit `v4` / 64-bit `v2` loads with zero out-of-bounds reads;
 /// - skips out-of-band quads and vectorizes aligned in-band quads on band-boundary partial tiles.
-pub(super) fn emit_band_bias_tile(
+pub(crate) fn emit_band_bias_tile(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     slot: &str,
@@ -3102,7 +3102,7 @@ pub(super) fn emit_band_bias_tile(
 
 /// Adds the bias of row slot `slot` and key `kv_tok`, times `log2(e)`, into score `s` (weighed by powers of 2, past the
 /// cap). Every tile takes it, whole or cut; a key past the keys or outside a band takes nothing.
-pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
+pub(crate) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
     let Some(bias) = spec.surface.bias else {
         return;
     };
@@ -3153,7 +3153,7 @@ pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
 }
 
 /// A backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
-pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+pub(crate) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
     if spec.keeps_tail() {
         body.push(format!("mov.f32 %f_lse_tail{slot}, 0f00000000;"));
     }
@@ -3161,7 +3161,7 @@ pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegen
 
 /// A backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
 /// Loads `ptr_lse_tail` on demand so `%rd_lse_tail` (2 registers) stays dead across the mainloop.
-pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+pub(crate) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
     if spec.keeps_tail() {
         body.extend([
             "ld.param.u64 %rd_lse_tail, [ptr_lse_tail];".into(),
@@ -3173,7 +3173,7 @@ pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegen
 }
 
 /// A backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
-pub(super) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
+pub(crate) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
     if spec.keeps_tail() {
         body.push(format!("sub.f32 {p}, {p}, %f_lse_tail{slot};"));
     }
@@ -3181,7 +3181,7 @@ pub(super) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 
 /// Gives score `s` of a key that `%p_mask` hides its logit: the fill where the call states one, unless the key or query
 /// (`kv_tok`, `q_tok`) lies past the sequences, and `-inf` otherwise.
-pub(super) fn emit_hide(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s: &str, toks: (&str, &str)) {
+pub(crate) fn emit_hide(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s: &str, toks: (&str, &str)) {
     let exists = emit_hide_backward(body, spec, s, toks);
     body.push(format!("selp.f32 {s}, {s}, 0fFF800000, {exists};"));
 }
@@ -3189,7 +3189,7 @@ pub(super) fn emit_hide(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s: 
 /// A backward's form of `emit_hide`: gives a hidden key's score `s` the fill where the call states one and names the
 /// predicate of the keys whose probability stands, those that exist (`%p_valid`) with a fill and those seen
 /// (`%p_mask`) without one.
-pub(super) fn emit_hide_backward(
+pub(crate) fn emit_hide_backward(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     s: &str,
@@ -3208,7 +3208,7 @@ pub(super) fn emit_hide_backward(
 }
 
 /// Emits `dst`, the id of key `kv_tok` (the last key's past the keys, which no query sees anyway).
-pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
+pub(crate) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
     if !spec.surface.spans.is_some_and(|spans| spans.ids) {
         return;
     }
@@ -3223,7 +3223,7 @@ pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 
 /// Emits the words `%r_sf_im{slot}_{w}` whose bit `b` says whether key `kv0 + 32 w + b` of a tile is of slot `slot`'s
 /// document: a row's ids of a whole tile ahead of its scores, whose loads then never meet them.
-pub(super) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+pub(crate) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
     if !spec.surface.spans.is_some_and(|spans| spans.ids) {
         return;
     }
@@ -3244,7 +3244,7 @@ pub(super) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
 /// Ands into `%p_mask` whether slot `slot`'s row sees key `kv_tok` by its spans: in one of its runs, of its document (the
 /// key's id in `%r_sf_kid`, from `emit_key_id`, or bit `bit` of word `chunk` of `emit_id_bits`'s where `id_bits`) and with
 /// its bit set, bit `bit` of mask `chunk` (`emit_span_bits`).
-pub(super) fn emit_span_pred(
+pub(crate) fn emit_span_pred(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (slot, id_bits): (&str, bool),
@@ -3286,7 +3286,7 @@ pub(super) fn emit_span_pred(
 
 /// Ors into `%p_mask` whether slot `slot`'s row misses some key of `[kv0, kv0 + width)` by its runs: none of
 /// them holds the whole range. Ids and bits cut every tile (`tiles_may_be_whole`).
-pub(super) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, width: u32) {
+pub(crate) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, width: u32) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
@@ -3351,7 +3351,7 @@ fn emit_round_down(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
 /// their spans (`runs >= 1` and, when `spans.ids`, CTA-level disjoint-doc interval `[q_min, q_max]` vs `k_doc_ids`
 /// scanned strictly over the already-narrowed `[%r_kv, %r_kv_end)`): from the tile of the least reachable key to the
 /// greatest. Every thread of the CTA runs it.
-pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+pub(crate) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     let Some(spans) = spec.surface.spans.filter(|_| !spec.surface.fill) else {
         return;
     };
@@ -3485,7 +3485,7 @@ pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// Narrows a backward's queries `[%r_q, %r_q_end)` to the tiles of the rows whose runs (`runs >= 1`) and, when
 /// `spans.ids`, document ids overlapping this CTA's signed `[k_min, k_max]` meet its keys
 /// `[%r_kv_base, %r_kv_base + block_kv)`, scanning strictly inside `[%r_q, %r_q_end)`. Every thread of the CTA runs it.
-pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+pub(crate) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     let Some(spans) = spec.surface.spans.filter(|_| !spec.surface.fill) else {
         return;
     };
@@ -3612,7 +3612,7 @@ fn emit_meets(body: &mut Vec<String>, j: u32, threads: u32) {
 /// Emits the state row `row` starts from: its peak in `m` (as the kernel weighs, by powers of 2) and total in `l`;
 /// `-inf` and `0`, no state, without one. A sink joins a carried state as one more key: the carried values then weigh
 /// `alpha` (the carried peak's part of the new one).
-pub(super) fn emit_initial_row(
+pub(crate) fn emit_initial_row(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     row: &QueryRow,
@@ -3686,12 +3686,12 @@ pub(super) fn emit_initial_row(
 }
 
 /// Whether the forward's output starts from a carried sum of values.
-pub(super) fn starts_with_values(spec: &AttentionCodegenSpec) -> bool {
+pub(crate) fn starts_with_values(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.starts_with_values()
 }
 
 /// Emits `dst = 1 / src`: IEEE where the call is accurate.
-pub(super) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, src: &str) {
+pub(crate) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, src: &str) {
     body.push(if spec.surface.accurate {
         format!("div.rn.f32 {dst}, 0f3F800000, {src};")
     } else {
@@ -3701,7 +3701,7 @@ pub(super) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
 
 /// Emits `%rd_off`, the byte offset of the statistic (`f32`) of query `tok` of head `bh` (flattened) in `[BH, Sq]`
 /// (`[B, Hq, Sq]`), through `tmp`.
-pub(super) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &str), tmp: &str) {
+pub(crate) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &str), tmp: &str) {
     body.extend([
         format!("mul.wide.u32 %rd_off, {bh}, %r_seq_q;"),
         format!("cvt.u64.u32 {tmp}, {tok};"),
@@ -3711,7 +3711,7 @@ pub(super) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &s
 }
 
 /// Emits `dst`, the address of row `row`'s carried sum of values (the output's layout).
-pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
+pub(crate) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
     body.extend(["ld.param.u64 %rd_sf_ptr, [ptr_initial_acc];".into(), "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into()]);
     emit_row_address(body, spec, Side::Query, dst, "%rd_sf_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), 4 * spec.value_dim);
     emit_part_columns(body, spec, dst, 4);
@@ -3719,27 +3719,27 @@ pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCo
 
 /// Emits `dst +=` the bytes of the columns before the CTA's part of the value head (`%r_vpart_col`, of `elem` bytes
 /// each), where the forward splits it (`AttentionCodegenSpec::value_parts`).
-pub(super) fn emit_part_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, elem: u32) {
+pub(crate) fn emit_part_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, elem: u32) {
     if spec.value_parts() > 1 {
         body.extend([format!("mul.wide.u32 %rd_vpart_off, %r_vpart_col, {elem};"), format!("add.u64 {dst}, {dst}, %rd_vpart_off;")]);
     }
 }
 
 /// The register a row's carried values weigh in once its sink joins them (`emit_initial_row`), `None` where they weigh 1.
-pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<String> {
+pub(crate) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<String> {
     (spec.surface.sinks.is_some() && spec.surface.starts_with_values()).then(|| format!("%f_sf_al{slot}"))
 }
 
 /// The gate's registers `emit_gate_act` takes, with those its callers add.
-pub(super) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
-pub(super) const GATE_ACT_PREDS: [&str; 1] = ["%p_gneg"];
+pub(crate) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
+pub(crate) const GATE_ACT_PREDS: [&str; 1] = ["%p_gneg"];
 
 /// Emits the gate's activation of `%f_gx` into `%f_ga` and, with `slope`, its derivative into `%f_gd`, in `f32`. All follow
 /// from `u = e^(-|x|)` (`2^(-|x|)` for the base-2 softplus) without cancelling: `σ(|x|) = 1 / (1 + u)` and `σ(-|x|) = u σ(|x|)`,
 /// so a sigmoid's slope `σ(x) σ(-x)` and a SiLU's `σ(x) (1 + x σ(-x))` keep their tails (at `x = 17`, `4.1e-8`, not 0). A
 /// softplus adds to `max(x, 0)` the log of `1 + u` to its own size (`emit_log1p_unit_f32`), however small `u`; its slope is
 /// `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
-pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
+pub(crate) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
     let base2 = act == GateAct::Softplus2;
     body.extend([
         "abs.f32 %f_gt0, %f_gx;".into(),
@@ -3785,7 +3785,7 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
 }
 
 /// Emits `%f_gx`, a 16-bit gate element (`Bf16` or `F16`) in the word `word` of two: its low half where `!high`.
-pub(super) fn emit_gate_element(body: &mut Vec<String>, dtype: ReductionIoDType, word: &str, high: bool) {
+pub(crate) fn emit_gate_element(body: &mut Vec<String>, dtype: ReductionIoDType, word: &str, high: bool) {
     debug_assert!(matches!(dtype, ReductionIoDType::Bf16 | ReductionIoDType::F16));
     if dtype == ReductionIoDType::F16 {
         body.extend([format!("mov.b32 {{%h_glo, %h_ghi}}, {word};"), format!("cvt.f32.f16 %f_gx, {};", if high { "%h_ghi" } else { "%h_glo" })]);
@@ -3798,7 +3798,7 @@ pub(super) fn emit_gate_element(body: &mut Vec<String>, dtype: ReductionIoDType,
 
 /// Emits the addresses of output row `row`'s gate (`%rd_gate_row`) and, where the forward keeps it, of its output before
 /// the gate (`%rd_ou_row`, rows of `out_row_bytes`).
-pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &QueryRow, out_row_bytes: u32) {
+pub(crate) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &QueryRow, out_row_bytes: u32) {
     let Some(gate) = spec.surface.gate else { return };
     let elem = gate.dtype.element_bytes();
     let width = if gate.per_head { 1 } else { spec.value_dim };
@@ -3817,7 +3817,7 @@ pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// Applies a pre-loaded 16-byte (`4 × b32` = `8` 16-bit elements) gate packet `gw_regs` to `8` FP32
 /// output registers `regs` (`scale · act(f32(gate))`). Shared between `emit_gate_values` and
 /// pipelined coalesced epilogues so gate math has one single source of truth.
-pub(super) fn emit_gate_apply_16bit_v4(body: &mut Vec<String>, gate: Gate, gw_regs: [&str; 4], regs: &[String]) {
+pub(crate) fn emit_gate_apply_16bit_v4(body: &mut Vec<String>, gate: Gate, gw_regs: [&str; 4], regs: &[String]) {
     debug_assert!(gate.dtype != ReductionIoDType::F32 && regs.len() == 8);
     let scale = f32::from_bits(gate.scale);
     for (pair, values) in regs.chunks(2).enumerate() {
@@ -3834,7 +3834,7 @@ pub(super) fn emit_gate_apply_16bit_v4(body: &mut Vec<String>, gate: Gate, gw_re
 
 /// Gates the output's `regs` of columns from `col` on (`col_reg` a register holding it, else the immediate `col`), each by
 /// `scale · act(f32(gate))`, the gate's row at `%rd_gate_row` (`emit_gate_rows`) in `gate.dtype`, its loads under `pred`.
-pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
+pub(crate) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
     let Some(gate) = spec.surface.gate else { return };
     let elem = gate.dtype.element_bytes();
     let scale = f32::from_bits(gate.scale);
@@ -3908,7 +3908,7 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
 }
 
 /// The registers of a gate's helpers (`emit_gate_act`, `emit_gate_element`, `emit_gate_rows`, `emit_gate_values`).
-pub(super) fn gate_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+pub(crate) fn gate_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     if spec.surface.gate.is_none() {
         return Vec::new();
     }
@@ -3925,7 +3925,7 @@ pub(super) fn gate_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
 /// How a tile of queries lies in shared memory: as a tensor map lands it, atoms of `pitch` rows swizzled `swizzle`, or
 /// rows one after another.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum QueryTile {
+pub(crate) enum QueryTile {
     Atoms { pitch: u32, swizzle: crate::codegen::ir::SwizzleMode },
     Rows,
 }
@@ -4014,7 +4014,7 @@ fn emit_store_query_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at
 
 /// Computes the 64-bit byte offset `((batch * seq + tok) * (rotary_dim / 2)) * 4` into `dst_u64`
 /// for token `tok` of head `bh` on `side` without 32-bit overflow even when `B * S * half >= 2^32`.
-pub(super) fn emit_rope_row_byte_offset(
+pub(crate) fn emit_rope_row_byte_offset(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     rope: Rope,
@@ -4408,7 +4408,7 @@ fn emit_query_prologue_fast(
     });
 }
 
-pub(super) fn emit_query_prologue(
+pub(crate) fn emit_query_prologue(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
@@ -4631,7 +4631,7 @@ pub(super) fn emit_query_prologue(
 }
 
 /// The registers of `emit_query_prologue`.
-pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+pub(crate) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     if spec.surface.query_prologue.is_none() {
         return Vec::new();
     }

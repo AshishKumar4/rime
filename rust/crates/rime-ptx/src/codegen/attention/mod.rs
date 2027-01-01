@@ -21,8 +21,8 @@ mod codes;
 pub mod decode;
 pub mod indexer;
 pub mod plan;
-mod surface;
-pub(super) mod tiled_core;
+pub(crate) mod programs;
+pub(crate) mod surface;
 
 pub use bwd::{caller_two_passes, two_passes};
 pub(crate) use bwd::{WarpGrid, hopper_bwd_kv_split, hopper_bwd_staged_dk_rope_fits, hopper_bwd_two_walk_wide};
@@ -302,7 +302,7 @@ pub(super) fn emit_softcap_prologue_f32(
 /// Exact IEEE-precision softcap evaluation is used when `accurate` is requested or when the
 /// kernel runs in FP32 `precision="highest"` (`splits_products`), avoiding hardware `MUFU.TANH`
 /// rounding loss while keeping BF16/F16/FP8/default-TF32 on fast `tanh.approx.f32`.
-pub(super) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
+pub(crate) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.accurate || splits_products(spec)
 }
 
@@ -316,7 +316,7 @@ pub(super) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
 /// eliminating `1 - e` cancellation where typical logits live) and `(1 - e) / (1 + e)` with
 /// `div.rn.f32` for `|z| >= 0.375`. Reuses existing scratch registers (`%f_tmp`, `%f_sc_e`,
 /// `%f_sc_den`, `%f_t`, `%p_tmp`).
-pub(super) fn emit_softcap_from_z_f32(
+pub(crate) fn emit_softcap_from_z_f32(
     body: &mut Vec<String>,
     z_reg: &str,
     score_out_reg: &str,
@@ -378,7 +378,7 @@ pub(super) fn emit_softcap_from_z_f32(
 /// Emits `z = sr / cap` of score `sr` (weighed by powers of 2) and `%f_cap` (the cap times `log2(e)`) into `z`, as every
 /// prefill forward and backward evaluates it, so that a backward's capped score is its forward's bit for bit: IEEE where
 /// the call uses exact softcap (`accurate` or FP32 `precision="highest"`).
-pub(super) fn emit_softcap_z(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr: &str, z: &str) {
+pub(crate) fn emit_softcap_z(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr: &str, z: &str) {
     let div = if exact_softcap(spec) { "div.rn.f32" } else { "div.approx.f32" };
     body.push(format!("{div} {z}, {sr}, %f_cap;"));
 }
@@ -1112,6 +1112,7 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
+    tiled: Option<crate::codegen::cute::schedule::attention::VerifiedAttentionProgram>,
 }
 
 impl PlannedAttentionKernel {
@@ -1492,7 +1493,7 @@ pub fn plan_attention_with_facts(
         let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
             .map_err(AttentionPlanError::Legalize)?;
         let (mut formal_abi, samples) =
-            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, delta_threads, false)
+            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, delta_threads, false, None)
                 .map_err(EmitError::<AttentionPlanError>::Internal)?;
         let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
             normalized_spec.surface.heads
@@ -1513,6 +1514,7 @@ pub fn plan_attention_with_facts(
             uses_tma: false,
             normalized_spec,
             samples,
+            tiled: None,
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
@@ -1527,9 +1529,6 @@ pub fn plan_attention_with_facts(
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
-    // Legalize PV (`[block_q, part, pv_k]`, a forward's part of the values `value_parts`) and backward dV/dK
-    // (`[block_kv, head_dim, block_q]`) separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is
-    // never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(normalized_spec.direction, AttentionDirection::Forward)
     {
@@ -1555,12 +1554,14 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
+    let tiled = programs::plan_tiled_attention_program(&normalized_spec, plan.family, facts, smem_bytes);
     let (formal_abi, samples) = build_attention_formal_abi(
         &normalized_spec,
         &plan,
         smem_bytes,
         threads_per_block,
         uses_tma,
+        tiled.as_ref().map(|t| t.tma_boxes),
     )
     .map_err(EmitError::<AttentionPlanError>::Internal)?;
     Ok(PlannedAttentionKernel {
@@ -1572,6 +1573,7 @@ pub fn plan_attention_with_facts(
         uses_tma,
         normalized_spec,
         samples,
+        tiled,
     })
 }
 
@@ -1589,33 +1591,23 @@ pub fn emit_attention_ptx_with_facts(
     let plan = planned.isa_plan;
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
-    let mut kernel = match (spec.direction, plan.family) {
-        (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)
-        }
-        (AttentionDirection::Forward, NvidiaIsaFamily::HopperWgmmaTma) => {
-            build_hopper_wgmma_attn_kernel(spec, threads_per_block)
-        }
-        (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
-            build_mma_sync_attn_kernel(spec, threads_per_block, true)
-        }
-        (AttentionDirection::Forward, NvidiaIsaFamily::AmpereAdaMmaSync) => {
-            build_mma_sync_attn_kernel(spec, threads_per_block, false)
-        }
-        // Either pass of a backward: a walk of the queries, or of the keys (`AttentionCodegenSpec::walks_keys`).
-        (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            if bwd::blackwell_bwd_paired_keys64_for(spec, planned.isa_plan.max_smem_bytes).is_some() {
-                bwd::build_blackwell_paired_keys64_attn_bwd_kernel(
-                    spec,
-                    tmem_columns,
-                    threads_per_block,
-                    planned.isa_plan.max_smem_bytes,
-                )
-            } else if spec.uses_cta_group_2 {
-                bwd::build_blackwell_pair_attn_bwd_kernel(spec, tmem_columns, threads_per_block)
-            } else if bwd::blackwell_bwd_keys_first_for(spec, planned.isa_plan.max_smem_bytes).is_some() {
-                bwd::build_blackwell_128x128_bwd_kernel(spec, tmem_columns, threads_per_block)
-            } else {
+    let mut kernel = if let Some(verified) = planned.tiled.as_ref() {
+        crate::codegen::cute::schedule::attention::lower_tiled_attention_kernel(verified, spec)
+    } else {
+        match (spec.direction, plan.family) {
+            (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+                build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)
+            }
+            (AttentionDirection::Forward, NvidiaIsaFamily::HopperWgmmaTma) => {
+                build_hopper_wgmma_attn_kernel(spec, threads_per_block)
+            }
+            (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
+                build_mma_sync_attn_kernel(spec, threads_per_block, true)
+            }
+            (AttentionDirection::Forward, NvidiaIsaFamily::AmpereAdaMmaSync) => {
+                build_mma_sync_attn_kernel(spec, threads_per_block, false)
+            }
+            (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
                 bwd::build_blackwell_tcgen05_attn_bwd_kernel(
                     spec,
                     tmem_columns,
@@ -1623,23 +1615,22 @@ pub fn emit_attention_ptx_with_facts(
                     planned.isa_plan.max_smem_bytes,
                 )
             }
-        }
-        (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            bwd::build_blackwell_tiled_dq_kernel(
-                spec,
-                tmem_columns,
-                threads_per_block,
-                planned.isa_plan.max_smem_bytes,
-            )
-        }
-        (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::HopperWgmmaTma) => {
-            bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
-        }
-        (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
-            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
-        }
-        (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
-            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
+            (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+                crate::codegen::cute::schedule::attention::lower_blackwell_general_dq_kernel(
+                    spec,
+                    tmem_columns,
+                    threads_per_block,
+                )
+            }
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::HopperWgmmaTma) => {
+                bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
+            }
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
+                bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
+            }
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
+                bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
+            }
         }
     };
 
@@ -1681,6 +1672,7 @@ fn build_attention_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
+    tma_boxes: Option<crate::codegen::cute::schedule::attention::TmaAttentionBoxes>,
 ) -> Result<(crate::codegen::abi::FormalKernelAbi, crate::codegen::inst::AuditSamples), String> {
     use crate::codegen::abi::{
         AliasRule, DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule,
@@ -2171,42 +2163,44 @@ fn build_attention_formal_abi(
         } else {
             spec.tile_tokens()
         };
+        let boxes = tma_boxes.unwrap_or_default();
+        let q_rows = boxes.q_rows.unwrap_or(local_q);
         tma_expectations.push(if spec.packed_heads > 1 {
             packed_map(0, packed_q_toks, spec.head_cols(), qk_swz)?
         } else {
-            map(0, local_q, spec.head_cols(), qk_swz)?
+            map(0, q_rows, spec.head_cols(), qk_swz)?
         });
         if keys_by_tma {
-            let k_rows = if hopper_kv_split { 64 } else { surface::keys_a_load(spec, local_kv) };
+            let k_rows = boxes.k_rows.unwrap_or_else(|| {
+                if hopper_kv_split { 64 } else { surface::keys_a_load(spec, local_kv) }
+            });
             tma_expectations.push(key_map(1, k_rows, spec.head_cols(), qk_swz)?);
             // Values in the keys come through the keys' map.
-            let v_rows = if hopper_kv_split {
-                64
-            } else if !forward && blackwell && cta_div == 2 {
-                local_kv
-            } else {
-                surface::keys_a_load(spec, if surface.values_in_key { local_kv } else { spec.block_kv })
-            };
+            let v_rows = boxes.v_rows.unwrap_or_else(|| {
+                if hopper_kv_split {
+                    64
+                } else if !forward && blackwell && cta_div == 2 {
+                    local_kv
+                } else {
+                    surface::keys_a_load(spec, if surface.values_in_key { local_kv } else { spec.block_kv })
+                }
+            });
             tma_expectations.push(key_map(2, v_rows, local_dv, v_swz)?);
         }
         // The output gradient's box, of its own words (`grad_tile`).
         if !forward {
             let (grad, grad_swz) = grad_tile(spec);
+            let do_rows = boxes.do_rows.unwrap_or(local_q);
             tma_expectations.push(if spec.packed_heads > 1 {
                 packed_map_of(grad, 3, packed_q_toks, spec.value_cols(), grad_swz)?
             } else {
-                map_of(grad, 3, local_q, spec.value_cols(), grad_swz)?
+                map_of(grad, 3, do_rows, spec.value_cols(), grad_swz)?
             });
         }
-        // `dQ`'s box of fp32 words, a line of its swizzle wide, which the walk adds into (`bwd::dq_tile`).
-        // The 1-CTA `128Q × 128K` schedule reduces two independent 64-row panels (`box_rows = 64`).
+        // `dQ`'s box of fp32 words derived directly from the verified `TiledProgram` when present.
         if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
             let (swizzle, _) = bwd::dq_tile(spec);
-            let dq_box_rows = if bwd::blackwell_bwd_keys_first_for(spec, plan.max_smem_bytes).is_some() {
-                64
-            } else {
-                spec.block_q
-            };
+            let dq_box_rows = boxes.dq_rows.unwrap_or(spec.block_q);
             tma_expectations.push(map_of(MmaDType::Tf32, param as u8, dq_box_rows, spec.head_cols(), swizzle)?);
         }
         // Attention reads full 32-bit IEEE FP32 words from SMEM (`emit_tf32_split` for `precision="highest"`,
@@ -3119,7 +3113,7 @@ pub fn emit_gathered_bias_sum(
     certify_kernel(Emitter::AttentionBackward, facts, plan, 0, kernel, abi)
 }
 
-pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool, tma_dq: bool) -> Vec<PtxParam> {
+pub(crate) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool, tma_dq: bool) -> Vec<PtxParam> {
     let mut params = if uses_tma && spec.gathers_keys() {
         // A gathered cache's rows come by their addresses.
         vec![
@@ -3318,7 +3312,7 @@ fn emit_tile_cut_check_cached(
 
 /// Emits KV loop start & end token bounds `%r_kv` / `%r_kv_end` (early-skipping fully masked tiles), narrowed to the keys
 /// the block's spans reach: every one of the CTA's `threads` runs it, with 8 bytes a warp of shared memory at `slots_off`.
-pub(super) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+pub(crate) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     body.push("mov.u32 %r_kv, 0;".into());
     body.push("mov.u32 %r_kv_end, %r_seq_kv;".into());
     let tokens = spec.tile_tokens();
@@ -3385,7 +3379,7 @@ pub(super) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodege
 /// hold it.
 /// Whether the 2-row forward softmax can keep `%f_m{0,1}` unscaled and fuse `s * scale_log2e - m * scale_log2e` into
 /// a single `fma.rn.f32` per score element (FA3 fused-scale softmax).
-fn fused_softmax_scale(spec: &AttentionCodegenSpec) -> bool {
+pub(crate) fn fused_softmax_scale(spec: &AttentionCodegenSpec) -> bool {
     !matches!(spec.dtype, MmaDType::Tf32)
         && !spec.softcap
         && spec.surface.bias.is_none()
@@ -4206,7 +4200,7 @@ fn emit_stats_offset(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &
 
 /// Emits row `row`'s `LSE = m + log2(l)` (by powers of 2, as every statistic of Rime's) where `%p_lse_w` holds and its
 /// query is one.
-fn emit_lse_store_regs(
+pub(crate) fn emit_lse_store_regs(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     row: &surface::QueryRow,
@@ -4252,7 +4246,7 @@ fn emit_lse_store_regs(
 /// Emits `dst = base + (row `row` of the output) * its bytes`: `f32` rows of the output's layout, the queries' type
 /// where it is narrow (`narrow_output`), or, writing partials, the row of its part in `[BH, Sq, splits, Dv]`; from the
 /// first column of the CTA's part of the value head (`value_parts`).
-fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &surface::QueryRow, dst: &str, base: &str) {
+pub(crate) fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &surface::QueryRow, dst: &str, base: &str) {
     if spec.writes_partials() {
         body.extend([
             format!("mul.wide.u32 {dst}, {}, %r_seq_q;", row.bh),
@@ -6096,14 +6090,14 @@ fn build_blackwell_tcgen05_attn_kernel(
         } else {
             rime_schedule::ir::Scope::Cta
         };
-        tiled_core::emit_mbar_wait(body, &format!("L_WAIT_{tag}"), "%p_done", bar, parity, scope);
+        crate::codegen::cute::schedule::attention::emit_mbar_wait(body, &format!("L_WAIT_{tag}"), "%p_done", bar, parity, scope);
     };
     // Arrives on the leader's barrier at register `bar` (a CTA of its own is its own leader).
     // On 2-CTA pairs, use the directional restricted proxy release + `.relaxed.cluster` arrive so
     // `ptxas` avoids `MEMBAR.ALL.GPU` draining in-flight K/V TMA copies every KV tile.
     let arrive_on_leader = |body: &mut Vec<String>, bar: &str| {
         if pair {
-            tiled_core::emit_mbar_arrive_cluster_restricted(body, bar, "%rd_peer_bar");
+            crate::codegen::cute::schedule::attention::emit_mbar_arrive_cluster_restricted(body, bar, "%rd_peer_bar");
         } else {
             body.push(format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [{bar}];"));
         }
@@ -7584,7 +7578,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.push(format!("add.u32 %r_tmem_col, %r_tmem_o, {};", (c + 1) * step));
                 tmem_ld(body, bn, step, pn, "%r_tmem_col");
             }
-            tiled_core::emit_f32x2_scale_regs(body, pc, bc, step, "%rd_tmp2");
+            crate::codegen::cute::schedule::attention::emit_f32x2_scale_regs(body, pc, bc, step, "%rd_tmp2");
             body.push(format!("add.u32 %r_tmem_col, %r_tmem_o, {};", c * step));
             tmem_st(body, "%r_tmem_col", bc, step, pc);
         }
@@ -8164,7 +8158,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         if !carried {
             body.push("or.pred %p_early_p, %p_early_p, %p_first_kv;".into());
         }
-        tiled_core::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
+        crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
         if split_p_pub {
             crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
             body.extend([
@@ -8179,7 +8173,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "L_SM_H0_DEFER:".into(),
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
-            tiled_core::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
+            crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
         }
         body.extend([
             "add.rn.f32x2 %rd_rsum0, %rd_rsum0, %rd_rsum1;".into(),
@@ -8459,21 +8453,30 @@ fn build_blackwell_tcgen05_attn_kernel(
         && spec.surface.gate.is_none_or(|g| {
             !g.per_head && !g.keeps_ungated && g.dtype != crate::codegen::reduction::ReductionIoDType::F32
         });
-    if can_stage_coalesced_o && split_kv_ring && spec.block_kv + spec.value_dim <= tmem_columns {
-        tiled_core::verify_blackwell_fwd_q_o_overlay(
+    let o_overlay_off = if can_stage_coalesced_o
+        && !shares
+        && consumers * (spec.block_kv + spec.value_dim) <= tmem_columns
+    {
+        let fwd_prog = programs::build_blackwell_fwd_overlay_program(
             spec.target_sm,
+            consumers,
             spec.head_cols(),
             spec.value_dim,
             spec.block_kv,
             q_off,
             q_bytes,
+            split_kv_ring,
             k_stride,
             v_stride,
+            kv_stage_stride,
             k_stages,
             v_stages,
             tmem_columns,
         );
-    }
+        fwd_prog.req_offset(fwd_prog.handles.o_overlay_region)
+    } else {
+        q_off
+    };
     let half_cols = spec.value_dim / 2;
     let half_chunks = o_chunks / 2;
     let co_row_bytes = half_cols * 4;
@@ -8481,7 +8484,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let emit_stage_o_half = |body: &mut Vec<String>, start_chunk: u32| {
         body.extend([
             format!("mad.lo.u32 %r_q_addr, %r_warp, {co_warp_bytes}, %r_smem32;"),
-            format!("add.u32 %r_q_addr, %r_q_addr, {q_off};"),
+            format!("add.u32 %r_q_addr, %r_q_addr, {o_overlay_off};"),
             format!("mad.lo.u32 %r_k_addr, %r_lane, {co_row_bytes}, %r_q_addr;"),
             "and.b32 %r_step_a, %r_lane, 7;".into(),
             "shl.b32 %r_step_a, %r_step_a, 4;".into(),
@@ -9211,7 +9214,7 @@ fn two_row_fwd_f32_regs() -> Vec<PtxRegDecl> {
 }
 
 /// Emits the standard PDL launch-dependents epilogue tail (with optional barrier instruction) before `ret;`.
-pub(super) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option<&str>) {
+pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option<&str>) {
     if uses_pdl {
         if let Some(bar) = sync {
             body.push(bar.into());
@@ -10159,7 +10162,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         && spec.value_dim.is_multiple_of(64)
         && spec.value_dim <= 256;
     if hopper_coalesced_o {
-        tiled_core::emit_hopper_fwd_coalesced_o_epilogue(
+        crate::codegen::cute::schedule::attention::emit_hopper_fwd_coalesced_o_epilogue(
             &mut body, spec, q_off, consumer_wgs, o_groups, "L_H",
         );
     } else {
@@ -19566,10 +19569,9 @@ pub(crate) mod tests {
             if tag == "d256_causal" {
                 let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
-                let mut mutated = bwd::build_blackwell_pair_attn_bwd_kernel(
+                let mut mutated = crate::codegen::cute::schedule::attention::lower_tiled_attention_kernel(
+                    planned.tiled.as_ref().expect("pair bwd lowers through TiledProgram"),
                     &planned.normalized_spec,
-                    planned.tmem_columns,
-                    planned.threads_per_block,
                 );
                 let mut stmts = mutated.body.stmts().unwrap().to_vec();
                 let mut weakened = 0usize;

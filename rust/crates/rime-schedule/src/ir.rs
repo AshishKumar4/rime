@@ -1863,6 +1863,11 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     None
                 };
                 if av.space == MemorySpace::Tmem {
+                    let acc_tmem_cols = if *cta_group == 2 && *m == 64 && n.is_multiple_of(2) {
+                        *n / 2
+                    } else {
+                        *n
+                    };
                     let binding = if let Some(dst_pl) = explicit_tmem.1 {
                         if dst_pl.layout != crate::physical_layout::TmemColumnLayout::Contiguous {
                             return Err(ScheduleContractError::TmemLifetimeError {
@@ -1870,11 +1875,11 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             });
                         }
                         validate_explicit_tmem_placement(
-                            &live_tmem_allocs, dst_pl, *n, false, "Product TMEM acc",
+                            &live_tmem_allocs, dst_pl, acc_tmem_cols, false, "Product TMEM acc",
                         )?
                     } else if let Some(&existing) = tmem_view_owner.get(acc)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
-                        && existing.cols == *n
+                        && existing.cols == acc_tmem_cols
                     {
                         existing
                     } else {
@@ -1889,9 +1894,9 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                                 detail: format!("missing live TmemAlloc {alloc_id}"),
                             })?;
                         let col_offset = alloc_free_tmem_cols(
-                            alloc_id, ncols, *n, &tmem_init_cols, &format!("Product TMEM view {acc}"),
+                            alloc_id, ncols, acc_tmem_cols, &tmem_init_cols, &format!("Product TMEM view {acc}"),
                         )?;
-                        TmemSliceBinding { alloc_id, col_offset, cols: *n, gapped_half_k: None }
+                        TmemSliceBinding { alloc_id, col_offset, cols: acc_tmem_cols, gapped_half_k: None }
                     };
                     if let Some(lb) = lhs_tmem_binding
                         && lb.overlaps_physical(binding)

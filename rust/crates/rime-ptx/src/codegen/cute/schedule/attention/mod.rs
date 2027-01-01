@@ -1,59 +1,141 @@
-//! Composable `TiledProgram` + `rime-cute` building blocks shared across NVIDIA FlashAttention
-//! forward, backward, `BackwardDq`, and decode emitters.
+//! Unified `TiledProgram` + `rime-cute` Attention Schedule Verifier & PTX Lowerer.
 //!
-//! Single source of truth for:
-//! - Formal `TiledProgram::prepare_access` (`PhysicalSmemLayout` / `SmemOverlaySlab` / `TmemSliceSpec`
-//!   / `TmaBulkWait` / `TcgenCommit`) physical SMEM & TMEM overlay proofs.
-//! - `cute::sync`-backed mbarrier initialization, parity waits, warp arrivals, and PTX 8.6+
-//!   directional restricted `async::generic` cluster releases.
-//! - `cute::mma`-backed Blackwell `tcgen05` SS/TS K-step loops and B128-swizzled `v4` SMEM row I/O.
+//! Single source of truth connecting declarative `TiledProgram` schedules
+//! (`crate::codegen::attention::programs`) directly to NVIDIA PTX codegen:
+//! - Runs `TiledProgram::prepare_access` + `validate_tiled_program_with_access_plan` ONCE on the
+//!   authoritative `TiledProgram`, resolving exact `PhysicalSmemLayout` (`SmemOverlaySlab`),
+//!   `TmemSliceSpec`, `TcgenCommit`, `TmaTransfer { defer_wait }` + `TmaBulkWait`, and
+//!   `TmaAttentionBoxes` (consumed by BOTH `build_attention_formal_abi` and PTX TMA emitters so
+//!   TMA descriptor box rows can never drift from emitted loads/reductions).
+//! - Lowers Blackwell (`128×128` bwd, `WS BackwardDq`, unified 2-CTA Layout B `PK64` / `5-MMA Pair64Q`)
+//!   and Hopper (`FA3` `D ∈ {64, 128, 256}` bwd) directly from the verified `TiledProgram` +
+//!   `ScheduleAccessPlan` via `cute::{sync, mma, copy}`.
+
+mod blackwell_bwd;
+mod hopper_bwd;
+
+pub(crate) use blackwell_bwd::lower_blackwell_general_dq_kernel;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use rime_cute::CopyAtom;
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
     BarrierId, BarrierSpec, BufferId, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
-    PrecisionMode, RingId, RingSpec, RoleId, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope,
-    TargetCapabilities, TensorView,
+    PrecisionMode, RingId, RingSpec, RoleId, RoleKind, RoleSpec, ScalarDType, ScheduleAccessPlan,
+    ScheduleOp, Scope, TargetCapabilities, TensorView,
 };
 use rime_schedule::physical_layout::{
     PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemSlicePlacement,
 };
 use rime_schedule::tile_graph::{
     DrainMode, GridRemap, TileOpAttachment, TiledProgram, ViewTileMap,
+    validate_tiled_program_with_access_plan,
 };
 
-use super::emit_smem_desc_step;
+use crate::codegen::attention::{self as attn, AttentionCodegenSpec};
 use crate::codegen::cute;
-use crate::codegen::ir::{MmaDType, SwizzleMode};
+use crate::codegen::ir::{MmaDType, PtxKernel, SwizzleMode};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
-use rime_cute::CopyAtom;
 
 // ================================================================================================
-// 1. Concise `TiledProgram` + `PhysicalSmemLayout` Overlay Proof Builder
+// 1. Authoritative `TiledProgram` Builder, Single-Source TMA Box Derivation & Verified Plan
 // ================================================================================================
 
-/// Resolved physical SMEM slab offsets and total verified byte footprint returned by
-/// [`TiledScheduleBuilder::verify_slab`].
-pub(super) struct ResolvedSmemSlab {
-    offsets: BTreeMap<SmemRegion, u64>,
-    pub(super) total_bytes: u32,
-    pub(super) max_smem_bytes: u32,
+/// TMA descriptor box row counts mechanically derived from a verified [`TiledProgram`]'s typed
+/// SMEM tile views (`view.shape[0]`) and shared by BOTH `build_attention_formal_abi` and PTX codegen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TmaAttentionBoxes {
+    pub(crate) q_rows: Option<u32>,
+    pub(crate) k_rows: Option<u32>,
+    pub(crate) v_rows: Option<u32>,
+    pub(crate) do_rows: Option<u32>,
+    pub(crate) dq_rows: Option<u32>,
 }
 
-impl ResolvedSmemSlab {
-    /// Returns the formally verified byte offset of `region` inside shared memory.
-    pub(super) fn offset(&self, region: SmemRegion) -> u32 {
-        u32::try_from(self.offsets[&region]).expect("verified SMEM slab offset fits u32")
+/// Physical region handles connecting declarative `TiledProgram` views/rings to the `cute/schedule`
+/// attention lowerer so every SMEM offset, TMA box, and TMEM slice comes strictly from ONE plan.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TiledAttentionHandles {
+    pub(crate) q_tma_view: Option<BufferId>,
+    pub(crate) k_tma_view: Option<BufferId>,
+    pub(crate) v_tma_view: Option<BufferId>,
+    pub(crate) do_tma_view: Option<BufferId>,
+    pub(crate) dq_tma_view: Option<BufferId>,
+    pub(crate) k_region: Option<SmemRegion>,
+    pub(crate) k_dq_region: Option<SmemRegion>,
+    pub(crate) v_region: Option<SmemRegion>,
+    pub(crate) q_region: Option<SmemRegion>,
+    pub(crate) do_region: Option<SmemRegion>,
+    pub(crate) q_col_region: Option<SmemRegion>,
+    pub(crate) p_region: Option<SmemRegion>,
+    pub(crate) ds_region: Option<SmemRegion>,
+    pub(crate) ds_dq_region: Option<SmemRegion>,
+    pub(crate) dq_region: Option<SmemRegion>,
+    pub(crate) dq_p1_region: Option<SmemRegion>,
+    pub(crate) o_overlay_region: Option<SmemRegion>,
+}
+
+/// Schedule family lowered by [`lower_tiled_attention_kernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TiledAttentionKind {
+    Blackwell128x128Bwd,
+    BlackwellWsDq {
+        prod_regs: u32,
+        cons_regs: u32,
+        hdr_bytes: u32,
+    },
+    BlackwellPair64qBwd {
+        col_stages: u32,
+    },
+    BlackwellPk64Bwd {
+        pk_stages: u32,
+        pk_sparse_bits: bool,
+    },
+    HopperFa3Bwd {
+        eff_stages: u32,
+    },
+    HopperFa3D256Bwd {
+        adds_dq: bool,
+    },
+    BlackwellFwdOverlay,
+}
+
+/// One verified, authoritative `TiledProgram` + resolved `ScheduleAccessPlan` + derived
+/// `TmaAttentionBoxes` used for planning, ABI derivation, and PTX lowering.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedAttentionProgram {
+    pub(crate) kind: TiledAttentionKind,
+    pub(crate) program: TiledProgram,
+    pub(crate) access_plan: ScheduleAccessPlan,
+    pub(crate) handles: TiledAttentionHandles,
+    pub(crate) tma_boxes: TmaAttentionBoxes,
+    pub(crate) smem_bytes: u32,
+    pub(crate) tmem_columns: u32,
+    pub(crate) threads_per_block: u32,
+    pub(crate) max_smem_bytes: u32,
+}
+
+impl VerifiedAttentionProgram {
+    /// Returns the verified physical SMEM byte offset of `region`.
+    pub(crate) fn offset(&self, region: SmemRegion) -> u32 {
+        u32::try_from(self.access_plan.smem_slab_offsets[&region])
+            .expect("verified SMEM slab offset fits u32")
+    }
+
+    /// Returns the verified physical SMEM byte offset of an optional handle.
+    pub(crate) fn req_offset(&self, region: Option<SmemRegion>) -> u32 {
+        self.offset(region.expect("required SMEM region handle present in TiledProgram"))
     }
 }
 
-/// Concise builder for `TiledProgram` schedules verified through `TiledProgram::prepare_access`
-/// (`PhysicalSmemLayout`, `SmemOverlaySlab`, 2-lap `TmaBulkWait`, `TmemSliceSpec`, `TcgenCommit`).
-pub(super) struct TiledScheduleBuilder {
+/// Concise builder for typed, formally verified `TiledProgram` attention schedules.
+/// Automatically sizes `grid = [cluster_x.max(1), 1, 1]` so cluster launches are always grid-valid.
+pub(crate) struct TiledScheduleBuilder {
     name: String,
     variant: LaunchVariant,
+    grid: [u32; 3],
     block: [u32; 3],
     cluster: [u32; 3],
     cta_group: u8,
@@ -67,18 +149,20 @@ pub(super) struct TiledScheduleBuilder {
 }
 
 impl TiledScheduleBuilder {
-    pub(super) fn new(
+    pub(crate) fn new(
         name: impl Into<String>,
         variant: LaunchVariant,
         threads: u32,
         cluster_x: u32,
         cta_group: u8,
     ) -> Self {
+        let cx = cluster_x.max(1);
         Self {
             name: name.into(),
             variant,
+            grid: [cx, 1, 1],
             block: [threads, 1, 1],
-            cluster: [cluster_x, 1, 1],
+            cluster: [cx, 1, 1],
             cta_group,
             roles: Vec::new(),
             views: Vec::new(),
@@ -90,46 +174,46 @@ impl TiledScheduleBuilder {
         }
     }
 
-    pub(super) fn gmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str], out: bool) -> BufferId {
+    pub(crate) fn gmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str], out: bool) -> BufferId {
         let id = self.views.len() as BufferId;
         self.tile_maps.push(ViewTileMap { view_id: id, global_shape: shape.clone(), mappings: vec![] });
         self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Gmem, out));
         id
     }
 
-    pub(super) fn smem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
+    pub(crate) fn smem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
         let id = self.views.len() as BufferId;
         self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Smem, false));
         id
     }
 
-    pub(super) fn tmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
+    pub(crate) fn tmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
         let id = self.views.len() as BufferId;
         self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Tmem, false));
         id
     }
 
-    pub(super) fn role(&mut self, kind: RoleKind, threads: u32, reg_target: Option<u32>) -> RoleId {
+    pub(crate) fn role(&mut self, kind: RoleKind, threads: u32, reg_target: Option<u32>) -> RoleId {
         let id = self.roles.len() as RoleId;
         self.roles.push(RoleSpec { id, kind, threads, reg_target });
         id
     }
 
-    pub(super) fn roles<const N: usize>(&mut self, specs: [(RoleKind, u32, Option<u32>); N]) -> [RoleId; N] {
+    pub(crate) fn roles<const N: usize>(&mut self, specs: [(RoleKind, u32, Option<u32>); N]) -> [RoleId; N] {
         specs.map(|(k, t, r)| self.role(k, t, r))
     }
 
-    pub(super) fn bar(&mut self, scope: Scope, expected_arrivals: u32, track_tx_bytes: bool) -> BarrierId {
+    pub(crate) fn bar(&mut self, scope: Scope, expected_arrivals: u32, track_tx_bytes: bool) -> BarrierId {
         let id = self.barriers.len() as BarrierId;
         self.barriers.push(BarrierSpec { id, scope, expected_arrivals, track_tx_bytes });
         id
     }
 
-    pub(super) fn bars<const N: usize>(&mut self, specs: [(Scope, u32, bool); N]) -> [BarrierId; N] {
+    pub(crate) fn bars<const N: usize>(&mut self, specs: [(Scope, u32, bool); N]) -> [BarrierId; N] {
         specs.map(|(s, a, tx)| self.bar(s, a, tx))
     }
 
-    pub(super) fn ring(
+    pub(crate) fn ring(
         &mut self,
         stages: u32,
         bytes_per_stage: u64,
@@ -152,55 +236,59 @@ impl TiledScheduleBuilder {
         id
     }
 
-    pub(super) fn init_all_bars(&mut self, role: RoleId) {
+    pub(crate) fn init_all_bars(&mut self, role: RoleId) {
         for b in 0..self.barriers.len() as BarrierId {
             self.ops.push(ScheduleOp::BarrierInit { barrier: b, role });
         }
     }
 
-    pub(super) fn tmem_alloc(&mut self, role: RoleId, columns: u32) {
+    pub(crate) fn tmem_alloc(&mut self, role: RoleId, columns: u32) {
         self.ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns, cta_group: self.cta_group, role });
     }
 
-    pub(super) fn tmem_dealloc(&mut self, role: RoleId, columns: u32) {
+    pub(crate) fn tmem_dealloc(&mut self, role: RoleId, columns: u32) {
         self.ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns, cta_group: self.cta_group, role });
     }
 
-    pub(super) fn loop_start(&mut self, role: RoleId, trip_count_hint: u32) {
+    pub(crate) fn cluster_peer_release(&mut self, role: RoleId) {
+        self.ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role });
+    }
+
+    pub(crate) fn loop_start(&mut self, role: RoleId, trip_count_hint: u32) {
         self.ops.push(ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role });
     }
 
-    pub(super) fn loop_end(&mut self, role: RoleId) {
+    pub(crate) fn loop_end(&mut self, role: RoleId) {
         self.ops.push(ScheduleOp::LoopEnd { role });
     }
 
-    pub(super) fn ring_acquire(&mut self, ring: RingId, for_producer: bool, role: RoleId) {
+    pub(crate) fn ring_acquire(&mut self, ring: RingId, for_producer: bool, role: RoleId) {
         self.ops.push(ScheduleOp::RingAcquire { ring, slot: 0, phase: 0, for_producer, role });
     }
 
-    pub(super) fn ring_release(&mut self, ring: RingId, for_producer: bool, role: RoleId) {
+    pub(crate) fn ring_release(&mut self, ring: RingId, for_producer: bool, role: RoleId) {
         self.ops.push(ScheduleOp::RingRelease { ring, slot: 0, for_producer, role });
     }
 
-    pub(super) fn bar_arrive(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, tx_bytes: u64) {
+    pub(crate) fn bar_arrive(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, tx_bytes: u64) {
         self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes, masked_drain: false });
     }
 
-    pub(super) fn bar_wait(&mut self, barrier: BarrierId, role: RoleId, scope: Scope) {
+    pub(crate) fn bar_wait(&mut self, barrier: BarrierId, role: RoleId, scope: Scope) {
         self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 });
     }
 
-    pub(super) fn tcgen_commit(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, multicast_mask: u16) {
+    pub(crate) fn tcgen_commit(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, multicast_mask: u16) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes: 0, masked_drain: false });
         self.atts.insert(idx, TileOpAttachment::TcgenCommit { cta_group: self.cta_group, multicast_mask });
     }
 
-    pub(super) fn tma_load(&mut self, src: BufferId, dst: BufferId, ring: Option<RingId>, bytes: u64, role: RoleId) {
+    pub(crate) fn tma_load(&mut self, src: BufferId, dst: BufferId, ring: Option<RingId>, bytes: u64, role: RoleId) {
         self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring, slot: 0, bytes, role, multicast_mask: 0 });
     }
 
-    pub(super) fn tma_reduce_deferred(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId) {
+    pub(crate) fn tma_reduce_deferred(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role, multicast_mask: 0 });
         self.atts.insert(
@@ -209,20 +297,20 @@ impl TiledScheduleBuilder {
         );
     }
 
-    pub(super) fn tma_bulk_wait(&mut self, role: RoleId, read_remaining: u8) {
+    pub(crate) fn tma_bulk_wait(&mut self, role: RoleId, read_remaining: u8) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role });
         self.atts.insert(idx, TileOpAttachment::TmaBulkWait { read_remaining });
     }
 
-    pub(super) fn tmem_copy(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId, dst_slice: TmemSlicePlacement) {
+    pub(crate) fn tmem_copy(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId, dst_slice: TmemSlicePlacement) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role, multicast_mask: 0 });
         self.atts.insert(idx, TileOpAttachment::TmemSliceSpec { src: None, dst: Some(dst_slice), product_flags: None });
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn tmem_product(
+    pub(crate) fn tmem_product(
         &mut self,
         lhs: BufferId,
         rhs: BufferId,
@@ -241,15 +329,15 @@ impl TiledScheduleBuilder {
         );
     }
 
-    pub(super) fn generic_store(&mut self, dst: BufferId, role: RoleId) {
+    pub(crate) fn generic_store(&mut self, dst: BufferId, role: RoleId) {
         self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Smem, role });
     }
 
-    pub(super) fn proxy_fence(&mut self, role: RoleId) {
+    pub(crate) fn proxy_fence(&mut self, role: RoleId) {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role });
     }
 
-    pub(super) fn init_hdr_and_kv(
+    pub(crate) fn init_hdr_and_kv(
         &mut self,
         hdr_s: BufferId,
         stats_role: RoleId,
@@ -263,36 +351,42 @@ impl TiledScheduleBuilder {
         self.tma_load(v.0, v.1, None, v.2, load_role);
     }
 
-    pub(super) fn tma_ring_load_pair(
+    pub(crate) fn tma_ring_load_pair(
         &mut self,
         ring: RingId,
         full_bar: BarrierId,
+        scope: Scope,
         role: RoleId,
         q: (BufferId, BufferId, u64),
         do_t: (BufferId, BufferId, u64),
     ) {
         self.ring_acquire(ring, true, role);
-        self.bar_arrive(full_bar, role, Scope::Cta, q.2 + do_t.2);
+        self.bar_arrive(full_bar, role, scope, q.2 + do_t.2);
         self.tma_load(q.0, q.1, Some(ring), q.2, role);
         self.tma_load(do_t.0, do_t.1, Some(ring), do_t.2, role);
         self.ring_release(ring, true, role);
     }
 
-    /// Formally verifies this schedule and its physical SMEM overlay slab through
-    /// `TiledProgram::prepare_access`, returning exact verified byte offsets.
-    pub(super) fn verify_slab(
+    /// Verifies this schedule + physical SMEM overlay slab through `TiledProgram::prepare_access`
+    /// and `validate_tiled_program_with_access_plan`, returning ONE [`VerifiedAttentionProgram`]
+    /// whose resolved offsets and `TmaAttentionBoxes` drive both ABI derivation and PTX emission.
+    pub(crate) fn finish_verified(
         self,
+        kind: TiledAttentionKind,
         slab_name: &str,
         target_sm: TargetSm,
+        tmem_columns: u32,
+        handles: TiledAttentionHandles,
         members: Vec<SmemSlabMember>,
-    ) -> ResolvedSmemSlab {
+    ) -> VerifiedAttentionProgram {
+        let threads_per_block = self.block[0];
         let prog = TiledProgram {
             schedule: KernelSchedule {
                 name: self.name,
                 family: KernelFamily::Attention,
                 variant: self.variant,
                 precision: PrecisionMode::FastDefault,
-                grid: [1, 1, 1],
+                grid: self.grid,
                 block: self.block,
                 cluster: self.cluster,
                 cta_group: self.cta_group,
@@ -314,27 +408,80 @@ impl TiledScheduleBuilder {
         let spec_t = rime_facts::catalog::target_for_sm(target_sm).expect("known NVIDIA TargetSm");
         let caps = TargetCapabilities::from_target_spec(&spec_t);
         let mut active = Cow::Owned(prog);
-        let (_, plan) = TiledProgram::prepare_access(&mut active, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
+        let (_, access_plan) = TiledProgram::prepare_access(&mut active, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
             .expect("attention TiledProgram physical overlay proof must verify");
-        let total_bytes = u32::try_from(plan.physical_smem_bytes.expect("physical layout resolved"))
+        validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
+            .expect("attention TiledProgram tile maps must verify");
+        let program = active.into_owned();
+        let smem_bytes = u32::try_from(access_plan.physical_smem_bytes.expect("physical layout resolved"))
             .expect("verified SMEM total fits u32");
-        ResolvedSmemSlab { offsets: plan.smem_slab_offsets, total_bytes, max_smem_bytes: caps.max_smem_bytes as u32 }
+        let view_rows = |vid: Option<BufferId>| -> Option<u32> {
+            let id = vid?;
+            let v = program.schedule.views.iter().find(|v| v.id == id)?;
+            u32::try_from(*v.shape.first()?).ok()
+        };
+        let tma_boxes = TmaAttentionBoxes {
+            q_rows: view_rows(handles.q_tma_view),
+            k_rows: view_rows(handles.k_tma_view),
+            v_rows: view_rows(handles.v_tma_view),
+            do_rows: view_rows(handles.do_tma_view),
+            dq_rows: view_rows(handles.dq_tma_view),
+        };
+        VerifiedAttentionProgram {
+            kind,
+            program,
+            access_plan,
+            handles,
+            tma_boxes,
+            smem_bytes,
+            tmem_columns,
+            threads_per_block,
+            max_smem_bytes: caps.max_smem_bytes as u32,
+        }
+    }
+}
+
+/// Lowers one formally verified [`VerifiedAttentionProgram`] into its target `PtxKernel`.
+pub(crate) fn lower_tiled_attention_kernel(
+    verified: &VerifiedAttentionProgram,
+    spec: &AttentionCodegenSpec,
+) -> PtxKernel {
+    match verified.kind {
+        TiledAttentionKind::Blackwell128x128Bwd => blackwell_bwd::lower_128x128(verified, spec),
+        TiledAttentionKind::BlackwellWsDq { prod_regs, cons_regs, hdr_bytes } => {
+            blackwell_bwd::lower_ws_dq(verified, spec, prod_regs, cons_regs, hdr_bytes)
+        }
+        TiledAttentionKind::BlackwellPair64qBwd { col_stages } => {
+            blackwell_bwd::lower_pair_64q(verified, spec, col_stages)
+        }
+        TiledAttentionKind::BlackwellPk64Bwd { pk_stages, pk_sparse_bits } => {
+            blackwell_bwd::lower_pk64(verified, spec, pk_stages, pk_sparse_bits)
+        }
+        TiledAttentionKind::HopperFa3Bwd { eff_stages } => {
+            hopper_bwd::lower_fa3_d64_d128(verified, spec, eff_stages)
+        }
+        TiledAttentionKind::HopperFa3D256Bwd { adds_dq } => {
+            hopper_bwd::lower_fa3_d256(verified, spec, adds_dq)
+        }
+        TiledAttentionKind::BlackwellFwdOverlay => {
+            unreachable!("BlackwellFwdOverlay is lowered inline via emit_blackwell_fwd_p64_f32x2 + Q-overlay epilogue")
+        }
     }
 }
 
 // ================================================================================================
-// 2. Unified `cute::sync`-Backed Barrier & Cluster Arrival Emitters
+// 2. Unified `cute::{sync, mma, copy}` Attention Lowering Primitives
 // ================================================================================================
 
 /// Emits a table of CTA mbarrier initializations `[@pred] mbarrier.init.shared::cta.b64 [smem + off], cnt;`.
-pub(super) fn emit_mbar_init_table(body: &mut Vec<String>, pred: &str, smem_reg: &str, entries: &[(u32, u32)]) {
+pub(crate) fn emit_mbar_init_table(body: &mut Vec<String>, pred: &str, smem_reg: &str, entries: &[(u32, u32)]) {
     for &(off, cnt) in entries {
         cute::emit_mbar_init(body, &format!("{smem_reg} + {off}"), &cnt.to_string(), Some(pred));
     }
 }
 
-/// Emits a parity spin-wait loop on `bar_reg` at `scope` (`Scope::Cta` or `Scope::Cluster`).
-pub(super) fn emit_mbar_wait(
+/// Emits a spinning `mbarrier.try_wait.parity.acquire.{cta,cluster}` loop via `cute::sync`.
+pub(crate) fn emit_mbar_wait(
     body: &mut Vec<String>,
     label: &str,
     wait_pred: &str,
@@ -343,12 +490,12 @@ pub(super) fn emit_mbar_wait(
     scope: Scope,
 ) {
     cute::emit_mbar_try_wait_spin(body, label, wait_pred, bar_reg, parity, scope)
-        .expect("CTA/Cluster mbarrier scope");
+        .expect("CTA/Cluster mbarrier wait");
 }
 
-/// Computes `bar_reg = smem_reg + off` and emits a parity spin-wait loop at `scope`.
+/// Computes `bar_reg = smem_reg + off` and emits a spinning `mbarrier.try_wait.parity` loop.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_mbar_wait_off(
+pub(crate) fn emit_mbar_wait_off(
     body: &mut Vec<String>,
     label: &str,
     wait_pred: &str,
@@ -363,7 +510,7 @@ pub(super) fn emit_mbar_wait_off(
 }
 
 /// Converges a warp and arrives once on CTA mbarrier `smem_reg + off` from lane 0 (`pred_l0`).
-pub(super) fn emit_mbar_arrive_warp(body: &mut Vec<String>, pred_l0: &str, smem_reg: &str, off: u32) {
+pub(crate) fn emit_mbar_arrive_warp(body: &mut Vec<String>, pred_l0: &str, smem_reg: &str, off: u32) {
     cute::emit_warp_sync(body, u32::MAX);
     cute::emit_mbar_arrive(body, &format!("{smem_reg} + {off}"), Scope::Cta, None, Some(pred_l0))
         .expect("CTA mbarrier arrive");
@@ -371,7 +518,7 @@ pub(super) fn emit_mbar_arrive_warp(body: &mut Vec<String>, pred_l0: &str, smem_
 
 /// Emits PTX 8.6+ directional restricted `async::generic` release + `.relaxed.cluster` arrival onto
 /// cluster rank 0's peer mbarrier (eliminates `MEMBAR.ALL.GPU` on Blackwell 2-CTA pairs).
-pub(super) fn emit_mbar_arrive_cluster_restricted(body: &mut Vec<String>, bar_reg: &str, peer_u64_reg: &str) {
+pub(crate) fn emit_mbar_arrive_cluster_restricted(body: &mut Vec<String>, bar_reg: &str, peer_u64_reg: &str) {
     body.extend([
         "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;".into(),
         format!("cvt.u64.u32 {peer_u64_reg}, {bar_reg};"),
@@ -380,13 +527,9 @@ pub(super) fn emit_mbar_arrive_cluster_restricted(body: &mut Vec<String>, bar_re
     ]);
 }
 
-// ================================================================================================
-// 3. Unified `rime-cute` Blackwell `tcgen05` Product & B128 SMEM I/O Emitters
-// ================================================================================================
-
 /// Returns `(k_major_desc_hi, mn_major_desc_hi)` formatted hex descriptor templates for BF16 `B128`
 /// `tcgen05.mma` operands with MN-major `K`-extent `mn_k`.
-pub(super) fn tcgen05_b128_desc_pair(mn_k: u32) -> (String, String) {
+pub(crate) fn tcgen05_b128_desc_pair(mn_k: u32) -> (String, String) {
     let (km_lbo, km_sbo) = crate::codegen::ir::swizzle_lbo_sbo(SwizzleMode::B128);
     let (mn_lbo, mn_sbo) = crate::codegen::ir::swizzle_mn_major_lbo_sbo(SwizzleMode::B128, mn_k);
     (
@@ -396,7 +539,7 @@ pub(super) fn tcgen05_b128_desc_pair(mn_k: u32) -> (String, String) {
 }
 
 /// Builds a 1-CTA BF16 `128 × n_cols × 16` `tcgen05` `(TiledMma, idesc)` pair.
-pub(super) fn tcgen05_bf16_1cta_spec(n_cols: u32, a_mn: bool, b_mn: bool) -> (cute::TiledMma, u32) {
+pub(crate) fn tcgen05_bf16_1cta_spec(n_cols: u32, a_mn: bool, b_mn: bool) -> (cute::TiledMma, u32) {
     let atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, n_cols, 16, false);
     let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid 1-CTA tcgen05 TiledMma");
     let idesc = cute::tcgen05_idesc(atom, MmaDType::Bf16, a_mn, b_mn, None);
@@ -405,7 +548,7 @@ pub(super) fn tcgen05_bf16_1cta_spec(n_cols: u32, a_mn: bool, b_mn: bool) -> (cu
 
 /// Emits 8× B128-swizzled `v4.{f32,b32}` loads or stores for one 128-byte SMEM row (`32` 32-bit regs).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_b128_smem_v4_row_io(
+pub(crate) fn emit_b128_smem_v4_row_io(
     body: &mut Vec<String>,
     base_reg: &str,
     swz_reg: &str,
@@ -440,124 +583,9 @@ pub(super) fn emit_b128_smem_v4_row_io(
     }
 }
 
-/// Formally verifies Blackwell forward `Q`-SMEM coalesced `O+gate` epilogue overlay via
-/// `TiledProgram::prepare_access` (`SmemOverlaySlab` proving `Q` SMEM is retired by `o_full`
-/// `TcgenCommit` before the 2-half FP32 `O` epilogue overwrites `q_off`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn verify_blackwell_fwd_q_o_overlay(
-    target_sm: TargetSm,
-    head_cols: u32,
-    value_dim: u32,
-    block_kv: u32,
-    hdr_bytes: u32,
-    q_bytes: u32,
-    k_bytes: u32,
-    v_bytes: u32,
-    k_stages: u32,
-    v_stages: u32,
-    tmem_columns: u32,
-) {
-    let (d, dv, bkv) = (u64::from(head_cols), u64::from(value_dim), u64::from(block_kv));
-    let o_half_bytes = 128 * (dv / 2) * 4;
-    debug_assert!(o_half_bytes <= u64::from(q_bytes));
-    let mut b = TiledScheduleBuilder::new(format!("fwd_qo_overlay_d{head_cols}_dv{value_dim}"), LaunchVariant::Main, 192, 1, 1);
-    let (q_g, k_g, v_g) = (
-        b.gmem(ScalarDType::Bf16, vec![128, d], &["q", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![bkv, d], &["k", "d"], false),
-        b.gmem(ScalarDType::Bf16, vec![bkv, dv], &["k", "dv"], false),
-    );
-    let o_g = b.gmem(ScalarDType::F32, vec![128, dv / 2], &["q", "dv"], true);
-    let hdr_s = b.smem(ScalarDType::U32, vec![u64::from(hdr_bytes) / 4], &["hdr"]);
-    let (q_s, k_s, v_s) = (
-        b.smem(ScalarDType::Bf16, vec![128, d], &["q", "d"]),
-        b.smem(ScalarDType::Bf16, vec![bkv, d], &["k", "d"]),
-        b.smem(ScalarDType::Bf16, vec![bkv, dv], &["k", "dv"]),
-    );
-    let o_s = b.smem(ScalarDType::F32, vec![128, dv / 2], &["q", "dv"]);
-    let (t_s, t_p, t_o) = (
-        b.tmem(ScalarDType::F32, vec![128, bkv], &["q", "k"]),
-        b.tmem(ScalarDType::Bf16, vec![128, bkv], &["q", "k"]),
-        b.tmem(ScalarDType::F32, vec![128, dv], &["q", "dv"]),
-    );
-    let [r_sm, r_ld, r_mma] = b.roles([
-        (RoleKind::Consumer, 128, None),
-        (RoleKind::Producer, 32, None),
-        (RoleKind::Consumer, 32, None),
-    ]);
-    let [b_q, b_kf, b_ke, b_vf, b_ve, b_sf, b_pf, b_of] = b.bars([
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, true),
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, true),
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, false),
-        (Scope::Cta, 1, false),
-    ]);
-    let r_k = b.ring(k_stages, u64::from(k_bytes), b_kf, b_ke, r_ld, r_mma);
-    let r_v = b.ring(v_stages, u64::from(v_bytes), b_vf, b_ve, r_ld, r_mma);
-    let contig = |base, cols| TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: rime_schedule::physical_layout::TmemColumnLayout::Contiguous };
-
-    b.init_all_bars(r_sm);
-    b.tmem_alloc(r_sm, tmem_columns);
-    b.generic_store(hdr_s, r_sm);
-    b.proxy_fence(r_sm);
-    b.tma_load(q_g, q_s, None, u64::from(q_bytes), r_ld);
-    b.bar_arrive(b_q, r_ld, Scope::Cta, 0);
-    b.bar_wait(b_q, r_mma, Scope::Cta);
-    b.loop_start(r_sm, 2);
-    b.ring_acquire(r_k, true, r_ld);
-    b.bar_arrive(b_kf, r_ld, Scope::Cta, u64::from(k_bytes));
-    b.tma_load(k_g, k_s, Some(r_k), u64::from(k_bytes), r_ld);
-    b.ring_release(r_k, true, r_ld);
-    b.ring_acquire(r_v, true, r_ld);
-    b.bar_arrive(b_vf, r_ld, Scope::Cta, u64::from(v_bytes));
-    b.tma_load(v_g, v_s, Some(r_v), u64::from(v_bytes), r_ld);
-    b.ring_release(r_v, true, r_ld);
-    b.bar_wait(b_kf, r_mma, Scope::Cta);
-    b.ring_acquire(r_k, false, r_mma);
-    b.tmem_product(q_s, k_s, t_s, (128, block_kv, head_cols), r_mma, None, contig(0, block_kv), (false, true, false, true));
-    b.ring_release(r_k, false, r_mma);
-    b.tcgen_commit(b_ke, r_mma, Scope::Cta, 0);
-    b.tcgen_commit(b_sf, r_mma, Scope::Cta, 0);
-    b.bar_wait(b_sf, r_sm, Scope::Cta);
-    b.bar_arrive(b_pf, r_sm, Scope::Cta, 0);
-    b.bar_wait(b_pf, r_mma, Scope::Cta);
-    b.bar_wait(b_vf, r_mma, Scope::Cta);
-    b.ring_acquire(r_v, false, r_mma);
-    b.tmem_product(t_p, v_s, t_o, (128, value_dim, block_kv), r_mma, Some(contig(0, block_kv / 2)), contig(block_kv, value_dim), (false, false, false, true));
-    b.ring_release(r_v, false, r_mma);
-    b.tcgen_commit(b_ve, r_mma, Scope::Cta, 0);
-    b.tcgen_commit(b_of, r_mma, Scope::Cta, 0);
-    b.bar_wait(b_of, r_sm, Scope::Cta);
-    b.bar_wait(b_ke, r_ld, Scope::Cta);
-    b.bar_wait(b_ve, r_ld, Scope::Cta);
-    b.loop_end(r_sm);
-    // Epilogue: `b_of` already retired final `QK` (via `b_sf -> b_pf -> b_of`), so `o_s` safely overlays `q_s`.
-    b.generic_store(o_s, r_sm);
-    b.proxy_fence(r_sm);
-    b.tma_load(o_s, o_g, None, o_half_bytes, r_sm);
-    b.tmem_dealloc(r_sm, tmem_columns);
-
-    let q_off = u64::from(hdr_bytes);
-    let k_off = q_off + u64::from(q_bytes);
-    let v_off = k_off + u64::from(k_stages) * u64::from(k_bytes);
-    let _ = b.verify_slab(
-        "fwd_q_o_overlay",
-        target_sm,
-        vec![
-            SmemSlabMember { region: SmemRegion::View(hdr_s), byte_offset: 0, extent: u64::from(hdr_bytes) },
-            SmemSlabMember { region: SmemRegion::View(q_s), byte_offset: q_off, extent: u64::from(q_bytes) },
-            SmemSlabMember { region: SmemRegion::View(o_s), byte_offset: q_off, extent: o_half_bytes },
-            SmemSlabMember { region: SmemRegion::Ring(r_k), byte_offset: k_off, extent: u64::from(k_stages) * u64::from(k_bytes) },
-            SmemSlabMember { region: SmemRegion::Ring(r_v), byte_offset: v_off, extent: u64::from(v_stages) * u64::from(v_bytes) },
-        ],
-    );
-}
-
 /// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
 /// wide `STTM.x32` (`%r_p0..31`) for 64 BF16/F16 probabilities starting at score column `col_base`.
-pub(super) fn emit_blackwell_fwd_p64_f32x2(
+pub(crate) fn emit_blackwell_fwd_p64_f32x2(
     body: &mut Vec<String>,
     dtype: MmaDType,
     fused_scale: bool,
@@ -597,7 +625,7 @@ pub(super) fn emit_blackwell_fwd_p64_f32x2(
 }
 
 /// Emits packed `mul.rn.f32x2` TMEM `O` scaling for `step` (16 or 32) registers in `bank[base..]`.
-pub(super) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u32, step: u32, scale2_reg: &str) {
+pub(crate) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u32, step: u32, scale2_reg: &str) {
     debug_assert!(step.is_multiple_of(2));
     for p in 0..(step / 2) {
         let c = base + p * 2;
@@ -609,10 +637,9 @@ pub(super) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u3
     }
 }
 
-/// Emits one SS (`SMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`,
-/// optionally followed by a `tcgen05.commit` onto `smem_reg + commit_bar_off`.
+/// Emits one SS (`SMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_tcgen05_ss_kloop(
+pub(crate) fn emit_tcgen05_ss_kloop(
     body: &mut Vec<String>,
     tiled: cute::TiledMma,
     kind: cute::Tcgen05Kind,
@@ -628,8 +655,8 @@ pub(super) fn emit_tcgen05_ss_kloop(
     let (mut prev_a, mut prev_b) = (None, None);
     for (s, (&a_off, &b_off)) in a_offs.iter().zip(b_offs).enumerate() {
         let acc = if s == 0 { acc0 } else { "%p_acc_one" };
-        emit_smem_desc_step(body, ("%rd_desc_a", a_desc_hi), (a_reg, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
-        emit_smem_desc_step(body, ("%rd_desc_b", b_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+        attn::emit_smem_desc_step(body, ("%rd_desc_a", a_desc_hi), (a_reg, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
+        attn::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_a = Some(a_off);
         prev_b = Some(b_off);
         cute::emit_tcgen05_mma(
@@ -658,10 +685,9 @@ pub(super) fn emit_tcgen05_ss_kloop(
     }
 }
 
-/// Emits one TS (`TMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`,
-/// supporting both contiguous and `TmemColumnLayout::GappedHalfK` A-operand column sequences.
+/// Emits one TS (`TMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_tcgen05_ts_kloop(
+pub(crate) fn emit_tcgen05_ts_kloop(
     body: &mut Vec<String>,
     tiled: cute::TiledMma,
     kind: cute::Tcgen05Kind,
@@ -677,7 +703,7 @@ pub(super) fn emit_tcgen05_ts_kloop(
     for (s, (&col, &b_off)) in a_cols.iter().zip(b_offs).enumerate() {
         let acc = if s == 0 { acc0 } else { "%p_acc_one" };
         body.push(format!("add.u32 %r_mma_a, {a_tmem_base}, {col};"));
-        emit_smem_desc_step(body, ("%rd_desc_b", b_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+        attn::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_b = Some(b_off);
         cute::emit_tcgen05_mma(
             body,
@@ -697,13 +723,8 @@ pub(super) fn emit_tcgen05_ts_kloop(
     }
 }
 
-// ================================================================================================
-// 4. Unified Hopper `stmatrix.m8n8.x4` & Zero-Bank-Conflict B128 `dQ` Staging Emitters
-// ================================================================================================
-
-/// Returns whether [`emit_hopper_stmatrix_two_row_tile`] applies to a Hopper TMA-swizzled 16-bit
-/// fragment store (`part` columns owned by each column group of a `[rows, tile_kv]` tile).
-pub(super) fn can_hopper_stmatrix_two_row(
+/// Returns whether [`emit_hopper_stmatrix_two_row_tile`] applies to a Hopper TMA-swizzled 16-bit store.
+pub(crate) fn can_hopper_stmatrix_two_row(
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_kv: u32,
@@ -716,11 +737,9 @@ pub(super) fn can_hopper_stmatrix_two_row(
     atom >= 32 && ((part * 2).is_multiple_of(atom) || (part * 2) < atom)
 }
 
-/// Packs WGMMA Table-139 FP32 fragments (`val_prefix{0..part/2}`) into BF16/F16 and stores them
-/// into TMA-swizzled SMEM via `cute::emit_stmatrix(m8n8.x4)` (4× fewer STS/MIO instructions than
-/// scalar `st.shared.b32`, zero bank conflicts).
+/// Packs WGMMA Table-139 FP32 fragments into BF16/F16 and stores into TMA-swizzled SMEM via `stmatrix.m8n8.x4`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_hopper_stmatrix_two_row_tile(
+pub(crate) fn emit_hopper_stmatrix_two_row_tile(
     body: &mut Vec<String>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
@@ -734,7 +753,6 @@ pub(super) fn emit_hopper_stmatrix_two_row_tile(
     let atom = tma_atom_bytes(dtype, swizzle, tile_kv);
     let part_bytes = part * 2;
     let wcol_in_atom = grid_cols > 1 && part_bytes < atom;
-    // `stm_row = (local_q - group) + (lane & 15)` recovers exact 16-row warp base across single/split WGs.
     body.extend([
         "sub.u32 %r_fs_atom, %r_local_q, %r_group;".into(),
         "and.b32 %r_swz, %r_lane, 15;".into(),
@@ -791,12 +809,8 @@ pub(super) fn emit_hopper_stmatrix_two_row_tile(
 
 /// Bank-conflict-free B128-swizzled Hopper WGMMA FP32 `dQ` staging into SMEM (`col0` & `len`
 /// multiples of 32 floats = one 128-byte TMA box).
-///
-/// Pairing 8-column groups `(g0, g2)` and `(g1, g3)` (`in_line` XOR `64 B`) via `%p_dq_odd`
-/// (`(%r_local_q & 1) != 0`) maps every 16-lane half-warp across all 32 SMEM banks (`0..31`)
-/// with zero 2-way bank conflicts on both `ld.shared.v2.f32` and `st.shared.v2.f32`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_hopper_b128_dq_stage_slice(
+pub(crate) fn emit_hopper_b128_dq_stage_slice(
     body: &mut Vec<String>,
     bank: &str,
     dq_stage_base: &str,
@@ -882,16 +896,11 @@ pub(super) fn emit_hopper_b128_dq_stage_slice(
     }
 }
 
-/// Bank-conflict-free 2-half dead-`Q`-SMEM coalesced `O` epilogue for Hopper WGMMA forward
-/// (`D ∈ {64, 128, 256}`, `packed_heads == 1`, zero extra SMEM):
-/// stages each warp's `16 × (D/2)` FP32 half via `(g0, g2)`/`(g1, g3)` `xor 64` `selp.f32`
-/// (0 bank conflicts on both `st.shared.v2.f32` and `ld.shared.v4.f32`) and flushes with 100%
-/// cache-line-coalesced 16-byte `st.global.v4.{f32,b32}` (4× fewer L2 sectors than scattered
-/// Table-139 `st.global.v2.f32`).
+/// Bank-conflict-free 2-half dead-`Q`-SMEM coalesced `O` epilogue for Hopper WGMMA forward.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
+pub(crate) fn emit_hopper_fwd_coalesced_o_epilogue(
     body: &mut Vec<String>,
-    spec: &super::AttentionCodegenSpec,
+    spec: &AttentionCodegenSpec,
     q_off: u32,
     consumer_wgs: u32,
     o_groups: u32,
@@ -905,17 +914,16 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
     let out_elem: u32 = if narrow { 2 } else { 4 };
     let cvt_op = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
 
-    // 1. Finalize reciprocals & store LSE (identical to `emit_two_row_o_epilogue_regs`).
-    let row0 = super::surface::query_row(spec, "0");
-    let row1 = super::surface::query_row(spec, "1");
+    let row0 = attn::surface::query_row(spec, "0");
+    let row1 = attn::surface::query_row(spec, "1");
     for (l, inv_l) in [("%f_l0", "%f_inv_l0"), ("%f_l1", "%f_inv_l1")] {
         body.extend([
             format!("setp.eq.f32 %p_zero_l, {l}, 0f00000000;"),
             format!("selp.f32 %f_l_safe, 0f3f800000, {l}, %p_zero_l;"),
         ]);
-        super::surface::emit_reciprocal(body, spec, inv_l, "%f_l_safe");
+        attn::surface::emit_reciprocal(body, spec, inv_l, "%f_l_safe");
     }
-    if super::fused_softmax_scale(spec) {
+    if attn::fused_softmax_scale(spec) {
         for m in ["%f_m0", "%f_m1"] {
             body.extend([
                 format!("setp.ne.f32 %p_zero_l, {m}, 0fFF800000;"),
@@ -924,10 +932,9 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
         }
     }
     body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
-    super::emit_lse_store_regs(body, spec, &row0, "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
-    super::emit_lse_store_regs(body, spec, &row1, "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
+    attn::emit_lse_store_regs(body, spec, &row0, "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
+    attn::emit_lse_store_regs(body, spec, &row1, "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
 
-    // 2. Scale all `%f_o*` in registers before staging, then sync all consumer WGs so `Q` SMEM is 100% dead.
     for g in 0..o_groups {
         let b = g * 4;
         body.extend([
@@ -941,13 +948,11 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
         format!("barrier.sync 1, {};", 128 * consumer_wgs),
         "ld.param.u64 %rd_out, [ptr_o];".into(),
         "cvta.to.global.u64 %rd_out, %rd_out;".into(),
-        // `warp_in_consumers = (%r_tid - 128) >> 5` (`0 .. 4*consumer_wgs - 1`).
         "sub.u32 %r_step_a, %r_tid, 128;".into(),
         "shr.u32 %r_step_a, %r_step_a, 5;".into(),
         format!("mad.lo.u32 %r_k_addr, %r_step_a, {warp_bytes}, %r_smem32;"),
         format!("add.u32 %r_k_addr, %r_k_addr, {q_off};"),
         "mad.lo.u32 %r_v_addr, %r_step_a, 16, %r_q_row_base;".into(),
-        // Conflict-free B128 `st.shared.v2.f32` offsets for rows `0..7` and `+8` (`16` rows × `128 B`/box).
         "shl.b32 %r_step_b, %r_group, 7;".into(),
         "add.u32 %r_col_base, %r_k_addr, %r_step_b;".into(),
         "shl.b32 %r_dq_y, %r_group, 4;".into(),
@@ -960,13 +965,12 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
         "xor.b32 %r_dq_y1, %r_dq_y, 64;".into(),
     ]);
 
-    // 3. Two halves (`[0..D/2)` and `[D/2..D)`), each fitting inside this warp's `Q` SMEM slice (`warp_bytes`).
     let lanes_per_row = if narrow { half_cols / 8 } else { half_cols / 4 };
     let rows_per_iter = 32 / lanes_per_row;
     let lpr_shift = lanes_per_row.trailing_zeros();
     let lpr_mask = lanes_per_row - 1;
     let elems_per_lane = if narrow { 8u32 } else { 4u32 };
-    let row_tmpl = super::surface::QueryRow {
+    let row_tmpl = attn::surface::QueryRow {
         tok: "%r_q_tok".into(),
         pos: "%r_q_tok".into(),
         bh: "%r_bid_bh".into(),
@@ -979,7 +983,6 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
         }
         let col_start = half * half_cols;
         let g_start = half * half_groups;
-        // Stage this warp's 16 × `half_cols` FP32 slice into `boxes` × `16 × 128 B` B128 boxes (0 conflicts).
         for box_i in 0..boxes {
             let boxed = box_i * 2048;
             let g_box = g_start + box_i * 4;
@@ -1010,32 +1013,17 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
         }
         cute::emit_warp_sync(body, u32::MAX);
 
-        // Warp-coalesced 16B `ld.shared.v4.f32` -> `st.global.v4.{f32,b32}` flush (0 bank conflicts!).
         body.extend([
             format!("and.b32 %r_col_cur, %r_lane, {lpr_mask};"),
             format!("shr.u32 %r_row_cur, %r_lane, {lpr_shift};"),
         ]);
-        if narrow {
-            // `narrow`: each lane handles 8 consecutive elements (2 × `v4.f32` -> 4 × `cvt.x2` -> 1 × `st.global.v4.b32`).
-            body.extend([
-                "shl.b32 %r_step_b, %r_col_cur, 5;".into(), // byte offset in half (`col_cur * 32 B` in F32)
-                "shr.u32 %r_step_a, %r_step_b, 7;".into(),  // box_i
-                "and.b32 %r_step_b, %r_step_b, 127;".into(), // in_box byte (`0, 32, 64, 96`)
-                "shl.b32 %r_step_a, %r_step_a, 11;".into(), // box_i * 2048
-                "add.u32 %r_step_a, %r_k_addr, %r_step_a;".into(),
-            ]);
-        } else {
-            // `F32`: each lane handles 4 consecutive floats (`col_cur * 16 B` in F32).
-            body.extend([
-                "shl.b32 %r_step_b, %r_col_cur, 4;".into(),
-                "shr.u32 %r_step_a, %r_step_b, 7;".into(),
-                "and.b32 %r_step_b, %r_step_b, 127;".into(),
-                "shl.b32 %r_step_a, %r_step_a, 11;".into(),
-                "add.u32 %r_step_a, %r_k_addr, %r_step_a;".into(),
-            ]);
-        }
-        // Global column byte offset for this lane: `(col_start + col_cur * elems_per_lane) * out_elem`.
+        let col_shift = if narrow { 5 } else { 4 };
         body.extend([
+            format!("shl.b32 %r_step_b, %r_col_cur, {col_shift};"),
+            "shr.u32 %r_step_a, %r_step_b, 7;".into(),
+            "and.b32 %r_step_b, %r_step_b, 127;".into(),
+            "shl.b32 %r_step_a, %r_step_a, 11;".into(),
+            "add.u32 %r_step_a, %r_k_addr, %r_step_a;".into(),
             format!("mul.lo.u32 %r_col_cur, %r_col_cur, {elems_per_lane};"),
             format!("add.u32 %r_col_cur, %r_col_cur, {col_start};"),
             format!("mul.wide.u32 %rd_off, %r_col_cur, {out_elem};"),
@@ -1060,7 +1048,6 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
             if narrow {
                 body.extend([
                     "ld.shared.v4.f32 {%f_s0, %f_s1, %f_s2, %f_s3}, [%r_q_r0];".into(),
-                    // `q_off`, `warp_bytes`, and `2048`-byte boxes are all 128B-aligned, so `^ 16` steps to `col + 4`.
                     "xor.b32 %r_q_r0, %r_q_r0, 16;".into(),
                     "ld.shared.v4.f32 {%f_s4, %f_s5, %f_s6, %f_s7}, [%r_q_r0];".into(),
                     format!("{cvt_op} %r_p0, %f_s1, %f_s0;"),
@@ -1073,7 +1060,7 @@ pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
             }
             let skip_lbl = format!("{lbl_prefix}_HO_SK_{half}_{iter}");
             body.push(format!("@!%p_in_q bra {skip_lbl};"));
-            super::emit_output_row_address(body, spec, &row_tmpl, "%rd_bh_off", "%rd_out");
+            attn::emit_output_row_address(body, spec, &row_tmpl, "%rd_bh_off", "%rd_out");
             body.push("add.u64 %rd_bh_off, %rd_bh_off, %rd_off;".into());
             if narrow {
                 body.push("st.global.v4.b32 [%rd_bh_off], {%r_p0, %r_p1, %r_p2, %r_p3};".into());
