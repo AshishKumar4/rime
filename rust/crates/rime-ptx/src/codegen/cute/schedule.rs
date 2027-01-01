@@ -1922,7 +1922,9 @@ pub fn lower_tiled_schedule(
         if matches!(att, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)) {
             let is_tmem_drain = matches!(
                 schedule.ops.get(op_idx),
-                Some(ScheduleOp::AsyncCopy { src, .. }) if view_by_id[src].space == MemorySpace::Tmem
+                Some(ScheduleOp::AsyncCopy { src, .. })
+                    if view_by_id[src].space == MemorySpace::Tmem
+                        || products.is_fused_tcgen_direct_copy(op_idx)
             );
             if !is_tmem_drain {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -5400,10 +5402,13 @@ pub fn lower_tiled_schedule(
                                 regs,
                             )
                         };
+                        let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
                         prod.emit_fused_drain(
                             &mut body,
                             fl.product_op,
                             prod_ctx,
+                            is_rbs,
+                            rbs_shared_stage_off,
                             emit_fused_store,
                             v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                         )?;
@@ -9955,7 +9960,9 @@ mod tests {
                     *multicast_mask = 3;
                 }
             }
-            // Reject non-divisible `GridDiv(X, 3)` on `grid=[6,1,1], cluster=[2,1,1]` and non-identity `GridRemap`.
+            // Reject non-divisible `GridDiv(X, 3)` on `grid=[6,1,1], cluster=[2,1,1]` and a real
+            // varying-Y remap (`grid=[6,2,1], cluster=[2,1,1], SwizzleGroup(3)`), while accepting
+            // no-op `SwizzleGroup(2)` when `gy == 1` (`tile_graph.rs:81`).
             {
                 let mut bad_div = mprog.clone();
                 bad_div.schedule.grid = [6, 1, 1];
@@ -9970,12 +9977,33 @@ mod tests {
                     NvidiaPtxLowerer.lower_tiled(&bad_div, &TargetSm::Sm103a),
                     Err(ScheduleLowerError::UnsupportedFeature(_))
                 ));
+                let mut noop_remap = mprog.clone();
+                noop_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                assert!(NvidiaPtxLowerer.lower_tiled(&noop_remap, &TargetSm::Sm103a).is_ok());
+                let mut large_ok = mprog.clone();
+                large_ok.schedule.grid = [1024, 16, 1];
+                large_ok.tile_maps[0].global_shape = vec![1024 * 128, mc_k as u64];
+                large_ok.tile_maps[1].global_shape = vec![mc_k as u64, 16 * 64];
+                large_ok.tile_maps[2].global_shape = vec![1024 * 128, 16 * 64];
+                large_ok.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                assert!(NvidiaPtxLowerer.lower_tiled(&large_ok, &TargetSm::Sm103a).is_ok());
                 let mut bad_remap = mprog.clone();
-                bad_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                bad_remap.schedule.grid = [6, 2, 1];
+                bad_remap.tile_maps[0].global_shape = vec![6 * 128, mc_k as u64];
+                bad_remap.tile_maps[1].global_shape = vec![mc_k as u64, 2 * 64];
+                bad_remap.tile_maps[2].global_shape = vec![6 * 128, 2 * 64];
+                bad_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 3 };
                 assert!(matches!(
                     NvidiaPtxLowerer.lower_tiled(&bad_remap, &TargetSm::Sm103a),
                     Err(ScheduleLowerError::UnsupportedFeature(_))
                 ));
+                // Valid quotient alignment under SwizzleGroup(3): `x / 3` is constant per X-pair.
+                let mut swz_div_ok = bad_remap.clone();
+                swz_div_ok.tile_maps[1].mappings = vec![
+                    rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 64 },
+                    rime_schedule::tile_graph::TileDimMap { axis: 1, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 3 }, step: 64 },
+                ];
+                assert!(NvidiaPtxLowerer.lower_tiled(&swz_div_ok, &TargetSm::Sm103a).is_ok());
             }
             let mlow = NvidiaPtxLowerer.lower_tiled(&mprog, &TargetSm::Sm103a).unwrap();
             let maud = audit_protocol(&mlow.kernel, &mlow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -9998,10 +10026,10 @@ mod tests {
             }
         }
 
-        // 1d. Pipelined 2-role M128 A+B ring (no `setmaxnreg`) with `GenericStore(state)` -> deferred
+        // 1d. Pipelined 2-role warp-specialized M128 A+B ring with `GenericStore(state)` -> deferred
         //     `Product(partial)` -> `ScanStep(state, partial -> out)` -> `RingRelease -> BarrierArrive(empty)`
-        //     -> `LoopEnd` (verifies `pending_tcgen_wait` flushes right at loop exit BEFORE `emit_fused_drain`
-        //     reads TMEM).
+        //     -> `LoopEnd` -> `ReleaseBeforeStore` direct drain (verifies `pending_tcgen_wait` flushes right
+        //     at loop exit BEFORE `emit_fused_drain` reads TMEM and clears all overlap rules).
         {
             let (fm, fn_, fk) = (128u64, 64u64, 192u64);
             let (ab, bb, cb) = (fm * 64 * 2, 64 * fn_ * 2, fm * fn_ * 4);
@@ -10020,7 +10048,7 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 1 },
                 ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 1 },
-                ScheduleOp::LoopStart { trip_count_hint: 3, role: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 3, role: 1 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
@@ -10033,7 +10061,7 @@ mod tests {
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::LoopEnd { role: 1 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: cb, role: 1, multicast_mask: 0 },
             ];
             let fsched = KernelSchedule {
@@ -10046,8 +10074,8 @@ mod tests {
                 cluster: [1, 1, 1],
                 cta_group: 1,
                 roles: vec![
-                    rime_schedule::ir::RoleSpec { id: 0, kind: rime_schedule::ir::RoleKind::Producer, threads: 128, reg_target: None },
-                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: None },
+                    rime_schedule::ir::RoleSpec { id: 0, kind: rime_schedule::ir::RoleKind::Producer, threads: 128, reg_target: Some(40) },
+                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: Some(256) },
                 ],
                 views: fviews,
                 barriers: vec![
@@ -10068,6 +10096,7 @@ mod tests {
             fatts.insert(7, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
             fatts.insert(8, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
             fatts.insert(12, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true });
+            fatts.insert(18, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
             let fprog = TiledProgram {
                 schedule: fsched,
                 grid_remap: GridRemap::Identity,
@@ -10079,7 +10108,9 @@ mod tests {
                 op_attachments: fatts,
             };
             let flow = NvidiaPtxLowerer.lower_tiled(&fprog, &TargetSm::Sm103a).unwrap();
-            audit_protocol(&flow.kernel, &flow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(flow.smem_bytes < 60_000, "fused K-loop must elide state/partial/output SMEM (got {} B)", flow.smem_bytes);
+            let faud = audit_protocol(&flow.kernel, &flow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(faud.defects.is_empty(), "fused deferred tcgen drain overlap defects: {:?}", faud.defects);
             let fa: Vec<f32> = (0..(fm * fk) as usize).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let fb: Vec<f32> = (0..(fk * fn_) as usize).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let fta = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: fm as u32, cols: fk as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
