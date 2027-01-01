@@ -143,10 +143,45 @@ fn effective_operand_bytes(graph: &Graph, index: &GraphIndex, mut val: ValueId) 
     best
 }
 
-/// Estimated standalone runtime (launch + DRAM reads/writes) of one raw non-view op in `graph`
-/// on the exact same CM02 GBDT-calibrated `"rows"` clock (`raw_pointwise_seconds`) used by Stage 4
-/// planners (`row_plan_seconds`). Returns `None` if calibration is unavailable so components never
-/// silently mix analytic DRAM estimates with GBDT-calibrated quotes.
+fn pointwise_op_work(op: &crate::ir::Op, elems: f64) -> (f64, f64, f64) {
+    use crate::ir::{BinaryOp, Op, UnaryOp};
+    match op {
+        Op::Unary(UnaryOp::Sigmoid | UnaryOp::Silu) => (3.0 * elems, elems, 0.0),
+        Op::Unary(UnaryOp::GeluTanh) => (6.0 * elems, elems, 0.0),
+        Op::Unary(
+            UnaryOp::Exp
+            | UnaryOp::Exp2
+            | UnaryOp::Log
+            | UnaryOp::Log2
+            | UnaryOp::Sqrt
+            | UnaryOp::Rsqrt
+            | UnaryOp::Recip
+            | UnaryOp::Tanh
+            | UnaryOp::Erf,
+        )
+        | Op::Binary(BinaryOp::Div) => (elems, elems, 0.0),
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp => {
+            (elems, 0.0, 0.0)
+        }
+        Op::Convert => (0.0, 0.0, elems),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+fn narrow_io_conversions(graph: &Graph, values: impl Iterator<Item = ValueId>, elems: f64) -> f64 {
+    let narrow = values
+        .filter(|&v| {
+            let bw = graph.value_shape(v).dtype.byte_width();
+            bw > 0 && bw < 4
+        })
+        .count();
+    (narrow as f64) * elems
+}
+
+/// Estimated standalone runtime (launch + DRAM reads/writes + compute) of one raw non-view op in
+/// `graph` on the exact same CM02 GBDT-calibrated `"rows"` clock (`raw_pointwise_seconds`) used by
+/// Stage 4 planners (`row_plan_seconds`). Returns `None` if calibration is unavailable so
+/// components never silently mix analytic DRAM estimates with GBDT-calibrated quotes.
 fn raw_node_unfused_seconds(
     graph: &Graph,
     index: &GraphIndex,
@@ -164,74 +199,34 @@ fn raw_node_unfused_seconds(
         .iter()
         .map(|&v| graph.value_shape(v).byte_size().unwrap_or(0))
         .fold(0u64, u64::saturating_add);
-    let io_bytes = read_bytes.saturating_add(write_bytes);
-    let elems: u64 = node
+    let elems = node
         .results
         .iter()
         .filter_map(|&v| graph.value_shape(v).num_elements())
         .max()
         .unwrap_or(1)
-        .max(1);
-    rime_ptx::codegen::cost::raw_pointwise_seconds(io_bytes, elems, &target)
+        .max(1) as f64;
+    let (operations, exponentials, op_convs) = pointwise_op_work(&node.op, elems);
+    let io_convs = if matches!(node.op, crate::ir::Op::Convert) {
+        0.0
+    } else {
+        narrow_io_conversions(
+            graph,
+            node.operands.iter().chain(&node.results).copied(),
+            elems,
+        )
+    };
+    let pw = rime_ptx::codegen::cost::PointwiseWork {
+        io_bytes: read_bytes.saturating_add(write_bytes),
+        out_bytes: write_bytes.max(1),
+        operations,
+        exponentials,
+        conversions: op_convs + io_convs,
+        live_regs: 32,
+    };
+    rime_ptx::codegen::cost::raw_pointwise_seconds(pw, &target)
         .ok()
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
-}
-
-/// Calibrated GBDT `"rows"`-clock savings of contracting a raw-op [`RegionKind::TileLoop`] into
-/// one `loops` kernel (`sum(raw_node_unfused_seconds) - raw_pointwise_seconds(fused)`), matching
-/// the exact clock used by [`region_saved_seconds`] so templates and `TileLoop`s compete without
-/// dropping to DRAM or mixing analytic/GBDT clocks.
-fn tile_loop_calibrated_saved_seconds(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    rep: &Replacement,
-) -> Option<f64> {
-    let mut unfused_s = 0.0f64;
-    let mut compute_nodes = 0usize;
-    for &nid in &rep.replaced_nodes {
-        let node = graph.node(nid);
-        if is_zero_cost_view_op(&node.op) {
-            continue;
-        }
-        if matches!(node.op, crate::ir::Op::Composite { .. } | crate::ir::Op::Dot(_)) {
-            return None;
-        }
-        compute_nodes += 1;
-        unfused_s += raw_node_unfused_seconds(graph, index, target, nid)?;
-    }
-    if compute_nodes == 0 {
-        return Some(0.0);
-    }
-    let read_bytes: u64 = rep
-        .operands
-        .iter()
-        .filter_map(|s| s.value)
-        .map(|v| effective_operand_bytes(graph, index, v))
-        .fold(0u64, u64::saturating_add);
-    let write_bytes: u64 = rep
-        .results
-        .iter()
-        .filter_map(|s| s.value)
-        .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
-        .fold(0u64, u64::saturating_add);
-    let elems: u64 = rep
-        .results
-        .iter()
-        .filter_map(|s| s.value)
-        .filter_map(|v| graph.value_shape(v).num_elements())
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let fused_s = rime_ptx::codegen::cost::raw_pointwise_seconds(
-        read_bytes.saturating_add(write_bytes),
-        elems,
-        &target,
-    )
-    .ok()
-    .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
-    let delta = unfused_s - fused_s;
-    delta.is_finite().then_some(delta)
 }
 
 /// Constructs the canonical 1-node `Replacement` view of an existing `Op::Composite` or plain
@@ -486,7 +481,9 @@ fn reconcile_component_scores<P>(
         }
         let r = find(&mut parent, ci);
         let (all_exact, all_product) = comp_clocks[&r];
-        let raw = if all_exact {
+        let raw = if !use_cost_gate {
+            sc.fallback
+        } else if all_exact {
             sc.exact.unwrap_or(sc.fallback)
         } else if all_product {
             sc.product.unwrap_or(sc.fallback)
@@ -2062,7 +2059,6 @@ fn compete_composed_with_tile_loops(
         let covered_nodes = synthetic_rep.replaced_nodes.clone();
         let canonical_ops: Vec<ValueId> =
             synthetic_rep.operands.iter().filter_map(|s| s.value).collect();
-        let exact_s = tile_loop_calibrated_saved_seconds(graph, index, target, &synthetic_rep);
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
@@ -2076,7 +2072,11 @@ fn compete_composed_with_tile_loops(
         });
         payloads.push(Phase2Payload::TileLoop { extra_id: extra.id, synthetic_rep });
         cand_scores.push(CandidateScores {
-            exact: exact_s,
+            // `TileLoop`s are not planned by a Stage 4 hardware cost model; keep `exact: None`
+            // so unplanned loop proxies never displace real Stage 4 templates on same-node ties
+            // via GBDT leaf jitter, while calibrated Step-1 admission still rejects regressing
+            // templates and uniform `fallback` lets strictly wider `TileLoop`s win cleanly.
+            exact: None,
             product: None,
             fallback: extra.saved_seconds,
             group_size: 1,
@@ -7097,46 +7097,61 @@ mod tests {
             "shared peeled Broadcast B + Convert(B) must both be absorbed deterministically: {rep_set:?}"
         );
 
-        // 5. Phase-2 template-vs-TileLoop competition preserves calibrated GBDT clocks rather than
-        //    reverting to raw DRAM savings: a raw SwiGLU (`silu(a) * b`) competing with an equal-coverage
-        //    TileLoop flips cleanly according to `rime.swiglu`'s calibrated `plan_seconds()`.
+        // 5. Phase-2 template-vs-TileLoop competition preserves specialized templates on exact ties
+        //    when calibrated-profitable, rejects regressing templates under `use_cost_gate`, and
+        //    lets strictly wider `TileLoop`s displace narrower templates cleanly.
         let mut sg = Graph::default();
         let (_, ga) = sg.push_node(Op::Parameter(0), vec![], vec![sh.clone()]);
         let (_, gb) = sg.push_node(Op::Parameter(1), vec![], vec![sh.clone()]);
         let (n_sig, sig) = sg.push_node(Op::Unary(UnaryOp::Silu), vec![ga[0]], vec![sh.clone()]);
         let (n_mul, mul) = sg.push_node(Op::Binary(BinaryOp::Mul), vec![sig[0], gb[0]], vec![sh.clone()]);
-        sg.outputs = vec![mul[0]];
+        let (n_neg, neg) = sg.push_node(Op::Unary(UnaryOp::Neg), vec![mul[0]], vec![sh.clone()]);
+        sg.outputs = vec![neg[0]];
         let s_idx = GraphIndex::build(&sg);
-        let tile_nodes = vec![n_sig, n_mul];
-        let tile_rep = tile_loop_replacement(&sg, &s_idx, &tile_nodes, 0.0).unwrap();
-        let tile_dram = candidate_saved_seconds(&sg, &s_idx, facts, &[&tile_rep], &[]);
-        let tile_cal = tile_loop_calibrated_saved_seconds(&sg, &s_idx, facts, &tile_rep).unwrap();
-        let extra = vec![partition_milp::FusedRegionCandidate {
+        let tie_nodes = vec![n_sig, n_mul];
+        let tie_rep = tile_loop_replacement(&sg, &s_idx, &tie_nodes, 0.0).unwrap();
+        let tie_dram = candidate_saved_seconds(&sg, &s_idx, facts, &[&tie_rep], &[]);
+        let extra_tie = vec![partition_milp::FusedRegionCandidate {
             id: 11,
             kind: partition_milp::RegionKind::TileLoop,
-            nodes: tile_nodes,
+            nodes: tie_nodes,
             dead_views: vec![],
-            saved_seconds: tile_dram,
+            saved_seconds: tie_dram,
             atomic_group: None,
             external_operands: None,
             replacement: None,
         }];
-        // Raw unfused SwiGLU on calibrated clock minus `tile_cal` is the TileLoop's fused runtime.
         let unfused_cal = raw_node_unfused_seconds(&sg, &s_idx, facts, n_sig).unwrap()
             + raw_node_unfused_seconds(&sg, &s_idx, facts, n_mul).unwrap();
-        let tile_fused_s = unfused_cal - tile_cal;
-        // Fast template (0.5x TileLoop runtime) beats TileLoop on calibrated clock.
-        let fast = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra, |_| {
-            AdmitOutcome::admitted(Some(tile_fused_s * 0.5))
+        // Profitable template beats an equal-coverage unplanned TileLoop on exact tie.
+        let fast = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra_tie, |_| {
+            AdmitOutcome::admitted(Some(unfused_cal * 0.5))
         });
         assert!(fast.selected_tile_loops.is_empty());
         assert_eq!(fast.plan.replacements[0].composite_name, "rime.swiglu");
-        // Slow template (1.5x TileLoop runtime, still faster than unfused so Phase 1 admits it)
-        // loses to TileLoop in Phase 2 even though both have identical DRAM savings.
-        let slow = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra, |_| {
-            AdmitOutcome::admitted(Some((tile_fused_s * 1.5).min(unfused_cal * 0.99)))
+        // Regressing template (`> unfused_cal`) is rejected by calibrated admission despite equal DRAM.
+        let slow = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra_tie, |_| {
+            AdmitOutcome::admitted(Some(unfused_cal * 1.5))
         });
-        assert_eq!(slow.selected_tile_loops, vec![11]);
         assert!(slow.plan.replacements.is_empty());
+        // Strictly wider TileLoop (`Silu + Mul + Neg`) displaces narrower `rime.swiglu`.
+        let wide_nodes = vec![n_sig, n_mul, n_neg];
+        let wide_rep = tile_loop_replacement(&sg, &s_idx, &wide_nodes, 0.0).unwrap();
+        let wide_dram = candidate_saved_seconds(&sg, &s_idx, facts, &[&wide_rep], &[]);
+        let extra_wide = vec![partition_milp::FusedRegionCandidate {
+            id: 12,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: wide_nodes,
+            dead_views: vec![],
+            saved_seconds: wide_dram,
+            atomic_group: None,
+            external_operands: None,
+            replacement: None,
+        }];
+        let wide = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra_wide, |_| {
+            AdmitOutcome::admitted(Some(unfused_cal * 0.5))
+        });
+        assert_eq!(wide.selected_tile_loops, vec![12]);
+        assert!(wide.plan.replacements.is_empty());
     }
 }
