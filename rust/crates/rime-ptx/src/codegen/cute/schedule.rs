@@ -12300,8 +12300,8 @@ mod tests {
             let cm_low = NvidiaPtxLowerer.lower_tiled(&cm_prog, &TargetSm::Sm103a)
                 .expect("packed BF16 col-major LDTM lowers");
             let mut cm_in = vec![0.0f32; 128 * 64];
-            cm_in[0 * 64 + 0] = 3.5;
-            cm_in[0 * 64 + 1] = 7.25; // logical (0, 1) -> col-major byte offset 1 * 128 * 2 = 256!
+            cm_in[0] = 3.5;
+            cm_in[1] = 7.25; // logical (0, 1) -> col-major byte offset 1 * 128 * 2 = 256!
             cm_in[5 * 64 + 3] = -4.5; // logical (5, 3) -> col-major byte offset (3 * 128 + 5) * 2 = 778!
             let cm_run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 cm_low.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
