@@ -718,7 +718,6 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     let (c, dk) = (src_v.shape[0], src_v.shape[1]);
     let b = if c.is_multiple_of(16) && c >= 16 { 16u64 } else { c };
     let nb = c / b;
-    let cd_vty = format_mlir_vector(&[c, dk], ScalarDType::F32);
     let cc_vty = format_mlir_vector(&[c, c], ScalarDType::F32);
     let bd_vty = format_mlir_vector(&[b, dk], ScalarDType::F32);
     let bb_vty = format_mlir_vector(&[b, b], ScalarDType::F32);
