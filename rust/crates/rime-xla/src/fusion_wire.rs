@@ -5709,8 +5709,21 @@ mod tests {
         let dot = || DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
         let sh = |dt, r, c| vec![Shape::new(dt, [r, c])];
         let opt_in = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
-        let verify = |label: &str, g: &Graph, opts: &RewriteOptions, want_rets: usize, want_zeroed: &[u32]| {
-            let plan = rewrite_graph_admitted(g, target, opts).unwrap();
+        let verify = |label: &str, g: &Graph, opts: &RewriteOptions, tiled_only: bool, want_rets: usize, want_zeroed: &[u32]| {
+            let plan = if tiled_only {
+                // Default calibrated cost gate must keep ByteLoop-bound schedules off-default.
+                let def_plan = rewrite_graph_admitted(g, target, &RewriteOptions::default()).unwrap();
+                assert!(
+                    !def_plan.replacements.iter().any(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED),
+                    "{label}: slower ByteLoop tiled_fused must not win under default cost gate: {def_plan:?}"
+                );
+                rewrite_graph_admitted_with(g, target, opts, |rep, _| {
+                    rep.composite_name == crate::schema::COMPOSITE_TILED_FUSED
+                })
+                .unwrap()
+            } else {
+                rewrite_graph_admitted(g, target, opts).unwrap()
+            };
             let rep = plan
                 .replacements
                 .iter()
@@ -5737,7 +5750,7 @@ mod tests {
             let h = tmem.push_node(Op::Dot(dot()), vec![a, w1], sh(FusionDtype::Bf16, 128, 64)).1[0];
             let out = tmem.push_node(Op::Dot(dot()), vec![h, w2], sh(FusionDtype::F32, 128, 64)).1[0];
             tmem.outputs = vec![out];
-            verify("tmem_gemm_chain_default", &tmem, &RewriteOptions::default(), 1, &[]);
+            verify("tmem_gemm_chain_default", &tmem, &RewriteOptions::default(), false, 1, &[]);
         }
 
         // 1. `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with materialized intermediate
@@ -5752,7 +5765,7 @@ mod tests {
         let hb = mlp.push_node(Op::Convert, vec![m], sh(FusionDtype::Bf16, 128, 64)).1[0];
         let out = mlp.push_node(Op::Dot(dot()), vec![hb, w2], sh(FusionDtype::F32, 128, 64)).1[0];
         mlp.outputs = vec![out, hb];
-        verify("gemm_silu_gemm", &mlp, &opt_in, 2, &[]);
+        verify("gemm_silu_gemm", &mlp, &opt_in, true, 2, &[]);
 
         // 2. Real production multi-head GQA causal + sliding_window + softcap `rime.attention -> Gemm(W_o)`
         //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), plus negative escaping-LSE guard.
@@ -5800,7 +5813,7 @@ mod tests {
                     "escaping log2 LSE must not fuse into natural-log FlashSoftmaxFinalize: {plan:?}"
                 );
             } else {
-                verify(if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" }, &att, &opt_in, 1, &[0]);
+                verify(if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" }, &att, &opt_in, true, 1, &[0]);
             }
         }
 
@@ -5842,7 +5855,7 @@ mod tests {
             sh(FusionDtype::F32, 128, 64),
         ).1[0];
         rec.outputs = vec![ry, r_res[1], r_res[2]];
-        verify("production_recurrence_chunk_o_gemm", &rec, &opt_in, 3, &[0]);
+        verify("production_recurrence_chunk_o_gemm", &rec, &opt_in, true, 3, &[0]);
     }
 
     /// Stage 5 `rewrite_graph_admitted` threads real Stage 4 `PlanResult::plan_seconds()` from

@@ -27,29 +27,11 @@ use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, 
 /// Test entry point exercising [`partition_unified`] with representative device parallelism.
 #[cfg(test)]
 pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
-    recognize_with_options(program, device, RewriteOptions { deterministic, ..RewriteOptions::default() })
-}
-
-#[cfg(test)]
-fn recognize_with_options(
-    program: &mut Program,
-    device: &DeviceTarget,
-    options: RewriteOptions,
-) -> Result<(), Error> {
     let parallel = rime_xla::loops::LoopTarget::new(device, None)
         .map_err(|why| Error::unimplemented(why.to_string()))?
         .parallelism();
     let kernels = Kernels::default();
-    let _ = partition_unified_with_options(
-        program,
-        device,
-        &kernels,
-        parallel,
-        &HashSet::new(),
-        &[],
-        &HashMap::new(),
-        options,
-    )?;
+    let _ = partition_unified(program, device, &kernels, parallel, &HashSet::new(), &[], &HashMap::new(), deterministic)?;
     Ok(())
 }
 
@@ -136,29 +118,7 @@ pub(crate) fn partition_unified(
     fresh_stacks: &HashMap<Value, Value>,
     deterministic: bool,
 ) -> Result<HashMap<Value, usize>, Error> {
-    partition_unified_with_options(
-        program,
-        device,
-        kernels,
-        parallel,
-        viewable,
-        main_aliases,
-        fresh_stacks,
-        RewriteOptions { deterministic, ..RewriteOptions::default() },
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn partition_unified_with_options(
-    program: &mut Program,
-    device: &DeviceTarget,
-    kernels: &Kernels,
-    parallel: Parallelism,
-    viewable: &HashSet<Value>,
-    main_aliases: &[(Value, Value)],
-    fresh_stacks: &HashMap<Value, Value>,
-    options: RewriteOptions,
-) -> Result<HashMap<Value, usize>, Error> {
+    let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
     let hosted = crate::spaces::hosted(program)?;
     let facts = rime_xla::loops::facts(device).ok();
     let main_body = program.main().body;
@@ -1408,9 +1368,24 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let opt_in = rime_fusion::RewriteOptions { use_cost_gate: false, ..Default::default() };
+        let b200_facts = rime_xla::loops::facts(&B200).expect("B200 facts");
+        let splice_tiled_opt_in = |prog: &mut Program, label: &str| {
+            let body = prog.main().body;
+            let read = super::Read::of(prog, body);
+            let reps = rime_fusion::tiled_fused::fuse_tiled_regions(
+                &read.graph,
+                &rime_fusion::ir::GraphIndex::build(&read.graph),
+                b200_facts,
+                &opt_in,
+                &|_| true,
+                &std::collections::HashSet::new(),
+            );
+            assert_eq!(reps.len(), 1, "{label}: expected 1 rime.tiled_fused candidate: {reps:?}");
+            let splice = read.splice(prog, &reps[0]).expect("splice tiled_fused");
+            prog.bodies[read.body].nodes = splice.nodes;
+        };
         let mut att_prog = Program::read(att_mlir.as_bytes()).expect("read production attention+gemm mlir");
-        super::recognize_with_options(&mut att_prog, &B200, opt_in.clone())
-            .expect("stage6 recognize attention+gemm");
+        splice_tiled_opt_in(&mut att_prog, "attention+gemm");
         assert!(
             att_prog.bodies[att_prog.main().body].nodes.iter().any(|n| matches!(
                 &n.op,
@@ -1448,8 +1423,7 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let mut rec_prog = Program::read(rec_mlir.as_bytes()).expect("read production chunk_o+gemm mlir");
-        super::recognize_with_options(&mut rec_prog, &B200, opt_in.clone())
-            .expect("stage6 recognize chunk_o+gemm");
+        splice_tiled_opt_in(&mut rec_prog, "chunk_o+gemm");
         assert!(
             rec_prog.bodies[rec_prog.main().body].nodes.iter().any(|n| matches!(
                 &n.op,
@@ -1486,19 +1460,7 @@ mod tests {
         }) : () -> ()"#;
         let round_orig = Program::read(round_mlir.as_bytes()).expect("read round witness mlir");
         let mut round_opt = round_orig.clone();
-        let round_read = super::Read::of(&mut round_opt, round_orig.main().body);
-        let b200_facts = rime_xla::loops::facts(&B200).expect("B200 facts");
-        let round_reps = rime_fusion::tiled_fused::fuse_tiled_regions(
-            &round_read.graph,
-            &rime_fusion::ir::GraphIndex::build(&round_read.graph),
-            b200_facts,
-            &opt_in,
-            &|_| true,
-            &std::collections::HashSet::new(),
-        );
-        assert_eq!(round_reps.len(), 1, "tiled_fused must recognize F16->BF16->F16 chain: {round_reps:?}");
-        let splice = round_read.splice(&mut round_opt, &round_reps[0]).expect("splice tiled_fused round");
-        round_opt.bodies[round_read.body].nodes = splice.nodes;
+        splice_tiled_opt_in(&mut round_opt, "F16->BF16->F16 chain");
         let round_compiled = compile(round_opt, &Options::default(), &target).expect("compile round witness");
         assert!(
             round_compiled.steps.iter().any(|s| matches!(
@@ -1558,32 +1520,21 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let mut co_opt_prog = Program::read(co_mlir.as_bytes()).unwrap();
-        super::recognize_with_options(&mut co_opt_prog, &B200, opt_in)
-            .expect("recognize opt-in ChunkO+Gemm");
+        splice_tiled_opt_in(&mut co_opt_prog, "ChunkO+Gemm");
         let co_fused = compile(co_opt_prog, &Options::default(), &target)
             .expect("compile fused ChunkO+Gemm");
         assert!(co_fused.steps.iter().any(|s| matches!(
             &s.action,
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
         )));
-        // Standalone reference: protect the `dot_general` with `rime_no_fusion` so
-        // `rime.recurrence_chunk_o` and `rime.gemm` compile as separate launches, and compare
-        // both explicit opt-in fused and default `Options::default()` against standalone bit-for-bit.
-        let mut co_standalone_prog = Program::read(co_mlir.as_bytes()).unwrap();
-        let co_main = co_standalone_prog.main().body;
-        for n in &co_standalone_prog.bodies[co_main].nodes {
-            if matches!(n.op, super::Op::Dot(_)) {
-                co_standalone_prog.no_fusion.insert(n.results[0]);
-            }
-        }
-        let co_standalone = compile(co_standalone_prog, &Options::default(), &target)
-            .expect("compile standalone ChunkO + Gemm");
-        assert!(!co_standalone.steps.iter().any(|s| matches!(
+        // Default `Options::default()` (`use_cost_gate: true`) keeps ByteLoop-bound ChunkO+Gemm on
+        // faster standalone kernels without emitting `rime.tiled_fused`.
+        let co_default = compile(Program::read(co_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+            .expect("compile default ChunkO + Gemm");
+        assert!(!co_default.steps.iter().any(|s| matches!(
             &s.action,
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
         )));
-        let co_default = compile(Program::read(co_mlir.as_bytes()).unwrap(), &Options::default(), &target)
-            .expect("compile default ChunkO + Gemm");
         let q_bytes: Vec<u8> = (0..128 * 64).flat_map(|_| 0x3f80u16.to_le_bytes()).collect();
         let z_bf16 = vec![0u8; 128 * 64 * 2];
         let mut h_vals = vec![0.0f32; 2 * 64 * 64];
@@ -1598,10 +1549,8 @@ mod tests {
         let wo_bytes: Vec<u8> = wo_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let co_in = vec![vec![q_bytes, z_bf16.clone(), z_bf16, h_bytes, wo_bytes]];
         let co_got = run(&co_fused, &co_in);
-        let co_def = run(&co_default, &co_in);
-        let co_want = run(&co_standalone, &co_in);
+        let co_want = run(&co_default, &co_in);
         assert_eq!(co_got, co_want, "fused ChunkO->Gemm must match standalone ChunkO + Gemm bit-for-bit");
-        assert_eq!(co_def, co_want, "default ChunkO->Gemm must match standalone ChunkO + Gemm bit-for-bit");
         let y_f32: Vec<f32> = co_got[0][0]
             .as_chunks::<4>()
             .0
