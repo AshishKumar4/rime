@@ -387,7 +387,7 @@ fn b300_waterfall_tsim_probe() {
         && !fused_root.is_empty()
     {
         let dir = PathBuf::from(fused_root).join(gpu_tag);
-        let cases: &[(&str, Vec<(BufferDType, Vec<u64>)>, Vec<(BufferDType, Vec<u64>)>)] = &[
+        let cases: Vec<(&str, Vec<(BufferDType, Vec<u64>)>, Vec<(BufferDType, Vec<u64>)>)> = vec![
             ("fused_gemm_chain",
                 vec![(BufferDType::Bf16, vec![128, 64]), (BufferDType::Bf16, vec![64, 64]), (BufferDType::Bf16, vec![64, 64])],
                 vec![(BufferDType::F32, vec![128, 64])]),
@@ -407,7 +407,7 @@ fn b300_waterfall_tsim_probe() {
                 vec![(BufferDType::Bf16, vec![1, 128, 1, 64]), (BufferDType::Bf16, vec![1, 128, 1, 64]), (BufferDType::Bf16, vec![1, 128, 1, 64]), (BufferDType::F32, vec![1, 1, 2, 64, 64]), (BufferDType::F32, vec![1, 128, 1]), (BufferDType::Bf16, vec![64, 64])],
                 vec![(BufferDType::F32, vec![128, 64])]),
         ];
-        for (name, in_specs, out_specs) in cases {
+        for (name, in_specs, out_specs) in &cases {
             if !want_case(name) {
                 continue;
             }
