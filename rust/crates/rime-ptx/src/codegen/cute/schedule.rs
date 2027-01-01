@@ -1795,11 +1795,8 @@ pub fn lower_tiled_schedule_with(
         let arg_idx = u8::try_from(arg_specs.len()).map_err(|_| {
             ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into())
         })?;
-        if params.len() >= 255 {
-            return Err(ScheduleLowerError::UnsupportedFeature(
-                "parameter count exceeds 255".into(),
-            ));
-        }
+        u8::try_from(params.len())
+            .map_err(|_| ScheduleLowerError::UnsupportedFeature("parameter count exceeds 255".into()))?;
         params.push(PtxParam {
             name: "p_dyn_hdr".into(),
             kind: PtxParamKind::Scalar(PtxType::U64),
@@ -2170,6 +2167,11 @@ pub fn lower_tiled_schedule_with(
 
     // 3. Emit PTX body.
     let mut body: Vec<String> = Vec::new();
+    // Before any memory access of this kernel's, the header's too (a word of it a grid before this one may have
+    // written): what the grids it depends on wrote is visible from here.
+    if uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
     if let Some(binding) = dynamic_work {
         // Cluster-uniform idle-CTA early exit before any TMEM allocation, cluster barrier, or
         // `setmaxnreg` directive so paired 2-CTA clusters never deadlock on partial exits.
@@ -2193,10 +2195,6 @@ pub fn lower_tiled_schedule_with(
         body.push("@%p_done bra L_DYN_ACTIVE;".into());
         body.push("ret;".into());
         body.push("L_DYN_ACTIVE:".into());
-    }
-    // Before any memory access of this kernel's: what the grids it depends on wrote is visible from here.
-    if uses_pdl {
-        body.push("griddepcontrol.wait;".into());
     }
     if schedule.block[1] == 1 && schedule.block[2] == 1 {
         body.push("mov.u32 %r_tid, %tid.x;".into());
@@ -12664,8 +12662,8 @@ mod tests {
             let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: true };
             let lowered =
                 lower_tiled_schedule_with(&program(cluster_x), TargetSm::Sm100a, launch).expect("dynamic work lowering");
-            // Its CTAs wait for the grids before them once past the gate, and let their dependents launch at
-            // the end: a programmatic edge's producer and consumer both.
+            // Its CTAs wait for the grids before them before reading the header, and let their dependents launch
+            // at the end: a programmatic edge's producer and consumer both.
             let roles = crate::codegen::abi::ptx_entry_pdl_roles(&lowered.ptx_text, &lowered.kernel.name);
             assert!(roles.producer && roles.consumer, "{roles:?}");
             // The header is the trailing argument: 4 KiB of bytes, 64-byte aligned.
