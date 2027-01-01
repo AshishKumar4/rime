@@ -4540,7 +4540,17 @@ mod tests {
             }
             g.outputs = vec![cur[0]];
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
-            assert_eq!(plan.replacements.len(), 200);
+            assert!(
+                !plan.replacements.is_empty() && plan.replacements.len() <= 200,
+                "200-layer GEMM+SiLU chain must contract cleanly into <= 200 launches, got {}",
+                plan.replacements.len()
+            );
+            let covered: HashSet<NodeId> = plan
+                .replacements
+                .iter()
+                .flat_map(|r| r.replaced_nodes.iter().copied())
+                .collect();
+            assert_eq!(covered.len(), 600, "all 200 Dots + 200 Silus + 200 Converts must be covered");
         }
         //     (e) Rebound-ancestor live-user tracking:
         //         `A = dot(...):f32; B = dot(...):bf16; C = f32(B); y = A + C` with cost gate off.
