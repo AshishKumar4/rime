@@ -97,8 +97,87 @@ impl RingBinding {
 pub(super) struct TmaSchedulePlan {
     pub(super) views: BTreeMap<BufferId, TmaViewPlan>,
     pub(super) tma_rings: BTreeSet<u32>,
+    /// Multicast full-cluster masks keyed by ring ID (`cta_group == 1`, `cluster_ctas > 1`).
+    pub(super) multicast_rings: BTreeMap<u32, u16>,
     pub(super) uses_tma: bool,
     pub(super) uses_ring_cycle: bool,
+}
+
+/// Checks with zero allocations and no grid-size cap whether any cluster in `sched.grid` contains
+/// two physical CTA ranks whose remapped grid-driven origin coordinates for `tm` disagree.
+fn multicast_origin_varies(
+    sched: &KernelSchedule,
+    grid_remap: rime_schedule::tile_graph::GridRemap,
+    tm: &ViewTileMap,
+) -> bool {
+    let [gx, gy, _] = sched.grid;
+    let [cx, cy, _] = sched.cluster;
+    let group_x = match grid_remap {
+        rime_schedule::tile_graph::GridRemap::Identity => 1,
+        rime_schedule::tile_graph::GridRemap::SwizzleGroup { group_x }
+        | rime_schedule::tile_graph::GridRemap::CausalBandPartition { group_x, .. } => group_x.max(1),
+    };
+    let swizzled_2d = gx > 1 && gy > 1 && group_x > 1 && group_x < gx;
+    let cx64 = u64::from(cx.max(1));
+    let g64 = u64::from(group_x);
+    let gy64 = u64::from(gy);
+    let tail_w = u64::from(gx % group_x);
+    let panel_tiles = g64 * gy64;
+    let ncx = (gx / cx.max(1)).max(1);
+    let ncy = (gy / cy.max(1)).max(1);
+
+    tm.mappings.iter().any(|m| {
+        let (ax, div) = match m.source {
+            TileIndexSource::Grid(ga) => (ga.index(), 1u32),
+            TileIndexSource::GridDiv { axis: ga, div } => (ga.index(), div),
+            _ => return false,
+        };
+        if div == 0 {
+            return true;
+        }
+        let (cdim, gdim) = (sched.cluster[ax], sched.grid[ax]);
+        if div >= gdim {
+            return false;
+        }
+        if ax == 2 || !swizzled_2d {
+            return cdim > 1 && !div.is_multiple_of(cdim);
+        }
+        // O(1) sufficient fast path for cluster-aligned 2D swizzle panels.
+        let div64 = u64::from(div);
+        let fast_ok = if ax == 1 {
+            let x_ok = cx <= 1
+                || (panel_tiles.is_multiple_of(cx64)
+                    && (div64 * g64).is_multiple_of(cx64)
+                    && (tail_w == 0 || (div64 * tail_w).is_multiple_of(cx64)));
+            let y_ok = cy <= 1 || u64::from(gx).is_multiple_of(panel_tiles);
+            x_ok && y_ok
+        } else {
+            let x_ok = cx <= 1 || (group_x.is_multiple_of(cx) && div.is_multiple_of(cx));
+            let y_ok = cy <= 1;
+            x_ok && y_ok
+        };
+        if fast_ok {
+            return false;
+        }
+        // Exact zero-allocation `GridRemap::eval` verification for remaining quotient alignments
+        // (e.g. `GridDiv(X, 3)` under `SwizzleGroup(3)` or `GridDiv(Y, 4)` under `cluster=[1,2,1]`).
+        let eval_one = |rx: u32, ry: u32| grid_remap.eval(sched.grid, [rx, ry, 0])[ax] / div;
+        for byc in 0..ncy {
+            let by0 = byc * cy;
+            for bxc in 0..ncx {
+                let bx0 = bxc * cx;
+                let base = eval_one(bx0, by0);
+                for dy in 0..cy {
+                    for dx in 0..cx {
+                        if (dx != 0 || dy != 0) && eval_one(bx0 + dx, by0 + dy) != base {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    })
 }
 
 fn scalar_dtype_to_tma(dt: ScalarDType) -> Result<TmaDataType, ScheduleLowerError> {
@@ -166,33 +245,28 @@ impl TmaSchedulePlan {
                         "op {op_idx}: multicast_mask ({multicast_mask:#x}) must cover full cluster ({full_mask:#x}, cluster_ctas={cluster_ctas})"
                     )));
                 }
-                // All cluster CTAs receiving a multicast tile must share the same global origin.
-                if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src) {
-                    let varies_across_cluster = tm.mappings.iter().any(|m| match m.source {
-                        TileIndexSource::Grid(ga) => {
-                            let cdim = match ga {
-                                GridAxis::X => sched.cluster[0],
-                                GridAxis::Y => sched.cluster[1],
-                                GridAxis::Z => sched.cluster[2],
-                            };
-                            cdim > 1
-                        }
-                        TileIndexSource::GridDiv { axis: ga, div } => {
-                            let cdim = match ga {
-                                GridAxis::X => sched.cluster[0],
-                                GridAxis::Y => sched.cluster[1],
-                                GridAxis::Z => sched.cluster[2],
-                            };
-                            cdim > 1 && div < cdim
-                        }
-                        _ => false,
-                    });
-                    if varies_across_cluster {
-                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                            "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
-                        )));
-                    }
+                // All cluster CTAs receiving a multicast tile must share the same global origin
+                // under the schedule's actual `GridRemap`.
+                if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
+                    && multicast_origin_varies(sched, prog.grid_remap, tm)
+                {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
+                    )));
                 }
+                let Some(rid) = ring else {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: multicast TMA requires a GMEM -> SMEM ring"
+                    )));
+                };
+                if let Some(&prev_mask) = plan.multicast_rings.get(&rid)
+                    && prev_mask != multicast_mask
+                {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: ring {rid} has conflicting multicast masks ({prev_mask:#x} vs {multicast_mask:#x})"
+                    )));
+                }
+                plan.multicast_rings.insert(rid, multicast_mask);
             }
             let sv = view_by_id[&src];
             let dv = view_by_id[&dst];
@@ -519,6 +593,10 @@ impl TmaSchedulePlan {
         Ok(plan)
     }
 
+    pub(super) fn ring_multicast_issuer(&self, ring: u32) -> Option<u32> {
+        self.multicast_rings.get(&ring).map(|m| m.trailing_zeros())
+    }
+
     pub(super) fn registers(&self, regs: &mut Vec<PtxRegDecl>) {
         if self.uses_ring_cycle {
             regs.push(PtxRegDecl::named(
@@ -533,6 +611,9 @@ impl TmaSchedulePlan {
                 &["%r_tma_dst", "%r_tmac0", "%r_tmac1", "%r_tmac2", "%r_tmac3", "%r_tmarow"],
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
+        }
+        if !self.multicast_rings.is_empty() {
+            regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_tmamc"]));
         }
     }
 }
@@ -814,11 +895,11 @@ pub(super) fn emit_tma_ring_load(
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
     let done = format!("L_TMA_LD_DONE_{op_idx}");
     let paired = cta_group == 2;
-    let mcast_str = format!("{multicast_mask}");
     let cluster = if paired {
         TmaClusterMode::Paired2Cta
     } else if multicast_mask != 0 {
-        TmaClusterMode::Multicast(&mcast_str)
+        body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));
+        TmaClusterMode::Multicast("%rh_tmamc")
     } else {
         TmaClusterMode::Local
     };

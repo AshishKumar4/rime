@@ -164,6 +164,8 @@ pub struct AttrSpec {
 pub struct SlotSpec {
     pub name: &'static str,
     pub optional: bool,
+    /// True when this trailing slot matches zero or more positional values (e.g. `rime.tiled_fused`).
+    pub variadic: bool,
     /// Attribute expression indicating when an optional slot is present (informational for emitters).
     pub guard: Option<&'static str>,
 }
@@ -226,10 +228,13 @@ const fn opt_i64_list(name: &'static str) -> AttrSpec {
 }
 
 const fn req_slot(name: &'static str) -> SlotSpec {
-    SlotSpec { name, optional: false, guard: None }
+    SlotSpec { name, optional: false, variadic: false, guard: None }
 }
 const fn opt_slot(name: &'static str, guard: &'static str) -> SlotSpec {
-    SlotSpec { name, optional: true, guard: Some(guard) }
+    SlotSpec { name, optional: true, variadic: false, guard: Some(guard) }
+}
+const fn variadic_slot(name: &'static str, guard: &'static str) -> SlotSpec {
+    SlotSpec { name, optional: true, variadic: true, guard: Some(guard) }
 }
 
 const IO_DTYPE_NAMES: &[&str] = &["bf16", "bfloat16", "f16", "float16", "f32", "float32"];
@@ -670,7 +675,10 @@ const GEMM_DENSE_ATTRS: &[AttrSpec] = gemm_attrs!(
     opt_bool("explicit", false),
 );
 
-const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_bool("routed_prologue_a", false));
+const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!(
+    opt_bool("routed_prologue_a", false),
+    opt_u32("k_parts", 1),
+);
 
 const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_u32("requested_splits", 0));
 
@@ -1009,6 +1017,7 @@ const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
 const TILED_FUSED_ATTRS: &[AttrSpec] = &[
     req_str("dag_hex", &[]),
     opt_bool("accurate", false),
+    opt_bool("deterministic", false),
     opt_bool("uses_pdl", false),
 ];
 
@@ -1975,8 +1984,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::TiledFused,
         version: COMPOSITE_VERSION,
         attrs: TILED_FUSED_ATTRS,
-        operands: &[req_slot("inputs"), opt_slot("extra_inputs", "dag.inputs.len() > 1")],
-        results: &[req_slot("outputs"), opt_slot("extra_outputs", "dag.outputs.len() > 1")],
+        operands: &[req_slot("inputs"), variadic_slot("extra_inputs", "dag.inputs.len() > 1")],
+        results: &[req_slot("outputs"), variadic_slot("extra_outputs", "dag.outputs.len() > 1")],
     },
 ];
 
@@ -2026,6 +2035,14 @@ mod tests {
             assert_eq!(schema_for(schema.name).map(|s| s.name), Some(schema.name));
             assert!(!schema.operands.is_empty(), "{} has no operands", schema.name);
             assert!(!schema.results.is_empty(), "{} has no results", schema.name);
+            for slots in [schema.operands, schema.results] {
+                for (si, slot) in slots.iter().enumerate() {
+                    if slot.variadic {
+                        assert!(slot.optional, "{} variadic slot {:?} must be optional", schema.name, slot.name);
+                        assert_eq!(si + 1, slots.len(), "{} variadic slot {:?} must be trailing", schema.name, slot.name);
+                    }
+                }
+            }
 
             let mut attr_names = BTreeSet::new();
             for attr in schema.attrs {

@@ -7,7 +7,7 @@ use rime_fusion::deterministic_splits;
 use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
-use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
+use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
@@ -18,8 +18,8 @@ use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
     COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
-    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS,
-    schema_for,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_TILED_FUSED, COMPOSITE_VERSION, CompositeFamily,
+    SUMMED_IN_PARTS, schema_for,
 };
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
@@ -30,7 +30,7 @@ use rime_xla::stage4_gemm_ext::{
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
 use rime_xla::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan};
-use rime_xla::stage4_tiled_fused::{Stage4TiledFusedPlan, dag_flops};
+use rime_xla::stage4_tiled_fused::{Stage4TiledFusedPlan, tiled_fused_flops};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -273,14 +273,9 @@ impl TryFrom<EmittedKernel> for Launch {
         let mut repeatable = true;
         for entry in &kernel.module.kernels {
             let body = entry.body.stmts().map_err(Error::internal)?;
-            repeatable &= !body.iter().any(|stmt| matches!(stmt, PtxStmt::Op {
-                inst: PtxInst::RedGlobal {
-                    op: RedOp::AddBf16 | RedOp::AddBf16x2 | RedOp::AddF16 | RedOp::AddF16x2 | RedOp::AddF32 | RedOp::AddF64,
-                    ..
-                }
-                    | PtxInst::TmaReduceAdd { .. } | PtxInst::AtomGlobalCas { .. },
-                ..
-            }));
+            repeatable &= !body
+                .iter()
+                .any(|stmt| matches!(stmt, PtxStmt::Op { inst, .. } if inst.is_unordered_float_atomic()));
         }
         let code = Arc::new(Code {
             target: kernel.module.target_sm,
@@ -715,7 +710,10 @@ fn plan_request(
     (target, deterministic): (&DeviceTarget, bool),
 ) -> Result<Result<RegionPlanRequest, String>, Error> {
     if deterministic {
-        if name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM {
+        if matches!(
+            name.as_str(),
+            COMPOSITE_STAGE4_GEMM | COMPOSITE_BATCHED_GEMM | COMPOSITE_TILED_FUSED
+        ) {
             if let Some(at) = attrs.iter().position(|(attr, _)| attr == "deterministic") {
                 match &attrs[at].1 {
                     AttrValue::Bool(_) => attrs[at].1 = AttrValue::Bool(true),
@@ -1285,9 +1283,11 @@ fn work_of(
             let req = plan.req;
             let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
             let flops = 2.0 * products;
-            let grouped = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
-            let exact_group = (grouped && req.groups == 1)
-                .then(|| (1 + u32::from(plan.b_parts), req.m));
+            let offsets_idx = plan.grouped_offsets_arg_index();
+            let grouped = offsets_idx.is_some();
+            let exact_group = offsets_idx
+                .filter(|_| req.groups == 1)
+                .map(|idx| (u32::from(idx), req.m));
             (
                 products,
                 KernelCost {
@@ -1461,13 +1461,12 @@ fn work_of(
         }
         CompositeFamily::TiledFused => {
             let p = Stage4TiledFusedPlan::decode(config)?;
-            let (s, f8, t32) = dag_flops(&p.dag);
-            let flops = s + f8 + t32;
+            let (model_flops, hardware_flops) = tiled_fused_flops(&p)?;
             (
-                flops * 0.5,
+                hardware_flops * 0.5,
                 KernelCost {
-                    hardware_flops: flops,
-                    model_flops: flops,
+                    hardware_flops,
+                    model_flops,
                     bounded: false,
                     exact_group: None,
                     unknown_work: false,
@@ -1725,6 +1724,25 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     assert!(routed_cost.bounded);
     assert_eq!(routed_cost.exact_group, Some((2, 128)));
     assert_eq!(routed_cost.hardware_flops, 2.0 * 128.0 * 128.0 * 128.0);
+    // `k_parts=2` 1-group GMM places `(a1, w1)` at operands 2..4 so `offsets` is operand 4
+    // (`exact_group == Some((4, 128))`) and total logical K is 256.
+    request.composite_name = COMPOSITE_GROUPED_GMM.into();
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[128, 128]),
+        tensor(Dtype::Bf16, &[1, 128, 128]),
+        tensor(Dtype::Bf16, &[128, 128]),
+        tensor(Dtype::Bf16, &[1, 128, 128]),
+        tensor(Dtype::S32, &[2]),
+    ];
+    request.results = vec![tensor(Dtype::F32, &[128, 128])];
+    request.attrs = vec![
+        ("k_parts".into(), AttrValue::I64(2)),
+        ("output_dtype".into(), AttrValue::Str("f32".into())),
+    ];
+    let (_, _, kp_cost) = work_full(&request);
+    assert!(kp_cost.bounded);
+    assert_eq!(kp_cost.exact_group, Some((4, 128)));
+    assert_eq!(kp_cost.hardware_flops, 2.0 * 128.0 * 128.0 * 256.0);
     // Each token has one independent four-tap product per channel.
     request.composite_name = COMPOSITE_DEPTHWISE_CONV1D_FWD.into();
     let x = tensor(Dtype::Bf16, &[2, 64, 256]);

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode,
+    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode_tiled,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
@@ -2446,14 +2446,14 @@ fn propose_matmul_candidates(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    // Retain every Pareto-nondominated admitted hook subset: walking best-first, emit candidate
-    // `c` iff no higher-scoring admitted candidate covers a subset of `c`'s nodes (strictly fewer
-    // conflicts AND higher savings). When `has_synthetic_a`, return the single best split consumer.
+    // Emit every distinct admitted hook subset into the global MILP so reconciled Stage 4 quotes
+    // decide winners without premature local-estimate pruning hiding a faster admitted superset.
+    // When `has_synthetic_a`, return the single best split consumer.
     let mut emitted_sets: Vec<HashSet<NodeId>> = Vec::new();
     let mut kept: Vec<SyntheticGemmCandidate> = Vec::new();
     for (_, _, _, _, cost_delta_seconds, replacement) in candidates {
         let cur_set: HashSet<NodeId> = replacement.replaced_nodes.iter().copied().collect();
-        if emitted_sets.iter().any(|prev| prev.is_subset(&cur_set)) {
+        if emitted_sets.iter().any(|prev| prev == &cur_set) {
             continue;
         }
         if !admit(&replacement) {
@@ -3584,7 +3584,7 @@ fn quote_existing_gemm(
     hooks: Hooks<'_>,
     mode: PairMode,
 ) -> Option<f64> {
-    gemm_product_seconds_mode(
+    gemm_product_seconds_mode_tiled(
         req,
         planned.launch_plan.as_ref()?,
         target,
@@ -3592,6 +3592,7 @@ fn quote_existing_gemm(
         hooks,
         opts.epilogue_scales,
         mode,
+        (opts.input_tiled_scales, opts.input_tiled_scales),
     )
     .ok()?
 }
@@ -4641,6 +4642,7 @@ fn plan_gemm_launch_full(
                     shared_matrix: opts.shared_matrix,
                     b_tiled_scales: false,
                     routed_prologue_a: opts.routed_prologue_a,
+                    k_parted: false,
                 },
             )
             .ok()

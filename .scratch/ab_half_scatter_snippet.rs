@@ -1,5 +1,5 @@
     #[test]
-    #[ignore = "scratch parent-vs-head B200 emulated cycle A/B probe"]
+    #[ignore = "scratch parent-vs-head B200/H100 emulated cycle A/B probe"]
     fn ab_half_scatter_probe() {
         use std::env;
         use std::fs;
@@ -14,6 +14,7 @@
         let tag = env::var("AB_TAG").unwrap_or_else(|_| "head".into());
         let out_dir = PathBuf::from(env::var("AB_OUT_DIR").expect("AB_OUT_DIR"));
         let run_gpu = env::var("AB_RUN_GPU").as_deref() == Ok("1");
+        let dump_offline = env::var("AB_DUMP_PTX").as_deref() == Ok("1");
 
         let scatter_mlir = |ty: &str, rows: usize, tokens: usize, cols: usize| -> String {
             format!(
@@ -44,6 +45,79 @@
 }}) : () -> ()"#
             )
         };
+        let gemm_chain_mlir = r#""builtin.module"() ({
+  "func.func"() <{sym_name = "main", function_type = (tensor<128x64xbf16>, tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+  ^bb0(%a: tensor<128x64xbf16>, %w1: tensor<64x64xbf16>, %w2: tensor<64x64xbf16>):
+    %h_f32 = "stablehlo.dot_general"(%a, %w1) <{
+      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+      precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+    }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+    %h_bf16 = "stablehlo.convert"(%h_f32) : (tensor<128x64xf32>) -> tensor<128x64xbf16>
+    %y = "stablehlo.dot_general"(%h_bf16, %w2) <{
+      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+      precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+    }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+    "func.return"(%y) : (tensor<128x64xf32>) -> ()
+  }) : () -> ()
+}) : () -> ()"#;
+        let gemm_silu_gemm_mlir = r#""builtin.module"() ({
+  "func.func"() <{sym_name = "main", function_type = (tensor<128x64xbf16>, tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+  ^bb0(%a: tensor<128x64xbf16>, %w1: tensor<64x64xbf16>, %w2: tensor<64x64xbf16>):
+    %h_f32 = "stablehlo.dot_general"(%a, %w1) <{
+      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+      precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+    }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+    %sig = "stablehlo.logistic"(%h_f32) : (tensor<128x64xf32>) -> tensor<128x64xf32>
+    %silu = "stablehlo.multiply"(%h_f32, %sig) : (tensor<128x64xf32>, tensor<128x64xf32>) -> tensor<128x64xf32>
+    %h_bf16 = "stablehlo.convert"(%silu) : (tensor<128x64xf32>) -> tensor<128x64xbf16>
+    %y = "stablehlo.dot_general"(%h_bf16, %w2) <{
+      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+      precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+    }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+    "func.return"(%y) : (tensor<128x64xf32>) -> ()
+  }) : () -> ()
+}) : () -> ()"#;
+        let attn_gemm_mlir = r#""builtin.module"() ({
+  "func.func"() <{sym_name = "main", function_type = (tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>}> ({
+  ^bb0(%q: tensor<1x2x64x64xbf16>, %k: tensor<1x2x64x64xbf16>, %v: tensor<1x2x64x64xbf16>, %wo: tensor<128x64xbf16>):
+    %o:2 = "stablehlo.composite"(%q, %k, %v) <{
+      composite_attributes = {direction = "forward", layout = "bhsd", mask = "causal", scale = 0.125 : f64},
+      decomposition = @att_fb, name = "rime.attention", version = 1 : i32
+    }> : (tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>) -> (tensor<1x2x64x64xbf16>, tensor<1x2x64xf32>)
+    %ot = "stablehlo.transpose"(%o#0) <{permutation = array<i64: 0, 2, 1, 3>}> : (tensor<1x2x64x64xbf16>) -> tensor<1x64x2x64xbf16>
+    %o2 = "stablehlo.reshape"(%ot) : (tensor<1x64x2x64xbf16>) -> tensor<64x128xbf16>
+    %y = "stablehlo.dot_general"(%o2, %wo) <{
+      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+      precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+    }> : (tensor<64x128xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>
+    "func.return"(%y) : (tensor<64x64xf32>) -> ()
+  }) : () -> ()
+  "func.func"() <{sym_name = "att_fb", function_type = (tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>, tensor<1x2x64x64xbf16>) -> (tensor<1x2x64x64xbf16>, tensor<1x2x64xf32>), sym_visibility = "private"}> ({
+  ^bb0(%q: tensor<1x2x64x64xbf16>, %k: tensor<1x2x64x64xbf16>, %v: tensor<1x2x64x64xbf16>):
+    %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<1x2x64xf32>}> : () -> tensor<1x2x64xf32>
+    "func.return"(%q, %z) : (tensor<1x2x64x64xbf16>, tensor<1x2x64xf32>) -> ()
+  }) : () -> ()
+}) : () -> ()"#;
+        let chunk_o_gemm_mlir = r#""builtin.module"() ({
+  "func.func"() <{sym_name = "main", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+  ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>, %wo: tensor<64x64xbf16>):
+    %o = "stablehlo.composite"(%q, %k, %v, %h) <{
+      composite_attributes = {decay = "none", delta_rule = false},
+      decomposition = @rec_fb, name = "rime.recurrence_chunk_o", version = 1 : i32
+    }> : (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>
+    %o2 = "stablehlo.reshape"(%o) : (tensor<1x128x1x64xbf16>) -> tensor<128x64xbf16>
+    %y = "stablehlo.dot_general"(%o2, %wo) <{
+      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+      precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+    }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+    "func.return"(%y) : (tensor<128x64xf32>) -> ()
+  }) : () -> ()
+  "func.func"() <{sym_name = "rec_fb", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>, sym_visibility = "private"}> ({
+  ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>):
+    "func.return"(%v) : (tensor<1x128x1x64xbf16>) -> ()
+  }) : () -> ()
+}) : () -> ()"#;
+
         let f32_to_bf16 = |v: f32| -> u16 {
             let b = v.to_bits();
             let round = 0x7fffu32 + ((b >> 16) & 1);
@@ -67,31 +141,36 @@
             f32::from_bits(sign | ((exp + 127 - 15) << 23) | (frac << 13))
         };
 
-        let dump_ptx = |case: &str, mlir: &str| {
-            for (arch_name, spec) in [("sm_90a", "h100:1"), ("sm_100a", "b200:1"), ("sm_103a", "b300:1")] {
-                let tgt = Target::cuda_offline(spec, &[]).unwrap();
-                let prog = Program::read(mlir.as_bytes()).unwrap();
-                let comp = compile(prog, &Options::default(), &tgt).unwrap();
-                let mut idx = 0usize;
-                for step in &comp.steps {
-                    if let Action::Launch(k) = &step.action {
-                        for l in &k.launches {
-                            let p = out_dir.join(format!("{tag}_{case}_{arch_name}_{idx}_{}.ptx", l.code.symbol));
-                            fs::write(&p, &l.code.ptx).unwrap();
-                            idx += 1;
+        if dump_offline {
+            let dump_ptx = |case: &str, mlir: &str| {
+                for (arch_name, spec) in [("sm_90a", "h100:1"), ("sm_100a", "b200:1"), ("sm_103a", "b300:1")] {
+                    let tgt = Target::cuda_offline(spec, &[]).unwrap();
+                    let prog = Program::read(mlir.as_bytes()).unwrap();
+                    let comp = compile(prog, &Options::default(), &tgt).unwrap();
+                    let mut idx = 0usize;
+                    let mut syms = Vec::new();
+                    for step in &comp.steps {
+                        if let Action::Launch(k) = &step.action {
+                            for l in &k.launches {
+                                let p = out_dir.join(format!("{tag}_{case}_{arch_name}_{idx}_{}.ptx", l.code.symbol));
+                                fs::write(&p, &l.code.ptx).unwrap();
+                                syms.push(l.code.symbol.clone());
+                                idx += 1;
+                            }
                         }
                     }
+                    println!("OFFLINE {tag} {case} {arch_name} launches={idx} workspace={} syms={syms:?}", comp.workspace);
                 }
-                if arch_name == "sm_100a" {
-                    println!("OFFLINE {tag} {case} launches={idx} workspace={}", comp.workspace);
-                }
-            }
-        };
-
-        dump_ptx("bf16_scatter", &scatter_mlir("bf16", 8, 512, 256));
-        dump_ptx("f16_scatter", &scatter_mlir("f16", 8, 512, 256));
-        dump_ptx("f32_scatter", &scatter_mlir("f32", 8, 512, 256));
-        dump_ptx("bf16_add", &pointwise_bf16_mlir(512, 256));
+            };
+            dump_ptx("bf16_scatter", &scatter_mlir("bf16", 8, 512, 256));
+            dump_ptx("f16_scatter", &scatter_mlir("f16", 8, 512, 256));
+            dump_ptx("f32_scatter", &scatter_mlir("f32", 8, 512, 256));
+            dump_ptx("bf16_add", &pointwise_bf16_mlir(512, 256));
+            dump_ptx("gemm_chain", gemm_chain_mlir);
+            dump_ptx("gemm_silu_gemm", gemm_silu_gemm_mlir);
+            dump_ptx("attn_gemm", attn_gemm_mlir);
+            dump_ptx("chunk_o_gemm", chunk_o_gemm_mlir);
+        }
 
         if !run_gpu {
             return;
@@ -150,6 +229,100 @@
             }
             println!("PARITY {tag} {case} max_err={max_err:.6}");
             assert!(max_err <= 0.15, "{tag} {case}: max_err={max_err} too large");
+        }
+
+        // Emulated fused production chains on nvgpu-lean (`gemm_chain`, `gemm_silu_gemm`,
+        // `attn_gemm`, `chunk_o_gemm`): compare parent unfused vs head fused cycles + parity.
+        let mk_bf16 = |n: usize, val: f32| -> Vec<u8> {
+            let b = f32_to_bf16(val).to_le_bytes();
+            (0..n).flat_map(|_| b).collect()
+        };
+        for (case, mlir) in [("gemm_chain", gemm_chain_mlir), ("gemm_silu_gemm", gemm_silu_gemm_mlir)] {
+            let a_b = mk_bf16(128 * 64, 0.5);
+            let w1_b = mk_bf16(64 * 64, 0.25);
+            let w2_b = mk_bf16(64 * 64, 0.125);
+            eprintln!("=== BEGIN_SIM {tag} {case} ===");
+            let h_prog = host.compile(mlir.as_bytes(), &[]).unwrap();
+            let c_prog = cuda.compile(mlir.as_bytes(), &[]).unwrap();
+            let ha = host.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![128, 64] }, &a_b).unwrap();
+            let hw1 = host.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![64, 64] }, &w1_b).unwrap();
+            let hw2 = host.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![64, 64] }, &w2_b).unwrap();
+            let (ho, hd) = h_prog.execute(&[&ha, &hw1, &hw2], &[], &[]).unwrap().remove(0);
+            hd.wait().unwrap();
+            let mut want = vec![0u8; 128 * 64 * 4];
+            ho[0].read(0, &mut want).unwrap();
+
+            let ca = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![128, 64] }, &a_b).unwrap();
+            let cw1 = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![64, 64] }, &w1_b).unwrap();
+            let cw2 = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![64, 64] }, &w2_b).unwrap();
+            let (co, cd) = c_prog.execute(&[&ca, &cw1, &cw2], &[], &[]).unwrap().remove(0);
+            cd.wait().unwrap();
+            let mut got = vec![0u8; 128 * 64 * 4];
+            co[0].read(0, &mut got).unwrap();
+            eprintln!("=== END_SIM {tag} {case} ===");
+
+            let mut max_err = 0.0f32;
+            for i in 0..128 * 64 {
+                let g = f32::from_le_bytes(got[4 * i..4 * i + 4].try_into().unwrap());
+                let w = f32::from_le_bytes(want[4 * i..4 * i + 4].try_into().unwrap());
+                max_err = max_err.max((g - w).abs());
+            }
+            println!("PARITY {tag} {case} max_err={max_err:.6}");
+            assert!(max_err <= 0.05, "{tag} {case}: max_err={max_err}");
+        }
+
+        // `attn_gemm` & `chunk_o_gemm` emulated execution + deterministic output checksums.
+        {
+            let q_b = mk_bf16(2 * 64 * 64, 0.25);
+            let k_b = mk_bf16(2 * 64 * 64, 0.25);
+            let v_b = mk_bf16(2 * 64 * 64, 0.5);
+            let wo_b = mk_bf16(128 * 64, 0.125);
+            eprintln!("=== BEGIN_SIM {tag} attn_gemm ===");
+            let c_prog = cuda.compile(attn_gemm_mlir.as_bytes(), &[]).unwrap();
+            let cq = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 2, 64, 64] }, &q_b).unwrap();
+            let ck = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 2, 64, 64] }, &k_b).unwrap();
+            let cv = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 2, 64, 64] }, &v_b).unwrap();
+            let cwo = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![128, 64] }, &wo_b).unwrap();
+            let (co, cd) = c_prog.execute(&[&cq, &ck, &cv, &cwo], &[], &[]).unwrap().remove(0);
+            cd.wait().unwrap();
+            let mut got = vec![0u8; 64 * 64 * 4];
+            co[0].read(0, &mut got).unwrap();
+            eprintln!("=== END_SIM {tag} attn_gemm ===");
+            let y0 = f32::from_le_bytes(got[0..4].try_into().unwrap());
+            let y_last = f32::from_le_bytes(got[64 * 64 * 4 - 4..].try_into().unwrap());
+            println!("PARITY {tag} attn_gemm y0={y0:.6} y_last={y_last:.6}");
+            assert!((y0 - 8.0).abs() < 1e-3 && (y_last - 8.0).abs() < 1e-3, "{tag} attn_gemm: y0={y0} y_last={y_last}");
+        }
+        {
+            let q_b = mk_bf16(128 * 64, 1.0);
+            let z_b = vec![0u8; 128 * 64 * 2];
+            let mut h_vals = vec![0.0f32; 2 * 64 * 64];
+            for i in 0..64 {
+                h_vals[64 * 64 + i * 64 + i] = 1.0;
+            }
+            let h_b: Vec<u8> = h_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut wo_vals = vec![0u16; 64 * 64];
+            for i in 0..64 {
+                wo_vals[i * 64 + i] = 0x3f80;
+            }
+            let wo_b: Vec<u8> = wo_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            eprintln!("=== BEGIN_SIM {tag} chunk_o_gemm ===");
+            let c_prog = cuda.compile(chunk_o_gemm_mlir.as_bytes(), &[]).unwrap();
+            let cq = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 128, 1, 64] }, &q_b).unwrap();
+            let ck = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 128, 1, 64] }, &z_b).unwrap();
+            let cv = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![1, 128, 1, 64] }, &z_b).unwrap();
+            let ch = cuda.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![1, 1, 2, 64, 64] }, &h_b).unwrap();
+            let cwo = cuda.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![64, 64] }, &wo_b).unwrap();
+            let (co, cd) = c_prog.execute(&[&cq, &ck, &cv, &ch, &cwo], &[], &[]).unwrap().remove(0);
+            cd.wait().unwrap();
+            let mut got = vec![0u8; 128 * 64 * 4];
+            co[0].read(0, &mut got).unwrap();
+            eprintln!("=== END_SIM {tag} chunk_o_gemm ===");
+            let y0 = f32::from_le_bytes(got[0..4].try_into().unwrap());
+            let y1 = f32::from_le_bytes(got[64 * 64 * 4..64 * 64 * 4 + 4].try_into().unwrap());
+            println!("PARITY {tag} chunk_o_gemm y0={y0:.6} y1={y1:.6}");
+            assert_eq!(y0, 0.0, "{tag} chunk_o_gemm chunk 0 must be 0");
+            assert_eq!(y1, 1.0, "{tag} chunk_o_gemm chunk 1 must be 1");
         }
     }
 }
