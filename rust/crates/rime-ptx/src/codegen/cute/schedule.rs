@@ -1770,8 +1770,8 @@ pub fn lower_tiled_schedule(
             };
             if avp.rank != bvp.rank
                 || avp.data_type != bvp.data_type
-                || avp.box_outer != bvp.box_outer
-                || avp.box_inner != bvp.box_inner
+                || avp.outer_rows != bvp.outer_rows
+                || avp.inner_elems != bvp.inner_elems
                 || avp.swizzle != bvp.swizzle
             {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
