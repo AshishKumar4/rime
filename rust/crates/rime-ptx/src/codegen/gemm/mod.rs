@@ -47,8 +47,9 @@ pub use epilogue::{
 pub use grouped::{
     GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_pair, emit_grouped_tgmm_ptx, emit_grouped_tgmm_ptx_called, emit_grouped_tgmm_ptx_overwrite,
-    emit_grouped_tgmm_ptx_with_facts, plan_grouped_gmm_called, plan_grouped_gmm_with_facts, plan_grouped_tgmm_called,
-    plan_grouped_tgmm_pair, plan_grouped_tgmm_with_facts,
+    emit_grouped_tgmm_ptx_with_facts, grouped_offsets_arg_index, plan_grouped_gmm_called,
+    plan_grouped_gmm_with_facts, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+    plan_grouped_tgmm_with_facts,
 };
 pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
@@ -4937,7 +4938,7 @@ mod tests {
             emit_thread_block_quantize_store, emit_warp_block_quantize_store,
         };
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
+        use crate::codegen::rows::plan::BlockQuantFormat;
         use crate::codegen::machine::launch::{ParamVal, f32_bytes, run_ptx_grid};
         use crate::codegen::rows::quantize::emit_block_quantize_ptx;
 
@@ -5030,24 +5031,13 @@ mod tests {
         // `emit_quadlane_block_quantize_store` MUST pack `+0.0` (`0x00`, NEVER `0x88`),
         // matching `rows::quantize::emit_block_quantize_ptx` bit-for-bit.
         let neg_sub = vec![-1.0f32 / 1024.0; 16];
-        let rows_nv = emit_block_quantize_ptx(BlockQuantizeSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::F32,
-            format: BlockQuantFormat::NvFp4,
-            transpose: false,
-            tiled_scales: false,
-            dual_orientation: false,
-            tiled_scales_col: false,
-            batched: false,
-            has_live: false,
-            rounded_to: None,
-            dynamic_tensor_scale: false,
-            fused_gated_swiglu: false,
-            keep_activation: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 32,
-        })
+        let rows_nv = emit_block_quantize_ptx(test_block_quantize_spec(
+            TargetSm::Sm100a,
+            ReductionIoDType::F32,
+            BlockQuantFormat::NvFp4,
+            false,
+            32,
+        ))
         .unwrap();
         let rows_res = run_ptx_grid(
             &rows_nv.ptx_text,
@@ -14079,114 +14069,127 @@ mod tests {
             }
         }
 
-        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`, Row 20390 R12):
-        //    (a) 2-CTA `GroupedGmm` `GatheredRows` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
-        //        including negative, `>= M_src`, and past-group-end OOB rows.
+        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`, Row 20390 R12) + B128 wide-K:
+        //    (a) 2-CTA `GroupedGmm` `GatheredRows`: `tile_k = 64` (`num_atoms = 1`) uses overlapped
+        //        `.tile::gather4.cta_group::2` eliminating aux stager & `pfull_bars` relay, while
+        //        `tile_k = 256` (`num_atoms = 4`) uses parallel B128 `cp.async.cg` staging
+        //        (`L_B128_VEC_WSA`), both matching FP32 truth including negative & OOB rows.
         //    (b) 2-CTA `GroupedTgmm` `GatheredBoth` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
         //        including negative, `>= M_src`, and past-part OOB rows.
-        let (gm_src, gm_out, gn, gk, gg) = (100usize, 260usize, 128usize, 128usize, 2usize);
-        let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(
-            test_grouped_spec(
-                TargetSm::Sm100a,
-                GemmPlanRequest {
-                    output_dtype: GemmOutputDType::F32,
-                    gather_mode: GemmGatherMode::GatheredRows,
-                    requested_tile_m: 256,
-                    requested_tile_n: 128,
-                    requested_tile_k: 64,
-                    ..base_req(GemmKernelKind::GroupedGmm, gm_out as u32, gn as u32, gk as u32, gg as u32)
-                },
-            ),
-            sm100_2cta,
-        )
-        .unwrap();
-        assert!(
-            g4_gmm_k.ptx_text.contains(
-                "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
-            ),
-            "2-CTA gathered GMM must emit .tile::gather4.cta_group::2"
-        );
-        let g4_a_exp = &g4_gmm_k.formal_abi.tma_expectations[0];
-        let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[1];
-        assert_eq!(g4_a_exp.box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
-        let mut ga = vec![0.0f32; gm_src * gk];
-        for r in 0..gm_src {
-            for k in 0..gk {
-                ga[r * gk + k] = ((r * 7 + k * 3) % 11) as f32 * 0.25 - 1.0;
+        for &(tk_req, expect_g4, gk) in &[(64u32, true, 128usize), (256u32, false, 256usize)] {
+            let (gm_src, gm_out, gn, gg) = (100usize, 260usize, 128usize, 2usize);
+            let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(
+                test_grouped_spec(
+                    TargetSm::Sm100a,
+                    GemmPlanRequest {
+                        output_dtype: GemmOutputDType::F32,
+                        gather_mode: GemmGatherMode::GatheredRows,
+                        requested_tile_m: 256,
+                        requested_tile_n: 128,
+                        requested_tile_k: tk_req,
+                        ..base_req(GemmKernelKind::GroupedGmm, gm_out as u32, gn as u32, gk as u32, gg as u32)
+                    },
+                ),
+                sm100_2cta,
+            )
+            .unwrap();
+            if expect_g4 {
+                assert!(
+                    g4_gmm_k.ptx_text.contains(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
+                    ),
+                    "2-CTA gathered GMM (tk={tk_req}) must emit .tile::gather4.cta_group::2"
+                );
+                assert_eq!(g4_gmm_k.formal_abi.tma_expectations[0].box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
+            } else {
+                assert!(!g4_gmm_k.ptx_text.contains("tile::gather4"), "tk={tk_req} (>2 atoms) must use B128 cp.async");
+                assert_eq!(g4_gmm_k.formal_abi.tma_expectations.len(), 1, "tk={tk_req} must stage A via non-TMA copy while keeping TMA W");
             }
-        }
-        let mut gw = vec![0.0f32; gg * gn * gk];
-        for g in 0..gg {
-            for c in 0..gn {
+            let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[usize::from(expect_g4)];
+            let mut ga = vec![0.0f32; gm_src * gk];
+            for r in 0..gm_src {
                 for k in 0..gk {
-                    gw[(g * gn + c) * gk + k] = if g == 0 { 0.5 } else { -0.5 } * (((c + k) % 5) as f32 * 0.25 + 0.25);
+                    ga[r * gk + k] = ((r * 7 + k * 3) % 11) as f32 * 0.25 - 1.0;
                 }
             }
-        }
-        let g_offsets: Vec<i32> = vec![0, 130, 260];
-        let g_indices: Vec<i32> = (0..gm_out)
-            .map(|r| if r == 5 { -1 } else if r == 129 { gm_src as i32 + 3 } else { ((r * 13 + 7) % gm_src) as i32 })
-            .collect();
-        let g4_gmm_res = run_ptx_grid(
-            &g4_gmm_k.ptx_text,
-            [2, 1],
-            g4_gmm_k.threads_per_block,
-            g4_gmm_k.smem_bytes,
-            &[
-                ("tmap_a", tma2d(0, gm_src, gk, g4_a_exp)),
-                (
-                    "tmap_w",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma3d {
-                            buf: 1,
-                            batches: gg as u32,
-                            rows: gn as u32,
-                            cols: gk as u32,
-                            box_rows: g4_w_exp.box_dim[1],
-                            box_cols: g4_w_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        g4_w_exp.swizzle,
+            let mut gw = vec![0.0f32; gg * gn * gk];
+            for g in 0..gg {
+                for c in 0..gn {
+                    for k in 0..gk {
+                        gw[(g * gn + c) * gk + k] = if g == 0 { 0.5 } else { -0.5 } * (((c + k) % 5) as f32 * 0.25 + 0.25);
+                    }
+                }
+            }
+            let g_offsets: Vec<i32> = vec![0, 130, 260];
+            let g_indices: Vec<i32> = (0..gm_out)
+                .map(|r| if r == 5 { -1 } else if r == 129 { gm_src as i32 + 3 } else { ((r * 13 + 7) % gm_src) as i32 })
+                .collect();
+            let a_param = if expect_g4 {
+                ("tmap_a", tma2d(0, gm_src, gk, &g4_gmm_k.formal_abi.tma_expectations[0]))
+            } else {
+                ("p_a", ParamVal::Buf(0))
+            };
+            let g4_gmm_res = run_ptx_grid(
+                &g4_gmm_k.ptx_text,
+                [2, 1],
+                g4_gmm_k.threads_per_block,
+                g4_gmm_k.smem_bytes,
+                &[
+                    a_param,
+                    (
+                        "tmap_w",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma3d {
+                                buf: 1,
+                                batches: gg as u32,
+                                rows: gn as u32,
+                                cols: gk as u32,
+                                box_rows: g4_w_exp.box_dim[1],
+                                box_cols: g4_w_exp.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            g4_w_exp.swizzle,
+                        ),
                     ),
-                ),
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_gather", ParamVal::Buf(3)),
-                out_bound(&g4_gmm_k, 4, gm_out as u32, gn as u32, 4),
-                ("p_groups", ParamVal::U32(gg as u32)),
-                ("p_n", ParamVal::U32(gn as u32)),
-                ("p_k", ParamVal::U32(gk as u32)),
-                ("p_m_src", ParamVal::U32(gm_src as u32)),
-                ("p_m_out", ParamVal::U32(gm_out as u32)),
-            ],
-            vec![
-                bf16_bytes(&ga),
-                bf16_bytes(&gw),
-                g_offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                g_indices.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                f32_bytes(&vec![0.0f32; gm_out * gn]),
-            ],
-        );
-        let g4_out = read_f32s(&g4_gmm_res.buffers[4]);
-        for r in [0usize, 5, 127, 128, 129, 130, 195, 259] {
-            let g = usize::from(r >= 130);
-            let idx = g_indices[r];
-            for c in [0usize, 31, 64, 127] {
-                let want: f64 = if idx < 0 || (idx as usize) >= gm_src {
-                    0.0
-                } else {
-                    let sr = idx as usize;
-                    (0..gk)
-                        .map(|k| {
-                            bf16_to_f32(f32_to_bf16(ga[sr * gk + k])) as f64
-                                * bf16_to_f32(f32_to_bf16(gw[(g * gn + c) * gk + k])) as f64
-                        })
-                        .sum()
-                };
-                let got = g4_out[r * gn + c] as f64;
-                assert!(
-                    (got - want).abs() <= 1e-3 * want.abs().max(1.0),
-                    "2-CTA gather4 GMM ({r},{c},idx={idx}): got={got} want={want}"
-                );
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_gather", ParamVal::Buf(3)),
+                    out_bound(&g4_gmm_k, 4, gm_out as u32, gn as u32, 4),
+                    ("p_groups", ParamVal::U32(gg as u32)),
+                    ("p_n", ParamVal::U32(gn as u32)),
+                    ("p_k", ParamVal::U32(gk as u32)),
+                    ("p_m_src", ParamVal::U32(gm_src as u32)),
+                    ("p_m_out", ParamVal::U32(gm_out as u32)),
+                ],
+                vec![
+                    bf16_bytes(&ga),
+                    bf16_bytes(&gw),
+                    g_offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    g_indices.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    f32_bytes(&vec![0.0f32; gm_out * gn]),
+                ],
+            );
+            let g4_out = read_f32s(&g4_gmm_res.buffers[4]);
+            for r in [0usize, 5, 127, 128, 129, 130, 195, 259] {
+                let g = usize::from(r >= 130);
+                let idx = g_indices[r];
+                for c in [0usize, 31, 64, 127] {
+                    let want: f64 = if idx < 0 || (idx as usize) >= gm_src {
+                        0.0
+                    } else {
+                        let sr = idx as usize;
+                        (0..gk)
+                            .map(|k| {
+                                bf16_to_f32(f32_to_bf16(ga[sr * gk + k])) as f64
+                                    * bf16_to_f32(f32_to_bf16(gw[(g * gn + c) * gk + k])) as f64
+                            })
+                            .sum()
+                    };
+                    let got = g4_out[r * gn + c] as f64;
+                    assert!(
+                        (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                        "2-CTA gathered GMM tk={tk_req} ({r},{c},idx={idx}): got={got} want={want}"
+                    );
+                }
             }
         }
 
@@ -19237,13 +19240,12 @@ mod tests {
 
     #[test]
     fn fused_2slice_residual_nvfp4_sm100_k64_and_sm103_k96_end_to_end() {
-        use crate::codegen::abi::FormalParamRole;
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
-            run_ptx_grid_3d, swizzled_tma2d_param,
+            run_ptx_grid_3d,
         };
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
+        use crate::codegen::rows::plan::BlockQuantFormat;
         use crate::codegen::rows::quantize::{
             BlockQuantizeOptions, emit_block_quantize_ptx_with_options,
         };
@@ -19282,13 +19284,7 @@ mod tests {
         };
         let quantize_2slice = |sm: TargetSm, vals: &[f32], rows: usize, k: usize, tiled: bool| -> (Vec<u8>, Vec<u8>) {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            let bq_spec = BlockQuantizeSpec {
-                target_sm: sm, io_dtype: ReductionIoDType::Bf16, format: BlockQuantFormat::NvFp4,
-                transpose: false, tiled_scales: tiled, dual_orientation: false,
-                tiled_scales_col: false, batched: false, has_live: false, rounded_to: None,
-                dynamic_tensor_scale: false, fused_gated_swiglu: false, keep_activation: false,
-                accurate: false, uses_pdl: false, threads_per_block: 128,
-            };
+            let bq_spec = test_block_quantize_spec(sm, ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, tiled, 128);
             let kq = emit_block_quantize_ptx_with_options(
                 bq_spec,
                 BlockQuantizeOptions { slices: &[0, 1], slice_planes: true, ..Default::default() },
@@ -19446,22 +19442,13 @@ mod tests {
                 assert_eq!(grid, [8, 1, 1], "{label}: odd 3-tile N must round up to 2 full 4-CTA clusters");
             }
             let buffers = vec![a_codes.clone(), b_codes.clone(), a_scales, b_scales, vec![0u8; m * n * 4]];
-            let mut params: Vec<(&str, ParamVal)> = Vec::with_capacity(kern.formal_abi.param_roles.len());
-            for (pidx, (p, role)) in kern.module.kernels[0].params.iter().zip(&kern.formal_abi.param_roles).enumerate() {
-                let name = p.name.as_str();
-                let val = match *role {
-                    FormalParamRole::TmaInput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 0, ((2 * m) as u32, (k / 2) as u32), 1),
-                    FormalParamRole::TmaInput(1) => swizzled_tma2d_param(&kern.formal_abi, pidx, 1, ((2 * n) as u32, (k / 2) as u32), 1),
-                    FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 4, (m as u32, n as u32), 4),
-                    FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
-                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(4),
-                    FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m as u32),
-                    FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(n as u32),
-                    FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(k as u32),
-                    other => panic!("{label}: unexpected role {other:?} ({name})"),
-                };
-                params.push((name, val));
-            }
+            let params = bind_dense_tma_test_params(
+                &kern,
+                label,
+                ((2 * m) as u32, (2 * n) as u32, (k / 2) as u32),
+                (m as u32, n as u32, k as u32),
+                4,
+            );
             let res = run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &params, buffers);
             let got = read_f32s(&res.buffers[4]);
 
@@ -21989,6 +21976,73 @@ mod tests {
                 }
             }
         }
+
+        // 3. Sm86 (`72` SMs > `FULL_SCRATCH_CLUSTERS = 64`) & Hopper persistent Split-K scratch
+        //    coverage regression witness: output/scratch addressing (`%rd_out_off`/`%rd_out_ptr`)
+        //    must never taint input-staging `cp.async` registers (`%rd_acp*` under `hoist_cp_async`
+        //    or `%rd_ep_ptr` under `emit_stage_rows`) on either Atomic (`only_reduces_into`) or
+        //    Ordered (`closed_static_noncommuting_producer`) persistent launches, covering the
+        //    `simple-dit-b`, `simple-mmdit-b`, and `wan` model shapes.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        for &(label, m, n, k, b_kn, deterministic, tm, tn, tk, splits) in &[
+            ("sm86_atomic_hoisted_nk", 512u32, 512u32, 1024u32, false, false, 64u32, 64u32, 32u32, 4u32),
+            ("sm86_atomic_hoisted_kn", 512, 512, 1024, true, false, 64, 64, 32, 4),
+            ("sm86_simple_dit_b_dw", 768, 3072, 8192, false, false, 64, 64, 32, 4),
+            ("sm86_simple_mmdit_b_qkv_dw", 768, 2304, 8192, false, false, 64, 64, 32, 4),
+            ("sm86_wan_ffn_dw", 1536, 8960, 2560, true, false, 64, 64, 32, 4),
+            ("sm86_wan_stage_rows_unaligned_kn", 512, 514, 1024, true, false, 64, 64, 32, 4),
+            ("sm86_ordered_persistent", 256, 192, 128, false, true, 64, 32, 32, 4),
+            ("sm86_ordered_wan_unaligned_kn", 256, 194, 256, true, true, 64, 32, 32, 4),
+        ] {
+            let spec = Stage4GemmSpec {
+                b_kn,
+                ..mk_spec(
+                    TargetSm::Sm86, m, n, k, GemmOutputDType::Bf16, GemmEpilogue::Plain,
+                    tm, tn, tk, splits,
+                )
+            };
+            let pair = emit_stage4_gemm_pair_for(spec, sm86, Hooks::default(), deterministic)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: expected SplitPair"));
+            let b_dims = if b_kn { [k as u64, n as u64, 1, 1, 1] } else { [n as u64, k as u64, 1, 1, 1] };
+            let ops = [
+                BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: b_dims },
+            ];
+            let rets = [BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+            let sums_grid = pair.sums.formal_abi.eval_launch(TargetSm::Sm86, &ops, &[], &[], None).unwrap().grid();
+            assert!(
+                sums_grid[0] > 64,
+                "{label}: test must exceed FULL_SCRATCH_CLUSTERS=64 (got grid={sums_grid:?})"
+            );
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.sums.module.kernels[0], &pair.sums.formal_abi, TargetSm::Sm86, &ops, &[], &[],
+            )
+            .unwrap_or_else(|why| panic!("{label} sums scratch coverage failed: {why}"));
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.finish.module.kernels[0], &pair.finish.formal_abi, TargetSm::Sm86, &ops, &rets, &[],
+            )
+            .unwrap_or_else(|why| panic!("{label} finish scratch coverage failed: {why}"));
+        }
+        // Hopper (`132` SMs > 64) ordered Split-K sums scratch isolation witness.
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let hop_spec = mk_spec(TargetSm::Sm90a, 256, 256, 1024, GemmOutputDType::Bf16, GemmEpilogue::Plain, 128, 128, 64, 4);
+        let hop_pair = emit_stage4_gemm_pair_for(hop_spec, sm90, Hooks::default(), true)
+            .unwrap()
+            .expect("sm90 ordered SplitPair");
+        let hop_ops = [
+            BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [256, 1024, 1, 1, 1] },
+            BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [256, 1024, 1, 1, 1] },
+        ];
+        let hop_rets = [BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [256, 256, 1, 1, 1] }];
+        crate::codegen::protocol::verify_launch_scratch_coverage(
+            &hop_pair.sums.module.kernels[0], &hop_pair.sums.formal_abi, TargetSm::Sm90a, &hop_ops, &[], &[],
+        )
+        .unwrap_or_else(|why| panic!("sm90 ordered sums scratch coverage failed: {why}"));
+        crate::codegen::protocol::verify_launch_scratch_coverage(
+            &hop_pair.finish.module.kernels[0], &hop_pair.finish.formal_abi, TargetSm::Sm90a, &hop_ops, &hop_rets, &[],
+        )
+        .unwrap_or_else(|why| panic!("sm90 ordered finish scratch coverage failed: {why}"));
     }
 
     #[test]
@@ -23352,6 +23406,685 @@ mod tests {
             let src_out = eval_case(16, [0, 7, 16], &perm, &scales_16, false);
             let rtd_out = eval_case(16, [0, 7, 16], &perm, &scales_16, true);
             assert_ne!(src_out, rtd_out, "{tag} top_k==1 routed vs source indexing must differ");
+        }
+    }
+
+    #[test]
+    fn grouped_gmm_k_parted_blackwell_matches_dual_product() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+        use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let mk_kp_spec = |dtype: MmaDType, m: u32, n: u32, k: u32, groups: u32, tile_k: u32| {
+            GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    dtype,
+                    output_dtype: GemmOutputDType::F32,
+                    m,
+                    n,
+                    k,
+                    groups,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: tile_k,
+                    requested_stages: 2,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            }
+        };
+        let (m, n, k_half, g) = (160u32, 128u32, 128u32, 4u32);
+        let bank_g = 6u32;
+        let first_off = 2u32;
+        let k = 2 * k_half;
+        let spec = mk_kp_spec(MmaDType::Bf16, m, n, k, g, 64);
+        let call = GroupedCall { first: true, k_parted: true, ..GroupedCall::default() };
+        let kernel = emit_grouped_gmm_ptx_called(spec, facts, call).expect("k_parted GMM emits cleanly");
+        assert_eq!(kernel.formal_abi.tma_expectations.len(), 4);
+        assert_eq!(kernel.formal_abi.arg_specs.len(), 6);
+
+        let bounds = [0u32, 37, 81, 129, m];
+        let a0_f: Vec<f32> = (0..(m * k_half) as usize)
+            .map(|i| (((i / k_half as usize) % 7 + (i % k_half as usize) % 5 + 1) as f32) * 0.0625)
+            .collect();
+        let a1_f: Vec<f32> = (0..(m * k_half) as usize)
+            .map(|i| ((((i / k_half as usize) * 3 + (i % k_half as usize)) % 9 + 1) as f32) * 0.03125)
+            .collect();
+        let w0_f: Vec<f32> = (0..(bank_g * n * k_half) as usize)
+            .map(|i| {
+                let bg = i / (n * k_half) as usize;
+                let rem = i % (n * k_half) as usize;
+                let c = rem / k_half as usize;
+                let kk = rem % k_half as usize;
+                ((bg + c % 11 + kk % 7 + 1) as f32) * 0.03125
+            })
+            .collect();
+        let w1_f: Vec<f32> = (0..(bank_g * n * k_half) as usize)
+            .map(|i| {
+                let bg = i / (n * k_half) as usize;
+                let rem = i % (n * k_half) as usize;
+                let c = rem / k_half as usize;
+                let kk = rem % k_half as usize;
+                ((bg * 2 + c % 13 + kk % 5 + 1) as f32) * 0.03125
+            })
+            .collect();
+        let off_b: Vec<u8> = bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let first_b = first_off.to_le_bytes().to_vec();
+        let out_b = vec![0u8; (m * n * 4) as usize];
+
+        let grid_x = match kernel.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        let swz_a = kernel.formal_abi.tma_expectations[0].swizzle;
+        let swz_w = kernel.formal_abi.tma_expectations[1].swizzle;
+        let mk_a = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: m,
+                    cols: k_half,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                swz_a,
+            )
+        };
+        let mk_w = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma3d {
+                    buf,
+                    batches: bank_g,
+                    rows: n,
+                    cols: k_half,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                swz_w,
+            )
+        };
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [grid_x, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("tmap_a", mk_a(0)),
+                ("tmap_w", mk_w(1)),
+                ("tmap_a1", mk_a(2)),
+                ("tmap_w1", mk_w(3)),
+                ("p_offsets", ParamVal::Buf(4)),
+                ("p_first", ParamVal::Buf(5)),
+                ("p_out", ParamVal::Buf(6)),
+                ("p_groups", ParamVal::U32(g)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m)),
+                ("p_m_out", ParamVal::U32(m)),
+                ("p_bank", ParamVal::U32(bank_g)),
+            ],
+            vec![bf16_bytes(&a0_f), bf16_bytes(&w0_f), bf16_bytes(&a1_f), bf16_bytes(&w1_f), off_b, first_b, out_b],
+        );
+        let got = read_f32s(&res.buffers[6]);
+        for gi in 0..g as usize {
+            let bg = (first_off as usize) + gi;
+            for r in bounds[gi] as usize..bounds[gi + 1] as usize {
+                for c in 0..n as usize {
+                    let mut ref_sum = 0.0f32;
+                    for kk in 0..k_half as usize {
+                        let av0 = bf16_to_f32(f32_to_bf16(a0_f[r * k_half as usize + kk]));
+                        let wv0 = bf16_to_f32(f32_to_bf16(w0_f[(bg * n as usize + c) * k_half as usize + kk]));
+                        let av1 = bf16_to_f32(f32_to_bf16(a1_f[r * k_half as usize + kk]));
+                        let wv1 = bf16_to_f32(f32_to_bf16(w1_f[(bg * n as usize + c) * k_half as usize + kk]));
+                        ref_sum += av0 * wv0 + av1 * wv1;
+                    }
+                    assert_eq!(
+                        got[r * n as usize + c],
+                        ref_sum,
+                        "k_parted exact dyadic mismatch g={gi} r={r} c={c}"
+                    );
+                }
+            }
+        }
+
+        // Single-group partial offsets `[0, m - 16]` on `k_parts=2` (unbanked): active rows
+        // `[0, m - 16)` match exact dual product while inactive rows `[m - 16, m)` stay untouched.
+        let partial_m = m - 16;
+        let single_spec = GroupedGemmSpec {
+            req: GemmPlanRequest { groups: 1, ..spec.req },
+            ..spec
+        };
+        let single_kern = emit_grouped_gmm_ptx_called(
+            single_spec,
+            facts,
+            GroupedCall { k_parted: true, ..GroupedCall::default() },
+        )
+        .expect("single-group k_parted GMM emits cleanly");
+        assert_eq!(single_kern.formal_abi.arg_specs.len(), 5);
+        let single_grid_x = match single_kern.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        let single_w0_f = w0_f[..(n * k_half) as usize].to_vec();
+        let single_w1_f = w1_f[..(n * k_half) as usize].to_vec();
+        let partial_off_b: Vec<u8> = [0u32, partial_m].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let partial_out_b: Vec<u8> = std::iter::repeat_n(7.5f32.to_le_bytes(), (m * n) as usize)
+            .flatten()
+            .collect();
+        let mk_w_single = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma3d {
+                    buf,
+                    batches: 1,
+                    rows: n,
+                    cols: k_half,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                single_kern.formal_abi.tma_expectations[1].swizzle,
+            )
+        };
+        let partial_res = run_ptx_grid(
+            &single_kern.ptx_text,
+            [single_grid_x, 1],
+            single_kern.threads_per_block,
+            single_kern.smem_bytes,
+            &[
+                ("tmap_a", mk_a(0)),
+                ("tmap_w", mk_w_single(1)),
+                ("tmap_a1", mk_a(2)),
+                ("tmap_w1", mk_w_single(3)),
+                ("p_offsets", ParamVal::Buf(4)),
+                ("p_out", ParamVal::Buf(5)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m)),
+                ("p_m_out", ParamVal::U32(m)),
+            ],
+            vec![
+                bf16_bytes(&a0_f),
+                bf16_bytes(&single_w0_f),
+                bf16_bytes(&a1_f),
+                bf16_bytes(&single_w1_f),
+                partial_off_b,
+                partial_out_b,
+            ],
+        );
+        let partial_got = read_f32s(&partial_res.buffers[5]);
+        for r in 0..m as usize {
+            for c in 0..n as usize {
+                if r < partial_m as usize {
+                    let mut ref_sum = 0.0f32;
+                    for kk in 0..k_half as usize {
+                        let av0 = bf16_to_f32(f32_to_bf16(a0_f[r * k_half as usize + kk]));
+                        let wv0 = bf16_to_f32(f32_to_bf16(single_w0_f[c * k_half as usize + kk]));
+                        let av1 = bf16_to_f32(f32_to_bf16(a1_f[r * k_half as usize + kk]));
+                        let wv1 = bf16_to_f32(f32_to_bf16(single_w1_f[c * k_half as usize + kk]));
+                        ref_sum += av0 * wv0 + av1 * wv1;
+                    }
+                    assert_eq!(partial_got[r * n as usize + c], ref_sum, "partial active ({r},{c})");
+                } else {
+                    assert_eq!(
+                        partial_got[r * n as usize + c],
+                        0.0,
+                        "partial unrouted tail row {r} col {c} must be zero-filled"
+                    );
+                }
+            }
+        }
+
+        // Packed `U8` (`[128, 256]` = 512 logical elements/half) vs native `F4E2M1Fn` (`[128, 512]`/half)
+        // `k_parts=2` NVFP4 (`total K = 1024`) with nonzero values in the upper half of BOTH parts
+        // (elements `256..512`, bytes `128..256`): ABI `LogicalFixed(512)` accepts both U8[128,256]
+        // and F4E2M1Fn[128,512] (rejecting half-width U8[128,128]), `p_k == 1024`, and execution
+        // matches exact FP4 dual product including the upper halves.
+        let (fm, fn_, fk_half) = (128usize, 128usize, 512usize);
+        let fk_total = 2 * fk_half;
+        let fp4_spec = mk_kp_spec(MmaDType::NvFp4, fm as u32, fn_ as u32, fk_total as u32, 1, 128);
+        let fp4_kern = emit_grouped_gmm_ptx_called(
+            fp4_spec,
+            facts,
+            GroupedCall { k_parted: true, ..GroupedCall::default() },
+        )
+        .expect("FP4 k_parts=2 GMM emits cleanly");
+        let fp4_ret = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [fm as u64, fn_ as u64, 1, 1, 1] }];
+        let fp4_off_c = BufferContract { dtype: BufferDType::S32, rank: 1, dims: [2, 1, 1, 1, 1] };
+        for (in_dt, half_dim) in [
+            (BufferDType::U8, (fk_half / 2) as u64),
+            (BufferDType::F4E2M1Fn, fk_half as u64),
+        ] {
+            let a_c = BufferContract { dtype: in_dt, rank: 2, dims: [fm as u64, half_dim, 1, 1, 1] };
+            let w_c = BufferContract { dtype: in_dt, rank: 3, dims: [1, fn_ as u64, half_dim, 1, 1] };
+            let launch = fp4_kern
+                .formal_abi
+                .eval_launch(sm, &[a_c, w_c, a_c, w_c, fp4_off_c], &fp4_ret, &[], None)
+                .unwrap_or_else(|e| panic!("FP4 k_parts=2 ABI must accept {in_dt:?} dim={half_dim}: {e:?}"));
+            assert!(
+                launch
+                    .bindings()
+                    .contains(&KernelParamBinding::ScalarU32(fk_total as u32)),
+                "{in_dt:?}: ABI must bind logical p_k={fk_total}"
+            );
+        }
+        let bad_u8_a = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [fm as u64, (fk_half / 4) as u64, 1, 1, 1] };
+        let bad_u8_w = BufferContract { dtype: BufferDType::U8, rank: 3, dims: [1, fn_ as u64, (fk_half / 4) as u64, 1, 1] };
+        assert!(
+            fp4_kern
+                .formal_abi
+                .eval_launch(sm, &[bad_u8_a, bad_u8_w, bad_u8_a, bad_u8_w, fp4_off_c], &fp4_ret, &[], None)
+                .is_err(),
+            "half-width U8[128,128] must be rejected by LogicalFixed(512)"
+        );
+        let nibs: [u8; 6] = [0x1, 0x2, 0x3, 0x9, 0xA, 0xB];
+        let fk_bytes = fk_half / 2;
+        let pack_fp4_mat = |rows: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            let mut packed = vec![0u8; rows * fk_bytes];
+            let mut vals = vec![0.0f32; rows * fk_half];
+            for r in 0..rows {
+                for kk in 0..fk_half {
+                    // Place distinct nonzero nibbles across BOTH lower (`0..256`) and upper
+                    // (`256..512`, packed bytes `128..256`) halves so skipping the upper half fails.
+                    let nib = if kk == 0 || kk == 256 || kk == 384 || (r + kk + seed).is_multiple_of(17) {
+                        nibs[(r * 3 + kk * 5 + seed) % nibs.len()]
+                    } else {
+                        0
+                    };
+                    vals[r * fk_half + kk] = e2m1(nib);
+                    packed[r * fk_bytes + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                }
+            }
+            (packed, vals)
+        };
+        let (fa0_b, fa0_v) = pack_fp4_mat(fm, 1);
+        let (fw0_b, fw0_v) = pack_fp4_mat(fn_, 2);
+        let (fa1_b, fa1_v) = pack_fp4_mat(fm, 3);
+        let (fw1_b, fw1_v) = pack_fp4_mat(fn_, 4);
+        let fp4_off_b: Vec<u8> = [0u32, fm as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fp4_grid_x = match fp4_kern.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        let fp4_swz_a = fp4_kern.formal_abi.tma_expectations[0].swizzle;
+        let fp4_swz_w = fp4_kern.formal_abi.tma_expectations[1].swizzle;
+        let mk_fp4_a = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: fm as u32,
+                    cols: fk_bytes as u32,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 1,
+                }),
+                fp4_swz_a,
+            )
+        };
+        let mk_fp4_w = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma3d {
+                    buf,
+                    batches: 1,
+                    rows: fn_ as u32,
+                    cols: fk_bytes as u32,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 1,
+                }),
+                fp4_swz_w,
+            )
+        };
+        let fp4_res = run_ptx_grid(
+            &fp4_kern.ptx_text,
+            [fp4_grid_x, 1],
+            fp4_kern.threads_per_block,
+            fp4_kern.smem_bytes,
+            &[
+                ("tmap_a", mk_fp4_a(0)),
+                ("tmap_w", mk_fp4_w(1)),
+                ("tmap_a1", mk_fp4_a(2)),
+                ("tmap_w1", mk_fp4_w(3)),
+                ("p_offsets", ParamVal::Buf(4)),
+                ("p_out", ParamVal::Buf(5)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(fn_ as u32)),
+                ("p_k", ParamVal::U32(fk_total as u32)),
+                ("p_m_src", ParamVal::U32(fm as u32)),
+                ("p_m_out", ParamVal::U32(fm as u32)),
+            ],
+            vec![fa0_b, fw0_b, fa1_b, fw1_b, fp4_off_b, vec![0u8; fm * fn_ * 4]],
+        );
+        let fp4_got = read_f32s(&fp4_res.buffers[5]);
+        for r in 0..fm {
+            for c in 0..fn_ {
+                let mut ref_sum = 0.0f32;
+                for kk in 0..fk_half {
+                    ref_sum += fa0_v[r * fk_half + kk] * fw0_v[c * fk_half + kk]
+                        + fa1_v[r * fk_half + kk] * fw1_v[c * fk_half + kk];
+                }
+                assert!(
+                    (fp4_got[r * fn_ + c] - ref_sum).abs() <= 1e-3,
+                    "FP4 k_parts=2 upper-half mismatch ({r},{c}): got {} want {ref_sum}",
+                    fp4_got[r * fn_ + c],
+                );
+            }
+        }
+    }
+
+    fn test_block_quantize_spec(
+        target_sm: TargetSm,
+        io_dtype: crate::codegen::reduction::ReductionIoDType,
+        format: crate::codegen::rows::BlockQuantFormat,
+        tiled_scales: bool,
+        threads_per_block: u32,
+    ) -> crate::codegen::rows::BlockQuantizeSpec {
+        crate::codegen::rows::BlockQuantizeSpec {
+            target_sm, io_dtype, format, tiled_scales, threads_per_block,
+            transpose: false, dual_orientation: false, tiled_scales_col: false, batched: false,
+            has_live: false, rounded_to: None, dynamic_tensor_scale: false,
+            fused_gated_swiglu: false, keep_activation: false, accurate: false, uses_pdl: false,
+        }
+    }
+
+    fn bind_dense_tma_test_params<'a>(
+        kern: &'a GeneratedKernel,
+        label: &str,
+        (a_rows, b_rows, in_k): (u32, u32, u32),
+        (m, n, k): (u32, u32, u32),
+        ret_buf: usize,
+    ) -> Vec<(&'a str, crate::codegen::machine::launch::ParamVal)> {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::machine::launch::{ParamVal, swizzled_tma2d_param};
+        kern.module.kernels[0]
+            .params
+            .iter()
+            .zip(&kern.formal_abi.param_roles)
+            .enumerate()
+            .map(|(pidx, (p, role))| {
+                let name = p.name.as_str();
+                let val = match *role {
+                    FormalParamRole::TmaInput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 0, (a_rows, in_k), 1),
+                    FormalParamRole::TmaInput(1) => swizzled_tma2d_param(&kern.formal_abi, pidx, 1, (b_rows, in_k), 1),
+                    FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, ret_buf, (m, n), 4),
+                    FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(ret_buf),
+                    FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m),
+                    FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(n),
+                    FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(k),
+                    other => panic!("{label}: unexpected role {other:?} ({name})"),
+                };
+                (name, val)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blackwell_dense_mxfp8_direct_tma_and_rotating_tmem_matches_fp64() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, read_f32s,
+            run_ptx_grid_3d,
+        };
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::{BlockQuantFormat, emit_block_quantize_ptx};
+        use crate::codegen::tma::{BufferContract, BufferDType};
+
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let quantize_mx = |vals: &[f32], rows: usize, k: usize, tiled: bool| -> (Vec<u8>, Vec<u8>) {
+            let kq = emit_block_quantize_ptx(test_block_quantize_spec(
+                sm,
+                ReductionIoDType::Bf16,
+                BlockQuantFormat::MxFp8,
+                tiled,
+                128,
+            ))
+            .unwrap();
+            let q_args = [BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [rows as u64, k as u64, 1, 1, 1] }];
+            let scale_ret = if tiled {
+                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [(rows / 128) as u64, (k / 128) as u64, 32, 16, 1] }
+            } else {
+                BufferContract { dtype: BufferDType::U8, rank: 2, dims: [rows as u64, (k / 32) as u64, 1, 1, 1] }
+            };
+            let q_rets = [BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 2, dims: [rows as u64, k as u64, 1, 1, 1] }, scale_ret];
+            let grid = kq.formal_abi.eval_launch(sm, &q_args, &q_rets, &[], None).unwrap().grid();
+            let q_params = [
+                ("p_x", ParamVal::Buf(0)), ("p_codes", ParamVal::Buf(1)), ("p_scales", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(k as u32)),
+            ];
+            let res = run_ptx_grid_3d(
+                &kq.ptx_text, grid, kq.threads_per_block, kq.smem_bytes, &q_params,
+                vec![bf16_bytes(vals), vec![0u8; rows * k], vec![0u8; rows * (k / 32)]],
+            );
+            (res.buffers[1].clone(), res.buffers[2].clone())
+        };
+        let decode_mx = |codes: &[u8], scales: &[u8], rows: usize, k: usize| -> Vec<f64> {
+            let k_blks = k / 32;
+            let mut out = vec![0.0f64; rows * k];
+            for r in 0..rows {
+                for blk in 0..k_blks {
+                    let sb = scales[r * k_blks + blk];
+                    let s = if sb == 0 { 0.0f64 } else { 2.0f64.powi(i32::from(sb) - 127) };
+                    for j in 0..32 {
+                        out[r * k + blk * 32 + j] =
+                            f64::from(e4m3fn_to_f32(codes[r * k + blk * 32 + j])) * s;
+                    }
+                }
+            }
+            out
+        };
+
+        // Cover both 1-CTA (`128x128x128`) and 2-CTA (`256x256x128`) direct-TMA MXFP8 Dense
+        // with varying exponents across rows & K, 5 K-steps wrapping past 4 rotating TMEM scale
+        // slots, and persistent multi-tile transition (2 M-tiles each).
+        for (label, m, n, k, tm, tn, tk, want_cluster) in [
+            ("1cta_128x128x128_direct_tma", 256usize, 128usize, 640usize, 128u32, 128u32, 128u32, 1u32),
+            ("2cta_256x256x128_direct_tma", 512usize, 256usize, 640usize, 256u32, 256u32, 128u32, 2u32),
+        ] {
+            let a_vals: Vec<f32> = (0..m * k)
+                .map(|i| {
+                    let r = i / k;
+                    let kk = i % k;
+                    let exp = 2.0f32.powi((((r / 32) * 3 + (kk / 32) * 5) % 7) as i32 - 3);
+                    let base = ((((i * 13 + 7) % 41) as f32) - 20.0) * 0.05;
+                    bf16_to_f32(f32_to_bf16(base * exp))
+                })
+                .collect();
+            let b_vals: Vec<f32> = (0..n * k)
+                .map(|i| {
+                    let c = i / k;
+                    let kk = i % k;
+                    let exp = 2.0f32.powi((((c / 32) * 5 + (kk / 32) * 3 + 1) % 7) as i32 - 3);
+                    let base = ((((i * 17 + 11) % 37) as f32) - 18.0) * 0.05;
+                    bf16_to_f32(f32_to_bf16(base * exp))
+                })
+                .collect();
+            let (a_codes, a_scales) = quantize_mx(&a_vals, m, k, true);
+            let (b_codes, b_scales) = quantize_mx(&b_vals, n, k, true);
+            let (_, a_sc_lin) = quantize_mx(&a_vals, m, k, false);
+            let (_, b_sc_lin) = quantize_mx(&b_vals, n, k, false);
+            let a_ref = decode_mx(&a_codes, &a_sc_lin, m, k);
+            let b_ref = decode_mx(&b_codes, &b_sc_lin, n, k);
+
+            let spec = Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::F8E4M3,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: tm,
+                    requested_tile_n: tn,
+                    requested_tile_k: tk,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: true,
+                round_pre_act: false,
+            };
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            assert!(!kern.ptx_text.contains("L_ROLE_AUX:"), "{label}: must eliminate L_ROLE_AUX");
+            if want_cluster == 1 {
+                assert!(!kern.ptx_text.contains("L_MMA_PEER:"), "{label}: 1-CTA must not emit L_MMA_PEER");
+            }
+            assert!(kern.ptx_text.contains("%r_sf_step"), "{label}: must rotate TMEM scale slots");
+            let has_local_bulk = kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
+                matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::BulkLoad { cluster: false, .. },
+                        ..
+                    }
+                )
+            });
+            assert!(has_local_bulk, "{label}: expected local shared::cta BulkLoad (PTX ISA §9.7.8.24.5)");
+
+            let args = [
+                BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 2, dims: [m as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 2, dims: [n as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [(m / 128) as u64, (k / 128) as u64, 32, 16, 1] },
+                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [(n / 128) as u64, (k / 128) as u64, 32, 16, 1] },
+            ];
+            let ret = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+            let grid = kern.formal_abi.eval_launch(sm, &args, &ret, &[], None).unwrap().grid();
+            let buffers = vec![a_codes, b_codes, a_scales, b_scales, vec![0u8; m * n * 4]];
+            let params = bind_dense_tma_test_params(
+                &kern,
+                label,
+                (m as u32, n as u32, k as u32),
+                (m as u32, n as u32, k as u32),
+                4,
+            );
+            let res = run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &params, buffers);
+            let got = read_f32s(&res.buffers[4]);
+            assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite output");
+            let mut max_err = 0.0f64;
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        acc += a_ref[r * k + kk] * b_ref[c * k + kk];
+                    }
+                    let err = (f64::from(got[r * n + c]) - acc).abs();
+                    if err > max_err {
+                        max_err = err;
+                    }
+                }
+            }
+            assert!(max_err < 1e-3, "{label}: max_err={max_err:.3e} vs exact fp64 dequantized MXFP8");
+        }
+        // Verify NVFP4 2-CTA K96 triple loop + direct TMA passes formal cluster verification.
+        let nv_k96 = emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::NvFp4,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                    m: 256,
+                    n: 256,
+                    k: 768,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 256,
+                    requested_tile_n: 256,
+                    requested_tile_k: 256,
+                    requested_stages: 3,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: true,
+                round_pre_act: false,
+            },
+            facts,
+        )
+        .unwrap();
+        assert!(!nv_k96.ptx_text.contains("L_ROLE_AUX:"), "NVFP4 K96 direct-TMA scales must eliminate L_ROLE_AUX");
+        assert!(nv_k96.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
+            matches!(
+                s,
+                crate::codegen::inst::PtxStmt::Op {
+                    inst: crate::codegen::inst::PtxInst::BulkLoad { cluster: false, .. },
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn dense_gemm_output_tma_symbol_separates_equal_grid_abi_variants() {
+        // Equal-grid output TMA vs raw-pointer ABI boundary (`N=4096` aligned vs `N=4095` unaligned):
+        // both Hopper and Blackwell must key the derived output epilogue variant into the kernel
+        // symbol so `tmap_out` and `p_out` ABIs never collide under one symbol name (`ir.rs:16-20`).
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let make_spec = |n: u32| Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    m: 4096,
+                    n,
+                    k: 4096,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: 64,
+                    requested_stages: 4,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let aligned = plan_stage4_gemm_with_facts(make_spec(4096), facts).unwrap();
+            let unaligned = plan_stage4_gemm_with_facts(make_spec(4095), facts).unwrap();
+            assert_eq!(
+                aligned.launch_plan.unwrap().active_ctas,
+                unaligned.launch_plan.unwrap().active_ctas,
+                "{sm:?}: test requires equal persistent grids at N=4096 vs N=4095",
+            );
+            assert_eq!(aligned.formal_abi.tma_expectations.len(), 3, "{sm:?} N=4096 must use tmap_out");
+            assert_eq!(unaligned.formal_abi.tma_expectations.len(), 2, "{sm:?} N=4095 must fall back to p_out");
+            assert_ne!(
+                aligned.kernel_name, unaligned.kernel_name,
+                "{sm:?}: equal-grid N=4096 (tmap_out) vs N=4095 (p_out) must not collide on symbol",
+            );
         }
     }
 }

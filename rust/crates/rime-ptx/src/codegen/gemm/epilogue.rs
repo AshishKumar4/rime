@@ -948,17 +948,15 @@ pub fn derive_gemm_plan_for_destination(
     Ok((plan, b_kn_swz))
 }
 
-/// Masks out-of-group token elements (`t < gstart || t >= gend`) to zero in SMEM for BOTH A and B
-/// operands of a straddling block-scaled `tgmm` tile, using exact CuTe `Swizzle<B,4,3>` addressing
-/// on TMA tiles or core-matrix `(LBO=128, SBO=8*row_bytes)` addressing on non-TMA tiles.
-///
-/// Fast-path skips interior tiles (`t >= gstart && t + tile_k <= gend`) in 5 instructions with
-/// zero SMEM traffic. On straddling tiles, ends with `fence.proxy.async.shared::cta` + CTA/cluster
-/// barrier so `tcgen05.mma` observes the masked zeros before multiplying (preventing neighbor
-/// Inf/NaN × 0 -> NaN).
+/// Zeroes out-of-group token elements `[t, t + tile_k) \ [gstart, gend)` inside a staged TMA TGMM
+/// tile (`A` + `B`, preventing neighbor Inf/NaN × 0 -> NaN) using an outlined cold block
+/// (`cold_body`), leaving only the 5-instruction fast-path guard inline inside `L_AUX_K` and
+/// unifying 16B-aligned (`st.shared.u64 0 × 2`) and unaligned byte/nibble masking into one loop
+/// per plane so tight 64-reg kernels avoid duplicate-loop code bloat.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body: &mut Vec<String>,
+    cold_body: &mut Vec<String>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_k: u32,
@@ -966,8 +964,6 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     local_n: u32,
     a_bytes: u32,
     threads: u32,
-    cta_group: u32,
-    emit_sync: bool,
     sbase: &str,
     t_reg: &str,
     gstart_reg: &str,
@@ -982,81 +978,129 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("add.u32 %r_tmp, {t_reg}, {tile_k};"));
     body.push(format!("setp.gt.u32 %p_r_in, %r_tmp, {gend_reg};"));
     body.push("or.pred %p_k_in, %p_k_in, %p_r_in;".into());
-    body.push(format!("@!%p_k_in bra L_KMASK_DONE_{tag};"));
+    body.push(format!("@%p_k_in bra L_KMASK_COLD_{tag};"));
+    body.push(format!("L_KMASK_DONE_{tag}:"));
 
-    for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
+    cold_body.push(format!("L_KMASK_COLD_{tag}:"));
+
+    let row_pow2 = row_bytes >= 16 && row_bytes.is_power_of_two();
+    let atom_pow2 = atom_bytes >= 16 && atom_bytes.is_power_of_two();
+    let vec_ok = row_pow2 && atom_pow2;
+    if vec_ok {
+        let align_mask: u32 = if is_fp4 { 31 } else { 15 };
+        cold_body.push(format!("or.b32 %r_tmp, {t_reg}, {gstart_reg};"));
+        cold_body.push(format!("or.b32 %r_tmp, %r_tmp, {gend_reg};"));
+        cold_body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+        cold_body.push("setp.eq.u32 %p_mz, %r_tmp, 0;".into());
+        cold_body.push("selp.u32 %r_mza, 16, 1, %p_mz;".into());
+        cold_body.push(format!("selp.u32 %r_mzero, {}, {threads}, %p_mz;", threads * 16));
+    }
+
+    let contiguous_ab = atom_bytes == row_bytes && a_bytes == local_m.saturating_mul(row_bytes);
+    let planes: &[(&str, u32, u32)] = if contiguous_ab {
+        &[("AB", local_m + local_n, 0u32)]
+    } else {
+        &[("A", local_m, 0u32), ("B", local_n, a_bytes)]
+    };
+
+    for &(pfx, rows, base_off) in planes {
         let total_bytes = rows * row_bytes;
-        body.push("mov.u32 %r_el, %r_tid;".into());
-        body.push(format!("L_KM_{tag}_{pfx}:"));
-        body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
-        body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
-        body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
-        body.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
-        if is_fp4 {
-            body.push("shl.b32 %r_gt, %r_lc, 1;".into());
-            body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
-            // `even_ok` in `%p_r_in`, `odd_ok` in `%p_k_in`.
-            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
-            body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
-            body.push("add.u32 %r_tmp, %r_gt, 1;".into());
-            body.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
-            body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
-            body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
-            body.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
+        if vec_ok {
+            cold_body.push("mul.lo.u32 %r_el, %r_tid, %r_mza;".into());
         } else {
-            body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
-            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
-            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+            cold_body.push("mov.u32 %r_el, %r_tid;".into());
+        }
+        cold_body.push(format!("L_KM_{tag}_{pfx}:"));
+        cold_body.push(".pragma \"nounroll\";".into());
+        cold_body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
+        cold_body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
+        if row_pow2 {
+            cold_body.push(format!("shr.u32 %r_lr, %r_el, {};", row_bytes.trailing_zeros()));
+            cold_body.push(format!("and.b32 %r_lc, %r_el, {};", row_bytes - 1));
+        } else {
+            cold_body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
+            cold_body.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
+        }
+        if is_fp4 {
+            cold_body.push("shl.b32 %r_gt, %r_lc, 1;".into());
+            cold_body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
+            // `even_ok` in `%p_r_in`, `odd_ok` in `%p_k_in`.
+            cold_body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            cold_body.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
+            cold_body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
+            if vec_ok {
+                cold_body.push(format!("@%p_mz bra L_KM_F4V_{tag}_{pfx};"));
+            }
+            cold_body.push("add.u32 %r_tmp, %r_gt, 1;".into());
+            cold_body.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
+            cold_body.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
+            cold_body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+            cold_body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+            cold_body.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
+            if vec_ok {
+                cold_body.push(format!("bra L_KM_ADR_{tag}_{pfx};"));
+                cold_body.push(format!("L_KM_F4V_{tag}_{pfx}:"));
+                cold_body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+                cold_body.push(format!("L_KM_ADR_{tag}_{pfx}:"));
+            }
+        } else {
+            cold_body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
+            cold_body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            cold_body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
+            cold_body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            cold_body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
         }
 
         if atom_bytes < row_bytes {
-            body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
-            body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
-            body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
-            body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
-            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            if atom_pow2 {
+                cold_body.push(format!("shr.u32 %r_soff, %r_lc, {};", atom_bytes.trailing_zeros()));
+                cold_body.push(format!("and.b32 %r_tmp, %r_lc, {};", atom_bytes - 1));
+            } else {
+                cold_body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
+                cold_body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
+            }
+            cold_body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
+            cold_body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
+            cold_body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
         } else {
-            body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
+            cold_body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
         }
         if base_off > 0 {
-            body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
+            cold_body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
         }
-        body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-        emit_tma_swizzle(body, "%r_dst", "%r_tmp", swizzle);
+        cold_body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+        emit_tma_swizzle(cold_body, "%r_dst", "%r_tmp", swizzle);
 
+        if vec_ok {
+            cold_body.push(format!("@!%p_mz bra L_KM_SC_{tag}_{pfx};"));
+            cold_body.push("st.shared.u64 [%r_dst], 0;".into());
+            cold_body.push("st.shared.u64 [%r_dst + 8], 0;".into());
+            cold_body.push(format!("bra L_KMN_{tag}_{pfx};"));
+            cold_body.push(format!("L_KM_SC_{tag}_{pfx}:"));
+        }
         if is_fp4 {
-            body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
-            body.push("mov.u32 %r_val, 0;".into());
-            body.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
-            body.push("ld.shared.u8 %r_val, [%r_dst];".into());
-            body.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
-            body.push("and.b32 %r_val, %r_val, %r_tmp;".into());
-            body.push(format!("L_KMS_{tag}_{pfx}:"));
-            body.push("st.shared.u8 [%r_dst], %r_val;".into());
+            cold_body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
+            cold_body.push("mov.u32 %r_val, 0;".into());
+            cold_body.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
+            cold_body.push("ld.shared.u8 %r_val, [%r_dst];".into());
+            cold_body.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
+            cold_body.push("and.b32 %r_val, %r_val, %r_tmp;".into());
+            cold_body.push(format!("L_KMS_{tag}_{pfx}:"));
+            cold_body.push("st.shared.u8 [%r_dst], %r_val;".into());
         } else {
-            body.push("mov.u32 %r_val, 0;".into());
-            body.push("st.shared.u8 [%r_dst], %r_val;".into());
+            cold_body.push("st.shared.u8 [%r_dst], 0;".into());
         }
-        body.push(format!("L_KMN_{tag}_{pfx}:"));
-        body.push(format!("add.u32 %r_el, %r_el, {threads};"));
-        body.push(format!("bra L_KM_{tag}_{pfx};"));
-        body.push(format!("L_KME_{tag}_{pfx}:"));
+        cold_body.push(format!("L_KMN_{tag}_{pfx}:"));
+        if vec_ok {
+            cold_body.push("add.u32 %r_el, %r_el, %r_mzero;".into());
+        } else {
+            cold_body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        }
+        cold_body.push(format!("bra L_KM_{tag}_{pfx};"));
+        cold_body.push(format!("L_KME_{tag}_{pfx}:"));
     }
 
-    if emit_sync {
-        body.push("fence.proxy.async.shared::cta;".into());
-        if cta_group == 2 {
-            body.push("barrier.cluster.arrive.release.aligned;".into());
-            body.push("barrier.cluster.wait.acquire.aligned;".into());
-        } else {
-            body.push("bar.sync 0;".into());
-        }
-    }
-    body.push(format!("L_KMASK_DONE_{tag}:"));
+    cold_body.push(format!("bra L_KMASK_DONE_{tag};"));
 }
 
 /// Cluster delivery mode for TMA bulk tensor loads (`cp.async.bulk.tensor`).
@@ -1154,6 +1198,9 @@ pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
             &[
                 "%r_g4_buf", "%r_g4_ptr", "%r_g4_dst", "%r_g4_q", "%r_g4_col",
                 "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3",
+                "%r_g4_y4", "%r_g4_y5", "%r_g4_y6", "%r_g4_y7",
+                "%r_g4_y8", "%r_g4_y9", "%r_g4_y10", "%r_g4_y11",
+                "%r_g4_y12", "%r_g4_y13", "%r_g4_y14", "%r_g4_y15",
                 "%r_g4_r", "%r_g4_v", "%r_g4_t",
             ],
         ),
@@ -1264,44 +1311,110 @@ pub(crate) fn emit_tma_gather4_atoms(
     } else {
         body.push(format!("add.u32 %r_g4_dst, {dst_base_reg}, {row_off_bytes};"));
     }
-    body.push("mov.u32 %r_g4_q, 0;".into());
-    body.push(format!("L_G4_Q_{tag}:"));
-    body.push(".pragma \"nounroll\";".into());
-    body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
-    if num_atoms > 1 {
-        body.push("mov.u32 %r_g4_r, 0;".into());
-        body.push("mov.u32 %r_g4_t, %r_g4_dst;".into());
-        body.push(format!("mov.u32 %r_g4_col, {col_reg};"));
-        body.push(format!("L_G4_A_{tag}:"));
-        body.push(".pragma \"nounroll\";".into());
-        cute::emit_tma_copy(
-            body,
-            2,
-            TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
-            "%r_g4_t",
-            map_reg,
-            &["%r_g4_col", "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
-        );
-        body.push(format!("add.u32 %r_g4_t, %r_g4_t, {atom_plane_bytes};"));
-        body.push(format!("add.u32 %r_g4_col, %r_g4_col, {atom_elems};"));
-        body.push("add.u32 %r_g4_r, %r_g4_r, 1;".into());
-        body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {num_atoms};"));
-        body.push(format!("@%p_g4 bra L_G4_A_{tag};"));
-    } else {
-        cute::emit_tma_copy(
-            body,
-            2,
-            TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
-            "%r_g4_dst",
-            map_reg,
-            &[col_reg, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
-        );
+    let batch4 = num_atoms <= 2 && num_quartets >= 4 && num_quartets.is_multiple_of(4);
+    let step_q = if batch4 { 4u32 } else { 1u32 };
+    let loop_q = num_quartets > step_q;
+    if loop_q {
+        body.push("mov.u32 %r_g4_q, 0;".into());
+        body.push(format!("L_G4_Q_{tag}:"));
+        // Keep `.pragma "nounroll"` only for wide multi-atom (`> 2` atoms) fallback loops where
+        // unrolling explodes live UR tuples; `batch4` (`num_atoms <= 2`) schedules cleanly with
+        // 0B spill when ptxas overlaps across quartet batches.
+        if !batch4 {
+            body.push(".pragma \"nounroll\";".into());
+        }
     }
-    body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
-    body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
-    body.push("add.u32 %r_g4_q, %r_g4_q, 1;".into());
-    body.push(format!("setp.lt.u32 %p_g4, %r_g4_q, {num_quartets};"));
-    body.push(format!("@%p_g4 bra L_G4_Q_{tag};"));
+    if batch4 {
+        // Overlap 4 `ld.shared.v4.u32` quartet loads ahead of their `UTMALDG.GATHER4` issues
+        // (and unroll `num_atoms <= 2` inside) to hide SMEM latency without UR spills.
+        for b in 0..4u32 {
+            let y0 = b * 4;
+            body.push(format!(
+                "ld.shared.v4.u32 {{%r_g4_y{y0}, %r_g4_y{}, %r_g4_y{}, %r_g4_y{}}}, {};",
+                y0 + 1,
+                y0 + 2,
+                y0 + 3,
+                at("%r_g4_ptr", b * 16),
+            ));
+        }
+        if loop_q {
+            body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 64;".into());
+        }
+        if num_atoms == 2 {
+            body.push(format!("add.u32 %r_g4_col, {col_reg}, {atom_elems};"));
+        }
+        for b in 0..4u32 {
+            let y0 = b * 4;
+            let (s0, s1, s2, s3) = (
+                format!("%r_g4_y{y0}"),
+                format!("%r_g4_y{}", y0 + 1),
+                format!("%r_g4_y{}", y0 + 2),
+                format!("%r_g4_y{}", y0 + 3),
+            );
+            cute::emit_tma_copy(
+                body,
+                2,
+                TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+                "%r_g4_dst",
+                map_reg,
+                &[col_reg, &s0, &s1, &s2, &s3],
+            );
+            if num_atoms == 2 {
+                body.push(format!("add.u32 %r_g4_t, %r_g4_dst, {atom_plane_bytes};"));
+                cute::emit_tma_copy(
+                    body,
+                    2,
+                    TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+                    "%r_g4_t",
+                    map_reg,
+                    &["%r_g4_col", &s0, &s1, &s2, &s3],
+                );
+            }
+            if loop_q || b < 3 {
+                body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
+            }
+        }
+    } else {
+        body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
+        if num_atoms > 1 {
+            body.push("mov.u32 %r_g4_r, 0;".into());
+            body.push("mov.u32 %r_g4_t, %r_g4_dst;".into());
+            body.push(format!("mov.u32 %r_g4_col, {col_reg};"));
+            body.push(format!("L_G4_A_{tag}:"));
+            body.push(".pragma \"nounroll\";".into());
+            cute::emit_tma_copy(
+                body,
+                2,
+                TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+                "%r_g4_t",
+                map_reg,
+                &["%r_g4_col", "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+            );
+            body.push(format!("add.u32 %r_g4_t, %r_g4_t, {atom_plane_bytes};"));
+            body.push(format!("add.u32 %r_g4_col, %r_g4_col, {atom_elems};"));
+            body.push("add.u32 %r_g4_r, %r_g4_r, 1;".into());
+            body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {num_atoms};"));
+            body.push(format!("@%p_g4 bra L_G4_A_{tag};"));
+        } else {
+            cute::emit_tma_copy(
+                body,
+                2,
+                TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+                "%r_g4_dst",
+                map_reg,
+                &[col_reg, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+            );
+        }
+        if loop_q {
+            body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
+            body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
+        }
+    }
+    if loop_q {
+        body.push(format!("add.u32 %r_g4_q, %r_g4_q, {step_q};"));
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_q, {num_quartets};"));
+        body.push(format!("@%p_g4 bra L_G4_Q_{tag};"));
+    }
 }
 
 /// Whether Hopper `2×1` cluster B-multicast can symmetrically peer-slice B across both CTAs
@@ -2222,6 +2335,155 @@ fn emit_cp_async_or_scalar_piece(
     }
 }
 
+const fn gathered_stage_elem(dtype: MmaDType) -> (u32, &'static str, &'static str, &'static str) {
+    match dtype {
+        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
+        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
+    }
+}
+
+fn emit_b128_piece_copy(
+    body: &mut Vec<String>,
+    whole: bool,
+    dst_off: u32,
+    (elem_bytes, ty, elem, zero): (u32, &str, &str, &str),
+) {
+    if whole {
+        body.push(format!("cp.async.cg.shared.global {}, [%rd_st_tmp], 16, %r_remk;", at("%r_dst", dst_off)));
+    } else {
+        for byte in (0..16).step_by(elem_bytes as usize) {
+            body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+            body.push(format!("mov.{zero} {elem}, 0;"));
+            body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_st_tmp", byte)));
+            body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", dst_off + byte)));
+        }
+    }
+}
+
+/// Shared staging parameters for gathered-row `cp.async` staging into SMEM.
+#[derive(Clone, Copy)]
+pub(crate) struct GatheredStageSpec<'a> {
+    pub(crate) dtype: MmaDType,
+    pub(crate) tile_rows: u32,
+    pub(crate) tile_k: u32,
+    pub(crate) threads: u32,
+    pub(crate) sbase: &'a str,
+    pub(crate) gptr: &'a str,
+    pub(crate) k_bytes: &'a str,
+    pub(crate) k_off: &'a str,
+    pub(crate) rows: &'a str,
+    pub(crate) valid_bytes: &'a str,
+    pub(crate) aligned: &'a str,
+    pub(crate) tag: &'a str,
+}
+
+/// Copies a gathered `[tile_rows, tile_k]` tile to `sbase` in zero-bank-conflict `SwizzleMode::B128`
+/// atom layout directly matching `tcgen05.mma` `B128` descriptors (`row_bytes % 128 == 0`,
+/// `tile_rows % 8 == 0`, `threads % 64 == 0`). Eight lanes cooperate per row (`src_row` loaded once
+/// across all 128 B atoms); the XOR swizzle offset is invariant across the `threads / 8` row step.
+pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut Vec<String>, spec: GatheredStageSpec<'_>) {
+    let GatheredStageSpec {
+        dtype, tile_rows, tile_k, threads, sbase, gptr, k_bytes, k_off, rows, valid_bytes, aligned, tag,
+    } = spec;
+    let elem_info = gathered_stage_elem(dtype);
+    let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
+    assert!(
+        row_bytes > 0
+            && row_bytes.is_multiple_of(128)
+            && tile_rows.is_multiple_of(8)
+            && threads.is_multiple_of(64),
+        "B128 gathered-A stage requires 128B row multiple and 8-row/64-thread alignment ({tile_rows}x{row_bytes}, t={threads})"
+    );
+    let n_atoms = row_bytes / 128;
+    let atom_stride = tile_rows * 128;
+    let row_step = threads / 8;
+    let dst_step = row_step * 128;
+
+    if row_bytes.is_power_of_two() {
+        body.push(format!("shr.u32 %r_ep_rb, {valid_bytes}, {};", row_bytes.trailing_zeros()));
+    } else {
+        body.push(format!("div.u32 %r_ep_rb, {valid_bytes}, {row_bytes};"));
+    }
+    body.push("shr.u32 %r_st0, %r_t16, 4;".into());
+    body.push("shr.u32 %r_off, %r_st0, 3;".into());
+    body.push("setp.ge.u32 %p_v, %r_off, %r_ep_rb;".into());
+    body.push(format!("@%p_v bra L_B128_DONE_{tag};"));
+    body.push("and.b32 %r_ep_gv, %r_st0, 7;".into());
+    body.push("xor.b32 %r_tmp, %r_ep_gv, %r_off;".into());
+    body.push("and.b32 %r_tmp, %r_tmp, 7;".into());
+    body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+    body.push("shl.b32 %r_dst, %r_off, 7;".into());
+    body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+    body.push(format!("add.u32 %r_dst, %r_dst, {sbase};"));
+    body.push("shl.b32 %r_ep_gv, %r_ep_gv, 4;".into());
+    if n_atoms <= 2 {
+        let len_regs = ["%r_st0", "%r_st1"];
+        let ptr_regs = ["%rd_ep_ptr0", "%rd_ep_ptr1"];
+        for atom in 0..n_atoms as usize {
+            if atom == 0 {
+                body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
+            } else {
+                body.push("add.u32 %r_lc, %r_lc, 128;".into());
+            }
+            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+            body.push(format!("sub.u32 {}, {k_bytes}, %r_lc;", len_regs[atom]));
+            body.push(format!("min.u32 {}, {}, 16;", len_regs[atom], len_regs[atom]));
+            body.push(format!("selp.u32 {}, {}, 0, %p_k_in;", len_regs[atom], len_regs[atom]));
+            body.push("selp.u32 %r_tmp, %r_lc, 0, %p_k_in;".into());
+            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+            body.push(format!("add.u64 {}, {gptr}, %rd_ep_off;", ptr_regs[atom]));
+        }
+    }
+    body.push(format!("@!{aligned} bra L_B128_SCAL_{tag};"));
+
+    for whole in [true, false] {
+        let walk = if whole { format!("L_B128_VEC_{tag}") } else { format!("L_B128_SCAL_{tag}") };
+        if !whole {
+            body.push(format!("bra L_B128_DONE_{tag};"));
+        }
+        body.push(format!("{walk}:"));
+        body.push("shl.b32 %r_remk, %r_off, 2;".into());
+        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
+        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
+        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+        if n_atoms <= 2 {
+            let len_regs = ["%r_st0", "%r_st1"];
+            let ptr_regs = ["%rd_ep_ptr0", "%rd_ep_ptr1"];
+            for atom in 0..n_atoms as usize {
+                body.push(format!("selp.u32 %r_remk, {}, 0, %p_r_in;", len_regs[atom]));
+                body.push(format!("add.u64 %rd_st_tmp, {}, %rd_ep_off;", ptr_regs[atom]));
+                emit_b128_piece_copy(body, whole, atom as u32 * atom_stride, elem_info);
+            }
+        } else {
+            body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+            for atom in 0..n_atoms {
+                if atom == 0 {
+                    body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
+                } else {
+                    body.push("add.u32 %r_lc, %r_lc, 128;".into());
+                }
+                body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+                body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+                body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
+                body.push("min.u32 %r_remk, %r_remk, 16;".into());
+                body.push("selp.u32 %r_remk, %r_remk, 0, %p_v;".into());
+                body.push("selp.u32 %r_tmp, %r_lc, 0, %p_v;".into());
+                body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+                body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
+                emit_b128_piece_copy(body, whole, atom * atom_stride, elem_info);
+            }
+        }
+        body.push(format!("add.u32 %r_off, %r_off, {row_step};"));
+        body.push(format!("add.u32 %r_dst, %r_dst, {dst_step};"));
+        body.push("setp.lt.u32 %p_v, %r_off, %r_ep_rb;".into());
+        body.push(format!("@%p_v bra {walk};"));
+    }
+    body.push(format!("L_B128_DONE_{tag}:"));
+}
+
 /// Copies a gathered `[tile_rows, tile_k]` tile to `sbase` as the tensor cores' core matrices lay it
 /// (`StageLayout::CoreMatrix`), each row the operand's at the tile's entry of `rows` in shared memory: a 32-bit row
 /// number each, `0xFFFFFFFF` where the tile has no row there ([`emit_cache_gathered_rows`] writes them once a tile,
@@ -2232,24 +2494,11 @@ fn emit_cp_async_or_scalar_piece(
 /// `k_bytes` whole 16-byte pieces), else element by element. Only the first `valid_bytes` of the stage are written:
 /// whole groups of eight rows, the rest of the tile rows no output keeps, which the kernel zeroed once at its entry
 /// (each later tile's rows there those of an earlier one, read only into rows no output keeps).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_stage_cached_gathered_rows(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    (tile_rows, tile_k): (u32, u32),
-    threads: u32,
-    sbase: &str,
-    gptr: &str,
-    (k_bytes, k_off): (&str, &str),
-    (rows, valid_bytes): (&str, &str),
-    aligned: &str,
-    tag: &str,
-) {
-    let (elem_bytes, ty, elem, zero) = match dtype {
-        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
-        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
-    };
+pub(crate) fn emit_stage_cached_gathered_rows(body: &mut Vec<String>, spec: GatheredStageSpec<'_>) {
+    let GatheredStageSpec {
+        dtype, tile_rows, tile_k, threads, sbase, gptr, k_bytes, k_off, rows, valid_bytes, aligned, tag,
+    } = spec;
+    let (elem_bytes, ty, elem, zero) = gathered_stage_elem(dtype);
     let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     // A tcgen05 tile's: its rows whole core matrices, eight of them 16 bytes each.
     assert!(
@@ -2842,11 +3091,13 @@ pub(crate) struct PairRegs<'a> {
     pub(crate) tmp_u32: &'a str,
     pub(crate) pred_align: &'a str,
     pub(crate) packed_b32: &'a str,
+    pub(crate) off_u64: &'a str,
+    pub(crate) ptr_u64: &'a str,
 }
 
 /// Shared aligned 2-column epilogue emitter (`col0`, `col0 + 1` of `row_u32`) for `Bf16`/`F16`/`F32`:
-/// guards `row_ok && col0 + 1 < ld_out`, computes 64-bit byte offset `%rd_ep_off`, checks
-/// `pair_bytes` alignment of `primary_ptr` (into `%rd_ep_ptr`) and optional `secondary_ptr` (into
+/// guards `row_ok && col0 + 1 < ld_out`, computes 64-bit byte offset `regs.off_u64`, checks
+/// `pair_bytes` alignment of `primary_ptr` (into `regs.ptr_u64`) and optional `secondary_ptr` (into
 /// `%rd_st_tmp`), runs `emit_pair` on the aligned fast path, and falls back to `emit_scalar` per
 /// column on odd or unaligned tails.
 #[allow(clippy::too_many_arguments)]
@@ -2868,23 +3119,25 @@ fn emit_aligned_pair_op(
     let pair_bytes = eb * 2;
     let tmp = regs.tmp_u32;
     let p_al = regs.pred_align;
+    let off = regs.off_u64;
+    let ptr = regs.ptr_u64;
     body.push(format!("add.u32 {tmp}, {col0_u32}, 1;"));
     body.push(format!("setp.lt.u32 {p_al}, {tmp}, {ld_out_u32};"));
     body.push(format!("and.pred %p_store, {row_ok}, {p_al};"));
     body.push(format!("@!%p_store bra L_{tag}_SC;"));
-    body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
-    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col0_u32};"));
-    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push(format!("mul.wide.u32 {off}, {row_u32}, {ld_out_u32};"));
+    body.push(format!("cvt.u64.u32 {ptr}, {col0_u32};"));
+    body.push(format!("add.u64 {off}, {off}, {ptr};"));
     if eb > 1 {
-        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
+        body.push(format!("mul.lo.u64 {off}, {off}, {eb};"));
     }
-    body.push(format!("add.u64 %rd_ep_ptr, {primary_ptr}, %rd_ep_off;"));
-    body.push(format!("cvt.u32.u64 {tmp}, %rd_ep_ptr;"));
+    body.push(format!("add.u64 {ptr}, {primary_ptr}, {off};"));
+    body.push(format!("cvt.u32.u64 {tmp}, {ptr};"));
     body.push(format!("and.b32 {tmp}, {tmp}, {};", pair_bytes - 1));
     body.push(format!("setp.eq.u32 {p_al}, {tmp}, 0;"));
     body.push(format!("@!{p_al} bra L_{tag}_SC;"));
     if let Some(sec) = secondary_ptr {
-        body.push(format!("add.u64 %rd_st_tmp, {sec}, %rd_ep_off;"));
+        body.push(format!("add.u64 %rd_st_tmp, {sec}, {off};"));
         body.push(format!("cvt.u32.u64 {tmp}, %rd_st_tmp;"));
         body.push(format!("and.b32 {tmp}, {tmp}, {};", pair_bytes - 1));
         body.push(format!("setp.eq.u32 {p_al}, {tmp}, 0;"));
@@ -2943,7 +3196,13 @@ pub(crate) fn emit_accumulated_pair(
     tmp_b32: &str,
     tag: &str,
 ) {
-    let regs = PairRegs { tmp_u32: "%r_cvt", pred_align: "%p_col_ok", packed_b32: tmp_b32 };
+    let regs = PairRegs {
+        tmp_u32: "%r_cvt",
+        pred_align: "%p_col_ok",
+        packed_b32: tmp_b32,
+        off_u64: "%rd_ep_off",
+        ptr_u64: "%rd_ep_ptr",
+    };
     let vals = [val0, val1];
     emit_aligned_pair_op(
         body,
@@ -3000,14 +3259,14 @@ pub(crate) fn emit_plain_pair_acc_store(
             match out_dtype {
                 GemmOutputDType::Bf16 => {
                     body.push(format!("cvt.rn.bf16x2.f32 {packed}, {val1}, {val0};"));
-                    body.push(format!("st.global.b32 [%rd_ep_ptr], {packed};"));
+                    body.push(format!("st.global.b32 [{}], {packed};", regs.ptr_u64));
                 }
                 GemmOutputDType::F16 => {
                     body.push(format!("cvt.rn.f16x2.f32 {packed}, {val1}, {val0};"));
-                    body.push(format!("st.global.b32 [%rd_ep_ptr], {packed};"));
+                    body.push(format!("st.global.b32 [{}], {packed};", regs.ptr_u64));
                 }
                 GemmOutputDType::F32 => {
-                    body.push(format!("st.global.v2.f32 [%rd_ep_ptr], {{{val0}, {val1}}};"));
+                    body.push(format!("st.global.v2.f32 [{}], {{{val0}, {val1}}};", regs.ptr_u64));
                 }
                 _ => unreachable!("emit_plain_pair_acc_store requires Bf16, F16, or F32"),
             }
@@ -3016,7 +3275,16 @@ pub(crate) fn emit_plain_pair_acc_store(
             if let Some(acc_in) = acc_in_ptr {
                 emit_accumulated(body, vals[sub], out_dtype, acc_in, row_u32, col_reg, ld_out_u32);
             }
-            emit_epilogue_store_f32(body, vals[sub], out_dtype, out_ptr, row_u32, col_reg, ld_out_u32);
+            emit_epilogue_store_f32_to(
+                body,
+                vals[sub],
+                out_dtype,
+                out_ptr,
+                (regs.off_u64, regs.ptr_u64),
+                row_u32,
+                col_reg,
+                ld_out_u32,
+            );
         },
     );
 }
@@ -3553,14 +3821,26 @@ pub(crate) fn emit_hopper_plain_acc_subtile(
     }
 }
 
+/// Register-addressing and write mode for [`emit_hopper_smem_coalesced_subtile_stores`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HopperCoalescedStoreMode {
+    /// Direct global store or accumulate via `%rd_ep_off` / `%rd_ep_ptr`.
+    Direct,
+    /// Ordered split-K plane store via dedicated `%rd_out_off` / `%rd_out_ptr` so scratch
+    /// address provenance stays disjoint from operand/group addressing.
+    IsolatedScratch,
+    /// Atomic FP32 reduction (`red.global.add.v4.f32`) via `%rd_red_ptr` / `%r_red_al`.
+    ReduceF32,
+}
+
 /// Shared Hopper SMEM coalesced 16-byte epilogue drain for `build_gmm_hopper`, `build_tgmm_hopper`,
 /// and dense `build_ws_hopper_gemm_kernel` (`Launch::Sums`): stores one `ep.cols`-column subtile
 /// from WGMMA Table 139 registers into XOR-swizzled SMEM (`stmatrix.m8n8.x{2,4}` for BF16/F16,
 /// `st.shared.v2.f32` for F32), syncs the consumer warpgroup, then drains 16B coalesced global
 /// stores (`st.global.v4.b32`), coalesced F32 accumulate (`ld.global.v4.f32 + add + st.global.v4.f32`
 /// when `acc_ptr` is `Some`), or atomic reductions (`red.global.add.v4.f32` via
-/// `%rd_red_ptr`/`%r_red_al` when `reduce_f32`) with a scalar fallback for unaligned or partial tail
-/// columns.
+/// `%rd_red_ptr`/`%r_red_al` when `mode == ReduceF32`) with a scalar fallback for unaligned or
+/// partial tail columns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     body: &mut Vec<String>,
@@ -3569,7 +3849,7 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     consumer_wgs: u32,
     out_dtype: GemmOutputDType,
     scatter: bool,
-    reduce_f32: bool,
+    mode: HopperCoalescedStoreMode,
     acc_ptr: Option<&str>,
     out_ptr: &str,
     bcol_reg: &str,
@@ -3577,6 +3857,7 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     ldo_reg: &str,
     tag: &str,
 ) {
+    let reduce_f32 = mode == HopperCoalescedStoreMode::ReduceF32;
     debug_assert!(acc_ptr.is_none() || (matches!(out_dtype, GemmOutputDType::F32) && !reduce_f32));
     let chunks_per_row = ep.atom_bytes / 16;
     let chunk_shift = chunks_per_row.trailing_zeros();
@@ -3585,7 +3866,11 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     let out_elem = out_dtype.element_bytes();
     let elems_per_chunk = 16 / out_elem;
     let elem_shift = out_elem.trailing_zeros();
-    let ptr_reg = if reduce_f32 { "%rd_red_ptr" } else { "%rd_ep_ptr" };
+    let (off_reg, tmp_reg, ptr_reg) = match mode {
+        HopperCoalescedStoreMode::IsolatedScratch => ("%rd_out_off", "%rd_out_ptr", "%rd_out_ptr"),
+        HopperCoalescedStoreMode::ReduceF32 => ("%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr"),
+        HopperCoalescedStoreMode::Direct => ("%rd_ep_off", "%rd_ep_ptr", "%rd_ep_ptr"),
+    };
     let al_reg = if reduce_f32 { "%r_red_al" } else { "%r_st0" };
 
     emit_hopper_smem_store_subtile(
@@ -3624,14 +3909,14 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
         if scatter {
             body.push(format!("@!%p_sct bra L_{tag}V_{subtile}_{iter};"));
         }
-        body.push(format!("mul.wide.u32 %rd_ep_off, {dst_row}, {ldo_reg};"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_ep_col;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
-        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
+        body.push(format!("mul.wide.u32 {off_reg}, {dst_row}, {ldo_reg};"));
+        body.push(format!("cvt.u64.u32 {tmp_reg}, %r_ep_col;"));
+        body.push(format!("add.u64 {off_reg}, {off_reg}, {tmp_reg};"));
+        body.push(format!("shl.b64 {off_reg}, {off_reg}, {elem_shift};"));
+        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, {off_reg};"));
         body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
         if let Some(acc_base) = acc_ptr {
-            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, %rd_ep_off;"));
+            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, {off_reg};"));
             body.push("cvt.u32.u64 %r_cvt, %rd_acc_ptr;".into());
             body.push(format!("or.b32 {al_reg}, {al_reg}, %r_cvt;"));
         }
@@ -3668,18 +3953,18 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
         body.push("add.u32 %r_gcol, %r_ep_col, %r_st0;".into());
         body.push(format!("setp.ge.u32 %p_v, %r_gcol, {ldo_reg};"));
         body.push(format!("@%p_v bra L_{tag}V_{subtile}_{iter};"));
-        body.push(format!("mul.wide.u32 %rd_ep_off, {dst_row}, {ldo_reg};"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
-        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
+        body.push(format!("mul.wide.u32 {off_reg}, {dst_row}, {ldo_reg};"));
+        body.push(format!("cvt.u64.u32 {tmp_reg}, %r_gcol;"));
+        body.push(format!("add.u64 {off_reg}, {off_reg}, {tmp_reg};"));
+        body.push(format!("shl.b64 {off_reg}, {off_reg}, {elem_shift};"));
+        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, {off_reg};"));
         body.push(format!("shl.b32 %r_cvt, %r_st0, {elem_shift};"));
         body.push("add.u32 %r_cvt, %r_stm_a, %r_cvt;".into());
         if reduce_f32 {
             body.push("ld.shared.f32 %f_ep0, [%r_cvt];".into());
             body.push(format!("red.global.add.f32 [{ptr_reg}], %f_ep0;"));
         } else if let Some(acc_base) = acc_ptr {
-            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, %rd_ep_off;"));
+            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, {off_reg};"));
             body.push("ld.shared.f32 %f_ep0, [%r_cvt];".into());
             body.push("ld.global.f32 %f_acc0, [%rd_acc_ptr];".into());
             body.push("add.f32 %f_ep0, %f_ep0, %f_acc0;".into());
@@ -3720,6 +4005,41 @@ pub fn emit_accumulated(
     body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
 }
 
+/// Stores one FP32 epilogue value to `out_ptr[row_u32, col_u32]` (`F32`, `Bf16`, `F16`, or `F8E4M3`),
+/// using dedicated scratch registers `(off_reg, ptr_reg)` so output/scratch stores never taint
+/// input-staging address registers under static scratch provenance analysis.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_epilogue_store_f32_to(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    out_dtype: GemmOutputDType,
+    out_ptr: &str,
+    (off_reg, ptr_reg): (&str, &str),
+    row_u32: &str,
+    col_u32: &str,
+    ld_out_u32: &str,
+) {
+    let eb = out_dtype.element_bytes();
+    body.push(format!("mul.wide.u32 {off_reg}, {row_u32}, {ld_out_u32};"));
+    body.push(format!("cvt.u64.u32 {ptr_reg}, {col_u32};"));
+    body.push(format!("add.u64 {off_reg}, {off_reg}, {ptr_reg};"));
+    if eb > 1 {
+        body.push(format!("mul.lo.u64 {off_reg}, {off_reg}, {eb};"));
+    }
+    body.push(format!("add.u64 {ptr_reg}, {out_ptr}, {off_reg};"));
+    match output_to_io_dtype(out_dtype) {
+        Some(io) => emit_scalar_store_from_f32(body, ptr_reg, val_f32, io),
+        None => {
+            body.push(format!(
+                "cvt.rn.satfinite.e4m3x2.f32 %h0, {val_f32}, {val_f32};"
+            ));
+            body.push("mov.b16 %uh0, %h0;".into());
+            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+            body.push(format!("st.global.u8 [{ptr_reg}], %r_cvt;"));
+        }
+    }
+}
+
 /// Stores one FP32 epilogue value to `out_ptr[row_u32, col_u32]` (`F32`, `Bf16`, `F16`, or `F8E4M3`).
 /// Caller must ensure `row_u32 < M && col_u32 < N` (via branch around this store).
 pub fn emit_epilogue_store_f32(
@@ -3731,25 +4051,16 @@ pub fn emit_epilogue_store_f32(
     col_u32: &str,
     ld_out_u32: &str,
 ) {
-    let eb = out_dtype.element_bytes();
-    body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
-    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
-    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-    if eb > 1 {
-        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-    }
-    body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-    match output_to_io_dtype(out_dtype) {
-        Some(io) => emit_scalar_store_from_f32(body, "%rd_ep_ptr", val_f32, io),
-        None => {
-            body.push(format!(
-                "cvt.rn.satfinite.e4m3x2.f32 %h0, {val_f32}, {val_f32};"
-            ));
-            body.push("mov.b16 %uh0, %h0;".into());
-            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
-            body.push("st.global.u8 [%rd_ep_ptr], %r_cvt;".into());
-        }
-    }
+    emit_epilogue_store_f32_to(
+        body,
+        val_f32,
+        out_dtype,
+        out_ptr,
+        ("%rd_ep_off", "%rd_ep_ptr"),
+        row_u32,
+        col_u32,
+        ld_out_u32,
+    );
 }
 
 /// Quantizes a contiguous block of `16` (NVFP4) or `32` (MXFP8) FP32 registers owned by ONE thread

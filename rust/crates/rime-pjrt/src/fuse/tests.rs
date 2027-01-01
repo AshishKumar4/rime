@@ -5903,6 +5903,70 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
         assert_eq!(cost.model_flops, Some(2.0 * one));
         assert_eq!(cost.bounded_flops, one, "runtime-offset multi-group GMM is bounded; constant 1-group TGMM is exact");
         assert_eq!(cost.unsized_launches, 0.0);
+
+        // `k_parts=2` 1-group `rime.grouped_gmm` puts `offsets` at operand 4 (`[a0, w0, a1, w1, offsets]`):
+        // constant full `[0, 128]` is exact (`bounded_flops == 0.0`), while partial `[0, 96]` stays bounded.
+        for (end_row, expect_bounded) in [(128i32, false), (96i32, true)] {
+            let mut mkp = Maker::new(208488 + end_row as u64);
+            let a0 = mkp.param(Element::Bf16, &[128, 128]);
+            let w0 = mkp.param(Element::Bf16, &[1, 128, 128]);
+            let a1 = mkp.param(Element::Bf16, &[128, 128]);
+            let w1 = mkp.param(Element::Bf16, &[1, 128, 128]);
+            let mut off_bytes = Vec::with_capacity(8);
+            off_bytes.extend_from_slice(&0i32.to_le_bytes());
+            off_bytes.extend_from_slice(&end_row.to_le_bytes());
+            let kp_offs = mkp.op(
+                0,
+                Op::Constant(Literal { bytes: off_bytes, splat: false }),
+                &[],
+                (Element::S32, &[2]),
+            );
+            let body = mkp.body(&[a0, w0, a1, w1, kp_offs]);
+            let (ba0, bw0, ba1, bw1, boff) = (
+                mkp.program.bodies[body].args[0],
+                mkp.program.bodies[body].args[1],
+                mkp.program.bodies[body].args[2],
+                mkp.program.bodies[body].args[3],
+                mkp.program.bodies[body].args[4],
+            );
+            let g0 = mkp.op(body, Op::Grouped(crate::program::Grouped::Forward), &[ba0, bw0, boff], (Element::F32, &[128, 128]));
+            let g1 = mkp.op(body, Op::Grouped(crate::program::Grouped::Forward), &[ba1, bw1, boff], (Element::F32, &[128, 128]));
+            let gsum = mkp.op(body, Op::Binary(Binary::Add), &[g0, g1], (Element::F32, &[128, 128]));
+            mkp.program.bodies[body].results = vec![gsum];
+            let fidx = mkp.program.functions.len();
+            mkp.program.functions.push(Function {
+                name: format!("kp2_gmm_{end_row}"),
+                body,
+                params: vec![Param::default(); 5],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            let out = mkp.value(Element::F32, &[128, 128]);
+            mkp.node(
+                0,
+                Op::Composite(crate::program::Composite {
+                    name: rime_xla::schema::COMPOSITE_GROUPED_GMM.into(),
+                    version: 1,
+                    attrs: vec![
+                        ("k_parts".into(), crate::program::Setting::Integer(2)),
+                        ("output_dtype".into(), crate::program::Setting::Text("f32".into())),
+                    ],
+                    function: fidx,
+                }),
+                &[a0, w0, a1, w1, kp_offs],
+                vec![out],
+            );
+            let compiled_kp = compile(mkp.returns(&[out]), &Options::default(), &b200)
+                .expect("compile k_parts=2 single-group GMM");
+            let kp_cost = crate::plan::cost_analysis(&compiled_kp);
+            let want_flops = 2.0 * 128.0 * 128.0 * 256.0;
+            assert_eq!(kp_cost.hardware_flops, want_flops);
+            assert_eq!(
+                kp_cost.bounded_flops,
+                if expect_bounded { want_flops } else { 0.0 },
+                "k_parts=2 offsets=[0,{end_row}] bounded_flops mismatch",
+            );
+        }
     }
 
     // 4. Tiny `4×4` dot consumed ONLY by `tanh` folds directly into the consumer via `Pass::within`

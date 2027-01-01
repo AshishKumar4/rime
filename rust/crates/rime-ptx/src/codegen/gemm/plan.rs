@@ -899,18 +899,32 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
 }
 
 /// Whether Blackwell `GroupedGmm` (`GatheredRows`) loads A via hardware `TMA gather4`
-/// (`box_dim = [atom_elems, 1]`, eliminating Warp 6/7 `cp.async` staging and unlocking
+/// (`box_dim = [atom_elems, 1]`, eliminating `L_ROLE_AUX` + `fence.proxy.async` and unlocking
 /// `.cta_group::2` direct TMA arrival).
+///
+/// Enabled whenever `gather4` fits in `<= 2` TMA atoms per K-step (`row_bytes <= 2 * atom_bytes`,
+/// where overlapped 4-quartet issue hides SMEM index latency and beats software B128 `cp.async`
+/// staging on B300) or when `B128` parallel staging is ineligible. Above 2 atoms per quartet
+/// (e.g. `tile_k >= 192` BF16), parallel B128 `cp.async.cg` staging avoids serializing 3-4x as
+/// many single-lane `UTMALDG.GATHER4` instructions per quartet.
 pub fn blackwell_gmm_a_gather4(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let local_m = plan.tile_m / cta_div;
+    let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
+    let atom_bytes = crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+    let b128_copy_eligible = matches!(plan.swizzle, SwizzleMode::B128)
+        && row_bytes > 0
+        && row_bytes.is_multiple_of(128)
+        && local_m.is_multiple_of(8);
+    let num_atoms = row_bytes.checked_div(atom_bytes.max(1)).unwrap_or(0);
     matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && req.kind == GemmKernelKind::GroupedGmm
         && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
         && plan.uses_tma
         && plan.b_uses_tma
         && local_m.is_multiple_of(4)
-        && crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k) >= 32
+        && atom_bytes >= 32
+        && (num_atoms <= 2 || !b128_copy_eligible)
 }
 
 /// Whether a 2-CTA Blackwell `tcgen05` Dense or `GroupedGmm` ring uses direct
@@ -929,6 +943,42 @@ pub fn blackwell_direct_2cta_tma(req: GemmPlanRequest, plan: GemmLaunchPlan) -> 
         && plan.b_uses_tma
         && !is_bs
         && !a_copied
+}
+
+/// Whether a Blackwell `tcgen05` Dense block-scaled kernel with pre-tiled 512 B input scale panels
+/// (`input_tiled_scales`) streams its scale panels directly from `L_ROLE_TMA` via 1D `cp.async.bulk`
+/// onto local `full_bars`, eliminating `L_ROLE_AUX` and both `fence.proxy.async` per K-step.
+pub fn blackwell_dense_tma_block_scales(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    input_tiled_scales: bool,
+    b_parts: u8,
+    residual_slices: u8,
+) -> bool {
+    let is_bs = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    let blk_size = if matches!(req.dtype, MmaDType::NvFp4) { 16 } else { 32 };
+    let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let local_m = plan.tile_m / cta_group;
+    is_bs
+        && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && input_tiled_scales
+        && !req.epilogue.is_gated_packed()
+        && residual_slices <= 1
+        && b_parts == 1
+        && matches!(req.gather_mode, GemmGatherMode::None)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && plan.blackwell_a_mcast_peers() <= 1
+        && local_m == 128
+        && plan.tile_n.is_multiple_of(128)
+        && plan.tile_k.is_multiple_of(4 * blk_size)
+        && req.m > 0
+        && req.n > 0
+        && req.k > 0
 }
 
 /// Whether a kernel gradient's rows lie MN-major in its stages on Blackwell (`tgmm_mn_rows`, of a type `tcgen05` reads so,

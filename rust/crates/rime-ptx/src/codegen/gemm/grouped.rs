@@ -28,7 +28,7 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cute::{self, CopyAtom, MmaAtom, TmaCopyMode, WgmmaA};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
+    GemmEpilogueScales, HopperCoalescedStoreMode, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_hopper_smem_coalesced_subtile_stores, emit_load_block_scale_word,
@@ -147,6 +147,10 @@ pub struct GroupedCall<'a> {
     /// `prologue_a` side operands span routed slots `[0, M_out)` (`gather.dim[0]`) and index by
     /// routed slot `slot` instead of source row `gather[slot]`.
     pub routed_prologue_a: bool,
+    /// When `true` on Blackwell TMA `GroupedGmm`, multiplies two half-depth operand pairs
+    /// `(A0, W0)` and `(A1, W1)` (each `[M, K/2]` × `[G, N, K/2]`) into one TMEM accumulator
+    /// (`A0 @ W0^T + A1 @ W1^T`) with zero intermediate accumulation buffer.
+    pub k_parted: bool,
 }
 
 /// How a grouped GEMM indexes its matrix bank (`W`, its block scales, bias, and column scales):
@@ -326,6 +330,7 @@ pub(crate) fn emit_gmm_tma_atoms(
     m_reg: &str,
     n_reg: &str,
     g_reg: &str,
+    a_map: &str,
     b_map: &str,
     (up_map, up_rows): (&str, &str),
     bar_reg: &str,
@@ -375,7 +380,7 @@ pub(crate) fn emit_gmm_tma_atoms(
     }
     let emit_atom_loads = |body: &mut Vec<String>, a_dst: &str, b_dst: &str| {
         if load_a {
-            cute::emit_tma_copy(body, 2, tma_mode, a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
+            cute::emit_tma_copy(body, 2, tma_mode, a_dst, a_map, &[k_reg, m_reg]);
         }
         if b_kn_swz.is_some() || !load_b {
             return;
@@ -432,6 +437,79 @@ pub(crate) fn emit_gmm_tma_atoms(
     }
 }
 
+/// Shared local (non-cluster) `emit_gmm_tma_atoms` wrapper for Hopper (`build_gmm_hopper`) and
+/// Ampere/SM120 (`build_gmm_mma_sync`).
+#[allow(clippy::too_many_arguments)]
+fn emit_local_gmm_tma_atoms(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    swizzle: SwizzleMode,
+    tile: (u32, u32, u32),
+    loads: (bool, bool),
+    sbase: &str,
+    gw: &str,
+    b_parts: u8,
+    bar: &str,
+    a_bytes: u32,
+    swiglu_b_segments: u32,
+    b_kn_swz: Option<SwizzleMode>,
+) {
+    emit_gmm_tma_atoms(
+        body,
+        dtype,
+        swizzle,
+        tile.2,
+        tile.0,
+        tile.1,
+        loads,
+        sbase,
+        "%r_bbase",
+        "%r_kcoord",
+        "%r_arow",
+        "%r_bcol",
+        gw,
+        "%rd_tmap_a",
+        "%rd_tmap_w",
+        tma_up(b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+        bar,
+        a_bytes,
+        swiglu_b_segments,
+        b_kn_swz,
+        TmaLoadCluster::Local,
+        None,
+    );
+}
+
+/// Operand index of the `[G+1]` group-offsets tensor in `rime.grouped_gmm` / `rime.grouped_tgmm`
+/// (`[a, w, (w1), (a1, w1), offsets, ...]`). Shared across ABI construction, Stage 4 XLA planning,
+/// and PJRT FLOP accounting.
+pub const fn grouped_offsets_arg_index(b_parts: u8, k_parted: bool) -> u8 {
+    2 + (b_parts == 2) as u8 + 2 * (k_parted as u8)
+}
+
+/// Shared eligibility rule for `k_parts=2` dual-pair `GroupedGmm` across launch planning and ABI
+/// construction (`plan_grouped_gmm_called` and `build_gmm_abi_and_params`).
+fn k_parted_supported(
+    spec: GroupedGemmSpec,
+    plan: GemmLaunchPlan,
+    ef: NvidiaIsaFamily,
+    hooks: Hooks<'_>,
+) -> bool {
+    let req = spec.req;
+    matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && !spec.b_kn
+        && spec.b_parts == 1
+        && matches!(req.gather_mode, GemmGatherMode::None)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.accumulate
+        && hooks.is_empty()
+        && req.k >= 2 * plan.tile_k
+        && req.k.is_multiple_of(2 * plan.tile_k)
+}
+
 /// Builds common `.param` list and `FormalKernelAbi` for Stage 4 MoE `GroupedGmm`.
 fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
@@ -440,7 +518,8 @@ fn build_gmm_abi_and_params(
     b_kn_swz: Option<SwizzleMode>,
     call: GroupedCall<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
-    let (hooks, first, shared_matrix) = (call.hooks, call.first, call.shared_matrix);
+    let (hooks, first, shared_matrix, k_parted) =
+        (call.hooks, call.first, call.shared_matrix, call.k_parted);
     if shared_matrix && (first || spec.req.groups <= 1) {
         return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
@@ -457,9 +536,12 @@ fn build_gmm_abi_and_params(
     let a_uses_tma = plan.uses_tma && (!has_gather || a_gather4);
     let w_uses_tma = plan.b_uses_tma;
     // W's second part where it lies in two (`b_parts == 2`, a gated pair's values apart): the next argument,
-    // its offsets past it.
+    // its offsets past it. When `k_parted`, `(a1, w1)` follow `(a0, w0)` before `offsets`.
     let parted = spec.b_parts == 2;
-    let offsets_arg = 2 + u8::from(parted);
+    if k_parted && !k_parted_supported(spec, plan, plan.exec_family(), hooks) {
+        return Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily));
+    }
+    let offsets_arg = grouped_offsets_arg_index(spec.b_parts, k_parted);
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
 
     let in_mask = mma_dtype_mask(req.dtype);
@@ -495,29 +577,33 @@ fn build_gmm_abi_and_params(
         MmaDType::F8E4M3 | MmaDType::F8E5M2 => 16,
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
-    // A packed operand's K is the planned one (`Hooks::packed_depth`).
+    // A packed operand's K is the planned one (`Hooks::packed_depth`); a `k_parted` call pins each half's depth.
     let (_, wo_packed_stages) = super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
-    let k_rule = match (hooks.packed_depth(req), req.scale_mode) {
-        (Some(planned), _) => planned,
-        (None, GemmScaleMode::WeightOnlyNvFp4) if wo_packed_stages >= 2 => {
-            DimConstraint::LogicalMultipleOf(64)
-        }
-        (
-            None,
-            GemmScaleMode::BlockScaledMxFp8
-                | GemmScaleMode::WeightOnlyMxFp8
-                | GemmScaleMode::WeightOnlyNvFp4,
-        ) => {
-            DimConstraint::LogicalMultipleOf(32)
-        }
-        (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
-        (None, _) => {
-            if plan.loads_k_rows_by_tma(spec.b_kn) {
-                DimConstraint::LogicalMultipleOf(tma_k_align)
-            } else if req.dtype.is_block_scaled_fp4() {
-                DimConstraint::LogicalMultipleOf(2)
-            } else {
-                d_any
+    let k_rule = if k_parted {
+        DimConstraint::LogicalFixed(u64::from(req.k / 2))
+    } else {
+        match (hooks.packed_depth(req), req.scale_mode) {
+            (Some(planned), _) => planned,
+            (None, GemmScaleMode::WeightOnlyNvFp4) if wo_packed_stages >= 2 => {
+                DimConstraint::LogicalMultipleOf(64)
+            }
+            (
+                None,
+                GemmScaleMode::BlockScaledMxFp8
+                    | GemmScaleMode::WeightOnlyMxFp8
+                    | GemmScaleMode::WeightOnlyNvFp4,
+            ) => {
+                DimConstraint::LogicalMultipleOf(32)
+            }
+            (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
+            (None, _) => {
+                if plan.loads_k_rows_by_tma(spec.b_kn) {
+                    DimConstraint::LogicalMultipleOf(tma_k_align)
+                } else if req.dtype.is_block_scaled_fp4() {
+                    DimConstraint::LogicalMultipleOf(2)
+                } else {
+                    d_any
+                }
             }
         }
     };
@@ -565,6 +651,19 @@ fn build_gmm_abi_and_params(
             params.push(PtxParam { name: "p_w1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(2));
         }
+    }
+    if k_parted {
+        params.push(PtxParam { name: "tmap_a1".into(), kind: PtxParamKind::TensorMap });
+        param_roles.push(FormalParamRole::TmaInput(2));
+        let mut a1_exp = tma_expectations[0];
+        a1_exp.param_index = (params.len() - 1) as u8;
+        tma_expectations.push(a1_exp);
+
+        params.push(PtxParam { name: "tmap_w1".into(), kind: PtxParamKind::TensorMap });
+        param_roles.push(FormalParamRole::TmaInput(3));
+        let mut w1_exp = tma_expectations[1];
+        w1_exp.param_index = (params.len() - 1) as u8;
+        tma_expectations.push(w1_exp);
     }
     params.push(PtxParam { name: "p_offsets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     param_roles.push(FormalParamRole::DeviceArg(offsets_arg));
@@ -634,6 +733,26 @@ fn build_gmm_abi_and_params(
         dims[0] = DimConstraint::EqArgDim { arg: 1, dim: 0 };
         dims[usize::from(w_n_dim)] = DimConstraint::EqArgDim { arg: 1, dim: w_n_dim };
         arg_specs.push(FormalBufferSpec { dtype_mask: w_dtype_mask, rank: Some(3), dims, same_dtype_as_arg: Some(1) });
+    }
+    if k_parted {
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: a_mask,
+            rank: Some(2),
+            dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, eq_k, d_any, d_any, d_any],
+            same_dtype_as_arg: Some(0),
+        });
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: w_dtype_mask,
+            rank: Some(3),
+            dims: [
+                DimConstraint::EqArgDim { arg: 1, dim: 0 },
+                DimConstraint::EqArgDim { arg: 1, dim: 1 },
+                eq_k,
+                d_any,
+                d_any,
+            ],
+            same_dtype_as_arg: Some(1),
+        });
     }
     arg_specs.push(FormalBufferSpec {
         dtype_mask: s32_mask,
@@ -882,7 +1001,9 @@ fn build_gmm_abi_and_params(
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
     ]);
-    let p_k_rule = if req.dtype.is_block_scaled_fp4() {
+    let p_k_rule = if k_parted {
+        ScalarParamRule::Fixed(req.k)
+    } else if req.dtype.is_block_scaled_fp4() {
         ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
     } else {
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
@@ -1362,28 +1483,19 @@ fn build_gmm_hopper(
     // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
     let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
         body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tma_k_step};"));
-        emit_gmm_tma_atoms(
+        emit_local_gmm_tma_atoms(
             body,
             req.dtype,
             plan.swizzle,
-            tile_k,
-            tile_m,
-            tile_n,
+            (tile_m, tile_n, tile_k),
             (a_uses_tma, b_uses_tma),
             sbase,
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
             gw,
-            "%rd_tmap_w",
-            tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+            spec.b_parts,
             bar,
             a_bytes,
             if is_gated { 2 } else { 0 },
             b_kn_swz,
-            TmaLoadCluster::Local,
-            None,
         );
     };
     // A staged operand's rows come through raw slots beside the stages: the fetching lanes fill them (lane 0 having
@@ -1714,7 +1826,7 @@ fn build_gmm_hopper(
                 consumer_wgs,
                 req.output_dtype,
                 call.scatter,
-                false,
+                HopperCoalescedStoreMode::Direct,
                 gmm_coalesced_acc.then_some("%rd_acc_in"),
                 "%rd_out",
                 "%r_bcol",
@@ -2878,27 +2990,18 @@ fn build_gmm_mma_sync(
         };
         let load_tma = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| {
             body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tma_k_step};"));
-            emit_gmm_tma_atoms(
+            emit_local_gmm_tma_atoms(
                 body,
                 req.dtype,
                 plan.swizzle,
-                tile_k,
-                tile_m,
-                tile_n,
+                (tile_m, tile_n, tile_k),
                 (a_uses_tma, w_uses_tma),
                 psbase,
-                "%r_bbase",
-                "%r_kcoord",
-                "%r_arow",
-                "%r_bcol",
                 gw,
-                "%rd_tmap_w",
-                tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+                spec.b_parts,
                 pbar,
                 a_region,
                 if is_gated { 4 } else { 0 },
-                None,
-                TmaLoadCluster::Local,
                 None,
             );
         };
@@ -4215,6 +4318,9 @@ pub fn plan_grouped_gmm_called(
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
+        if call.k_parted && !k_parted_supported(spec, *plan, ef, hooks) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         if super::plan::is_block_scaled_tcgen05_was_a(req, *plan)
             && (hooks.a.is_some() || hooks.b.is_some())
         {
@@ -4261,7 +4367,7 @@ pub fn plan_grouped_gmm_called(
             hooks,
             crate::codegen::cost::PairMode::Whole,
         )
-        .with_b_tiled_scales(spec.input_tiled_scales || call.b_tiled_scales),
+        .with_tiled_scales(spec.input_tiled_scales, spec.input_tiled_scales || call.b_tiled_scales),
         None,
         admit_plan,
     )?;
@@ -4289,12 +4395,13 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let hook_tag = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}",
         hooks.tag(),
         if call.routed_prologue_a { "_rpro" } else { "" },
         if call.first { "_bank" } else { "" },
         if call.shared_matrix { "_sm" } else { "" },
-        if call.scatter { "_sct" } else { "" }
+        if call.scatter { "_sct" } else { "" },
+        if call.k_parted { "_kp2" } else { "" }
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
     let is_tcgen05_wasa = super::plan::is_block_scaled_tcgen05_was_a(req, plan);
@@ -6057,7 +6164,11 @@ fn build_tgmm_hopper(
                     consumer_wgs,
                     req.output_dtype,
                     false,
-                    splits > 1,
+                    if splits > 1 {
+                        HopperCoalescedStoreMode::ReduceF32
+                    } else {
+                        HopperCoalescedStoreMode::Direct
+                    },
                     coalesced_acc.then_some("%rd_acc_g"),
                     "%rd_dw_g",
                     "%r_kbase",
@@ -6758,7 +6869,8 @@ fn plan_grouped_tgmm_internal(
             if is_sums { GemmEpilogueScales::default() } else { spec.epilogue_scales },
             if is_sums { Hooks { epilogue: None, ..hooks } } else { hooks },
             crate::codegen::cost::PairMode::Whole,
-        ),
+        )
+        .with_tiled_scales(spec.input_tiled_scales, spec.input_tiled_scales),
         None,
         admit_plan,
     )?;
@@ -7346,7 +7458,8 @@ fn plan_tgmm_pair<'a>(
         if let Ok(whole) = plan_grouped_tgmm_internal(spec, facts, hooks, false)
             && let Some(whole_plan) = whole.launch_plan
         {
-            let single = crate::codegen::cost::gemm_product_seconds_mode(
+            let tiled_sf = (spec.input_tiled_scales, spec.input_tiled_scales);
+            let single = crate::codegen::cost::gemm_product_seconds_mode_tiled(
                 &spec.req,
                 &whole_plan,
                 &facts,
@@ -7354,8 +7467,9 @@ fn plan_tgmm_pair<'a>(
                 hooks,
                 spec.epilogue_scales,
                 crate::codegen::cost::PairMode::Whole,
+                tiled_sf,
             )?;
-            let split = crate::codegen::cost::gemm_product_seconds_mode(
+            let split = crate::codegen::cost::gemm_product_seconds_mode_tiled(
                 &spec.req,
                 &sums_plan,
                 &facts,
@@ -7363,6 +7477,7 @@ fn plan_tgmm_pair<'a>(
                 hooks,
                 spec.epilogue_scales,
                 crate::codegen::cost::PairMode::Atomic,
+                tiled_sf,
             )?;
             if let (Some(single_s), Some(split_s)) = (single, split)
                 && split_s >= single_s
