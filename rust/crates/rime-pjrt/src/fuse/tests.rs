@@ -17595,7 +17595,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<2xcomplex<f32>>,
-          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>
+          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>, tensor<6xf64>
         ),
         sym_name = "main"
       }> ({
