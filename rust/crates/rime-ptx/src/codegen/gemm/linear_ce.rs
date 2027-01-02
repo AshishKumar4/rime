@@ -1191,7 +1191,7 @@ fn build_linear_ce_mma_sync(
                     "%r_aaddr",
                 );
                 if req.dtype == MmaDType::Tf32 {
-                    crate::codegen::attention::emit_tf32_nearest(body, &a_regs);
+                    crate::codegen::cute::mma::emit_tf32_nearest(body, &a_regs);
                 }
                 for ni in 0..n_atoms {
                     let b_in_atom = ni * 8 * atom_bytes + sub_in_atom;
@@ -1210,7 +1210,7 @@ fn build_linear_ce_mma_sync(
                         "%r_baddr",
                     );
                     if req.dtype == MmaDType::Tf32 {
-                        crate::codegen::attention::emit_tf32_nearest(body, &b_regs);
+                        crate::codegen::cute::mma::emit_tf32_nearest(body, &b_regs);
                     }
                     emit_mma_sync_quad(body, req.dtype, "%f", (mi * n_atoms + ni) * 4, 0, b_regs, false);
                 }

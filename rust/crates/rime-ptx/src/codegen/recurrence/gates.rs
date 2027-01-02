@@ -156,7 +156,7 @@ pub(crate) const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
 pub(crate) const LN_2_BITS: u32 = 0x3f31_7218;
 
 /// `value = sigmoid(value)`, `1 / (1 + exp(-value))`, through one `ex2` and one reciprocal.
-pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: Alu) {
+pub(crate) fn emit_sigmoid(body: &mut Vec<Line>, value: &str, ex2: Alu) {
     body.emit(Line::scalar(Alu::MulF32, "%f_gl", [vreg_op(value), ins::Operand::Imm(ins::Imm::F32((-std::f32::consts::LOG2_E).to_bits()))]));
     body.emit(Line::scalar(ex2, "%f_gl", [vreg_op("%f_gl")]));
     body.emit(Line::scalar(Alu::AddF32, "%f_gl", [vreg_op("%f_gl"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
@@ -166,7 +166,7 @@ pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: Alu) {
 /// `dst = softplus(src)`, `max(src, 0) + log1p(exp(-|src|))`, delegating to the shared
 /// cancellation-safe lowering (`rows::primitives::emit_softplus_f32`). Through `%f_gl`, `%f_lu` and
 /// `%f_du` (`GATE_LAW_F32`); `dst` another register than `src`.
-pub(crate) fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str, ex2: Alu) {
+pub(crate) fn emit_softplus(body: &mut Vec<Line>, src: &str, dst: &str, ex2: Alu) {
     crate::codegen::rows::primitives::emit_softplus_f32(body, src, dst, ["%f_gl", "%f_lu", "%f_du"], ex2, false);
 }
 
@@ -176,14 +176,14 @@ pub(crate) const GATE_LAW_F32: [&str; 5] = ["%f_gl", "%f_lu", "%f_du", "%f_step"
 
 /// The gate law (`GateLaw`) of the pre-activation `pre` (`gate + gbias`) at the head's rate `%f_rate` (`exp(log_a)`):
 /// the decay `exp(log decay)` into `decay` (`emit_log2_decay`, exponentiated).
-pub(crate) fn emit_gate_law(body: &mut Vec<String>, law: GateLaw, pre: &str, decay: &str, ex2: Alu) {
+pub(crate) fn emit_gate_law(body: &mut Vec<Line>, law: GateLaw, pre: &str, decay: &str, ex2: Alu) {
     emit_log2_decay(body, law, pre, ex2);
     body.emit(Line::scalar(ex2, decay, [vreg_op("%f_gl")]));
 }
 
 /// The gate law's base-2 log decay of the pre-activation `pre` at the head's rate `%f_rate` into `%f_gl`, and the
 /// softplus step into `%f_step` where the law takes one: the chunked forms' cumulative sum's terms.
-pub(crate) fn emit_log2_decay(body: &mut Vec<String>, law: GateLaw, pre: &str, ex2: Alu) {
+pub(crate) fn emit_log2_decay(body: &mut Vec<Line>, law: GateLaw, pre: &str, ex2: Alu) {
     match law.bound_bits {
         Some(bound) => {
             body.emit(Line::scalar(Alu::MulF32, "%f_step", [vreg_op("%f_rate"), vreg_op(pre)]));

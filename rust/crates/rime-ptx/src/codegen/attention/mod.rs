@@ -3655,18 +3655,6 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
     }
 }
 
-/// Emits the rounding of fp32 operand registers `regs`, which only the tensor cores read after it, to their nearest TF32
-/// in place, as XLA's TF32 products round their operands (`cvt.rna`: ties away from zero): half a TF32 unit onto the
-/// bits, which a carry takes into the exponent, before the tensor cores drop the 13 bits past TF32's 10, truncating
-/// toward zero. A NaN keeps its bits, where the carry could make an infinity of it, or of NVIDIA's canonical
-/// `0x7fffffff` a zero; an infinity's 13 bits are zero.
-pub(crate) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
-    for reg in regs {
-        body.emit(Line::scalar(Alu::SetpNanF32, "%p_tf_nan", [vreg_op(reg), vreg_op(reg)]));
-        body.emit(Line::guarded("%p_tf_nan", true, Typed::Scalar { op: Alu::AddU32, dst: reg.to_string().into(), srcs: vec![vreg_op(reg), imm(4096)] }));
-    }
-}
-
 /// Whether a call rounds its staged tiles of fp32 operands to TF32 in shared memory once (`emit_tf32_round_tile`), which
 /// every warp's products then read as they are: a TF32 call's whose products are whole (`splits_products` keeps them
 /// exact for its parts).
@@ -10120,7 +10108,7 @@ fn build_mma_sync_attn_kernel(
                 };
                 let p: Vec<&str> = p.iter().map(String::as_str).collect();
                 if spec.dtype == MmaDType::Tf32 {
-                    emit_tf32_nearest(body, &p);
+                    crate::codegen::cute::mma::emit_tf32_nearest(body, &p);
                 }
                 // A `tf32` call's loads below place their own rows.
                 if spec.dtype != MmaDType::Tf32 {

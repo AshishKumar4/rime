@@ -10,7 +10,6 @@
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use super::*;
 
-const ONE: &str = "0f3f800000";
 const STATE: [&str; 3] = ["%f_num", "%f_den", "%f_top"];
 
 /// What both the continuation state (`state`, `final`) and each turn checkpoint
@@ -51,26 +50,26 @@ pub(super) fn layout(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts) -> Result
 
 /// Relative weights in the larger argument's frame. One is exactly one,
 /// the other exp(-abs(left-right)). The key (right) takes a tie.
-fn weights(body: &mut Vec<String>, left: &str, right: &str) {
+fn weights(body: &mut Vec<Line>, left: &str, right: &str) {
     body.emit(Line::scalar(Alu::SetpGeF32, "%p_key", [vreg_op(right), vreg_op(left)]));
     body.emit(Line::scalar(Alu::SubF32, "%f_diff", [vreg_op(right), vreg_op(left)]));
     body.emit(Line::scalar(Alu::AbsF32, "%f_diff", [vreg_op("%f_diff")]));
-    body.push(format!("mul.f32 %f_diff, %f_diff, 0f{:08x};", LOG2_E_BITS | (1 << 31)));
+    body.emit(Line::scalar(Alu::MulF32, "%f_diff", [vreg_op("%f_diff"), ins::Operand::Imm(ins::Imm::F32(LOG2_E_BITS | (1 << 31)))]));
     body.emit(Line::scalar(Alu::Ex2FtzF32, "%f_diff", [vreg_op("%f_diff")]));
-    body.push(format!("selp.f32 %f_past, %f_diff, {ONE}, %p_key;"));
-    body.push(format!("selp.f32 %f_now, {ONE}, %f_diff, %p_key;"));
+    body.emit(Line::scalar(Alu::SelpF32, "%f_past", [vreg_op("%f_diff"), ins::Operand::Imm(ins::Imm::F32(1.0f32.to_bits())), vreg_op("%p_key")]));
+    body.emit(Line::scalar(Alu::SelpF32, "%f_now", [ins::Operand::Imm(ins::Imm::F32(1.0f32.to_bits())), vreg_op("%f_diff"), vreg_op("%p_key")]));
 }
 
 /// The frame `aged` at the count `age_reg` from `%f_origin`: one rounding
 /// (`fma(age, decay, origin)`) however many tokens and turns it ages over.
-fn emit_aged(body: &mut Vec<String>, age_reg: &str, aged: &str) {
+fn emit_aged(body: &mut Vec<Line>, age_reg: &str, aged: &str) {
     body.emit(Line::scalar(Alu::CvtF32U32, "%f_age", [vreg_op(age_reg)]));
     body.emit(Line::scalar(Alu::FmaF32, aged, [vreg_op("%f_age"), vreg_op("%f_decay"), vreg_op("%f_origin")]));
 }
 
 /// Read the entering state and the current token with the bonus. Keep the
 /// reciprocal for the readout's derivative.
-fn read(body: &mut Vec<String>, i: u32) {
+fn read(body: &mut Vec<Line>, i: u32) {
     body.emit(Line::scalar(Alu::AddF32, "%f_own", [vreg_op("%f_bonus"), vreg_op(&format!("%f_key{i}"))]));
     weights(body, "%f_top", "%f_own");
     body.emit(Line::scalar(Alu::FmaF32, "%f_inv", [vreg_op("%f_past"), vreg_op("%f_den"), vreg_op("%f_now")]));
@@ -86,7 +85,7 @@ fn read(body: &mut Vec<String>, i: u32) {
 /// winning key seen in reverse (or to the entering origin if none wins) without
 /// passing through `%f_de` or `%f_ddecay`. A reset cancels the entire incoming
 /// carry, including both frame and origin cotangents.
-fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
+fn adjoint(body: &mut Vec<Line>, i: u32, packed: bool) {
     read(body, i);
     body.emit(Line::scalar(Alu::MulF32, &format!("%f_dy{i}"), [vreg_op(&format!("%f_dy{i}")), vreg_op("%f_inv")]));
     body.emit(Line::scalar(Alu::MulF32, "%f_dv", [vreg_op("%f_now"), vreg_op(&format!("%f_dy{i}"))]));
@@ -108,7 +107,7 @@ fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
     body.emit(Line::guarded("%p_key", true, Typed::Scalar { op: Alu::SubF32, dst: "%f_dw".into(), srcs: vec![vreg_op("%f_de"), vreg_op("%f_dk")] }));
     body.emit(Line::guarded("%p_key", false, Typed::Scalar { op: Alu::AddF32, dst: "%f_dk".into(), srcs: vec![vreg_op("%f_dk"), vreg_op("%f_dorigin")] }));
     body.emit(Line::scalar(Alu::AndPred, "%p_win_ld", [vreg_op("%p_key"), vreg_op("%p_ld")]));
-    body.push(format!("@%p_win_ld mov.f32 %f_dorigin, {ZERO};"));
+    body.emit(Line::guarded("%p_win_ld", false, Typed::Scalar { op: Alu::MovF32, dst: ins::Reg::from("%f_dorigin"), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0))] }));
     body.emit(Line::scalar(Alu::AddF32, "%f_dk", [vreg_op("%f_dk"), vreg_op("%f_du")]));
     body.emit(Line::scalar(Alu::FmaF32, "%f_dv", [vreg_op("%f_now"), vreg_op("%f_dn"), vreg_op("%f_dv")]));
     body.emit(Line::guarded("%p_ld", false, Typed::Scalar { op: Alu::AddF32, dst: format!("%f_dbonus{i}").into(), srcs: vec![vreg_op(&format!("%f_dbonus{i}")), vreg_op("%f_du")] }));
@@ -120,7 +119,7 @@ fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
     body.emit(Line::guarded("%p_ld", false, Typed::Scalar { op: Alu::AddF32, dst: "%f_de".into(), srcs: vec![vreg_op("%f_dw"), vreg_op("%f_dtop")] }));
     if packed {
         for bar in ADJOINT {
-            body.push(format!("@%p_reset{i} mov.f32 {bar}, {ZERO};"));
+            body.emit(Line::guarded(&format!("%p_reset{i}"), false, Typed::Scalar { op: Alu::MovF32, dst: ins::Reg::from(&bar[..]), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0))] }));
         }
     }
 }
@@ -128,7 +127,7 @@ fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
 impl WalkBody<'_> {
     /// Keys, values and (on the walk back) readout gradients in flight together: issues F32
     /// streams first, then batches 16-bit transfers across `TRANSFER` with hoisted `%rd_el`.
-    fn wkv_inputs(&self, body: &mut Vec<String>) {
+    fn wkv_inputs(&self, body: &mut Vec<Line>) {
         let spec = self.spec;
         let turn = self.layout.turn;
         let mut streams: Vec<(Part, &str, ReductionIoDType)> = vec![
@@ -156,7 +155,7 @@ impl WalkBody<'_> {
 
     /// Row-major components, channels contiguous. A checkpoint adds the turn
     /// axis after the row. Parameter gradients have just one component per row.
-    fn components(&self, body: &mut Vec<String>, part: Part, values: &[&str], store: bool) {
+    fn components(&self, body: &mut Vec<Line>, part: Part, values: &[&str], store: bool) {
         let channels = u64::from(self.spec.channels);
         let stride = values.len() as u64 * channels;
         if part == Part::Entering {
@@ -167,24 +166,24 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op("%r_b")]));
         }
         body.emit(Line::scalar(Alu::MadLoU64, "%rd_el", [vreg_op("%rd_el"), imm(stride), vreg_op("%rd_c")]));
-        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {};", part.register()));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_ptr", [vreg_op("%rd_el"), imm(4), vreg_op(&part.register())]));
         if channels == 1 {
             // A lone channel's components lie side by side, in the widest transfers their run takes.
             emit_f32_run(body, store, &values.iter().map(|value| value.to_string()).collect::<Vec<_>>(), "%p_live");
             return;
         }
         for (n, value) in values.iter().enumerate() {
-            let address = format!("[%rd_ptr+{}]", n as u64 * channels * 4);
+            let address = ins::Addr { base: vreg_op("%rd_ptr"), offset: (n as u64 * channels * 4) as i64 };
             if store {
-                body.push(format!("@%p_live st.global.f32 {address}, {value};"));
+                body.emit(Line::guarded("%p_live", false, Typed::write(ins::Space::Global, PtxTy::F32, address, &[*value])));
             } else {
-                body.push(format!("mov.f32 {value}, {ZERO};"));
-                body.push(format!("@%p_live ld.global.f32 {value}, {address};"));
+                body.emit(Line::scalar(Alu::MovF32, &value, [ins::Operand::Imm(ins::Imm::F32(0))]));
+                body.emit(Line::guarded("%p_live", false, Typed::read(ins::Space::Global, PtxTy::F32, address, &[*value])));
             }
         }
     }
 
-    fn wkv_turn(&self, body: &mut Vec<String>) {
+    fn wkv_turn(&self, body: &mut Vec<Line>) {
         let spec = self.spec;
         // The forward checkpoints `[num, den, origin, age_bits]` (`CARRY`) at every
         // turn; the reverse replays each turn from that checkpoint so every frame
@@ -208,8 +207,8 @@ impl WalkBody<'_> {
             self.emit_token(body, i);
             if spec.has_starts {
                 body.emit(Line::scalar(Alu::AndPred, "%p_rst", [vreg_op(&format!("%p_reset{i}")), vreg_op("%p_ld")]));
-                for (dst, empty) in STATE.into_iter().zip([ZERO, ZERO, "0fff800000"]) {
-                    body.push(format!("@%p_rst mov.f32 {dst}, {empty};"));
+                for (dst, empty) in STATE.into_iter().zip([0, 0, f32::NEG_INFINITY.to_bits()]) {
+                    body.emit(Line::guarded("%p_rst", false, Typed::Scalar { op: Alu::MovF32, dst: dst.into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(empty))] }));
                 }
                 body.emit(Line::guarded("%p_rst", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_origin".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0xff800000))] }));
                 body.emit(Line::guarded("%p_rst", false, Typed::Scalar { op: Alu::MovU32, dst: "%r_age".into(), srcs: vec![imm(0)] }));
@@ -218,7 +217,7 @@ impl WalkBody<'_> {
             emit_aged(body, "%r_age_next", &format!("%f_aged{i}"));
             if self.backward {
                 for reg in STATE {
-                    body.push(format!("mov.f32 {reg}{i}, {reg};"));
+                    body.emit(Line::scalar(Alu::MovF32, &format!("{reg}{i}"), [vreg_op(&reg)]));
                 }
                 if i + 1 == self.layout.turn {
                     break;
@@ -243,12 +242,12 @@ impl WalkBody<'_> {
         if self.backward {
             emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
             if self.layout.turn > 1 {
-                body.push(format!("add.u64 %rd_el, %rd_el, {};", u64::from(self.layout.turn - 1) * u64::from(spec.channels)));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), imm(u64::from(self.layout.turn - 1) * u64::from(spec.channels))]));
             }
             for i in (0..self.layout.turn).rev() {
                 self.emit_token(body, i);
                 for reg in STATE {
-                    body.push(format!("mov.f32 {reg}, {reg}{i};"));
+                    body.emit(Line::scalar(Alu::MovF32, &reg, [vreg_op(&format!("{reg}{i}"))]));
                 }
                 adjoint(body, i, spec.has_starts);
                 for (part, value, dtype) in [
@@ -265,18 +264,18 @@ impl WalkBody<'_> {
         }
     }
 
-    pub(super) fn emit_wkv4(&self, body: &mut Vec<String>) {
+    pub(super) fn emit_wkv4(&self, body: &mut Vec<Line>) {
         for (part, dst) in [(Part::Skip, "%f_decay"), (Part::Bias, "%f_bonus")] {
-            body.push(format!("mad.lo.u64 %rd_ptr, %rd_c, 4, {};", part.register()));
+            body.emit(Line::scalar(Alu::MadLoU64, "%rd_ptr", [vreg_op("%rd_c"), imm(4), vreg_op(&part.register())]));
             emit_lanes_load(body, &[dst.into()], ReductionIoDType::F32, "%p_live");
         }
         if self.backward {
             for i in 0..self.layout.turn {
-                body.push(format!("mov.f32 %f_ddecay{i}, {ZERO};"));
-                body.push(format!("mov.f32 %f_dbonus{i}, {ZERO};"));
+                body.emit(Line::scalar(Alu::MovF32, &format!("%f_ddecay{i}"), [ins::Operand::Imm(ins::Imm::F32(0))]));
+                body.emit(Line::scalar(Alu::MovF32, &format!("%f_dbonus{i}"), [ins::Operand::Imm(ins::Imm::F32(0))]));
             }
             self.components(body, Part::FinalBar, &ADJOINT_IO, false);
-            body.push(format!("mov.f32 %f_de, {ZERO};"));
+            body.emit(Line::scalar(Alu::MovF32, "%f_de", [ins::Operand::Imm(ins::Imm::F32(0))]));
             self.emit_turns_back(body, "WEIGHTS", None, |body| self.wkv_turn(body));
             // The entering state forms `top_0 = origin_0 + age_0 * decay`, so `ddecay`
             // receives `+age_0 * dL/d(top_0)`, `dstate[2]` sums the routed `%f_dorigin`
@@ -284,7 +283,7 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::CvtF32U32, "%f_age", [vreg_op("%r_age0")]));
             body.emit(Line::scalar(Alu::FmaF32, "%f_ddecay0", [vreg_op("%f_age"), vreg_op("%f_de"), vreg_op("%f_ddecay0")]));
             body.emit(Line::scalar(Alu::AddF32, "%f_dorigin", [vreg_op("%f_dorigin"), vreg_op("%f_de")]));
-            body.push(format!("mov.f32 %f_aged_bits, {ZERO};"));
+            body.emit(Line::scalar(Alu::MovF32, "%f_aged_bits", [ins::Operand::Imm(ins::Imm::F32(0))]));
             self.components(body, Part::Row, &ADJOINT_IO, true);
             // Each token position within the turn accumulated independently.
             // Join those chains pairwise, keeping the longest dependency short.
@@ -293,7 +292,7 @@ impl WalkBody<'_> {
                 while width > 1 {
                     width /= 2;
                     for i in 0..width {
-                        body.push(format!("add.f32 {reg}{i}, {reg}{i}, {reg}{};", i + width));
+                        body.emit(Line::scalar(Alu::AddF32, &format!("{reg}{i}"), [vreg_op(&format!("{reg}{i}")), vreg_op(&format!("{reg}{}", i + width))]));
                     }
                 }
                 self.components(body, part, &[&format!("{reg}0")], true);

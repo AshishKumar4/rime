@@ -3394,7 +3394,7 @@ pub(crate) fn emit_mma_sync_load_a_x4(
     let refs = [fa[0].as_str(), fa[1].as_str(), fa[2].as_str(), fa[3].as_str()];
     cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: false }, &refs, "%r_aaddr");
     if dtype == MmaDType::Tf32 {
-        crate::codegen::attention::emit_tf32_nearest(body, &refs);
+        crate::codegen::cute::mma::emit_tf32_nearest(body, &refs);
     }
 }
 
@@ -3455,7 +3455,7 @@ pub(crate) fn emit_mma_sync_load_b_x4(
     body.emit(Line::scalar(Alu::AddU32, "%r_baddr", [vreg_op("%r_baddr"), vreg_op(sbase)]));
     cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: false }, &fb, "%r_baddr");
     if dtype == MmaDType::Tf32 {
-        crate::codegen::attention::emit_tf32_nearest(body, &fb);
+        crate::codegen::cute::mma::emit_tf32_nearest(body, &fb);
     }
 }
 
@@ -3478,7 +3478,7 @@ pub(crate) fn emit_mma_sync_load_hoisted_x4(
     }
     cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: false }, dst, addr_reg);
     if dtype == MmaDType::Tf32 {
-        crate::codegen::attention::emit_tf32_nearest(body, dst);
+        crate::codegen::cute::mma::emit_tf32_nearest(body, dst);
     }
 }
 

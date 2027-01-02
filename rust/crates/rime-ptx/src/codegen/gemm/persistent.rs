@@ -3335,7 +3335,7 @@ fn build_stage4_mma_sync(
                         emit_load_b_smem(body, ni, sub_off, b_blk_off, fb);
                     }
                     if req.dtype == MmaDType::Tf32 {
-                        crate::codegen::attention::emit_tf32_nearest(body, &fb);
+                        crate::codegen::cute::mma::emit_tf32_nearest(body, &fb);
                     }
                 };
                 if use_x4_loop {
@@ -3445,7 +3445,7 @@ fn build_stage4_mma_sync(
                                     ("%r_K", "%r_kcoord"), a_row_src, &refs,
                                 );
                                 if req.dtype == MmaDType::Tf32 {
-                                    crate::codegen::attention::emit_tf32_nearest(body, &refs);
+                                    crate::codegen::cute::mma::emit_tf32_nearest(body, &refs);
                                 }
                             } else {
                                 emit_load_a_plain(body, ks, mi, slot);
@@ -3501,7 +3501,7 @@ fn build_stage4_mma_sync(
                                     emit_load_b_smem(body, ni, sub_off, b_blk_off, cur_fb);
                                 }
                                 if req.dtype == MmaDType::Tf32 {
-                                    crate::codegen::attention::emit_tf32_nearest(body, &cur_fb);
+                                    crate::codegen::cute::mma::emit_tf32_nearest(body, &cur_fb);
                                 }
                             }
                             for mi in mi0..mi1 {

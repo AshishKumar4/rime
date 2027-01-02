@@ -72,9 +72,9 @@ const OWN_LEFT: Quad = ["%f_pair8", "%f_pair9", "%f_pair10", "%f_pair11"];
 const OWN_RIGHT: Quad = ["%f_pair12", "%f_pair13", "%f_pair14", "%f_pair15"];
 
 /// Broadcasts a 4-float quad from warp lane `lane_reg` into `dst` via `shfl.sync.idx.b32`.
-fn shfl_quad(body: &mut Vec<String>, src: Quad, dst: Quad, lane_reg: &str) {
+fn shfl_quad(body: &mut Vec<Line>, src: Quad, dst: Quad, lane_reg: &str) {
     for (s, d) in src.into_iter().zip(dst) {
-        body.push(format!("mov.b32 %b_shfl_in, {s};"));
+        body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(&s)]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: vreg_op(lane_reg), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::scalar(Alu::MovB32, d, [vreg_op("%b_shfl_out")]));
     }
@@ -86,7 +86,7 @@ fn shfl_quad(body: &mut Vec<String>, src: Quad, dst: Quad, lane_reg: &str) {
 /// partners in full FP32 with zero SMEM `g`/`Q`/`K` loads.
 #[allow(clippy::too_many_arguments)]
 fn emit_cross_pull(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     block: &GradientTile<'_>,
     size: u32,
     same_side: bool,
@@ -138,12 +138,12 @@ fn emit_cross_pull(
         } else {
             G[d]
         };
-        body.push(format!("sub.f32 %f_dg, {own_g}, {};", OTHER[d]));
+        body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(&own_g), vreg_op(&OTHER[d])]));
         body.emit(Line::guarded("%p_pair0", true, Typed::Scalar { op: Alu::NegF32, dst: "%f_dg".into(), srcs: vec![vreg_op("%f_dg")] }));
         if docs {
             body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_pair1")]));
         }
-        body.emit(Line::scalar(pow, &SCALE[d], [vreg_op("%f_dg")]));
+        body.emit(Line::scalar(pow, SCALE[d], [vreg_op("%f_dg")]));
         let tok = if same_side {
             OWN_LEFT[d]
         } else {
@@ -151,10 +151,10 @@ fn emit_cross_pull(
             "%f_tmp"
         };
         if docs {
-            body.push(format!("selp.f32 %f_tmp, {tok}, 0f00000000, %p_pair1;"));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_tmp", [vreg_op(&tok), ins::Operand::Imm(ins::Imm::F32(0)), vreg_op("%p_pair1")]));
             body.emit(Line::scalar(Alu::MulF32, KEY[d], [vreg_op("%f_tmp"), vreg_op(SCALE[d])]));
         } else {
-            body.push(format!("mul.f32 {}, {tok}, {};", KEY[d], SCALE[d]));
+            body.emit(Line::scalar(Alu::MulF32, &KEY[d], [vreg_op(&tok), vreg_op(&SCALE[d])]));
         }
         body.emit(Line::scalar(Alu::MovF32, ACC[d], [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
@@ -176,7 +176,7 @@ fn emit_cross_pull(
 }
 
 /// Four contiguous token elements at the shared address, widened to fp32.
-pub(in crate::codegen::recurrence) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
+pub(in crate::codegen::recurrence) fn load_quad(body: &mut Vec<Line>, values: Quad, dtype: MmaDType) {
     if dtype == MmaDType::Tf32 {
         body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, "%r_saddr", &values)));
         return;
@@ -190,7 +190,7 @@ pub(in crate::codegen::recurrence) fn load_quad(body: &mut Vec<String>, values: 
     }
 }
 
-fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad, readout: ChunkReadout) {
+fn exponents(body: &mut Vec<Line>, row: &str, width: u32, dest: Quad, readout: ChunkReadout) {
     emit_query_exponent(body, readout, row, Some(("%r_d", width, false)), &dest, "%r_saddr");
 }
 
@@ -209,7 +209,7 @@ struct GradientTile<'a> {
 }
 
 impl GradientTile<'_> {
-    fn solve_address(&self, body: &mut Vec<String>, i: &str, j: &str) {
+    fn solve_address(&self, body: &mut Vec<Line>, i: &str, j: &str) {
         body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op(j), imm(1)]));
         emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK, CHUNK * 2);
     }
@@ -217,7 +217,7 @@ impl GradientTile<'_> {
     /// The solve already masked and rounded dS when it stored the Gram.
     /// Keep the packed word for consecutive columns. For its transpose
     /// the two halves come from adjacent rows of the physical tile.
-    fn solve_pair(&self, body: &mut Vec<String>, column: bool, slot: u32) {
+    fn solve_pair(&self, body: &mut Vec<Line>, column: bool, slot: u32) {
         if column {
             for element in 0..2 {
                 body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_quad_x"), imm(element as u64)]));
@@ -231,7 +231,7 @@ impl GradientTile<'_> {
         }
     }
 
-    fn score(&self, body: &mut Vec<String>, i: &str, j: &str, dst: &str, pair: bool) {
+    fn score(&self, body: &mut Vec<Line>, i: &str, j: &str, dst: &str, pair: bool) {
         match self.gradient {
             Gradient::Readout { .. } => {
                 emit_f32_swizzle_off(body, "%r_saddr", "%r_ds_addr", i, j, CHUNK);
@@ -249,7 +249,7 @@ impl GradientTile<'_> {
         }
     }
 
-    fn product(&self, body: &mut Vec<String>, column: bool, side: &str) {
+    fn product(&self, body: &mut Vec<Line>, column: bool, side: &str) {
         let req = self.spec.req;
         let pack = pack_instruction(req.dtype);
         let pow = Alu::ex2(req.accurate);
@@ -269,7 +269,7 @@ impl GradientTile<'_> {
         }
         body.emit(Line::guarded("%p_in", false, Typed::Bra { target: format!("L_{tag}_ZERO") }));
         body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op("%r_tile_x"), vreg_op("%r_quad_y")]));
-        let log = |body: &mut Vec<String>, row, dst| {
+        let log = |body: &mut Vec<Line>, row, dst| {
             emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width, false)), &[dst], "%r_saddr");
         };
         log(body, "%r_anchor", "%f_rg0");
@@ -288,11 +288,11 @@ impl GradientTile<'_> {
         let wide_score = matches!(self.gradient, Gradient::Readout { .. }) && req.dtype == MmaDType::F16;
         let ty = if wide_score { MmaDType::Tf32 } else { req.dtype };
         let elements = if wide_score { 1 } else { 2 };
-        let fill = |body: &mut Vec<String>, slot, value| {
+        let fill = |body: &mut Vec<Line>, slot, value| {
             if wide_score {
                 let word = format!("%b_piece{slot}");
-                body.push(format!("mov.b32 {word}, {value}0;"));
-                crate::codegen::attention::emit_tf32_nearest(body, &[&word]);
+                body.emit(Line::scalar(Alu::MovB32, &word, [vreg_op(&format!("{value}0"))]));
+                crate::codegen::cute::mma::emit_tf32_nearest(body, &[&word]);
             } else {
                 body.emit(Line::scalar(pack, &format!("%b_piece{slot}"), [vreg_op(&format!("{value}1")), vreg_op(&format!("{value}0"))]));
             }
@@ -326,7 +326,7 @@ impl GradientTile<'_> {
                     }
                     log(body, "%r_lr", "%f_lg0");
                     let (hi, lo) = if column { ("%f_lg0", "%f_rg0") } else { ("%f_rg0", "%f_lg0") };
-                    body.push(format!("sub.f32 %f_dg, {hi}, {lo};"));
+                    body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(&hi), vreg_op(&lo)]));
                     if docs {
                         body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
                     }
@@ -371,8 +371,8 @@ impl GradientTile<'_> {
             body.emit(Line::Label(format!("L_{tag}_ADVANCE")));
         }
         body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_j"), imm(16)]));
-        let end = if column { CHUNK.to_string() } else { "%r_tile_y".into() };
-        body.push(format!("setp.lt.u32 %p_in, %r_j, {end};"));
+        let end = if column { imm(CHUNK.into()) } else { vreg_op("%r_tile_y") };
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_j"), end]));
         body.emit(Line::guarded("%p_in", false, Typed::Bra { target: format!("L_{tag}") }));
         body.emit(Line::Label(format!("L_{tag}_ZERO")));
 
@@ -386,7 +386,7 @@ impl GradientTile<'_> {
             body.emit(Line::scalar(Alu::SelpF32, sums[i + 2], [vreg_op("%f_tmp"), vreg_op(&format!("%f_pair{}", i + 2)), vreg_op("%p_in")]));
         }
         self.coordinates(body);
-        body.push(format!("setp.eq.u32 %p_in, %r_tile_y, {};", if column { CHUNK - 16 } else { 0 }));
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_in", [vreg_op("%r_tile_y"), imm((if column { CHUNK - 16 } else { 0 }) as u64)]));
         body.emit(Line::guarded("%p_in", false, Typed::Bra { target: format!("L_{tag}_DONE") }));
         if docs {
             if column {
@@ -400,7 +400,7 @@ impl GradientTile<'_> {
         exponents(body, "%r_anchor", self.width, OTHER, ChunkReadout::After);
         let (hi, lo) = if column { (OTHER, G) } else { (if self.before { GQ } else { G }, OTHER) };
         for ((sum, a), b) in sums.into_iter().zip(hi).zip(lo) {
-            body.push(format!("sub.f32 %f_dg, {a}, {b};"));
+            body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(&a), vreg_op(&b)]));
             if docs {
                 body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
             }
@@ -410,7 +410,7 @@ impl GradientTile<'_> {
         body.emit(Line::Label(format!("L_{tag}_DONE")));
     }
 
-    fn coordinates(&self, body: &mut Vec<String>) {
+    fn coordinates(&self, body: &mut Vec<Line>) {
         body.emit(Line::scalar(Alu::MadLoU32, "%r_lr", [vreg_op("%r_bit"), imm(8), vreg_op("%r_quad_y")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_lr"), vreg_op("%r_tile_y")]));
         body.emit(Line::scalar(Alu::AndB32, "%r_d", [vreg_op("%r_part"), imm(4)]));
@@ -424,7 +424,7 @@ impl GradientTile<'_> {
 /// scaled partials directly into `dQ`/`dK` (or `F1`/`col_off`).
 #[allow(clippy::too_many_arguments)]
 fn emit_tc_offdiag(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: ChunkRecurrenceBwdSpec,
     core: bool,
     gradient: Gradient,
@@ -442,7 +442,7 @@ fn emit_tc_offdiag(
 
     // 1. Prepare `ds16` (Readout packs FP32 `dS` -> BF16 swizzled once) or scale `F1 *= 2^g` + zero `col_off` (Solve).
     if !is_solve {
-        body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.ds16_off));
+        body.emit(Line::scalar(Alu::AddU32, "%r_da", [vreg_op("%r_smem_base"), imm((ho.ds16_off) as u64)]));
         body.emit(Line::scalar(Alu::MovU32, "%r_i", [vreg_op("%r_tid")]));
         body.emit(Line::Label(format!("L_{tag}_PDS")));
         body.emit(Line::scalar(Alu::ShrU32, "%r_lr", [vreg_op("%r_i"), imm(4)]));
@@ -488,14 +488,13 @@ fn emit_tc_offdiag(
         body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(128)]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_i"), imm((CHUNK * CHUNK / 4) as u64)]));
         body.emit(Line::guarded("%p_in", false, Typed::Bra { target: format!("L_{tag}_SF1") }));
-        body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
+        body.emit(Line::scalar(Alu::AddU32, "%r_da", [vreg_op("%r_smem_base"), imm((ho.col_off) as u64)]));
         body.emit(Line::scalar(Alu::MovF32, "%f_tmp", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_tid"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_da"), vreg_op("%r_soff")]));
         for q in 0..6u32 {
             let off = q * 2048;
-            let dst = if off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {off}]") };
-            body.push(format!("st.shared.v4.f32 {dst}, {{%f_tmp, %f_tmp, %f_tmp, %f_tmp}};"));
+            body.emit(Line::instruction(Typed::write(ins::Space::Shared, PtxTy::F32, ("%r_saddr", off), &["%f_tmp"; 4])));
         }
     }
     if is_hopper {
@@ -529,7 +528,7 @@ fn emit_tc_offdiag(
         }
         emit_query_exponent(body, ChunkReadout::After, "%r_anchor", Some(("%r_dc", width, false)), &G, "%r_saddr");
 
-        let stage_16x64 = |body: &mut Vec<String>, side_addr: &str, src_row_base: u32, slot: u32, is_key: bool| {
+        let stage_16x64 = |body: &mut Vec<Line>, side_addr: &str, src_row_base: u32, slot: u32, is_key: bool| {
             let (base_off, phys_rows, scratch_bytes) = if ho.scratch_pitch == CHUNK {
                 (ho.scratch_off + slot * 2048, 16, 128)
             } else {
@@ -558,7 +557,7 @@ fn emit_tc_offdiag(
                 }
                 for q in 0..4usize {
                     let (hi, lo) = if is_key { (G[q], KEY[q]) } else { (KEY[q], G[q]) };
-                    body.push(format!("sub.f32 %f_dg, {hi}, {lo};"));
+                    body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(&hi), vreg_op(&lo)]));
                     if docs {
                         body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
                     }
@@ -590,7 +589,7 @@ fn emit_tc_offdiag(
         // Drain scaled `dQ` (`%f_g16_0..7`) and `dK` using the two key dims owned by this lane
         // (`%r_row0`, `%r_row1`): both Hopper `wgmma.m64n16k16` and 4-warp `mma.sync.m16n8k16` share
         // the exact same per-lane accumulator ownership.
-        let load_anchor_g = |body: &mut Vec<String>| {
+        let load_anchor_g = |body: &mut Vec<Line>| {
             for (d_reg, dst_g) in [("%r_row0", "%f_lg0"), ("%r_row1", "%f_lg1")] {
                 let col_g = if offset == 0 {
                     d_reg
@@ -601,7 +600,7 @@ fn emit_tc_offdiag(
                 emit_query_exponent(body, ChunkReadout::After, "%r_anchor", Some((col_g, width, false)), &[dst_g], "%r_saddr");
             }
         };
-        let drain_16 = |body: &mut Vec<String>, acc_base: u32, t_base: u32, is_dk: bool| {
+        let drain_16 = |body: &mut Vec<Line>, acc_base: u32, t_base: u32, is_dk: bool| {
             let g_ro = if !is_dk && before { ChunkReadout::Before } else { ChunkReadout::After };
             for g_idx in 0..2u32 {
                 for tc in 0..2u32 {
@@ -629,7 +628,7 @@ fn emit_tc_offdiag(
                         };
                         emit_query_exponent(body, g_ro, "%r_lr", Some((col_g, width, false)), &["%f_tmp"], "%r_saddr");
                         let (hi, lo) = if is_dk { (g_anc, "%f_tmp") } else { ("%f_tmp", g_anc) };
-                        body.push(format!("sub.f32 %f_dg, {hi}, {lo};"));
+                        body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(&hi), vreg_op(&lo)]));
                         if docs {
                             body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
                         }
@@ -644,7 +643,7 @@ fn emit_tc_offdiag(
                         } else {
                             body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_lr"), imm(CHUNK as u64), vreg_op(d_reg)]));
                             if is_dk {
-                                body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
+                                body.emit(Line::scalar(Alu::AddU32, "%r_da", [vreg_op("%r_smem_base"), imm((ho.col_off) as u64)]));
                                 body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(4), vreg_op("%r_da")]));
                             } else {
                                 body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(4), vreg_op("%r_f1_addr")]));
@@ -689,7 +688,7 @@ fn emit_tc_offdiag(
                 ["%r_b0", "%r_b1", "%r_b2", "%r_b3"],
                 ["%r_b4", "%r_b5", "%r_b6", "%r_b7"],
             ];
-            let load_a_slot = |body: &mut Vec<String>, slot: u32, dst: &[&str; 4]| {
+            let load_a_slot = |body: &mut Vec<Line>, slot: u32, dst: &[&str; 4]| {
                 let (base_off, phys_rows, scratch_bytes) = if ho.scratch_pitch == CHUNK {
                     (ho.scratch_off + slot * 2048, 16, 128)
                 } else {
@@ -707,18 +706,18 @@ fn emit_tc_offdiag(
                 emit_tile_addr(body, core, "%r_da", row_reg, "%r_ac", phys_rows, scratch_bytes);
                 emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, dst, "%r_saddr");
             };
-            let load_b_ds = |body: &mut Vec<String>, j: u32, transpose: bool, dst: &[&str; 4]| {
-                body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.ds16_off));
+            let load_b_ds = |body: &mut Vec<Line>, j: u32, transpose: bool, dst: &[&str; 4]| {
+                body.emit(Line::scalar(Alu::AddU32, "%r_da", [vreg_op("%r_smem_base"), imm((ho.ds16_off) as u64)]));
                 let (row_base, col_base) = if transpose {
                     ("%r_lm_arow", "%r_lm_acol")
                 } else {
                     ("%r_lm_atrow", "%r_lm_bcol")
                 };
-                body.push(format!("add.u32 %r_br, {row_base}, {row_s};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_br", [vreg_op(&row_base), imm(row_s as u64)]));
                 if j == 0 {
-                    body.push(format!("mov.u32 %r_ac, {col_base};"));
+                    body.emit(Line::scalar(Alu::MovU32, "%r_ac", [vreg_op(&col_base)]));
                 } else {
-                    body.push(format!("add.u32 %r_ac, {col_base}, {};", j * 32));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_ac", [vreg_op(&col_base), imm((j * 32) as u64)]));
                 }
                 emit_tile_addr(body, core, "%r_da", "%r_br", "%r_ac", CHUNK, CHUNK * 2);
                 emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose }, dst, "%r_saddr");
@@ -769,7 +768,7 @@ fn emit_tc_offdiag(
 /// side sums earlier writes, and the keys' side sums later reads. For the solve the
 /// diagonal is empty but both operands use their own token's exponent.
 pub(in crate::codegen::recurrence) fn pull(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: ChunkRecurrenceBwdSpec,
     core: bool,
     threads: u32,
@@ -801,7 +800,7 @@ pub(in crate::codegen::recurrence) fn pull(
             body, spec, core, gradient, ho, &tag, (offset, width, pitch), (left, right), before,
         );
     }
-    let tile = |body: &mut Vec<String>, base: &str, row: &str, dest: Quad| {
+    let tile = |body: &mut Vec<Line>, base: &str, row: &str, dest: Quad| {
         body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op("%r_d"), imm(1)]));
         emit_tile_addr(body, core, base, row, "%r_lcb", CHUNK, pitch * 2);
         load_quad(body, dest, req.dtype);
@@ -836,7 +835,7 @@ pub(in crate::codegen::recurrence) fn pull(
         block.product(body, true, left);
     }
     body.emit(Line::scalar(Alu::SubU32, "%r_lc", [vreg_op("%r_d"), imm(offset as u64)]));
-    body.push(format!("mad.lo.u32 %r_i, %r_lr, {stripe}, %r_lc;"));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_i", [vreg_op("%r_lr"), imm(stripe as u64), vreg_op("%r_lc")]));
     body.emit(Line::scalar(Alu::ShrU32, "%r_i", [vreg_op("%r_i"), imm(2)]));
     // Load each lane's own token once per 16×8 tile, then evaluate the 16×16 diagonal block
     // hierarchically across the 16 warp lanes owning the same 4 keys:
@@ -922,7 +921,7 @@ pub(in crate::codegen::recurrence) fn pull(
                     body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_in")]));
                 }
                 body.emit(Line::scalar(pow, "%f_dg", [vreg_op("%f_dg")]));
-                body.push(format!("mul.f32 %f_keep, %f_tmp, {tok};"));
+                body.emit(Line::scalar(Alu::MulF32, "%f_keep", [vreg_op("%f_tmp"), vreg_op(&tok)]));
                 body.emit(Line::guarded("%p_pair0", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&ROW[d].to_string()[..]), srcs: vec![vreg_op("%f_keep"), vreg_op("%f_dg"), vreg_op(ROW[d])] }));
                 body.emit(Line::guarded("%p_pair1", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&COLUMN[d].to_string()[..]), srcs: vec![vreg_op("%f_keep"), vreg_op("%f_dg"), vreg_op(COLUMN[d])] }));
             }
@@ -934,7 +933,7 @@ pub(in crate::codegen::recurrence) fn pull(
                 emit_f32_swizzle_off(body, "%r_saddr", base, "%r_lr", "%r_d", stripe);
                 body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, "%r_saddr", &PART)));
                 for (part, sum) in PART.into_iter().zip(sums) {
-                    body.push(format!("add.f32 {part}, {part}, {sum};"));
+                    body.emit(Line::scalar(Alu::AddF32, &part, [vreg_op(&part), vreg_op(&sum)]));
                 }
                 body.emit(Line::instruction(Typed::write(ins::Space::Shared, PtxTy::F32, "%r_saddr", &PART)));
             }
@@ -948,7 +947,7 @@ pub(in crate::codegen::recurrence) fn pull(
             if let Some(ho) = use_tc_offdiag {
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_lr"), imm(48)]));
                 body.emit(Line::guarded("%p_in", true, Typed::Bra { target: format!("L_{tag}_NOCOL") }));
-                body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
+                body.emit(Line::scalar(Alu::AddU32, "%r_da", [vreg_op("%r_smem_base"), imm((ho.col_off) as u64)]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_da"), vreg_op("%r_soff")]));
                 body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, "%r_saddr", &OTHER)));
                 for d in 0..4 {
@@ -960,20 +959,20 @@ pub(in crate::codegen::recurrence) fn pull(
             for d in 0..ROW.len() {
                 let (r, k, g, value, row, col) = (OWN_LEFT[d], own_right[d], G[d], PART[d], ROW[d], COLUMN[d]);
                 if use_tc_offdiag.is_none() {
-                    body.emit(Line::scalar(pow, "%f_dg", [vreg_op(&g)]));
+                    body.emit(Line::scalar(pow, "%f_dg", [vreg_op(g)]));
                     body.emit(Line::scalar(Alu::MulF32, value, [vreg_op(value), vreg_op("%f_dg")]));
                 }
                 body.emit(Line::scalar(Alu::AddF32, row, [vreg_op(value), vreg_op(row)]));
-                body.push(format!("mul.f32 %f_tmp, {k}, {col};"));
+                body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op(&k), vreg_op(&col)]));
                 body.emit(Line::scalar(Alu::NegF32, "%f_tmp", [vreg_op("%f_tmp")]));
-                body.push(format!("fma.rn.f32 {g}, {r}, {row}, %f_tmp;"));
-                body.push(format!("mul.f32 {g}, {g}, 0f{ln2:08x};"));
+                body.emit(Line::scalar(Alu::FmaF32, &g, [vreg_op(&r), vreg_op(&row), vreg_op("%f_tmp")]));
+                body.emit(Line::scalar(Alu::MulF32, &g, [vreg_op(&g), ins::Operand::Imm(ins::Imm::F32(ln2))]));
                 if !spec.reads {
-                    body.push(format!("add.f32 {col}, {row}, {col};"));
+                    body.emit(Line::scalar(Alu::AddF32, &col, [vreg_op(&row), vreg_op(&col)]));
                 }
             }
             let stride = token_stride(req.num_heads, width);
-            let address = |body: &mut Vec<String>, dst, bytes: u32| {
+            let address = |body: &mut Vec<Line>, dst, bytes: u32| {
                 emit_row_address(body, dst, "%r_lr", stride * u64::from(bytes), "%r_d", bytes);
             };
             address(body, "%rd_gdst", 4);
@@ -990,6 +989,6 @@ pub(in crate::codegen::recurrence) fn pull(
         }
     }
     body.emit(Line::scalar(Alu::AddU32, "%r_tile", [vreg_op("%r_tile"), imm((threads / 32) as u64)]));
-    body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", (CHUNK / 16) * (stripe / 8)));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_tile"), imm(((CHUNK / 16) * (stripe / 8)) as u64)]));
     body.emit(Line::guarded("%p_in", false, Typed::Bra { target: format!("L_{tag}_TILE") }));
 }

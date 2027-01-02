@@ -149,8 +149,8 @@ pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
 /// Only a slot load gets this change of basis. The document's entry
 /// write and its adjoint are already in the current document's frame.
 pub(super) fn emit_slot_turn(
-    body: &mut Vec<String>, pairs: u32, values: &[&str], transpose: bool,
-    neighbour: impl FnOnce(&mut Vec<String>, &[&str]),
+    body: &mut Vec<Line>, pairs: u32, values: &[&str], transpose: bool,
+    neighbour: impl FnOnce(&mut Vec<Line>, &[&str]),
 ) {
     let peers = &["%f_peer0", "%f_peer1", "%f_peer2", "%f_peer3"][..values.len()];
     body.emit(Line::scalar(Alu::ShrU32, "%r_pair", [vreg_op("%r_lr"), imm(1)]));
@@ -160,13 +160,13 @@ pub(super) fn emit_slot_turn(
     body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [vreg_op("%rd_frame"), vreg_op("%rd_tmp")]));
     body.emit(Line::guarded("%p_turn", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_cos".into(), "%f_sin".into()], addr: ins::Addr::from("%rd_tmp") }));
     body.emit(Line::scalar(Alu::AndB32, "%r_pair", [vreg_op("%r_lr"), imm(1)]));
-    body.push(format!("setp.eq.u32 %p_flip, %r_pair, {};", u32::from(transpose)));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_flip", [vreg_op("%r_pair"), imm((u32::from(transpose)) as u64)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_flip", [vreg_op("%p_flip"), vreg_op("%p_turn")]));
     body.emit(Line::guarded("%p_flip", false, Typed::Scalar { op: Alu::NegF32, dst: "%f_sin".into(), srcs: vec![vreg_op("%f_sin")] }));
     neighbour(body, peers);
     for (value, peer) in values.iter().zip(peers) {
         body.emit(Line::guarded("%p_turn", false, Typed::Scalar { op: Alu::MulF32, dst: value.to_string().into(), srcs: vec![vreg_op("%f_cos"), vreg_op(value)] }));
-        body.push(format!("@%p_turn fma.rn.f32 {value}, %f_sin, {peer}, {value};"));
+        body.emit(Line::guarded("%p_turn", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&value[..]), srcs: vec![vreg_op("%f_sin"), vreg_op(&peer), vreg_op(&value)] }));
     }
 }
 
@@ -188,12 +188,12 @@ pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) 
 /// reads or writes past it; `%p_enter` whether the chunk enters a slot; where its documents add entry writes,
 /// `%r_fentry` the document whose entry the chunk adds (held to `[0, entries)`) and `%p_entry` whether it adds one,
 /// at a chunk entering a slot alone.
-pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+pub(super) fn emit_fork_entry(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(fork_words(spec.slots)) * 4;
     let ChunkSlots { given, held, entries, independent, .. } = spec.slots;
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ft", [vreg_op("%r_b")]));
-    body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
-    body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_ft", [vreg_op("%rd_ft"), imm(u64::from(spec.requested_chunks) * entry)]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_tmp", [vreg_op(&chunk), imm(entry as u64)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ft", [vreg_op("%rd_ft"), vreg_op("%rd_tmp")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ft", [vreg_op("%rd_ft"), vreg_op("%rd_forks")]));
     if spec.slots.turns > 0 {
@@ -203,9 +203,9 @@ pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fstore".into()], addr: ins::Addr { base: vreg_op("%rd_ft"), offset: 4 } }));
     body.emit(Line::scalar(Alu::MaxS32, "%r_fload", [vreg_op("%r_fload"), ins::Operand::Imm(ins::Imm::Neg(-1))]));
     let readable = u64::from(given) + if independent { 0 } else { u64::from(held) };
-    body.push(format!("min.s32 %r_fload, %r_fload, {readable};"));
+    body.emit(Line::scalar(Alu::MinS32, "%r_fload", [vreg_op("%r_fload"), imm(readable as u64)]));
     body.emit(Line::scalar(Alu::MaxS32, "%r_fstore", [vreg_op("%r_fstore"), imm(0)]));
-    body.push(format!("min.s32 %r_fstore, %r_fstore, {held};"));
+    body.emit(Line::scalar(Alu::MinS32, "%r_fstore", [vreg_op("%r_fstore"), imm(held as u64)]));
     body.emit(Line::scalar(Alu::SetpGeS32, "%p_enter", [vreg_op("%r_fload"), imm(0)]));
     if entries > 0 {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fentry".into()], addr: ins::Addr { base: vreg_op("%rd_ft"), offset: 8 } }));
@@ -220,7 +220,7 @@ pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
 /// `%r_b` and value head `%r_h` in the entries at `%rd_entries` (`[B, D, Hv, Dk, Dv]`, each `heads` value heads of
 /// `key_dim` by `value_dim`), its values from `voff_bytes` on; the entry writes' gradients alike.
 pub(super) fn emit_entry_block(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: ChunkRecurrenceBwdSpec,
     state: (u32, u32, u32),
     voff_bytes: &str,
@@ -232,7 +232,7 @@ pub(super) fn emit_entry_block(
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the entry block at `%rd_entry` (`emit_entry_block`), its rows `value_dim`
 /// floats apart, and `%p_entered` where the chunk adds an entry and the element's row is one of the keys'.
-pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (u32, u32)) {
+pub(super) fn emit_entry_element(body: &mut Vec<Line>, (key_dim, value_dim): (u32, u32)) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_entered", [vreg_op("%r_lr"), imm(key_dim as u64)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_entered", [vreg_op("%p_entered"), vreg_op("%p_entry")]));
     emit_block_element(body, "%rd_entry", value_dim, 4);
@@ -242,26 +242,26 @@ pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (
 /// (`rows` a register or an immediate) at row `%r_b` and value head `%r_h`, its values from `voff_bytes` on: `((b
 /// rows + slot) Hv + h) Dk Dv` floats, in 64 bits. A table's slots' and its documents' entry writes' alike.
 fn emit_block_address(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dst: &str,
     (rows, slot): (&str, &str),
     (heads, key_dim, value_dim): (u32, u32, u32),
     voff_bytes: &str,
 ) {
     body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op("%r_b"), vreg_op(rows)]));
-    body.push(format!("cvt.u64.u32 %rd_tmp, {slot};"));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(&slot)]));
     body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_tmp")]));
-    body.push(format!("mul.lo.u64 {dst}, {dst}, {heads};"));
+    body.emit(Line::scalar(Alu::MulLoU64, &dst, [vreg_op(&dst), imm(heads as u64)]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op("%r_h")]));
     body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_tmp")]));
-    body.push(format!("mul.lo.u64 {dst}, {dst}, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
+    body.emit(Line::scalar(Alu::MulLoU64, &dst, [vreg_op(&dst), imm(u64::from(key_dim) * u64::from(value_dim) * 4)]));
     body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op(voff_bytes)]));
 }
 
 /// Byte offset `(row * value_dim + col) * bytes` in 64-bit arithmetic into `dst`, using `tmp` as
 /// scratch so large `value_dim` strides never overflow `u32`.
 pub(super) fn emit_block_offset(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dst: &str,
     tmp: &str,
     row: &str,
@@ -289,7 +289,7 @@ pub(super) fn emit_block_offset(
 
 /// The address of (%r_lr, %r_lc) in a state block or a chunk's tape, using 64-bit
 /// offset arithmetic so large `value_dim` strides cannot overflow `u32`.
-pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32, bytes: u32) {
+pub(super) fn emit_block_element(body: &mut Vec<Line>, block: &str, value_dim: u32, bytes: u32) {
     emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", value_dim, "%r_lc", bytes);
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(block), vreg_op("%rd_off")]));
 }
@@ -300,9 +300,9 @@ pub(super) const fn state_head_bytes(key_dim: u32, value_dim: u32, elem_bytes: u
 }
 
 /// Multiplies a `u32` index (`idx_reg`) by a 64-bit byte stride (`count * bytes`) into `dst`.
-pub(super) fn emit_wide_index_bytes(body: &mut Vec<String>, dst: &str, idx_reg: &str, stride_bytes: u64) {
+pub(super) fn emit_wide_index_bytes(body: &mut Vec<Line>, dst: &str, idx_reg: &str, stride_bytes: u64) {
     if let Ok(s32) = u32::try_from(stride_bytes) {
-        body.push(format!("mul.wide.u32 {dst}, {idx_reg}, {s32};"));
+        body.emit(Line::scalar(Alu::MulWideU32, &dst, [vreg_op(&idx_reg), imm(s32 as u64)]));
     } else {
         body.emit(Line::scalar(Alu::CvtU64U32, dst, [vreg_op(idx_reg)]));
         body.emit(Line::scalar(Alu::MulLoU64, dst, [vreg_op(dst), imm(stride_bytes)]));
@@ -312,12 +312,12 @@ pub(super) fn emit_wide_index_bytes(body: &mut Vec<String>, dst: &str, idx_reg: 
 /// Every element `(%r_lr, %r_lc)` of a `[rows, cols]` tile by the CTA's `threads` in turn (`%r_i` its index),
 /// `each` emitting its work.
 pub(super) fn emit_each_element(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     rows: u32,
     cols: u32,
     threads: u32,
     tag: &str,
-    each: impl FnOnce(&mut Vec<String>),
+    each: impl FnOnce(&mut Vec<Line>),
 ) {
     body.emit(Line::scalar(Alu::MovU32, "%r_i", [vreg_op("%r_tid")]));
     body.emit(Line::Label(format!("L_EL_{tag}")));
@@ -334,12 +334,12 @@ pub(super) fn emit_each_element(
 /// Visit four columns per thread. The state and key tiles have whole 16-column rows.
 /// `%r_i` indexes quads and `%r_lc` names the first column of each quad.
 pub(super) fn emit_each_quad(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     rows: u32,
     cols: u32,
     threads: u32,
     tag: &str,
-    each: impl FnOnce(&mut Vec<String>),
+    each: impl FnOnce(&mut Vec<Line>),
 ) {
     emit_each_element(body, rows, cols / 4, threads, tag, |body| {
         body.emit(Line::scalar(Alu::ShlB32, "%r_lc", [vreg_op("%r_lc"), imm(2)]));
@@ -349,7 +349,7 @@ pub(super) fn emit_each_quad(
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
 /// floats apart.
-pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
+pub(super) fn emit_slot_element(body: &mut Vec<Line>, value_dim: u32) {
     emit_block_element(body, "%rd_slot", value_dim, 4);
 }
 
@@ -358,7 +358,7 @@ pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
 /// Hv, Dk, Dv]`), or past them in the held at `held` (`[B, H, Hv, Dk, Dv]`), each `heads` value heads of `key_dim`
 /// by `value_dim`.
 pub(super) fn emit_slot_block(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: ChunkRecurrenceBwdSpec,
     state: (u32, u32, u32),
     slot: &str,
@@ -369,9 +369,9 @@ pub(super) fn emit_slot_block(
     body.emit(Line::scalar(Alu::SubU32, "%r_fslot", [vreg_op(slot), imm(1)]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_given", [vreg_op("%r_fslot"), imm(count as u64)]));
     body.emit(Line::guarded("%p_given", true, Typed::Scalar { op: Alu::SubU32, dst: "%r_fslot".into(), srcs: vec![vreg_op("%r_fslot"), imm(count as u64)] }));
-    body.push(format!("selp.u32 %r_frows, {count}, {stored}, %p_given;"));
+    body.emit(Line::scalar(Alu::SelpU32, "%r_frows", [imm(count as u64), imm(stored as u64), vreg_op("%p_given")]));
     emit_block_address(body, "%rd_slot", ("%r_frows", "%r_fslot"), state, voff_bytes);
-    body.push(format!("selp.b64 %rd_tmp, {given}, {held}, %p_given;"));
+    body.emit(Line::scalar(Alu::SelpB64, "%rd_tmp", [vreg_op(&given), vreg_op(&held), vreg_op("%p_given")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_slot", [vreg_op("%rd_slot"), vreg_op("%rd_tmp")]));
 }
 
@@ -410,7 +410,7 @@ pub(super) const SPAN_F32: [&str; 7] =
 
 /// `%r_NC`, a launch's chunks a row (`chunk_dim`'s): `ceil(T / C)` of `%r_T`'s tokens in chunks of `c`, or its
 /// table's, whose pointer it loads into `%rd_chunks` (and a forked call's forks table's into `%rd_forks`).
-pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32) {
+pub(super) fn emit_chunk_count(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, c: u32) {
     match spec.requested_chunks {
         0 => {
             // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
@@ -419,7 +419,7 @@ pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdS
             body.emit(Line::scalar(Alu::AddU32, "%r_NC", [vreg_op("%r_NC"), imm(1)]));
         }
         chunks => {
-            body.push(format!("mov.u32 %r_NC, {chunks};"));
+            body.emit(Line::scalar(Alu::MovU32, "%r_NC", [imm(chunks as u64)]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_chunks".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_chunks".into()), offset: 0 } }));
             body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_chunks", [vreg_op("%rd_chunks")]));
             if spec.slots.forked() {
@@ -434,11 +434,11 @@ pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdS
 }
 
 /// `%rd_ct`, the address of chunk `chunk`'s entry of row `%r_b` in the table at `%rd_chunks`, in 64 bits.
-fn emit_table_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+fn emit_table_entry(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(TABLE_WORDS) * 4;
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ct", [vreg_op("%r_b")]));
-    body.push(format!("mul.lo.u64 %rd_ct, %rd_ct, {};", u64::from(spec.requested_chunks) * entry));
-    body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_ct", [vreg_op("%rd_ct"), imm(u64::from(spec.requested_chunks) * entry)]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_tmp", [vreg_op(&chunk), imm(entry as u64)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ct", [vreg_op("%rd_ct"), vreg_op("%rd_tmp")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ct", [vreg_op("%rd_ct"), vreg_op("%rd_chunks")]));
 }
@@ -449,7 +449,7 @@ fn emit_table_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk:
 /// held within `[0, T]` and its tokens within `[0, min(c, T - first)]`, and a span of none addresses the row's
 /// first token, so no entry reads or writes past its row (a padding entry `[T, 0, 0]` included).
 pub(super) fn emit_chunk_span(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: ChunkRecurrenceBwdSpec,
     c: u32,
     chunk: &str,
@@ -484,7 +484,7 @@ pub(super) fn emit_chunk_span(
 /// `%p_reset`, whether chunk `chunk` of row `%r_b` starts a document, whose state enters as zero, and
 /// `%rd_cstarts`, the documents starting at its later rows (its entry's mask past row zero's bit, `TABLE_WORDS`);
 /// nothing without a table, whose launches read neither (`documents_within`).
-pub(super) fn emit_chunk_starts(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+pub(super) fn emit_chunk_starts(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     if !documents_within(spec) {
         return;
     }
@@ -503,7 +503,7 @@ pub(super) const fn documents_within(spec: ChunkRecurrenceBwdSpec) -> bool {
 
 /// Zeroes per-step decay entries at mid-chunk document-start rows (`r > 0`, where bit `r` of
 /// `%rd_cstarts` is set; bit 0 is always masked off so forked slot loads at row 0 keep `a_0`).
-pub(super) fn emit_zero_mid_chunk_resets(body: &mut Vec<String>, g_addr: &str) {
+pub(super) fn emit_zero_mid_chunk_resets(body: &mut Vec<Line>, g_addr: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_tid"), imm(64)]));
     body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [vreg_op("%rd_cstarts"), vreg_op("%r_tid")]));
     body.emit(Line::scalar(Alu::AndB64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
@@ -516,7 +516,7 @@ pub(super) fn emit_zero_mid_chunk_resets(body: &mut Vec<String>, g_addr: &str) {
 
 /// `%rd_sd0`, the documents starting at rows `1..=row` of the chunk (`row` a register or an immediate; the shift
 /// of row 63's past the word's top bit zero, so its mask every row's).
-fn emit_starts_through(body: &mut Vec<String>, row: &str) {
+fn emit_starts_through(body: &mut Vec<Line>, row: &str) {
     body.emit(Line::scalar(Alu::MovB64, "%rd_sd0", [imm(2)]));
     body.emit(Line::scalar(Alu::ShlB64, "%rd_sd0", [vreg_op("%rd_sd0"), vreg_op(row)]));
     body.emit(Line::scalar(Alu::SubU64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
@@ -525,13 +525,13 @@ fn emit_starts_through(body: &mut Vec<String>, row: &str) {
 
 /// `pred`, whether row `row` lies in the chunk's first document, the one its entering state is: none starts at a
 /// row of `(0, row]`.
-pub(super) fn emit_first_document(body: &mut Vec<String>, pred: &str, row: &str) {
+pub(super) fn emit_first_document(body: &mut Vec<Line>, pred: &str, row: &str) {
     emit_starts_through(body, row);
     body.emit(Line::scalar(Alu::SetpEqU64, pred, [vreg_op("%rd_sd0"), imm(0)]));
 }
 
 /// `pred`, whether row `row` lies in the chunk's last document, the one its leaving state is: none starts past it.
-pub(super) fn emit_last_document(body: &mut Vec<String>, pred: &str, row: &str) {
+pub(super) fn emit_last_document(body: &mut Vec<Line>, pred: &str, row: &str) {
     body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [vreg_op("%rd_cstarts"), vreg_op(row)]));
     body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
     body.emit(Line::scalar(Alu::SetpEqU64, pred, [vreg_op("%rd_sd0"), imm(0)]));
@@ -539,14 +539,14 @@ pub(super) fn emit_last_document(body: &mut Vec<String>, pred: &str, row: &str) 
 
 /// `pred`, whether the chunk is one document throughout, its entering state reaching its leaving one: none starts
 /// past its first row.
-pub(super) fn emit_one_document_throughout(body: &mut Vec<String>, pred: &str) {
+pub(super) fn emit_one_document_throughout(body: &mut Vec<Line>, pred: &str) {
     body.emit(Line::scalar(Alu::SetpEqU64, pred, [vreg_op("%rd_cstarts"), imm(0)]));
 }
 
 /// `dst`, the first row of row `row`'s document within the chunk: the last start at a row of `(0, row]`, else zero
 /// (row zero's bit, which `%rd_cstarts` never holds, set so one is found): `63 - clz`, the top bit's row, as `63
 /// xor clz` of a count at most 63. A row `j <= row` lies in its document where `j >= dst`.
-pub(super) fn emit_document_first_row(body: &mut Vec<String>, dst: &str, row: &str) {
+pub(super) fn emit_document_first_row(body: &mut Vec<Line>, dst: &str, row: &str) {
     emit_starts_through(body, row);
     body.emit(Line::scalar(Alu::OrB64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
     body.emit(Line::scalar(Alu::ClzB64, dst, [vreg_op("%rd_sd0")]));
@@ -555,7 +555,7 @@ pub(super) fn emit_document_first_row(body: &mut Vec<String>, dst: &str, row: &s
 
 /// `dst`, the row past the last of row `row`'s document within the chunk: the first start past it, else `CHUNK`.
 /// A row `j >= row` lies in its document where `j < dst`.
-pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str) {
+pub(super) fn emit_document_end_row(body: &mut Vec<Line>, dst: &str, row: &str) {
     emit_starts_through(body, row);
     body.emit(Line::scalar(Alu::XorB64, "%rd_sd0", [vreg_op("%rd_sd0"), vreg_op("%rd_cstarts")]));
     // The starts left's trailing zeros, the bits below their lowest, `popc((x & -x) - 1)`: none's all 64 (`CHUNK`).
@@ -569,7 +569,7 @@ pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str
 /// first's row in `%rd_row` and the documents starting past its first row in `%rd_cstarts` (`emit_chunk_starts`);
 /// a CTA of a table's chunk past the row's last, of no tokens, exits (before any barrier or tensor memory its
 /// launch holds).
-pub(super) fn emit_launch_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32, row: &str) {
+pub(super) fn emit_launch_chunk(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, c: u32, row: &str) {
     emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", row);
     emit_chunk_starts(body, spec, "%r_cidx");
     if spec.requested_chunks > 0 {
@@ -582,7 +582,7 @@ pub(super) fn emit_launch_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
 /// A walk's chunk to load (`emit_chunk_span` into `%r_valid_ld` and `row`) and its last token, `%r_last_ld`: a
 /// chunk of no tokens (a table's past the row's last) its first row's, so no copy reads past the row, and its walk
 /// step skips it.
-pub(super) fn emit_load_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32, chunk: &str, row: &str) {
+pub(super) fn emit_load_chunk(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, c: u32, chunk: &str, row: &str) {
     emit_chunk_span(body, spec, c, chunk, "%r_valid_ld", row);
     body.emit(Line::scalar(Alu::MaxU32, "%r_last_ld", [vreg_op("%r_valid_ld"), imm(1)]));
     body.emit(Line::scalar(Alu::SubU32, "%r_last_ld", [vreg_op("%r_last_ld"), imm(1)]));
@@ -678,7 +678,7 @@ pub(super) const fn value_head_rows(heads: u32) -> GridDimRule {
 
 
 /// A launch's batch (`p_batch`, `%r_B`) and its rows of value heads, `%r_BH = B Hv`.
-pub(super) fn emit_batch_rows(body: &mut Vec<String>, heads: u32) {
+pub(super) fn emit_batch_rows(body: &mut Vec<Line>, heads: u32) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_B".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_batch".into()), offset: 0 } }));
     body.emit(Line::scalar(Alu::MulLoU32, "%r_BH", [vreg_op("%r_B"), imm(heads as u64)]));
 }
@@ -686,14 +686,14 @@ pub(super) fn emit_batch_rows(body: &mut Vec<String>, heads: u32) {
 /// A launch's CTA among the batch's value heads, once bound (`%r_bh` below `%r_BH`): its batch row `%r_b`, value head
 /// `%r_h` and the key head it reads, `%r_hk` (a key head `Hv / Hk` value heads'); and each of `columns`, a `[B, T,
 /// H, D]` operand's pointer, the head it reads (`%r_h` or `%r_hk`) and a head's bytes a token (64-bit), advanced to its head.
-pub(super) fn emit_heads(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, columns: &[(&str, &str, u64)]) {
+pub(super) fn emit_heads(body: &mut Vec<Line>, spec: ChunkRecurrenceBwdSpec, columns: &[(&str, &str, u64)]) {
     let heads = spec.req.num_heads;
-    body.push(format!("div.u32 %r_b, %r_bh, {heads};"));
-    body.push(format!("rem.u32 %r_h, %r_bh, {heads};"));
+    body.emit(Line::scalar(Alu::DivU32, "%r_b", [vreg_op("%r_bh"), imm(heads as u64)]));
+    body.emit(Line::scalar(Alu::RemU32, "%r_h", [vreg_op("%r_bh"), imm(heads as u64)]));
     body.emit(Line::scalar(Alu::DivU32, "%r_hk", [vreg_op("%r_h"), imm((heads / spec.key_heads()) as u64)]));
     for &(pointer, head, bytes) in columns {
         emit_wide_index_bytes(body, "%rd_tmp", head, bytes);
-        body.push(format!("add.u64 {pointer}, {pointer}, %rd_tmp;"));
+        body.emit(Line::scalar(Alu::AddU64, &pointer, [vreg_op(&pointer), vreg_op("%rd_tmp")]));
     }
 }
 
@@ -706,7 +706,7 @@ pub(super) const fn token_stride(heads: u32, width: u32) -> u64 {
 /// rows `row_bytes` apart: the row's place in 64 bits, rows of many heads' tokens lying further apart than a u32
 /// reaches (`[B, T, H, D]`).
 pub(super) fn emit_row_address(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     base: &str,
     row: &str,
     row_bytes: u64,

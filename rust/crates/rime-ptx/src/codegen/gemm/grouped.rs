@@ -1949,7 +1949,7 @@ fn build_gmm_mma_sync(
                                 );
                             }
                             if req.dtype == MmaDType::Tf32 {
-                                crate::codegen::attention::emit_tf32_nearest(body, &fb);
+                                crate::codegen::cute::mma::emit_tf32_nearest(body, &fb);
                             }
                         };
                         crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles(
@@ -2033,7 +2033,7 @@ fn build_gmm_mma_sync(
                             }
                             if req.dtype == MmaDType::Tf32 {
                                 let refs = [fa_regs[0].as_str(), fa_regs[1].as_str(), fa_regs[2].as_str(), fa_regs[3].as_str()];
-                                crate::codegen::attention::emit_tf32_nearest(body, &refs);
+                                crate::codegen::cute::mma::emit_tf32_nearest(body, &refs);
                             }
                         }
                         for ni in 0..n_atoms {
@@ -2060,7 +2060,7 @@ fn build_gmm_mma_sync(
                                 );
                             }
                             if req.dtype == MmaDType::Tf32 {
-                                crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                                crate::codegen::cute::mma::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
                             }
                             for mi in mi0..mi1 {
                                 let acc = if has_step_scales { "%f_p" } else { "%f" };

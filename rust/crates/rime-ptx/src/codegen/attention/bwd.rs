@@ -228,7 +228,7 @@ use crate::codegen::attention::plan::{
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, composed_atom_bytes,
     composed_row_bytes, cute_tcgen05_kind, cute_tile_layout, effective_local_swizzle, emit_composed_place,
-    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
+    emit_score_mask_pred, emit_split_products, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
     rounds_tiles, splits_products, tf32_registers,
 };
 use crate::codegen::cute;
@@ -10512,7 +10512,7 @@ fn emit_mma_sync_gemm_on(
         if split {
             emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
         } else if tf32 && !staged.0 {
-            emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
+            crate::codegen::cute::mma::emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
         }
         if use_x4_b {
             let n_pairs = n_groups / 2;
@@ -10587,7 +10587,7 @@ fn emit_mma_sync_gemm_on(
                 ]);
             } else {
                 if tf32 && !staged.1 {
-                    emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
+                    crate::codegen::cute::mma::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
                 }
                 body.push(dtype.mma_sync_instruction(
                     &acc_quad,

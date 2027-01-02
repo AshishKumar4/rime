@@ -16,7 +16,7 @@ pub mod plan;
 pub mod step;
 pub mod walk;
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, EmitPtx as _, ScalarOp as Alu, register as vreg_op, immediate as imm};
 pub use chunk_bwd::{
     ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx,
@@ -297,7 +297,7 @@ pub(crate) fn finalize_planned_recurrence_kernel(
     min_cta_per_sm: u32,
     extern_shared_sym: Option<String>,
     reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
+    body: Vec<Line>,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if facts.target_sm != planned.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
@@ -363,9 +363,24 @@ impl KernelAbiBuilder {
     }
 }
 
-pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
+pub(crate) fn emit_pdl_exit(body: &mut Vec<Line>, uses_pdl: bool) {
     body.emit(Line::Label("L_EXIT".into()));
     emit_pdl_barrier_exit(body, uses_pdl, Some(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true }));
+}
+
+/// Decode the batch/head and value stripe axes of a chunked product.
+pub(super) fn emit_value_stripe(
+    body: &mut impl crate::codegen::inst::EmitPtx,
+    axes: [crate::codegen::inst::Axis; 2],
+    stripe: u32,
+) {
+    use crate::codegen::inst::{Operand, SpecialReg};
+    for (dst, axis) in ["%r_bh", "%r_tmp"].into_iter().zip(axes) {
+        body.emit(Line::scalar(Alu::MovU32, dst, [Operand::Special(SpecialReg::Ctaid(axis))]));
+    }
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_voff", [vreg_op("%r_tmp"), imm(stripe.into())]));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_bh"), vreg_op("%r_BH")]));
+    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_EXIT".into() }));
 }
 
 /// Shared linear program index for the convolution and channel walks.
@@ -384,17 +399,17 @@ pub(super) fn emit_program_offset(body: &mut impl crate::codegen::inst::EmitPtx,
 
 /// Emits a strided `for (idx = init; idx < limit; idx += step)` loop.
 pub(crate) fn emit_strided_u32_loop(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (idx, init, limit, step): (&str, &str, u32, u32),
     (lbl, end_lbl, pred): (&str, &str, &str),
-    emit_body: impl FnOnce(&mut Vec<String>),
+    emit_body: impl FnOnce(&mut Vec<Line>),
 ) {
-    body.push(format!("mov.u32 {idx}, {init};"));
+    body.emit(Line::scalar(Alu::MovU32, &idx, [vreg_op(&init)]));
     body.emit(Line::Label(lbl.to_string()));
-    body.push(format!("setp.ge.u32 {pred}, {idx}, {limit};"));
+    body.emit(Line::scalar(Alu::SetpGeU32, &pred, [vreg_op(&idx), imm(limit as u64)]));
     body.emit(Line::guarded(pred, false, Typed::Bra { target: end_lbl.to_string() }));
     emit_body(body);
-    body.push(format!("add.u32 {idx}, {idx}, {step};"));
+    body.emit(Line::scalar(Alu::AddU32, &idx, [vreg_op(&idx), imm(step as u64)]));
     body.emit(Line::instruction(Typed::Bra { target: lbl.to_string() }));
     body.emit(Line::Label(end_lbl.to_string()));
 }
@@ -2924,8 +2939,6 @@ mod tests {
             let dqdh_wide = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(base_spec(wide_stride), sm90).unwrap();
             let dqdh_parsed = crate::codegen::machine::launch::parse_ptx_kernel_body(&dqdh_wide.ptx_text).unwrap();
             let (_, _, wy_body) = chunk_bwd::build_chunk_bwd_wy_key_body(base_spec(wide_wy), sm90).unwrap();
-            let wy_refs: Vec<&str> = wy_body.iter().map(String::as_str).collect();
-            let wy_stmts = crate::codegen::inst::parse_ptx_body(&wy_refs).unwrap();
             let check_wide_muls = |stmts: &[crate::codegen::inst::PtxStmt], want: u64, min_count: usize| {
                 let hits = stmts
                     .iter()
@@ -2949,7 +2962,7 @@ mod tests {
             let head_bytes = heads::state_head_bytes(wide_stride.key_dim, wide_stride.value_dim, 4);
             assert_eq!(head_bytes, 1u64 << 32);
             check_wide_muls(&dqdh_parsed.stmts, head_bytes, 2);
-            check_wide_muls(&wy_stmts, head_bytes, 1);
+            check_wide_muls(&wy_body, head_bytes, 1);
 
             let (mid_dv, wide_dv) = (1u32 << 29, 1u32 << 30);
             let mut probe = vec![

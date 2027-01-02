@@ -14,19 +14,19 @@ use crate::codegen::recurrence::{PlannedRecurrenceKernel, legalize_recurrence_re
 use crate::codegen::reduction::ReductionIoDType;
 
 /// A shuffle of `src` to the lane `offset` across into `dst`, through the transfers' words.
-pub(super) fn emit_exchange(body: &mut Vec<String>, src: &str, dst: &str, offset: u32) {
+pub(super) fn emit_exchange(body: &mut Vec<Line>, src: &str, dst: &str, offset: u32) {
     body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(src)]));
     body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(offset as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
     body.emit(Line::scalar(Alu::MovB32, dst, [vreg_op("%b_shfl_out")]));
 }
 
 /// Sum `value` over each aligned power-of-two group of `lanes` in a warp, leaving the sum on every lane.
-pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, tmp: &str, lanes: u32) {
+pub(super) fn emit_lane_sum(body: &mut Vec<Line>, value: &str, tmp: &str, lanes: u32) {
     emit_strided_lane_sum(body, value, tmp, lanes, 1);
 }
 
 /// Sum lanes with equal column number in each group of `rows * columns` lanes.
-pub(super) fn emit_strided_lane_sum(body: &mut Vec<String>, value: &str, tmp: &str, rows: u32, columns: u32) {
+pub(super) fn emit_strided_lane_sum(body: &mut Vec<Line>, value: &str, tmp: &str, rows: u32, columns: u32) {
     let mut offset = rows / 2;
     while offset > 0 {
         emit_exchange(body, value, tmp, offset * columns);
@@ -38,7 +38,7 @@ pub(super) fn emit_strided_lane_sum(body: &mut Vec<String>, value: &str, tmp: &s
 /// Inclusive upward Hillis-Steele warp prefix scan of `reg` over aligned sub-warps of `2 * max_delta`
 /// lanes (`lane_reg` holds the lane index within the sub-warp, `0..2*max_delta`).
 pub(super) fn emit_warp_scan_up_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     reg: &str,
     tmp: &str,
     lane_reg: &str,
@@ -56,7 +56,7 @@ pub(super) fn emit_warp_scan_up_f32(
 }
 
 /// Exclusive shift up by 1 within an aligned sub-warp (`lane_reg == 0` gets `0.0`).
-pub(super) fn emit_warp_shift_up1_f32(body: &mut Vec<String>, src: &str, dst: &str, lane_reg: &str) {
+pub(super) fn emit_warp_shift_up1_f32(body: &mut Vec<Line>, src: &str, dst: &str, lane_reg: &str) {
     body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(src)]));
     body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Up, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(1), limit: imm(0), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
     body.emit(Line::scalar(Alu::MovB32, dst, [vreg_op("%b_shfl_out")]));
@@ -67,7 +67,7 @@ pub(super) fn emit_warp_shift_up1_f32(body: &mut Vec<String>, src: &str, dst: &s
 /// Sums 4 warps' `[4, 64]` FP32 partials stored at `scratch` into `dst` shifted by +1 token
 /// (`dst = sum_w scratch[w, tid - 1]` for `1 <= tid < 64`, `0.0` at `tid == 0` and `tid >= 64`).
 /// Leaves `%p_rowok = (tid < 64)` set for callers that write all 64 slots immediately after.
-pub(super) fn emit_sum_4warps_shifted_64(body: &mut Vec<String>, scratch: &str, dst: &str) {
+pub(super) fn emit_sum_4warps_shifted_64(body: &mut Vec<Line>, scratch: &str, dst: &str) {
     body.emit(Line::scalar(Alu::MovF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_in", [vreg_op("%r_tid"), imm(1)]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_rowok", [vreg_op("%r_tid"), imm(64)]));
@@ -84,7 +84,7 @@ pub(super) fn emit_sum_4warps_shifted_64(body: &mut Vec<String>, scratch: &str, 
 /// Inclusive downward Hillis-Steele warp prefix scan of `reg` over aligned sub-warps of
 /// `subwarp_size` lanes (`lane_reg` holds `0..subwarp_size`).
 pub(super) fn emit_warp_scan_down_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     reg: &str,
     tmp: &str,
     lane_reg: &str,
@@ -103,7 +103,7 @@ pub(super) fn emit_warp_scan_down_f32(
 
 /// Exclusive shift down by 1 within an aligned `subwarp_size`-lane sub-warp (`lane_reg == subwarp_size - 1` gets `0.0`).
 pub(super) fn emit_warp_shift_down1_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     src: &str,
     dst: &str,
     lane_reg: &str,
@@ -122,7 +122,7 @@ pub(super) fn emit_warp_shift_down1_f32(
 /// `span(col1, q_row)` to `out1`, and accumulates the group's masked sum into `run_reg`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_span_group_4_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     g_addr: &str,
     q_row: &str,
     dc_reg: &str,
@@ -159,7 +159,7 @@ pub(super) fn emit_span_group_4_f32(
 /// `k in 0..4` across a 16-lane row sub-warp (`%r_lane & 15`, 16 quads = 64 columns), reading
 /// base-2 steps `s[0..64]` from `g_addr`.
 pub(super) fn emit_span_quad_16_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     g_addr: &str,
     q_row: &str,
     lc_reg: &str,
@@ -195,7 +195,7 @@ pub(super) fn emit_span_quad_16_f32(
 /// Reads element `row_reg` (`0..64`, per-lane or uniform) from warp-distributed 64-element
 /// `(lo_reg, hi_reg)` registers into `dst_reg`.
 pub(super) fn emit_warp_lookup_64_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     row_reg: &str,
     lo_reg: &str,
     hi_reg: &str,
@@ -225,7 +225,7 @@ pub(super) enum ScanDir {
 /// (`%r_lane = 0..31` owns rows `lane` and `lane + 32`), optionally zeroing mid-chunk document-start
 /// steps in registers and SMEM in place with ZERO CTA barriers.
 pub(super) fn emit_warp_load_steps_64_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (g_addr, g_off): (&str, u32),
     zero_resets: bool,
     lo_reg: &str,
@@ -256,7 +256,7 @@ pub(super) fn emit_warp_load_steps_64_f32(
 /// Single-warp (`warp == 0`, threads `0..31`) zero-subtraction 64-element FP32 scan over
 /// `(lo_reg = [0..31], hi_reg = [32..63])` with ZERO CTA barriers.
 pub(super) fn emit_warp_scan_64_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dir: ScanDir,
     lo_reg: &str,
     hi_reg: &str,
@@ -297,7 +297,7 @@ pub(super) fn emit_warp_scan_64_f32(
 }
 
 /// A normalized head's inverse length, into `dst`. The accurate form rounds the root and division separately.
-pub(super) fn emit_inverse_norm(body: &mut Vec<String>, dst: &str, total: &str, eps_bits: u32, accurate: bool) {
+pub(super) fn emit_inverse_norm(body: &mut Vec<Line>, dst: &str, total: &str, eps_bits: u32, accurate: bool) {
     body.emit(Line::scalar(Alu::AddF32, dst, [vreg_op(total), ins::Operand::Imm(ins::Imm::F32(eps_bits))]));
     if accurate {
         body.emit(Line::scalar(Alu::SqrtF32, dst, [vreg_op(dst)]));
@@ -315,14 +315,14 @@ pub(super) const TRANSFER: [&str; 4] = ["%b_v0", "%b_v1", "%b_v2", "%b_v3"];
 
 /// Loads `dsts.len()` (1, 2, 4 or 8) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
 /// zero where it does not, in one transfer (or two 16-byte transfers for 8 fp32 elements).
-pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
+pub(super) fn emit_lanes_load(body: &mut Vec<Line>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
     emit_lanes_fetch(body, &TRANSFER, dsts, dtype, pred);
     emit_lanes_widen(body, &TRANSFER, dsts, dtype);
 }
 
 /// Issues a 16-bit packed transfer of `count` elements (1, 2, 4, or 8) at `[%rd_ptr]` directly
 /// into `words` (two elements per `.b32` word, zeroed where `pred` does not hold).
-pub(super) fn emit_packed_lanes_fetch(body: &mut Vec<String>, words: &[&str], count: usize, pred: &str) {
+pub(super) fn emit_packed_lanes_fetch(body: &mut Vec<Line>, words: &[&str], count: usize, pred: &str) {
     let held = &words[..count.div_ceil(2)];
     for word in held {
         body.emit(Line::scalar(Alu::MovB32, word, [imm(0)]));
@@ -340,7 +340,7 @@ pub(super) fn emit_packed_lanes_fetch(body: &mut Vec<String>, words: &[&str], co
 /// `words` (two a word, zero where `pred` does not hold), which `emit_lanes_widen` turns into `dsts` where they are
 /// first read. Work issued between the two hides the transfer's latency; the words stay untouched until then.
 pub(super) fn emit_lanes_fetch(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     words: &[&str],
     dsts: &[String],
     dtype: ReductionIoDType,
@@ -355,7 +355,7 @@ pub(super) fn emit_lanes_fetch(
 
 /// `dsts`, the fp32 values of the elements `emit_lanes_fetch` moved into `words`: a 16-bit word's two widened, an
 /// fp32 transfer's already in place.
-pub(super) fn emit_lanes_widen(body: &mut Vec<String>, words: &[&str], dsts: &[String], dtype: ReductionIoDType) {
+pub(super) fn emit_lanes_widen(body: &mut Vec<Line>, words: &[&str], dsts: &[String], dtype: ReductionIoDType) {
     if dtype == ReductionIoDType::F32 {
         return;
     }
@@ -366,7 +366,7 @@ pub(super) fn emit_lanes_widen(body: &mut Vec<String>, words: &[&str], dsts: &[S
 
 /// The fp32 values of a word of two 16-bit `dtype` elements, the low into `low` and the high into `high`
 /// where given.
-pub(super) fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: Option<&String>, dtype: ReductionIoDType) {
+pub(super) fn emit_widened(body: &mut Vec<Line>, word: &str, low: &str, high: Option<&String>, dtype: ReductionIoDType) {
     if dtype == ReductionIoDType::Bf16 {
         body.emit(Line::scalar(Alu::ShlB32, "%b_t", [vreg_op(word), imm(16)]));
         body.emit(Line::scalar(Alu::MovB32, low, [vreg_op("%b_t")]));
@@ -385,7 +385,7 @@ pub(super) fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: 
 
 /// Stores fp32 `srcs` (1, 2, 4 or 8) as adjacent `dtype` elements at `%rd_ptr` where `pred` holds, in one
 /// transfer (or two 16-byte transfers for 8 fp32 elements), each rounded once to nearest.
-pub(super) fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: ReductionIoDType, pred: &str) {
+pub(super) fn emit_lanes_store(body: &mut Vec<Line>, srcs: &[String], dtype: ReductionIoDType, pred: &str) {
     let (narrow, pair) = match dtype {
         ReductionIoDType::F32 => return emit_f32_run(body, true, srcs, pred),
         ReductionIoDType::Bf16 => (Alu::CvtBf16F32, Alu::CvtBf16x2F32),
@@ -404,26 +404,26 @@ pub(super) fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: R
 }
 
 /// `%rd_el`: element index `(%rd_row + tk) * stride + channel` for the first token of a turn.
-pub(super) fn emit_turn_base_el(body: &mut Vec<String>, tk: &str, stride: u32, channel: &str) {
+pub(super) fn emit_turn_base_el(body: &mut Vec<Line>, tk: &str, stride: u32, channel: &str) {
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op(tk)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_row")]));
     body.emit(Line::scalar(Alu::MadLoU64, "%rd_el", [vreg_op("%rd_el"), imm(stride as u64), vreg_op(channel)]));
 }
 
 /// `%rd_ptr`: byte address `base + %rd_el * eb`.
-pub(super) fn emit_el_ptr(body: &mut Vec<String>, base: &str, eb: u32) {
+pub(super) fn emit_el_ptr(body: &mut Vec<Line>, base: &str, eb: u32) {
     body.emit(Line::scalar(Alu::MadLoU64, "%rd_ptr", [vreg_op("%rd_el"), imm(eb as u64), vreg_op(base)]));
 }
 
 /// `%rd_ptr`: a `[B, T, stride]` tensor's element at the program's row (`%rd_row`, `b T`), token `t` (a u32
 /// register) and `channel` (a u64 register), of `eb` bytes.
-pub(super) fn emit_token_ptr(body: &mut Vec<String>, base: &str, t: &str, stride: u32, channel: &str, eb: u32) {
+pub(super) fn emit_token_ptr(body: &mut Vec<Line>, base: &str, t: &str, stride: u32, channel: &str, eb: u32) {
     emit_turn_base_el(body, t, stride, channel);
     emit_el_ptr(body, base, eb);
 }
 
 /// `%rd_ptr`: a `[B, T]` S32 mask's element at the program's row and token `t` (a u32 register).
-pub(super) fn emit_mask_ptr(body: &mut Vec<String>, base: &str, t: &str) {
+pub(super) fn emit_mask_ptr(body: &mut Vec<Line>, base: &str, t: &str) {
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op(t)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_row")]));
     body.emit(Line::scalar(Alu::MadLoU64, "%rd_ptr", [vreg_op("%rd_el"), imm(4), vreg_op(base)]));
@@ -455,7 +455,7 @@ pub(super) fn lane_registers(pred: Vec<String>, u32_: Vec<String>, u64_: Vec<Str
 /// The thread's fp32 lanes `regs` stored to (`store`) or loaded from the scratch at `ptr`, in one transfer and
 /// unguarded: a lane past the piece's last channel (zero) as much as a live one, so the program's stores cover
 /// its rows whole.
-pub(super) fn emit_scratch_lanes(body: &mut Vec<String>, store: bool, ptr: &str, regs: &[String]) {
+pub(super) fn emit_scratch_lanes(body: &mut Vec<Line>, store: bool, ptr: &str, regs: &[String]) {
     body.emit(Line::instruction(fp32_transfer(store, ptr, regs)));
 }
 
@@ -469,7 +469,7 @@ fn fp32_transfer(store: bool, addr: impl Into<ins::Addr>, regs: &[String]) -> Ty
 
 /// Each run starts at a multiple of its own length. Its low set bit gives the alignment,
 /// with ordinary global vectors carrying up to one 128-bit packet at a time.
-pub(super) fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str) {
+pub(super) fn emit_f32_run(body: &mut Vec<Line>, store: bool, regs: &[String], pred: &str) {
     let width = 1usize << regs.len().trailing_zeros().min(2);
     for (at, chunk) in regs.chunks(width).enumerate() {
         if !store {

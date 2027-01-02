@@ -20,6 +20,18 @@ use crate::codegen::ir::{
     encode_tcgen05_idesc_scaled_k96,
 };
 
+/// Emits the rounding of fp32 operand registers `regs`, which only the tensor cores read after it, to their nearest TF32
+/// in place, as XLA's TF32 products round their operands (`cvt.rna`: ties away from zero): half a TF32 unit onto the
+/// bits, which a carry takes into the exponent, before the tensor cores drop the 13 bits past TF32's 10, truncating
+/// toward zero. A NaN keeps its bits, where the carry could make an infinity of it, or of NVIDIA's canonical
+/// `0x7fffffff` a zero; an infinity's 13 bits are zero.
+pub(crate) fn emit_tf32_nearest(body: &mut impl EmitPtx, regs: &[&str]) {
+    for reg in regs {
+        body.emit(Stmt::scalar(Alu::SetpNanF32, "%p_tf_nan", [vreg_op(reg), vreg_op(reg)]));
+        body.emit(Stmt::guarded("%p_tf_nan", true, Inst::Scalar { op: Alu::AddU32, dst: (*reg).into(), srcs: vec![vreg_op(reg), imm(4096)] }));
+    }
+}
+
 /// Maps `rime_ptx`'s [`MmaDType`] to `rime_cute`'s verified [`MmaOperandType`].
 #[inline]
 pub const fn mma_operand_type(dtype: MmaDType) -> MmaOperandType {
