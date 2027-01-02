@@ -548,7 +548,7 @@ impl LaunchRecord {
     fn verify_resources(&self, info: &rime_ptx::cubin::CubinInfo) -> Result<(), FfiError> {
         let kernel = exported(info, &self.entry_symbol)?;
         let sm = info.elf_sm;
-        if (sm != 0 || self.assembler.is_some()) && Some(sm) != self.target_sm.elf_sm_number() {
+        if (info.elf_flags != 0 || self.assembler.is_some()) && Some(sm) != self.target_sm.elf_sm_number() {
             return Err(FfiError::InvalidBundle("kernel target disagrees with ELF".into()));
         }
         if (kernel.has_regcount && kernel.registers != self.reg_count) || kernel.frame_bytes != self.frame_bytes {

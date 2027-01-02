@@ -1584,10 +1584,13 @@ fn an_exported_producer_and_its_bijective_consumer_share_a_launch() {
     let mut m = Maker::new(2015);
     let shape = (Element::F32, &[32, 64][..]);
     let x = m.param(shape.0, shape.1);
+    let gate = m.param(shape.0, shape.1);
     let bias = m.param(shape.0, shape.1);
-    let shifted = m.op(0, Op::Binary(Binary::Add), &[x, bias], shape);
-    let result = m.op(0, Op::Unary(Unary::Logistic), &[shifted], shape);
-    let downstream = m.op(0, Op::Binary(Binary::Subtract), &[result, bias], shape);
+    let sigmoid = m.op(0, Op::Unary(Unary::Logistic), &[x], shape);
+    let silu = m.op(0, Op::Binary(Binary::Multiply), &[x, sigmoid], shape);
+    let gated = m.op(0, Op::Binary(Binary::Multiply), &[silu, gate], shape);
+    let result = m.op(0, Op::Binary(Binary::Add), &[gated, bias], shape);
+    let downstream = m.op(0, Op::Binary(Binary::Multiply), &[result, bias], shape);
     let y = m.op(0, Op::Unary(Unary::Tanh), &[downstream], shape);
     let (compiled, got, want) = both_on(&m.returns(&[result, y]), &mut m.random, B200);
     near(&got, &want, &compiled);

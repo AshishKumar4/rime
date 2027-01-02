@@ -43,8 +43,9 @@ def _minimal_cuda_cubin(symbol: str, *, elf_sm: int = 100) -> bytes:
 
     ehdr = (
         b"\x7fELF\x02\x01\x01"
-        + bytes(9)
-        + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, shoff, elf_sm, 64, 0, 0, 64, 5, 1)
+        + bytes((41, 8))  # ELFOSABI_CUDA_V2, ELFABIVERSION_CUDA_V2
+        + bytes(7)
+        + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, shoff, elf_sm << 8, 64, 0, 0, 64, 5, 1)
     )
     shdrs = (
         struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)

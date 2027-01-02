@@ -1970,18 +1970,27 @@ pub(crate) fn propose_tile_loops(
 ) -> Vec<ProposedTileLoop> {
     let frame = &program.bodies[body];
     let nodes = &frame.nodes;
+    struct Domain<'a> {
+        epoch: usize,
+        fold: Option<(&'a [u64], &'a [usize])>,
+        joined: bool,
+    }
+
     let mut owner: HashMap<Value, Option<usize>> = frame.results.iter().map(|&v| (v, None)).collect();
     let mut regions: Vec<ProposedTileLoop> = Vec::new();
-    let mut folds: Vec<Option<(&[u64], &[usize])>> = Vec::new();
+    let mut domains: Vec<Domain<'_>> = Vec::new();
+    let mut epoch = 0;
     for (nth, node) in nodes.iter().enumerate().rev() {
         let op = &node.op;
         if matches!(op, Op::While { .. } | Op::Case { .. } | Op::Exchange(_) | Op::Send { .. }
             | Op::Recv { .. } | Op::CustomCall(_) | Op::Call { .. } | Op::Manual { .. } | Op::Barrier | Op::After)
         {
-            owner.clear();
+            // Retain later users: an operand used on both sides escapes
+            // either private region, even if a nearer use also wants it.
+            epoch += 1;
         }
         let eligible = (!matches!(op, Op::Barrier) && op.is_scalar_elementwise() || matches!(op,
-            Op::Reduce { .. } | Op::Gather(_) | Op::Pad { .. }
+            Op::Reduce { .. } | Op::Gather(_) | Op::Pad { .. } | Op::Concatenate { .. }
         ) || is_free(op) && !matches!(op, Op::Place(_) | Op::Constant(_))
             || matches!(op, Op::Constant(literal) if literal.splat))
             && !program.is_no_fusion(node)
@@ -1994,14 +2003,28 @@ pub(crate) fn propose_tile_loops(
                 _ => None,
             };
             let user = owner.get(&node.results[0]).copied().flatten().filter(|&i| {
-                fold.is_none() || folds[i].is_none() || fold == folds[i]
+                let domain = &domains[i];
+                if domain.epoch != epoch { return false; }
+                let Some((shape, axes)) = fold else { return true };
+                if let Some(previous) = domain.fold { return previous == (shape, axes); }
+                // A row fold can carry a join in the same cooperative
+                // domain. For a serial reduction feeding a join, its own
+                // producers can fuse independently on either side of the
+                // partition. Do not price them as savings of taking the join
+                // away from another producer's epilogue.
+                if !domain.joined { return true; }
+                let count = axes.iter().map(|&axis| shape[axis]).product::<u64>();
+                let steps = program.values[node.results[0]].count() as u64;
+                let width = axes.iter().map(|&axis| shape[axis]).max().unwrap_or(1);
+                warp_fold_unsplit_limit(parallel, count, steps, width).is_some_and(|limit| count <= limit)
             });
             let id = user.unwrap_or_else(|| {
                 regions.push(ProposedTileLoop { nodes: Vec::new() });
-                folds.push(None);
+                domains.push(Domain { epoch, fold: None, joined: false });
                 regions.len() - 1
             });
-            if fold.is_some() { folds[id] = fold; }
+            if fold.is_some() { domains[id].fold = fold; }
+            domains[id].joined |= node.operands.len() > 1;
             regions[id].nodes.push(nth);
             Some(id)
         } else {
