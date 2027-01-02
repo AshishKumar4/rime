@@ -632,7 +632,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
         }
         b.reduce(score, ds, 0, r_comp, ReduceKind::SoftmaxPullback {
             probability: ProbabilityInput::Recompute {
-                scores: None, gradient: grad, stats: LogNormalizer { value: st, residual: None },
+                scores: None, gradient: grad, stats: LogNormalizer { value: st, residual: spec.keeps_tail().then_some(st) },
                 save: Some(ProbabilityStore {
                     view: prob, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(turn as u8),
                 }),
@@ -862,7 +862,7 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec, facts:
     b.bar_wait(b_s_full, r_comp, Scope::Cluster);
     b.reduce(t_s0, ds_t_s, 0, r_comp, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Recompute {
-            scores: None, gradient: t_dp0, stats: LogNormalizer { value: st_s, residual: None },
+            scores: None, gradient: t_dp0, stats: LogNormalizer { value: st_s, residual: spec.keeps_tail().then_some(st_s) },
             save: Some(ProbabilityStore { view: p_t_s, tmem: None, peer: None, turn: FragmentTurn::Alternating }),
         },
         output: PullbackOutput::gradient(st_s), dst_tmem_slice: None,

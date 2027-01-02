@@ -8401,7 +8401,10 @@ fn issue_warpgroup_roles(pipeline: &Pipeline, spec: &AttentionCodegenSpec) -> Re
     let file = WarpgroupFile::new(
         (pipeline.facts.thread_registers, pipeline.facts.block_registers), threads_per_block, 1,
     );
-    let expected = loader_live_regs(false, values_ring, pipeline.window.passes > 1, false) + 3 * 2 + 2 * 2;
+    // The page table cursor, current page and next page are live with
+    // the three descriptors and two ring cursors on a cached walk.
+    let pages = if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) { 3 } else { 0 };
+    let expected = loader_live_regs(false, values_ring, pipeline.window.passes > 1, false) + 3 * 2 + 2 * 2 + pages;
     let (prod_dec_regs, cons_inc_regs) = file.partition(1, consumer_wgs, expected);
     let wgmma_n = scores.n;
     let o_n = part;

@@ -264,7 +264,10 @@ impl<'a> NvidiaLowerTarget<'a> {
                     max_tmem_columns: facts.max_tmem_columns,
                     max_cluster_ctas: facts.portable_cluster_ctas,
                     max_threads_per_block: facts.max_threads_per_block,
-                    max_regs_per_thread: facts.thread_registers,
+                    // A launch directive counts general registers. The PTX
+                    // redistribution instruction counts register slots, including RZ.
+                    max_regs_per_thread: raises.map_or(facts.thread_registers, |range|
+                        facts.thread_registers.saturating_add(1).min(range.highest as u32)),
                     max_sm_registers: facts.block_registers.into(),
                     register_step: rime_facts::catalog::SETMAXNREG.step as u32,
                     supports_tma: facts.supports_tma,

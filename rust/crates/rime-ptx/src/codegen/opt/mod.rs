@@ -62,6 +62,7 @@ pub fn optimize_kernel(
 ) -> Result<PtxKernel, String> {
     let limits = limits.into();
     audit_kernel_ir(&kernel)?;
+    // Only now are replay and resident-work guards part of the graph.
     kernel.body = crate::codegen::sync_check::bind_transfers(kernel.body);
     let mut code = cfg::Function::lift(&kernel)?;
     if !scratch.is_empty() {

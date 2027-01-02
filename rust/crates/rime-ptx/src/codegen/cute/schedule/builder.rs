@@ -72,7 +72,7 @@ pub(crate) fn block_kernel(
         directives: crate::codegen::ir::KernelDirectives {
             reqntid: Some(block), maxntid: None, minnctapersm, reqnctapercluster,
         },
-        extern_shared_sym, reg_decls, body: crate::codegen::sync_check::bind_transfers(body),
+        extern_shared_sym, reg_decls, body,
     }
 }
 

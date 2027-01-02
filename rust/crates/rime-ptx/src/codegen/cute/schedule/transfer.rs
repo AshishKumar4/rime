@@ -263,6 +263,9 @@ pub(super) fn emit_tensor_panel(
         body.op(S::MulLoU32, "%r_k", [r("%r_i"), n(if transposed { elem } else { columns * elem })]);
         *halves |= packed;
     }
+    // On a stage, two 128-bit shared vectors feed one packet. A
+    // drain instead fills a full bank before issuing its shared stores.
+    let packet = if stage { 2 * (16 / 4) } else { 32 };
     let mut word = 0;
     while word < slice.columns {
         let pos = word * 4;
@@ -270,7 +273,7 @@ pub(super) fn emit_tensor_panel(
         let in_atom = pos % pitch;
         let physical = slice.physical_col(word);
         let mut count = 1;
-        while count < 32 && word + count * 2 <= slice.columns && (!contiguous || count * 8 <= pitch - in_atom)
+        while count < packet && word + count * 2 <= slice.columns && (!contiguous || count * 8 <= pitch - in_atom)
             && slice.physical_col(word + count * 2 - 1) == physical + count * 2 - 1
         {
             count *= 2;
