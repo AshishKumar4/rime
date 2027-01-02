@@ -2707,30 +2707,24 @@ where
     let mut order: Vec<usize> = (0..graphs.len()).collect();
     order.sort_by(|&a, &b| graphs[b].nodes.len().cmp(&graphs[a].nodes.len()));
     let next = AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<RewritePlan>>> =
-        (0..graphs.len()).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let order = &order;
-            let next = &next;
-            let results = &results;
-            let admit = &admit;
-            scope.spawn(move || loop {
-                let pos = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&idx) = order.get(pos) else {
-                    break;
-                };
-                let plan = rewrite_graph_with_admission(&graphs[idx], target, options, |rep| {
-                    admit(idx, rep)
-                });
-                *results[idx].lock().expect("parallel rewrite result lock") = Some(plan);
-            });
+    let mut results = std::thread::scope(|scope| {
+        let worker = || {
+            let mut finished = Vec::new();
+            while let Some(&idx) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let plan = rewrite_graph_with_admission(&graphs[idx], target, options, |rep| admit(idx, rep));
+                finished.push((idx, plan));
+            }
+            finished
+        };
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        let mut results = worker();
+        for handle in handles {
+            results.extend(handle.join().unwrap_or_else(|cause| std::panic::resume_unwind(cause)));
         }
+        results
     });
-    results
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("parallel rewrite slot").expect("rewrite computed"))
-        .collect()
+    results.sort_unstable_by_key(|&(i, _)| i);
+    results.into_iter().map(|(_, plan)| plan).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -3341,8 +3335,7 @@ impl ContractedDag {
         self.super_ord.push(check.min_rep_ord);
 
         let super_v = DagVertex::Super(rep_idx);
-        let fast_path = check.max_prod_ord.is_none_or(|max_p| max_p < check.min_rep_ord);
-        if fast_path {
+        let Some(max_p) = check.max_prod_ord.filter(|&p| p >= check.min_rep_ord) else {
             for &nid in &rep.replaced_nodes {
                 let idx = nid.0 as usize;
                 let old_ord = self.single_ord[idx];
@@ -3354,9 +3347,8 @@ impl ContractedDag {
             }
             self.set_vertex_ord(super_v, check.min_rep_ord, undo);
             return;
-        }
+        };
 
-        let max_p = check.max_prod_ord.unwrap();
         let rep_set: HashSet<NodeId> = rep.replaced_nodes.iter().copied().collect();
         let mut slots: Vec<usize> = Vec::new();
         let mut before: Vec<DagVertex> = Vec::new();

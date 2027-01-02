@@ -6517,7 +6517,7 @@ fn rank_dense_gemm_tiles_pass(
                         .collect();
                     handles
                         .into_iter()
-                        .map(|h| h.join().expect("rank_dense_gemm_tiles worker panicked"))
+                        .map(|h| h.join().unwrap_or_else(|cause| std::panic::resume_unwind(cause)))
                         .collect()
                 });
             let mut all = Vec::with_capacity(derived.len());
@@ -7318,9 +7318,8 @@ fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
 /// keys' leading columns) and writes its outputs and both words of each row's statistics once. The program that walks the
 /// most tiles is the longest chain.
 #[cfg(test)]
-fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
-    let default_facts = NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm100a).unwrap();
-    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0, default_facts).map(|(w, _)| w)
+fn attention_work(facts: NvidiaTargetFacts, req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
+    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0, facts).map(|(w, _)| w)
 }
 
 /// Total walked KV tiles per query tile for cached decode (`DecodeDirect` / `DecodeSplitKv`),
@@ -7842,13 +7841,14 @@ fn bwd_dq_asym_staged(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan, wa
 /// 5 contractions (`S`, `dP`, `dV`, `dK`, `dQ`), softmax exponentials, `P`/`dS` SMEM staging, and `dQ` reductions.
 #[cfg(test)]
 fn backward_attention_work_with_grid(
+    facts: NvidiaTargetFacts,
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
     let (w, z, _) = backward_attention_work_with_grid_waves(
-        req, plan, grid_z, surface, 0, (0, 0, rime_facts::TargetSm::Sm90a), false, None, false, false, false, None,
+        req, plan, grid_z, surface, 0, (0, 0, facts.target_sm), false, None, false, false, false, None,
     )?;
     Some((w, z))
 }
@@ -11678,13 +11678,13 @@ mod tests {
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
-            let work = attention_work(&req, &plan).unwrap();
+            let work = attention_work(facts, &req, &plan).unwrap();
             let blackwell = plan.tmem_columns != 0;
             let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap();
             let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
             let macs = forward_macs(16, 1024, 1024, bq, bkv, pv_k.into(), 576, 208, 2);
             assert_eq!(work.flops, 2.0 * macs as f64, "{sm:?}");
-            let apart = attention_work(&AttentionPlanRequest { values_in_key: false, ..req }, &plan).unwrap();
+            let apart = attention_work(facts, &AttentionPlanRequest { values_in_key: false, ..req }, &plan).unwrap();
             assert_eq!(apart.device_bytes - work.device_bytes, 1024.0 * 400.0 * 2.0, "{sm:?}");
         }
     }
@@ -11704,7 +11704,7 @@ mod tests {
         for (sm, scored) in [(TargetSm::Sm90a, 1), (TargetSm::Sm103a, 2)] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
-            let work = attention_work(&req, &plan).unwrap();
+            let work = attention_work(facts, &req, &plan).unwrap();
             let blackwell = plan.tmem_columns != 0;
             let pv_k = u64::from(prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap());
             let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
@@ -11797,9 +11797,9 @@ mod tests {
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let bw_req = make(2, 1024, 8, 2);
         let bw_plan = derive_attention_plan(bw_req, b200).unwrap();
-        let (w_bw1, _) = backward_attention_work_with_grid(&bw_req, &bw_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        let (w_bw1, _) = backward_attention_work_with_grid(b200, &bw_req, &bw_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         let (w_bw2, _) = backward_attention_work_with_grid(
-            &bw_req,
+            b200, &bw_req,
             &bw_plan,
             (1, 1),
             AttentionCostSurface { gqa_splits: 2, ..AttentionCostSurface::default() },
@@ -16018,21 +16018,21 @@ mod tests {
             ..mk_bwd_req(128, 128, 128, AttentionMask::Full)
         };
         let (unit_pair_w, _) =
-            backward_attention_work_with_grid(&unit_bwd_req, &unit_pair_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm103, &unit_bwd_req, &unit_pair_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         assert_eq!((unit_pair_w.quad_reductions, unit_pair_w.control), (128.0, 4096.0));
 
         let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let h_bulk_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, ..unit_bwd_req };
         let h_bulk_plan = derive_attention_plan(h_bulk_req, sm90).unwrap();
         let (h_bulk_w, _) =
-            backward_attention_work_with_grid(&h_bulk_req, &h_bulk_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm90, &h_bulk_req, &h_bulk_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         let h_dq_bytes = 4.0 * 64.0 * 128.0 * 4.0;
         assert_eq!((h_bulk_w.bulk_reductions, h_bulk_w.pair_reductions), (h_dq_bytes, 0.0));
 
         let h_pair_req = AttentionPlanRequest { value_dim: 64, ..h_bulk_req };
         let h_pair_plan = derive_attention_plan(h_pair_req, sm90).unwrap();
         let (h_pair_w, _) =
-            backward_attention_work_with_grid(&h_pair_req, &h_pair_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm90, &h_pair_req, &h_pair_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         assert_eq!((h_pair_w.bulk_reductions, h_pair_w.pair_reductions), (0.0, h_dq_bytes / 256.0));
 
         let h_kv_split_req = AttentionPlanRequest {
@@ -16042,23 +16042,23 @@ mod tests {
         };
         let h_kv_split_plan = derive_attention_plan(h_kv_split_req, sm90).unwrap();
         let (h_kv_w, _) =
-            backward_attention_work_with_grid(&h_kv_split_req, &h_kv_split_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm90, &h_kv_split_req, &h_kv_split_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         let (h_kv_dkv_w, _) = backward_attention_work_with_grid(
-            &AttentionPlanRequest { makes: two_pass_dkv, ..h_kv_split_req },
+            sm90, &AttentionPlanRequest { makes: two_pass_dkv, ..h_kv_split_req },
             &h_kv_split_plan, (1, 1), AttentionCostSurface::default(),
         ).unwrap();
         assert_eq!((h_kv_w.bulk_reductions, h_kv_w.pair_reductions, h_kv_w.l2_bytes - h_kv_dkv_w.l2_bytes), (0.0, 256.0, 65_536.0));
         let h_kv_bulk_req = AttentionPlanRequest { value_dim: 128, ..h_kv_split_req };
         let h_kv_bulk_plan = derive_attention_plan(h_kv_bulk_req, sm90).unwrap();
         let (h_kv_bulk_w, _) =
-            backward_attention_work_with_grid(&h_kv_bulk_req, &h_kv_bulk_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm90, &h_kv_bulk_req, &h_kv_bulk_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         assert_eq!((h_kv_bulk_w.bulk_reductions, h_kv_bulk_w.pair_reductions), (32_768.0, 0.0));
 
         let h_kv_sg_req = AttentionPlanRequest { split_grads: true, ..h_kv_split_req };
         let h_kv_sg_plan = derive_attention_plan(h_kv_sg_req, sm90).unwrap();
         assert_eq!(h_kv_sg_plan.smem_bytes, 177 * 1024);
         let (h_kv_sg_w, _) =
-            backward_attention_work_with_grid(&h_kv_sg_req, &h_kv_sg_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm90, &h_kv_sg_req, &h_kv_sg_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         assert_eq!((h_kv_sg_w.bulk_reductions, h_kv_sg_w.pair_reductions), (32_768.0, 0.0));
         let sg_surf = AttentionSurface { split_grads: true, ..AttentionSurface::default() };
         let h_kv_sg_spec = mk_bwd_spec("hopper_d128_dv64_sg_ded_dq".into(), TargetSm::Sm90a, (64, 128, 2), (128, 64), false, 1, SwizzleMode::B128, AttentionMask::Full, sg_surf);
@@ -16076,9 +16076,9 @@ mod tests {
             has_spans: true, has_dropout: true, has_key_rope: true, gqa_splits: 2,
             ..AttentionCostSurface::default()
         };
-        let (h_rope_w, _) = backward_attention_work_with_grid(&h_rope_req, &h_rope_plan, (1, 1), h_rope_surf).unwrap();
+        let (h_rope_w, _) = backward_attention_work_with_grid(sm90, &h_rope_req, &h_rope_plan, (1, 1), h_rope_surf).unwrap();
         let (h_no_rope_w, _) = backward_attention_work_with_grid(
-            &h_rope_req,
+            sm90, &h_rope_req,
             &h_rope_plan,
             (1, 1),
             AttentionCostSurface { has_key_rope: false, ..h_rope_surf },
@@ -16102,7 +16102,7 @@ mod tests {
         let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let a_plan = derive_attention_plan(h_bulk_req, sm80).unwrap();
         let (a_w, _) =
-            backward_attention_work_with_grid(&h_bulk_req, &a_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+            backward_attention_work_with_grid(sm80, &h_bulk_req, &a_plan, (1, 1), AttentionCostSurface::default()).unwrap();
         assert_eq!(a_w.global_reductions, h_dq_bytes / 128.0);
 
         // 3. Hopper `sm_90a` optional dedicated `dQ` staging fits when room remains (`64x128 D=128 st=2 split_grads`:
@@ -16659,7 +16659,7 @@ mod tests {
             ..pk_fwd_req
         };
         let (pk_dkv_w, _) = backward_attention_work_with_grid(
-            &pk_dkv_req,
+            sm103, &pk_dkv_req,
             &pk_dkv_plan,
             (1, 1),
             AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1),
@@ -16667,7 +16667,7 @@ mod tests {
         .unwrap();
         let unpk_dkv_plan = AttentionLaunchPlan { gqa_packed_q: false, gqa_group_tile: 1, ..pk_dkv_plan };
         let (unpk_dkv_w, _) = backward_attention_work_with_grid(
-            &pk_dkv_req,
+            sm103, &pk_dkv_req,
             &unpk_dkv_plan,
             (1, 1),
             AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1),
@@ -16712,8 +16712,8 @@ mod tests {
         let long_pk_cs = AttentionCostSurface::from_surface(&bits_surf, MmaDType::Bf16, 1);
         let long_unpk_cs = AttentionCostSurface::from_surface(&bits_surf, MmaDType::Bf16, 8);
         assert!(long_pk_cs.has_key_bits && long_pk_cs.has_key_ids);
-        let (long_pk_w, _) = backward_attention_work_with_grid(&long_req, &long_pk_plan, (1, 1), long_pk_cs).unwrap();
-        let (long_unpk_w, _) = backward_attention_work_with_grid(&long_req, &long_unpk_plan, (1, 1), long_unpk_cs).unwrap();
+        let (long_pk_w, _) = backward_attention_work_with_grid(sm103, &long_req, &long_pk_plan, (1, 1), long_pk_cs).unwrap();
+        let (long_unpk_w, _) = backward_attention_work_with_grid(sm103, &long_req, &long_unpk_plan, (1, 1), long_unpk_cs).unwrap();
         assert!(
             long_pk_w.l2_bytes < long_unpk_w.l2_bytes,
             "packed causal bitmask dKV L2 ({}) must stay below unpacked split-8 L2 ({})",
@@ -16879,13 +16879,13 @@ mod tests {
         };
         let h128_req = h_req(128);
         let h128_plan = derive_attention_plan(h128_req, sm90).unwrap();
-        let h128_work = attention_work(&h128_req, &h128_plan).unwrap();
+        let h128_work = attention_work(sm90, &h128_req, &h128_plan).unwrap();
         assert_eq!(h128_work.chains[0].products, 9.0, "Hopper 64x128 st=2 must price overlapped longest+1 products");
         assert_eq!(h128_work.chains[0].barriers, 8.0, "Hopper 64x128 st=2 must price overlapped longest barriers");
 
         let h256_req = h_req(256);
         let h256_plan = derive_attention_plan(h256_req, sm90).unwrap();
-        let h256_work = attention_work(&h256_req, &h256_plan).unwrap();
+        let h256_work = attention_work(sm90, &h256_req, &h256_plan).unwrap();
         assert_eq!(h256_work.chains[0].products, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest products");
         assert_eq!(h256_work.chains[0].barriers, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest barriers");
 
@@ -16944,7 +16944,7 @@ mod tests {
         // including `wide` `WarpGrid.cols == 2`), key-stationary `q_split` with/without `key_grads`, and `kv_split`.
         let bwd_work = |r: &AttentionPlanRequest| {
             let p = derive_attention_plan(*r, sm90).unwrap();
-            backward_attention_work_with_grid(r, &p, (1, 1), AttentionCostSurface::default()).unwrap().0
+            backward_attention_work_with_grid(sm90, r, &p, (1, 1), AttentionCostSurface::default()).unwrap().0
         };
         let h_bwd64_128_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, ..h_fa3_bwd_d64 };
         let h_bwd64_64_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 128, ..h_fa3_bwd_d64 };
@@ -19274,7 +19274,7 @@ mod tests {
         };
         let attn_bwd_plan = derive_attention_plan(attn_bwd_req, h100).unwrap();
         let (attn_bwd_w, _) = backward_attention_work_with_grid(
-            &attn_bwd_req,
+            h100, &attn_bwd_req,
             &attn_bwd_plan,
             (1, 1),
             AttentionCostSurface::default(),
