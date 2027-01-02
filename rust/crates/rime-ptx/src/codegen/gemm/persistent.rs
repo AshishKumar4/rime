@@ -1918,7 +1918,7 @@ fn build_stage4_hopper_wgmma(
         } else {
             kidx
         };
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(&step_reg), imm(plan.tile_k as u64)]));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(step_reg), imm(plan.tile_k as u64)]));
         emit_tma_2d_atoms_stage4(
             body,
             req.dtype,

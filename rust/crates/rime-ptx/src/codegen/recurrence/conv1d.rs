@@ -1342,7 +1342,7 @@ fn emit_accumulate(body: &mut Vec<String>, sum: &str, comp: Option<&str>, term: 
         Some(comp) => {
             body.push(format!("sub.f32 %f_ky, {term}, {comp};"));
             body.emit(Line::scalar(Alu::AddF32, "%f_kt", [vreg_op(sum), vreg_op("%f_ky")]));
-            body.emit(Line::scalar(Alu::SubF32, &comp, [vreg_op("%f_kt"), vreg_op(sum)]));
+            body.emit(Line::scalar(Alu::SubF32, comp, [vreg_op("%f_kt"), vreg_op(sum)]));
             body.push(format!("sub.f32 {comp}, {comp}, %f_ky;"));
             body.emit(Line::scalar(Alu::MovF32, sum, [vreg_op("%f_kt")]));
         }

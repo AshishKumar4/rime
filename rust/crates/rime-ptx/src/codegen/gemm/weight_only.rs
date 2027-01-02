@@ -2482,7 +2482,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.emit(Line::scalar(Alu::AddU32, "%r_sf_k_st", [vreg_op("%r_kblks"), imm(3)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_sf_k_st", [vreg_op("%r_sf_k_st"), imm(2)]));
         if !is_nvfp4 {
-            body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op(&sfb_n_reg), imm(127)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op(sfb_n_reg), imm(127)]));
             body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_tmp"), imm(7)]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf_stride", [vreg_op("%r_tmp"), vreg_op("%r_sf_k_st")]));
             body.emit(Line::scalar(Alu::ShlB64, "%rd_sf_stride", [vreg_op("%rd_sf_stride"), imm(9)]));
@@ -2732,7 +2732,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.emit(Line::scalar(Alu::ShrU32, "%r_full_pan", [vreg_op("%r_kblks"), imm(2)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_sf_k_st", [vreg_op("%r_kblks"), imm(3)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_sf_k_st", [vreg_op("%r_sf_k_st"), imm(2)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_n_tiles_128", [vreg_op(&sfb_n_reg), imm(127)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_n_tiles_128", [vreg_op(sfb_n_reg), imm(127)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_n_tiles_128", [vreg_op("%r_n_tiles_128"), imm(7)]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf_stride", [vreg_op("%r_n_tiles_128"), vreg_op("%r_sf_k_st")]));
         body.emit(Line::scalar(Alu::ShlB64, "%rd_sf_stride", [vreg_op("%rd_sf_stride"), imm(9)]));

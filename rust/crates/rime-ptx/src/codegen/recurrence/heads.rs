@@ -305,7 +305,7 @@ pub(super) fn emit_wide_index_bytes(body: &mut Vec<String>, dst: &str, idx_reg: 
         body.push(format!("mul.wide.u32 {dst}, {idx_reg}, {s32};"));
     } else {
         body.emit(Line::scalar(Alu::CvtU64U32, dst, [vreg_op(idx_reg)]));
-        body.emit(Line::scalar(Alu::MulLoU64, dst, [vreg_op(dst), imm(stride_bytes as u64)]));
+        body.emit(Line::scalar(Alu::MulLoU64, dst, [vreg_op(dst), imm(stride_bytes)]));
     }
 }
 

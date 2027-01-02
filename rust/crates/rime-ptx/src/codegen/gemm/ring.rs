@@ -1843,7 +1843,7 @@ fn emit_blackwell_2d_side_load_from_smem(
             body.push(format!("xor.b32 %r_tmp, %r_tmp, {vec_idx};"));
         }
         body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [vreg_op("%r_tmp"), imm(4)]));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_ep_s", [vreg_op(&lr_reg), imm(row_shift as u64)]));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_ep_s", [vreg_op(lr_reg), imm(row_shift as u64)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_ep_s", [vreg_op("%r_ep_s"), vreg_op("%r_tmp")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_ep_s", [vreg_op("%r_ep_s"), vreg_op("%r_sbase")]));
         if smem_off > 0 {
@@ -4852,7 +4852,7 @@ fn build_ws_tcgen05_kernel(
             let dst = if cfg.dense_split_k { "%r_work_idx" } else { "%r_tile_idx" };
             let cl_shift = plan.cluster_ctas.trailing_zeros();
             if cl_shift > 0 {
-                body.emit(Line::scalar(Alu::ShrU32, &dst, [vreg_op("%r_cx"), imm(cl_shift as u64)]));
+                body.emit(Line::scalar(Alu::ShrU32, dst, [vreg_op("%r_cx"), imm(cl_shift as u64)]));
             } else {
                 body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op("%r_cx")]));
             }

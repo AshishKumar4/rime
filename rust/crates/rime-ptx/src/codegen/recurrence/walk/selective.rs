@@ -372,7 +372,7 @@ impl WalkBody<'_> {
     /// `dst`: token `i`'s decay of state `n`, `exp(delta_t A_n)`, zero where it opens a document from zero states.
     fn emit_decay(&self, body: &mut Vec<String>, dst: &str, n: u32, i: u32) {
         body.emit(Line::scalar(Alu::MulF32, dst, [vreg_op(&format!("%f_dl{i}")), vreg_op(&format!("%f_A0_{n}"))]));
-        body.emit(Line::scalar(EX2, &dst, [vreg_op(&dst)]));
+        body.emit(Line::scalar(EX2, dst, [vreg_op(dst)]));
         if self.spec.has_starts || self.spec.slots().is_some() {
             body.push(format!("@%p_f{i} mov.f32 {dst}, {ZERO};"));
         }

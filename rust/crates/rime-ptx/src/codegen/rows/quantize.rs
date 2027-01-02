@@ -1601,8 +1601,8 @@ pub fn emit_block_quantize_ptx_with_options(
                     if spec.tiled_scales {
                         emit_place(body, "%rd_soff", (row_reg, blk_reg, nblks_reg), ["%r_st0", "%r_st1"], "%rd_st_tmp");
                     } else {
-                        body.emit(Line::scalar(Alu::MulWideU32, "%rd_soff", [vreg_op(&row_reg), vreg_op(&nblks_reg)]));
-                        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(&blk_reg)]));
+                        body.emit(Line::scalar(Alu::MulWideU32, "%rd_soff", [vreg_op(row_reg), vreg_op(nblks_reg)]));
+                        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(blk_reg)]));
                         body.emit(Line::scalar(Alu::AddU64, "%rd_soff", [vreg_op("%rd_soff"), vreg_op("%rd_tmp")]));
                     }
                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_scales"), vreg_op("%rd_soff")]));
@@ -4462,7 +4462,7 @@ pub fn emit_router_ptx_with_options(
     body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
     body.emit(Line::scalar(Alu::SelpU32, "%r_bk", [vreg_op("%r_key"), vreg_op("%r_bk"), vreg_op("%p_gt")]));
     body.emit(Line::scalar(Alu::SelpU32, "%r_bi", [vreg_op("%r_e"), vreg_op("%r_bi"), vreg_op("%p_gt")]));
-    body.emit(Line::scalar(Alu::SelpF32, "%f_bv", [vreg_op(&scan_pay_reg), vreg_op("%f_bv"), vreg_op("%p_gt")]));
+    body.emit(Line::scalar(Alu::SelpF32, "%f_bv", [vreg_op(scan_pay_reg), vreg_op("%f_bv"), vreg_op("%p_gt")]));
     body.push(format!("L_scann: sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_scane; add.u32 %r_e, %r_e, {stride}; bra L_scan; L_scane:"));
 
     // Warp-butterfly argmax over `(%r_bk, %r_bi, %f_bv)`.

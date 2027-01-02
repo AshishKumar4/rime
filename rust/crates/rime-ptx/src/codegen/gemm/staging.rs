@@ -876,9 +876,9 @@ impl StagedRows<'_> {
                 body.emit(Line::scalar(Alu::AddU32, "%r_sg_kc", [vreg_op(base_k_reg), imm((base_k_off + e) as u64)]));
                 body.emit(Line::scalar(Alu::MinU32, "%r_sg_kc", [vreg_op("%r_sg_kc"), vreg_op("%r_sg_klast")]));
                 for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
-                    body.emit(Line::scalar(Alu::ShrU32, &lane, [vreg_op(word), imm(*shift as u64)]));
+                    body.emit(Line::scalar(Alu::ShrU32, lane, [vreg_op(word), imm(*shift as u64)]));
                     if plane.bits < 32 {
-                        body.emit(Line::scalar(Alu::AndB32, &lane, [vreg_op(&lane), imm(((1_u32 << plane.bits) - 1) as u64)]));
+                        body.emit(Line::scalar(Alu::AndB32, lane, [vreg_op(lane), imm(((1_u32 << plane.bits) - 1) as u64)]));
                     }
                 }
                 let made = read.hooked.element_held(body, lanes, element_row, read.accurate, held);

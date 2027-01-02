@@ -144,9 +144,9 @@ pub(super) fn emit_code_gather(
     if stage.codes.scales == CodeScales::Block32 {
         for (base_reg, align, pred) in [("%rd_cc_scales", k_align, "%p_cc_al_k"), ("%rd_cc_vscales", v_align, "%p_cc_al_v")] {
             if align > 1 {
-                body.emit(Line::scalar(Alu::CvtU32U64, "%r_cc_tmp", [vreg_op(&base_reg)]));
+                body.emit(Line::scalar(Alu::CvtU32U64, "%r_cc_tmp", [vreg_op(base_reg)]));
                 body.emit(Line::scalar(Alu::AndB32, "%r_cc_tmp", [vreg_op("%r_cc_tmp"), imm((align - 1) as u64)]));
-                body.emit(Line::scalar(Alu::SetpEqU32, &pred, [vreg_op("%r_cc_tmp"), imm(0)]));
+                body.emit(Line::scalar(Alu::SetpEqU32, pred, [vreg_op("%r_cc_tmp"), imm(0)]));
             }
         }
     }
@@ -172,13 +172,13 @@ pub(super) fn emit_code_gather(
         ("%rd_cc_vscales", stage.value_scales, stage.value_scale_bytes, v_row_bytes, v_align, "%p_cc_al_v", "V"),
     ] {
         if row_bytes == 1 {
-            body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_cc"), vreg_op(&base_reg)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_cc"), vreg_op(base_reg)]));
         } else if row_bytes.is_power_of_two() {
             body.emit(Line::scalar(Alu::ShlB64, "%rd_sf", [vreg_op("%rd_cc"), imm(row_bytes.trailing_zeros() as u64)]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_sf"), vreg_op(&base_reg)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_sf"), vreg_op(base_reg)]));
         } else {
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_sf", [vreg_op("%rd_cc"), imm(row_bytes as u64)]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_sf"), vreg_op(&base_reg)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_sf"), vreg_op(base_reg)]));
         }
         body.emit(Line::scalar(Alu::MadLoU32, "%r_cc_dst", [vreg_op("%r_cc"), imm(bytes as u64), vreg_op(base)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_cc_dst", [vreg_op("%r_cc_dst"), imm(at as u64)]));
@@ -422,7 +422,7 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
             for (i, dst) in [(2 * pair, "%f_cc0"), (2 * pair + 1, "%f_cc1")] {
                 body.emit(Line::scalar(Alu::ShlB32, "%r_cc_x", [vreg_op(&src), imm((24 - 8 * i) as u64)]));
                 body.emit(Line::scalar(Alu::ShrS32, "%r_cc_x", [vreg_op("%r_cc_x"), imm(24)]));
-                body.emit(Line::scalar(Alu::CvtF32S32, &dst, [vreg_op("%r_cc_x")]));
+                body.emit(Line::scalar(Alu::CvtF32S32, dst, [vreg_op("%r_cc_x")]));
             }
         }
         CodeKind::E4m3 | CodeKind::E5m2 if fp8_converts(spec.target_sm) => {

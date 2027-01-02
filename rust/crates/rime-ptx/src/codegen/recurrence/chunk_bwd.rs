@@ -916,7 +916,7 @@ pub(super) fn emit_stage_chunk_head_vec(
     } else {
         body.push(format!("mul.lo.u64 %rd_off, %rd_tmp, {};", u64::from(hv) * 4));
     }
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&src_reg), vreg_op("%rd_off")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(src_reg), vreg_op("%rd_off")]));
     if clamp_last {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
     } else {
@@ -5482,8 +5482,8 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     let copy_qk = |body: &mut Vec<String>, stage_reg: Option<&str>, advance: u64, (q_tag, k_tag): (&str, &str)| {
         head(body, hk, "%r_hk", width, eb, &["q", "k"]);
         if advance > 0 {
-            body.emit(Line::scalar(Alu::AddU64, "%rd_q_c", [vreg_op("%rd_q_c"), imm(advance as u64)]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_k_c", [vreg_op("%rd_k_c"), imm(advance as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_q_c", [vreg_op("%rd_q_c"), imm(advance)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_k_c", [vreg_op("%rd_k_c"), imm(advance)]));
         }
         for (src, dst, at, tag) in [("%rd_q_c", "%r_sa_addr", layout.q_off, q_tag),
                                     ("%rd_k_c", "%r_sb_addr", layout.k_off, k_tag)] {
@@ -5606,7 +5606,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     body.emit(Line::scalar(Alu::AddU64, "%rd_voff_tape", [vreg_op("%rd_voff_tape"), vreg_op("%rd_h_off")]));
     for (ptr, source) in [("%rd_hc_v", "p_h_chunks"), ("%rd_dhc_v", "p_dh_chunks")] {
         emit_load_global_ptr(&mut body, ptr, source);
-        body.emit(Line::scalar(Alu::AddU64, &ptr, [vreg_op(&ptr), vreg_op("%rd_voff_tape")]));
+        body.emit(Line::scalar(Alu::AddU64, ptr, [vreg_op(ptr), vreg_op("%rd_voff_tape")]));
     }
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,

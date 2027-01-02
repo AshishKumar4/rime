@@ -295,11 +295,11 @@ pub(crate) fn emit_scattered_row<'r>(
         return row;
     }
     let guard = ok.map_or_else(String::new, |ok| format!("@{ok} "));
-    body.emit(Line::scalar(Alu::MovU32, &stored, [vreg_op(&row)]));
+    body.emit(Line::scalar(Alu::MovU32, stored, [vreg_op(row)]));
     body.push(format!("{guard}mul.wide.u32 %rd_sct_at, {row}, 4;"));
     body.push(format!("{guard}add.u64 %rd_sct_at, %rd_sct, %rd_sct_at;"));
     body.push(format!("{guard}ld.global.u32 {stored}, [%rd_sct_at];"));
-    body.emit(Line::scalar(Alu::SetpLtU32, "%p_sct", [vreg_op(&stored), vreg_op("%r_M_out")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_sct", [vreg_op(stored), vreg_op("%r_M_out")]));
     if let Some(ok) = ok {
         body.push(format!("and.pred {ok}, {ok}, %p_sct;"));
     }

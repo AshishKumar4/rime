@@ -180,7 +180,7 @@ impl WalkBody<'_> {
                     "%p_pair"
                 };
                 body.push(format!("mov.f32 %f_v, {ZERO};"));
-                body.emit(Line::guarded(&pred, false, Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr { base: vreg_op("%r_x"), offset: (m * lanes * 4) as i64 } }));
+                body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr { base: vreg_op("%r_x"), offset: (m * lanes * 4) as i64 } }));
                 body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op("%f_v")]));
             }
             emit_lane_sum(body, "%f_gs", "%f_v", lanes);

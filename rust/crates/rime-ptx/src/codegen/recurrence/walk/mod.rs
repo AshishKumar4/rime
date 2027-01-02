@@ -1061,7 +1061,7 @@ fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str
             body.push(format!("@{pred} st.global{shape}.f32 [%rd_ptr{offset}], {list};"));
         } else {
             for reg in chunk {
-                body.emit(Line::scalar(Alu::MovF32, &reg, [vreg_op(ZERO)]));
+                body.emit(Line::scalar(Alu::MovF32, reg, [vreg_op(ZERO)]));
             }
             body.push(format!("@{pred} ld.global{shape}.f32 {list}, [%rd_ptr{offset}];"));
         }
