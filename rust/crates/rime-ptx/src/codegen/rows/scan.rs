@@ -23,7 +23,7 @@ use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
-    emit_warp_argmax_key_idx, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
+    emit_warp_argmax_key_idx, finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi,
     plan_row_kernel, row_target_min_cta_per_sm,
 };
 use crate::codegen::tma::BufferDType;
@@ -57,7 +57,7 @@ pub(crate) fn topk_radix_launch_config(plan: RowLaunchPlan, facts: NvidiaTargetF
 }
 
 fn emit_warp_inclusive_scan_u32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     src: &str,
     dst: &str,
     active_lanes: u32,
@@ -230,7 +230,6 @@ pub fn emit_top_k_mask_ptx_with_facts(
     );
 
     let mut body = Vec::with_capacity(280);
-    body.push("// Stage 4 high-occupancy streaming Top-K logit mask kernel".into());
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -534,7 +533,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_c", REG_CACHE));
     }
 
-    finalize_planned_row_kernel(
+    finalize_planned_row_kernel_turning(
         Emitter::TopKMask,
         facts,
         planned,
@@ -542,6 +541,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
         Some("smem_row".into()),
         reg_decls,
         body,
+        0,
     )
 }
 
@@ -581,7 +581,6 @@ fn emit_top_k_mask_radix_ptx(
     );
 
     let mut body = Vec::with_capacity(420);
-    body.push("// Stage 4 O(V) 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot tie cutoff".into());
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -645,7 +644,7 @@ fn emit_top_k_mask_radix_ptx(
     body.emit(Line::scalar(Alu::ShrU32, "%r_vquads", [vreg_op("%r_vcols"), imm(2)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_act_quads", [vreg_op("%r_vquads")]));
 
-    let emit_load4_f32 = |body: &mut Vec<String>, ptr: &str| {
+    let emit_load4_f32 = |body: &mut Vec<Line>, ptr: &str| {
         let dsts = ["%f_v0", "%f_v1", "%f_v2", "%f_v3"];
         if spec.io_dtype == ReductionIoDType::F32 {
             emit_v4_global_load_to_f32(body, &dsts, ptr, spec.io_dtype);
@@ -653,7 +652,7 @@ fn emit_top_k_mask_radix_ptx(
             emit_v2_global_load_to_f32(body, &dsts, ptr, spec.io_dtype);
         }
     };
-    let emit_store4_f32 = |body: &mut Vec<String>, ptr: &str| {
+    let emit_store4_f32 = |body: &mut Vec<Line>, ptr: &str| {
         let srcs = ["%f_v0", "%f_v1", "%f_v2", "%f_v3"];
         if spec.io_dtype == ReductionIoDType::F32 {
             emit_v4_global_store_from_f32(body, ptr, &srcs, spec.io_dtype);
@@ -662,18 +661,23 @@ fn emit_top_k_mask_radix_ptx(
         }
     };
 
-    let emit_save_cand = |body: &mut Vec<String>, skip_lbl: &str| {
-        body.extend([
-            format!("@!%p_smem_p2 bra {skip_lbl};"),
-            format!("setp.lt.u32 %p_done, %r_cidx, {slots_per_thread};"),
-            format!("@!%p_done atom.shared.add.u32 %r_tmp, [%r_smem_base + {}], 1;", state_off + 20),
-            format!("min.u32 %r_tmp, %r_cidx, {};", slots_per_thread - 1),
-            format!("mad.lo.u32 %r_soff, %r_tid, {slots_per_thread}, %r_tmp;"),
-            "shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into(),
-            format!("@%p_done st.shared.u32 [%r_saddr + {cand_off}], %r_key;"),
-            "@%p_done add.u32 %r_cidx, %r_cidx, 1;".into(),
-            format!("{skip_lbl}:"),
-        ]);
+    let emit_save_cand = |body: &mut Vec<Line>, skip_lbl: &str| {
+        body.emit(Line::guarded("%p_smem_p2", true, Typed::Bra { target: skip_lbl.into() }));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_done", [vreg_op("%r_cidx"), imm(slots_per_thread.into())]));
+        body.emit(Line::guarded("%p_done", true, Typed::AtomSharedAddU32 {
+            dst: "%r_tmp".into(), addr: ("%r_smem_base", state_off + 20).into(), src: imm(1),
+        }));
+        body.emit(Line::scalar(Alu::MinU32, "%r_tmp", [vreg_op("%r_cidx"), imm((slots_per_thread - 1).into())]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_soff", [vreg_op("%r_tid"), imm(slots_per_thread.into()), vreg_op("%r_tmp")]));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
+        body.emit(Line::guarded("%p_done", false, Typed::Store {
+            space: ins::Space::Shared, ty: PtxTy::U32, addr: ("%r_saddr", cand_off).into(), src: vec![vreg_op("%r_key")],
+        }));
+        body.emit(Line::guarded("%p_done", false, Typed::Scalar {
+            op: Alu::AddU32, dst: "%r_cidx".into(), srcs: vec![vreg_op("%r_cidx"), imm(1)],
+        }));
+        body.emit(Line::Label(skip_lbl.into()));
     };
 
     // Order-preserving u32 key of exact IEEE-754 `-inf` (`0xFF800000 -> 0x007FFFFF`).
@@ -714,20 +718,22 @@ fn emit_top_k_mask_radix_ptx(
             body.emit(Line::scalar(Alu::AndPred, "%p_done", [vreg_op("%p_smem_p2"), vreg_op("%p_hit")]));
             body.emit(Line::scalar(Alu::SelpU32, "%r_cand_n", [vreg_op("%r_cidx"), imm(0), vreg_op("%p_done")]));
             body.emit(Line::scalar(Alu::MovU32, "%r_j", [imm(0)]));
-            body.push(format!("L_SMEM_P2: setp.ge.u32 %p_done, %r_j, {slots_per_thread}; @%p_done bra L_SMEM_P2E;"));
+            body.emit(Line::Label("L_SMEM_P2".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_j"), imm(slots_per_thread.into())]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_SMEM_P2E".into() }));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_match", [vreg_op("%r_j"), vreg_op("%r_cand_n")]));
             body.emit(Line::guarded("%p_match", true, Typed::Bra { target: "L_SMEM_P2N".into() }));
-            body.push(format!("mad.lo.u32 %r_soff, %r_tid, {slots_per_thread}, %r_j;"));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_soff", [vreg_op("%r_tid"), imm(slots_per_thread.into()), vreg_op("%r_j")]));
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_key".into()], addr: ins::Addr { base: vreg_op("%r_saddr"), offset: (cand_off) as i64 } }));
             body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_key"), ins::Operand::Imm(ins::Imm::Hex(prefix_mask as u64))]));
             body.emit(Line::scalar(Alu::SetpEqU32, "%p_match", [vreg_op("%r_tmp"), vreg_op("%r_prefix")]));
             body.emit(Line::guarded("%p_match", true, Typed::Bra { target: "L_SMEM_P2N".into() }));
-            body.push(format!("and.b32 %r_bin, %r_key, 0x{bin_mask:x};"));
+            body.emit(Line::scalar(Alu::AndB32, "%r_bin", [vreg_op("%r_key"), ins::Operand::Imm(ins::Imm::Hex(bin_mask.into()))]));
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_bin"), imm(2)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_hist_base"), vreg_op("%r_soff")]));
-            body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], 1;".into());
+            body.emit(Line::instruction(Typed::AtomSharedAddU32 { dst: "%r_tmp".into(), addr: "%r_saddr".into(), src: imm(1) }));
             body.emit(Line::Label("L_SMEM_P2N".into()));
             body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_j"), imm(1)]));
             body.emit(Line::instruction(Typed::Bra { target: "L_SMEM_P2".into() }));
@@ -777,7 +783,7 @@ fn emit_top_k_mask_radix_ptx(
             body.emit(Line::scalar(Alu::SetpGeU32, "%p_kzero", [vreg_op("%r_c"), vreg_op("%r_act_quads")]));
             body.emit(Line::guarded("%p_kzero", false, Typed::Bra { target: format!("L_H4N_{p}") }));
         }
-        let emit_quad_skip_and_track = |body: &mut Vec<String>| {
+        let emit_quad_skip_and_track = |body: &mut Vec<Line>| {
             if p == 0 {
                 body.emit(Line::guarded("%p_kzero", false, Typed::Scalar { op: Alu::AddU32, dst: "%r_zcnt".into(), srcs: vec![vreg_op("%r_zcnt"), imm(4)] }));
             } else {
@@ -805,7 +811,9 @@ fn emit_top_k_mask_radix_ptx(
             body.emit(Line::scalar(Alu::MovB32, "%r_tmp", [vreg_op("%f_v0")]));
             body.emit(Line::scalar(Alu::XorB32, "%r_k4", [vreg_op("%r_tmp"), ins::Operand::Imm(ins::Imm::Hex(0xff800000))]));
             for v in ["%f_v1", "%f_v2", "%f_v3"] {
-                body.push(format!("mov.b32 %r_tmp, {v}; xor.b32 %r_kv, %r_tmp, 0xff800000; or.b32 %r_k4, %r_k4, %r_kv;"));
+                body.emit(Line::scalar(Alu::MovB32, "%r_tmp", [vreg_op(v)]));
+                body.emit(Line::scalar(Alu::XorB32, "%r_kv", [vreg_op("%r_tmp"), ins::Operand::Imm(ins::Imm::Hex(0xff800000))]));
+                body.emit(Line::scalar(Alu::OrB32, "%r_k4", [vreg_op("%r_k4"), vreg_op("%r_kv")]));
             }
             body.emit(Line::scalar(Alu::SetpEqU32, "%p_kzero", [vreg_op("%r_k4"), imm(0)]));
             emit_quad_skip_and_track(&mut body);
@@ -837,19 +845,19 @@ fn emit_top_k_mask_radix_ptx(
             }
             bin_index(&mut body, shift);
             if p > 0 {
-                body.push(format!("and.b32 %r_bin, %r_bin, 0x{bin_mask:x};"));
+                body.emit(Line::scalar(Alu::AndB32, "%r_bin", [vreg_op("%r_bin"), ins::Operand::Imm(ins::Imm::Hex(bin_mask.into()))]));
                 body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_bin"), imm(2)]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_hist_base"), vreg_op("%r_soff")]));
-                body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], 1;".into());
+                body.emit(Line::instruction(Typed::AtomSharedAddU32 { dst: "%r_tmp".into(), addr: "%r_saddr".into(), src: imm(1) }));
             } else {
                 body.emit(Line::scalar(Alu::SetpEqU32, "%p_hit", [vreg_op("%r_bin"), vreg_op("%r_seg_hi")]));
                 body.emit(Line::guarded("%p_hit", false, Typed::Bra { target: format!("L_H4C_{q}") }));
                 body.emit(Line::scalar(Alu::SetpEqU32, "%p_hit", [vreg_op("%r_cnt"), imm(0)]));
                 body.emit(Line::guarded("%p_hit", false, Typed::Bra { target: format!("L_H4S_{q}") }));
-                body.push(format!("and.b32 %r_soff, %r_seg_hi, 0x{bin_mask:x};"));
+                body.emit(Line::scalar(Alu::AndB32, "%r_soff", [vreg_op("%r_seg_hi"), ins::Operand::Imm(ins::Imm::Hex(bin_mask.into()))]));
                 body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_hist_base"), vreg_op("%r_soff")]));
-                body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], %r_cnt;".into());
+                body.emit(Line::instruction(Typed::AtomSharedAddU32 { dst: "%r_tmp".into(), addr: "%r_saddr".into(), src: vreg_op("%r_cnt") }));
                 body.emit(Line::Label(format!("L_H4S_{q}")));
                 body.emit(Line::scalar(Alu::MovU32, "%r_seg_hi", [vreg_op("%r_bin")]));
                 body.emit(Line::scalar(Alu::MovU32, "%r_cnt", [imm(0)]));
@@ -865,10 +873,10 @@ fn emit_top_k_mask_radix_ptx(
         if p == 0 {
             body.emit(Line::scalar(Alu::SetpEqU32, "%p_hit", [vreg_op("%r_cnt"), imm(0)]));
             body.emit(Line::guarded("%p_hit", false, Typed::Bra { target: "L_H4F_0".into() }));
-            body.push(format!("and.b32 %r_soff, %r_seg_hi, 0x{bin_mask:x};"));
+            body.emit(Line::scalar(Alu::AndB32, "%r_soff", [vreg_op("%r_seg_hi"), ins::Operand::Imm(ins::Imm::Hex(bin_mask.into()))]));
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_hist_base"), vreg_op("%r_soff")]));
-            body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], %r_cnt;".into());
+            body.emit(Line::instruction(Typed::AtomSharedAddU32 { dst: "%r_tmp".into(), addr: "%r_saddr".into(), src: vreg_op("%r_cnt") }));
             body.emit(Line::Label("L_H4F_0".into()));
         }
 
@@ -924,11 +932,11 @@ fn emit_top_k_mask_radix_ptx(
         }
         bin_index(&mut body, shift);
         if p > 0 {
-            body.push(format!("and.b32 %r_bin, %r_bin, 0x{bin_mask:x};"));
+            body.emit(Line::scalar(Alu::AndB32, "%r_bin", [vreg_op("%r_bin"), ins::Operand::Imm(ins::Imm::Hex(bin_mask.into()))]));
         }
         body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_bin"), imm(2)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_hist_base"), vreg_op("%r_soff")]));
-        body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], 1;".into());
+        body.emit(Line::instruction(Typed::AtomSharedAddU32 { dst: "%r_tmp".into(), addr: "%r_saddr".into(), src: imm(1) }));
         body.emit(Line::Label(format!("L_HN{p}")));
         body.emit(Line::scalar(Alu::SubU32, "%r_tmp", [vreg_op("%r_i"), vreg_op("%r_j")]));
         body.emit(Line::scalar(Alu::SetpLeU32, "%p_done", [vreg_op("%r_tmp"), imm(threads as u64)]));
@@ -944,7 +952,9 @@ fn emit_top_k_mask_radix_ptx(
         }
         body.emit(Line::scalar(Alu::SetpNeU32, "%p_kzero", [vreg_op("%r_zcnt"), imm(0)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_kzero", [vreg_op("%p_kzero"), vreg_op("%p_lane0")]));
-        body.push(format!("@%p_kzero atom.shared.add.u32 %r_tmp, [%r_hist_base + {skip_bin_off}], %r_zcnt;"));
+        body.emit(Line::guarded("%p_kzero", false, Typed::AtomSharedAddU32 {
+            dst: "%r_tmp".into(), addr: ("%r_hist_base", skip_bin_off).into(), src: vreg_op("%r_zcnt"),
+        }));
         if p == 0 {
             for delta in [16u32, 8, 4, 2, 1] {
                 body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op("%r_max_q")]));
@@ -1155,7 +1165,7 @@ fn emit_top_k_mask_radix_ptx(
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_kzero", [vreg_op("%r_k4"), imm(0)]));
         body.emit(Line::guarded("%p_kzero", false, Typed::Bra { target: "L_P4V_SCAN".into() }));
     }
-    let emit_classify = |body: &mut Vec<String>, val_reg: &str, q: u32| {
+    let emit_classify = |body: &mut Vec<Line>, val_reg: &str, q: u32| {
         emit_f32_order_key_u32(body, "%r_key", val_reg);
         body.emit(Line::scalar(Alu::SetpGtU32, "%p_above", [vreg_op("%r_key"), vreg_op("%r_prefix")]));
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_tie", [vreg_op("%r_key"), vreg_op("%r_prefix")]));
@@ -1249,7 +1259,9 @@ fn emit_top_k_mask_radix_ptx(
         body.emit(Line::scalar(Alu::AndPred, "%p_twin", [vreg_op("%p_tie"), vreg_op("%p_tok")]));
         body.emit(Line::scalar(Alu::OrPred, "%p_sel", [vreg_op("%p_above"), vreg_op("%p_twin")]));
         if spec.mask_output {
-            body.push(format!("@%p_sel or.b32 %r_mbyte, %r_mbyte, 0x{:08x};", 1u32 << (q * 8)));
+            body.emit(Line::guarded("%p_sel", false, Typed::Scalar {
+                op: Alu::OrB32, dst: "%r_mbyte".into(), srcs: vec![vreg_op("%r_mbyte"), ins::Operand::Imm(ins::Imm::Hex(1 << (q * 8)))],
+            }));
         } else {
             body.emit(Line::scalar(Alu::SelpF32, &format!("%f_v{q}"), [vreg_op(&format!("%f_v{q}")), ins::Operand::Imm(ins::Imm::F32(0xff800000)), vreg_op("%p_sel")]));
         }
@@ -1340,7 +1352,7 @@ fn emit_top_k_mask_radix_ptx(
         PtxRegDecl::named(PtxType::F32, &["%f_v", "%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_ok_c"]),
     ];
 
-    finalize_planned_row_kernel(
+    finalize_planned_row_kernel_turning(
         Emitter::TopKMask,
         facts,
         planned,
@@ -1348,6 +1360,7 @@ fn emit_top_k_mask_radix_ptx(
         Some("smem_row".into()),
         reg_decls,
         body,
+        0,
     )
 }
 
@@ -1465,100 +1478,70 @@ pub const fn validate_scan_mode(
 struct ScanPtx {
     reg_ty: PtxType,
     pfx: &'static str,
-    mov: &'static str,
-    selp: &'static str,
-    ld: &'static str,
-    ldv2: &'static str,
-    ldv4: &'static str,
-    st: &'static str,
-    stv2: &'static str,
-    stv4: &'static str,
-    lds: &'static str,
-    sts: &'static str,
+    mov: Alu,
+    selp: Alu,
+    identity: ins::Imm,
+    fold: ScanFold,
+}
+
+#[derive(Clone, Copy)]
+enum ScanFold {
+    Binary(Alu),
+    LogSumExp,
+    Affine,
 }
 
 impl ScanPtx {
-    const fn of(dtype: ScanDType) -> Self {
-        if dtype.is_int() {
-            Self {
-                reg_ty: PtxType::B32,
-                pfx: "%v",
-                mov: "mov.b32",
-                selp: "selp.b32",
-                ld: "ld.global.b32",
-                ldv2: "ld.global.v2.b32",
-                ldv4: "ld.global.v4.b32",
-                st: "st.global.b32",
-                stv2: "st.global.v2.b32",
-                stv4: "st.global.v4.b32",
-                lds: "ld.shared.b32",
-                sts: "st.shared.b32",
-            }
+    fn of(op: PrefixScanOp, mode: ScanMode) -> Result<Self, RowSpecError> {
+        use ScanDType::{F32, S32, U32};
+        use ScanExtOp::{Max, Min, Spec};
+        use ScanFold::Binary;
+        use ins::Imm::{Dec, Hex};
+        let float = |f: f32| ins::Imm::F32(f.to_bits());
+        let (identity, fold) = match (mode.dtype, mode.ext, op) {
+            (F32, Spec, PrefixScanOp::Add) => (float(0.0), Binary(Alu::AddF32)),
+            (F32, Spec, PrefixScanOp::Mul) => (float(1.0), Binary(Alu::MulF32)),
+            (F32, Spec, PrefixScanOp::LogSumExp) => (float(f32::NEG_INFINITY), ScanFold::LogSumExp),
+            (F32, Spec, PrefixScanOp::Affine) => (float(0.0), ScanFold::Affine),
+            (F32, Max, _) => (float(f32::NEG_INFINITY), Binary(Alu::MaxNanF32)),
+            (F32, Min, _) => (float(f32::INFINITY), Binary(Alu::MinNanF32)),
+            (S32 | U32, Spec, PrefixScanOp::Add) => (Dec(0), Binary(Alu::AddU32)),
+            (S32 | U32, Spec, PrefixScanOp::Mul) => (Dec(1), Binary(Alu::MulLoU32)),
+            (S32, Max, _) => (Hex(0x80000000), Binary(Alu::MaxS32)),
+            (S32, Min, _) => (Hex(0x7fffffff), Binary(Alu::MinS32)),
+            (U32, Max, _) => (Dec(0), Binary(Alu::MaxU32)),
+            (U32, Min, _) => (Hex(0xffffffff), Binary(Alu::MinU32)),
+            _ => return Err(RowSpecError::InvalidChainConfig),
+        };
+        let (reg_ty, pfx, mov, selp) = if mode.dtype.is_int() {
+            (PtxTy::B32, "%v", Alu::MovB32, Alu::SelpB32)
         } else {
-            Self {
-                reg_ty: PtxType::F32,
-                pfx: "%f",
-                mov: "mov.f32",
-                selp: "selp.f32",
-                ld: "ld.global.f32",
-                ldv2: "ld.global.v2.f32",
-                ldv4: "ld.global.v4.f32",
-                st: "st.global.f32",
-                stv2: "st.global.v2.f32",
-                stv4: "st.global.v4.f32",
-                lds: "ld.shared.f32",
-                sts: "st.shared.f32",
-            }
+            (PtxTy::F32, "%f", Alu::MovF32, Alu::SelpF32)
+        };
+        Ok(Self { reg_ty, pfx, mov, selp, identity, fold })
+    }
+
+    fn load(self, space: ins::Space, addr: impl Into<ins::Addr>, dst: impl IntoIterator<Item = String>) -> Typed {
+        Typed::Load { space, ty: self.reg_ty, addr: addr.into(), dst: dst.into_iter().map(Into::into).collect() }
+    }
+
+    fn store(self, space: ins::Space, addr: impl Into<ins::Addr>, src: impl IntoIterator<Item = String>) -> Typed {
+        Typed::Store {
+            space, ty: self.reg_ty, addr: addr.into(),
+            src: src.into_iter().map(|r| ins::Operand::Reg(r.into())).collect(),
         }
     }
 }
 
 fn emit_scan_combine(
-    body: &mut Vec<String>,
-    op: PrefixScanOp,
-    mode: ScanMode,
-    lhs: (&str, &str),
-    rhs: (&str, &str),
-    dst: (&str, &str),
+    body: &mut Vec<Line>, mode: ScanFold,
+    (lhs_a, lhs_b): (&str, &str), (rhs_a, rhs_b): (&str, &str), (dst_a, dst_b): (&str, &str),
 ) {
-    let (lhs_a, lhs_b) = lhs;
-    let (rhs_a, rhs_b) = rhs;
-    let (dst_a, dst_b) = dst;
-    match (mode.dtype, mode.ext, op) {
-        (ScanDType::F32, ScanExtOp::Max, _) => {
-            body.push(format!("max.NaN.f32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::F32, ScanExtOp::Min, _) => {
-            body.push(format!("min.NaN.f32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Add) => {
-            body.push(format!("add.u32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Mul) => {
-            body.push(format!("mul.lo.u32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::S32, ScanExtOp::Max, _) => {
-            body.push(format!("max.s32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::S32, ScanExtOp::Min, _) => {
-            body.push(format!("min.s32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::U32, ScanExtOp::Max, _) => {
-            body.push(format!("max.u32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::U32, ScanExtOp::Min, _) => {
-            body.push(format!("min.u32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Add) => {
-            body.push(format!("add.f32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Mul) => {
-            body.push(format!("mul.f32 {dst_b}, {lhs_b}, {rhs_b};"));
-        }
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::LogSumExp) => {
-            // `max(x, y) + ln(1 + exp(-|x - y|))` (safe when either operand is `-inf`).
-            body.push(format!("max.f32 %f_mx, {lhs_b}, {rhs_b};"));
-            body.push(format!("min.f32 %f_mn, {lhs_b}, {rhs_b};"));
+    match mode {
+        ScanFold::Binary(op) => body.emit(Line::scalar(op, dst_b, [vreg_op(lhs_b), vreg_op(rhs_b)])),
+        ScanFold::LogSumExp => {
+            body.emit(Line::scalar(Alu::MaxF32, "%f_mx", [vreg_op(lhs_b), vreg_op(rhs_b)]));
+            body.emit(Line::scalar(Alu::MinF32, "%f_mn", [vreg_op(lhs_b), vreg_op(rhs_b)]));
             body.emit(Line::scalar(Alu::SetpEqF32, "%p_ninf", [vreg_op("%f_mn"), ins::Operand::Imm(ins::Imm::F32(0xff800000))]));
             body.emit(Line::scalar(Alu::SubF32, "%f_df", [vreg_op("%f_mn"), vreg_op("%f_mx")]));
             body.emit(Line::scalar(Alu::MulF32, "%f_df", [vreg_op("%f_df"), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
@@ -1569,13 +1552,12 @@ fn emit_scan_combine(
             body.emit(Line::scalar(Alu::AddF32, "%f_df", [vreg_op("%f_mx"), vreg_op("%f_df")]));
             body.emit(Line::scalar(Alu::SelpF32, dst_b, [vreg_op("%f_mx"), vreg_op("%f_df"), vreg_op("%p_ninf")]));
         }
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Affine) => {
+        ScanFold::Affine => {
             // `(lhs_a, lhs_b) ∘ (rhs_a, rhs_b) = (lhs_a * rhs_a, rhs_a * lhs_b + rhs_b)`
-            body.push(format!("fma.rn.f32 %f_nb, {rhs_a}, {lhs_b}, {rhs_b};"));
-            body.push(format!("mul.f32 {dst_a}, {lhs_a}, {rhs_a};"));
+            body.emit(Line::scalar(Alu::FmaF32, "%f_nb", [vreg_op(rhs_a), vreg_op(lhs_b), vreg_op(rhs_b)]));
+            body.emit(Line::scalar(Alu::MulF32, dst_a, [vreg_op(lhs_a), vreg_op(rhs_a)]));
             body.emit(Line::scalar(Alu::MovF32, dst_b, [vreg_op("%f_nb")]));
         }
-        _ => unreachable!("validated by validate_scan_mode"),
     }
 }
 
@@ -1828,23 +1810,7 @@ pub fn plan_channel_scan_with_mode(
     plan_chunked_prefix_scan_inner(spec, mode, facts, Some(terms)).map(|(_, planned)| planned)
 }
 
-fn scan_identity(op: PrefixScanOp, mode: ScanMode) -> (&'static str, &'static str) {
-    let value = match (mode.dtype, mode.ext, op) {
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Add | PrefixScanOp::Affine) => "0f00000000",
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Mul) => "0f3f800000",
-        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::LogSumExp) => "0fff800000",
-        (ScanDType::F32, ScanExtOp::Max, _) => "0fff800000",
-        (ScanDType::F32, ScanExtOp::Min, _) => "0f7f800000",
-        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Add) => "0",
-        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Mul) => "1",
-        (ScanDType::S32, ScanExtOp::Max, _) => "0x80000000",
-        (ScanDType::S32, ScanExtOp::Min, _) => "0x7fffffff",
-        (ScanDType::U32, ScanExtOp::Max, _) => "0",
-        (ScanDType::U32, ScanExtOp::Min, _) => "0xffffffff",
-        _ => unreachable!("validated by validate_scan_mode"),
-    };
-    ("0f3f800000", value)
-}
+
 
 /// Scan the middle axis directly. A warp reads adjacent channels from
 /// each token, with several token loads in flight before it advances
@@ -1856,49 +1822,26 @@ pub fn emit_channel_prefix_scan(
     emit_channel_scan_with_terms(spec, facts, ScanTerms::default())
 }
 
-fn channel_reg_operand(prefix: &str, base: u32, lanes: u32) -> String {
-    match lanes {
-        4 => format!(
-            "{{{}{}, {}{}, {}{}, {}{}}}",
-            prefix,
-            base,
-            prefix,
-            base + 1,
-            prefix,
-            base + 2,
-            prefix,
-            base + 3,
-        ),
-        2 => format!("{{{}{}, {}{}}}", prefix, base, prefix, base + 1),
-        1 => format!("{prefix}{base}"),
-        other => unreachable!("unsupported channel scan vector width {other}"),
-    }
+fn channel_registers(prefix: &str, base: u32, lanes: u32) -> Vec<String> {
+    (base..base + lanes).map(|i| format!("{prefix}{i}")).collect()
 }
 
 /// Emits the `(row, tile, token)` scan loops for one planned channel vector width (`lanes` in
 /// `{4, 2, 1}` corresponding to `v4`, `v2`, or scalar 32-bit transfers).
 #[allow(clippy::too_many_arguments)]
 fn emit_channel_scan_rows(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: ChunkedPrefixScanSpec,
-    mode: ScanMode,
+    ptx: ScanPtx,
     terms: ScanTerms,
     fields: &[&str],
-    id_a: &str,
-    id_b: &str,
+
     tile: u32,
     lanes: u32,
     loads: u32,
 ) {
-    let ptx = ScanPtx::of(mode.dtype);
     let p = ptx.pfx;
-    let (ld, st) = match lanes {
-        4 => (ptx.ldv4, ptx.stv4),
-        2 => (ptx.ldv2, ptx.stv2),
-        1 => (ptx.ld, ptx.st),
-        other => unreachable!("unsupported channel scan vector width {other}"),
-    };
-    let advance = if spec.reverse { "sub" } else { "add" };
+    let advance = if spec.reverse { Alu::SubU64 } else { Alu::AddU64 };
     body.emit(Line::scalar(Alu::ShlB64, "%rd_c", [vreg_op("%rd_c_idx"), imm(2)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::Z))]));
     body.emit(Line::Label("L_ROW".into()));
@@ -1921,12 +1864,12 @@ fn emit_channel_scan_rows(
     for field in fields {
         if spec.has_carry_in {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_carry_{field}")), vreg_op("%rd_slot")]));
-            let dst = channel_reg_operand(&format!("{p}_carry_{field}"), 0, lanes);
-            body.push(format!("{ld} {dst}, [%rd_ptr];"));
+            let dst = channel_registers(&format!("{p}_carry_{field}"), 0, lanes);
+            body.emit(Line::instruction(ptx.load(ins::Space::Global, "%rd_ptr", dst)));
         } else {
-            let id = if *field == "a" { id_a } else { id_b };
+            let id = if *field == "a" { ins::Imm::F32(1.0f32.to_bits()) } else { ptx.identity };
             for lane in 0..lanes {
-                body.push(format!("{} {p}_carry_{field}{lane}, {id};", ptx.mov));
+                body.emit(Line::scalar(ptx.mov, &format!("{p}_carry_{field}{lane}"), [ins::Operand::Imm(id)]));
             }
         }
     }
@@ -1946,19 +1889,19 @@ fn emit_channel_scan_rows(
         body.emit(Line::scalar(Alu::SetpGtU32, &format!("%p_in{i}"), [vreg_op("%r_count"), imm(i as u64)]));
         for field in fields {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_{field}")), vreg_op("%rd_pos")]));
-            let dst = channel_reg_operand(&format!("{p}_{field}"), i * lanes, lanes);
-            body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
+            let dst = channel_registers(&format!("{p}_{field}"), i * lanes, lanes);
+            body.emit(Line::guarded(&format!("%p_in{i}"), false, ptx.load(ins::Space::Global, "%rd_ptr", dst)));
         }
         if terms.addend {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_addend"), vreg_op("%rd_pos")]));
-            let dst = channel_reg_operand("%f_add", i * lanes, lanes);
-            body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
+            let dst = channel_registers("%f_add", i * lanes, lanes);
+            body.emit(Line::guarded(&format!("%p_in{i}"), false, ptx.load(ins::Space::Global, "%rd_ptr", dst)));
         }
         if terms.masked {
             body.emit(Line::guarded(&format!("%p_in{i}"), false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![format!("%f_mask{i}").into()], addr: ins::Addr::from("%rd_zero") }));
-            body.push(format!("{advance}.u64 %rd_zero, %rd_zero, 4;"));
+            body.emit(Line::scalar(advance, "%rd_zero", [vreg_op("%rd_zero"), imm(4)]));
         }
-        body.push(format!("{advance}.u64 %rd_pos, %rd_pos, %rd_step;"));
+        body.emit(Line::scalar(advance, "%rd_pos", [vreg_op("%rd_pos"), vreg_op("%rd_step")]));
     }
     for i in 0..loads {
         body.emit(Line::guarded(&format!("%p_in{i}"), true, Typed::Bra { target: "L_TOTAL".into() }));
@@ -1977,18 +1920,18 @@ fn emit_channel_scan_rows(
                 body.emit(Line::guarded("%p_zero", false, Typed::Scalar { op: Alu::MovF32, dst: format!("%f_b{idx}").into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
             }
         }
-        let store = |body: &mut Vec<String>| {
+        let store = |body: &mut Vec<Line>| {
             for field in fields {
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_out_{field}")), vreg_op("%rd_out_pos")]));
                 if terms.masked && spec.reverse && *field == "b" {
                     for lane in 0..lanes {
                         body.emit(Line::scalar(Alu::SelpF32, &format!("%f_proj{lane}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(&format!("%f_carry_b{lane}")), vreg_op("%p_zero")]));
                     }
-                    let src = channel_reg_operand("%f_proj", 0, lanes);
-                    body.push(format!("{st} [%rd_ptr], {src};"));
+                    let src = channel_registers("%f_proj", 0, lanes);
+                    body.emit(Line::instruction(ptx.store(ins::Space::Global, "%rd_ptr", src)));
                 } else {
-                    let src = channel_reg_operand(&format!("{p}_carry_{field}"), 0, lanes);
-                    body.push(format!("{st} [%rd_ptr], {src};"));
+                    let src = channel_registers(&format!("{p}_carry_{field}"), 0, lanes);
+                    body.emit(Line::instruction(ptx.store(ins::Space::Global, "%rd_ptr", src)));
                 }
             }
         };
@@ -1999,12 +1942,12 @@ fn emit_channel_scan_rows(
             let idx = i * lanes + lane;
             let (ca, cb) = (format!("{p}_carry_a{lane}"), format!("{p}_carry_b{lane}"));
             let (ra, rb) = (format!("{p}_a{idx}"), format!("{p}_b{idx}"));
-            emit_scan_combine(body, spec.op, mode, (&ca, &cb), (&ra, &rb), (&ca, &cb));
+            emit_scan_combine(body, ptx.fold, (&ca, &cb), (&ra, &rb), (&ca, &cb));
         }
         if !spec.exclusive {
             store(body);
         }
-        body.push(format!("{advance}.u64 %rd_out_pos, %rd_out_pos, %rd_step;"));
+        body.emit(Line::scalar(advance, "%rd_out_pos", [vreg_op("%rd_out_pos"), vreg_op("%rd_step")]));
     }
     body.emit(Line::scalar(Alu::SubU32, "%r_count", [vreg_op("%r_count"), imm(loads as u64)]));
     body.emit(Line::scalar(Alu::SetpNeU32, "%p_done", [vreg_op("%r_count"), imm(0)]));
@@ -2013,8 +1956,8 @@ fn emit_channel_scan_rows(
     if spec.emit_chunk_totals {
         for field in fields {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_tot_{field}")), vreg_op("%rd_slot")]));
-            let src = channel_reg_operand(&format!("{p}_carry_{field}"), 0, lanes);
-            body.push(format!("{st} [%rd_ptr], {src};"));
+            let src = channel_registers(&format!("{p}_carry_{field}"), 0, lanes);
+            body.emit(Line::instruction(ptx.store(ins::Space::Global, "%rd_ptr", src)));
         }
     }
     body.emit(Line::scalar(Alu::SubU32, "%r_rem", [vreg_op("%r_ntiles"), vreg_op("%r_tile")]));
@@ -2033,12 +1976,12 @@ fn emit_channel_scan_rows(
 /// for one planned vector width `lanes` in `{1, 2, 4}`, invoking `emit_body(body, lanes)` with
 /// `%rd_c_idx = lane * lanes < channels`.
 fn emit_channel_grid_walk(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     threads: u32,
     lanes: u32,
     cx_src: &str,
     gx_src: &str,
-    mut emit_body: impl FnMut(&mut Vec<String>, u32),
+    mut emit_body: impl FnMut(&mut Vec<Line>, u32),
 ) {
     let shift = lanes.trailing_zeros();
     body.emit(Line::scalar(Alu::MovU32, "%r_gx", [vreg_op(gx_src)]));
@@ -2087,7 +2030,7 @@ pub fn emit_channel_scan_with_mode(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (plan, planned) = plan_chunked_prefix_scan_inner(spec, mode, facts, Some(terms))?;
-    let ptx = ScanPtx::of(mode.dtype);
+    let ptx = ScanPtx::of(spec.op, mode)?;
     let p = ptx.pfx;
     let threads = plan.threads_per_block;
     let lanes = plan.vec_elems;
@@ -2095,7 +2038,6 @@ pub fn emit_channel_scan_with_mode(
     let affine = spec.op == PrefixScanOp::Affine;
     let fields = if affine { &["a", "b"][..] } else { &["b"][..] };
     let loads: u32 = if affine { 2 } else { 4 };
-    let (id_a, id_b) = scan_identity(spec.op, mode);
     let mut body = Vec::new();
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
@@ -2127,7 +2069,7 @@ pub fn emit_channel_scan_with_mode(
     body.emit(Line::scalar(Alu::DivU32, "%r_ntiles", [vreg_op("%r_ntiles"), imm(tile as u64)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_ntiles", [vreg_op("%r_ntiles"), imm(1)]));
     emit_channel_grid_walk(&mut body, threads, lanes, "%ctaid.x", "%nctaid.x", |body, lanes| {
-        emit_channel_scan_rows(body, spec, mode, terms, fields, id_a, id_b, tile, lanes, loads);
+        emit_channel_scan_rows(body, spec, ptx, terms, fields, tile, lanes, loads);
     });
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -2181,7 +2123,7 @@ pub fn emit_channel_scan_with_mode(
         String::new()
     };
     let symbol = scan_symbol(spec, mode, tile, &format!("_channels_v{lanes}{extra}"));
-    finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
+    finalize_planned_row_kernel_turning(Emitter::PrefixScan, facts, planned, symbol, None, regs, body, 0)
 }
 
 fn scan_symbol(spec: ChunkedPrefixScanSpec, mode: ScanMode, tile: u32, layout: &str) -> String {
@@ -2220,7 +2162,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (plan, planned) = plan_chunked_prefix_scan_inner(spec, mode, facts, None)?;
-    let ptx = ScanPtx::of(mode.dtype);
+    let ptx = ScanPtx::of(spec.op, mode)?;
     let p = ptx.pfx;
     let threads = plan.threads_per_block;
     let warps = plan.warps_per_block;
@@ -2229,11 +2171,10 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     let wa_off = plan.reduce_scratch_bytes;
     let wb_off = wa_off + warps * 4;
 
-    let (id_a, id_b) = scan_identity(spec.op, mode);
+    let (id_a, id_b) = (ins::Imm::F32(1.0f32.to_bits()), ptx.identity);
     let kernel_name = scan_symbol(spec, mode, tile_elems, "");
 
     let mut body = Vec::with_capacity(320);
-    body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -2318,7 +2259,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     }
     let order = if spec.reverse { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
     let b_bank = format!("{p}_b");
-    let inputs: Vec<(&str, &str, &str)> = if is_affine {
+    let inputs: Vec<(&str, &str, ins::Imm)> = if is_affine {
         vec![("%rd_a_row", "%f_a", id_a), ("%rd_b_row", b_bank.as_str(), id_b)]
     } else {
         vec![("%rd_b_row", b_bank.as_str(), id_b)]
@@ -2327,18 +2268,18 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         let tag = format!("L_LD{}", &bank[3..]);
         body.emit(Line::guarded("%p_in3", true, Typed::Bra { target: format!("{tag}_s") }));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(&format!("%r_pidx{}", order[0])), imm(4)]));
-        body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(row), vreg_op("%rd_off")]));
         emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", &format!("{tag}_s"));
-        let lanes = order.map(|j| format!("{bank}{j}")).join(", ");
-        body.push(format!("{} {{{lanes}}}, [%rd_ptr];", ptx.ldv4));
+        let lanes = order.map(|j| format!("{bank}{j}"));
+        body.emit(Line::instruction(ptx.load(ins::Space::Global, "%rd_ptr", lanes)));
         body.emit(Line::instruction(Typed::Bra { target: format!("{tag}_done") }));
         body.emit(Line::Label(format!("{tag}_s")));
         for j in 0..4u32 {
-            body.push(format!("{} {bank}{j}, {id};", ptx.mov));
+            body.emit(Line::scalar(ptx.mov, &format!("{bank}{j}"), [ins::Operand::Imm(id)]));
             body.emit(Line::guarded(&format!("%p_in{j}"), true, Typed::Bra { target: format!("{tag}_e{j}") }));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(&format!("%r_pidx{j}")), imm(4)]));
-            body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
-            body.push(format!("{} {bank}{j}, [%rd_ptr];", ptx.ld));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(row), vreg_op("%rd_off")]));
+            body.emit(Line::instruction(ptx.load(ins::Space::Global, "%rd_ptr", [format!("{bank}{j}")])));
             body.emit(Line::Label(format!("{tag}_e{j}")));
         }
         body.emit(Line::Label(format!("{tag}_done")));
@@ -2348,13 +2289,11 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     if is_affine {
         body.emit(Line::scalar(Alu::MovF32, "%f_pa0", [vreg_op("%f_a0")]));
     }
-    body.push(format!("{} {p}_pb0, {p}_b0;", ptx.mov));
+    body.emit(Line::scalar(ptx.mov, &format!("{p}_pb0"), [vreg_op(&format!("{p}_b0"))]));
     for j in 1..4u32 {
         let p_idx = j - 1;
         emit_scan_combine(
-            &mut body,
-            spec.op,
-            mode,
+            &mut body, ptx.fold,
             (&format!("%f_pa{p_idx}"), &format!("{p}_pb{p_idx}")),
             (&format!("%f_a{j}"), &format!("{p}_b{j}")),
             (&format!("%f_pa{j}"), &format!("{p}_pb{j}")),
@@ -2365,21 +2304,19 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     if is_affine {
         body.emit(Line::scalar(Alu::MovF32, "%f_wa", [vreg_op("%f_pa3")]));
     }
-    body.push(format!("{} {p}_wb, {p}_pb3;", ptx.mov));
+    body.emit(Line::scalar(ptx.mov, &format!("{p}_wb"), [vreg_op(&format!("{p}_pb3"))]));
     for delta in [1u32, 2, 4, 8, 16] {
         if is_affine {
             body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op("%f_wa")]));
             body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Up, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(delta as u64), limit: imm(0), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
             body.emit(Line::scalar(Alu::MovB32, "%f_sa", [vreg_op("%b_shfl_out")]));
         }
-        body.push(format!("mov.b32 %b_shfl_in, {p}_wb;"));
+        body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(&format!("{p}_wb"))]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Up, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(delta as u64), limit: imm(0), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-        body.push(format!("mov.b32 {p}_sb, %b_shfl_out;"));
+        body.emit(Line::scalar(Alu::MovB32, &format!("{p}_sb"), [vreg_op("%b_shfl_out")]));
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_up", [vreg_op("%r_lane"), imm(delta as u64)]));
         emit_scan_combine(
-            &mut body,
-            spec.op,
-            mode,
+            &mut body, ptx.fold,
             ("%f_sa", &format!("{p}_sb")),
             ("%f_wa", &format!("{p}_wb")),
             ("%f_ta", &format!("{p}_tb")),
@@ -2387,7 +2324,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         if is_affine {
             body.emit(Line::scalar(Alu::SelpF32, "%f_wa", [vreg_op("%f_ta"), vreg_op("%f_wa"), vreg_op("%p_up")]));
         }
-        body.push(format!("{} {p}_wb, {p}_tb, {p}_wb, %p_up;", ptx.selp));
+        body.emit(Line::scalar(ptx.selp, &format!("{p}_wb"), [vreg_op(&format!("{p}_tb")), vreg_op(&format!("{p}_wb")), vreg_op("%p_up")]));
     }
 
     // Exclusive prefix from preceding lanes in the same warp (`lane == 0` gets identity).
@@ -2396,14 +2333,14 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Up, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(1), limit: imm(0), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::scalar(Alu::MovB32, "%f_la", [vreg_op("%b_shfl_out")]));
     }
-    body.push(format!("mov.b32 %b_shfl_in, {p}_wb;"));
+    body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(&format!("{p}_wb"))]));
     body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Up, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(1), limit: imm(0), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-    body.push(format!("mov.b32 {p}_lb, %b_shfl_out;"));
+    body.emit(Line::scalar(Alu::MovB32, &format!("{p}_lb"), [vreg_op("%b_shfl_out")]));
     body.emit(Line::scalar(Alu::SetpGtU32, "%p_up", [vreg_op("%r_lane"), imm(0)]));
     if is_affine {
-        body.push(format!("selp.f32 %f_la, %f_la, {id_a}, %p_up;"));
+        body.emit(Line::scalar(Alu::SelpF32, "%f_la", [vreg_op("%f_la"), ins::Operand::Imm(id_a), vreg_op("%p_up")]));
     }
-    body.push(format!("{} {p}_lb, {p}_lb, {id_b}, %p_up;", ptx.selp));
+    body.emit(Line::scalar(ptx.selp, &format!("{p}_lb"), [vreg_op(&format!("{p}_lb")), ins::Operand::Imm(id_b), vreg_op("%p_up")]));
 
     // 4. Cross-warp SMEM prefix scan (`lane == 31` publishes warp total -> thread 0 scans `warps`).
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_l31", [vreg_op("%r_lane"), imm(31)]));
@@ -2414,50 +2351,46 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_wa")], addr: ins::Addr::from("%r_saddr") }));
     }
     body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_wb_base"), vreg_op("%r_soff")]));
-    body.push(format!("{} [%r_saddr], {p}_wb;", ptx.sts));
+    body.emit(Line::instruction(ptx.store(ins::Space::Shared, "%r_saddr", [format!("{p}_wb")])));
     body.emit(Line::Label("L_W_PUB_DONE".into()));
     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
 
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
     body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_W_SCAN_DONE".into() }));
     if is_affine {
-        body.push(format!("mov.f32 %f_ra, {id_a};"));
+        body.emit(Line::scalar(Alu::MovF32, "%f_ra", [ins::Operand::Imm(id_a)]));
     }
-    body.push(format!("{} {p}_rb, {id_b};", ptx.mov));
+    body.emit(Line::scalar(ptx.mov, &format!("{p}_rb"), [ins::Operand::Imm(id_b)]));
     for w in 0..warps {
         let woff = w * 4;
         if is_affine {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_sa".into()], addr: ins::Addr { base: vreg_op("%r_wa_base"), offset: (woff) as i64 } }));
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_ra")], addr: ins::Addr { base: vreg_op("%r_wa_base"), offset: (woff) as i64 } }));
         }
-        body.push(format!("{} {p}_sb, [%r_wb_base + {woff}];", ptx.lds));
-        body.push(format!("{} [%r_wb_base + {woff}], {p}_rb;", ptx.sts));
+        body.emit(Line::instruction(ptx.load(ins::Space::Shared, ("%r_wb_base", woff), [format!("{p}_sb")])));
+        body.emit(Line::instruction(ptx.store(ins::Space::Shared, ("%r_wb_base", woff), [format!("{p}_rb")])));
         emit_scan_combine(
-            &mut body,
-            spec.op,
-            mode,
+            &mut body, ptx.fold,
             ("%f_ra", &format!("{p}_rb")),
             ("%f_sa", &format!("{p}_sb")),
             ("%f_ra", &format!("{p}_rb")),
         );
     }
-    let emit_tile_offset = |body: &mut Vec<String>| {
+    let emit_tile_offset = |body: &mut Vec<Line>| {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_row"), vreg_op("%r_ntiles")]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ptr", [vreg_op("%r_tile")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op("%rd_ptr")]));
         body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_off"), imm(2)]));
     };
-    let emit_carry_in = |body: &mut Vec<String>| {
+    let emit_carry_in = |body: &mut Vec<Line>| {
         if is_affine {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ca"), vreg_op("%rd_off")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_sa".into()], addr: ins::Addr::from("%rd_ptr") }));
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_cb"), vreg_op("%rd_off")]));
-        body.push(format!("{} {p}_sb, [%rd_ptr];", ptx.ld));
+        body.emit(Line::instruction(ptx.load(ins::Space::Global, "%rd_ptr", [format!("{p}_sb")])));
         emit_scan_combine(
-            body,
-            spec.op,
-            mode,
+            body, ptx.fold,
             ("%f_sa", &format!("{p}_sb")),
             ("%f_ra", &format!("{p}_rb")),
             ("%f_ra", &format!("{p}_rb")),
@@ -2473,7 +2406,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op("%f_ra")], addr: ins::Addr::from("%rd_ptr") }));
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_tb"), vreg_op("%rd_off")]));
-        body.push(format!("{} [%rd_ptr], {p}_rb;", ptx.st));
+        body.emit(Line::instruction(ptx.store(ins::Space::Global, "%rd_ptr", [format!("{p}_rb")])));
     }
     body.emit(Line::Label("L_W_SCAN_DONE".into()));
     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -2485,15 +2418,13 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_ra".into()], addr: ins::Addr::from("%r_saddr") }));
     }
     body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_wb_base"), vreg_op("%r_soff")]));
-    body.push(format!("{} {p}_rb, [%r_saddr];", ptx.lds));
+    body.emit(Line::instruction(ptx.load(ins::Space::Shared, "%r_saddr", [format!("{p}_rb")])));
     if spec.has_carry_in {
         emit_tile_offset(&mut body);
         emit_carry_in(&mut body);
     }
     emit_scan_combine(
-        &mut body,
-        spec.op,
-        mode,
+        &mut body, ptx.fold,
         ("%f_ra", &format!("{p}_rb")),
         ("%f_la", &format!("{p}_lb")),
         ("%f_prea", &format!("{p}_preb")),
@@ -2507,9 +2438,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         let last = if spec.exclusive { j.checked_sub(1) } else { Some(j) };
         if let Some(prev) = last {
             emit_scan_combine(
-                &mut body,
-                spec.op,
-                mode,
+                &mut body, ptx.fold,
                 ("%f_prea", &format!("{p}_preb")),
                 (&format!("%f_pa{prev}"), &format!("{p}_pb{prev}")),
                 (&oa, &ob),
@@ -2518,7 +2447,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
             if is_affine {
                 body.emit(Line::scalar(Alu::MovF32, &oa, [vreg_op("%f_prea")]));
             }
-            body.push(format!("{} {ob}, {p}_preb;", ptx.mov));
+            body.emit(Line::scalar(ptx.mov, &ob, [vreg_op(&format!("{p}_preb"))]));
         }
     }
     let ob_bank = format!("{p}_ob");
@@ -2532,17 +2461,17 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         let elements = format!("L_ST{}", &bank[3..]);
         body.emit(Line::guarded("%p_in3", true, Typed::Bra { target: format!("{elements}_0") }));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(&format!("%r_pidx{}", order[0])), imm(4)]));
-        body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(row), vreg_op("%rd_off")]));
         emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", &format!("{elements}_0"));
-        let lanes = order.map(|j| format!("{bank}{j}")).join(", ");
-        body.push(format!("{} [%rd_ptr], {{{lanes}}};", ptx.stv4));
+        let lanes = order.map(|j| format!("{bank}{j}"));
+        body.emit(Line::instruction(ptx.store(ins::Space::Global, "%rd_ptr", lanes)));
         body.emit(Line::instruction(Typed::Bra { target: format!("{elements}_4") }));
         for j in 0..4u32 {
             body.emit(Line::Label(format!("{elements}_{j}")));
             body.emit(Line::guarded(&format!("%p_in{j}"), true, Typed::Bra { target: format!("{elements}_4") }));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(&format!("%r_pidx{j}")), imm(4)]));
-            body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
-            body.push(format!("{} [%rd_ptr], {bank}{j};", ptx.st));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(row), vreg_op("%rd_off")]));
+            body.emit(Line::instruction(ptx.store(ins::Space::Global, "%rd_ptr", [format!("{bank}{j}")])));
         }
         body.emit(Line::Label(format!("{elements}_4")));
     }
@@ -2602,7 +2531,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         ));
     }
 
-    finalize_planned_row_kernel(
+    finalize_planned_row_kernel_turning(
         Emitter::PrefixScan,
         facts,
         planned,
@@ -2610,6 +2539,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
         Some("smem_row".into()),
         reg_decls,
         body,
+        0,
     )
 }
 
