@@ -139,6 +139,74 @@ impl Meshes {
         Err(Error::unimplemented(format!("a mesh of {sizes:?} in a program for {} devices", self.devices)))
     }
 
+    /// Normalize GSPMD's text form onto the same row-major modes as a
+    /// Shardy mesh. A reshape/transpose iota is equivalent to its explicit
+    /// tile device list. A replication mode is minor to all data modes.
+    pub(crate) fn legacy(&self, text: &str, rank: usize) -> Result<Sharding, Error> {
+        let bad = || Error::invalid(format!("invalid mhlo.sharding {text:?} for rank {rank}"));
+        let text = text.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(bad)?.trim();
+        if text == "replicated" {
+            return Ok(Sharding { dims: vec![Dim::default(); rank], ..Sharding::default() });
+        }
+        let raw = text.strip_prefix("devices=").ok_or_else(bad)?;
+        let (raw, replicate) = match raw.strip_suffix("last_tile_dim_replicate")
+            .or_else(|| raw.strip_suffix("last_tile_dims={replicated}"))
+        {
+            Some(s) => (s.trim_end(), true),
+            None => (raw, false),
+        };
+        let list = |text: &str| text.split(',').map(|s| s.trim().parse::<u32>().map_err(|_| bad()))
+            .collect::<Result<Vec<_>, Error>>();
+        let modes = |text: &str| {
+            let dims: Vec<_> = list(text)?.into_iter().map(u64::from).collect();
+            let layout = FlatLayout::compact_row_major(&dims).map_err(|_| bad())?;
+            if layout.size() != Some(u64::from(self.devices)) { return Err(bad()); }
+            Ok(layout.modes)
+        };
+        let (shape, order) = raw.strip_prefix('[').and_then(|s| s.split_once(']')).ok_or_else(bad)?;
+        let assignment = modes(shape)?;
+        if assignment.len() != rank + usize::from(replicate) { return Err(bad()); }
+        let order = order.trim();
+        let devices = if let Some(spec) = order.strip_prefix("<=[") {
+            let (dims, tail) = spec.split_once(']').ok_or_else(bad)?;
+            let source = modes(dims)?;
+            if tail.trim().is_empty() {
+                Vec::new()
+            } else {
+                let axes = list(tail.trim().strip_prefix("T(").and_then(|s| s.strip_suffix(')')).ok_or_else(bad)?)?;
+                if axes.len() != source.len()
+                    || !axes.iter().copied().collect::<BTreeSet<_>>().into_iter().eq(0..source.len() as u32)
+                {
+                    return Err(bad());
+                }
+                (0..self.devices).map(|index| {
+                    let mut pos = u64::from(index);
+                    let mut device = 0;
+                    for &axis in axes.iter().rev() {
+                        let mode = &source[axis as usize];
+                        device += (pos % mode.shape) * mode.stride;
+                        pos /= mode.shape;
+                    }
+                    device as u32
+                }).collect()
+            }
+        } else {
+            let ids = list(order)?;
+            if ids.len() != self.devices as usize
+                || !ids.iter().copied().collect::<BTreeSet<_>>().into_iter().eq(0..self.devices)
+            {
+                return Err(bad());
+            }
+            ids
+        };
+        let devices = if devices.iter().copied().eq(0..self.devices) { Vec::new() } else { devices };
+        let axes = |mode: &Mode| (mode.shape > 1).then_some(Axis { size: mode.shape, stride: mode.stride })
+            .into_iter().collect::<Vec<_>>();
+        let dims = assignment[..rank].iter().map(|m| Dim { axes: axes(m), ..Dim::default() }).collect();
+        let replicated = assignment.get(rank).map(axes).unwrap_or_default();
+        Ok(Sharding { dims, devices, replicated, unreduced: Vec::new() })
+    }
+
     pub(crate) fn sharding(&self, module: &Module, attr: AttrId) -> Result<Sharding, Error> {
         let Attr::Sharding { mesh, dims, replicated, unreduced } = &module.attrs[attr] else {
             return unfit("sharding");

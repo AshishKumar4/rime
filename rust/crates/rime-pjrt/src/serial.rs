@@ -813,7 +813,7 @@ variants!(crate::program::WorkField {
     0 => Rows, 1 => DecodeSteps, 2 => LoopPasses, 3 => EarlyExit, 4 => BranchSelector, 5 => MoeCounts,
 });
 fields!(CustomCall {
-    target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases,
+    target, api_version, has_side_effect, config, aliases,
     operand_logical_dims, result_logical_dims,
 });
 variants!(CustomConfig { 0 => Opaque(bytes), 1 => Attrs(attrs) });

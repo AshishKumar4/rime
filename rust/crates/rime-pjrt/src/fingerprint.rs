@@ -305,8 +305,6 @@ impl Writer<'_> {
                 self.out.write_u32(call.api_version);
                 self.out.write_bool(call.has_side_effect);
                 self.custom_config(&call.config);
-                self.numbers(call.operand_tokens.iter().map(|&b| u64::from(b)));
-                self.numbers(call.result_tokens.iter().map(|&b| u64::from(b)));
                 self.out.write_u64(call.aliases.len() as u64);
                 for &(r, o) in &call.aliases {
                     self.out.write_u64(r as u64);

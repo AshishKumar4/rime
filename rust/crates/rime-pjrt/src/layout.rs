@@ -19,7 +19,68 @@ pub(crate) struct Layout {
     pub origin: usize,
 }
 
+/// The live rectangle of a bounded tensor in physical order. Source and
+/// destination have the same minor-to-major order, but independent bounds.
+/// The inner contiguous dimensions collapse into one run per outer index.
+pub struct ActiveRuns {
+    axes: Vec<Axis>,
+    length: usize,
+    next: Option<(usize, usize)>,
+    pub(crate) bytes: usize,
+}
+
+struct Axis {
+    index: usize,
+    live: usize,
+    source: usize,
+    target: usize,
+}
+
+impl ActiveRuns {
+    pub fn destination_bytes(&self) -> usize { self.bytes }
+}
+
+impl Iterator for ActiveRuns {
+    type Item = (usize, usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (from, to) = self.next.take()?;
+        let (mut src, mut dst) = (from, to);
+        for axis in &mut self.axes {
+            if axis.index + 1 < axis.live {
+                axis.index += 1;
+                self.next = Some((src + axis.source, dst + axis.target));
+                break;
+            }
+            src -= axis.index * axis.source;
+            dst -= axis.index * axis.target;
+            axis.index = 0;
+        }
+        Some((from, to, self.length))
+    }
+}
+
 impl Layout {
+    /// Called after the live extents have been checked against both shapes.
+    pub fn active_runs(&self, src: &Shape, dst: &Shape, live: &[u64]) -> ActiveRuns {
+        let mut runs = ActiveRuns { axes: Vec::new(), length: src.element.bytes(), next: None, bytes: dst.bytes() };
+        if live.contains(&0) { return runs; }
+        runs.next = Some((0, 0));
+        let (mut source, mut target) = (runs.length, runs.length);
+        for i in 0..live.len() {
+            let d = self.order.as_ref().map_or(live.len() - 1 - i, |order| order[i]);
+            let n = live[d] as usize;
+            if runs.length == source && source == target {
+                runs.length *= n;
+            } else if n > 1 {
+                runs.axes.push(Axis { index: 0, live: n, source, target });
+            }
+            source *= src.dims[d] as usize;
+            target *= dst.dims[d] as usize;
+        }
+        runs
+    }
+
     pub fn dense(order: Option<Vec<usize>>) -> Self {
         Self { order: order.filter(|p| !options::is_canonical_minor_to_major(p)), ..Self::default() }
     }

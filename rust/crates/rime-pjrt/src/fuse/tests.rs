@@ -13810,9 +13810,8 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     assert_eq!(sdy_dev.tensors[sdy_dev.outputs[1]].shape.dims, vec![4, 4]);
     assert_eq!(s_found[0][1], s_found[1][1]);
 
-    // Unsupported legacy GSPMD `mhlo.sharding` without `sdy.sharding` remains explicitly
-    // `Op::Unknown`, while malformed `xla.sdy.sharding` or `BOTH` propagation barrier fails
-    // parsing as `InvalidArgument`.
+    // A legacy GSPMD constraint and equivalent parameter/result
+    // annotations give the same partitioned values.
     let legacy_gspmd = r#""builtin.module"() ({
       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
       ^bb0(%x: tensor<4xf32>):
@@ -13820,10 +13819,20 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         "func.return"(%y) : (tensor<4xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    assert_eq!(
-        Program::read(legacy_gspmd.as_bytes()).unwrap().unknown(),
-        vec!["stablehlo.custom_call that asks for a sharding"]
+    let legacy = Program::read(legacy_gspmd.as_bytes()).unwrap();
+    assert!(legacy.unknown().is_empty());
+    let (_, found, wanted) = both_as(&legacy, &mut Random(106), B200, true);
+    assert_eq!(found, wanted);
+    let annotated = legacy_gspmd.replace(
+        "sym_name = \"main\"",
+        r#"sym_name = "main", arg_attrs = [{mhlo.sharding = "{devices=[2]<=[2]}"}], res_attrs = [{mhlo.sharding = "{devices=[2]0,1}"}]"#,
     );
+    let program = Program::read(annotated.as_bytes()).unwrap();
+    let (dev, found, wanted) = both_as(&program, &mut Random(107), B200, true);
+    assert_eq!(found, wanted);
+    assert_eq!(dev.tensors[dev.inputs[0]].shape.dims, [2]);
+    assert_eq!(dev.tensors[dev.outputs[0]].shape.dims, [2]);
+    assert!(Program::read(annotated.replace("[2]0,1", "[2]0,0").as_bytes()).is_err());
     let bad_fa = sdy_mlir.replace(
         r##"xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>""##,
         r#"xla.sdy.sharding = "not_a_sharding""#,

@@ -274,6 +274,42 @@ fn run(
 }
 
 #[test]
+fn token_and_empty_predicate_have_distinct_executable_and_buffer_types() {
+    let client = open();
+    let program = mlir_program(r#""builtin.module"() ({
+      "func.func"() <{function_type = () -> (!stablehlo.token, tensor<0xi1>), sym_name = "main"}> ({
+        %token = "stablehlo.create_token"() : () -> !stablehlo.token
+        %empty = "stablehlo.constant"() <{value = dense<> : tensor<0xi1>}> : () -> tensor<0xi1>
+        "func.return"(%token, %empty) : (!stablehlo.token, tensor<0xi1>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#);
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const program })).executable;
+    let executable = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: loaded,
+    })).executable;
+    let types = get!(Executable_OutputElementTypes(PJRT_Executable_OutputElementTypes_Args { executable }));
+    let expected = [PJRT_Buffer_Type_TOKEN, Element::Pred.code()];
+    assert_eq!(list(types.output_types, types.num_output_types), expected);
+    let dims = get!(Executable_OutputDimensions(PJRT_Executable_OutputDimensions_Args { executable }));
+    assert_eq!(list(dims.dim_sizes, 2), [0, 1]);
+    assert_eq!(list(dims.dims, 1), [0]);
+    let mut outputs = [null_mut(); 2];
+    let out = outputs.as_mut_ptr();
+    let args = null();
+    get!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: loaded, num_devices: 1, argument_lists: &raw const args, output_lists: &raw const out,
+    }));
+    for (index, buffer) in outputs.into_iter().enumerate() {
+        assert_eq!(get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer })).type_, expected[index]);
+        assert_eq!(get!(Buffer_Dimensions(PJRT_Buffer_Dimensions_Args { buffer })).num_dims, index);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
 fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     let client = open();
     let code = include_str!("../../tests/fixtures/add_one.generic.mlir");
@@ -2583,8 +2619,10 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         assert_eq!(reg_type("rime_test_stage_state_v1", stage_id, Some(stage_deleter)).1, Ok(()));
         assert!(reg_type("rime_test_stage_state_v1", stage_id + 99, Some(stage_deleter)).1.is_err());
 
-        let (user_id, res) = reg_type("rime_test_user_data_v1", 0, None);
-        assert_eq!(res, Ok(()));
+        let mut registered = XLA_FFI_TypeId { type_id: 0 };
+        API.register_type("rime_test_user_data_v1", (&raw mut registered).cast(), null()).unwrap();
+        let user_id = registered.type_id;
+        assert!(user_id > 0);
         USER_TYPE_ID.store(user_id, Ordering::Release);
 
         // Register full multi-stage typed bundle on HOST via `XLA_FFI_Api::XLA_FFI_Handler_Register`.
@@ -2603,19 +2641,11 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
 
         // Register the SAME target name on GPU via `PJRT_Gpu_Custom_Call` with a panicking sentinel
         // to prove GPU registration never clobbers the HOST handler.
-        let mut reg_gpu = PJRT_Gpu_Register_Custom_Call_Args {
-            struct_size: PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE,
-            function_name: target.as_ptr().cast(),
-            function_name_size: target.len(),
-            api_version: 1,
-            handler_instantiate: null_mut(),
-            handler_prepare: null_mut(),
-            handler_initialize: null_mut(),
-            handler_execute: ffi_test_gpu_sentinel as *mut c_void,
-            traits: PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE as u32,
-            handler_record: null_mut(),
-        };
-        assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_gpu)), Ok(()));
+        let mut handlers = [null_mut(); 5];
+        assert!(STREAM_API.register_call(target.as_bytes(), 1, 0, handlers).is_err());
+        assert!(!ffi::is_registered(target, true, true));
+        handlers[3] = ffi_test_gpu_sentinel as *mut c_void;
+        STREAM_API.register_call(target.as_bytes(), 1, ffi::COMMAND_BUFFER_COMPATIBLE, handlers).unwrap();
         assert!(ffi::is_registered(target, true, true) && ffi::is_registered(target, true, false));
 
         // Register error + side-effect handlers via PJRT_FFI_Extension::register_handler.

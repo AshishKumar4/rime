@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
+pub use crate::layout::ActiveRuns;
 use crate::layout::Layout;
 use crate::program::{Program, Shape, Space};
 use crate::{Code, Error, serial};
@@ -64,21 +65,15 @@ pub trait Backend: Send + Sync {
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         through_host(self, memory, (device, space), after)
     }
-    /// Allocates `padded_bytes` in `(device, space)`, copies the leading `active_bytes` from
-    /// `memory` once `after` completes, and zeroes `[active_bytes..padded_bytes)`. GPU backends
-    /// override this with an async device-to-device copy + memset without host synchronization.
-    fn pad_prefix(
-        &self,
-        memory: &Arc<dyn Memory>,
-        active_bytes: usize,
-        padded_bytes: usize,
-        (device, space): (i64, Space),
-        after: &Event,
+    /// Copy live rows into the executable's bounds, clearing the gaps.
+    /// CUDA submits the entire sequence on the device stream.
+    fn copy_active(
+        &self, memory: &Arc<dyn Memory>, runs: ActiveRuns, (device, space): (i64, Space), after: &Event,
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         after.wait()?;
-        let mut padded = crate::eval::zeroed(padded_bytes)?;
-        if active_bytes > 0 {
-            memory.read(0, &mut padded[..active_bytes])?;
+        let mut padded = crate::eval::zeroed(runs.destination_bytes())?;
+        for (from, to, len) in runs {
+            memory.read(from, &mut padded[to..to + len])?;
         }
         self.allocate_from_host(device, space, &padded)
     }
@@ -812,7 +807,7 @@ impl Client {
             return self.load(Arc::new(recompiled), (made_code, given), devices);
         }
         fit(&compiled.program, &asked)?;
-        {
+        if self.cluster.is_some() || !origin.is_empty() || options.is_some() || made_for != target.device {
             // The binary may have come from another device order, or
             // even a topology with other links that it never used.
             let options = Options { devices: devices.clone(), ..asked };
@@ -2631,15 +2626,14 @@ impl Executable {
             }
             slots[same[0]] = Some(mem);
         }
-        let mut memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
-        let mut arg_meta: Vec<(Space, Event)> = args.iter().map(|a| (a.space, a.ready.clone())).collect();
-        pad_tight_inputs(backend, &self.local, inputs.len(), needs_pad, &mut memory, &mut arg_meta)?;
+        let memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
+        let arg_meta: Vec<(Space, Event)> = args.iter().map(|a| (a.space, a.ready.clone())).collect();
         let (outputs, runs) = prepare_runs(
             backend,
             &self.compiled,
             &self.local,
             memory,
-            &arg_meta,
+            (arg_meta, needs_pad),
             &kept,
             transfers,
             context,
@@ -2762,6 +2756,7 @@ impl Executable {
                     &arg.backend, arg.shape.clone(), (arg.device, arg.space), backing, arg.ready.clone(), arg.host_gated,
                 );
                 buffer.copy_dynamic_dims_from(arg);
+                buffer.layout.clone_from(&arg.layout);
                 DeferredArg { buffer, taken }
             })
             .collect();
@@ -2888,13 +2883,12 @@ impl DeferredJob {
             arg_meta.push((arg.buffer.space, arg.buffer.ready.clone()));
         }
         let (outputs, ends) = match with_suspended_dispatch(|| {
-            pad_tight_inputs(&backend, &local, inputs_len, needs_pad, &mut memory, &mut arg_meta)?;
             let (outputs, runs) = prepare_runs(
                 &backend,
                 &compiled,
                 &local,
                 memory,
-                &arg_meta,
+                (arg_meta, needs_pad),
                 &kept,
                 &transfers,
                 context,
@@ -2947,7 +2941,7 @@ fn partition_of(compiled: &Compiled, devices: &[i64], device: i64) -> usize {
 
 struct InputDimensions {
     global: Vec<Vec<u32>>,
-    padding: Vec<Option<(usize, usize)>>,
+    padding: Vec<Option<ActiveRuns>>,
 }
 
 /// Device assignment is replica-major. Split coordinates, including replicated
@@ -2959,11 +2953,11 @@ fn input_dimensions(
     args: &[&Buffer],
     invocation: &mut Invocation,
 ) -> Result<InputDimensions, Error> {
-    let Compiled { inputs, aliases, .. } = compiled;
+    let inputs = &compiled.inputs;
     let dyn_inputs = &compiled.program.dynamic_inputs;
     let mut local_extents = vec![vec![0u64; dyn_inputs.len()]; local.len()];
     let mut dynamic_extents = vec![vec![0u32; dyn_inputs.len()]; local.len()];
-    let mut needs_pad: Vec<Option<(usize, usize)>> = vec![None; args.len()];
+    let mut needs_pad = Vec::with_capacity(args.len());
     let global_rank = |rank_idx: usize| -> usize {
         devices.iter().position(|&d| d == local[rank_idx]).expect("addressable rank is assigned")
     };
@@ -2992,49 +2986,17 @@ fn input_dimensions(
                 arg.device, wanted.dims, wanted.element
             )));
         }
-        if arg.shape == wanted {
-            for &(slot, dim) in &param_dyn_axes {
-                let local_bound = wanted.dims[dim];
-                let actual = unpadded[dim];
-                if actual > local_bound {
-                    return Err(Error::invalid(format!(
-                        "argument {own} dim {dim} local extent {actual} exceeds local bound {local_bound}"
-                    )));
-                }
-                local_extents[rank_idx][slot] = actual;
-            }
-        } else if let &[(slot, 0)] = param_dyn_axes.as_slice()
-            && aliases[own].is_none()
-            && arg.layout == Layout::default()
-        {
-            // Repack outermost-dynamic buffer from its local logical dim 0 against the local
-            // shard bound `wanted.dims[0]` so active bytes never exceed local padded storage.
-            let local_bound = wanted.dims[0];
-            let actual = unpadded[0];
-            if actual > local_bound || actual > arg.shape.dims[0] {
+        for &(slot, dim) in &param_dyn_axes {
+            let actual = unpadded[dim];
+            let bound = wanted.dims[dim].min(arg.shape.dims[dim]);
+            if actual > bound {
                 return Err(Error::invalid(format!(
-                    "argument {own} dim 0 local logical extent {actual} exceeds local bound {local_bound} or storage {}",
-                    arg.shape.dims[0]
+                    "argument {own} dim {dim} local extent {actual} exceeds local bound {bound}"
                 )));
             }
             local_extents[rank_idx][slot] = actual;
-            let row_elems = wanted.dims[1..]
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
-                .ok_or_else(|| Error::invalid("argument row size overflows"))?;
-            let active_bytes = usize::try_from(actual)
-                .ok()
-                .and_then(|a| a.checked_mul(row_elems))
-                .and_then(|e| e.checked_mul(wanted.element.bytes()))
-                .ok_or_else(|| Error::invalid("argument active prefix byte size overflows"))?;
-            needs_pad[nth] = Some((active_bytes, wanted.bytes()));
-        } else {
-            let Shape { element, dims } = &arg.shape;
-            return Err(Error::invalid(format!(
-                "argument {own} is {dims:?} (logical {unpadded:?}) {element} on device {}, and the program takes {:?} {} on device {device}",
-                arg.device, wanted.dims, wanted.element
-            )));
         }
+        needs_pad.push((arg.shape != wanted).then(|| arg.layout.active_runs(&arg.shape, &wanted, unpadded)));
     }
     if dyn_inputs.is_empty() {
         return Ok(InputDimensions { global: dynamic_extents, padding: needs_pad });
@@ -3168,27 +3130,6 @@ fn publish_output(
     });
 }
 
-fn pad_tight_inputs(
-    backend: &Arc<dyn Backend>,
-    local: &[i64],
-    inputs_len: usize,
-    needs_pad: Vec<Option<(usize, usize)>>,
-    memory: &mut [Arc<dyn Memory>],
-    arg_meta: &mut [(Space, Event)],
-) -> Result<(), Error> {
-    for (nth, pad_span) in needs_pad.into_iter().enumerate() {
-        let Some((active_bytes, padded_bytes)) = pad_span else {
-            continue;
-        };
-        let device = local[nth / inputs_len];
-        let (space, ref ready) = arg_meta[nth];
-        let (new_mem, new_ev) = backend.pad_prefix(&memory[nth], active_bytes, padded_bytes, (device, space), ready)?;
-        memory[nth] = new_mem;
-        arg_meta[nth].1 = new_ev;
-    }
-    Ok(())
-}
-
 type PreparedRuns = (Vec<Vec<Arc<dyn Memory>>>, Vec<Run>);
 
 #[allow(clippy::too_many_arguments)]
@@ -3197,7 +3138,7 @@ fn prepare_runs(
     compiled: &Compiled,
     local: &[i64],
     mut memory: Vec<Arc<dyn Memory>>,
-    arg_meta: &[(Space, Event)],
+    (mut arg_meta, padding): (Vec<(Space, Event)>, Vec<Option<ActiveRuns>>),
     kept: &[usize],
     transfers: &[Arc<dyn Transfers>],
     context: Option<Arc<crate::ffi::ExecutionContext>>,
@@ -3206,13 +3147,16 @@ fn prepare_runs(
 ) -> Result<PreparedRuns, Error> {
     let Compiled { inputs, aliases, results: shapes, .. } = compiled;
     let spaces = &compiled.program.main().spaces;
-    let mut dup_ready: Vec<Option<Event>> = if kept.is_empty() { Vec::new() } else { vec![None; memory.len()] };
-    for &nth in kept {
-        let dev = local[nth / inputs.len()];
-        let (space, ref ready) = arg_meta[nth];
-        let (dup, ev) = backend.duplicate(&memory[nth], (dev, space), ready)?;
-        memory[nth] = dup;
-        dup_ready[nth] = Some(ev);
+    for (nth, regions) in padding.into_iter().enumerate() {
+        let place = (local[nth / inputs.len()], arg_meta[nth].0);
+        let after = &arg_meta[nth].1;
+        let (buffer, ready) = match regions {
+            Some(runs) => backend.copy_active(&memory[nth], runs, place, after)?,
+            None if kept.contains(&nth) => backend.duplicate(&memory[nth], place, after)?,
+            None => continue,
+        };
+        memory[nth] = buffer;
+        arg_meta[nth].1 = ready;
     }
     let mut all_inputs = Some(memory);
     let mut iter = Vec::new().into_iter();
@@ -3235,7 +3179,7 @@ fn prepare_runs(
         }
         let after: Vec<Event> = own
             .filter_map(|idx| {
-                let ev = dup_ready.get(idx).and_then(Option::as_ref).unwrap_or(&arg_meta[idx].1);
+                let ev = &arg_meta[idx].1;
                 (!ev.is_ok()).then(|| ev.clone())
             })
             .collect();
@@ -3865,6 +3809,35 @@ mod tests {
         assert_eq!(*lock(&seen_outcome), Some(Ok(())));
         assert!(seen_nested_send.load(Ordering::Acquire));
         assert_eq!(numbers(&buf_c), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn live_rectangles_change_bounds_without_copying_poisoned_padding() {
+        let client = client();
+        let shape = "tensor<?x?xi32, #stablehlo.bounds<3, 5>>";
+        let code = format!(r#""builtin.module"() ({{
+          "func.func"() <{{function_type = ({shape}) -> {shape}, sym_name = "main"}}> ({{
+          ^bb0(%x: {shape}):
+            "func.return"(%x) : ({shape}) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let exec = client.compile(code.as_bytes(), &[]).unwrap();
+        let physical = Shape { element: Element::S32, dims: vec![4, 3] };
+        let bytes: Vec<_> = [1i32, 2, -1, 3, 4, -1, -1, -1, -1, -1, -1, -1]
+            .into_iter().flat_map(i32::to_le_bytes).collect();
+        for (live, expected) in [
+            (vec![2, 2], vec![1., 2., 0., 0., 0., 3., 4., 0., 0., 0., 0., 0., 0., 0., 0.]),
+            (vec![0, 2], vec![0.; 15]),
+        ] {
+            let input = client.buffer_with_dynamic_dims(0, Space::Device, physical.clone(), live.clone(), vec![0, 1], &bytes).unwrap();
+            let result = run(&exec, &[&input], &[]).unwrap();
+            assert_eq!(result[0].unpadded_dims(), live);
+            assert_eq!(numbers(&result[0]), expected);
+        }
+        let transposed = Layout::dense(Some(vec![0, 1]));
+        let wanted = Shape { element: Element::S32, dims: vec![3, 5] };
+        let runs = transposed.active_runs(&physical, &wanted, &[2, 2]);
+        assert_eq!(runs.collect::<Vec<_>>(), [(0, 0, 8), (16, 12, 8)]);
     }
 
     #[test]

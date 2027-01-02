@@ -2128,8 +2128,6 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
                     api_version: 4,
                     has_side_effect,
                     config: crate::program::CustomConfig::Attrs(Vec::new()),
-                    operand_tokens: vec![false],
-                    result_tokens: vec![false],
                     operand_logical_dims: Vec::new(),
                     result_logical_dims: Vec::new(),
                     aliases: Vec::new(),

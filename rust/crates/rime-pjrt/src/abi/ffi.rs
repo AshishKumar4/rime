@@ -173,7 +173,6 @@ const fn typed_handler_command_buffer_compatible(
     (traits & COMMAND_BUFFER_COMPATIBLE) != 0
         && bundle.prepare.is_none()
         && bundle.initialize.is_none()
-        && bundle.record.is_none()
 }
 
 /// Whether `target` is registered in this process for the selected backend (`is_gpu`) as typed FFI
@@ -189,7 +188,7 @@ pub fn is_registered(target: &str, typed: bool, is_gpu: bool) -> bool {
 }
 
 /// Whether `target` is registered on the GPU FFI platform with `COMMAND_BUFFER_COMPATIBLE` and an
-/// execute-only handler bundle (no `prepare`/`initialize`/`record` host stages).
+/// a traceable handler bundle (no per-execution prepare or initialize stages).
 pub fn is_gpu_command_buffer_compatible(target: &str) -> bool {
     let reg = HANDLER_REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
     reg.typed
@@ -1306,10 +1305,7 @@ struct BufferMeta {
 }
 
 impl BufferMeta {
-    fn from_shape(shape: &Shape, is_token: bool, logical_dims: Option<&[u64]>) -> Self {
-        if is_token {
-            return Self { dtype: XLA_FFI_DataType_TOKEN, dims: Box::new([]), bytes: 0 };
-        }
+    fn from_shape(shape: &Shape, logical_dims: Option<&[u64]>) -> Self {
         let dims: Vec<i64> = logical_dims.unwrap_or(&shape.dims).iter().map(|&d| d as i64).collect();
         Self { dtype: shape.element.xla_ffi_dtype(), dims: dims.into_boxed_slice(), bytes: shape.bytes() }
     }
@@ -1331,6 +1327,7 @@ enum ResolvedHandler {
 }
 
 struct CallEnv<'a> {
+    recording: bool,
     device_ordinal: i32,
     run_id: i64,
     stream: Option<*mut c_void>,
@@ -1340,6 +1337,8 @@ struct CallEnv<'a> {
 
 /// Runtime environment for a GPU-stream FFI custom call invocation.
 pub struct GpuCall<'a> {
+    /// The stream is capturing a command buffer or updating a captured child.
+    pub recording: bool,
     pub device_ordinal: i32,
     pub run_id: i64,
     pub stream: *mut c_void,
@@ -1445,28 +1444,14 @@ pub(crate) fn instantiate(
     result_shapes: &[Shape],
     is_gpu: bool,
 ) -> Result<Arc<FfiInstance>, Error> {
-    if operand_shapes.len() != call.operand_tokens.len() || result_shapes.len() != call.result_tokens.len() {
-        return Err(Error::internal(format!("custom call `{}` operand/result shape mismatch", call.target)));
-    }
     let platform = FfiPlatform::from_is_gpu(is_gpu);
-    let operands: Vec<BufferMeta> = operand_shapes
-        .iter()
-        .zip(&call.operand_tokens)
-        .enumerate()
-        .map(|(i, (s, &tok))| {
-            let logical = call.operand_logical_dims.get(i).and_then(Option::as_deref);
-            BufferMeta::from_shape(s, tok, logical)
-        })
-        .collect();
-    let results: Vec<BufferMeta> = result_shapes
-        .iter()
-        .zip(&call.result_tokens)
-        .enumerate()
-        .map(|(i, (s, &tok))| {
-            let logical = call.result_logical_dims.get(i).and_then(Option::as_deref);
-            BufferMeta::from_shape(s, tok, logical)
-        })
-        .collect();
+    let describe = |shapes: &[Shape], dims: &[Option<Vec<u64>>]| -> Vec<BufferMeta> {
+        shapes.iter().enumerate().map(|(i, shape)| {
+            BufferMeta::from_shape(shape, dims.get(i).and_then(Option::as_deref))
+        }).collect()
+    };
+    let operands = describe(operand_shapes, &call.operand_logical_dims);
+    let results = describe(result_shapes, &call.result_logical_dims);
 
     if call.api_version == 4 {
         let registered = {
@@ -1591,8 +1576,7 @@ fn invoke_stage(
 
 impl FfiInstance {
     /// Whether this instantiated handler declared `COMMAND_BUFFER_COMPATIBLE` and runs purely via
-    /// its stream-ordered `execute` stage (no per-execution host `prepare`, `initialize`, or
-    /// custom `record` stages), so GPU backends may capture it directly into a CUDA child graph.
+    /// a stream-ordered record or execute stage, so GPU backends can capture a CUDA child graph.
     pub fn command_buffer_compatible(&self) -> bool {
         matches!(
             &self.handler,
@@ -1669,12 +1653,13 @@ impl FfiInstance {
                         &mut ret_bufs,
                     )?;
                 }
-                let execute = bundle
-                    .execute
-                    .ok_or_else(|| Error::internal(format!("FFI handler `{}` has no execute function", self.target)))?;
+                let (handler, stage) = match (env.recording, bundle.record) {
+                    (true, Some(record)) => (record, XLA_FFI_ExecutionStage_RECORD),
+                    _ => (bundle.execute.expect("required at registration"), XLA_FFI_ExecutionStage_EXECUTE),
+                };
                 invoke_stage(
-                    execute,
-                    XLA_FFI_ExecutionStage_EXECUTE,
+                    handler,
+                    stage,
                     &mut invoke_ctx,
                     attrs,
                     &mut arg_bufs,
@@ -1806,7 +1791,7 @@ impl FfiInstance {
                 }
             })
             .collect();
-        let env = CallEnv { device_ordinal, run_id, stream: None, scratch: None, exec_ctx };
+        let env = CallEnv { recording: false, device_ordinal, run_id, stream: None, scratch: None, exec_ctx };
         self.execute_raw(env, &input_ptrs, &output_ptrs)?;
         let mut outputs = Vec::with_capacity(self.results.len());
         for (staged, meta) in aligned_outputs.iter().zip(&self.results) {
@@ -1865,6 +1850,7 @@ impl FfiInstance {
         let input_ptrs: Vec<*mut c_void> = inputs.iter().copied().map(to_ptr).collect();
         let output_ptrs: Vec<*mut c_void> = outputs.iter().copied().map(to_ptr).collect();
         let env = CallEnv {
+            recording: call.recording,
             device_ordinal: call.device_ordinal,
             run_id: call.run_id,
             stream: Some(call.stream),

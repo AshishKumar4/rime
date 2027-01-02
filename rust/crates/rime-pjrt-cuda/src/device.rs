@@ -517,39 +517,23 @@ impl Backend for Cuda {
         Ok((copy, ready))
     }
 
-    fn pad_prefix(
-        &self, memory: &Arc<dyn Memory>, active_bytes: usize, padded_bytes: usize,
+    fn copy_active(
+        &self, memory: &Arc<dyn Memory>, runs: rime_pjrt::client::ActiveRuns,
         (device, space): (i64, Space), after: &Event,
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         let target = self.device(device)?;
-        if padded_bytes == 0 {
-            return Ok((self.allocate(device, space, 0)?, after.clone()));
-        }
-        let Some(from) = memory
-            .as_any()
-            .downcast_ref::<CudaMemory>()
+        let from = memory.as_any().downcast_ref::<CudaMemory>()
             .filter(|m| Arc::ptr_eq(&m.device, target))
-        else {
-            after.wait()?;
-            let mut padded = vec![0u8; padded_bytes];
-            if active_bytes > 0 {
-                memory.read(0, &mut padded[..active_bytes])?;
-            }
-            return self.allocate_from_host(device, space, &padded);
-        };
-        let dst = self.allocate(device, space, padded_bytes)?;
-        let into = dst
-            .as_any()
-            .downcast_ref::<CudaMemory>()
+            .ok_or_else(|| Error::invalid("live copy needs source memory on the assigned device"))?;
+        let dst = self.allocate(device, space, runs.destination_bytes())?;
+        if runs.destination_bytes() == 0 { return Ok((dst, after.clone())); }
+        let into = dst.as_any().downcast_ref::<CudaMemory>()
             .and_then(|dst| dst.tensor.as_ref())
             .ok_or_else(|| Error::internal("padded device allocation has no tensor"))?;
         let mut work = lock(&target.work);
-        match &from.tensor {
-            Some(src_tensor) => src_tensor
-                .copy_prefix_zero_tail(&mut work, into, active_bytes)
-                .map_err(failed)?,
-            None => into.copy_prefix_zero_tail(&mut work, into, 0).map_err(failed)?,
-        }
+        // An empty source implies no live run. In that case only the
+        // destination participates in the stream submission.
+        from.tensor.as_ref().unwrap_or(into).copy_active(&mut work, into, runs).map_err(failed)?;
         let ready = target.end_of(&mut work, std::slice::from_ref(after), None)?;
         Ok((dst, ready))
     }
@@ -1095,6 +1079,37 @@ enum Given {
     Output(usize),
 }
 
+/// Every graph edge initially carries bytes, including copies of live
+/// counters into results. The consuming kernel or control op types them.
+fn live_input(step: &mut Step, tensor: &Shaped) -> Result<Option<Value>, RuntimeError> {
+    let value = match tensor.constant {
+        Some(Constant::Work(WorkField::Rows)) => step.dynamic_work_rows_view()?,
+        Some(Constant::Work(field)) => {
+            let header = step.dynamic_work_header()?;
+            let (offset, words) = match field {
+                WorkField::BranchSelector => (dynamic_work::OFF_BRANCH_SELECTOR, 1),
+                WorkField::LoopPasses => (dynamic_work::OFF_LOOP_PASSES, 1),
+                WorkField::EarlyExit => (dynamic_work::OFF_EARLY_EXIT_MASK, 1),
+                WorkField::DecodeSteps => (dynamic_work::OFF_DECODE_STEPS, 1),
+                WorkField::MoeCounts => (dynamic_work::OFF_MOE_ACTIVE_TOKENS, 2),
+                WorkField::Rows => unreachable!(),
+            };
+            step.dynamic_work_words(header, offset.into(), words)?
+        }
+        Some(Constant::LoopPasses(_)) => {
+            let header = step.dynamic_work_header()?;
+            step.dynamic_work_field(header, dynamic_work::OFF_LOOP_PASSES.into())?
+        }
+        Some(Constant::DynamicDim(slot)) => {
+            let dtype = if tensor.shape.element == Element::U32 { BufferDType::U32 } else { BufferDType::S32 };
+            step.dynamic_work_aux_field(slot as u32, dtype)?
+        }
+        Some(Constant::StageTiles(stage)) => step.dynamic_work_stage_field(stage as u32)?,
+        _ => return Ok(None),
+    };
+    step.view(value, BufferDType::U8, &[tensor.shape.bytes() as u64]).map(Some)
+}
+
 impl Part {
     /// Makes the part of the device that `peer` is, once those of all others are as far.
     fn load(
@@ -1156,35 +1171,11 @@ impl Part {
             }
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
-            if let Some(Constant::Work(field)) = compiled.tensors[tensor].constant {
-                let header = step.dynamic_work_header().map_err(failed)?;
-                *value = Some(match field {
-                    WorkField::Rows => step.dynamic_work_rows_view(),
-                    WorkField::MoeCounts => step.dynamic_work_words(header, dynamic_work::OFF_MOE_ACTIVE_TOKENS.into(), 2),
-                    word => {
-                        let offset = match word {
-                            WorkField::BranchSelector => dynamic_work::OFF_BRANCH_SELECTOR,
-                            WorkField::LoopPasses => dynamic_work::OFF_LOOP_PASSES,
-                            WorkField::EarlyExit => dynamic_work::OFF_EARLY_EXIT_MASK,
-                            WorkField::DecodeSteps => dynamic_work::OFF_DECODE_STEPS,
-                            WorkField::Rows | WorkField::MoeCounts => unreachable!(),
-                        };
-                        step.dynamic_work_field(header, offset.into())
-                    }
-                }.map_err(failed)?);
-            } else if let Some(Constant::LoopPasses(slot)) = &compiled.tensors[tensor].constant {
-                loop_slot = Some(*slot);
-                let header = step.dynamic_work_header().map_err(failed)?;
-                *value = Some(step.dynamic_work_field(header, dynamic_work::OFF_LOOP_PASSES.into()).map_err(failed)?);
-            } else if let Some(Constant::DynamicDim(slot)) = &compiled.tensors[tensor].constant {
-                let dtype = if compiled.tensors[tensor].shape.element == Element::U32 {
-                    BufferDType::U32
-                } else {
-                    BufferDType::S32
-                };
-                *value = Some(step.dynamic_work_aux_field(*slot as u32, dtype).map_err(failed)?);
-            } else if let Some(Constant::StageTiles(stage)) = &compiled.tensors[tensor].constant {
-                *value = Some(step.dynamic_work_stage_field(*stage as u32).map_err(failed)?);
+            if let Some(live) = live_input(&mut step, &compiled.tensors[tensor]).map_err(failed)? {
+                if let Some(Constant::LoopPasses(slot)) = compiled.tensors[tensor].constant {
+                    loop_slot = Some(slot);
+                }
+                *value = Some(live);
             } else if let Some(content) = compiled.tensors[tensor].content(peer.own(), compiled.program.partitions)? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
@@ -1584,7 +1575,7 @@ impl Writer<'_> {
                         }
                         (Until::Count(count), _) => step.repeat(*count, turn)?,
                         (Until::Extent(_), _) => {
-                            let limit = flag.ok_or(RuntimeError::OutOfScope)?;
+                            let limit = step.view(flag.ok_or(RuntimeError::OutOfScope)?, BufferDType::U32, &[1])?;
                             let early = if primary {
                                 let header = step.dynamic_work_header()?;
                                 Some(step.dynamic_work_field(header, dynamic_work::OFF_EARLY_EXIT_FLAG.into())?)
@@ -1640,6 +1631,7 @@ impl Writer<'_> {
                         unsafe {
                             instance.execute_gpu(
                                 rime_pjrt::ffi::GpuCall {
+                                    recording: can_capture,
                                     device_ordinal: ctx.device,
                                     run_id,
                                     stream: ctx.stream.cast(),
@@ -3480,36 +3472,10 @@ mod tests {
     #[ignore = "needs a CUDA device or the stand-in driver"]
     #[allow(unsafe_code)]
     fn cuda_ffi_custom_call_uses_stream_scratch_allocator_and_bitcast() {
-        use std::ffi::{c_char, c_int, c_void};
+        use std::ffi::{c_int, c_void};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // Minimal C-ABI mirror of the subset of PJRT_Gpu_Custom_Call & XLA_FFI_CallFrame exercised
-        // through `crate::GetPjrtApi()`, proving the real `rime_pjrt_cuda` plugin wires extensions
-        // and GPU stream/scratch allocation end to end.
-        #[repr(C)]
-        struct ExtBase { struct_size: usize, ty: c_int, next: *mut ExtBase }
-        #[repr(C)]
-        struct ApiHdr { struct_size: usize, ext: *mut ExtBase }
-        #[repr(C)]
-        struct GpuRegArgs {
-            struct_size: usize,
-            name: *const c_char,
-            name_size: usize,
-            api_version: c_int,
-            inst: *mut c_void,
-            prep: *mut c_void,
-            init: *mut c_void,
-            exec: *mut c_void,
-            traits: u32,
-            rec: *mut c_void,
-        }
-        #[repr(C)]
-        struct GpuExt {
-            base: ExtBase,
-            custom_call: Option<unsafe extern "C" fn(*mut GpuRegArgs) -> *mut c_void>,
-            handles_traits: bool,
-            handles_record: bool,
-        }
+        // The subset of XLA_FFI_CallFrame exercised via the real GPU registration API.
         #[repr(C)]
         struct ApiVer { struct_size: usize, ext: *mut c_void, maj: c_int, min: c_int }
         #[repr(C)]
@@ -3615,39 +3581,17 @@ mod tests {
             unsafe { copy_via_aligned_scratch(frame, true, &CALLS) }
         }
 
-        // SAFETY: `GetPjrtApi` returns a static PJRT API table whose extension list holds valid structs.
-        let gpu_ext = unsafe {
-            let hdr = &*crate::GetPjrtApi().cast::<ApiHdr>();
-            let mut cur = hdr.ext;
-            let mut gpu_ext: *const GpuExt = std::ptr::null();
-            while !cur.is_null() {
-                if (*cur).ty == 0 {
-                    gpu_ext = cur.cast();
-                    break;
-                }
-                cur = (*cur).next;
-            }
-            assert!(!gpu_ext.is_null() && (*gpu_ext).handles_traits && (*gpu_ext).handles_record);
-            gpu_ext
-        };
-        let register_ffi_opts = |name: &str, prep: *mut c_void, exec: *mut c_void, traits: u32| {
-            let mut reg = GpuRegArgs {
-                struct_size: size_of::<GpuRegArgs>(),
-                name: name.as_ptr().cast(),
-                name_size: name.len(),
-                api_version: 1,
-                inst: std::ptr::null_mut(),
-                prep,
-                init: std::ptr::null_mut(),
-                exec,
-                traits,
-                rec: std::ptr::null_mut(),
-            };
-            // SAFETY: `gpu_ext` is the static PJRT GPU extension table returned by `GetPjrtApi`.
-            assert!(unsafe { (*gpu_ext).custom_call.unwrap()(&raw mut reg) }.is_null());
+        let register_ffi_opts = |name: &str, prep, exec, traits, record| {
+            let mut handlers = [std::ptr::null_mut(); 5];
+            handlers[1] = prep;
+            handlers[3] = exec;
+            handlers[4] = record;
+            // SAFETY: the plugin API is static and the handlers are test
+            // functions with the XLA_FFI_Handler ABI.
+            unsafe { (*crate::GetPjrtApi()).register_call(name.as_bytes(), 1, traits, handlers) }.unwrap();
         };
         let register_ffi = |name: &str, exec: *mut c_void| {
-            register_ffi_opts(name, std::ptr::null_mut(), exec, 0);
+            register_ffi_opts(name, std::ptr::null_mut(), exec, 0, std::ptr::null_mut());
         };
         register_ffi("rime_cuda_test_scratch_copy", gpu_scratch_copy as *mut c_void);
 
@@ -3826,6 +3770,15 @@ mod tests {
         // running once at compile/capture and zero times on host per replay, while side-effectful,
         // non-compatible, prepare-staged, and argument-bound calls stay host-dispatched (`Piece::External`).
         static CAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RECORD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn gpu_record_copy(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: PJRT supplies a live capture frame during registration's record stage.
+            unsafe {
+                assert_eq!((*frame).stage, 4);
+                RECORD_CALLS.fetch_add(1, Ordering::AcqRel);
+                copy_via_aligned_scratch(frame, false, &CAP_CALLS)
+            }
+        }
         static NOOP_PREP_CALLS: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn gpu_captured_copy(frame: *mut CallFrame) -> *mut c_void {
             // SAFETY: forwards valid XLA FFI `CallFrame` from stream-capture dispatch.
@@ -3836,13 +3789,14 @@ mod tests {
             std::ptr::null_mut()
         }
         let cb_trait = rime_pjrt::ffi::COMMAND_BUFFER_COMPATIBLE;
-        register_ffi_opts("rime_cuda_test_cap_copy", std::ptr::null_mut(), gpu_captured_copy as *mut c_void, cb_trait);
-        register_ffi_opts("rime_cuda_test_uncap_copy", std::ptr::null_mut(), gpu_captured_copy as *mut c_void, 0);
+        register_ffi_opts("rime_cuda_test_cap_copy", std::ptr::null_mut(), gpu_captured_copy as *mut c_void, cb_trait, gpu_record_copy as *mut c_void);
+        register_ffi_opts("rime_cuda_test_uncap_copy", std::ptr::null_mut(), gpu_captured_copy as *mut c_void, 0, std::ptr::null_mut());
         register_ffi_opts(
             "rime_cuda_test_prep_copy",
             gpu_noop_prepare as *mut c_void,
             gpu_captured_copy as *mut c_void,
             cb_trait,
+            std::ptr::null_mut(),
         );
 
         let ws_cap_mlir = br#""builtin.module"() ({
@@ -3857,6 +3811,7 @@ mod tests {
         let before = CAP_CALLS.load(Ordering::Acquire);
         let prog_cap = client.compile(ws_cap_mlir, &[]).expect("compile monolithic captured FFI with offline placement");
         assert_eq!(CAP_CALLS.load(Ordering::Acquire), before + 1, "captured FFI must execute once at graph capture");
+        assert_eq!(RECORD_CALLS.load(Ordering::Acquire), 1);
         let (_, done_c1) = prog_cap.execute(&[&x], &[], &[]).unwrap().remove(0);
         done_c1.wait().unwrap();
         let (_, done_c2) = prog_cap.execute(&[&x], &[], &[]).unwrap().remove(0);
@@ -4359,7 +4314,7 @@ mod tests {
     /// 1. Deduplicated `StageTilesPlan` + PDL roles on `sm_90+` gated `Loops` kernels.
     /// 2. Live `DynamicWorkHeader` + `stage_tiles` + `aux` snapshots update across nonzero replays
     ///    (`actual = 8 -> 32 -> 64`) on reused fixed-address buffers with ZERO `set-node` calls and
-    ///    ZERO graph duplication, plus async device-side `pad_prefix` on cross-bound chaining
+    ///    ZERO graph duplication, plus async device-side `copy_active` on cross-bound chaining
     ///    (`bound=8, actual=3` -> `bound=16`) with zero host `download` sync.
     #[test]
     #[ignore = "uses the stand-in driver"]
@@ -4589,7 +4544,7 @@ mod tests {
         }
 
         // Cross-bound chaining (`bound=8, actual=3` -> `bound=16`) through `Client::execute`:
-        // verifies async device-side `Cuda::pad_prefix` preserves `actual = 3` with zero host
+        // verifies async device-side `Cuda::copy_active` preserves `actual = 3` with zero host
         // `download` of the source device buffer.
         let client = Client::new(Box::new(Cuda::open().expect("open cuda client")));
         let exec_b16 = client
@@ -4626,10 +4581,10 @@ mod tests {
         let pad_journal = read_journal();
         assert!(
             !pad_journal.iter().any(|l| l.starts_with(&format!("download {src_addr} "))),
-            "chained CUDA pad_prefix must not download source to host: {pad_journal:?}"
+            "chained CUDA copy_active must not download source to host: {pad_journal:?}"
         );
         assert_eq!(outs[0].shape().dims, vec![16, 64]);
-        assert_eq!(outs[0].unpadded_dims(), &[3, 64], "chained CUDA pad_prefix must preserve logical actual=3");
+        assert_eq!(outs[0].unpadded_dims(), &[3, 64], "chained CUDA copy_active must preserve logical actual=3");
         assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
 
         // Derived-gate (`min(n, 32)`) fixed-buffer CUDA replay: verifies preallocated `StageTiles`

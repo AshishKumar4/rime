@@ -916,39 +916,6 @@ impl BufferHandle {
         .cast()
     }
 
-    fn give_token_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
-        let unpadded_dims = OnceLock::new();
-        let _ = unpadded_dims.set(Vec::new());
-        Box::into_raw(Box::new(Self {
-            buffer,
-            device,
-            memory,
-            element_type: PJRT_Buffer_Type_TOKEN,
-            dims: Vec::new(),
-            unpadded_dims,
-            minor_to_major: Vec::new(),
-        }))
-        .cast()
-    }
-
-    fn give_like(
-        buffer: Buffer,
-        template: &Self,
-        device: *mut PJRT_Device,
-        memory: *mut PJRT_Memory,
-    ) -> *mut PJRT_Buffer {
-        if template.element_type == PJRT_Buffer_Type_TOKEN {
-            Self::give_token_in_memory(buffer, device, memory)
-        } else {
-            Self::give_in_memory(buffer, device, memory)
-        }
-    }
-
-    fn give_token(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
-        let memory = memories[buffer.space() as usize];
-        Self::give_token_in_memory(buffer, device, memory)
-    }
-
     /// Its handle on `device`, in whichever of `memories` it is in.
     fn give(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
         let memory = memories[buffer.space() as usize];
@@ -1688,6 +1655,10 @@ unsafe fn validate_shape_dims(
     unsafe {
         let element = Element::from_code(element_type)
             .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {element_type}")))?;
+        if element == Element::Token {
+            if num_dims != 0 { return Err(Error::invalid("a token has no dimensions")); }
+            return Ok((Shape::token(), 0));
+        }
         let raw_dims = elements(dims_ptr, num_dims)?;
         let bytes = match pjrt_abi::validate_raw_shape_dims(element.bytes(), raw_dims) {
             Ok(bytes) => bytes,
@@ -1705,6 +1676,7 @@ unsafe fn validate_shape_dims(
 /// The API leaves `struct_size` unset on layout descriptors.
 unsafe fn storage_layout(layout: *const PJRT_Buffer_MemoryLayout, shape: &Shape) -> Result<Layout, Error> {
     if layout.is_null() { return Ok(Layout::default()); }
+    if shape.element == Element::Token { return Err(Error::invalid("a token has no layout")); }
     // SAFETY: the discriminant selects the initialized union member and
     // each pointer covers the number of elements supplied by the caller.
     unsafe {
@@ -1909,8 +1881,9 @@ functions! {
             &[][..]
         } else {
             let load = whole(load)?;
-            // PJRT_MultiSlice_Config is opaque. GPU placement is determined
-            // by the global topology and the executable's device assignment.
+            if !(*load).multi_slice_config.is_null() {
+                return Err(Error::invalid("multi-slice handle belongs to an unavailable PJRT extension"));
+            }
             elements((*load).computation_origin, (*load).computation_origin_size)?
         };
         let bytes = elements((*args).serialized_executable.cast::<u8>(), (*args).serialized_executable_size)?;
@@ -1971,22 +1944,11 @@ functions! {
             payload,
             num_payload,
         )?;
-        if (*args).shape_element_type == PJRT_Buffer_Type_TOKEN {
-            if (*args).shape_num_dims != 0 || !layout.is_null() {
-                return Err(Error::invalid("token error buffers do not carry dimensions or a layout"));
-            }
-            let buffer = client.client.error_buffer(device, space, Shape::token(), error);
-            (*args).buffer = BufferHandle::give_token(buffer, client.place(device)?);
-        } else {
-            let (shape, storage) = validate_device_shape(
-                (*args).shape_element_type,
-                (*args).shape_dims,
-                (*args).shape_num_dims,
-                layout,
-            )?;
-            let buffer = client.client.error_buffer(device, space, shape, error).with_storage(storage);
-            (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
-        }
+        let (shape, storage) = validate_device_shape(
+            (*args).shape_element_type, (*args).shape_dims, (*args).shape_num_dims, layout,
+        )?;
+        let buffer = client.client.error_buffer(device, space, shape, error).with_storage(storage);
+        (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
     }
 
     fn client_create_alias_buffer(args: PJRT_Client_CreateAliasBuffer_Args) {
@@ -2579,6 +2541,13 @@ functions! {
         if (*args).num_devices != count {
             return Err(Error::invalid(format!("a program for {count} devices is run on {}", (*args).num_devices)));
         }
+        let required = loaded.executable.compiled().inputs.len();
+        if (*args).num_args != required {
+            return Err(Error::invalid(format!("expected {required} arguments per device, received {}", (*args).num_args)));
+        }
+        if option!(multi_slice_config).is_some_and(|handle| !handle.is_null()) {
+            return Err(Error::invalid("multi-slice handle belongs to an unavailable PJRT extension"));
+        }
         // It names one device where the program could run on any.
         if !(*args).execute_device.is_null() && loaded.devices != [(*args).execute_device] {
             return Err(Error::invalid("a program is run on another device than it was compiled for"));
@@ -2967,7 +2936,7 @@ functions! {
     fn buffer_donate_with_control_dependency(args: PJRT_Buffer_DonateWithControlDependency_Args) {
         let src: &BufferHandle = behind((*args).buffer)?;
         let (out, dep) = src.buffer.donate_with_control_dependency()?;
-        (*args).out_buffer = BufferHandle::give_like(out, src, src.device, src.memory);
+        (*args).out_buffer = BufferHandle::give_in_memory(out, src.device, src.memory);
         (*args).callback_data = Box::into_raw(Box::new(dep)).cast();
         (*args).dependency_ready_callback = Some(control_dependency_callback);
     }
@@ -3150,7 +3119,7 @@ fn copy(
     }
     let copied = from.buffer.copy_to(device, space)?;
     let dst_memory = dst_memories[copied.space() as usize];
-    Ok(BufferHandle::give_like(copied, from, dst_device, dst_memory))
+    Ok(BufferHandle::give_in_memory(copied, dst_device, dst_memory))
 }
 
 /// XLA's `DeviceAssignmentProto` for `replicas` replicas of `partitions` partitions laid out

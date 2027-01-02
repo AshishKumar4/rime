@@ -38,7 +38,7 @@ impl Shape {
 
     /// The number of elements. That it can be counted was checked when the program was read.
     pub fn count(&self) -> usize {
-        self.dims.iter().product::<u64>() as usize
+        if self.element == Element::Token { 0 } else { self.dims.iter().product::<u64>() as usize }
     }
 
     pub fn bytes(&self) -> usize {
@@ -51,7 +51,7 @@ impl Shape {
 
     /// A token's, which orders what takes it after what made it and holds nothing: as JAX's runtime tokens are.
     pub fn token() -> Self {
-        Self { element: Element::Pred, dims: vec![0] }
+        Self::scalar(Element::Token)
     }
 }
 
@@ -596,10 +596,6 @@ pub struct CustomCall {
     pub api_version: u32,
     pub has_side_effect: bool,
     pub config: CustomConfig,
-    /// Whether each operand is a `!stablehlo.token` (distinguished from `pred[0]`).
-    pub operand_tokens: Vec<bool>,
-    /// Whether each result is a `!stablehlo.token` (distinguished from `pred[0]`).
-    pub result_tokens: Vec<bool>,
     /// `(result_index, operand_index)` pairs from `output_operand_aliases`.
     pub aliases: Vec<(usize, usize)>,
     /// Logical dimensions per operand when wrapped by non-row-major `operand_layouts` (empty if all canonical).
@@ -1430,7 +1426,7 @@ impl Builder {
         }
         let Type::Tensor { dims, element, bounds, .. } = &self.module.types[ty] else {
             return Ok(matches!(&self.module.types[ty], Type::Other(name) if name == "token")
-                .then(|| (Shape::token(), vec![false])));
+                .then(|| (Shape::token(), Vec::new())));
         };
         let Type::Element(name) = &self.module.types[*element] else {
             return Ok(None);
@@ -1471,18 +1467,6 @@ impl Builder {
         match &self.module.types[ty] {
             Type::Tuple(items) => items.iter().map(|&sub| self.leaf_count(sub)).sum(),
             _ => 1,
-        }
-    }
-
-    fn flatten_type_is_tensor(&self, ty: TypeId, out: &mut Vec<bool>) {
-        match &self.module.types[ty] {
-            Type::Tuple(items) => {
-                for &sub in items {
-                    self.flatten_type_is_tensor(sub, out);
-                }
-            }
-            Type::Tensor { .. } => out.push(true),
-            _ => out.push(false),
         }
     }
 
@@ -1612,7 +1596,22 @@ impl Builder {
             let all: Option<Vec<_>> = items.iter().map(one).collect();
             all.filter(|all| all.len() == count).map_or_else(|| self.unfit(op, name), Ok)
         };
-        let sharding = |attrs: &[(String, AttrId)]| self.attr_sharding(attrs);
+        let sharding = |mut ty: TypeId, attrs: &[(String, AttrId)]| {
+            while let Type::Tuple(items) = &self.module.types[ty]
+                && let [one] = items.as_slice()
+            {
+                ty = *one;
+            }
+            let rank = match &self.module.types[ty] {
+                Type::Tensor { dims, .. } => dims.len(),
+                _ => 0,
+            };
+            let annotation = self.attr_sharding_with_mesh(attrs, rank)?.map(|(s, _)| s);
+            if annotation.is_some() && self.leaf_count(ty) != 1 {
+                return invalid("tuple function boundary cannot carry a single tensor sharding");
+            }
+            Ok(annotation)
+        };
         let space = |attrs: &[(String, AttrId)]| -> Result<Space, Error> {
             let Some(attr) = field(attrs, "mhlo.memory_kind") else {
                 return Ok(Space::Device);
@@ -1640,14 +1639,7 @@ impl Builder {
                 name == "jax.buffer_donor" && matches!(self.module.attrs[*attr], Attr::Bool(true) | Attr::Unit)
             });
             let sp = space(&attrs)?;
-            let sh = if leaves == 1 {
-                sharding(&attrs)?
-            } else {
-                if sharding(&attrs)?.is_some() {
-                    return invalid("tuple function argument cannot carry a single tensor sharding");
-                }
-                None
-            };
+            let sh = sharding(*in_ty, &attrs)?;
             for _ in 0..leaves {
                 params.push(Param { alias, donor, sharding: sh.clone(), space: sp });
             }
@@ -1658,14 +1650,7 @@ impl Builder {
         for (res_ty, attrs) in results.iter().zip(&result_attrs) {
             let leaves = self.leaf_count(*res_ty);
             let sp = space(attrs)?;
-            let sh = if leaves == 1 {
-                sharding(attrs)?
-            } else {
-                if sharding(attrs)?.is_some() {
-                    return invalid("tuple function result cannot carry a single tensor sharding");
-                }
-                None
-            };
+            let sh = sharding(*res_ty, attrs)?;
             for _ in 0..leaves {
                 flat_results.push(sh.clone());
                 spaces.push(sp);
@@ -4577,6 +4562,7 @@ impl Builder {
     fn attr_sharding_with_mesh(
         &self,
         attrs: &[(String, AttrId)],
+        rank: usize,
     ) -> Result<Option<ShardingWithMesh>, Error> {
         if let Some(attr) = field(attrs, "sdy.sharding") {
             let sharding = self.single_sharding(&self.module, attr)?;
@@ -4596,34 +4582,17 @@ impl Builder {
             let mesh = self.meshes.sharding_attr_mesh(&parsed, attr_id)?;
             return Ok(Some((sharding, mesh)));
         }
+        if let Some(attr) = field(attrs, "mhlo.sharding") {
+            let Attr::String(text) = &self.module.attrs[attr] else {
+                return invalid("mhlo.sharding must be a string");
+            };
+            return self.meshes.legacy(text, rank).map(|sharding| Some((sharding, None)));
+        }
         Ok(None)
     }
 
-    fn attr_sharding(&self, attrs: &[(String, AttrId)]) -> Result<Option<Sharding>, Error> {
-        Ok(self.attr_sharding_with_mesh(attrs)?.map(|(sharding, _)| sharding))
-    }
-
-    /// Extracts an explicit [`Sharding`] (and its mesh if named) carried by
-    /// `stablehlo.custom_call @Sharding` or `@xla.sdy.FuncResultSharding` via `sdy.sharding`,
-    /// `mhlo.frontend_attributes["xla.sdy.sharding"]`, or `mhlo.sharding = "{replicated}"`.
-    fn custom_call_sharding_with_mesh(
-        &self,
-        op: OpId,
-        rank: usize,
-    ) -> Result<Option<ShardingWithMesh>, Error> {
-        if let Some(found) = self.attr_sharding_with_mesh(&self.module.ops[op].attrs)? {
-            return Ok(Some(found));
-        }
-        if let Some(mhlo) = self.attr(op, "mhlo.sharding")
-            && let Attr::String(text) = &self.module.attrs[mhlo]
-            && text.trim() == "{replicated}"
-        {
-            return Ok(Some((
-                Sharding { dims: vec![crate::sharding::Dim::default(); rank], ..Sharding::default() },
-                None,
-            )));
-        }
-        Ok(None)
+    fn custom_call_sharding_with_mesh(&self, op: OpId, rank: usize) -> Result<Option<ShardingWithMesh>, Error> {
+        self.attr_sharding_with_mesh(&self.module.ops[op].attrs, rank)
     }
 
     fn custom_call_sharding(&self, op: OpId, rank: usize) -> Result<Option<Sharding>, Error> {
@@ -4923,16 +4892,6 @@ impl Builder {
             self.attr(op, "has_side_effect").map(|id| &self.module.attrs[id]),
             Some(Attr::Bool(true))
         );
-        let mut op_is_tensor = Vec::with_capacity(ins.len());
-        for &v in &self.module.ops[op].operands {
-            self.flatten_type_is_tensor(self.module.values[v], &mut op_is_tensor);
-        }
-        let mut res_is_tensor = Vec::with_capacity(outs.len());
-        for &v in &self.module.ops[op].results {
-            self.flatten_type_is_tensor(self.module.values[v], &mut res_is_tensor);
-        }
-        let operand_tokens: Vec<bool> = op_is_tensor.into_iter().map(|t| !t).collect();
-        let result_tokens: Vec<bool> = res_is_tensor.into_iter().map(|t| !t).collect();
         let layout_array = |name: &str| -> Result<Option<&[AttrId]>, Error> {
             let Some(id) = self.attr(op, name) else {
                 return Ok(None);
@@ -4951,8 +4910,7 @@ impl Builder {
         }
         let parse_layouts = |attr_name: &str,
                              layouts: Option<&[AttrId]>,
-                             shapes: &[Shape],
-                             tokens: &[bool]|
+                             shapes: &[Shape]|
          -> Result<Vec<Option<Vec<usize>>>, Error> {
             let mut parsed = vec![None; shapes.len()];
             let Some(items) = layouts else {
@@ -4961,22 +4919,16 @@ impl Builder {
             if items.len() != shapes.len() {
                 return self.unfit(op, attr_name);
             }
-            for (((&item, shape), &is_token), slot) in items.iter().zip(shapes).zip(tokens).zip(&mut parsed) {
+            for ((&item, shape), slot) in items.iter().zip(shapes).zip(&mut parsed) {
                 let Some(order) = self.listed(item) else {
                     return self.unfit(op, attr_name);
                 };
-                if is_token {
-                    if !order.is_empty() {
-                        return self.unfit(op, attr_name);
-                    }
-                } else {
-                    *slot = crate::options::validate_minor_to_major(&order, shape.dims.len())?;
-                }
+                *slot = crate::options::validate_minor_to_major(&order, shape.dims.len())?;
             }
             Ok(parsed)
         };
-        let parsed_op_layouts = parse_layouts("operand_layouts", op_layouts, ins, &operand_tokens)?;
-        let parsed_res_layouts = parse_layouts("result_layouts", res_layouts, outs, &result_tokens)?;
+        let parsed_op_layouts = parse_layouts("operand_layouts", op_layouts, ins)?;
+        let parsed_res_layouts = parse_layouts("result_layouts", res_layouts, outs)?;
         if let Some(tilings) = layout_array("result_tilings")?
             && !tilings.is_empty()
         {
@@ -5066,8 +5018,8 @@ impl Builder {
                     || res_leaves != 1
                     || res_idx >= outs.len()
                     || op_idx >= ins.len()
-                    || operand_tokens[op_idx]
-                    || result_tokens[res_idx]
+                    || ins[op_idx].element == Element::Token
+                    || outs[res_idx].element == Element::Token
                     || ins[op_idx].bytes() != outs[res_idx].bytes()
                     || aliases.iter().any(|&(r, o)| r == res_idx || o == op_idx)
                 {
@@ -5114,8 +5066,6 @@ impl Builder {
             api_version,
             has_side_effect,
             config,
-            operand_tokens,
-            result_tokens,
             aliases,
             operand_logical_dims: Vec::new(),
             result_logical_dims: Vec::new(),
@@ -9379,8 +9329,7 @@ fn recover_manuals_and_lower_maps(
         }
     }
     let local_const = |program: &Program, mut v: Value| -> Option<Literal> {
-        // Never fabricate a zero-element constant for `!stablehlo.token` (`Shape::token()` is
-        // `Pred[0]`): an explicit `dense<> : tensor<0xi1>` still resolves via `const_literals`.
+        // A token carries ordering even though it has no payload.
         if program.values[v].count() == 0 && program.values[v] != Shape::token() {
             return Some(Literal { bytes: Vec::new(), splat: false });
         }
