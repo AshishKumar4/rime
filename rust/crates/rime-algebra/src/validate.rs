@@ -249,27 +249,10 @@ fn parse_registered_binary(sym: &str) -> Option<BinaryPrim> {
     }
 }
 
-fn resolve_param_prim(p: &ParamPriceInfo) -> Option<ParamPrim> {
-    if p.op_checked {
-        let (kind, sym) = p.registered_op.as_ref()?;
-        return match kind.as_str() {
-            "binary" => {
-                if sym == "add" && p.prim_name == "add_any" {
-                    Some(ParamPrim::AddAny)
-                } else {
-                    parse_registered_binary(sym).map(ParamPrim::Binary)
-                }
-            }
-            "comparison" => parse_compare_prim(sym).map(ParamPrim::Compare),
-            "unary" => parse_unary_prim(sym).map(ParamPrim::Unary),
-            "shape" => parse_shaped_prim(sym).map(ParamPrim::Shaped),
-            "reduction" => parse_reduce_prim(sym).map(ParamPrim::Reduce),
-            "cast" if sym == "convert_element_type" => Some(ParamPrim::Convert),
-            "product" if sym == "dot_general" => Some(ParamPrim::Dot),
-            _ => None,
-        };
-    }
-    match p.prim_name.as_str() {
+/// Resolve the sole work-table name and verify its registration by object
+/// identity. Tangent addition and reduction monoids have distinct symbols.
+pub(crate) fn resolve_param_prim(p: &ParamPriceInfo) -> Option<ParamPrim> {
+    let prim = match p.prim_name.as_str() {
         "add_any" => Some(ParamPrim::AddAny),
         "convert_element_type" => Some(ParamPrim::Convert),
         "dot_general" => Some(ParamPrim::Dot),
@@ -281,7 +264,24 @@ fn resolve_param_prim(p: &ParamPriceInfo) -> Option<ParamPrim> {
             .or_else(|| parse_registered_binary(other).map(ParamPrim::Binary))
             .or_else(|| parse_compare_prim(other).map(ParamPrim::Compare))
             .or_else(|| parse_unary_prim(other).map(ParamPrim::Unary)),
+    }?;
+    if p.op_checked {
+        let (kind, symbol) = p.registered_op.as_ref()?;
+        let expected = match prim {
+            ParamPrim::AddAny => ("binary", "add"),
+            ParamPrim::Binary(op) => ("binary", binary_prim_str(op)),
+            ParamPrim::Compare(op) => ("comparison", compare_prim_str(op)),
+            ParamPrim::Unary(op) => ("unary", unary_prim_str(op)),
+            ParamPrim::Shaped(op) => ("shape", shaped_prim_str(op)),
+            ParamPrim::Reduce(op) => ("reduction", reduce_prim_str(op)),
+            ParamPrim::Convert => ("cast", "convert_element_type"),
+            ParamPrim::Dot => ("product", "dot_general"),
+        };
+        if (kind.as_str(), symbol.as_str()) != expected {
+            return None;
+        }
     }
+    Some(prim)
 }
 
 fn build_param_contract(p: &ParamPriceInfo, dtypes: &mut DtypeInterner) -> ParamContract {
@@ -594,58 +594,10 @@ mod tests {
     #[test]
     fn adapter_maps_add_any_pow_extended_eq_and_unusable_foreign_slot_through_kernel() {
         let params = vec![
-            ParamPriceInfo {
-                prim_name: "add_any".into(),
-                registered_op: Some(("binary".into(), "add".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
-            ParamPriceInfo {
-                prim_name: "pow".into(),
-                registered_op: Some(("binary".into(), "pow".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
-            ParamPriceInfo {
-                prim_name: "foreign_add".into(),
-                registered_op: None,
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
-            ParamPriceInfo {
-                prim_name: "eq".into(),
-                registered_op: Some(("comparison".into(), "eq".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
+            ParamPriceInfo::test_binding("add_any", Some(("binary", "add"))),
+            ParamPriceInfo::test_binding("pow", Some(("binary", "pow"))),
+            ParamPriceInfo::test_binding("foreign_add", None),
+            ParamPriceInfo::test_binding("eq", Some(("comparison", "eq"))),
         ];
         let spec = test_spec(
             vec![

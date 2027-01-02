@@ -173,6 +173,25 @@ pub struct ParamPriceInfo {
     pub shaped_axes: Vec<usize>,
 }
 
+#[cfg(test)]
+impl ParamPriceInfo {
+    pub(crate) fn test_binding(name: &str, registration: Option<(&str, &str)>) -> Self {
+        Self {
+            prim_name: name.into(),
+            registered_op: registration.map(|(kind, op)| (kind.into(), op.into())),
+            op_checked: true,
+            reduce_axes: Vec::new(),
+            convert_new_dtype: None,
+            reduce_precision_bits: None,
+            int_pow_exponent: None,
+            product: None,
+            shaped_kind: ShapedParamKind::Other,
+            shaped_dims: Vec::new(),
+            shaped_axes: Vec::new(),
+        }
+    }
+}
+
 /// Frozen `(shape, dtype)` expectation for one region output root.
 pub type RootContractSpec = (Option<Vec<usize>>, Option<String>);
 
@@ -634,7 +653,9 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
             let Some(p_idx) = view.child_int(3).and_then(|v| usize::try_from(v).ok()) else {
                 return Ok(unpriced());
             };
-            let Some(p_info) = spec.params.get(p_idx) else {
+            let Some(p_info) = spec.params.get(p_idx).filter(|p| matches!(
+                crate::validate::resolve_param_prim(p), Some(crate::validate::ParamPrim::Reduce(_))
+            )) else {
                 return Ok(unpriced());
             };
             let (Some((made, _)), Some(dtype)) = (view.result_type(), view.class_dtype(op_cls)) else {
@@ -696,7 +717,11 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
             if param.is_some() && info.is_none() {
                 return Ok(unpriced());
             }
-            let prim = info.map_or(op, |p| p.prim_name.as_str());
+            let prim = match info {
+                Some(p) if crate::validate::resolve_param_prim(p).is_some() => p.prim_name.as_str(),
+                Some(_) => return Ok(unpriced()),
+                None => op,
+            };
             return price_elementwise(spec, prim, info, &classes, extra, view);
         }
         "TermStepped" | "TermMerged" | "TermFinished" | "TermHeld" => {
@@ -1774,7 +1799,9 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
     let k = spec.keys as f64;
     let v = spec.values as f64;
     let d = spec.decay_keys as f64;
-    let r = (spec.tokens / spec.readout_stride.max(1)) as f64;
+    let r = spec.tokens.checked_div(spec.readout_stride).ok_or_else(|| {
+        AlgebraError::ExtractionFailed("zero chunk readout stride".into())
+    })? as f64;
 
     Ok(match view.op_name() {
         "ChunkSolve" => (Work::default(), f64::INFINITY),
@@ -1861,8 +1888,11 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
             }
         }
         "ChunkGram" => {
-            let Some((rows, _)) = view.child_shape(0) else { return Ok(unpriced()) };
-            let Some((cols, _)) = view.child_shape(1) else { return Ok(unpriced()) };
+            let Some((rows, lhs)) = view.child_shape(0) else { return Ok(unpriced()) };
+            let Some((cols, rhs)) = view.child_shape(1) else { return Ok(unpriced()) };
+            if lhs != spec.keys || rhs != spec.keys {
+                return Ok(unpriced());
+            }
             if spec.decay_keys == 1 {
                 let prod = spec.chunk_product(rows, spec.keys, cols, 1)?;
                 let extra_ops = Work {
@@ -1924,7 +1954,10 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
         }
         "ChunkMatmul" => {
             let Some((l_rows, l_cols)) = view.child_shape(0) else { return Ok(unpriced()) };
-            let Some((_, r_cols)) = view.child_shape(1) else { return Ok(unpriced()) };
+            let Some((r_rows, r_cols)) = view.child_shape(1) else { return Ok(unpriced()) };
+            if l_cols != r_rows {
+                return Ok(unpriced());
+            }
             (spec.chunk_product(l_rows, l_cols, r_cols, 1)?, 0.0)
         }
         "ChunkWritten" => {
@@ -2071,32 +2104,8 @@ mod tests {
             );
         }
         let params = vec![
-            ParamPriceInfo {
-                prim_name: "mul".to_string(),
-                registered_op: Some(("binary".to_string(), "mul".to_string())),
-                op_checked: true,
-                reduce_axes: Vec::new(),
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: Vec::new(),
-                shaped_axes: Vec::new(),
-            },
-            ParamPriceInfo {
-                prim_name: "add".to_string(),
-                registered_op: Some(("binary".to_string(), "add".to_string())),
-                op_checked: true,
-                reduce_axes: Vec::new(),
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: Vec::new(),
-                shaped_axes: Vec::new(),
-            },
+            ParamPriceInfo::test_binding("mul", Some(("binary", "mul"))),
+            ParamPriceInfo::test_binding("add", Some(("binary", "add"))),
         ];
 
         let price_spec = RegionPriceSpec {

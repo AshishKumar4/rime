@@ -132,7 +132,12 @@ fn type_terms(
     let mut users = vec![Vec::new(); n];
     let mut ready = Vec::new();
     let mut reads = vec![false; n];
-    let mut states = Vec::new();
+    // Carry can enter a region through an ordinary leaf. Reads is a
+    // declaration about that operand, independent of the TermState syntax.
+    let mut states: Vec<_> = graph.funcs[FuncId::Reads as usize].rows.iter()
+        .filter(|row| row.alive && row.out == 1)
+        .map(|row| class(row.cols.vals[0]))
+        .collect();
     for (index, &(_, ctor, pos)) in rows.iter().enumerate() {
         let row = &graph.ctors[ctor as usize].rows[pos];
         if ctor == CtorId::TermBundle {
@@ -1371,7 +1376,7 @@ mod tests {
         use crate::egraph::session::{NativeSession, TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed};
         use crate::engine::Saturation;
         use crate::extract::extract_greedy_dag_with;
-        use crate::pricing::{LeafPriceInfo, ParamPriceInfo, ShapedParamKind, sum_chosen_work};
+        use crate::pricing::{LeafPriceInfo, ParamPriceInfo, sum_chosen_work};
         use crate::validate::validate_checked_term_dag_with_spec;
         use rime_facts::catalog::target_by_generation;
         use rime_facts::op_work::FormsTable;
@@ -1385,19 +1390,7 @@ mod tests {
             itemsize_override: None,
             outside_work: None,
         };
-        let mk_param = |name: &str, sym: &str| ParamPriceInfo {
-            prim_name: name.into(),
-            registered_op: Some(("binary".into(), sym.into())),
-            op_checked: true,
-            reduce_axes: vec![],
-            convert_new_dtype: None,
-            reduce_precision_bits: None,
-            int_pow_exponent: None,
-            product: None,
-            shaped_kind: ShapedParamKind::Other,
-            shaped_dims: vec![],
-            shaped_axes: vec![],
-        };
+        let mk_param = |name: &str, sym: &str| ParamPriceInfo::test_binding(name, Some(("binary", sym)));
         let spec = RegionPriceSpec {
             target,
             schedule: PriceSchedule::Fused,
@@ -2057,7 +2050,6 @@ mod tests {
         use crate::engine::Saturation;
         use crate::pricing::{
             ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, RegionPriceSpec,
-            ShapedParamKind,
         };
         use crate::scan_rules::ChunkSpec;
         use rime_facts::catalog::target_by_sku;
@@ -2113,19 +2105,7 @@ mod tests {
             forbid_derivation_markers: false,
             forms_table: FormsTable::from_name(None),
             leaves,
-            params: vec![ParamPriceInfo {
-                prim_name: "add".into(),
-                registered_op: Some(("binary".into(), "add".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            }],
+            params: vec![ParamPriceInfo::test_binding("add", Some(("binary", "add")))],
             literals: Some(vec![]),
             expected_roots: Some(vec![(Some(vec![16]), Some("float32".into()))]),
             states: vec![],
@@ -2205,7 +2185,7 @@ mod tests {
         };
         let cspec = ChunkSpec {
             corrects: true,
-            scalar: false,
+            scalar: true,
             values_read: false,
             apart: 1,
             across: false,
@@ -2248,6 +2228,41 @@ mod tests {
             "72-deep stateful chain must never be extracted as stateless ChunkSubstituted"
         );
         assert_eq!(derived.dag.ops[derived.dag.root], CheckedOp::ChunkLoop);
+
+        // Q's shape follows from the chunk readout and state, even with no seed.
+        let mut matmul = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Str("Q".into()),
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkToken, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkEntering, children: vec![] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkMatmul, children: vec![1, 2] },
+                TypedNodeDef::Int(64), TypedNodeDef::Int(32), TypedNodeDef::Int(1),
+            ],
+            roots: vec![("root".into(), 3)],
+            seeds: vec![],
+            equations: 3,
+            depth: 2,
+            ..cjob.clone()
+        };
+        let derive = |spec, job: &TypedRegionJob| crate::egraph::driver::native_derive_scan_chunk(
+            spec, &pspec, job, true, 1000, NativeOracleConfig::default(),
+        );
+        let measured = derive(cspec, &matmul).unwrap().critical_work;
+        assert_eq!(measured.tf32_flops + measured.flops + 2.0 * measured.fused_multiply_adds,
+                   2.0 * 64.0 * 32.0 * 32.0);
+        assert!(derive(ChunkSpec { scalar: false, ..cspec }, &matmul).is_err());
+        matmul.seeds = vec![
+            TypedSeed::Set { func: FuncId::RowsOf, args: vec![1], val: 4 },
+            TypedSeed::Set { func: FuncId::ColumnsOf, args: vec![1], val: 5 },
+        ];
+        assert_eq!(derive(cspec, &matmul).unwrap().critical_work, measured);
+        matmul.seeds.push(TypedSeed::Set { func: FuncId::RowsOf, args: vec![1], val: 6 });
+        assert!(derive(cspec, &matmul).is_err());
+        matmul.seeds.clear();
+        matmul.nodes[0] = TypedNodeDef::Str("s".into());
+        assert!(derive(cspec, &matmul).is_err());
+        matmul.nodes[0] = TypedNodeDef::Str("unknown".into());
+        assert!(derive(cspec, &matmul).is_err());
 
         // Project away a costly unused state and replay the actual selected projection.
         let projected = TypedRegionJob {

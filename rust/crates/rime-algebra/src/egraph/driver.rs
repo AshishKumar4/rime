@@ -24,7 +24,7 @@ use crate::egraph::proof::{
     certify_scan_extraction, certify_term_extraction_with_source, is_uncertified,
 };
 use crate::egraph::session::{
-    FrozenPremises, NativeSession, TypedArg, TypedRegionJob, resolve_builtin_term_ruleset_key,
+    FrozenPremises, NativeSession, TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed, resolve_builtin_term_ruleset_key,
 };
 use crate::engine::{AlgebraError, MilpSession, Saturation, SaturationReport};
 use crate::extract::{
@@ -1109,7 +1109,18 @@ pub fn native_derive_scan_chunk_with_replay(
     oracle_cfg: NativeOracleConfig<'_>,
 ) -> Result<ChunkProposal, AlgebraError> {
     let mut sess = NativeSession::new();
-    sess.ingest_region_job(job)
+    let mut assertions = Vec::new();
+    let mut inputs = Vec::new();
+    for seed in &job.seeds {
+        if let TypedSeed::Set { func, args, val } = seed
+            && matches!(func, FuncId::RowsOf | FuncId::ColumnsOf | FuncId::Stateful)
+        {
+            assertions.push((*func, args, *val));
+        } else {
+            inputs.push(seed.clone());
+        }
+    }
+    sess.ingest_delta(&job.nodes, &inputs, &job.roots)
         .map_err(AlgebraError::ExtractionFailed)?;
     let sized = sess.egraph.total_rows();
     let (node_limit, iter_limit) = job.saturation.checked_limits(sized, job.depth)?;
@@ -1119,6 +1130,10 @@ pub fn native_derive_scan_chunk_with_replay(
         (chunk_spec.readout_stride, price_spec.readout_stride),
     ];
     if chunk_spec.across != price_spec.across
+        || chunk_spec.scalar != (price_spec.decay_keys == 1)
+        || (!chunk_spec.scalar && price_spec.decay_keys != price_spec.keys)
+        || price_spec.readout_stride == 0
+        || !price_spec.tokens.is_multiple_of(price_spec.readout_stride)
         || extents.iter().any(|&(n, size)| usize::try_from(n) != Ok(size))
     {
         return Err(AlgebraError::ExtractionFailed("scan and pricing extents disagree".into()));
@@ -1152,6 +1167,14 @@ pub fn native_derive_scan_chunk_with_replay(
     let mut c_st = 0u32;
     let _ = saturate_ruleset(&mut sess.egraph, st_rs, &mut c_st, usize::MAX, usize::MAX, &mut buf);
 
+    for (func, args, index) in assertions {
+        let derived = sess.lookup_i64_nodes(func, args).map_err(AlgebraError::ExtractionFailed)?;
+        if !matches!(job.nodes.get(index), Some(TypedNodeDef::Int(v)) if Some(*v) == derived) {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "scan {func:?} assertion disagrees with derived extents or state"
+            )));
+        }
+    }
     let facts = NativePricingFacts::from_egraph(&sess.egraph);
     let (bundle, chunk_works) =
         build_native_priced_chunk_graph(&sess.egraph, &facts, price_spec, Some("root"))?;
@@ -1204,6 +1227,9 @@ pub fn native_derive_scan_chunk_with_replay(
     let (critical_work, total_cost) = price_spec.check_dag_work_and_cost(
         &bundle.graph, &chunk_works, &selected.choices, root_cls,
     )?;
+    if total_cost.levels.iter().any(|level| !level.valued().is_finite()) {
+        return Err(AlgebraError::ExtractionFailed("selected scan has unresolved work".into()));
+    }
     Ok(ChunkProposal {
         extraction: NativeChunkDeriveResult {
             report, dag, critical_work, verdict_telemetry: selected.telemetry,
@@ -1652,7 +1678,6 @@ mod tests {
     use super::*;
     use crate::ast::{Expr, RuleSpec};
     use crate::egraph::compile::compile_runtime_native_ruleset;
-    use crate::egraph::session::{TypedNodeDef, TypedSeed};
     use crate::engine::DEFAULT_SATURATION;
     use crate::pricing::{
         LeafPriceInfo, ParamPriceInfo, PriceSchedule, RegionPriceSpec, ShapedParamKind,
@@ -1730,6 +1755,32 @@ mod tests {
                 assert_eq!(verdict == crate::milp::Optimality::Certified, expected);
             }
         }
+    }
+
+    #[test]
+    fn carry_prices_registered_ops_downstream_of_a_declared_state_leaf() {
+        let mut spec = test_price_spec(1, vec![ParamPriceInfo::test_binding("exp", Some(("unary", "exp")))]);
+        spec.schedule = PriceSchedule::Carry;
+        let job = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Int(0), TypedNodeDef::Int(1),
+                TypedNodeDef::Str("exp".into()),
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::TermUnary, children: vec![3, 2, 0] },
+                TypedNodeDef::Ctor { ctor: CtorId::TermUnary, children: vec![4, 2, 0] },
+            ],
+            seeds: vec![TypedSeed::Set { func: FuncId::Reads, args: vec![3], val: 1 }],
+            roots: vec![("main".into(), 5)],
+            equations: 2, depth: 2, admitted_rulesets: vec![],
+            saturation: DEFAULT_SATURATION,
+        };
+        let price = |spec: &RegionPriceSpec| native_price_traced_region(&job, spec, Some("main"), 0.0);
+        let priced = price(&spec).unwrap();
+        assert!(priced.total_seq_work.exponentials > 0.0);
+        assert!(priced.total_cost.levels[0].valued() > 0.0);
+        assert_eq!(priced.total_work.exponentials, 0.0);
+        spec.params[0].prim_name = "optimization_barrier".into();
+        assert!(price(&spec).is_err());
     }
 
     #[test]
@@ -1979,32 +2030,8 @@ mod tests {
             .stack_size(512 * 1024)
             .spawn(move || {
                 let params = vec![
-                    ParamPriceInfo {
-                        prim_name: "add".into(),
-                        registered_op: Some(("binary".into(), "add".into())),
-                        op_checked: true,
-                        reduce_axes: Vec::new(),
-                        convert_new_dtype: None,
-                        reduce_precision_bits: None,
-                        int_pow_exponent: None,
-                        product: None,
-                        shaped_kind: ShapedParamKind::Other,
-                        shaped_dims: Vec::new(),
-                        shaped_axes: Vec::new(),
-                    },
-                    ParamPriceInfo {
-                        prim_name: "exp".into(),
-                        registered_op: Some(("unary".into(), "exp".into())),
-                        op_checked: true,
-                        reduce_axes: Vec::new(),
-                        convert_new_dtype: None,
-                        reduce_precision_bits: None,
-                        int_pow_exponent: None,
-                        product: None,
-                        shaped_kind: ShapedParamKind::Other,
-                        shaped_dims: Vec::new(),
-                        shaped_axes: Vec::new(),
-                    },
+                    ParamPriceInfo::test_binding("add", Some(("binary", "add"))),
+                    ParamPriceInfo::test_binding("exp", Some(("unary", "exp"))),
                 ];
                 let mut spec = test_price_spec(2, params);
                 spec.leaves.get_mut(&1).unwrap().outside_work = Some(Work {
@@ -2142,19 +2169,7 @@ mod tests {
         assert_eq!(sess.egraph.term_vecs[tv_second].orig_enodes, vec![neg_b_e]);
 
         // Price leaf b as dearer than leaf a so extraction from `"second"` picks neg(a).
-        let params = vec![ParamPriceInfo {
-            prim_name: "neg".into(),
-            registered_op: Some(("unary".into(), "neg".into())),
-            op_checked: true,
-            reduce_axes: Vec::new(),
-            convert_new_dtype: None,
-            reduce_precision_bits: None,
-            int_pow_exponent: None,
-            product: None,
-            shaped_kind: ShapedParamKind::Other,
-            shaped_dims: Vec::new(),
-            shaped_axes: Vec::new(),
-        }];
+        let params = vec![ParamPriceInfo::test_binding("neg", Some(("unary", "neg")))];
         let mut spec = test_price_spec(2, params);
         spec.leaves.get_mut(&1).unwrap().outside_work = Some(Work {
             flops: 1_000_000.0,
@@ -2541,19 +2556,7 @@ mod tests {
             FactWitness::InputSeed { seed_idx: u32::MAX },
         );
         let mut rs_spec = test_price_spec(2, Vec::new());
-        rs_spec.params.push(ParamPriceInfo {
-            prim_name: "dot".into(),
-            registered_op: Some(("dot_general".into(), "dot_general".into())),
-            op_checked: true,
-            reduce_axes: Vec::new(),
-            convert_new_dtype: None,
-            reduce_precision_bits: None,
-            int_pow_exponent: None,
-            product: None,
-            shaped_kind: ShapedParamKind::Other,
-            shaped_dims: Vec::new(),
-            shaped_axes: Vec::new(),
-        });
+        rs_spec.params.push(ParamPriceInfo::test_binding("dot", Some(("dot_general", "dot_general"))));
         let rs_facts = NativePricingFacts::from_egraph(&rs_sess.egraph);
         let rs_bundle =
             build_native_priced_term_graph(&rs_sess.egraph, &rs_facts, &rs_spec, Some("derive"))
