@@ -1305,7 +1305,7 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                     }
                     Err(err) => return err,
                 };
-    
+
                 let reg_api = unsafe { (*ext_ptr).api };
                 if reg_api.is_null() {
                     return unsafe {
@@ -1317,7 +1317,7 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                         make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::launch_kernel is null")
                     };
                 };
-    
+
                 let params = XLA_FFI_KernelLaunchParams {
                     struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
                     extension_start: ptr::null_mut(),
