@@ -76,11 +76,19 @@ pub(super) fn idle_barriers(code: &mut Function) {
     }) {
         return;
     }
+    // The last cut before a loop can separate register initialization
+    // from that loop's first asynchronous issue. Keep its placement even
+    // when an earlier synchronization also covers the incoming edges.
+    let headers: Vec<_> = code.blocks.iter().enumerate()
+        .map(|(i, b)| b.pred.iter().any(|&p| p >= i)).collect();
     for (i, block) in code.blocks.iter_mut().enumerate() {
+        let mut cuts = block.ops.iter().filter(|s| full_barrier(s)).count();
+        let enters_loop = block.succ.iter().any(|&next| next > i && headers[next]);
         let mut busy = i != 0 || !block.pred.is_empty();
         block.ops.retain(|s| {
             if full_barrier(s) {
-                std::mem::take(&mut busy)
+                cuts -= 1;
+                std::mem::take(&mut busy) || (cuts == 0 && enters_loop)
             } else {
                 busy |= !s.pure() && !matches!(s.inst, Inst::Load { space: Space::Param, .. });
                 true

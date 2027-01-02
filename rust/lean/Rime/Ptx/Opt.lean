@@ -188,18 +188,21 @@ The latter is needed to compose with the next block or next loop iteration. -/
 inductive Action where
   | quiet
   | sync
+  | retained
   | communicate (payload : Nat)
 
 def prune : Bool → List Action → List Action
   | _, [] => []
   | busy, .quiet :: xs => .quiet :: prune busy xs
   | busy, .sync :: xs => if busy then .sync :: prune false xs else prune false xs
+  | _, .retained :: xs => .retained :: prune false xs
   | _, .communicate a :: xs => .communicate a :: prune true xs
 
 def cuts : Bool → List Action → List (Bool × Nat) × Bool
   | busy, [] => ([], busy)
   | busy, .quiet :: xs => cuts busy xs
   | _, .sync :: xs => cuts false xs
+  | _, .retained :: xs => cuts false xs
   | busy, .communicate a :: xs =>
     let tail := cuts true xs
     ((!busy, a) :: tail.1, tail.2)

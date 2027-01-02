@@ -23,9 +23,13 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
     let regs = &mut code.regs;
     for lp in cfg::loops(blocks) {
         let mut writes = HashMap::<Id, usize>::new();
+        let mut users = HashMap::<Id, usize>::new();
         for &b in &lp.body {
             for &r in blocks[b].ops.iter().flat_map(|s| &s.writes) {
                 *writes.entry(r).or_default() += 1;
+            }
+            for &r in blocks[b].ops.iter().flat_map(|s| &s.reads) {
+                *users.entry(r).or_default() += 1;
             }
         }
         let mut steps = HashMap::new();
@@ -54,8 +58,14 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
             let allowed = s.guard.is_none() && !regs.fixed.contains(dst)
                 && s.reads.iter().all(|r| !regs.fixed.contains(r));
             let words = regs.ty[*dst].bytes().div_ceil(4);
+            // A cheap derived address belongs in the preheader only if
+            // carrying it replaces at least as many live operand words.
+            let released: u32 = s.reads.iter()
+                .filter(|&&r| users.get(&r) == Some(&1) && out[lp.latch].contains(&r))
+                .map(|&r| regs.ty[r].bytes().div_ceil(4)).sum();
             if allowed && !observed.contains(dst) && writes.get(dst) == Some(&1)
                 && s.reads.iter().all(|r| !writes.contains_key(r))
+                && (released >= words || matches!(op, S::MulLoU64 | S::MulWideU32))
                 && matches!(op, S::AddU32 | S::AddU64 | S::SubU32 | S::SubU64 | S::MulLoU32 | S::MulLoU64
                     | S::MulWideU32 | S::ShlB32 | S::ShlB64 | S::ShrU32 | S::ShrU64 | S::AndB32 | S::OrB64
                     | S::CvtU64U32 | S::MovU32 | S::MovU64)

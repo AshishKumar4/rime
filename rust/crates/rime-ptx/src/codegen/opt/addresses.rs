@@ -91,7 +91,7 @@ impl Sums {
         }
     }
 
-    pub fn rewrite(&mut self, s: &Op, v: &mut Values, regs: &mut Registers, uses: &HashMap<Id, usize>) -> Option<Op> {
+    pub fn rewrite(&mut self, s: &Op, v: &mut Values, regs: &mut Registers, uses: &HashMap<Id, super::gvn::Uses>) -> Option<Op> {
         let Inst::Scalar { op: op @ (S::AddU32 | S::AddU64), dst, srcs } = &s.inst else { return None };
         let width = op.typing().result.bits;
         let ty = regs.ty[*dst];
@@ -119,7 +119,7 @@ impl Sums {
         // inner sum, so this does not introduce an extra dynamic add.
         for (first, second) in [(0, 1), (1, 0)] {
             let Arg::Reg(inner) = srcs[first] else { continue };
-            if uses.get(&inner) != Some(&1) || !self.uniform(v, &srcs[second]) {
+            if uses.get(&inner).is_none_or(|u| u.total != 1) || !self.uniform(v, &srcs[second]) {
                 continue;
             }
             if let Some((kind, [left, right])) = v.expression(&srcs[first])

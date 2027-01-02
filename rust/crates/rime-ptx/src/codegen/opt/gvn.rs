@@ -58,8 +58,14 @@ struct Region {
     loads: Loads,
 }
 
+#[derive(Default)]
+pub(super) struct Uses {
+    pub total: usize,
+    remaining: usize,
+}
+
 impl Region {
-    fn number(&mut self, s: &Op, regs: &mut Registers) -> Option<Op> {
+    fn number(&mut self, s: &Op, regs: &mut Registers, uses: &HashMap<Id, Uses>) -> Option<Op> {
         let Inst::Scalar { op, dst, srcs } = &s.inst else { return None };
         let ty = regs.ty[*dst];
         // A literal move needs no live source. Sharing one turns independent
@@ -70,16 +76,21 @@ impl Region {
             return None;
         }
         let v = &mut self.values;
-        // A power-of-two decomposition already using an AND for its low
-        // bits should expose the complementary high bits as a shift. A
-        // standalone constant division retains its original spelling.
+        // Expose high and low bits together when the remainder occurs
+        // first. For a quotient-first pair, PTXAS can already reuse the
+        // quotient for the subsequent remainder.
         if matches!(op, S::DivU32 | S::DivU64)
             && let [x, Arg::Imm(d)] = srcs.as_slice()
             && d.bits().is_power_of_two() && d.bits().trailing_zeros() < op.typing().result.bits
         {
-            let (mask, shift) = if *op == S::DivU32 { (S::AndB32, S::ShrU32) } else { (S::AndB64, S::ShrU64) };
-            let low = [x.clone(), Arg::Imm(Imm::Hex(d.bits() - 1))];
-            if self.known.get(&v.key(mask, ty, &low)).is_some_and(|&r| v.current(r)) {
+            let (rem, mask, shift) = if *op == S::DivU32 {
+                (S::RemU32, S::AndB32, S::ShrU32)
+            } else {
+                (S::RemU64, S::AndB64, S::ShrU64)
+            };
+            if let Some(&r) = self.known.get(&v.key(rem, ty, srcs)) && v.current(r) {
+                let low = vec![x.clone(), Arg::Imm(Imm::Hex(d.bits() - 1))];
+                v.ops[r.1 - 1] = Op::scalar(mask, r.0, low);
                 let amount = u64::from(d.bits().trailing_zeros());
                 return Some(Op::scalar(shift, *dst, vec![x.clone(), Arg::Imm(Imm::Dec(amount))]));
             }
@@ -103,14 +114,20 @@ impl Region {
             return None;
         }
         let key = v.key(*op, ty, srcs);
-        if let Some(&previous) = self.known.get(&key) && v.current(previous) {
+        // Do not resurrect a dead predicate or a rematerializable base
+        // plus offset. The latter can denote different logical stages
+        // sharing one physical address.
+        if let Some(&previous) = self.known.get(&key) && v.current(previous)
+            && (uses.get(&previous.0).is_some_and(|u| u.remaining > 0)
+                || (ty != PtxType::Pred && !matches!(op, S::AddU32 | S::AddU64)))
+        {
             return Some(Op::scalar(mov(ty)?, *dst, vec![Arg::Reg(previous.0)]));
         }
         self.known.insert(key, Value(*dst, v.ops.len() + 1));
         None
     }
 
-    fn visit(&mut self, mut s: Op, regs: &mut Registers, uses: &HashMap<Id, usize>, facts: NvidiaTargetFacts) {
+    fn visit(&mut self, mut s: Op, regs: &mut Registers, uses: &HashMap<Id, Uses>, facts: NvidiaTargetFacts) {
         let v = &mut self.values;
         v.propagate(&mut s, regs);
         v.fold_offset(&mut s, regs);
@@ -127,7 +144,7 @@ impl Region {
                     s = replacement;
                 }
             }
-            if let Some(replacement) = self.number(&s, regs) {
+            if let Some(replacement) = self.number(&s, regs, uses) {
                 s = replacement;
             }
         }
@@ -141,13 +158,18 @@ pub(super) fn simplify(code: &mut Function, facts: NvidiaTargetFacts) {
         if block.locked {
             continue;
         }
-        let mut uses = HashMap::<Id, usize>::new();
+        let mut uses = HashMap::<Id, Uses>::new();
         for &r in block.ops.iter().flat_map(|s| &s.reads) {
-            *uses.entry(r).or_default() += 1;
+            let u = uses.entry(r).or_default();
+            u.total += 1;
+            u.remaining += 1;
         }
         let mut state = Region::default();
         let mut out = Vec::with_capacity(block.ops.len());
         for op in block.ops.drain(..) {
+            for r in &op.reads {
+                uses.get_mut(r).unwrap().remaining -= 1;
+            }
             if op.pure() || matches!(op.inst, Inst::Load { .. } | Inst::Store { .. }) {
                 state.visit(op, &mut code.regs, &uses, facts);
             } else {
