@@ -3,6 +3,7 @@ use crate::codegen::abi::compute_ptx_blake3;
 use crate::codegen::inst::{PtxBody, PtxInst, PtxStmt, ScalarOp};
 use crate::codegen::ir::{KernelDirectives, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::numbers::{self, Argument, Shape};
+use crate::ptxas::{assemble_ptx, probe_ptxas_version, ptxas_scratch_dir, ptxas_supports_target, resolve_ptxas_from_env};
 use rime_facts::TargetSm;
 
 const TARGETS: [TargetSm; 7] = [
@@ -53,6 +54,41 @@ fn compare_all(lines: &str, check: impl Fn(&[PtxStmt])) {
 
 fn scalar_count(body: &[PtxStmt], kind: ScalarOp) -> usize {
     body.iter().filter(|stmt| matches!(stmt, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if *op == kind)).count()
+}
+
+#[test]
+fn relaxed_conversion_and_bit_identities_preserve_storage_width_and_class() {
+    let raw = kernel("
+        cvt.u16.u32 %r2, 65537;
+        setp.lt.u32 %p0, %r1, %r0;
+        selp.u32 %r3, 65538, 131075, %p0;
+        cvt.u16.u32 %r4, %r3;
+        or.b32 %f0, %r0, 0;
+        mov.b32 %r5, %f0;
+        add.u32 %r6, %r4, %r2;
+        add.u32 %r7, %r6, %r5;
+        st.global.u32 [%d1], %r7;
+    ");
+    let expected = execute(&raw);
+    let ptxas = resolve_ptxas_from_env().unwrap().map(|path| {
+        let version = probe_ptxas_version(&path).unwrap().0;
+        (path, version)
+    });
+    for sm in TARGETS {
+        let result = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap(), &[]).unwrap();
+        assert_eq!(execute(&result), expected);
+        let body = result.body.stmts().unwrap();
+        assert_eq!(scalar_count(body, ScalarOp::CvtU16U32), 2);
+        assert_eq!(scalar_count(body, ScalarOp::OrB32), 0);
+        if let Some((path, version)) = &ptxas && ptxas_supports_target(*version, sm) {
+            let module = crate::codegen::ir::PtxModule {
+                ptx_version: sm.min_ptx_isa().unwrap(),
+                target_sm: sm, kernels: vec![result], mma_throughput: false,
+            };
+            let scratch = ptxas_scratch_dir(&std::env::current_dir().unwrap().join("target")).unwrap();
+            assemble_ptx(&module.emit_text().unwrap(), sm, path, &scratch, &[]).unwrap();
+        }
+    }
 }
 
 #[test]

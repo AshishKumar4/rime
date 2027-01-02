@@ -2,7 +2,7 @@
 //! multiplication by an exactly representable reciprocal with explicit RN.
 
 use super::analysis::Values;
-use super::ir::{Arg, Id, Inst, Op, Registers, mov};
+use super::ir::{Arg, Id, Inst, Op, Registers};
 use crate::codegen::inst::{Imm, ScalarOp as S, SpecialReg};
 use crate::codegen::ir::PtxType;
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -37,11 +37,16 @@ impl Values {
     /// Pull truncation through selects. The wide expression may have other
     /// users, so retain its definition until liveness proves it dead.
     fn half(&self, dst: Id, a: &Arg, regs: &Registers) -> Option<Op> {
+        // cvt allows wider destinations and implicitly extends its result.
+        // Neither selp nor mov has this relaxed typing rule.
+        if !matches!(regs.ty[dst], PtxType::B16 | PtxType::U16) {
+            return None;
+        }
         if let Some((S::SelpU32 | S::SelpB32, [left, right, pred])) = self.expression(a) {
             let srcs = vec![self.narrow(left, regs)?, self.narrow(right, regs)?, pred.clone()];
             return Some(Op::scalar(S::SelpU16, dst, srcs));
         }
-        Some(Op::scalar(S::MovB16, dst, vec![self.narrow(a, regs)?]))
+        regs.identity(dst, &self.narrow(a, regs)?)
     }
 
     fn cancel_swizzle(&self, a: &Arg, b: &Arg) -> Option<Arg> {
@@ -70,11 +75,10 @@ impl Values {
             && wide == from && srcs == fields && regs.ty[*src] == regs.ty[*dst]
             && srcs.iter().all(|&r| self.get(r).1 == self.get(srcs[0]).1)
         {
-            return Some(Op::scalar(mov(regs.ty[*dst])?, *dst, vec![Arg::Reg(*src)]));
+            return regs.identity(*dst, &Arg::Reg(*src));
         }
         let Inst::Scalar { op, dst, srcs } = &s.inst else { return None };
-        let ty = regs.ty[*dst];
-        let copy = |a: &Arg| Some(Op::scalar(mov(ty)?, *dst, vec![a.clone()]));
+        let copy = |a: &Arg| regs.identity(*dst, a);
         let replace = |op, srcs| Some(Op::scalar(op, *dst, srcs));
         let width = op.typing().result.bits;
         match (*op, srcs.as_slice()) {

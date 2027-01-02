@@ -163,6 +163,35 @@ theorem hoist_common_prefix (xs : List Point) (rf : File) (g : Nat) (choose : UI
     (choose ((execute xs rf).1 g), execute xs rf) = (choose (rf g), execute xs rf) := by
   rw [guard_survives xs rf g untouched]
 
+/-- `test_ahead` moves the sole definition of the second predicate.
+There are two executions on the bypass edge: originally only the first
+branch, afterwards a pure comparison and that branch. Its result is dead
+on that edge. On the other edge both executions take the same second
+branch and deliver the same state to its continuation. -/
+def testChain (early : Bool) (outer inner : Nat) (cmp : File → UInt64)
+    (branch : UInt64 → Bool) (target : UInt64 → Nat) (bypass : Nat)
+    (rf : File) : Nat × File :=
+  let afterCmp := commit id rf [(inner, cmp rf)]
+  let before := if early then afterCmp else rf
+  if branch (before outer) then (target (afterCmp inner), afterCmp) else (bypass, before)
+
+theorem test_ahead (outer inner : Nat) (cmp : File → UInt64)
+    (branch : UInt64 → Bool) (target : UInt64 → Nat) (bypass : Nat)
+    (rf : File) (disjoint : outer ≠ inner) (live : Nat → Nat → Prop)
+    (privatePred : ¬ live bypass inner) :
+    let old := testChain false outer inner cmp branch target bypass rf
+    let new := testChain true outer inner cmp branch target bypass rf
+    old.1 = new.1 ∧ ∀ r, live old.1 r → old.2 r = new.2 r := by
+  have keep (r : Nat) (ne : inner ≠ r) :
+      commit id rf [(inner, cmp rf)] r = rf r := by
+    simp [commit, written, ne]
+  cases h : branch (rf outer) with
+  | true => simp [testChain, keep outer (Ne.symm disjoint), h]
+  | false =>
+    simp [testChain, keep outer (Ne.symm disjoint), h]
+    intro r hr
+    exact (keep r (fun e => privatePred (e.symm ▸ hr))).symm
+
 /-- Version numbers count *all* writes, including may-writes. When an
 expression's operand stamps survive a suffix, its inputs still agree at
 re-evaluation, even if other names are overwritten arbitrarily often. -/
@@ -180,6 +209,81 @@ theorem available (rf : File) (ws : Writes) (inputs : List Nat) (f : List UInt64
   have hz := current r hr
   have hp : 0 < stamps r ws := List.countP_pos_iff.mpr ⟨(r, v), hd, by simp⟩
   omega
+
+/-! Scalar loads and forwarding. Fix the space, width and displacement in
+the cache key. A memory image maps the remaining address word to the exact
+bit pattern a scalar load of this type returns. An effect carries an
+arbitrary replacement image, so no disjointness is assumed between bases. -/
+abbrev Image := UInt64 → UInt64
+
+structure Machine where
+  rf : File
+  memory : Image
+
+def put (s : Machine) (dst : Nat) (word : UInt64) : Machine :=
+  { s with rf := commit id s.rf [(dst, word)] }
+
+def load (s : Machine) (base dst : Nat) : Machine :=
+  put s dst (s.memory (s.rf base))
+
+def store (s : Machine) (base src : Nat) : Machine :=
+  { s with memory := fun addr => if addr = s.rf base then s.rf src else s.memory addr }
+
+inductive Between where
+  | write (dst : Nat) (word : UInt64)
+  | effect (memory : Image)
+
+def runBetween : List Between → Machine → Machine
+  | [], s => s
+  | .write d w :: xs, s => runBetween xs (put s d w)
+  | .effect m :: xs, s => runBetween xs { s with memory := m }
+
+/-- A cache hit requires both original versions. A predicated definition
+also changes its version (the written word may be its previous value).
+Every store, fence, collective, async op or control boundary clears it. -/
+def hit (base src : Nat) : List Between → Bool
+  | [] => true
+  | .write d _ :: xs => d != base && d != src && hit base src xs
+  | .effect _ :: _ => false
+
+def readOrReuse (base src dst : Nat) (xs : List Between) (s : Machine) : Machine :=
+  let atUse := runBetween xs s
+  if hit base src xs then put atUse dst (atUse.rf src) else load atUse base dst
+
+theorem load_transfer (base src dst : Nat) (xs : List Between) (s : Machine)
+    (known : s.memory (s.rf base) = s.rf src) :
+    readOrReuse base src dst xs s = load (runBetween xs s) base dst := by
+  induction xs generalizing s with
+  | nil => simp [readOrReuse, runBetween, hit, load, known]
+  | cons hd tl ih =>
+    cases hd with
+    | effect m => simp [readOrReuse, hit]
+    | write d word =>
+      by_cases db : d = base
+      · simp [readOrReuse, hit, db]
+      by_cases ds : d = src
+      · simp [readOrReuse, hit, ds]
+      have still : (put s d word).memory ((put s d word).rf base) = (put s d word).rf src := by
+        simp [put, commit, written, db, ds, known]
+      simpa [readOrReuse, hit, db, ds, runBetween] using ih (put s d word) still
+
+theorem load_reuse (base src dst : Nat) (xs : List Between) (s : Machine) :
+    let first := load s base src
+    (if src = base then load (runBetween xs first) base dst else readOrReuse base src dst xs first) =
+      load (runBetween xs first) base dst := by
+  by_cases h : src = base
+  · simp [h]
+  · simp only [ite_eq_right h]
+    apply load_transfer
+    simp [load, put, commit, written, h]
+
+/-- A full-width store followed by a load of the same type. A narrower
+store is not entered in this cache, since it truncates its source. -/
+theorem store_forward (base src dst : Nat) (xs : List Between) (s : Machine) :
+    readOrReuse base src dst xs (store s base src) =
+      load (runBetween xs (store s base src)) base dst := by
+  apply load_transfer
+  simp [store]
 
 /-! `idle_barriers` carries a single bit through a block. `busy` means a
 communication has occurred since the last full cut. Compare the cut before
@@ -226,19 +330,81 @@ theorem thread_part_last (w : Std.U32) (base lane offset : Std.U64) (hw : w.val 
   intro r hr
   rw [hr, ← Nat.add_mod, ht, ← Nat.add_mod, Nat.mod_add_mod, Nat.add_right_comm]
 
-/-- A loop-carried address product, advanced once per back edge. -/
-def stride (w iv step scale : Nat) : Nat → Nat
-  | 0 => iv * scale % 2 ^ w
-  | n + 1 => (stride w iv step scale n + step * scale % 2 ^ w) % 2 ^ w
+/-! The header reads the product before the only update of the induction
+variable. The body may use it in deciding whether to exit and in any
+register or memory updates. On an exit the fresh temporary is unobservable.
+Fuel counts visits, so a preheader multiply and a latch add require no
+matching instruction on the original edge. -/
+abbrev Body := Machine → Nat → Nat → Bool × Machine
 
-theorem stride_reduced (w iv step scale n : Nat) :
-    stride w iv step scale n = (iv + n * step) * scale % 2 ^ w := by
-  induction n with
-  | zero => simp [stride]
+def productLoop (w step scale : Nat) (body : Body) : Nat → Nat → Machine → Machine
+  | 0, _, s => s
+  | fuel + 1, i, s =>
+    let e := body s i (i * scale % 2 ^ w)
+    if e.1 then productLoop w step scale body fuel ((i + step) % 2 ^ w) e.2 else e.2
+
+def carriedLoop (w step delta : Nat) (body : Body) : Nat → Nat → Nat → Machine → Machine
+  | 0, _, _, s => s
+  | fuel + 1, i, acc, s =>
+    let e := body s i acc
+    if e.1 then carriedLoop w step delta body fuel ((i + step) % 2 ^ w) ((acc + delta) % 2 ^ w) e.2 else e.2
+
+theorem stride_reduced (w step scale : Nat) (body : Body) (fuel i : Nat) (s : Machine) :
+    carriedLoop w step (step * scale % 2 ^ w) body fuel i (i * scale % 2 ^ w) s =
+      productLoop w step scale body fuel i s := by
+  induction fuel generalizing i s with
+  | zero => rfl
   | succ n ih =>
-    rw [stride, ih, Nat.mod_add_mod, Nat.add_mod_mod]
-    congr 1
-    ring
+    have update :
+        (i * scale % 2 ^ w + step * scale % 2 ^ w) % 2 ^ w =
+          ((i + step) % 2 ^ w * scale) % 2 ^ w := by
+      rw [← Nat.add_mod, ← Nat.add_mul]
+      conv_lhs => rw [Nat.mul_mod]
+      conv_rhs => rw [Nat.mul_mod, Nat.mod_mod]
+    rw [carriedLoop, productLoop, update, ih]
+
+/-- Hoisting a pure header definition `dst := f(args)`. The preheader is
+the only external entry, the body does not write dst, and its inputs have
+the same value at each backedge. The initial value of dst is not read
+before the definition. The body observes the full state, including dst. -/
+def headerLoop (init : Machine → Machine) (body : Machine → Bool × Machine) :
+    Nat → Machine → Machine
+  | 0, s => s
+  | n + 1, s =>
+    let step := body (init s)
+    if step.1 then headerLoop init body n step.2 else step.2
+
+theorem hoist_invariant (dst : Nat) (f : Machine → UInt64) (body : Machine → Bool × Machine)
+    (stable : ∀ s, (body (put s dst (f s))).1 = true →
+      f (body (put s dst (f s))).2 = f s)
+    (preserved : ∀ s, (body (put s dst (f s))).1 = true →
+      (body (put s dst (f s))).2.rf dst = f s)
+    (fuel : Nat) (s : Machine) :
+    headerLoop id body (fuel + 1) (put s dst (f s)) =
+      headerLoop (fun state => put state dst (f state)) body (fuel + 1) s := by
+  induction fuel generalizing s with
+  | zero => simp [headerLoop]
+  | succ n ih =>
+    let e := body (put s dst (f s))
+    change (if e.1 then headerLoop id body (n + 1) e.2 else e.2) =
+      (if e.1 then headerLoop (fun state => put state dst (f state)) body (n + 1) e.2 else e.2)
+    split
+    · rename_i h
+      let t := e.2
+      have same : put t dst (f t) = t := by
+        have v : f t = t.rf dst := (stable s h).trans (preserved s h).symm
+        have unchanged : commit id t.rf [(dst, t.rf dst)] = t.rf := by
+          funext r
+          by_cases e : dst = r
+          · subst r; simp [commit, written]
+          · simp [commit, written, e]
+        rw [v]
+        unfold put
+        rw [unchanged]
+      have equal := ih t
+      rw [same] at equal
+      exact equal
+    · rfl
 
 theorem stride_delta (w : Std.U32) (step scale : Std.U64) (hw : w.val ≤ 64) :
     codegen.semantics.mul_lo w step scale ⦃ r => r.val = step.val * scale.val % 2 ^ w.val ⦄ := by
@@ -269,10 +435,15 @@ theorem cancel_swizzle (s : rime_cute.swizzle.Swizzle) (x : Std.U32)
 #print axioms allocation_trace
 #print axioms dead_transfer
 #print axioms hoist_common_prefix
+#print axioms test_ahead
 #print axioms available
+#print axioms load_transfer
+#print axioms load_reuse
+#print axioms store_forward
 #print axioms preserve_cuts
 #print axioms thread_part_last
 #print axioms stride_reduced
+#print axioms hoist_invariant
 #print axioms stride_delta
 #print axioms remainder_from_quotient
 #print axioms reshape_index
