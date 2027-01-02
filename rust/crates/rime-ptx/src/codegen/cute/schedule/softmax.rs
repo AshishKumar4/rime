@@ -826,19 +826,29 @@ pub(super) fn emit_softmax_gradient(
                 body, spec, ex2, &format!("P2J_{op_idx}"),
                 |b| b.append(&mut publish_waits),
                 |b, swz_reg| {
-                    b.extend([
-                        format!("add.u32 %r_p_off, %r_p_st_base, {swz_reg};"),
-                        "st.shared.v4.b32 [%r_p_off], {%r_p0, %r_p1, %r_p2, %r_p3};".into(),
-                        format!("add.u32 %r_p_off, %r_ds_st_base, {swz_reg};"),
-                        "st.shared.v4.b32 [%r_p_off], {%r_ds0, %r_ds1, %r_ds2, %r_ds3};".into(),
+                    b.emit_all([
+                        Line::scalar(Alu::AddU32, "%r_p_off", [vreg_op("%r_p_st_base"), vreg_op(&swz_reg)]),
+                        Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_p0"), vreg_op("%r_p1"), vreg_op("%r_p2"), vreg_op("%r_p3")], addr: ins::Addr::from("%r_p_off") }),
+                        Line::scalar(Alu::AddU32, "%r_p_off", [vreg_op("%r_ds_st_base"), vreg_op(&swz_reg)]),
+                        Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_ds0"), vreg_op("%r_ds1"), vreg_op("%r_ds2"), vreg_op("%r_ds3")], addr: ins::Addr::from("%r_p_off") }),
                     ]);
                     if ds_dq_off.is_some() {
-                        b.extend([
-                            format!("@%p_same_cta add.u32 %r_p_off, %r_ds_dq_local, {swz_reg};"),
-                            "@%p_same_cta st.shared.v4.b32 [%r_p_off], {%r_ds0, %r_ds1, %r_ds2, %r_ds3};".into(),
-                            format!("@%p_peer_cta cvt.u64.u32 %rd_p_peer, {swz_reg};"),
-                            "@%p_peer_cta add.u64 %rd_p_peer, %rd_ds_dq_peer, %rd_p_peer;".into(),
-                            "@%p_peer_cta st.shared::cluster.v4.b32 [%rd_p_peer], {%r_ds0, %r_ds1, %r_ds2, %r_ds3};".into(),
+                        let store = |space, addr: &str| Typed::Store {
+                            space, ty: PtxTy::B32, addr: addr.into(),
+                            src: ["%r_ds0", "%r_ds1", "%r_ds2", "%r_ds3"].map(vreg_op).to_vec(),
+                        };
+                        b.emit_all([
+                            Line::guarded("%p_same_cta", false, Typed::Scalar {
+                                op: Alu::AddU32, dst: "%r_p_off".into(), srcs: vec![vreg_op("%r_ds_dq_local"), vreg_op(swz_reg)],
+                            }),
+                            Line::guarded("%p_same_cta", false, store(ins::Space::Shared, "%r_p_off")),
+                            Line::guarded("%p_peer_cta", false, Typed::Scalar {
+                                op: Alu::CvtU64U32, dst: "%rd_p_peer".into(), srcs: vec![vreg_op(swz_reg)],
+                            }),
+                            Line::guarded("%p_peer_cta", false, Typed::Scalar {
+                                op: Alu::AddU64, dst: "%rd_p_peer".into(), srcs: vec![vreg_op("%rd_ds_dq_peer"), vreg_op("%rd_p_peer")],
+                            }),
+                            Line::guarded("%p_peer_cta", false, store(ins::Space::SharedCluster, "%rd_p_peer")),
                         ]);
                     }
                 },

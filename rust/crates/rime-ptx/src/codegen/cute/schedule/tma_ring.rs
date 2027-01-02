@@ -1184,7 +1184,7 @@ fn emit_tma_atoms(
         let r_expr = if row == 0 {
             row_reg.to_owned()
         } else {
-            b.push(format!("add.u32 %r_tmarow, {row_reg}, {row};"));
+            b.emit(Line::scalar(Alu::AddU32, "%r_tmarow", [vreg_op(&row_reg), imm(row as u64)]));
             "%r_tmarow".to_owned()
         };
         for atom in 0..emit_atoms {
@@ -1192,7 +1192,7 @@ fn emit_tma_atoms(
             let c0_expr = if atom == 0 {
                 "%r_tmac0".to_owned()
             } else {
-                b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
+                b.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op("%r_tmac0"), imm((atom * vp.atom_elems) as u64)]));
                 "%r_tmp".to_owned()
             };
             let mut coords: [&str; 4] = [c0_expr.as_str(), "%r_tmac1", "%r_tmac2", "%r_tmac3"];
@@ -1400,9 +1400,9 @@ pub(super) fn emit_tma_store(
     };
     emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
         emit_tma_atoms(b, vp, mode, tma_reg);
-        b.push("cp.async.bulk.commit_group;".into());
+        b.emit(Line::instruction(Typed::BulkCommit));
         if !defer_wait {
-            b.push("cp.async.bulk.wait_group.read 0;".into());
+            b.emit(Line::instruction(Typed::BulkWait { read: true, pending: 0 }));
         }
     });
     if !defer_wait {
@@ -1422,7 +1422,7 @@ pub(super) fn emit_tma_bulk_wait(
 ) -> Result<(), ScheduleLowerError> {
     let done = format!("L_TMA_BW_DONE_{op_idx}");
     emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
-        b.push(format!("cp.async.bulk.wait_group.read {read_remaining};"));
+        b.emit(Line::instruction(Typed::BulkWait { read: true, pending: read_remaining }));
     });
     emit_role_sync(body, role_ctx)?;
     Ok(())
@@ -1603,34 +1603,34 @@ pub(super) fn emit_tmem_tma_store(
         let c1 = if pass_row_off == 0 {
             "%r_tmac1"
         } else {
-            b.push(format!("add.u32 %r_tmarow, %r_tmac1, {pass_row_off};"));
+            b.emit(Line::scalar(Alu::AddU32, "%r_tmarow", [vreg_op("%r_tmac1"), imm(pass_row_off as u64)]));
             "%r_tmarow"
         };
         if let Some(gm) = global_rows {
-            b.push(format!("setp.ge.u32 %p_done, {c1}, {gm};"));
-            b.push(format!("@%p_done bra {l_commit};"));
+            b.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op(&c1), imm(gm as u64)]));
+            b.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_commit.to_string() }));
         }
         let c0 = if pass_out_col == 0 {
             "%r_tmac0"
         } else {
-            b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {pass_out_col};"));
+            b.emit(Line::scalar(Alu::AddU32, "%r_tmac0_cur", [vreg_op("%r_tmac0"), imm(pass_out_col as u64)]));
             "%r_tmac0_cur"
         };
         if let Some(gn) = global_cols {
-            b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
-            b.push(format!("@%p_done bra {l_commit};"));
+            b.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op(&c0), imm(gn as u64)]));
+            b.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_commit.to_string() }));
         }
         let src_reg = match dst_off_or_reg {
             Ok(dst_off) => {
-                b.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+                b.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm(dst_off as u64)]));
                 "%r_tma_dst"
             }
             Err(reg) => reg,
         };
         let coords = [c0, c1, "%r_tmac2"];
         emit_tma_copy(b, vp.rank, mode, src_reg, tma_reg, &coords[..usize::from(vp.rank)]);
-        b.push(format!("{l_commit}:"));
-        b.push("cp.async.bulk.commit_group;".into());
+        b.emit(Line::Label(l_commit.to_string()));
+        b.emit(Line::instruction(Typed::BulkCommit));
     };
     let dual_4warp = row_passes == 2 && buf_cnt >= 3;
     let total_issues = (atoms.len() as u32) * row_passes;
@@ -1659,7 +1659,7 @@ pub(super) fn emit_tmem_tma_store(
             if ai >= 1 || overlap_waves {
                 let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}");
                 emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
-                    b.push("cp.async.bulk.wait_group.read 1;".into());
+                    b.emit(Line::instruction(Typed::BulkWait { read: true, pending: 1 }));
                 });
                 emit_role_sync(body, role_ctx)?;
             }
@@ -1708,7 +1708,7 @@ pub(super) fn emit_tmem_tma_store(
             if issue_idx >= buf_cnt || overlap_waves {
                 let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}_{rp}");
                 emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
-                    b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
+                    b.emit(Line::instruction(Typed::BulkWait { read: true, pending: buf_cnt - 1 }));
                 });
                 emit_role_sync(body, role_ctx)?;
             }
@@ -1774,7 +1774,7 @@ pub(super) fn emit_tmem_tma_store(
     if !overlap_waves {
         let fdone = format!("L_TMEM_TMA_F_{op_idx}");
         emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
-            b.push("cp.async.bulk.wait_group.read 0;".into());
+            b.emit(Line::instruction(Typed::BulkWait { read: true, pending: 0 }));
         });
         emit_role_sync(body, role_ctx)?;
     }
@@ -1790,7 +1790,7 @@ pub(super) fn emit_tmem_tma_exit_drain(
 ) -> Result<(), ScheduleLowerError> {
     let fdone = format!("L_TMEM_TMA_EXIT_{tag}");
     emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
-        b.push("cp.async.bulk.wait_group.read 0;".into());
+        b.emit(Line::instruction(Typed::BulkWait { read: true, pending: 0 }));
     });
     emit_role_sync(body, role_ctx)?;
     Ok(())
@@ -1883,13 +1883,13 @@ pub(super) fn emit_wgmma_reg_tma_store(
         if num_wgs == 2 {
             let b1 = format!("L_REG_TMA_B1_{op_idx}_{tag}");
             let bd = format!("L_REG_TMA_BD_{op_idx}_{tag}");
-            b.push(format!("setp.ge.u32 %p_done, %r_tid, {};", role_ctx.span.start + 128));
-            b.push(format!("@%p_done bra {b1};"));
-            b.push(format!("barrier.sync {}, 128;", wg_bar_ids.0));
-            b.push(format!("bra {bd};"));
-            b.push(format!("{b1}:"));
-            b.push(format!("barrier.sync {}, 128;", wg_bar_ids.1));
-            b.push(format!("{bd}:"));
+            b.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_tid"), imm((role_ctx.span.start + 128) as u64)]));
+            b.emit(Line::guarded("%p_done", false, Typed::Bra { target: b1.to_string() }));
+            b.emit(Line::instruction(Typed::BarSync { id: wg_bar_ids.0, threads: Some(128), aligned: false }));
+            b.emit(Line::instruction(Typed::Bra { target: bd.to_string() }));
+            b.emit(Line::Label(b1.to_string()));
+            b.emit(Line::instruction(Typed::BarSync { id: wg_bar_ids.1, threads: Some(128), aligned: false }));
+            b.emit(Line::Label(bd.to_string()));
             Ok(())
         } else {
             emit_role_sync(b, role_ctx)
@@ -1941,7 +1941,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
         if ai >= buf_cnt || overlap_waves {
             let wdone = format!("L_REG_TMA_W_{op_idx}_{ai}");
             emit_wg_elected(body, &wdone, &|b| {
-                b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
+                b.emit(Line::instruction(Typed::BulkWait { read: true, pending: buf_cnt - 1 }));
             });
             emit_wg_sync(body, &format!("W_{ai}"))?;
         }
@@ -2044,29 +2044,29 @@ pub(super) fn emit_wgmma_reg_tma_store(
         let l_commit = format!("L_REG_TMA_C_{op_idx}_{ai}");
         emit_wg_elected(body, &sdone, &|b| {
             if let Some(gm) = global_rows {
-                b.push(format!("setp.ge.u32 %p_done, %r_tmac1, {gm};"));
-                b.push(format!("@%p_done bra {l_commit};"));
+                b.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_tmac1"), imm(gm as u64)]));
+                b.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_commit.to_string() }));
             }
             let c0 = if out_col == 0 {
                 "%r_tmac0"
             } else {
-                b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
+                b.emit(Line::scalar(Alu::AddU32, "%r_tmac0_cur", [vreg_op("%r_tmac0"), imm(out_col as u64)]));
                 "%r_tmac0_cur"
             };
             if let Some(gn) = global_cols {
-                b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
-                b.push(format!("@%p_done bra {l_commit};"));
+                b.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op(&c0), imm(gn as u64)]));
+                b.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_commit.to_string() }));
             }
             let coords = [c0, "%r_tmac1", "%r_tmac2"];
             emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
-            b.push(format!("{l_commit}:"));
-            b.push("cp.async.bulk.commit_group;".into());
+            b.emit(Line::Label(l_commit.to_string()));
+            b.emit(Line::instruction(Typed::BulkCommit));
         });
     }
     if !overlap_waves {
         let fdone = format!("L_REG_TMA_F_{op_idx}");
         emit_wg_elected(body, &fdone, &|b| {
-            b.push("cp.async.bulk.wait_group 0;".into());
+            b.emit(Line::instruction(Typed::BulkWait { read: false, pending: 0 }));
         });
     }
     Ok(overlap_waves)
@@ -2084,11 +2084,11 @@ pub(super) fn emit_wgmma_reg_tma_exit_drain(
         emit_role_local_tid(body, role_ctx.span, "%r_i");
         body.emit(Line::scalar(Alu::AndB32, "%r_i", [vreg_op("%r_i"), imm(127)]));
         emit_elected_region(body, "%p_tma", &done_lbl, false, "%r_i", |b| {
-            b.push("cp.async.bulk.wait_group 0;".into());
+            b.emit(Line::instruction(Typed::BulkWait { read: false, pending: 0 }));
         });
     } else {
         emit_tma_elected(body, role_ctx, "%p_tma", &done_lbl, |b| {
-            b.push("cp.async.bulk.wait_group 0;".into());
+            b.emit(Line::instruction(Typed::BulkWait { read: false, pending: 0 }));
         });
     }
 }

@@ -239,9 +239,9 @@ pub(super) fn emit_window_reduce_panel(
     body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm(src as u64)]));
     emit_elected_tma_issue(body, "%p_tma", &format!("L_WINDOW_{op}"), role.span.threads == 32, |b| {
         emit_window(b, binding, TmaCopy::ReduceAdd, MmaDType::Tf32, layout);
-        b.push("cp.async.bulk.commit_group;".into());
+        b.emit(Line::instruction(Typed::BulkCommit));
         if !defer {
-            b.push("cp.async.bulk.wait_group.read 0;".into());
+            b.emit(Line::instruction(Typed::BulkWait { read: true, pending: 0 }));
         }
     });
     Ok(())
@@ -1345,20 +1345,25 @@ pub(super) fn emit_copy(
                 body, "%r_tmem_dq_row", (0, head_cols, 32), [("%f_s", 0), ("%f_dp", 0)], (Some("%p_acc_dq"), &format!("TDQ_EP_{op_idx}")),
                 |b, col_base, step, (bank, off), _| {
                     for c in (0..step).step_by(4) {
-                        b.extend([
-                            format!("xor.b32 %r_go_t, %r_swz, {};", 4 * (col_base + c)),
-                            "add.u32 %r_go_t, %r_go_row0, %r_go_t;".into(),
-                            format!("st.shared.v4.f32 [%r_go_t], {};", lanes_of_four(bank, off + c)),
+                        b.emit_all([
+                            Line::scalar(Alu::XorB32, "%r_go_t", [vreg_op("%r_swz"), imm((4 * (col_base + c)).into())]),
+                            Line::scalar(Alu::AddU32, "%r_go_t", [vreg_op("%r_go_row0"), vreg_op("%r_go_t")]),
+                            Line::instruction(Typed::Store {
+                                space: ins::Space::Shared, ty: PtxTy::F32, addr: "%r_go_t".into(),
+                                src: (0..4).map(|i| ins::Operand::Reg(format!("{bank}{}", off + c + i).into())).collect(),
+                            }),
                         ]);
                     }
                 },
                 |b, _| {
-                    b.extend((0..4).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
+                    for c in 0..4 {
+                        b.emit(Line::scalar(Alu::MovF32, &format!("%f_s{c}"), [ins::Operand::Imm(ins::Imm::F32(0))]));
+                    }
                     for col in (0..head_cols).step_by(4) {
-                        b.extend([
-                            format!("xor.b32 %r_go_t, %r_swz, {};", 4 * col),
-                            "add.u32 %r_go_t, %r_go_row0, %r_go_t;".into(),
-                            "st.shared.v4.f32 [%r_go_t], {%f_s0, %f_s1, %f_s2, %f_s3};".into(),
+                        b.emit_all([
+                            Line::scalar(Alu::XorB32, "%r_go_t", [vreg_op("%r_swz"), imm((4 * col) as u64)]),
+                            Line::scalar(Alu::AddU32, "%r_go_t", [vreg_op("%r_go_row0"), vreg_op("%r_go_t")]),
+                            Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_s0"), vreg_op("%f_s1"), vreg_op("%f_s2"), vreg_op("%f_s3")], addr: ins::Addr::from("%r_go_t") }),
                         ]);
                     }
                 },

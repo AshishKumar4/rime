@@ -3596,7 +3596,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                         body.emit(Line::guarded("%p_smem", true, Typed::Bra { target: format!("L_{tag}_cpg_{p_idx}") }));
                         body.emit_all([
                             Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_col"), imm(2)]),
-                            Line::scalar(Alu::AddU32, "%r_saddr", [imm(base_s as u64), vreg_op("%r_soff")]),
+                            Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&base_s), vreg_op("%r_soff")]),
                         ]);
                         body.emit_all([
                             Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%r_saddr") }),
