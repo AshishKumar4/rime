@@ -22,7 +22,6 @@
 
 use std::collections::HashSet;
 
-use rime_ptx::codegen::cost::gemm_product_seconds_mode;
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmScaleMode,
 };
@@ -1070,11 +1069,7 @@ impl SwigluQuantFusion {
             routed_prologue_a: false,
         };
         let (planned, mode) = plan_gemm_launch(target, req, launch_opts, hooks)?;
-        gemm_product_seconds_mode(
-            &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
-            launch_opts.epilogue_scales, mode,
-        )
-        .ok()
+        launch_opts.quote(&req, planned.launch_plan.as_ref()?, &target, hooks, mode).ok()
     }
 
     /// Quotes the bare unfused product launch(es) replaced by this candidate.
@@ -1097,11 +1092,7 @@ impl SwigluQuantFusion {
                 ..GemmLaunchOptions::plain(b_kn)
             };
             let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
-            gemm_product_seconds_mode(
-                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(),
-                GemmEpilogueScales::default(), mode,
-            )
-            .ok()?
+            opts.quote(&bare_req, planned.launch_plan.as_ref()?, &target, Hooks::default(), mode).ok()?
         };
         if self.b_parts == 2 {
             let first = quote_one(self.bare_b_kns[0])?;
@@ -1642,14 +1633,8 @@ fn try_fuse_prologued_gemm_quant(
             req_splits,
         );
         let (base_plan, base_mode) = plan_gemm_launch(target, base_req, base_opts, hooks)?;
-        let base_s = gemm_product_seconds_mode(
-            &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, base_opts.epilogue_scales, base_mode,
-        )
-        .ok()??;
-        let fused_s = gemm_product_seconds_mode(
-            &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, fused_opts.epilogue_scales, fused_mode,
-        )
-        .ok()??;
+        let base_s = base_opts.quote(&base_req, base_plan.launch_plan.as_ref()?, &target, hooks, base_mode).ok()??;
+        let fused_s = fused_opts.quote(&fused_req, fused_plan.launch_plan.as_ref()?, &target, hooks, fused_mode).ok()??;
         saved_s = (base_s + standalone_bq_s) - fused_s;
         if saved_s <= 0.0 {
             return None;

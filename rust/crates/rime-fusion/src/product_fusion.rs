@@ -14,7 +14,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode_tiled,
+    GemmQuotedLaunch, LaunchTiming, PairMode, gemm_product_delta_for_layout, gemm_product_timing_for_layout,
+    with_product_call,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
@@ -28,7 +29,8 @@ use rime_ptx::codegen::gemm::persistent::{
     SplitPair, Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for,
 };
 use rime_ptx::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
+    GemmPlanRequest, GemmScaleMode,
     weight_only_codes,
 };
 use rime_ptx::codegen::gemm::specialized::{
@@ -2360,7 +2362,7 @@ fn propose_matmul_candidates(
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
             let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
-                let delta = gemm_product_delta_seconds(
+                let delta = launch_opts(eff_b_kn).delta(
                     GemmQuotedLaunch {
                         req: &bare_req, plan: bare.launch_plan.as_ref()?, b_kn: mm.b_kn,
                         hooks: Hooks::default(), mode: bare_mode,
@@ -2370,7 +2372,6 @@ fn propose_matmul_candidates(
                         hooks, mode: fused_mode,
                     },
                     &target,
-                    GemmEpilogueScales::default(),
                 )
                 .ok()??;
                 let extra_s = unfused_extra_s
@@ -3330,7 +3331,7 @@ fn score_existing_saved_seconds(
     if !options.use_cost_gate {
         return Some(0.0);
     }
-    let delta_s = gemm_product_delta_seconds(
+    let delta_s = opts.delta(
         GemmQuotedLaunch {
             req: bare.0, plan: bare.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
             hooks: bare.2, mode: bare.3,
@@ -3340,7 +3341,6 @@ fn score_existing_saved_seconds(
             hooks: fused.2, mode: fused.3,
         },
         &target,
-        opts.epilogue_scales,
     )
     .ok()??;
     let extra_s = unfused_extra_s
@@ -3601,17 +3601,7 @@ fn quote_existing_gemm(
     hooks: Hooks<'_>,
     mode: PairMode,
 ) -> Option<f64> {
-    gemm_product_seconds_mode_tiled(
-        req,
-        planned.launch_plan.as_ref()?,
-        target,
-        opts.b_kn,
-        hooks,
-        opts.epilogue_scales,
-        mode,
-        (opts.input_tiled_scales, opts.input_tiled_scales),
-    )
-    .ok()?
+    opts.quote(req, planned.launch_plan.as_ref()?, target, hooks, mode).ok()?
 }
 
 fn plan_and_validate_existing_gemm(
@@ -4598,6 +4588,39 @@ pub(crate) struct GemmLaunchOptions {
 }
 
 impl GemmLaunchOptions {
+    fn grouped_call(self, hooks: Hooks<'_>) -> GroupedCall<'_> {
+        GroupedCall {
+            hooks,
+            first: self.first,
+            scatter: self.scatter,
+            shared_matrix: self.shared_matrix,
+            routed_prologue_a: self.routed_prologue_a,
+            ..GroupedCall::default()
+        }
+    }
+
+    fn with_call<R>(self, run: impl FnOnce() -> R) -> R {
+        with_product_call(self.grouped_call(Hooks::default()), self.round_pre_act, run)
+    }
+
+    pub(crate) fn quote(
+        self, req: &GemmPlanRequest, plan: &GemmLaunchPlan, target: &NvidiaTargetFacts,
+        hooks: Hooks<'_>, mode: PairMode,
+    ) -> Result<Option<f64>, GemmPlanError> {
+        self.with_call(|| gemm_product_timing_for_layout(
+            GemmQuotedLaunch { req, plan, b_kn: self.b_kn, hooks, mode },
+            target, self.epilogue_scales, (self.input_tiled_scales, self.input_tiled_scales), self.b_parts,
+        )).map(|timing| timing.map(LaunchTiming::calibrated_seconds))
+    }
+
+    fn delta(
+        self, bare: GemmQuotedLaunch<'_>, fused: GemmQuotedLaunch<'_>, target: &NvidiaTargetFacts,
+    ) -> Result<Option<f64>, GemmPlanError> {
+        self.with_call(|| gemm_product_delta_for_layout(
+            bare, fused, target, self.epilogue_scales, self.b_parts, self.input_tiled_scales,
+        ))
+    }
+
     pub(crate) fn plain(b_kn: bool) -> Self {
         Self {
             b_kn,
@@ -4626,28 +4649,14 @@ fn plan_gemm_launch_full(
     if hooks.lies(opts.b_kn).is_err() {
         return None;
     }
-    match req.kind {
+    opts.with_call(|| match req.kind {
         GemmKernelKind::GroupedGmm => {
             let gspec = GroupedGemmSpec {
                 target_sm: target.target_sm, req, b_kn: opts.b_kn, b_parts: opts.b_parts,
                 epilogue_scales: opts.epilogue_scales, input_tiled_scales: opts.input_tiled_scales,
                 round_pre_act: opts.round_pre_act,
             };
-            plan_grouped_gmm_called(
-                gspec,
-                target,
-                GroupedCall {
-                    hooks,
-                    first: opts.first,
-                    scatter: opts.scatter,
-                    shared_matrix: opts.shared_matrix,
-                    b_tiled_scales: false,
-                    routed_prologue_a: opts.routed_prologue_a,
-                    k_parted: false,
-                },
-            )
-            .ok()
-            .map(PlannedGemm::single)
+            plan_grouped_gmm_called(gspec, target, opts.grouped_call(hooks)).ok().map(PlannedGemm::single)
         }
         GemmKernelKind::GroupedTgmm => {
             let gspec = GroupedGemmSpec {
@@ -4684,7 +4693,7 @@ fn plan_gemm_launch_full(
             }
         }
         _ => None,
-    }
+    })
 }
 
 /// Plans a `Dense` (`rime.gemm`), `GroupedGmm` (`rime.grouped_gmm`), or `GroupedTgmm`

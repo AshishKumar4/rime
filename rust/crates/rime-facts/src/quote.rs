@@ -57,11 +57,11 @@ struct PlanningState {
 /// entry and passes this handle to ranking workers. No profile is serialized
 /// in a plan or substituted into catalog facts.
 #[derive(Clone, Default)]
-pub struct PlanningContext(Option<Arc<PlanningState>>, Option<std::num::NonZeroU32>);
+pub struct PlanningContext(Option<Arc<PlanningState>>, Option<std::num::NonZeroU32>, Option<u64>);
 
 thread_local! {
     static CURRENT: std::cell::RefCell<PlanningContext> = const {
-        std::cell::RefCell::new(PlanningContext(None, None))
+        std::cell::RefCell::new(PlanningContext(None, None, None))
     };
 }
 
@@ -71,7 +71,7 @@ impl PlanningContext {
         static IDS: AtomicU64 = AtomicU64::new(1);
         Self(Some(Arc::new(PlanningState {
             id: IDS.fetch_add(1, Ordering::Relaxed), profile, oracle, posteriors: Mutex::default(),
-        })), None)
+        })), None, None)
     }
 
     /// Replay the admitted cluster when compiling the selected GEMM on
@@ -80,15 +80,27 @@ impl PlanningContext {
     pub fn replay_cluster<R>(chosen: Option<std::num::NonZeroU32>, run: impl FnOnce() -> R) -> R {
         // Emission replays the serialized plan, even when an offline
         // request has no explicit cluster. Never consult the caller's oracle.
-        Self(None, chosen).run(run)
+        Self(None, chosen, None).run(run)
     }
 
     /// Only fresh admission may consult the active calibration.
     pub fn admission(chosen: Option<std::num::NonZeroU32>) -> Self {
         match chosen {
-            Some(cluster) => Self(None, Some(cluster)),
+            Some(cluster) => Self(None, Some(cluster), None),
             None => Self::current(),
         }
+    }
+
+    /// Carry the caller's execution options through the unchanged tile
+    /// planner, including scoped ranking workers and re-entrant exports.
+    pub fn with_variant<R>(variant: Option<u64>, run: impl FnOnce() -> R) -> R {
+        let mut context = Self::current();
+        context.2 = variant;
+        context.run(run)
+    }
+
+    pub fn variant() -> Option<u64> {
+        CURRENT.with_borrow(|ctx| ctx.2)
     }
 
     pub fn cluster() -> Option<u32> {
@@ -124,7 +136,7 @@ impl PlanningContext {
         state.profile.sku().eq_ignore_ascii_case(sku).then_some(count.get())
     }
 
-    /// Retrieve a measured total only when the caller is pricing the
+    /// Retrieve a measured launch, excluding auxiliary work, only for the
     /// same executable on the profile's device. Never memoize a prior.
     pub fn posterior(&self, sku: &str, family: &'static str, fingerprint: impl FnOnce() -> u64) -> Option<f64> {
         self.finalist_count(sku)?;
@@ -148,6 +160,7 @@ impl PlanningContext {
         }
         let mut winner = 0;
         let mut fastest = f64::INFINITY;
+        let mut timed_launch = None;
         for (index, (entry, timing)) in candidates.iter().zip(&timings).enumerate() {
             let profile = &state.profile;
             let features = Some(entry.features.as_slice());
@@ -158,18 +171,19 @@ impl PlanningContext {
                 )?,
                 None => profile.adjust_estimate(&entry.prior, features, count)?,
             };
-            let price = estimate.mu_seconds.max(entry.floor) + entry.auxiliary;
+            let seconds = estimate.mu_seconds.max(entry.floor);
+            let price = seconds + entry.auxiliary;
             if price < fastest {
                 fastest = price;
+                timed_launch = timing.as_ref().map(|_| seconds);
                 winner = index;
             }
         }
         let selected = &candidates[winner];
-        let posterior = timings[winner].as_ref().map(|_| fastest);
-        if let (Some(key), Some(price)) = (selected.fingerprint, posterior) {
+        if let (Some(key), Some(price)) = (selected.fingerprint, timed_launch) {
             state.posteriors.lock().expect("posterior cache").insert((selected.family, key), price);
         }
-        Ok((winner, posterior))
+        Ok((winner, timed_launch.map(|_| fastest)))
     }
 }
 

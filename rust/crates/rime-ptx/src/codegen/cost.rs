@@ -4724,11 +4724,25 @@ fn gemm_drain_signature(
     }
 }
 
-fn fingerprint(value: impl std::hash::Hash) -> u64 {
+pub(crate) fn fingerprint(value: impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
     let mut h = Fnv64::new();
     value.hash(&mut h);
     h.finish()
+}
+
+/// The grouped-call flags and rounding policy are consumed by the
+/// emitter outside GemmPlanRequest. Bind the same identity while
+/// admitting tiles and when retrieving their measured prices.
+pub fn with_product_call<R>(
+    call: crate::codegen::gemm::GroupedCall<'_>, round_pre_act: bool, run: impl FnOnce() -> R,
+) -> R {
+    if PlanningContext::cache_id() == 0 {
+        return run();
+    }
+    let variant = (call.first, call.shared_matrix, call.scatter, call.routed_prologue_a,
+        call.k_parted, call.b_tiled_scales, round_pre_act);
+    PlanningContext::with_variant((variant != Default::default()).then(|| fingerprint(variant)), run)
 }
 
 /// The launch actually timed, unlike the fusion key below that deliberately
@@ -4741,11 +4755,9 @@ fn product_fingerprint(
         requested_tile_m: plan.tile_m, requested_tile_n: plan.tile_n, requested_tile_k: plan.tile_k,
         requested_splits: plan.splits, requested_stages: plan.stages, ..*req
     };
-    // A grouped epilogue may subsequently reserve more scratch without
-    // changing the admitted program or its launch coordinates.
-    let geometry = (plan.cluster_ctas, plan.uses_cta_group_2, plan.warpgroups, plan.threads_per_block,
-        plan.persistent, plan.uses_clc, plan.uses_tma, plan.b_uses_tma, plan.pingpong, plan.swizzle);
-    fingerprint((facts, operation, geometry, b_kn, reads, hooks.cache_key(), drain))
+    let a = hooks.a.map(|r| (r.stored, r.program));
+    let b = hooks.b.map(|r| (r.stored, r.program));
+    fingerprint((facts, operation, plan, b_kn, reads, a, b, drain, PlanningContext::variant()))
 }
 
 fn measured_price(
@@ -4754,6 +4766,32 @@ fn measured_price(
     let scope = PlanningContext::current();
     scope.profile()?;
     scope.posterior(pricing_sku(facts.target_sm)?, family, key)
+}
+
+/// A TGMM pair shortlists its FP32 sums as a stand-alone product.
+/// The finish and any mandatory clear are properties of the enclosing
+/// launch sequence and are charged exactly once at lookup.
+fn measured_product(
+    launch: GemmQuotedLaunch<'_>, facts: &NvidiaTargetFacts, drain: DrainMode,
+) -> Result<Option<f64>, GemmPlanError> {
+    let reads = launch.hooks.reads();
+    let Some(measured) = measured_price(facts, "gemm", || {
+        let (request, timed_drain) = if launch.req.kind.is_tgmm() && launch.mode.is_pair() {
+            (launch.req.fp32_sums(), DrainMode::default()
+                .with_tiled_scales(drain.input_tiled_scales, drain.b_tiled_scales))
+        } else {
+            (*launch.req, drain)
+        };
+        product_fingerprint(&request, launch.plan, facts, launch.b_kn, reads,
+            OperandReadHooks::from_hooks(launch.hooks), timed_drain)
+    }) else {
+        return Ok(None);
+    };
+    let price = product_price_slices(
+        launch.req, launch.plan, facts, (launch.b_kn, 1), (reads, launch.hooks), drain, false,
+        |_, _, _, _| Ok::<_, ()>(()),
+    )?;
+    Ok(price.map(|parts| measured + parts.auxiliary))
 }
 
 fn gemm_schedule_key(
@@ -4808,10 +4846,8 @@ pub fn gemm_product_timing_for_layout(
 ) -> Result<Option<LaunchTiming>, GemmPlanError> {
     let drain = DrainMode::from_epilogue(epilogue_scales, launch.hooks, launch.mode)
         .with_tiled_scales(input_tiled_scales, b_tiled_scales);
-    if let Some(seconds) = measured_price(facts, "gemm", || product_fingerprint(
-        launch.req, launch.plan, facts, launch.b_kn, launch.hooks.reads(),
-        OperandReadHooks::from_hooks(launch.hooks), DrainMode { b_parted: b_parts == 2, ..drain },
-    )) {
+    let layout = DrainMode { b_parted: b_parts == 2, ..drain };
+    if let Some(seconds) = measured_product(launch, facts, layout)? {
         // This is the posterior for the complete launch plus its own
         // extras. Sharing an epilogue residual would discard that evidence.
         return Ok(LaunchTiming::calibrated_only(seconds));
@@ -4880,9 +4916,30 @@ pub fn gemm_product_delta_seconds(
     facts: &NvidiaTargetFacts,
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
 ) -> Result<Option<f64>, GemmPlanError> {
+    gemm_product_delta_for_layout(bare, fused, facts, epilogue_scales, 1, false)
+}
+
+/// Compare the actual execution variants. A measured launch has its own
+/// posterior and cannot inherit a different launch's residual.
+pub fn gemm_product_delta_for_layout(
+    bare: GemmQuotedLaunch<'_>,
+    fused: GemmQuotedLaunch<'_>,
+    facts: &NvidiaTargetFacts,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+    b_parts: u8,
+    tiled_scales: bool,
+) -> Result<Option<f64>, GemmPlanError> {
     let bare_drain = DrainMode::from_epilogue(epilogue_scales, bare.hooks, bare.mode);
     let fused_drain = DrainMode::from_epilogue(epilogue_scales, fused.hooks, fused.mode);
-    if gemm_delta_shares_residual(bare, fused, bare_drain, fused_drain, epilogue_scales) {
+    let measured = |launch, drain: DrainMode| {
+        let layout = DrainMode { b_parted: b_parts == 2, ..drain }.with_tiled_scales(tiled_scales, tiled_scales);
+        measured_product(launch, facts, layout)
+    };
+    let bare_price = measured(bare, bare_drain)?;
+    let fused_price = measured(fused, fused_drain)?;
+    if bare_price.is_none() && fused_price.is_none()
+        && gemm_delta_shares_residual(bare, fused, bare_drain, fused_drain, epilogue_scales)
+    {
         let (mut bare_launch_a, mut bare_launch_q) = (0.0, 0.0);
         let Some(bare_total_q) = product_price_inner(
             bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
@@ -4912,19 +4969,15 @@ pub fn gemm_product_delta_seconds(
         };
         return Ok(Some(scale * (fused_launch_a - bare_launch_a) + (fused_aux - bare_aux)));
     }
-    let Some(fused_q) = product_price_inner(
-        fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
-        fused_drain, false, quote,
-    )? else {
-        return Ok(None);
+    let total = |launch: GemmQuotedLaunch<'_>, drain, price: Option<f64>| match price {
+        Some(seconds) => Ok(Some(seconds)),
+        None => product_price_inner(
+            launch.req, launch.plan, facts, launch.b_kn, (launch.hooks.reads(), launch.hooks),
+            drain, false, quote,
+        ),
     };
-    let Some(bare_q) = product_price_inner(
-        bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
-        bare_drain, false, quote,
-    )? else {
-        return Ok(None);
-    };
-    Ok(Some(fused_q - bare_q))
+    Ok(total(fused, fused_drain, fused_price)?.zip(total(bare, bare_drain, bare_price)?)
+        .map(|(fused, bare)| fused - bare))
 }
 
 /// Prices a single-kernel fused 2-slice residual NVFP4 Blackwell launch (`A0@B0 + A0@B1 + A1@B0`,
@@ -6855,7 +6908,14 @@ pub(crate) fn cheapest_gemm_launch(
                 ).map_err(|_| unable())?;
             }
             item.auxiliary = auxiliary;
-            item.fingerprint = Some(product_fingerprint(pricing_request, plan, facts, b_layout.0, reads, read_hooks, drain));
+            let mut emitted = *plan;
+            if pricing_request.kind == GemmKernelKind::GroupedGmm {
+                // Grouped lowering expands the drain after tile admission.
+                crate::codegen::gemm::ring::blackwell_gmm_expand_epilogue_smem(
+                    &mut emitted, *pricing_request, drain.elem_ops, *facts,
+                );
+            }
+            item.fingerprint = Some(product_fingerprint(pricing_request, &emitted, facts, b_layout.0, reads, read_hooks, drain));
             Ok(item)
         }, |_| GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))
         .map(|chosen| chosen.map(|(tile, _)| tile))
@@ -14396,6 +14456,116 @@ mod tests {
         let dec_sq64 = AttentionPlanRequest { batch: 64, seq_q: 64, ..dec_sq1 };
         let p_sq64 = cheapest_decode_attention_plan(dec_sq64, dec_surf, &sm100).unwrap();
         assert_eq!(p_sq64.block_q, 256, "dec_sq64 chose {}x{} st={}", p_sq64.block_q, p_sq64.block_kv, p_sq64.stages);
+    }
+
+    fn measured_hopper() -> PlanningContext {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        let profile = NodeSiliconProfile::catalog("h100").unwrap();
+        let clock = profile.spec_clock_mhz();
+        PlanningContext::new(profile, Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            Arc::new(move |choices| Ok(choices.iter().map(|_| Some(OracleTiming {
+                cycles: 19_800_000, sim_clock_mhz: clock, log_sigma: 0.001,
+            })).collect())),
+        )))
+    }
+
+    #[test]
+    fn tgmm_charges_the_measured_sums_and_one_finish() {
+        use crate::codegen::gemm::{GemmEpilogueScales, GroupedGemmSpec, plan_grouped_tgmm_pair};
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm, groups: 4, persistent: true, requested_splits: 4,
+            ..request(4096, 256, 256)
+        };
+        let spec = GroupedGemmSpec {
+            target_sm: facts.target_sm, req, b_kn: false, b_parts: 1, round_pre_act: false,
+            epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false,
+        };
+        let mut builder = crate::codegen::hooks::Builder::new(1);
+        let x = builder.lane(0).unwrap();
+        let y = builder.unary(Unary::Neg, x).unwrap();
+        builder.output(y, HookDtype::Bf16).unwrap();
+        let program = builder.finish().unwrap();
+        for epilogue in [None, Some(&program)] {
+            let hooks = Hooks { epilogue, ..Default::default() };
+            measured_hopper().run(|| {
+                let pair = plan_grouped_tgmm_pair(spec, facts, hooks).unwrap().unwrap();
+                let plan = pair.sums.launch_plan.unwrap();
+                let price = |r, h, mode| gemm_product_seconds_mode_tiled(
+                    &r, &plan, &facts, false, h, spec.epilogue_scales, mode, (false, false),
+                ).unwrap().unwrap();
+                let sums = price(req.fp32_sums(), Hooks::default(), PairMode::Whole);
+                let combined = price(req, hooks, pair.pair_mode());
+                let bw = priced_target(&facts).unwrap().spec().memory_rate().unwrap();
+                let output = f64::from(req.groups * req.n * req.k) * 2.0;
+                let finish = extra_kernel_launch_seconds(facts) + (pair.scratch_bytes as f64 + output) / bw;
+                assert!((0.009..0.011).contains(&sums), "missing sums measurement {sums}");
+                assert!((combined - sums - finish).abs() < 1e-12, "{combined} vs {sums} + {finish}");
+            });
+        }
+    }
+
+    #[test]
+    fn fusion_delta_uses_each_executables_own_measurement() {
+        use crate::codegen::gemm::GemmEpilogueScales;
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let req = GemmPlanRequest { requested_splits: 1, persistent: true, ..request(4096, 4096, 4096) };
+        let alt = GemmPlanRequest { output_dtype: GemmOutputDType::F16, ..req };
+        let scales = GemmEpilogueScales::default();
+        measured_hopper().run(|| {
+            let (_, plan, _) = cheapest_gemm_request_for_layout(
+                req, &facts, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+            ).unwrap();
+            let bare = GemmQuotedLaunch {
+                req: &req, plan: &plan, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole,
+            };
+            let price = |op| gemm_product_timing(op, &facts, scales, (false, false))
+                .unwrap().unwrap().calibrated_seconds();
+            let delta = |a, b| gemm_product_delta_seconds(a, b, &facts, scales).unwrap().unwrap();
+            let measured = price(bare);
+            assert!((0.009..0.011).contains(&measured));
+            for b_kn in [false, true] {
+                let fused = GemmQuotedLaunch { req: &alt, b_kn, ..bare };
+                assert_eq!(gemm_delta_shares_residual(
+                    bare, fused, DrainMode::default(), DrainMode::default(), scales,
+                ), !b_kn);
+                let expected = price(fused) - measured;
+                assert!(expected < 0.0);
+                assert_eq!(delta(bare, fused), expected);
+                assert_eq!(delta(fused, bare), -expected);
+            }
+        });
+    }
+
+    #[test]
+    fn distinct_row_programs_never_borrow_the_same_observation() {
+        use crate::codegen::hooks::{Builder, Index};
+        use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let spec = |op| {
+            let mut b = Builder::new(0);
+            let x = b.side(HookDtype::F32, Index::ELEMENT).unwrap();
+            let v = b.unary(op, x).unwrap();
+            b.output(v, HookDtype::F32).unwrap();
+            let program = b.finish().unwrap();
+            let opts = row_map_price_opts(&program, &[RowMapOut::Row(HookDtype::F32)]);
+            RowPriceSpec::RowMap {
+                spec: RowMapSpec {
+                    target_sm: facts.target_sm, accurate: false, uses_pdl: false,
+                    threads_per_block: 0, row_width_hint: 4096,
+                },
+                opts,
+            }
+        };
+        measured_hopper().run(|| {
+            let neg = cheapest_row_spec(spec(Unary::Neg), 2048, 4096, &facts).unwrap();
+            let sigmoid = spec(Unary::Sigmoid).with_threads(neg.requested_threads());
+            let time = |op| row_plan_seconds(op, 2048, 4096, &facts).unwrap();
+            let measured = time(neg);
+            assert!((0.009..0.011).contains(&measured));
+            assert!(time(sigmoid) < measured);
+        });
     }
 
     #[test]

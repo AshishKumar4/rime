@@ -1027,6 +1027,18 @@ impl Stage4GemmPlan {
         Ok(())
     }
 
+    fn grouped_options(&self) -> GroupedCall<'static> {
+        GroupedCall {
+            first: self.first,
+            scatter: self.scatter,
+            shared_matrix: self.shared_matrix,
+            b_tiled_scales: self.b_tiled_scales,
+            routed_prologue_a: self.routed_prologue_a,
+            k_parted: self.k_parted,
+            ..GroupedCall::default()
+        }
+    }
+
     fn to_spec_and_facts(&self) -> Result<(Stage4GemmKernelSpec<'_>, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = match self.req.kind {
@@ -1052,15 +1064,7 @@ impl Stage4GemmPlan {
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: self.round_pre_act,
                 },
-                GroupedCall {
-                    hooks: self.hooks.hooks(),
-                    first: self.first,
-                    scatter: self.scatter,
-                    shared_matrix: self.shared_matrix,
-                    b_tiled_scales: self.b_tiled_scales,
-                    routed_prologue_a: self.routed_prologue_a,
-                    k_parted: self.k_parted,
-                },
+                GroupedCall { hooks: self.hooks.hooks(), ..self.grouped_options() },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
                 GroupedGemmSpec {
@@ -2736,12 +2740,15 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             Ok(p) => p,
             Err(reason) => return Ok(PlanResult::declined(reason)),
         };
-    let mut planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
-    // Keep the same live price for the library comparison, cache hits
-    // and callers inspecting the result after the planning scope ends.
-    if PlanningContext::cache_id() != 0 {
-        planned.timing = planned.gemm_timing()?;
-    }
+    let planned = cost::with_product_call(plan.grouped_options(), plan.round_pre_act, || {
+        let mut admitted = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
+        // Keep the same live price for the library comparison, cache hits
+        // and callers inspecting the result after the planning scope ends.
+        if PlanningContext::cache_id() != 0 {
+            admitted.timing = admitted.gemm_timing()?;
+        }
+        Ok::<_, XlaError>(admitted)
+    })?;
     if defer_to_xla_reference && !explicit
         && let Some((plan, _)) = planned.gemm_price.as_deref()
         && let Some(surface) = plan.product_surface(whole)
@@ -3699,6 +3706,48 @@ mod tests {
         )));
         let compiled = scoped.run(|| crate::compile::compile_kernel(&request)).unwrap();
         assert_eq!(compiled, crate::compile::compile_kernel(&request).unwrap());
+    }
+
+    #[test]
+    fn grouped_measurements_distinguish_bank_and_scatter_variants() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let scope = PlanningContext::new(NodeSiliconProfile::catalog("h100").unwrap(), Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            Arc::new(move |choices| {
+                let first = &choices[0];
+                captured.lock().unwrap().push((first.tile.clone(), first.fingerprint.unwrap()));
+                Ok(choices.iter().map(|_| Some(OracleTiming {
+                    cycles: 19_800_000, sim_clock_mhz: 1980.0, log_sigma: 0.001,
+                })).collect())
+            }),
+        )));
+        for (banks, scatter) in [(4, false), (1, false), (4, true)] {
+            let mut operands = vec![
+                tensor(Dtype::Bf16, &[2048, 256], false),
+                tensor(Dtype::Bf16, &[banks, 256, 256], false),
+                tensor(Dtype::S32, &[5], false),
+            ];
+            if scatter { operands.push(tensor(Dtype::S32, &[2048], false)); }
+            let request = RegionPlanRequest {
+                composite_name: COMPOSITE_GROUPED_GMM.into(), composite_version: 1,
+                target: target(9, 0, true, 232_448, 132, 6),
+                operands, results: vec![tensor(Dtype::Bf16, &[2048, 256], false)],
+                attrs: vec![("scatter".into(), AttrValue::Bool(scatter))],
+                has_inplace_accumulator: false,
+            };
+            let planned = scope.run(|| crate::plan::plan_region_standalone_with_output_dims(&request)).unwrap();
+            let PlanOutcome::Accepted(ref accepted) = planned.outcome else { panic!("{planned:?}") };
+            let decoded = Stage4GemmPlan::decode(&accepted.backend_config).unwrap();
+            assert_eq!((decoded.shared_matrix, decoded.scatter), (banks == 1, scatter));
+            assert!((0.009..0.011).contains(&planned.plan_seconds().unwrap().unwrap()));
+        }
+        let keys = seen.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.iter().all(|(tile, _)| *tile == keys[0].0));
+        assert_eq!(keys.iter().map(|(_, key)| *key).collect::<std::collections::HashSet<_>>().len(), 3);
     }
 
     #[test]

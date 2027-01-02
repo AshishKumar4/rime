@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
     BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
-    gemm_product_seconds_mode, resolve_row_plan_seconds,
+    resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{
@@ -812,13 +812,11 @@ fn try_split_row_norm(
                 };
                 let (fused_k, fused_mode) = plan_gemm_launch(target, fused_req, fused_opts, hooks_fused)?;
                 let (bare_k, bare_mode) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
-                let fused_secs = gemm_product_seconds_mode(
-                    &fused_req, fused_k.launch_plan.as_ref()?, &target,
-                    eff_b_kn, hooks_fused, prod.epilogue_scales, fused_mode,
+                let fused_secs = fused_opts.quote(
+                    &fused_req, fused_k.launch_plan.as_ref()?, &target, hooks_fused, fused_mode,
                 ).ok()?;
-                let bare_secs = gemm_product_seconds_mode(
-                    &bare_req, bare_k.launch_plan.as_ref()?, &target,
-                    prod.b_kn, hooks_bare, prod.epilogue_scales, bare_mode,
+                let bare_secs = bare_opts.quote(
+                    &bare_req, bare_k.launch_plan.as_ref()?, &target, hooks_bare, bare_mode,
                 ).ok()?;
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
