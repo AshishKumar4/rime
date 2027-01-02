@@ -22,10 +22,11 @@ import {
 	prefersReducedMotion,
 	runLoop,
 	sampling,
-	type Finish,
 	type Target,
 } from './gl';
+import { GLSL_AURORA, setAurora } from './aurora';
 import { NEEDLE_FLOATS, WIND, growFrost, type Word } from './crystals';
+import { PALETTES } from './palette';
 import { placementFor, quietFor } from './placement';
 import type { Field, Theme } from './hero';
 
@@ -120,39 +121,14 @@ precision highp float;
 precision highp int;
 in vec2 vUv;
 uniform float uAspect;
-uniform float uTime;
-uniform vec3 uBase;
-uniform vec3 uRise;
-uniform vec3 uCurtain[3];
 uniform vec3 uGlow;
 out vec4 outColor;
 ${GLSL_HASH}
-
-float smoothNoise(vec2 q, int seed) {
-	ivec2 i = ivec2(floor(q));
-	vec2 f = fract(q);
-	vec2 u = f * f * (3.0 - 2.0 * f);
-	return mix(
-		mix(hash(ivec3(i, seed)), hash(ivec3(i + ivec2(1, 0), seed)), u.x),
-		mix(hash(ivec3(i + ivec2(0, 1), seed)), hash(ivec3(i + 1, seed)), u.x),
-		u.y);
-}
-
-// One curtain of the aurora: a bright lower hem that fades upward in soft rays.
-float curtain(vec2 q, float hem, float phase) {
-	float x = q.x + 0.10 * sin(q.y * 3.1 + phase + uTime * 0.09);
-	hem += 0.10 * sin(x * 2.3 + phase * 1.7 + uTime * 0.06) + 0.045 * sin(x * 5.7 - phase - uTime * 0.083);
-	float up = q.y - hem;
-	float rays = 0.45 + 0.55 * smoothNoise(vec2(x * 7.0 + up * 0.8, uTime * 0.11 + phase), 3);
-	return smoothstep(-0.10, 0.07, up) * exp(-max(up, 0.0) * 3.4) * rays;
-}
+${GLSL_AURORA}
 
 void main() {
 	vec2 q = vUv * vec2(uAspect, 1.0);
-	vec3 col = uBase + uRise * q.y;
-	col += uCurtain[0] * curtain(q, 0.47, 0.0);
-	col += uCurtain[1] * curtain(q * vec2(0.8, 1.0) + vec2(0.7, 0.0), 0.62, 2.4);
-	col += uCurtain[2] * curtain(q * vec2(1.2, 1.0) + vec2(1.9, 0.0), 0.30, 4.6);
+	vec3 col = aurora(q, 1.0);
 	vec2 d = q - vec2(uAspect * 0.9, 0.02);
 	col += uGlow * exp(-dot(d, d) * 3.4);
 	outColor = vec4(col, 0.6 + 0.4 * smoothNoise(q * 3.0 + uTime * 0.05, 9));
@@ -245,72 +221,6 @@ void main() {
 	col += uIce[0] * motes(vUv * uPane) * 0.30 * (1.0 - 0.8 * cover);
 	outColor = vec4(col, 1.0);
 }`;
-
-type Color = [number, number, number];
-
-interface Palette {
-	/** The sky: a base color, what it gains toward the top, three curtains of aurora and a glow low on the right. */
-	base: Color;
-	rise: Color;
-	curtains: [Color, Color, Color];
-	glow: Color;
-	/** Ice: the two tints its facets take, the color of a facet turned from the light, and how strongly it takes it. */
-	ice: [Color, Color];
-	shade: Color;
-	rim: number;
-	/** How much ice brightens what it shows, and how hard its facets flash. */
-	lens: number;
-	glint: number;
-	/** The light of water freezing, and the fog before it does. */
-	front: Color;
-	fog: Color;
-	finish: Finish;
-}
-
-const PALETTES: Record<Theme, Palette> = {
-	dark: {
-		base: [0.008, 0.02, 0.042],
-		rise: [0.008, 0.02, 0.05],
-		curtains: [
-			[0.03, 0.42, 0.46],
-			[0.16, 0.13, 0.5],
-			[0.02, 0.2, 0.34],
-		],
-		glow: [0.1, 0.06, 0.13],
-		ice: [
-			[0.42, 0.68, 0.86],
-			[0.52, 0.56, 0.92],
-		],
-		shade: [0.01, 0.05, 0.12],
-		rim: 0.55,
-		lens: 1.15,
-		glint: 2.6,
-		front: [0.35, 0.95, 1.25],
-		fog: [0.07, 0.115, 0.165],
-		finish: { threshold: 0.62, glow: [0.5, 0.55], vignette: 0.55, knee: 0.8 },
-	},
-	light: {
-		base: [0.88, 0.945, 0.985],
-		rise: [-0.12, -0.07, -0.01],
-		curtains: [
-			[-0.34, -0.08, -0.01],
-			[-0.16, -0.17, 0],
-			[-0.16, -0.05, 0],
-		],
-		glow: [0.1, 0.03, -0.02],
-		ice: [
-			[0.46, 0.44, 0.4],
-			[0.42, 0.4, 0.42],
-		],
-		shade: [0.1, 0.35, 0.6],
-		rim: 0.85,
-		lens: 0.82,
-		glint: 0.7,
-		front: [0.3, 0.3, 0.25],
-		fog: [0.93, 0.96, 0.985],
-		finish: { threshold: 1, glow: [0.1, 0.08], vignette: 0.1, knee: 1 },
-	},
-};
 
 /** The word in the CSS font `family`, drawn where the layout leaves room for it. */
 function drawWord(hero: HTMLElement, w: number, h: number, text: string, family: string): { canvas: HTMLCanvasElement; word: Word } {
@@ -461,11 +371,8 @@ export function startFrost(hero: HTMLElement, canvas: HTMLCanvasElement, text: s
 		// 2. Draw the sky.
 		gl.useProgram(sky.program);
 		gl.uniform1f(sky.uniform('uAspect'), aspect);
-		gl.uniform1f(sky.uniform('uTime'), seconds % 3600);
-		gl.uniform3fv(sky.uniform('uBase'), palette.base);
-		gl.uniform3fv(sky.uniform('uRise'), palette.rise);
-		gl.uniform3fv(sky.uniform('uCurtain'), palette.curtains.flat());
-		gl.uniform3fv(sky.uniform('uGlow'), palette.glow);
+		setAurora(gl, sky, palette.sky, seconds % 3600);
+		gl.uniform3fv(sky.uniform('uGlow'), palette.sky.glow);
 		drawFullscreen(gl, vao, backdrop);
 
 		// 3. Draw the pane before it. The light drifts, and leans toward the pointer.

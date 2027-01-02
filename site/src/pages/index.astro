@@ -1,6 +1,9 @@
 ---
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code } from '@astrojs/starlight/components';
+import Capabilities from '../components/landing/Capabilities.astro';
+import Guarantees from '../components/landing/Guarantees.astro';
+import Steps from '../components/landing/Steps.astro';
 import Walks from '../components/landing/Walks.astro';
 import '../styles/landing.css';
 
@@ -35,63 +38,123 @@ python3 rust/packaging/release.py wheel --out-dir dist`;
 
 const capabilities = [
 	{
-		crate: 'rime-canon + rime-facts',
+		scene: 'canon',
+		shows: 'any node order hashes to the same digest',
+		crates: ['rime-canon', 'rime-facts'],
 		name: 'Canonical graphs and hardware pricing',
-		what: 'Hashes tensor graphs into disjoint semantic, artifact, and execution keys paired with sourced GPU/TPU catalogs and exact roofline work chains.',
-		specs: ['sm_75 -> sm_121a + TPU', 'BLAKE3 Merkle keys', '34-limb ExactSum'],
+		what: 'Hashes tensor graphs into disjoint semantic, artifact, and execution keys, and prices them with exact roofline work chains.',
+		specs: ['sm_75 → sm_121a + TPU', 'BLAKE3 Merkle keys', '34-limb ExactSum'],
 	},
 	{
-		crate: 'rime-cute + rime-schedule',
+		scene: 'swizzle',
+		shows: 'a column read, before and after the B128 swizzle',
+		crates: ['rime-cute', 'rime-schedule'],
 		name: 'Verified CuTe layouts and TiledProgram',
-		what: 'Pure-Rust CuTe layout algebra, Hopper/Blackwell swizzles, and device-agnostic multi-CTA schedules lowered to NVIDIA PTX or Mosaic TPU MLIR.',
+		what: 'Pure-Rust CuTe layout algebra and Hopper/Blackwell swizzles, lowered as multi-CTA schedules to PTX or Mosaic TPU MLIR.',
 		specs: ['CuTe B128 swizzle', '128x4 FP4/MXFP8 scales', 'Extracted Lean 4'],
 	},
 	{
-		crate: 'rime-algebra + rime-highs + rime-fusion',
+		scene: 'extract',
+		shows: 'equal programs, then the cheapest of them',
+		crates: ['rime-algebra', 'rime-highs', 'rime-fusion'],
 		name: 'Typed e-graph fusion and MILP',
-		what: 'Runs parallel equality saturation and shared HLO/StableHLO fusion, solves DAG extraction in process with HiGHS, and checks every proposal in Lean-verified Rust.',
+		what: 'Runs equality saturation over shared HLO/StableHLO fusion, solves extraction in process with HiGHS, and checks every proposal in Lean-verified Rust.',
 		specs: ['Online walk decoupling', 'Checked HiGHS MILP', 'Exact optimality cert'],
 	},
 	{
-		crate: 'rime-ptx + certify_kernel',
+		scene: 'allocate',
+		shows: 'virtual registers packed into physical ones',
+		crates: ['rime-ptx', 'certify_kernel'],
 		name: 'Direct PTX and unified SSA optimizer',
-		what: 'Emits Ampere, Hopper, and Blackwell PTX through one target-parameterized SSA optimizer, protocol/overlap auditor, and isolated ptxas/nvdisasm inspector.',
-		specs: ['sm_80 -> sm_120a', 'wgmma & tcgen05/TMEM', 'Single certify_kernel'],
+		what: 'Emits Ampere, Hopper, and Blackwell PTX through one SSA optimizer, then audits protocol and overlap and inspects real ptxas output.',
+		specs: ['sm_80 → sm_120a', 'wgmma & tcgen05/TMEM', 'Single certify_kernel'],
 	},
 	{
-		crate: 'rime-xla + rime-ffi',
+		scene: 'fuse',
+		shows: 'loose ops fused into one kernel thunk',
+		crates: ['rime-xla', 'rime-ffi'],
 		name: 'In-process XLA:GPU integration',
-		what: 'Compiles rime.* stablehlo.composite ops inside XLA:GPU via librime_xla.so into native CustomKernelThunks, deferring where vendor kernels win.',
+		what: 'Compiles rime.* composite ops inside XLA:GPU into native CustomKernelThunks, deferring where vendor kernels win.',
 		specs: ['librime_xla.so', 'XLA FFI v0.5', '.rimekb bundles'],
 	},
 	{
-		crate: 'rime-graph + rime-runtime + rime-pjrt-cuda',
+		scene: 'launch',
+		shows: 'new sizes in the header, the same graph',
+		crates: ['rime-graph', 'rime-runtime', 'rime-pjrt-cuda'],
 		name: 'Monolithic CUDA graphs and PJRT',
-		what: 'Plans minimal waits, workspace packing, and NCCL collectives into single shape-polymorphic CUDA graphs with PDL edges and a 4 KiB header.',
+		what: 'Plans minimal waits, workspace packing, and NCCL collectives into single shape-polymorphic CUDA graphs with PDL edges.',
 		specs: ['4 KiB DynamicWorkHeader', 'WHILE / IF / SWITCH', 'rime_cuda PJRT'],
 	},
 ];
 
-const evidenceLevels = [
+const guarantees = [
 	{
-		level: 'Level 1: Extracted Rust -> Lean 4',
-		guarantees: 'Exact MILP optimality certificates over the modeled objective and rewrite search space (check_choice, check_optimal, check_search_cover); unbounded CuTe layout bijectivity, 8-row bank-conflict freedom (swizzle_banks), aligned SmemStorage non-overlap, and 128x4 FP4/MXFP8 scale bijections; ExactSum permutation invariance, lossless dtype containment, and NV.PTX/NV.Num float refinement (Rime/Ptx/Floats.lean); static workspace non-overlap (Rime.Graph.Check) and cross-rank collective deadlock freedom (Rime.Graph.Ranks); canonical Merkle structure equality.',
-		evidence: 'Charon + Aeneas zero-drift extraction from 8 shipping #![forbid(unsafe_code)] crates; Lean 4 kernel checks zero sorry and standard axioms only (propext, Classical.choice, Quot.sound).',
+		level: 1 as const,
+		kind: 'Extracted Lean 4 / Verus',
+		groups: [
+			{
+				title: 'The Rust that ships, in Lean 4',
+				evidence: 'Charon and Aeneas extract 8 shipping forbid(unsafe_code) crates with zero drift, and the Lean 4 kernel checks the proofs.',
+				checks: ['Zero sorry', 'propext, Classical.choice, Quot.sound only'],
+				claims: [
+					{ name: 'MILP optimality', what: 'Exact certificates over the modeled objective and rewrite search space.', refs: ['check_choice', 'check_optimal', 'check_search_cover'] },
+					{ name: 'CuTe layouts', what: 'Unbounded bijectivity, 8-row bank-conflict freedom, aligned SmemStorage non-overlap, and 128x4 FP4/MXFP8 scale bijections.', refs: ['swizzle_banks'] },
+					{ name: 'Numerics', what: 'ExactSum permutation invariance, lossless dtype containment, and NV.PTX/NV.Num float refinement.', refs: ['Rime/Ptx/Floats.lean'] },
+					{ name: 'Workspace memory', what: 'Static workspace allocations never overlap.', refs: ['Rime.Graph.Check'] },
+					{ name: 'Collectives', what: 'Cross-rank collective deadlock freedom.', refs: ['Rime.Graph.Ranks'] },
+					{ name: 'Canonical graphs', what: 'Canonical Merkle structure equality.' },
+				],
+			},
+			{
+				title: 'The unsafe boundary, in Verus',
+				evidence: 'Verus includes the production boundary modules directly across 8 harnesses, and Z3 discharges them.',
+				checks: ['Zero shadow models', 'Zero assume_specification', 'TRUST_SURFACE.json'],
+				claims: [
+					{ name: 'Pointers and buffers', what: 'Pointer and slice bounds, and non-aliasing buffer lifecycles.' },
+					{ name: 'HiGHS and POSIX', what: 'CSR framing and path confinement.' },
+					{ name: 'PJRT', what: 'Struct sizing and copy bounds.' },
+					{ name: 'VMM workspace', what: 'Workspace mapping alignment.' },
+					{ name: 'CUDA launch ABI', what: 'DynamicWorkHeader table offsets and the CUDA driver floor.' },
+					{ name: 'Rematerialization', what: 'Exact peak-memory liveness.' },
+				],
+			},
+		],
 	},
 	{
-		level: 'Level 1: Verus ABI (Production Rust)',
-		guarantees: 'Pointer/slice bounds, non-aliasing buffer lifecycles, HiGHS CSR framing, POSIX path confinement, PJRT struct sizing and copy bounds, VMM workspace alignment, DynamicWorkHeader table offsets, CUDA driver floor, and exact remat peak-memory liveness.',
-		evidence: 'Verus Z3 SMT directly includes production boundary modules across 8 harnesses (rust/verus/TRUST_SURFACE.json) with zero shadow models and zero assume_specification entries.',
+		level: 2 as const,
+		kind: 'Formal Model / Kernel',
+		groups: [
+			{
+				title: 'A model of it, or one real binary',
+				evidence: 'Proved on formal CFG and IR models, or on one concrete compiled binary, rather than extracted from the live opt/*.rs and emitters.',
+				checks: ['Zero sorry'],
+				claims: [
+					{ name: 'Register allocation', what: 'Post-lowering CFG live intervals, cut preservation, and local rewrite simulation.', refs: ['Rime/Ptx/Opt.lean'] },
+					{ name: 'Async protocol', what: 'Single-ring protocol safety.', refs: ['Rime/Schedule/Protocol.lean'] },
+					{ name: 'Graph pruning', what: 'Conditional IR lemmas.', refs: ['Rime/Semantics/GraphPruning.lean'] },
+					{ name: 'One kernel, end to end', what: 'RimeGraph → TiledProgram → NV.PTX → NV.SASS refinement for a real ptxas-compiled sm_90a 256-element f32 add.', refs: ['ElemAddEndToEnd'] },
+				],
+			},
+		],
 	},
 	{
-		level: 'Level 2: Formal Model / Kernel (Lean 4)',
-		guarantees: 'Post-lowering CFG live-interval register allocation, cut preservation, and local rewrite simulation (Rime/Ptx/Opt.lean); single-ring async protocol safety (Rime/Schedule/Protocol.lean); conditional IR lemmas (Rime/Semantics/GraphPruning.lean); concrete RimeGraph -> TiledProgram -> NV.PTX -> NV.SASS refinement for one real ptxas-compiled sm_90a 256-element f32 add (ElemAddEndToEnd).',
-		evidence: 'Zero sorry in Lean 4; proved on formal CFG/IR models or one concrete compiled binary rather than Aeneas-extracted from live opt/*.rs or emitters.',
-	},
-	{
-		level: 'Level 3: Empirical / Silicon',
-		guarantees: 'Real ptxas/nvdisasm register and spill inspection, certify_kernel abstract-interpreter happens-before protocol and pipeline overlap audits, Miri UB/provenance tests, Kani bounded model checks, Spock crash-recovery traces, and differential runs on nvgpu-lean and physical GPUs.',
-		evidence: 'Not formally proved: catches assembler, FFI, and hardware regressions outside the formal trust boundary.',
+		level: 3 as const,
+		kind: 'Empirical / Silicon',
+		groups: [
+			{
+				title: 'Tests, tools, and real GPUs',
+				evidence: 'Not formally proved. These catch assembler, FFI, and hardware regressions outside the formal trust boundary.',
+				checks: ['ptxas', 'nvgpu-lean', 'Physical GPUs'],
+				claims: [
+					{ name: 'Real assembler output', what: 'Register and spill inspection through ptxas and nvdisasm.' },
+					{ name: 'Kernel audits', what: 'Abstract interpretation of happens-before protocol and pipeline overlap.', refs: ['certify_kernel'] },
+					{ name: 'Undefined behavior', what: 'Miri UB and provenance tests.' },
+					{ name: 'Bounded checks', what: 'Kani model checks.' },
+					{ name: 'Crash recovery', what: 'Spock traces.' },
+					{ name: 'Differential runs', what: 'The same kernels on nvgpu-lean and physical GPUs.' },
+				],
+			},
+		],
 	},
 ];
 
@@ -118,13 +181,13 @@ const priorArt = [
 	},
 ];
 
-const roadmap = [
-	{ stage: 'Stage 1', scope: 'Canonical Region DAG IR, Merkle keys, GPU/TPU facts, GBDT pricing (rime-canon, rime-facts)', status: 'On main' },
-	{ stage: 'Stage 2', scope: 'Typed e-graph, shared HLO/StableHLO fusion, HiGHS MILP, Lean-proved extraction (rime-algebra, rime-highs, rime-fusion)', status: 'On main' },
-	{ stage: 'Stage 3', scope: 'Verified CuTe layouts, TiledProgram, async ring verifier, DynamicWorkHeader (rime-cute, rime-schedule)', status: 'On main' },
-	{ stage: 'Stage 4', scope: 'Direct PTX (sm_80 to sm_120a), unified SSA/PTX optimizer at certify_kernel, Mosaic TPU MLIR (rime-ptx, rime-mosaic-tpu)', status: 'On main' },
-	{ stage: 'Stage 5', scope: 'In-process librime_xla.so pass and XLA FFI v0.5 handlers over rime.* composites (rime-xla, rime-ffi)', status: 'On main' },
-	{ stage: 'Stage 6', scope: 'Whole-step planner, monolithic CUDA graphs, and rime_cuda PJRT plugin (rime-graph, rime-runtime, rime-pjrt*)', status: 'On main; expanding fusion, collective overlap, and physical-GPU qualification' },
+const stages = [
+	{ label: 'Stage 1', name: 'Canonicalize and price', what: 'Canonical Region DAG IR, Merkle keys, GPU/TPU facts, and GBDT pricing.', parts: ['rime-canon', 'rime-facts'], status: 'On main' },
+	{ label: 'Stage 2', name: 'Fuse and extract', what: 'Typed e-graph, shared HLO/StableHLO fusion, HiGHS MILP, and Lean-proved extraction.', parts: ['rime-algebra', 'rime-highs', 'rime-fusion'], status: 'On main' },
+	{ label: 'Stage 3', name: 'Tile and schedule', what: 'Verified CuTe layouts, TiledProgram, async ring verifier, and DynamicWorkHeader.', parts: ['rime-cute', 'rime-schedule'], status: 'On main' },
+	{ label: 'Stage 4', name: 'Emit kernels', what: 'Direct PTX (sm_80 to sm_120a), unified SSA/PTX optimizer at certify_kernel, and Mosaic TPU MLIR.', parts: ['rime-ptx', 'rime-mosaic-tpu'], status: 'On main' },
+	{ label: 'Stage 5', name: 'Run inside XLA', what: 'In-process librime_xla.so pass and XLA FFI v0.5 handlers over rime.* composites.', parts: ['rime-xla', 'rime-ffi'], status: 'On main' },
+	{ label: 'Stage 6', name: 'Run whole steps', what: 'Whole-step planner, monolithic CUDA graphs, and the rime_cuda PJRT plugin.', parts: ['rime-graph', 'rime-runtime', 'rime-pjrt*'], status: 'On main; expanding fusion, collective overlap, and physical-GPU qualification', open: true },
 ];
 
 const tutorials = [
@@ -156,18 +219,7 @@ const tutorials = [
 				boundary crates for HiGHS, POSIX I/O, XLA, PJRT, and CUDA. Use it from Rust, Python,
 				XLA:GPU, or JAX via the bundled <code>rime_cuda</code> plugin.
 			</p>
-			<ul class="try-list">
-				{
-					capabilities.map((item) => (
-						<li class="stage-card">
-							<code>{item.crate}</code>
-							<span class="try-name">{item.name}</span>
-							<span class="try-what">{item.what}</span>
-							<span class="framework-note">{item.specs.join(' · ')}</span>
-						</li>
-					))
-				}
-			</ul>
+			<Capabilities items={capabilities} />
 		</section>
 
 		<section class="band" data-reveal>
@@ -194,28 +246,7 @@ const tutorials = [
 				separated by its exact proof depth so extracted production proofs stay distinct from formal
 				model lemmas and empirical checks.
 			</p>
-			<div class="table-wrap">
-				<table class="clean-table">
-					<thead>
-						<tr>
-							<th>Proof / evidence level</th>
-							<th>Concrete guarantees</th>
-							<th>Evidence and trust boundary</th>
-						</tr>
-					</thead>
-					<tbody>
-						{
-							evidenceLevels.map((row) => (
-								<tr>
-									<td><strong>{row.level}</strong></td>
-									<td>{row.guarantees}</td>
-									<td>{row.evidence}</td>
-								</tr>
-							))
-						}
-					</tbody>
-				</table>
-			</div>
+			<Guarantees levels={guarantees} />
 			<p class="framework-note">
 				<a href="/guides/verification/">Read the full verification scope and trust assumptions</a>
 			</p>
@@ -253,28 +284,26 @@ const tutorials = [
 				via <code>RIME_XLA_STATUS_REFERENCE</code> wherever they remain faster, and Stage 6 is still
 				expanding op coverage, collective overlap, and physical-GPU qualification.
 			</p>
-			<div class="table-wrap">
-				<table class="clean-table">
-					<thead>
-						<tr>
-							<th>System</th>
-							<th>What it does best</th>
-							<th>How Rime differs</th>
-						</tr>
-					</thead>
-					<tbody>
-						{
-							priorArt.map((row) => (
-								<tr>
-									<td><strong>{row.system}</strong></td>
-									<td>{row.strength}</td>
-									<td>{row.difference}</td>
-								</tr>
-							))
-						}
-					</tbody>
-				</table>
-			</div>
+			<table class="compare">
+				<thead>
+					<tr>
+						<th scope="col">System</th>
+						<th scope="col">What it does best</th>
+						<th scope="col" class="is-ours">How Rime differs</th>
+					</tr>
+				</thead>
+				<tbody>
+					{
+						priorArt.map((row) => (
+							<tr>
+								<th scope="row">{row.system}</th>
+								<td data-label="Best at">{row.strength}</td>
+								<td data-label="Rime" class="is-ours">{row.difference}</td>
+							</tr>
+						))
+					}
+				</tbody>
+			</table>
 		</section>
 
 		<section class="band" data-reveal>
@@ -283,28 +312,7 @@ const tutorials = [
 				APIs and wire formats still change between release candidates. Current state on{' '}
 				<code>main</code>:
 			</p>
-			<div class="table-wrap">
-				<table class="clean-table">
-					<thead>
-						<tr>
-							<th>Stage</th>
-							<th>Scope</th>
-							<th>Status</th>
-						</tr>
-					</thead>
-					<tbody>
-						{
-							roadmap.map((row) => (
-								<tr>
-									<td><code>{row.stage}</code></td>
-									<td>{row.scope}</td>
-									<td>{row.status}</td>
-								</tr>
-							))
-						}
-					</tbody>
-				</table>
-			</div>
+			<Steps steps={stages} />
 		</section>
 
 		<section class="band" data-reveal>

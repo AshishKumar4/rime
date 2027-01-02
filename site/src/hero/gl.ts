@@ -1,9 +1,15 @@
-// A small WebGL2 toolkit for the landing page's hero: programs, float render
+// A small WebGL2 toolkit for the landing page's hero and cards: programs, float render
 // targets, a fullscreen triangle, a finishing pass that glows, and a frame loop that sleeps when
 // the canvas is off screen or the tab is hidden.
 
 export function prefersReducedMotion(): boolean {
 	return matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** Whether the CPU draws for `gl`: headless Chrome's SwiftShader and Mesa's llvmpipe flag no performance caveat but name themselves. */
+export function isSoftware(gl: WebGL2RenderingContext): boolean {
+	const debug = gl.getExtension('WEBGL_debug_renderer_info');
+	return /swiftshader|llvmpipe|softpipe|software|basic render/i.test(String(gl.getParameter(debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER)));
 }
 
 /**
@@ -21,10 +27,7 @@ export function createContext(canvas: HTMLCanvasElement): WebGL2RenderingContext
 		failIfMajorPerformanceCaveat: true,
 	});
 	if (!gl) return null;
-	// Headless Chrome's SwiftShader and Mesa's llvmpipe flag no performance caveat but name themselves.
-	const debug = gl.getExtension('WEBGL_debug_renderer_info');
-	const renderer = String(gl.getParameter(debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
-	if (/swiftshader|llvmpipe|softpipe|software|basic render/i.test(renderer) || !gl.getExtension('EXT_color_buffer_float')) {
+	if (isSoftware(gl) || !gl.getExtension('EXT_color_buffer_float')) {
 		gl.getExtension('WEBGL_lose_context')?.loseContext();
 		return null;
 	}

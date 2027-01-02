@@ -1,0 +1,55 @@
+---
+// Every guarantee under the depth of its proof, with a line drawn where proof ends and
+// testing begins.
+interface Claim {
+	name: string;
+	what: string;
+	/** The theorems, files or commands that hold it. */
+	refs?: string[];
+}
+interface Props {
+	levels: {
+		level: 1 | 2 | 3;
+		kind: string;
+		groups: { title: string; evidence: string; checks: string[]; claims: Claim[] }[];
+	}[];
+}
+const { levels } = Astro.props;
+---
+
+<ol class="proof">
+	{
+		levels.map(({ level, kind, groups }) => (
+			<>
+				{level === 3 && (
+					<li class="proof-boundary">
+						<span class="proof-side">Proved</span>
+						<span class="proof-line">Formal trust boundary</span>
+						<span class="proof-side">Tested</span>
+					</li>
+				)}
+				<li class="proof-level" data-level={level}>
+					{groups.map(({ title, evidence, checks, claims }, i) => (
+						<div class="proof-group">
+							<div class="proof-head">
+								{i === 0 && <p class="proof-badge"><b>Level {level}</b> {kind}</p>}
+								<h3>{title}</h3>
+								<p>{evidence}</p>
+								<ul class="proof-checks">{checks.map((check) => <li>{check}</li>)}</ul>
+							</div>
+							<ul class:list={['proof-claims', { 'is-pairs': claims.length % 3 !== 0 }]}>
+								{claims.map(({ name, what, refs = [] }) => (
+									<li>
+										<h4>{name}</h4>
+										<p>{what}</p>
+										{refs.length > 0 && <p class="proof-refs">{refs.map((ref) => <code>{ref}</code>)}</p>}
+									</li>
+								))}
+							</ul>
+						</div>
+					))}
+				</li>
+			</>
+		))
+	}
+</ol>

@@ -1,0 +1,40 @@
+---
+// What Rime does, a card each: a scene of it running (src/cards/), the crates that do
+// it, and the facts that bound it.
+interface Props {
+	items: { scene: string; shows: string; crates: string[]; name: string; what: string; specs: string[] }[];
+}
+const { items } = Astro.props;
+---
+
+<ul class="bento" data-bento>
+	{
+		items.map((item) => (
+			<li class="cap" data-card>
+				<div class="cap-scene">
+					<canvas data-scene={item.scene} aria-hidden="true" />
+					<p class="cap-shows">{item.shows}</p>
+				</div>
+				<div class="cap-body">
+					<p class="cap-tags">{item.crates.map((crate) => <code>{crate}</code>)}</p>
+					<h3 class="cap-name">{item.name}</h3>
+					<p class="cap-what">{item.what}</p>
+					<ul class="chips">{item.specs.map((spec) => <li>{spec}</li>)}</ul>
+				</div>
+			</li>
+		))
+	}
+</ul>
+
+<script>
+	import { startCards } from '../../cards/cards';
+
+	const bento = document.querySelector<HTMLElement>('[data-bento]');
+	if (bento) {
+		new IntersectionObserver((entries, observer) => {
+			if (!entries.some((entry) => entry.isIntersecting)) return;
+			observer.disconnect();
+			void startCards([...bento.querySelectorAll('canvas')]);
+		}, { rootMargin: '300px' }).observe(bento);
+	}
+</script>
