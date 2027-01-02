@@ -6,11 +6,11 @@ use rime_schedule::dynamic_work::{
     DYNAMIC_WORK_HEADER_BYTES, DYN_FLAG_ACTIVE, DYN_FLAG_EARLY_EXIT_ENABLED,
     OFF_EARLY_EXIT_FLAG, OFF_FLAGS, OFF_KV_ACTIVE_SLOTS, ResultExtent, WorkLaunch, WorkSource,
 };
-use rime_schedule::tile_graph::{GridAxis, PersistentGrid};
+use rime_schedule::tile_graph::{GridAxis, GridRemap, PersistentGrid};
 use crate::codegen::abi::{
     DimConstraint, FormalKernelAbi, FormalParamRole, ScalarParamRule, dtype_bit,
 };
-use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, parse_ptx_body};
+use crate::codegen::inst::{Guard, Operand, PtxBody, PtxInst, PtxStmt, Space, parse_ptx_body};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::tma::BufferDType;
 use super::{LoweredSchedule, ScheduleLowerError, builder};
@@ -57,8 +57,79 @@ fn load_extent(body: &mut Vec<String>, source: WorkSource) -> Result<(), Schedul
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Projection {
+    Entry,
+    Grid([u32; 3], GridRemap),
+    Persistent(PersistentGrid),
+}
+
+impl Projection {
+    fn peer_stores(self, launch: WorkLaunch, cluster: [u32; 3]) -> bool {
+        match self {
+            Self::Persistent(_) => false,
+            Self::Grid(_, remap) if remap != GridRemap::Identity && launch.axis != GridAxis::Z =>
+                cluster[0] > 1 || cluster[1] > 1,
+            _ => cluster[launch.axis.index()] > 1,
+        }
+    }
+}
+
+/// Take the minimum *logical* coordinate of the cluster. Every peer
+/// evaluates the same set, so early exit never strands a barrier wait.
+fn project_grid(
+    body: &mut Vec<String>, grid: [u32; 3], remap: GridRemap, cluster: [u32; 3], axis: GridAxis,
+) {
+    let logical = if axis == GridAxis::X { "%r_bx" } else { "%r_by" };
+    for x in 0..cluster[0] {
+        for y in 0..cluster[1] {
+            for (dst, coord, size, rank) in [("%r_bx", "x", cluster[0], x), ("%r_by", "y", cluster[1], y)] {
+                body.push(format!("mov.u32 {dst}, %ctaid.{coord};"));
+                if size > 1 {
+                    body.push(format!("div.u32 {dst}, {dst}, {size};"));
+                    body.push(format!("mad.lo.u32 {dst}, {dst}, {size}, {rank};"));
+                }
+            }
+            super::emit_grid_remap(body, grid, remap);
+            if x == 0 && y == 0 {
+                body.push(format!("mov.u32 %r_work_worker, {logical};"));
+            } else {
+                body.push(format!("min.u32 %r_work_worker, %r_work_worker, {logical};"));
+            }
+        }
+    }
+    if cluster[0] > 1 || cluster[1] > 1 {
+        super::emit_grid_remap_prologue(body, grid, remap);
+        body.push(format!("setp.lt.u32 %p_work_store, {logical}, %r_work_limit;"));
+    }
+}
+
+/// A persistent ordinal ranges over the current rectangle, including
+/// every column of every active row, independent of resident workers.
+pub(super) fn project_persistent(body: &mut Vec<String>, layout: PersistentGrid) {
+    let group = layout.group_x.min(layout.tiles[0]);
+    if group > 1 && group < layout.tiles[0] {
+        body.extend([
+            format!("mul.lo.u32 %r_k, %r_work_n, {group};"),
+            "div.u32 %r_off, %r_tmp, %r_k;".into(),
+            "rem.u32 %r_idx, %r_tmp, %r_k;".into(),
+            format!("mul.lo.u32 %r_off, %r_off, {group};"),
+            "sub.u32 %r_k, %r_work_m, %r_off;".into(),
+            format!("min.u32 %r_k, %r_k, {group};"),
+            "div.u32 %r_by, %r_idx, %r_k;".into(),
+            "rem.u32 %r_bx, %r_idx, %r_k;".into(),
+            "add.u32 %r_bx, %r_bx, %r_off;".into(),
+        ]);
+    } else {
+        body.extend([
+            "div.u32 %r_by, %r_tmp, %r_work_m;".into(),
+            "rem.u32 %r_bx, %r_tmp, %r_work_m;".into(),
+        ]);
+    }
+}
+
 fn gate(
-    launch: WorkLaunch, cluster: [u32; 3], persistent: Option<PersistentGrid>,
+    launch: WorkLaunch, cluster: [u32; 3], projection: Projection,
     producer: bool,
 ) -> Result<Vec<PtxStmt>, ScheduleLowerError> {
     let mut body = Vec::new();
@@ -71,7 +142,6 @@ fn gate(
     body.extend([
         "setp.eq.u32 %p_work_idle, %r_work_size, 0;".into(),
         "@%p_work_idle bra L_WORK_IDLE;".into(),
-        format!("mov.u32 %r_work_worker, %ctaid.{axis};"),
     ]);
     if units == 1 {
         body.push("mov.u32 %r_work_limit, %r_work_size;".into());
@@ -82,17 +152,32 @@ fn gate(
             "add.u32 %r_work_limit, %r_work_tmp, 1;".into(),
         ]);
     }
-    if width > 1 {
-        body.push(format!("div.u32 %r_work_worker, %r_work_worker, {width};"));
-    }
-    if let Some(layout) = persistent {
-        if launch.axis != GridAxis::X {
-            return Err(ScheduleLowerError::Emit("persistent workers advance along grid x".into()));
+    match projection {
+        Projection::Persistent(layout) => {
+            let [m, n] = layout.tiles;
+            body.push(format!("mov.u32 %r_work_m, {m};"));
+            body.push(format!("mov.u32 %r_work_n, {n};"));
+            if launch.axis != GridAxis::Z {
+                let dim = if launch.axis == GridAxis::X { "%r_work_m" } else { "%r_work_n" };
+                body.push(format!("min.u32 {dim}, {dim}, %r_work_limit;"));
+            }
+            body.push("mul.lo.u32 %r_work_limit, %r_work_m, %r_work_n;".into());
+            body.push("mov.u32 %r_work_worker, %ctaid.x;".into());
+            if cluster[0] > 1 {
+                body.push(format!("div.u32 %r_work_worker, %r_work_worker, {};", cluster[0]));
+            }
         }
-        body.push(format!("min.u32 %r_work_limit, %r_work_limit, {};", layout.domain.tiles()));
-    } else if width > 1 {
-        // A partially active cluster still executes on every peer.
-        body.push(format!("mul.lo.u32 %r_work_worker, %r_work_worker, {width};"));
+        Projection::Grid(grid, remap) if remap != GridRemap::Identity && launch.axis != GridAxis::Z => {
+            project_grid(&mut body, grid, remap, cluster, launch.axis);
+        }
+        _ => {
+            body.push(format!("mov.u32 %r_work_worker, %ctaid.{axis};"));
+            if width > 1 {
+                body.push("setp.lt.u32 %p_work_store, %r_work_worker, %r_work_limit;".into());
+                body.push(format!("div.u32 %r_work_worker, %r_work_worker, {width};"));
+                body.push(format!("mul.lo.u32 %r_work_worker, %r_work_worker, {width};"));
+            }
+        }
     }
     body.extend([
         "setp.lt.u32 %p_work_idle, %r_work_worker, %r_work_limit;".into(),
@@ -110,9 +195,15 @@ fn gate(
 /// scratch bindings, free scalars or the aliasing of earlier arguments.
 pub(super) fn bind(
     kernel: &mut PtxKernel, abi: &mut FormalKernelAbi, launch: WorkLaunch,
-    persistent: Option<PersistentGrid>, row_limit: bool,
+    projection: Projection,
 ) -> Result<(), ScheduleLowerError> {
     let index = u8::try_from(abi.arg_specs.len()).map_err(|_| ScheduleLowerError::Emit("work header argument index overflow".into()))?;
+    let extent = kernel.body.samples.extent_operand.map(|i| {
+        match (kernel.params.get(i), abi.param_roles.get(i)) {
+            (Some(PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U32) }), Some(FormalParamRole::ScalarU32)) => Ok(name.clone()),
+            _ => Err(ScheduleLowerError::Emit(format!("work extent #{i} must be a scalar u32"))),
+        }
+    }).transpose()?;
     kernel.params.push(PtxParam { name: "p_dyn_hdr".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     abi.param_roles.push(FormalParamRole::DeviceArg(index));
     abi.scalar_rules.push(ScalarParamRule::Any);
@@ -130,13 +221,14 @@ pub(super) fn bind(
         }
     }
     kernel.reg_decls.extend([
-        PtxRegDecl::named(PtxType::Pred, &["%p_work_idle"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_work_idle", "%p_work_store", "%p_work_write"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_work_header"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_work_worker", "%r_work_flags", "%r_work_limit", "%r_work_size", "%r_work_tmp"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_work_worker", "%r_work_flags", "%r_work_limit", "%r_work_size", "%r_work_tmp", "%r_work_m", "%r_work_n"]),
     ]);
     let old = kernel.body.stmts().map_err(ScheduleLowerError::Emit)?;
     let producer = old.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::LaunchDependents, .. }));
-    let mut stmts = gate(launch, abi.required_cluster, persistent, producer)?;
+    let mut stmts = gate(launch, abi.required_cluster, projection, producer)?;
+    let partial = projection.peer_stores(launch, abi.required_cluster);
     let mut entry = Vec::new();
     for stmt in old {
         // Every incoming programmatic edge waits before the first
@@ -145,9 +237,33 @@ pub(super) fn bind(
             entry.push(stmt.clone());
             continue;
         }
-        stmts.push(stmt.clone());
-        if row_limit && let PtxStmt::Op { inst: PtxInst::Load { dst, addr, .. }, .. } = stmt
-            && matches!(&addr.base, Operand::Symbol(symbol) if symbol == "p_rows")
+        if partial && let PtxStmt::Op { inst, guard } = stmt
+            && matches!(inst, PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
+                | PtxInst::TmaStore { .. } | PtxInst::TmaReduceAdd { .. } | PtxInst::RedGlobal { .. })
+        {
+            // Stores alone are conditional. Every peer still executes
+            // the same producer, collective and release instructions.
+            let pred = if let Some(old) = guard {
+                let mut ops = Vec::new();
+                let old_pred = if old.negated {
+                    ops.push(format!("not.pred %p_work_write, {};", old.pred));
+                    "%p_work_write"
+                } else {
+                    old.pred.as_str()
+                };
+                ops.push(format!("and.pred %p_work_write, %p_work_store, {old_pred};"));
+                stmts.extend(parse_ptx_body(&ops).map_err(ScheduleLowerError::Emit)?);
+                "%p_work_write"
+            } else {
+                "%p_work_store"
+            };
+            stmts.push(PtxStmt::Op { inst: inst.clone(), guard: Some(Guard { pred: pred.into(), negated: false }) });
+        } else {
+            stmts.push(stmt.clone());
+        }
+        if let Some(name) = &extent
+            && let PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, ty: PtxType::U32, dst, addr }, .. } = stmt
+            && matches!(&addr.base, Operand::Symbol(symbol) if symbol == name)
         {
             stmts.extend(parse_ptx_body(&[format!(
                 "min.u32 {}, {}, %r_work_size;", dst[0], dst[0]
@@ -162,15 +278,10 @@ pub(super) fn bind(
     Ok(())
 }
 
-fn clips_rows(launch: WorkLaunch) -> bool {
-    matches!(launch.source, WorkSource::Header(b) if b.tile_limit_offset == rime_schedule::dynamic_work::OFF_ACTIVE_ROWS)
-        || matches!(launch.source, WorkSource::Auxiliary(_))
-}
-
 pub(super) fn bind_rows(
     mut lowered: LoweredSchedule, launch: WorkLaunch,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
-    bind(&mut lowered.kernel, &mut lowered.abi, launch, None, clips_rows(launch))?;
+    bind(&mut lowered.kernel, &mut lowered.abi, launch, Projection::Entry)?;
     let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(lowered.module.target_sm)
         .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
     (lowered.module, lowered.ptx_text) = crate::codegen::certify::certify_static_kernel(
@@ -190,7 +301,7 @@ impl GeneratedKernel {
             .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
         let [mut kernel] = <[_; 1]>::try_from(self.module.kernels)
             .map_err(|_| ScheduleLowerError::Emit("a launch binds one kernel entry".into()))?;
-        bind(&mut kernel, &mut self.formal_abi, launch, None, clips_rows(launch))?;
+        bind(&mut kernel, &mut self.formal_abi, launch, Projection::Entry)?;
         let mut generated = crate::codegen::certify::certify_kernel_turning::<String>(
             self.emitter, facts, self.plan, self.tmem_columns, kernel, self.formal_abi, self.turns,
         ).map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;

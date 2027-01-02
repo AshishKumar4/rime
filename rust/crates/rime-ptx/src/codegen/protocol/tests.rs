@@ -1321,7 +1321,37 @@ fn a_kernel_that_looks_at_addresses_needs_no_more_than_its_elements() {
                  st.global.f32 [%rd4], %f0;
                  L_END: ret;"
         );
-        let BufferStarts { args, rets, .. } = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects").starts;
+        let BufferStarts { args, rets, .. } = audited(TargetSm::Sm90a, 1, body.clone()).expect("a kernel without defects").starts;
+        // Exercise the joint sweep with the two inspectable data addresses.
+        // The table is read through the header at slot zero even on the
+        // all-zero steering sample, where a shifted base is out of bounds.
+        use rime_schedule::dynamic_work::{WorkSource, DYNAMIC_WORK_HEADER_BYTES, OFF_STAGE_TILES_TABLE};
+        let mut abi = row_of_floats(1);
+        abi.arg_specs.push(FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::U8),
+            dims: [DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64), DimConstraint::AnyPos,
+                DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+            rank: Some(1), same_dtype_as_arg: None,
+        });
+        abi.param_roles.push(FormalParamRole::DeviceArg(1));
+        abi.scalar_rules.push(ScalarParamRule::Any);
+        abi.starts.args.push(64);
+        let mut kernel = PtxKernel {
+            name: "external_alignment".into(), directives: KernelDirectives::default(),
+            extern_shared_sym: None, reg_decls: Vec::new(),
+            params: ["in", "out", "p_dyn_hdr"].into_iter().map(|name| PtxParam {
+                name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64),
+            }).collect(),
+            body: vec![format!("ld.param.u64 %hdr, [p_dyn_hdr];
+                ld.global.u64 %table, [%hdr + {OFF_STAGE_TILES_TABLE}];
+                ld.global.u32 %active, [%table];
+                setp.eq.u32 %idle, %active, 0;
+                @%idle ret; {body}")].into(),
+        };
+        kernel.body.samples.work = Some((1, WorkSource::Stage(0)));
+        let checked = audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).unwrap();
+        assert_eq!(checked.starts.args[0], args[0]);
+        assert_eq!(checked.starts.rets, rets);
         (args[0], rets[0])
     };
     let look = |at: &str| format!("cvt.u32.u64 %r2, {at}; or.b32 %r1, %r1, %r2;");

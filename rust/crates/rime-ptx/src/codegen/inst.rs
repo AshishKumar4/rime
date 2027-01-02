@@ -2435,6 +2435,9 @@ pub(super) struct AuditSamples {
     /// Header operand and the control field or external table this
     /// launch reads. Preserved with the optimized body and audit key.
     pub work: Option<(u8, rime_schedule::dynamic_work::WorkSource)>,
+    /// Position of the scalar logical extent that controls strided
+    /// row or token iteration, independent of any storage argument.
+    pub extent_operand: Option<usize>,
     /// Blocks containing the boundaries of a cooperative fold.
     pub fold_blocks: Vec<u32>,
     /// Distinct roles on the innermost grid axis beyond its first.

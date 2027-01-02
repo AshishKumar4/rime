@@ -4483,6 +4483,7 @@ fn plan_gather_row_inner(
 
     params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     params.push(PtxParam { name: "p_src_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    let extent = params.len();
     params.push(PtxParam { name: "p_tokens".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([
@@ -4509,7 +4510,7 @@ fn plan_gather_row_inner(
         smem_bytes,
     });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.out_dtype]);
-    let planned = plan_row_kernel(
+    let mut planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,
         plan.threads_per_block,
@@ -4519,6 +4520,7 @@ fn plan_gather_row_inner(
         params,
         formal_abi,
     )?;
+    planned.extent_operand = Some(extent);
     Ok((plan, cfg, planned))
 }
 

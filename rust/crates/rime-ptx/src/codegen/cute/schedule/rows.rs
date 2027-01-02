@@ -519,6 +519,7 @@ impl RowLaunch {
                 }
             }
         }
+        let extent = abi.params.len();
         abi.push_scalar_u32("p_rows", extent_scalar_rule(rows));
         abi.push_scalar_u32("p_cols", extent_scalar_rule(cols));
         if self.eps {
@@ -532,7 +533,9 @@ impl RowLaunch {
             None => GridDimRule::CeilDivArgDim { arg: rows.arg, dim: rows.dim, div, mul: 1 },
         };
         let (params, formal_abi) = abi.build_abi(self.threads, [x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)], self.smem);
-        plan_row_kernel(facts.target_sm, self.dtype, self.threads, self.min_cta, self.uses_pdl, facts, params, formal_abi)
+        let mut planned = plan_row_kernel(facts.target_sm, self.dtype, self.threads, self.min_cta, self.uses_pdl, facts, params, formal_abi)?;
+        planned.extent_operand = Some(extent);
+        Ok(planned)
     }
 }
 
@@ -4134,8 +4137,8 @@ mod tests {
         let x = b.side(Dtype::F32, Index::ELEMENT).unwrap();
         b.output(x, Dtype::F32).unwrap();
         let copy = b.finish().unwrap().canonical();
-        let plan = |cols, threads, elems, bytes| {
-            let tiled = build_tiled_row_persistent_reduce_program(RowPersistentReduceConfig {
+        let program = |cols, threads, elems, bytes| {
+            build_tiled_row_persistent_reduce_program(RowPersistentReduceConfig {
                 name: "column_partials".into(), variant: LaunchVariant::Backward,
                 block_threads: threads, min_cta_per_sm: 1, row_width_hint: cols,
                 accurate: false, uses_pdl: false, num_row_reds: 0, carried_count: 0,
@@ -4146,8 +4149,10 @@ mod tests {
                 outputs: vec![(ScalarDType::F32, RowOutputKind::ColPartial { period: 1 })],
                 stage_smem_bytes: bytes, smem_bytes: bytes, warp_per_row: true,
                 single_reg_eligible: true, single_reg_col_align: 1, wpr_multi_elems: elems,
-            }).unwrap();
-            NvidiaPtxLowerer.lower_tiled(&tiled, &TargetSm::Sm103a)
+            }).unwrap()
+        };
+        let plan = |cols, threads, elems, bytes| {
+            NvidiaPtxLowerer.lower_tiled(&program(cols, threads, elems, bytes), &TargetSm::Sm103a)
         };
         assert!(plan(64, 64, 2, 128).is_err());
         for (cols, threads, elems, bytes) in [(96, 32, 0, 0), (32, 64, 1, 256), (64, 64, 2, 512)] {
@@ -4162,6 +4167,26 @@ mod tests {
             );
             for (c, value) in read_f32s(&run.buffers[1]).into_iter().enumerate() {
                 assert_eq!(value, (3 * (cols + c as u32)) as f32);
+            }
+            use rime_schedule::dynamic_work::{WorkLaunch, WorkSource, DynamicWorkHeader};
+            for source in [WorkSource::Stage(0), WorkSource::RowReads(0)] {
+                let launch = WorkLaunch::tiles(source).active_only();
+                let bounded = super::super::lower_tiled_schedule_for_work(
+                    &program(cols, threads, elems, bytes), TargetSm::Sm103a, Some(launch), false,
+                ).unwrap();
+                let mut hdr = DynamicWorkHeader::new();
+                hdr.stage_tiles_capacity = 1;
+                hdr.kv_active_slots = 1;
+                hdr.row_kv_capacity = 1;
+                hdr.row_kv_table = crate::codegen::machine::buffer_address(3);
+                hdr.stage_tiles_table = hdr.row_kv_table;
+                let out = run_ptx_grid(&bounded.ptx_text, [1, 1], threads, bounded.smem_bytes,
+                    &[(p[0].name.as_str(), ParamVal::Buf(0)), (p[1].name.as_str(), ParamVal::Buf(1)),
+                      (p[2].name.as_str(), ParamVal::U32(3)), (p[3].name.as_str(), ParamVal::U32(cols)),
+                      ("p_dyn_hdr", ParamVal::Buf(2))],
+                    vec![f32_bytes(&input), vec![0xad; cols as usize * 4], hdr.to_le_bytes().to_vec(),
+                         [1u32, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect()]);
+                assert_eq!(read_f32s(&out.buffers[1]), input[..cols as usize]);
             }
         }
     }

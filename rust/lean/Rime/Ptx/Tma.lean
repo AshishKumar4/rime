@@ -2776,6 +2776,13 @@ private theorem validate_tma_packing_spec (spec : rime_ptx.rime_cute.copy.TmaTil
           · rw [← hboxeq]
             scalar_tac
 
+private theorem layout_spec (dt : rime_ptx.rime_cute.copy.TmaDataType)
+    (il : rime_ptx.rime_cute.copy.TmaInterleave) (swz : rime_ptx.rime_cute.swizzle.TmaSwizzle) :
+    codegen.tma.supports_layout dt il swz ⦃ ok =>
+      ok = true → dt = .U6x16Align16B → il = .None ⦄ := by
+  cases dt <;> simp [codegen.tma.supports_layout, WP.spec_ok]
+  all_goals cases il <;> cases swz <;> simp [WP.spec_ok]
+
 set_option maxHeartbeats 400000 in
 /-- `validate_tma_tiled_spec` never panics on ANY `(spec, target, global_addr)`, and every
 accepted descriptor satisfies TMA target support, non-zero aligned global address, canonical
@@ -2790,6 +2797,7 @@ theorem validate_tma_tiled_spec_sound
       | .Err _ => True
       | .Ok () =>
         codegen.tma.target_supports_tma target = ok true ∧
+        (spec.data_type = .U6x16Align16B → spec.interleave = .None) ∧
         packingValid spec ∧ CanonicalTmaSpec spec ∧
         (∀ addr, global_addr = some addr →
           addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ∧
@@ -3304,6 +3312,10 @@ theorem validate_tma_tiled_spec_sound
         simp only [bind_ok]
         -- Step 4: validate_tma_inner_box (panic-free, zero enum cross-product!)
         unfold codegen.tma.validate_tma_inner_box
+        step with layout_spec spec.data_type spec.interleave spec.swizzle as ⟨supported, hs⟩
+        cases supported
+        case false => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        simp only [↓reduceIte]
         have hib_tail :
             (do
               let i1 ← Array.index_usize spec.box_dim 0#usize
@@ -3335,6 +3347,7 @@ theorem validate_tma_tiled_spec_sound
             | .Err _ => True
             | .Ok () =>
               codegen.tma.target_supports_tma target = ok true ∧
+              (spec.data_type = .U6x16Align16B → spec.interleave = .None) ∧
               packingValid spec ∧ CanonicalTmaSpec spec ∧
               (∀ addr, global_addr = some addr →
                 addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ∧
@@ -3380,7 +3393,7 @@ theorem validate_tma_tiled_spec_sound
                 · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                   have hil_ne : spec.interleave ≠ .None := by
                     intro heq; exact absurd (hb2.mpr heq) (by decide)
-                  exact ⟨htma, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
+                  exact ⟨htma, hs rfl, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
                     ⟨val.val, by rw [← hbox0_eq]; exact hrb, hvpos, hvmod,
                       fun hnone => absurd hnone hil_ne⟩⟩
                 · simp only [↓reduceIte]
@@ -3388,7 +3401,7 @@ theorem validate_tma_tiled_spec_sound
                   cases om with
                   | none =>
                     simp only [WP.spec_ok]
-                    exact ⟨htma, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
+                    exact ⟨htma, hs rfl, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
                       ⟨val.val, by rw [← hbox0_eq]; exact hrb, hvpos, hvmod,
                         fun _ sm hsm => by rw [← hom] at hsm; cases hsm⟩⟩
                   | some sm =>
@@ -3397,21 +3410,13 @@ theorem validate_tma_tiled_spec_sound
                     · simp only [WP.spec_ok]
                     · rename_i hvle
                       simp only [WP.spec_ok]
-                      exact ⟨htma, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
+                      exact ⟨htma, hs rfl, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
                         ⟨val.val, by rw [← hbox0_eq]; exact hrb, hvpos, hvmod,
                           fun _ sm' hsm' => by
                             rw [← hom] at hsm'
                             simp only [Option.map_some, Option.some.injEq] at hsm'
                             subst hsm'
                             scalar_tac⟩⟩
-        step as ⟨bi⟩
-        cases bi
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          exact hib_tail
-        · simp only [↓reduceIte]
-          step as ⟨es0, _⟩
-          split
-          · simp only [WP.spec_ok]
-          · exact hib_tail
+        exact hib_tail
 
 end Rime.Ptx

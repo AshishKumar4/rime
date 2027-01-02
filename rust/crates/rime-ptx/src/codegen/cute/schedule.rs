@@ -15,6 +15,7 @@
 
 pub(crate) mod builder;
 mod product;
+pub(crate) use product::{tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
 pub(crate) mod rows;
 pub(crate) mod fragment;
 mod softmax;
@@ -987,6 +988,10 @@ fn emit_grid_remap_prologue(body: &mut Vec<String>, grid: [u32; 3], remap: GridR
     body.push("mov.u32 %r_bx, %ctaid.x;".into());
     body.push("mov.u32 %r_by, %ctaid.y;".into());
     body.push("mov.u32 %r_bz, %ctaid.z;".into());
+    emit_grid_remap(body, grid, remap);
+}
+
+fn emit_grid_remap(body: &mut Vec<String>, grid: [u32; 3], remap: GridRemap) {
     let [gx, gy, _] = grid;
     let (group_x, longest_first) = match remap {
         GridRemap::Identity => return,
@@ -10310,7 +10315,9 @@ fn lower_tiled_schedule_impl(
                     // Pure `TcgenConsumer` MMA loops never touch GMEM/TMA coordinates (`%r_bx/%r_by`).
                     if async_kind != Some(AsyncLoopKind::TcgenConsumer) {
                         let grp = group_x.max(1);
-                        if tiles_m > 1 && tiles_n > 1 && grp > 1 && grp < tiles_m {
+                        if dynamic_work.is_some() {
+                            work::project_persistent(&mut body, layout);
+                        } else if tiles_m > 1 && tiles_n > 1 && grp > 1 && grp < tiles_m {
                             emit_swizzle_panel_coords_u32(&mut body, "%r_tmp", tiles_m, tiles_n, grp);
                         } else if tiles_m == 1 {
                             body.push("mov.u32 %r_bx, 0;".into());
@@ -11037,7 +11044,10 @@ fn lower_tiled_schedule_impl(
         }
     };
     if let Some(launch) = dynamic_work {
-        work::bind(&mut kernel, &mut abi, launch, persistent_loop, false)?;
+        let projection = persistent_loop.map_or(
+            work::Projection::Grid(schedule.grid, prog.grid_remap), work::Projection::Persistent,
+        );
+        work::bind(&mut kernel, &mut abi, launch, projection)?;
     }
     let mp = spec.architecture().multiprocessor
         .ok_or_else(|| ScheduleLowerError::TargetLookup(format!("{target} has no multiprocessor")))?;
@@ -16559,6 +16569,44 @@ mod tests {
                 assert!(out.buffers[2][..end] == run.buffers[2][..end]);
                 assert!(out.buffers[2][end..].iter().all(|&v| v == 0xad));
             }
+            // Expand the same product across two column tiles. Both
+            // columns of row tile zero must retire even with one worker.
+            for workers in [1, 2] {
+                let mut wide = prog.clone();
+                wide.schedule.grid[0] = 2 * workers;
+                wide.schedule.ops[3] = ScheduleOp::LoopStart { role: 0, trip_count_hint: u64::from(4 / workers) };
+                wide.op_attachments.insert(3, TileOpAttachment::PersistentTileLoop {
+                    tiles_m: 2, tiles_n: 2, group_x: 1, unit_ctas: 2, k_tiles: 3,
+                });
+                for map in &mut wide.tile_maps[1..] {
+                    map.global_shape[1] *= 2;
+                    map.mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tile_n });
+                }
+                let lowered = lower_tiled_schedule_for_work(&wide, TargetSm::Sm103a, Some(gate), false).unwrap();
+                let mut header = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+                header.stage_tiles_table = crate::codegen::machine::buffer_address(4);
+                header.stage_tiles_capacity = 2;
+                let twice = |buf, rows, box_rows, box_cols, swizzle| ParamVal::Swizzled(Box::new(ParamVal::Tma2d {
+                    buf, rows, cols: 2 * n as u32, box_rows, box_cols, elem_bytes: 2,
+                }), swizzle);
+                let repeated: Vec<_> = b.chunks(n).flat_map(|row| row.iter().chain(row).copied()).collect();
+                let out = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [2 * workers, 1, 1], [2, 1, 1],
+                    256, lowered.smem_bytes,
+                    &[("tma_arg_0", tma_a.clone()), ("tma_arg_1", twice(1, k as u32, 64, b_exp.box_dim[0], b_exp.swizzle)),
+                      ("tma_ret_0", ParamVal::Writable(Box::new(twice(2, m as u32, c_exp.box_dim[1], 64, c_exp.swizzle)))),
+                      ("p_dyn_hdr", ParamVal::Buf(3))],
+                    vec![bf16_bytes(&a), bf16_bytes(&repeated), vec![0xad; bytes*2], header.to_le_bytes().to_vec(),
+                         [0u32, 1].into_iter().flat_map(u32::to_le_bytes).collect()],
+                ).unwrap();
+                for r in 0..m/2 {
+                    for col in 0..2 {
+                        let start = (r*2 + col) * 2*n;
+                        assert_eq!(&out.buffers[2][start..start+2*n], &run.buffers[2][r*2*n..(r+1)*2*n]);
+                    }
+                }
+                assert!(out.buffers[2][bytes..].iter().all(|&v| v == 0xad));
+            }
             for r in [0usize, 63, 127, 128, 255, 256, 383, 384, 511] {
                 for c in [0usize, 63, 127, 128, 191, 255] {
                     let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
@@ -17937,10 +17985,27 @@ mod tests {
             }
         };
         let x: Vec<f32> = (1..=128).map(|i| i as f32).collect();
-        // One active tile: alone, only CTA 0 copies; in clusters of two, CTA 1 runs beside it (cluster 0
-        // runs whole) while cluster 1 leaves whole, so no CTA of a pair waits at a cluster barrier or a
-        // `cta_group::2` allocation for one that left. Three active tiles round up to both clusters.
-        for (cluster_x, active, copied) in [(1u32, 1u32, 32usize), (2, 1, 64), (2, 3, 128), (1, 0, 0)] {
+        // Remapping changes physical launch order, never the prefix
+        // of visible coordinates. Test a partly live cluster too.
+        for cluster in [1, 2] {
+            let mut reverse = program(cluster);
+            reverse.grid_remap = GridRemap::CausalBandPartition { group_x: 2, longest_first: true };
+            let lowered = lower_tiled_schedule_for_work(&reverse, TargetSm::Sm100a, Some(
+                WorkLaunch::tiles(WorkSource::Header(DynamicWorkBinding::global_tiles())).active_only(),
+            ), false).unwrap();
+            let mut header = DynamicWorkHeader::new();
+            header.num_tiles_x = 1;
+            let published = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), None, [4,1,1], [cluster,1,1],
+                32, lowered.smem_bytes, &buffer_params(["p_arg_0", "p_ret_0", "p_dyn_hdr"]),
+                vec![to_f32_bytes(&x), to_f32_bytes(&[-1.0; 128]), header.to_le_bytes().to_vec()],
+            ).unwrap();
+            let got = read_f32s(&published.buffers[1]);
+            assert_eq!(got[..32], x[..32]);
+            assert!(got[32..].iter().all(|&v| v == -1.0));
+        }
+        // The entire owning cluster participates, but only logical owners publish results.
+        for (cluster_x, active, copied) in [(1u32, 1u32, 32usize), (2, 1, 32), (2, 3, 96), (1, 0, 0)] {
             let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: true };
             let lowered =
                 lower_tiled_schedule_with(&program(cluster_x), TargetSm::Sm100a, launch).expect("dynamic work lowering");

@@ -117,6 +117,65 @@ def rime_cute.copy.TmaDataType.inner_extent_bytes
         rime_cute.copy.TmaSpecError.ArithmeticOverflow)
     | some b => ok (core.result.Result.Ok b)
 
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::global_bits]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::global_bits]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::global_bits"]
+def rime_cute.copy.TmaDataType.global_bits
+  (self : rime_cute.copy.TmaDataType) : Result Std.U64 := do
+  let o ← rime_cute.copy.TmaDataType.element_bytes self
+  match o with
+  | none =>
+    match self with
+    | rime_cute.copy.TmaDataType.Uint8 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Uint16 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Uint32 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Int32 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Uint64 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Int64 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Float16 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Float32 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Float64 => ok 4#u64
+    | rime_cute.copy.TmaDataType.BFloat16 => ok 4#u64
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok 4#u64
+    | rime_cute.copy.TmaDataType.TFloat32 => ok 4#u64
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok 4#u64
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok 4#u64
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok 4#u64
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok 6#u64
+  | some bytes => bytes * 8#u64
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::global_extent_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::global_extent_bytes]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaDataType}::global_extent_bytes"]
+def rime_cute.copy.TmaDataType.global_extent_bytes
+  (self : rime_cute.copy.TmaDataType) (elems : Std.U64) :
+  Result (core.result.Result Std.U64 rime_cute.copy.TmaSpecError)
+  := do
+  let bits ← rime_cute.copy.TmaDataType.global_bits self
+  let b ← core.num.U64.is_multiple_of bits 8#u64
+  if b
+  then rime_cute.copy.TmaDataType.inner_extent_bytes self elems
+  else
+    let groups ← if bits = 4#u64
+                   then ok 2#u64
+                   else ok 4#u64
+    let b1 ← core.num.U64.is_multiple_of elems groups
+    if b1
+    then
+      let i ← elems / groups
+      let i1 ← bits * groups
+      let i2 ← i1 / 8#u64
+      let o ← lift (U64.checked_mul i i2)
+      core.option.Option.ok_or o rime_cute.copy.TmaSpecError.ArithmeticOverflow
+    else
+      ok (core.result.Result.Err
+        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes]:
     Source: 'crates/rime-cute/src/copy.rs'
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes]
@@ -2596,15 +2655,9 @@ def codegen.tma.BufferDType.tma_inner_extent
     | codegen.tma.BufferDType.F64 => ok false
     | codegen.tma.BufferDType.F8E4M3Fn => ok false
     | codegen.tma.BufferDType.F8E5M2 => ok false
-    | codegen.tma.BufferDType.U8 => ok false
-    | codegen.tma.BufferDType.U16 => ok false
-    | codegen.tma.BufferDType.S32 => ok false
-    | codegen.tma.BufferDType.U32 => ok false
-    | codegen.tma.BufferDType.S64 => ok false
-    | codegen.tma.BufferDType.U64 => ok false
-    | codegen.tma.BufferDType.F4E2M1Fn =>
+    | codegen.tma.BufferDType.U8 =>
       match tma with
-      | rime_cute.copy.TmaDataType.Uint8 => ok true
+      | rime_cute.copy.TmaDataType.Uint8 => ok false
       | rime_cute.copy.TmaDataType.Uint16 => ok false
       | rime_cute.copy.TmaDataType.Uint32 => ok false
       | rime_cute.copy.TmaDataType.Int32 => ok false
@@ -2619,21 +2672,119 @@ def codegen.tma.BufferDType.tma_inner_extent
       | rime_cute.copy.TmaDataType.TFloat32Ftz => ok false
       | rime_cute.copy.TmaDataType.U4x16Align8B => ok false
       | rime_cute.copy.TmaDataType.U4x16Align16B => ok false
-      | rime_cute.copy.TmaDataType.U6x16Align16B => ok false
+      | rime_cute.copy.TmaDataType.U6x16Align16B => ok true
+    | codegen.tma.BufferDType.U16 => ok false
+    | codegen.tma.BufferDType.S32 => ok false
+    | codegen.tma.BufferDType.U32 => ok false
+    | codegen.tma.BufferDType.S64 => ok false
+    | codegen.tma.BufferDType.U64 => ok false
+    | codegen.tma.BufferDType.F4E2M1Fn => ok false
     | codegen.tma.BufferDType.S8 => ok false
     | codegen.tma.BufferDType.F8E8M0Fnu => ok false
   if b
   then
-    let b1 ← core.num.U64.is_multiple_of storage_inner 2#u64
+    let b1 ← core.num.U64.is_multiple_of storage_inner 3#u64
     if b1
-    then let i ← storage_inner / 2#u64
-         ok (some i)
+    then let i ← storage_inner / 3#u64
+         ok (U64.checked_mul i 4#u64)
     else ok none
   else
-    let o ← codegen.tma.BufferDType.logical_elems_per_storage self tma
-    match o with
-    | none => ok none
-    | some pack => ok (U64.checked_mul storage_inner pack)
+    let b1 ←
+      match self with
+      | codegen.tma.BufferDType.Bf16 => ok false
+      | codegen.tma.BufferDType.F16 => ok false
+      | codegen.tma.BufferDType.F32 => ok false
+      | codegen.tma.BufferDType.F64 => ok false
+      | codegen.tma.BufferDType.F8E4M3Fn => ok false
+      | codegen.tma.BufferDType.F8E5M2 => ok false
+      | codegen.tma.BufferDType.U8 => ok false
+      | codegen.tma.BufferDType.U16 => ok false
+      | codegen.tma.BufferDType.S32 => ok false
+      | codegen.tma.BufferDType.U32 => ok false
+      | codegen.tma.BufferDType.S64 => ok false
+      | codegen.tma.BufferDType.U64 => ok false
+      | codegen.tma.BufferDType.F4E2M1Fn =>
+        match tma with
+        | rime_cute.copy.TmaDataType.Uint8 => ok true
+        | rime_cute.copy.TmaDataType.Uint16 => ok false
+        | rime_cute.copy.TmaDataType.Uint32 => ok false
+        | rime_cute.copy.TmaDataType.Int32 => ok false
+        | rime_cute.copy.TmaDataType.Uint64 => ok false
+        | rime_cute.copy.TmaDataType.Int64 => ok false
+        | rime_cute.copy.TmaDataType.Float16 => ok false
+        | rime_cute.copy.TmaDataType.Float32 => ok false
+        | rime_cute.copy.TmaDataType.Float64 => ok false
+        | rime_cute.copy.TmaDataType.BFloat16 => ok false
+        | rime_cute.copy.TmaDataType.Float32Ftz => ok false
+        | rime_cute.copy.TmaDataType.TFloat32 => ok false
+        | rime_cute.copy.TmaDataType.TFloat32Ftz => ok false
+        | rime_cute.copy.TmaDataType.U4x16Align8B => ok false
+        | rime_cute.copy.TmaDataType.U4x16Align16B => ok false
+        | rime_cute.copy.TmaDataType.U6x16Align16B => ok false
+      | codegen.tma.BufferDType.S8 => ok false
+      | codegen.tma.BufferDType.F8E8M0Fnu => ok false
+    if b1
+    then
+      let b2 ← core.num.U64.is_multiple_of storage_inner 2#u64
+      if b2
+      then let i ← storage_inner / 2#u64
+           ok (some i)
+      else ok none
+    else
+      let o ← codegen.tma.BufferDType.logical_elems_per_storage self tma
+      match o with
+      | none => ok none
+      | some pack => ok (U64.checked_mul storage_inner pack)
+
+/-- [rime_ptx::codegen::tma::supports_layout]:
+    Source: 'crates/rime-ptx/src/codegen/tma.rs' -/
+def codegen.tma.supports_layout
+  (dtype : rime_cute.copy.TmaDataType)
+  (interleave : rime_cute.copy.TmaInterleave)
+  (swizzle : rime_cute.swizzle.TmaSwizzle) :
+  Result Bool
+  := do
+  match dtype with
+  | rime_cute.copy.TmaDataType.Uint8 => ok true
+  | rime_cute.copy.TmaDataType.Uint16 => ok true
+  | rime_cute.copy.TmaDataType.Uint32 => ok true
+  | rime_cute.copy.TmaDataType.Int32 => ok true
+  | rime_cute.copy.TmaDataType.Uint64 => ok true
+  | rime_cute.copy.TmaDataType.Int64 => ok true
+  | rime_cute.copy.TmaDataType.Float16 => ok true
+  | rime_cute.copy.TmaDataType.Float32 => ok true
+  | rime_cute.copy.TmaDataType.Float64 => ok true
+  | rime_cute.copy.TmaDataType.BFloat16 => ok true
+  | rime_cute.copy.TmaDataType.Float32Ftz => ok true
+  | rime_cute.copy.TmaDataType.TFloat32 => ok true
+  | rime_cute.copy.TmaDataType.TFloat32Ftz => ok true
+  | rime_cute.copy.TmaDataType.U4x16Align8B => ok true
+  | rime_cute.copy.TmaDataType.U4x16Align16B =>
+    match swizzle with
+    | rime_cute.swizzle.TmaSwizzle.None => ok true
+    | rime_cute.swizzle.TmaSwizzle.B32 => ok false
+    | rime_cute.swizzle.TmaSwizzle.B64 => ok false
+    | rime_cute.swizzle.TmaSwizzle.B128 => ok true
+    | rime_cute.swizzle.TmaSwizzle.B128Atom32B => ok true
+    | rime_cute.swizzle.TmaSwizzle.B128Atom32BFlip8B => ok false
+    | rime_cute.swizzle.TmaSwizzle.B128Atom64B => ok false
+  | rime_cute.copy.TmaDataType.U6x16Align16B =>
+    let b ←
+      match interleave with
+      | rime_cute.copy.TmaInterleave.None => ok true
+      | rime_cute.copy.TmaInterleave.B16 => ok false
+      | rime_cute.copy.TmaInterleave.B32 => ok false
+    if b
+    then
+      match swizzle with
+      | rime_cute.swizzle.TmaSwizzle.None => ok true
+      | rime_cute.swizzle.TmaSwizzle.B32 => ok false
+      | rime_cute.swizzle.TmaSwizzle.B64 => ok false
+      | rime_cute.swizzle.TmaSwizzle.B128 => ok true
+      | rime_cute.swizzle.TmaSwizzle.B128Atom32B => ok true
+      | rime_cute.swizzle.TmaSwizzle.B128Atom32BFlip8B => ok false
+      | rime_cute.swizzle.TmaSwizzle.B128Atom64B => ok true
+    else ok false
 
 /-- [rime_ptx::codegen::tma::validate_tma_inner_box]:
     Source: 'crates/rime-ptx/src/codegen/tma.rs' -/
@@ -2642,54 +2793,9 @@ def codegen.tma.validate_tma_inner_box
   Result (core.result.Result Unit rime_cute.copy.TmaSpecError)
   := do
   let b ←
-    core.cmp.PartialEq.ne.trait_default
-      rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-      spec.interleave rime_cute.copy.TmaInterleave.None
+    codegen.tma.supports_layout spec.data_type spec.interleave spec.swizzle
   if b
   then
-    let i ← Array.index_usize spec.element_stride 0#usize
-    if i != 1#u32
-    then
-      ok (core.result.Result.Err
-        (rime_cute.copy.TmaSpecError.ElementStrideOutOfRange 0#u32 i))
-    else
-      let i1 ← Array.index_usize spec.box_dim 0#usize
-      let r ← rime_cute.copy.TmaDataType.inner_box_bytes spec.data_type i1
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        if val = 0#u64
-        then
-          ok (core.result.Result.Err
-            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
-        else
-          let b1 ← core.num.U64.is_multiple_of val req_align
-          if b1
-          then
-            let b2 ←
-              rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                spec.interleave rime_cute.copy.TmaInterleave.None
-            if b2
-            then
-              let o ←
-                rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes spec.swizzle
-              match o with
-              | none => ok (core.result.Result.Ok ())
-              | some swizzle_max =>
-                if val > swizzle_max
-                then
-                  ok (core.result.Result.Err
-                    (rime_cute.copy.TmaSpecError.InnerBoxExceedsSwizzle val
-                    swizzle_max))
-                else ok (core.result.Result.Ok ())
-            else ok (core.result.Result.Ok ())
-          else
-            ok (core.result.Result.Err
-              (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
-  else
     let i ← Array.index_usize spec.box_dim 0#usize
     let r ← rime_cute.copy.TmaDataType.inner_box_bytes spec.data_type i
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
@@ -2726,6 +2832,9 @@ def codegen.tma.validate_tma_inner_box
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
+  else
+    ok (core.result.Result.Err
+      rime_cute.copy.TmaSpecError.DataTypeLayoutInvalid)
 
 /-- [rime_ptx::codegen::tma::TMA_MAX_STRIDE_BYTES]
     Source: 'crates/rime-ptx/src/codegen/tma.rs'
@@ -3739,7 +3848,7 @@ def codegen.abi.eval_tma_spec
             param buffer.rank buffer.dtype))
         | some inner =>
           let r ←
-            rime_cute.copy.TmaDataType.inner_extent_bytes exp.data_type inner
+            rime_cute.copy.TmaDataType.global_extent_bytes exp.data_type inner
           match r with
           | core.result.Result.Ok bytes =>
             let o1 ← codegen.abi.tensor_map_extents buffer inner bytes

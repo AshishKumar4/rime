@@ -615,6 +615,23 @@ mod tests {
                 vec![0u8; 32],
             ],
         );
+        // A routed gather's row parameter is the source address.
+        // Its strided work domain is bounded by the scalar token count.
+        let gs_work = gs.clone().with_work_launch(rime_schedule::dynamic_work::WorkLaunch::rows(
+            std::num::NonZeroU32::MIN,
+        ).active_only()).unwrap();
+        let mut header = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+        header.active_rows = 1;
+        let partial = run_ptx_grid(
+            &gs_work.ptx_text, [1, 1], gs_work.threads_per_block, gs_work.smem_bytes,
+            &[("p_rows", ParamVal::Buf(0)), ("p_table", ParamVal::Buf(1)), ("p_weights", ParamVal::Buf(2)),
+              ("p_init", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)), ("p_src_rows", ParamVal::U32(2)),
+              ("p_tokens", ParamVal::U32(3)), ("p_cols", ParamVal::U32(8)), ("p_dyn_hdr", ParamVal::Buf(5))],
+            vec![f32_bytes(&src_vals), s32_bytes(&tbl.repeat(3)), f32_bytes(&wgt.repeat(3)),
+                 f32_bytes(&init.repeat(3)), vec![0xad; 96], header.to_le_bytes().to_vec()],
+        );
+        assert_eq!(&partial.buffers[4][..32], gs_res.buffers[4].as_slice());
+        assert!(partial.buffers[4][32..].iter().all(|&b| b == 0xad));
         let gs_out = read_f32s(&gs_res.buffers[4]);
         for c in 0..8 {
             let expected = src_vals[8 + c].mul_add(0.25, src_vals[c].mul_add(0.5, 0.0)) + 100.0;

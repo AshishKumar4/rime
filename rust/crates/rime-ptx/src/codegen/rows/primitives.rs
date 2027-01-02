@@ -1152,6 +1152,7 @@ pub fn plain_row_abi(abi: PlainRowAbi) -> FormalKernelAbi {
 /// by Stage 4 `rows` plan-only admission and compile-time PTX emission.
 #[derive(Debug, Clone)]
 pub struct PlannedRowKernel {
+    pub(crate) extent_operand: Option<usize>,
     pub target_sm: TargetSm,
     pub isa_plan: LegalizedIsaPlan,
     pub threads_per_block: u32,
@@ -1247,7 +1248,7 @@ pub fn plan_row_kernel(
         facts,
     )?;
     Ok(PlannedRowKernel {
-        target_sm,
+        extent_operand: None, target_sm,
         isa_plan,
         threads_per_block,
         min_cta_per_sm,
@@ -1300,10 +1301,11 @@ pub fn finalize_planned_row_kernel_turning(
     if facts.target_sm != planned.target_sm {
         return Err(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable).into());
     }
-    let kernel = block_kernel(
+    let mut kernel = block_kernel(
         kernel_name, planned.params, [planned.threads_per_block, 1, 1],
         (Some(planned.min_cta_per_sm), None), extern_shared_sym,
         reg_decls, body.into(),
     );
+    kernel.body.samples.extent_operand = planned.extent_operand;
     certify_kernel_turning(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi, turns)
 }

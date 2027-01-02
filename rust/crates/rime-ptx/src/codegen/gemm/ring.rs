@@ -3868,6 +3868,25 @@ where
             || ((hooked.is_some() || !matches!(req.epilogue, GemmEpilogue::Plain)) && phase_b_add.is_none())
             || (req.accumulate && phase_b_add.is_none());
         let n_chunks = ep_tile_n / chunk;
+        if cta_group == 2 && !layout_b && ep_tile_n > 256 {
+            // A split-B atom's low/high halves come from different CTAs.
+            // TMEM follows instruction order, output follows the global
+            // B view. Keep K dynamic in the five-parameter entry.
+            let segments = cute::schedule::tcgen_split_b_drain_segments(ep_tile_n);
+            let mut used = 0;
+            for (tmem, global, width) in segments {
+                let span = cute::schedule::tmem_drain_chunk(width, chunk);
+                used = used.max(span);
+                for off in (0..width).step_by(span as usize) {
+                    emit_ld_span(body, tmem + off, 0, span);
+                    if tmem + off + span == ep_tile_n { on_tmem_released(body); }
+                    body.push(format!("add.u32 %r_gcol, %r_dcol, {};", global + off));
+                    let regs = (0..span).map(|i| format!("%f{i}")).collect::<Vec<_>>();
+                    emit_store_chunk(body, &regs, phase_b_add, true, false, &format!("EL_{}", tmem + off));
+                }
+            }
+            return used;
+        }
         // Unrolled 2-bank double-buffered TMEM drain requires at least one full epilogue tile
         // width (`!blackwell_epilogue_narrow`) so trailing chunks are not dead OOB blocks on narrow `N`.
         if !needs_elem_ops
@@ -5052,16 +5071,6 @@ fn build_ws_tcgen05_kernel(
     } else {
         (plan.tile_m, plan.tile_n)
     };
-    let tc_tiled = tcgen05_tiled_mma(
-        req.dtype, cta_group as u8, mma_m, mma_n, k_unit, is_block_scaled_tc,
-    );
-    let idesc = cute::tcgen05_idesc(
-        tc_tiled.atom,
-        req.dtype,
-        swapped_ab && cfg.b_kn_swz.is_some(),
-        !swapped_ab && !is_block_scaled_tc && cfg.b_kn_swz.is_some(),
-        None,
-    );
     let k_minor_desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
@@ -6368,32 +6377,52 @@ fn build_ws_tcgen05_kernel(
         }
     }
 
-    emit_tcgen05_k_subtiles(
-        &mut body,
-        Tcgen05KSubtiles {
-            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
-            subtiles_per_slot, scale_vec, sf_tmem_base_reg: sf_base_reg, sf_tmem_off: sf_base_off,
-            sub_sf_cols, tiled: tc_tiled, tc_kind,
-            k_loop_cmp: ("%r_kidx", "%r_kstart"),
-            desc_a_template: if swapped_ab { desc_b_template } else { desc_a_template },
-            desc_b_template: if swapped_ab { desc_a_template } else { desc_b_template },
-            residual2_stage: residual2.then_some((half_stage, sf_slots * sub_sf_cols)),
-        },
-        |ks| {
-            let a_off = if a_copied && !a_copied_b128 {
-                ks * (k_sub_stride_bytes / 16) * 128
-            } else {
-                tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
-            };
-            let b_off = a_bytes
-                + if let Some(b_ab) = b_kn_atom_bytes {
-                    ks * k_unit * b_ab
+    // Use the CUTE product's instruction atoms. The two CTAs
+    // each own half the B columns and the same TMEM column range.
+    for (column, width) in cute::schedule::tcgen_n_atoms(mma_n) {
+        let tc_tiled = tcgen05_tiled_mma(
+            req.dtype, cta_group as u8, mma_m, width, k_unit, is_block_scaled_tc,
+        );
+        let idesc = cute::tcgen05_idesc(
+            tc_tiled.atom,
+            req.dtype,
+            swapped_ab && cfg.b_kn_swz.is_some(),
+            !swapped_ab && !is_block_scaled_tc && cfg.b_kn_swz.is_some(),
+            None,
+        );
+        let destination = if column == 0 {
+            "%r_tmem_cur"
+        } else {
+            body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {column};"));
+            "%r_tcol"
+        };
+        emit_tcgen05_k_subtiles(
+            &mut body,
+            Tcgen05KSubtiles {
+                destination, k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+                subtiles_per_slot, scale_vec, sf_tmem_base_reg: sf_base_reg, sf_tmem_off: sf_base_off,
+                sub_sf_cols, tiled: tc_tiled, tc_kind,
+                k_loop_cmp: ("%r_kidx", "%r_kstart"),
+                desc_a_template: if swapped_ab { desc_b_template } else { desc_a_template },
+                desc_b_template: if swapped_ab { desc_a_template } else { desc_b_template },
+                residual2_stage: residual2.then_some((half_stage, sf_slots * sub_sf_cols)),
+            },
+            |ks| {
+                let a_off = if a_copied && !a_copied_b128 {
+                    ks * (k_sub_stride_bytes / 16) * 128
                 } else {
-                    tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+                    tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
                 };
-            if swapped_ab { (b_off, a_off) } else { (a_off, b_off) }
-        },
-    );
+                let b_off = a_bytes + (column / cta_group) * atom_bytes
+                    + if let Some(b_ab) = b_kn_atom_bytes {
+                        ks * k_unit * b_ab
+                    } else {
+                        tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+                    };
+                if swapped_ab { (b_off, a_off) } else { (a_off, b_off) }
+            },
+        );
+    }
     emit_sf_tmem_step(&mut body, sf_tmem_slots);
 
     emit_tcgen05_commit_mask(
@@ -7044,6 +7073,7 @@ pub(crate) fn build_ws_tcgen05_dense_residual2_kernel(
 
 /// Parameters for the K-subtile `tcgen05.mma` issue sequence shared by Dense/GroupedGmm and GroupedTgmm.
 struct Tcgen05KSubtiles<'a> {
+    destination: &'a str,
     k_subtiles: u32,
     idesc: u32,
     is_block_scaled_tc: bool,
@@ -7068,7 +7098,7 @@ fn emit_tcgen05_k_subtiles(
     mut ab_offsets: impl FnMut(u32) -> (u32, u32),
 ) {
     let Tcgen05KSubtiles {
-        k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+        destination, k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
         subtiles_per_slot, scale_vec, sf_tmem_base_reg, sf_tmem_off, sub_sf_cols, tiled, tc_kind,
         k_loop_cmp, desc_a_template, desc_b_template, residual2_stage,
     } = cfg;
@@ -7082,7 +7112,7 @@ fn emit_tcgen05_k_subtiles(
             tiled,
             Tcgen05Operands {
                 pred: None,
-                d_tmem: "%r_tmem_cur",
+                d_tmem: destination,
                 a: Tcgen05A::SmemDesc(a),
                 b_desc: b,
                 idesc_reg: "%r_idesc",
@@ -8062,7 +8092,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     emit_tcgen05_k_subtiles(
         &mut body,
         Tcgen05KSubtiles {
-            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+            destination: "%r_tmem_cur", k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
             subtiles_per_slot, scale_vec, sf_tmem_base_reg: "%r_tmem_base",
             sf_tmem_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
             k_loop_cmp: ("%r_t", "%r_sstart"),

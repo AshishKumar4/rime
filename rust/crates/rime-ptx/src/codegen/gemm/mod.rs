@@ -15359,6 +15359,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_public_wide_products_cover_each_paired_column_and_dynamic_k() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_f32s, run_ptx_grid};
+        for n in [384u32, 512] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("paired_256_{n}"), target_sm: TargetSm::Sm100a, dtype: MmaDType::Bf16,
+                tile_m: 256, tile_n: n, tile_k: 64, stages: 2, swizzle: SwizzleMode::B128, cluster_ctas: 2,
+                allow_nonportable_cluster: false, uses_cta_group_2: true, uses_pdl: false,
+            };
+            let g = emit_gemm_ptx(&spec).unwrap();
+            for k_tiles in [1, 2] {
+                let k = k_tiles * spec.tile_k;
+                let mut a = vec![0.0f32; (256 * k) as usize];
+                let mut b = vec![0.0f32; (n * k) as usize];
+                for (row, xs) in a.chunks_mut(k as usize).enumerate() {
+                    for t in 0..k_tiles { xs[(64*t) as usize] = (1 + row % 7) as f32; }
+                }
+                for (col, xs) in b.chunks_mut(k as usize).enumerate() {
+                    for t in 0..k_tiles { xs[(64*t) as usize] = (1 + col % 251 + t as usize) as f32; }
+                }
+                let map = |buffer, rows, box_rows| ParamVal::Swizzled(Box::new(ParamVal::Tma2d {
+                    buf: buffer, rows, cols: k, box_rows, box_cols: 64, elem_bytes: 2,
+                }), crate::codegen::tma::TmaSwizzle::B128);
+                let result = run_ptx_grid(&g.ptx_text, [2, 1], g.threads_per_block, g.smem_bytes,
+                    &[("tmap_a", map(0, 256, 128)), ("tmap_b", map(1, n, n / 2)),
+                      ("out_ptr", ParamVal::Buf(2)), ("k_tiles", ParamVal::U32(k_tiles)), ("ld_out", ParamVal::U32(n))],
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0xad; 256 * n as usize * 4]]);
+                for (idx, value) in read_f32s(&result.buffers[2]).into_iter().enumerate() {
+                    let (r, c) = (idx / n as usize, idx % n as usize);
+                    let expected: f32 = (0..k_tiles as usize).map(|t| a[r * k as usize + 64*t] * b[c * k as usize + 64*t]).sum();
+                    assert_eq!(value, expected, "N={n}, K={k}, row={r}, column={c}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn legacy_blackwell_cluster_directive_and_narrow_tmem_min_certify() {
         // 1. Legacy Blackwell dense specs with explicit cluster sizes exceeding `cta_group`
         //    (`cluster_ctas = 2, group2 = false` and `cluster_ctas = 4, group2 = true`) must emit
@@ -23752,8 +23788,16 @@ mod kani_proofs {
             assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
-                // One instruction covers at most 256 columns. A paired
-                // product can also compose a second half or full atom.
+                let mut covered = 0;
+                for (offset, width) in crate::codegen::cute::schedule::tcgen_n_atoms(spec.tile_n) {
+                    assert_eq!(offset, covered);
+                    assert!(width > 0 && width <= 256 && width.is_multiple_of(8));
+                    let desc = crate::codegen::ir::encode_tcgen05_idesc_major(dtype, spec.tile_m, width, false, false);
+                    assert_eq!(((desc >> 17) & 0x3f) * 8, width);
+                    covered += width;
+                }
+                assert_eq!(covered, spec.tile_n);
+                // Wide logical tiles require a legal cooperating pair.
                 if spec.tile_n > 256 {
                     assert!(spec.uses_cta_group_2 && spec.tile_m == 256);
                     assert!(matches!(spec.tile_n - 256, 128 | 256));
