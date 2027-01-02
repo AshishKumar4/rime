@@ -1651,22 +1651,29 @@ fn emit_row_reduce_chunks(
 ) {
     let RowChunkLoop { row_stride, lane_reg, vlen, uses_coff2, uses_coff4 } = cfg;
     let chunk_step = u64::from(row_stride) * u64::from(vlen);
-    body.push(format!("mul.wide.u32 %rd_c, {lane_reg}, {vlen};"));
+    // Count vectors, not bytes. Even the last increment beyond the
+    // largest u32 row fits because each vector has at least two lanes.
+    // Widen the index before addressing the scalar remainder.
+    body.push("cvt.u32.u64 %r_vec_count, %rd_vlim;".into());
+    body.push(format!("shr.u32 %r_vec_count, %r_vec_count, {};", vlen.trailing_zeros()));
+    body.push(format!("mov.u32 %r_k, {lane_reg};"));
     body.push(format!("L_{tag}_V:"));
-    body.push("setp.ge.u64 %p_done, %rd_c, %rd_vlim;".into());
+    body.push("setp.ge.u32 %p_done, %r_k, %r_vec_count;".into());
     body.push(format!("@%p_done bra L_{tag}_S;"));
+    body.push(format!("mul.wide.u32 %rd_c, %r_k, {vlen};"));
     body.push("cvt.u32.u64 %r_col, %rd_c;".into());
     if uses_coff2 {
-        body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
+        body.push(format!("mul.wide.u32 %rd_coff2, %r_k, {};", 2 * vlen));
     }
     if uses_coff4 {
-        body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
+        body.push(format!("mul.wide.u32 %rd_coff4, %r_k, {};", 4 * vlen));
     }
     emit_body(body, vlen as usize);
-    body.push(format!("add.u64 %rd_c, %rd_c, {chunk_step};"));
+    body.push(format!("add.u32 %r_k, %r_k, {row_stride};"));
     body.push(format!("bra L_{tag}_V;"));
     body.push(format!("L_{tag}_S:"));
     if chunked_scalar {
+        body.push(format!("mul.wide.u32 %rd_c, %r_k, {vlen};"));
         body.push("setp.ge.u64 %p_done, %rd_c, %rd_cols;".into());
         body.push(format!("@%p_done bra L_{tag}_END;"));
         body.push("mov.u32 %r_k, 0;".into());
@@ -2444,7 +2451,7 @@ fn emit_verified_row_reduce_program_kernel(
         preds.push("%p_t0");
     }
     let mut u32s = vec![
-        "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_k", "%r_ce", "%r_col",
+        "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_k", "%r_vec_count", "%r_ce", "%r_col",
     ];
     if dec.warp_per_row && warps > 1 {
         u32s.push("%r_cta");
@@ -4005,7 +4012,7 @@ fn emit_verified_row_persistent_reduce_kernel(
 
     let mut u32s: Vec<String> = vec![
         "%r_rows", "%r_cols", "%r_row", "%r_cta", "%r_ncta", "%r_tid", "%r_lane", "%r_warp",
-        "%r_col", "%r_ce", "%r_k", "%r_tmp", "%r_vchk",
+        "%r_col", "%r_ce", "%r_k", "%r_vec_count", "%r_tmp", "%r_vchk",
     ]
     .into_iter()
     .map(String::from)

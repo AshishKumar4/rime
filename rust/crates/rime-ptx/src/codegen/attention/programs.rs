@@ -576,7 +576,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
         b.consume(stats, Cycling(0));
         b.bar_wait(ready, r_comp, Scope::Cluster);
         if turn != 0 && sz.col_stages == 1 {
-            b.bar_wait(b_p0_empty, r_comp, Scope::Cluster);
+            // The score commit has retired this turn's row operands.
             b.proxy_fence(r_comp);
         }
         b.reduce(score, ds, 0, r_comp, ReduceKind::SoftmaxPullback {
@@ -640,7 +640,11 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
         b.fill(r_qc0, Fixed(1), &[(q_col1_g, q_col0_s, None)]);
         normalize_turn(&mut b, 1);
         emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc0, b_dv0_done, do_col0_s), (r_qc0, b_dk0_done, q_col0_s), Some(1));
-        b.bar_wait_reuse(b_p1_empty, r_comp, Scope::Cluster, 0, p_t0_s);
+        // Turn one reclaims its retired Q/dO rows. The next row loader
+        // waits for those gradients, while the first turn's storage can
+        // be reused as soon as its own products finish.
+        b.bar_wait_reuse(b_p0_empty, r_comp, Scope::Cluster, 0, p_t0_s);
+        b.bar_wait_reuse(b_p1_empty, r_ld_row, Scope::Cluster, 0, q_row1_s);
         // Retire each column as its own next writer reaches it. The
         // two subpanels reuse one pair of barriers in phase order.
         b.bar_wait_reuse(b_dv0_done, r_ld_col, Scope::Cluster, 0, do_col0_s);
@@ -707,13 +711,14 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
     } else {
         col_off + u64::from(sz.col_stage_bytes)
     };
-    let t1_off = if sz.col_stages == 2 { p_t_off + 16_384 } else { p_t_off };
+    let t1_off = if sz.col_stages == 2 { p_t_off + 16_384 } else { qr1_off };
+    let dq_off = p_t_off + u64::from(sz.col_stages) * 16_384;
     members.extend(slab_members(&[
         (SmemRegion::View(p_t0_s), p_t_off, 8_192),
         (SmemRegion::View(ds_t0_s), p_t_off + 8_192, 8_192),
         (SmemRegion::View(p_t1_s), t1_off, 8_192),
         (SmemRegion::View(ds_t1_s), t1_off + 8_192, 8_192),
-        (SmemRegion::View(ds_dq_s), t1_off + 16_384, 16_384),
+        (SmemRegion::View(ds_dq_s), dq_off, 16_384),
     ]));
     b.finish_tiled_schedule(
         ("bwd_pair_64q_layout", spec.target_sm, Some(1)),

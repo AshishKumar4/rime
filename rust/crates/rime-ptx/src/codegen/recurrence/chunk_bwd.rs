@@ -2115,12 +2115,13 @@ pub(super) fn emit_chunk_product(
         // Warp tensor cores, which every Blackwell part runs as well (`chunk_facts`).
         _ => {
             let n_groups = n / 8;
-            // Each complete K-major swizzle atom repeats the same lane
-            // addresses. Reuse its load pipeline while keeping the output
-            // live, including alongside a held state adjoint.
+            // Splitting B already replicates the load pipeline across
+            // products. Loop over its identical K-major swizzle atoms
+            // there, while single-panel products can issue the next
+            // atom's loads across every boundary.
             let pitch = tile_atom_bytes(a_row_bytes).min(tile_atom_bytes(b_row_bytes));
             let depth = pitch / 32;
-            let rolls = if !core_matrix && !a_mn && !b_mn && n_groups.is_multiple_of(2)
+            let rolls = if b_phys_rows > n && !core_matrix && !a_mn && !b_mn && n_groups.is_multiple_of(2)
                 && depth > 0 && k_steps.is_multiple_of(depth)
             {
                 k_steps / depth
