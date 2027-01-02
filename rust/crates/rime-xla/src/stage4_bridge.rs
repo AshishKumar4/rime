@@ -352,10 +352,10 @@ macro_rules! plan_codec {
 macro_rules! wire_part {
     (bit $b:ident) => { *$b };
     (bit $b:ident = $value:expr) => { $value };
-    (put $out:ident fields($($f:ident),+)) => {
+    (put $out:ident fields($($f:ident $(: $ty:ty)?),+)) => {
         $(crate::stage4_bridge::write_wire($out, $f)?;)+
     };
-    (get $cur:ident fields($($f:ident),+)) => { $(let $f = $cur.read_wire()?;)+ };
+    (get $cur:ident fields($($f:ident $(: $ty:ty)?),+)) => { $(let $f $(: $ty)? = $cur.read_wire()?;)+ };
     (put $out:ident bits($($b:ident $(= $value:expr)?),+)) => {
         crate::stage4_bridge::write_bits($out, [$(crate::stage4_bridge::wire_part!(bit $b $(= $value)?)),+]);
     };

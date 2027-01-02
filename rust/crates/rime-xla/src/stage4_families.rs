@@ -1656,7 +1656,7 @@ plan_codec!(Stage4FamilyPlan(out, cur, target_sm) {
         bits(allow_nonportable_cluster, uses_cta_group_2, uses_pdl, softcap,
             separate_dq = surface.separate_dq, has_dq_tile = dq_tile.is_some(),
             batch_on_x = surface.batch_on_x, has_gqa_splits = surface.gqa_splits > 1)
-        fields(block_q, block_kv, head_dim, stages, cluster_ctas, win_size, gqa_ratio, scale_log2e_bits)
+        fields(block_q, block_kv, head_dim, stages, cluster_ctas, win_size, gqa_ratio: u32, scale_log2e_bits)
         write { if let Some(sc) = softcap_val_bits { write_wire(out, sc)?; } }
         read {
             if narrow_output && !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
