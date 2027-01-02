@@ -354,7 +354,7 @@ impl<'a> Body<'a> {
             }
         }
 
-        self.out.put("bar.sync 0;".into());
+        self.out.instruction(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true });
 
         // Phase 2: conflict-free transposed SMEM reads -> fused compute -> coalesced global stores.
         let c_store = match &c_base {
@@ -390,7 +390,7 @@ impl<'a> Body<'a> {
             };
             let skip = in_bounds.map(|pred| {
                 let lbl = self.out.label();
-                self.out.put(format!("@!{pred} bra {lbl};"));
+                self.out.branch(lbl.as_ref(), Some((pred.as_ref(), true)));
                 lbl
             });
 
@@ -428,10 +428,10 @@ impl<'a> Body<'a> {
             self.stores_once(&no_turns, 1, seeded_half_regs);
             self.pop_scope();
             if let Some(lbl) = skip {
-                self.out.put(format!("{lbl}:"));
+                self.out.mark_label(lbl.as_ref());
             }
         }
-        self.out.put(format!("bra {end};"));
+        self.out.branch(end.as_ref(), None);
         Ok(())
     }
 }

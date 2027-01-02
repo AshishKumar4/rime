@@ -89,6 +89,139 @@ fn string(first: *const c_char, count: usize) -> String {
     String::from_utf8(list(first.cast(), count).to_vec()).expect("text")
 }
 
+fn strided_layout(strides: &[i64]) -> PJRT_Buffer_MemoryLayout {
+    PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            strides: PJRT_Buffer_MemoryLayout_Strides {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
+                extension_start: null_mut(),
+                byte_strides: strides.as_ptr(),
+                num_byte_strides: strides.len(),
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Strides,
+    }
+}
+
+#[test]
+fn broadcast_literal_reads_may_share_source_bytes() {
+    let client = open();
+    let mems = get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client }));
+    let dims = [2i64, 3];
+    let mut shape = PJRT_ShapeSpec {
+        struct_size: size_of::<PJRT_ShapeSpec>(), extension_start: null_mut(),
+        element_type: Element::F32.code(), dims: dims.as_ptr(), num_dims: dims.len(),
+    };
+    let transfer_manager = get!(Client_CreateBuffersForAsyncHostToDevice(
+        PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+            client, shape_specs: &raw mut shape, num_shape_specs: 1,
+            memory: list(mems.addressable_memories, mems.num_addressable_memories)[0],
+        }
+    )).transfer_manager;
+    let buffer = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args { transfer_manager, buffer_index: 0 }
+    )).buffer_out;
+    let row = [1.0f32, 2.0, 3.0];
+    let mut layout = strided_layout(&[0, 4]);
+    let event = get!(AsyncHostToDeviceTransferManager_TransferLiteral(
+        PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
+            transfer_manager, buffer_index: 0, data: row.as_ptr().cast(),
+            shape_dims: dims.as_ptr(), shape_num_dims: dims.len(),
+            shape_element_type: Element::F32.code(), shape_layout: &raw mut layout,
+        }
+    )).done_with_h2d_transfer;
+    get!(Event_Await(PJRT_Event_Await_Args { event }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event }));
+    assert_eq!(values(buffer), row.repeat(2));
+    let (_, bad) = ask!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+        src: buffer, host_layout: &raw mut layout,
+    }));
+    assert_eq!(bad.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    get!(AsyncHostToDeviceTransferManager_Destroy(
+        PJRT_AsyncHostToDeviceTransferManager_Destroy_Args { transfer_manager }
+    ));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn padded_stride_exports_retain_the_raw_span_and_diagnose_unrepresentable_xla_layouts() {
+    let client = open();
+    let devs = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
+    let device = list(devs.devices, devs.num_devices)[0];
+    let dims = [2i64, 3];
+    let strides = [16i64, 4];
+    let mut layout = strided_layout(&strides);
+    let data = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let upload = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client, device, data: data.as_ptr().cast(), type_: Element::F32.code(),
+        dims: dims.as_ptr(), num_dims: dims.len(), device_layout: &raw mut layout,
+    }));
+    let buffer = upload.buffer;
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: upload.done_with_host_buffer }));
+    assert_eq!(get!(Buffer_OnDeviceSizeInBytes(PJRT_Buffer_OnDeviceSizeInBytes_Args { buffer })).on_device_size_in_bytes, 28);
+    let raw = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args { buffer })).layout;
+    assert_eq!(raw.type_, PJRT_Buffer_MemoryLayout_Type_Strides);
+    // SAFETY: the raw strides belong to the live buffer. The extension
+    // and its registration have the lifetime of the static API.
+    unsafe {
+        let declared = raw.value.strides;
+        assert_eq!(list(declared.byte_strides, declared.num_byte_strides), strides);
+        let ext = &*find_ext(API.0.extension_start, PJRT_Extension_Type_Layouts).cast::<PJRT_Layouts_Extension>();
+        let mut args = PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args {
+            struct_size: size_of::<PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args>(),
+            extension_start: null_mut(), buffer, layout: null_mut(),
+        };
+        let status = outcome(ext.PJRT_Layouts_PJRT_Buffer_MemoryLayout.unwrap()(&raw mut args));
+        assert_eq!(status.unwrap_err().0, PJRT_Error_Code_UNIMPLEMENTED);
+    }
+    let topology = get!(Client_TopologyDescription(PJRT_Client_TopologyDescription_Args { client })).topology;
+    let (_, status) = ask!(TopologyDescription_MakeCanonicalShapeForMemorySpace(
+        PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+            topology, dims: dims.as_ptr(), num_dims: dims.len(), element_type: Element::F32.code(),
+            memory_space_kind_id: Space::Device as c_int, layout: &raw mut layout,
+        }
+    ));
+    assert_eq!(status.unwrap_err().0, PJRT_Error_Code_UNIMPLEMENTED);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn canonical_shape_retains_the_tiled_allocation() {
+    let client = open();
+    let topology = get!(Client_TopologyDescription(PJRT_Client_TopologyDescription_Args { client })).topology;
+    let dims = [2i64, 3];
+    let mut layout = tiled_memory_layout(&[1, 0]);
+    let tile = [1i64, 2];
+    let ranks = [tile.len()];
+    // SAFETY: tiled_memory_layout initialized this member.
+    let tiled = unsafe { &mut layout.value.tiled };
+    tiled.tile_dims = tile.as_ptr();
+    tiled.tile_dim_sizes = ranks.as_ptr();
+    tiled.num_tiles = 1;
+    let shape = get!(TopologyDescription_MakeCanonicalShapeForMemorySpace(
+        PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+            topology, dims: dims.as_ptr(), num_dims: dims.len(), element_type: Element::F32.code(),
+            memory_space_kind_id: Space::Device as c_int, layout: &raw mut layout,
+        }
+    ));
+    let mut options = Vec::new();
+    let bytes = list(shape.serialized_shape.cast::<u8>(), shape.serialized_shape_size);
+    crate::options::write_bytes_field(&mut options, 1, bytes);
+    // SAFETY: the serialization was copied before invoking its deleter.
+    unsafe { shape.serialized_shape_deleter.unwrap()(shape.serialized_shape) };
+    let decoded = crate::options::Options::read(&options).unwrap();
+    let tensor = Shape { element: Element::F32, dims: vec![2, 3] };
+    let stored = decoded.argument_layouts[0].resolve(&tensor).unwrap();
+    assert_eq!(stored.bytes(&tensor), 32);
+    assert_eq!(stored.tile_dims, tile);
+    assert_eq!(stored.tile_sizes, ranks);
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
 fn tiled_memory_layout(m2m: &[i64]) -> PJRT_Buffer_MemoryLayout {
     PJRT_Buffer_MemoryLayout {
         struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
@@ -274,6 +407,46 @@ fn run(
 }
 
 #[test]
+fn token_and_empty_predicate_have_distinct_executable_and_buffer_types() {
+    let client = open();
+    let program = mlir_program(r#""builtin.module"() ({
+      "func.func"() <{function_type = () -> (!stablehlo.token, tensor<0xi1>), sym_name = "main"}> ({
+        %token = "stablehlo.create_token"() : () -> !stablehlo.token
+        %empty = "stablehlo.constant"() <{value = dense<> : tensor<0xi1>}> : () -> tensor<0xi1>
+        "func.return"(%token, %empty) : (!stablehlo.token, tensor<0xi1>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#);
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const program })).executable;
+    let executable = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: loaded,
+    })).executable;
+    let types = get!(Executable_OutputElementTypes(PJRT_Executable_OutputElementTypes_Args { executable }));
+    let expected = [PJRT_Buffer_Type_TOKEN, Element::Pred.code()];
+    assert_eq!(list(types.output_types, types.num_output_types), expected);
+    let dims = get!(Executable_OutputDimensions(PJRT_Executable_OutputDimensions_Args { executable }));
+    assert_eq!(list(dims.dim_sizes, 2), [0, 1]);
+    assert_eq!(list(dims.dims, 1), [0]);
+    let mut outputs = [null_mut(); 2];
+    let out = outputs.as_mut_ptr();
+    let args = null();
+    // SAFETY: every optional callback and extension may be null.
+    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    options.struct_size = size_of::<PJRT_ExecuteOptions>();
+    get!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: loaded, num_devices: 1, argument_lists: &raw const args, output_lists: &raw const out,
+        options: &raw mut options,
+    }));
+    for (index, buffer) in outputs.into_iter().enumerate() {
+        assert_eq!(get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer })).type_, expected[index]);
+        assert_eq!(get!(Buffer_Dimensions(PJRT_Buffer_Dimensions_Args { buffer })).num_dims, index);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
 fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     let client = open();
     let code = include_str!("../../tests/fixtures/add_one.generic.mlir");
@@ -361,6 +534,17 @@ fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     // SAFETY: options are numbers and pointers, all of which may be zero.
     let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
     options.struct_size = size_of::<PJRT_ExecuteOptions>();
+    // An invalid empty domain owns zero callback lists. Miri checks that
+    // no part of the empty list is borrowed using the executable width.
+    let mut empty: [*mut PJRT_SendCallbackInfo; 0] = [];
+    options.num_send_ops = 1;
+    options.send_callbacks = empty.as_mut_ptr();
+    let (_, status) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: loaded, options: &raw mut options, num_devices: 0,
+    }));
+    assert_eq!(status.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    options.num_send_ops = 0;
+    options.send_callbacks = null_mut();
     let result = run(loaded, &raw mut options, argument);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: argument }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
@@ -431,19 +615,6 @@ fn only_the_elements_are_read_and_written() {
     }));
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: contig.done_with_host_buffer }));
     assert_eq!(values(contig.buffer), contig_host);
-    let strided_layout = |strides: &[i64]| PJRT_Buffer_MemoryLayout {
-        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
-        extension_start: null_mut(),
-        value: PJRT_Buffer_MemoryLayout_Value {
-            strides: PJRT_Buffer_MemoryLayout_Strides {
-                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
-                extension_start: null_mut(),
-                byte_strides: strides.as_ptr(),
-                num_byte_strides: strides.len(),
-            },
-        },
-        type_: PJRT_Buffer_MemoryLayout_Type_Strides,
-    };
     let read_with_layout = |layout: &PJRT_Buffer_MemoryLayout| {
         let mut out = [0f32; 6];
         let done = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
@@ -476,7 +647,7 @@ fn only_the_elements_are_read_and_written() {
         type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
     };
     assert_eq!(read_with_layout(&tiled_layout), contig_host);
-    // Explicit device_layout accepts exact dense row-major strides and rejects non-dense strides.
+    // Padded and reversed strides round-trip through the same layout codec as dense permutations.
     let dev_strides = [12i64, 12, 4];
     let dev_layout = strided_layout(&dev_strides);
     let explicit_dev = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
@@ -491,24 +662,43 @@ fn only_the_elements_are_read_and_written() {
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: explicit_dev.done_with_host_buffer }));
     assert_eq!(values(explicit_dev.buffer), contig_host);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: explicit_dev.buffer }));
-    // Truly non-dense padded stride on a non-unit axis (`dims[0] = 2`, stride `16 != 12`) is rejected.
-    let bad_dev_strides = [16i64, 12, 4];
-    let bad_dev_layout = strided_layout(&bad_dev_strides);
-    let mut bad_dev_args = PJRT_Client_BufferFromHostBuffer_Args {
-        struct_size: size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),
-        client,
-        data: contig_host.as_ptr().cast(),
-        type_: Element::F32.code(),
-        dims: contig_dims.as_ptr(),
-        num_dims: 3,
-        device_layout: (&raw const bad_dev_layout).cast_mut(),
-        device,
-        ..unsafe { std::mem::zeroed() }
+    let tile = [1i64, 2];
+    let sizes = [2usize];
+    let mut tiled = unsafe { tiled_layout.value.tiled };
+    tiled.tile_dims = tile.as_ptr();
+    tiled.tile_dim_sizes = sizes.as_ptr();
+    tiled.num_tiles = 1;
+    let blocked = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value { tiled },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
     };
-    assert_eq!(
-        outcome(unsafe { API.0.Client_BufferFromHostBuffer.unwrap()(&raw mut bad_dev_args) }).unwrap_err().0,
-        PJRT_Error_Code_UNIMPLEMENTED
-    );
+    let padded = [16i64, 12, 4];
+    let reversed = [-16i64, 12, 4];
+    for (layout, bytes) in [(strided_layout(&padded), 28), (strided_layout(&reversed), 28), (blocked, 32)] {
+        let upload = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+            client,
+            data: contig_host.as_ptr().cast(),
+            type_: Element::F32.code(),
+            dims: contig_dims.as_ptr(),
+            num_dims: 3,
+            device_layout: (&raw const layout).cast_mut(),
+            device,
+        }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: upload.done_with_host_buffer }));
+        let storage = get!(Buffer_OnDeviceSizeInBytes(PJRT_Buffer_OnDeviceSizeInBytes_Args { buffer: upload.buffer }));
+        assert_eq!(storage.on_device_size_in_bytes, bytes);
+        let mut values = [0f32; 6];
+        let read = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+            src: upload.buffer, host_layout: (&raw const tiled_layout).cast_mut(),
+            dst: values.as_mut_ptr().cast(), dst_size: size_of_val(&values),
+        }));
+        get!(Event_Await(PJRT_Event_Await_Args { event: read.event }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: read.event }));
+        assert_eq!(values, contig_host);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: upload.buffer }));
+    }
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: contig.buffer }));
     let empty_dims = [0i64, 4];
     let bad_strides = [16i64];
@@ -826,6 +1016,34 @@ fn every_code_comes_back() {
     }
 }
 
+#[test]
+fn op_sharding_retains_gspmd_placement_and_subgroup_order() {
+    let client = Client::new(Box::new(Host::new(2)));
+    let code = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xi32>) -> tensor<2xi32>,
+        arg_attrs = [{mhlo.sharding = "{maximal device=1}"}], res_attrs = [{mhlo.sharding = "{manual}"}]}> ({
+      ^bb0(%x: tensor<2xi32>):
+        "func.return"(%x) : (tensor<2xi32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let exec = client.compile(code, &[]).unwrap();
+    let reloaded = client.deserialize(&exec.serialize().unwrap(), None).unwrap();
+    for compiled in [exec.compiled(), reloaded.compiled()] {
+        assert_eq!(Shardings::new(&compiled.splits.0, &compiled.placements.0).messages,
+            [vec![8, 1, 26, 1, 1, 34, 1, 1]]);
+        assert_eq!(Shardings::of_results(&compiled.splits.1, &compiled.placements.1).messages, [vec![8, 4]]);
+    }
+    let mut meshes = crate::sharding::Meshes::default();
+    meshes.devices = 8;
+    let describe = |s| boundary_sharding(None, Some(&meshes.legacy(s, 1).unwrap()));
+    assert_eq!(describe("{manual}"), [8, 4]);
+    assert_eq!(describe("{maximal device=5}"), [8, 1, 26, 1, 1, 34, 1, 5]);
+    assert_eq!(describe("{devices=[2,2,2]<=[2,4]T(1,0) last_tile_dims={manual,replicated}}"),
+        [8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 4, 1, 5, 2, 6, 3, 7, 66, 2, 4, 0]);
+    assert_eq!(describe("{devices=[2,2,2]<=[8] last_tile_dims={replicated, replicated}}"),
+        [8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 1, 2, 3, 4, 5, 6, 7, 66, 2, 0, 0]);
+}
+
 /// As XLA writes them down: numbers of fields, and lengths of what is packed.
 #[test]
 fn messages_say_which_device_has_what() {
@@ -976,6 +1194,12 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
                 reserved: Some((0, 4 << 20)),
                 peak_allocated: Some(14 << 20),
             }))
+        }
+        fn relayout(
+            &self, memory: &Arc<dyn crate::client::Memory>, transfer: &crate::client::LayoutTransfer,
+            place: (i64, Space), after: &Event,
+        ) -> Result<(Arc<dyn crate::client::Memory>, Event), Error> {
+            self.0.relayout(memory, transfer, place, after)
         }
         fn allocate(&self, d: i64, s: Space, b: usize) -> Result<Arc<dyn crate::client::Memory>, Error> {
             self.0.allocate(d, s, b)
@@ -2553,8 +2777,10 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         assert_eq!(reg_type("rime_test_stage_state_v1", stage_id, Some(stage_deleter)).1, Ok(()));
         assert!(reg_type("rime_test_stage_state_v1", stage_id + 99, Some(stage_deleter)).1.is_err());
 
-        let (user_id, res) = reg_type("rime_test_user_data_v1", 0, None);
-        assert_eq!(res, Ok(()));
+        let mut registered = XLA_FFI_TypeId { type_id: 0 };
+        API.register_type("rime_test_user_data_v1", (&raw mut registered).cast(), null()).unwrap();
+        let user_id = registered.type_id;
+        assert!(user_id > 0);
         USER_TYPE_ID.store(user_id, Ordering::Release);
 
         // Register full multi-stage typed bundle on HOST via `XLA_FFI_Api::XLA_FFI_Handler_Register`.
@@ -2573,19 +2799,11 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
 
         // Register the SAME target name on GPU via `PJRT_Gpu_Custom_Call` with a panicking sentinel
         // to prove GPU registration never clobbers the HOST handler.
-        let mut reg_gpu = PJRT_Gpu_Register_Custom_Call_Args {
-            struct_size: PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE,
-            function_name: target.as_ptr().cast(),
-            function_name_size: target.len(),
-            api_version: 1,
-            handler_instantiate: null_mut(),
-            handler_prepare: null_mut(),
-            handler_initialize: null_mut(),
-            handler_execute: ffi_test_gpu_sentinel as *mut c_void,
-            traits: PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE as u32,
-            handler_record: null_mut(),
-        };
-        assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_gpu)), Ok(()));
+        let mut handlers = [null_mut(); 5];
+        assert!(STREAM_API.register_call(target.as_bytes(), 1, 0, handlers).is_err());
+        assert!(!ffi::is_registered(target, true, true));
+        handlers[3] = ffi_test_gpu_sentinel as *mut c_void;
+        STREAM_API.register_call(target.as_bytes(), 1, ffi::COMMAND_BUFFER_COMPATIBLE, handlers).unwrap();
         assert!(ffi::is_registered(target, true, true) && ffi::is_registered(target, true, false));
 
         // Register error + side-effect handlers via PJRT_FFI_Extension::register_handler.
@@ -4362,8 +4580,8 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
         "func.return"(%r) : (tensor<2x1x3xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let arg_shape = crate::options::write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
-    let res_shape = crate::options::write_shape_proto_with_layout(11, &[2, 1, 3], Some(&[1, 0, 2]), Some(0));
+    let arg_shape = crate::options::write_shape_proto_with_layout(11, &[2, 3], Some(&crate::options::BoundaryLayout { order: Some(vec![0, 1]), ..Default::default() }));
+    let res_shape = crate::options::write_shape_proto_with_layout(11, &[2, 1, 3], Some(&crate::options::BoundaryLayout { order: Some(vec![1, 0, 2]), ..Default::default() }));
     let mut build_opts = Vec::new();
     crate::options::write_bytes_field(&mut build_opts, 2, &res_shape);
     let mut compile_opts = Vec::new();

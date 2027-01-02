@@ -40,12 +40,6 @@ inductive check.Violation where
 | Overlap : Std.Usize → Std.Usize → check.Violation
 | Bound : check.Violation
 
-/-- [rime_graph::order::Order]
-    Source: 'crates/rime-graph/src/order.rs' -/
-structure order.Order where
-  words : Std.Usize
-  bits : alloc.vec.Vec Std.U64
-
 /-- [rime_graph::Bound]
     Source: 'crates/rime-graph/src/lib.rs'
     Visibility: public -/
@@ -92,6 +86,12 @@ inductive Memory where
 structure Program where
   tensors : alloc.vec.Vec Memory
   ops : alloc.vec.Vec (alloc.vec.Vec Access)
+
+/-- [rime_graph::order::Order]
+    Source: 'crates/rime-graph/src/order.rs' -/
+structure order.Order where
+  words : Std.Usize
+  bits : alloc.vec.Vec Std.U64
 
 /-- [rime_graph::ranks::Turns]
     Source: 'crates/rime-graph/src/ranks.rs'

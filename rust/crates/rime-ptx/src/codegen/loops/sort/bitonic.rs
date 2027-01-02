@@ -629,9 +629,9 @@ impl Sorter<'_> {
         let done = self.body.out.label();
         let empty = self.p("setp.eq.u32", &[&run.count, "0"]);
         let skip = self.p("or.pred", &[&not_leader, &empty]);
-        self.put(format!("@{skip} bra {done};"));
+        self.body.out.branch(done.as_ref(), Some((skip.as_ref(), false)));
         self.gather_store_winner(wide, &best, &run, to, &run.to);
-        self.put(format!("{done}:"));
+        self.body.out.mark_label(done.as_ref());
         blocks
     }
 
@@ -737,7 +737,7 @@ impl Sorter<'_> {
         let kept = self.v("min.u32", &[&run.count, &keep.to_string()]);
         let done = self.body.out.label();
         let skip = self.p("setp.ge.u32", &[&lane, &kept]);
-        self.put(format!("@{skip} bra {done};"));
+        self.body.out.branch(done.as_ref(), Some((skip.as_ref(), false)));
         let last = self.v("sub.u32", &[&run.count, "1"]);
         let last = self.v("min.u32", &[&last, &(to - 1).to_string()]);
         let write_iters = keep.div_ceil(group_lanes) as usize;
@@ -747,7 +747,7 @@ impl Sorter<'_> {
             } else {
                 let pos = self.v("add.u32", &[&lane, &(i as u64 * group_lanes).to_string()]);
                 let past = self.p("setp.ge.u32", &[&pos, &kept]);
-                self.put(format!("@{past} bra {done};"));
+                self.body.out.branch(done.as_ref(), Some((past.as_ref(), false)));
                 pos
             };
             let orig = self.unpack_orig_idx(layout.wide, reg);
@@ -757,7 +757,7 @@ impl Sorter<'_> {
             let dst_idx = self.body.index_op("add", &[&run.to, &pos_idx]);
             self.gather_store_all_tensors(&src_idx, &dst_idx);
         }
-        self.put(format!("{done}:"));
+        self.body.out.mark_label(done.as_ref());
         blocks
     }
 
@@ -867,9 +867,9 @@ impl Sorter<'_> {
             let base = self.own(&threads.to_string());
             let loop_done = self.body.out.label();
             let enter = self.p("setp.lt.u32", &[&base, &run.count]);
-            self.put(format!("@!{enter} bra {loop_done};"));
+            self.body.out.branch(loop_done.as_ref(), Some((enter.as_ref(), true)));
             let loop_lbl = self.body.out.label();
-            self.put(format!("{loop_lbl}:"));
+            self.body.out.mark_label(loop_lbl.as_ref());
             let idx = self.v("add.u32", &[&thread, &base]);
             let mut cand = self.load_packed_key(rk, wide, sentinel, &key_base, &run, &idx);
             self.emit_subgroup_bitonic_sort(&layout, &mut cand, &lane, m, false);
@@ -878,8 +878,8 @@ impl Sorter<'_> {
             self.body.set(packed_bank, &best, &merged);
             self.put(format!("add.u32 {base}, {base}, {threads};"));
             let more = self.p("setp.lt.u32", &[&base, &run.count]);
-            self.put(format!("@{more} bra {loop_lbl};"));
-            self.put(format!("{loop_done}:"));
+            self.body.out.branch(loop_lbl.as_ref(), Some((more.as_ref(), false)));
+            self.body.out.mark_label(loop_done.as_ref());
         }
 
         // Phase 1b: fold all `32 / m` subgroups within each warp down to lanes `0..m`.
@@ -930,11 +930,11 @@ impl Sorter<'_> {
             None => outside,
         };
         let done = self.body.out.label();
-        self.put(format!("@{skip} bra {done};"));
+        self.body.out.branch(done.as_ref(), Some((skip.as_ref(), false)));
         let lane_idx = self.index(&lane);
         let dst_idx = self.body.index_op("add", &[&run.to, &lane_idx]);
         self.gather_store_winner(wide, &best, &run, to, &dst_idx);
-        self.put(format!("{done}:"));
+        self.body.out.mark_label(done.as_ref());
         (runs, chunks)
     }
 
@@ -1084,7 +1084,7 @@ impl Sorter<'_> {
             let at = self.v("add.u32", &[&thread, &after.to_string()]);
             let next = self.body.out.label();
             let outside = self.p("setp.ge.u32", &[&at, &kept]);
-            self.put(format!("@{outside} bra {next};"));
+            self.body.out.branch(next.as_ref(), Some((outside.as_ref(), false)));
             let idx_from = place(&read_idx_base, (after * 4) as i64);
             let orig = self.v("ld.shared.u32", &[&idx_from]);
             let orig_safe = self.v("min.u32", &[&orig, &last]);
@@ -1106,7 +1106,7 @@ impl Sorter<'_> {
                 };
                 self.gather_store_all_tensors(&src_idx, &dst_idx);
             }
-            self.put(format!("{next}:"));
+            self.body.out.mark_label(next.as_ref());
         }
         runs
     }

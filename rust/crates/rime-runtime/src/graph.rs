@@ -396,7 +396,7 @@ impl StepPlan {
                 _ => {}
             }
         }
-        let ops = frame.nodes.iter().map(|node| crate::step::of_whole(&node.accesses, slots)).collect();
+        let ops = frame.nodes.iter().map(|node| crate::step::of_whole(node.for_placement(), slots)).collect();
         let memory = |id: usize| {
             let slot = &slots[id];
             let place = if let Some(tensor) = &slot.tensor {
@@ -505,7 +505,6 @@ pub(crate) struct Executable {
     launchable: sys::CUgraphExec,
     /// Participating ranks in this uninterrupted piece of a host replay.
     participants: Option<Participants>,
-    boundary: usize,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
 }
@@ -528,7 +527,6 @@ impl Executable {
             graph,
             launchable: null_mut(),
             participants: None,
-            boundary: 0,
             functions: Vec::new(),
         })
     }
@@ -780,7 +778,7 @@ impl Rendezvous {
     }
 
     fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, members: &Participants) -> Result<(), RuntimeError> {
-        let boundary = run.executables[nth].boundary;
+        let boundary = members.boundary;
         // All local arrivals retain their grants until every local rank in `group` has finished
         // enqueueing concurrently under the shared global submission order lock.
         let _grant = self.distributed.as_ref().map(|admit| admit(rank, &members.global, boundary)).transpose()?;
@@ -798,8 +796,7 @@ impl Rendezvous {
             state.arrivals[r].as_ref().is_some_and(|a| {
                 a.phase == RendezvousPhase::Waiting && {
                     let other = &a.run.executables[a.nth];
-                    other.boundary == boundary
-                        && other.participants.as_ref().is_some_and(|p| p.global == members.global)
+                    other.participants.as_ref().is_some_and(|p| p.boundary == boundary && p.global == members.global)
                 }
             })
         };
@@ -1631,9 +1628,13 @@ impl Graph {
         plan.spmd = true;
         let mine = contacts(plan);
         let mut message = Vec::new();
-        for group in &mine {
-            for value in std::iter::once(group.len()).chain(group.iter().copied()) {
-                message.extend_from_slice(&(value as u64).to_le_bytes());
+        for piece in &mine {
+            let mut put = |n: usize| message.extend_from_slice(&(n as u64).to_le_bytes());
+            put(piece.len());
+            for contact in piece {
+                put(contact.node);
+                put(contact.ranks.len());
+                contact.ranks.iter().copied().for_each(&mut put);
             }
         }
         let all = all_well(&mut exchange, &message)?;
@@ -1646,10 +1647,18 @@ impl Graph {
             let mut words = words.iter().map(|word| u64::from_le_bytes(*word) as usize);
             let mut groups = Vec::new();
             while let Some(n) = words.next() {
-                if n > words.len() { return Err(bad()); }
-                let group: Vec<_> = words.by_ref().take(n).collect();
-                if group.iter().any(|&id| id >= count) { return Err(bad()); }
-                groups.push(group);
+                let mut piece = Vec::new();
+                for _ in 0..n {
+                    let node = words.next().ok_or_else(bad)?;
+                    let len = words.next().ok_or_else(bad)?;
+                    if len > words.len() { return Err(bad()); }
+                    let ranks: Vec<_> = words.by_ref().take(len).collect();
+                    if !ranks.contains(&source) || ranks.iter().any(|&id| id >= count) {
+                        return Err(bad());
+                    }
+                    piece.push(Contact { node, ranks });
+                }
+                groups.push(piece);
             }
             peers.push(groups);
         }
@@ -2230,34 +2239,45 @@ fn loop_slots(frame: &Frame, into: &mut Vec<usize>) {
     }
 }
 
-fn contacts(plan: &Prepared) -> Vec<Vec<usize>> {
-    fn visit(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
-        for node in &frame.nodes {
+/// Each contact is one jointly scheduled operation (joined operands share
+/// the meeting). The node index is local and only used to cut a graph.
+#[derive(Clone)]
+struct Contact {
+    node: usize,
+    ranks: Vec<usize>,
+}
+
+type Contacts = Vec<Vec<Contact>>;
+
+fn contacts(plan: &Prepared) -> Contacts {
+    fn visit(frame: &Frame, control: &[Control], enclosing: Option<usize>, groups: &mut Contacts) {
+        for (nth, node) in frame.nodes.iter().enumerate() {
+            let at = enclosing.unwrap_or(nth);
             match &node.action {
                 Action::Transfer { .. } | Action::External { capture: false, .. } => groups.push(Vec::new()),
                 Action::Loop { condition, body, .. } => {
                     let cut = control[*condition] == Control::Host;
                     if cut { groups.push(Vec::new()); }
-                    visit(body, control, groups);
+                    visit(body, control, (!cut).then_some(at), groups);
                     if cut { groups.push(Vec::new()); }
                 }
                 Action::Conditional { condition, bodies, .. } => {
                     let cut = control[*condition] == Control::Host;
                     for body in bodies {
                         if cut { groups.push(Vec::new()); }
-                        visit(body, control, groups);
+                        visit(body, control, (!cut).then_some(at), groups);
                     }
                     if cut { groups.push(Vec::new()); }
                 }
                 Action::Collective { among, .. } | Action::Send { among: Some(among), .. } => {
-                    groups.last_mut().expect("initial group").extend_from_slice(among.ranks());
+                    groups.last_mut().unwrap().push(Contact { node: at, ranks: among.ranks().to_vec() });
                 }
                 _ => {}
             }
         }
     }
     let mut groups = vec![Vec::new()];
-    visit(&plan.frame, &plan.control, &mut groups);
+    visit(&plan.frame, &plan.control, None, &mut groups);
     groups
 }
 
@@ -2288,41 +2308,93 @@ fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
 
 #[derive(Clone)]
 struct Participants {
+    boundary: usize,
     global: Arc<[usize]>,
     local: Arc<[usize]>,
 }
 
-type Boundaries = Vec<Option<Participants>>;
+type Boundaries = Vec<Vec<(usize, Participants)>>;
 
-fn components(peers: &[Vec<Vec<usize>>], ranks: Option<&[u32]>) -> Result<Vec<Boundaries>, RuntimeError> {
-    let count = peers[0].len();
-    if peers.iter().any(|plan| plan.len() != count) {
-        return Err(RuntimeError::Collective("different SPMD control regions".into()));
+/// Project the order already checked by agree() onto host submissions. A
+/// meeting inherits the latest cut of any participant. Adjacent meetings
+/// with no intervening cut may share a graph and hence a rendezvous.
+fn components(peers: &[Contacts], ranks: Option<&[u32]>) -> Result<Vec<Boundaries>, RuntimeError> {
+    let mut plans: Vec<Boundaries> = peers.iter().map(|p| vec![Vec::new(); p.len()]).collect();
+    let mut queues: Vec<_> = peers.iter().map(|pieces| {
+        pieces.iter().enumerate().flat_map(|(i, part)| part.iter().map(move |c| (i, c))).peekable()
+    }).collect();
+    let mut last = vec![None; peers.len()];
+    let mut meetings: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    let mut parents = Vec::new();
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
     }
-    let mut plans = vec![vec![None; count]; peers.len()];
-    // Every connected component at a boundary can submit independently.
-    // The schedule's agreement check proves its participants take the
-    // same number of turns through the surrounding communication loops.
-    for piece in 0..count {
-        let mut seen = vec![false; plans.len()];
-        for rank in 0..plans.len() {
-            if seen[rank] || peers[rank][piece].is_empty() { continue; }
-            let mut members = vec![rank];
-            seen[rank] = true;
-            let mut next = 0;
-            while next < members.len() {
-                for &peer in &peers[members[next]][piece] {
-                    if !std::mem::replace(&mut seen[peer], true) { members.push(peer); }
-                }
-                next += 1;
+    loop {
+        let mut pending = false;
+        let before = meetings.len();
+        for rank in 0..peers.len() {
+            let Some(&(_, contact)) = queues[rank].peek() else { continue };
+            pending = true;
+            let group = &contact.ranks;
+            // The agreed communicator order distinguishes successive
+            // occurrences even when group membership repeats.
+            if group.first() != Some(&rank) || !group.iter().all(|&r| {
+                queues[r].peek().is_some_and(|(_, c)| c.ranks == *group)
+            }) {
+                continue;
             }
-            let global: Arc<[usize]> = members.into();
-            let local = match ranks {
-                Some(ids) => global.iter().filter_map(|&id| ids.binary_search(&(id as u32)).ok()).collect(),
-                None => global.clone(),
-            };
-            let group = Participants { global, local };
-            for &peer in group.global.iter() { plans[peer][piece] = Some(group.clone()); }
+            let mut meeting = Vec::with_capacity(group.len());
+            let mut level = 0;
+            for &r in group {
+                let (piece, c) = queues[r].next().ok_or(RuntimeError::Peer { rank: r })?;
+                if let Some((prev, depth, _)) = last[r] {
+                    level = level.max(depth + usize::from(prev != piece));
+                }
+                meeting.push((r, piece, c.node));
+            }
+            let id = meetings.len();
+            parents.push(id);
+            for &(r, piece, _) in &meeting {
+                if let Some((_, depth, prev)) = last[r] && depth == level {
+                    let a = root(&mut parents, prev);
+                    let b = root(&mut parents, id);
+                    parents[a] = b;
+                }
+                last[r] = Some((piece, level, id));
+            }
+            meetings.push(meeting);
+        }
+        if !pending { break; }
+        if meetings.len() == before {
+            return Err(RuntimeError::Collective("inconsistent hosted collective order".into()));
+        }
+    }
+    let mut joined = vec![Vec::new(); meetings.len()];
+    for (i, meeting) in meetings.into_iter().enumerate() {
+        joined[root(&mut parents, i)].extend(meeting);
+    }
+    for (boundary, mut participants) in joined.into_iter().enumerate() {
+        if participants.is_empty() { continue; }
+        participants.sort_unstable();
+        participants.dedup_by_key(|(rank, ..)| *rank);
+        let global: Arc<[usize]> = participants.iter().map(|&(r, ..)| r).collect();
+        let local = match ranks {
+            Some(ids) => global.iter().filter_map(|&id| ids.binary_search(&(id as u32)).ok()).collect(),
+            None => global.clone(),
+        };
+        let group = Participants { global, local, boundary };
+        for (rank, piece, node) in participants {
+            plans[rank][piece].push((node, group.clone()));
+        }
+    }
+    for part in plans.iter_mut().flatten() {
+        part.sort_unstable_by_key(|(node, _)| *node);
+        if part.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(RuntimeError::Collective("host cut inside a device-controlled region".into()));
         }
     }
     Ok(plans)
@@ -2475,7 +2547,7 @@ impl Prepared {
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
             control: &self.control,
-            groups: self.groups.clone().into_iter().enumerate(),
+            groups: self.groups.clone().into_iter(),
             first: Some(first),
             executables: Vec::new(),
             current: 0,
@@ -2717,7 +2789,7 @@ struct Builder<'a> {
     staging_bytes: usize,
     stop: u64,
     control: &'a [Control],
-    groups: std::iter::Enumerate<std::vec::IntoIter<Option<Participants>>>,
+    groups: std::vec::IntoIter<Vec<(usize, Participants)>>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
     executables: Vec<Executable>,
@@ -2822,11 +2894,14 @@ impl Builder<'_> {
         (frame, plan): (&Frame, &StepPlan),
         range: Range<usize>,
     ) -> Result<(), RuntimeError> {
-        let (boundary, participants) = self.groups.next().unwrap_or_default();
-        if !range.is_empty() {
-            pieces.push(self.graph_of(frame, plan, range)?);
+        let mut groups = self.groups.next().unwrap_or_default().into_iter().peekable();
+        let mut start = range.start;
+        while start < range.end {
+            let participants = groups.next().map(|(_, members)| members);
+            let end = groups.peek().map_or(range.end, |(next, _)| *next);
+            pieces.push(self.graph_of(frame, plan, start..end)?);
             self.executables[self.current].participants = participants;
-            self.executables[self.current].boundary = boundary;
+            start = end;
         }
         Ok(())
     }

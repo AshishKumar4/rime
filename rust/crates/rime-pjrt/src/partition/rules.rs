@@ -251,10 +251,11 @@ pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Flo
 
 /// Whether the floats `of` go as far as 32 bits of them do.
 fn is_wide(of: Element) -> bool {
+    if of.class() != Class::Float { return false; }
     let far = Number::Float(2f64.powi(127));
     let mut bytes = vec![0; of.bytes()];
     far.write(of, &mut bytes);
-    of.class() == Class::Float && Number::read(of, &bytes) == far
+    Number::read(of, &bytes) == far
 }
 
 /// Whether every number of the floats `from` is one of the floats `to`.

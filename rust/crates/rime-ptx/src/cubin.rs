@@ -55,6 +55,8 @@ pub struct CubinInfo {
     /// ELF header `e_type` (`ET_EXEC = 2` for launch-ready CUBINs; `ET_REL = 1` for unlinked objects).
     pub elf_type: u16,
     pub elf_flags: u32,
+    /// CUDA machine number after decoding the ABI-specific processor field.
+    pub elf_sm: u32,
     pub kernels: Vec<KernelCubinInfo>,
 }
 
@@ -133,6 +135,11 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     }
     let e_shoff = read_u64(bytes, 40)? as usize;
     let e_flags = read_u32(bytes, 48)?;
+    // ELFObjectFileBase::getNVPTXCPUName in LLVM uses EI_ABIVERSION
+    // (not the target generation) to distinguish these flag layouts.
+    const EI_ABIVERSION: usize = 8;
+    const CUDA_V1: u8 = 7;
+    let elf_sm = if bytes[EI_ABIVERSION] == CUDA_V1 { e_flags & 0xff } else { (e_flags & 0xff00) >> 8 };
     let e_shentsize = read_u16(bytes, 58)? as usize;
     let e_shnum = read_u16(bytes, 60)? as usize;
     let e_shstrndx = read_u16(bytes, 62)? as usize;
@@ -422,6 +429,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     Ok(CubinInfo {
         elf_type: e_type,
         elf_flags: e_flags,
+        elf_sm,
         kernels: kernels.into_values().collect(),
     })
 }

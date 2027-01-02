@@ -264,8 +264,8 @@ unsafe fn make_error(api: *const XLA_FFI_Api, code: i32, msg: &str) -> *mut XLA_
 }
 
 /// Checks for `XLA_FFI_Extension_Metadata` probe and populates handler metadata if present.
-/// Returns `true` if this invocation was a metadata query (caller must return null immediately).
-unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> bool {
+/// A probe returns its registration status to XLA, including owned errors.
+unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> Option<*mut XLA_FFI_Error> {
     let mut ext = unsafe { (*frame).extension_start };
     while !ext.is_null() {
         let ext_type = unsafe { (*ext).ext_type };
@@ -280,17 +280,19 @@ unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> b
                     let api = (*frame).api;
                     if !api.is_null()
                         && (*meta).struct_size >= xla_struct_size!(XLA_FFI_Metadata, state_type_id)
-                        && let Ok(tid) = ensure_state_type_id(api)
                     {
-                        (*meta).state_type_id = tid;
+                        (*meta).state_type_id = match ensure_state_type_id(api) {
+                            Ok(tid) => tid,
+                            Err(err) => return Some(err),
+                        };
                     }
                 }
             }
-            return true;
+            return Some(ptr::null_mut());
         }
         ext = unsafe { (*ext).next };
     }
-    false
+    None
 }
 
 /// Extracts a binary XLA FFI attribute (UTF-8 hex `STRING` or `U8` `ARRAY`) by name using
@@ -455,7 +457,13 @@ const fn buffer_dtype_matches_xla(contract: BufferDType, xla_dtype: i32) -> bool
 }
 
 /// Common `INSTANTIATE` stage shared by both CUDA and CPU ABI handlers.
-unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+#[derive(PartialEq, Eq)]
+enum Handler {
+    Cuda,
+    CpuGemmWitness,
+}
+
+unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame, handler: Handler) -> *mut XLA_FFI_Error {
     INSTANTIATE_CALLS.fetch_add(1, Ordering::Relaxed);
     let api = unsafe { (*frame).api };
     let desc = match unsafe { parse_launch_desc_attr(frame) } {
@@ -506,6 +514,10 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         };
     }
 
+    if handler == Handler::CpuGemmWitness && (param_bindings.is_some() || !image.record.abi_spec.is_empty()) {
+        // SAFETY: only the legacy GEMM layout has a CPU interpreter.
+        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "typed device launch on the legacy CPU GEMM handler") };
+    }
     let formal_abi = if let Some(ref bindings) = param_bindings {
         let Some((ref arg_contracts, ref ret_contracts)) = buffer_contracts else {
             return unsafe {
@@ -576,6 +588,9 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
             return unsafe {
                 make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &violation.to_string())
             };
+        }
+        if !abi.scratch_specs.is_empty() {
+            return unsafe { make_error(api, XLA_FFI_ERR_UNIMPLEMENTED, "scratch bindings require the native XLA launcher") };
         }
         if !abi.zeroed_ret_indices.is_empty() {
             let msg = format!(
@@ -658,10 +673,8 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
     ptr::null_mut()
 }
 
-unsafe fn get_site_state<'a>(
-    frame: *mut XLA_FFI_CallFrame,
-) -> Result<&'a SiteState, *mut XLA_FFI_Error> {
-    let api = unsafe { (*frame).api };
+unsafe fn get_site_state(frame: &XLA_FFI_CallFrame) -> Result<&SiteState, *mut XLA_FFI_Error> {
+    let api = frame.api;
     let mut type_id = unsafe { ensure_state_type_id(api) }?;
     let Some(state_get) = (unsafe { (*api).state_get }) else {
         return Err(unsafe { make_error(api, XLA_FFI_ERR_INTERNAL, "XLA_FFI_State_Get missing") });
@@ -669,7 +682,7 @@ unsafe fn get_site_state<'a>(
     let mut get_args = XLA_FFI_State_Get_Args {
         struct_size: xla_struct_size!(XLA_FFI_State_Get_Args, state),
         extension_start: ptr::null_mut(),
-        ctx: unsafe { (*frame).ctx },
+        ctx: frame.ctx,
         stage: XLA_FFI_STAGE_INSTANTIATE,
         type_id: &mut type_id,
         state: ptr::null_mut(),
@@ -709,22 +722,9 @@ unsafe fn find_extension(
     };
     let err = unsafe { find_fn(&mut args) };
     if !err.is_null() {
-        // Not found / unsupported extension returns an error from FindExtension; destroy it cleanly.
-        if let Some(destroy_fn) = unsafe { (*api).error_destroy } {
-            #[repr(C)]
-            struct DestroyArgs {
-                struct_size: usize,
-                extension_start: *mut XLA_FFI_InternalExtension,
-                error: *mut XLA_FFI_Error,
-            }
-            let mut dargs = DestroyArgs {
-                struct_size: std::mem::size_of::<DestroyArgs>(),
-                extension_start: ptr::null_mut(),
-                error: err,
-            };
-            unsafe { destroy_fn(&mut dargs as *mut DestroyArgs as *mut c_void) };
-        }
-        return Ok(None);
+        // Only a successful lookup with a null extension means absent.
+        // The error is owned by the XLA caller.
+        return Err(err);
     }
     if args.extension.is_null() {
         return Ok(None);
@@ -1162,19 +1162,19 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
 unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits =
         XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE | XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
-    if unsafe { handle_metadata_probe(frame, traits) } {
-        return ptr::null_mut();
+    if let Some(status) = unsafe { handle_metadata_probe(frame, traits) } {
+        return status;
     }
 
     let api = unsafe { (*frame).api };
     let stage = unsafe { (*frame).stage };
 
     match stage {
-        XLA_FFI_STAGE_INSTANTIATE => unsafe { instantiate_common(frame) },
+        XLA_FFI_STAGE_INSTANTIATE => unsafe { instantiate_common(frame, Handler::Cuda) },
         XLA_FFI_STAGE_PREPARE => ptr::null_mut(),
         XLA_FFI_STAGE_INITIALIZE => {
             INITIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
-            let state = match unsafe { get_site_state(frame) } {
+            let state = match unsafe { get_site_state(&*frame) } {
                 Ok(s) => s,
                 Err(err) => return err,
             };
@@ -1257,9 +1257,10 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
             }
             ptr::null_mut()
         }
-        XLA_FFI_STAGE_EXECUTE => {
-            EXECUTE_CALLS.fetch_add(1, Ordering::Relaxed);
-            let state = match unsafe { get_site_state(frame) } {
+        XLA_FFI_STAGE_EXECUTE | XLA_FFI_STAGE_RECORD => {
+            let calls = if stage == XLA_FFI_STAGE_EXECUTE { &EXECUTE_CALLS } else { &RECORD_CALLS };
+            calls.fetch_add(1, Ordering::Relaxed);
+            let state = match unsafe { get_site_state(&*frame) } {
                 Ok(s) => s,
                 Err(err) => return err,
             };
@@ -1269,46 +1270,13 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                     make_error(
                         api,
                         XLA_FFI_ERR_FAILED_PRECONDITION,
-                        "kernel handle not registered in INITIALIZE before EXECUTE",
+                        "kernel handle not registered in INITIALIZE",
                     )
                 };
             }
             let owned_args = match unsafe { OwnedLaunchArgs::build(frame, state) } {
                 Ok(v) => v,
                 Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
-            };
-
-            let ext_ptr = match unsafe {
-                find_extension(
-                    frame,
-                    XLA_FFI_EXTENSION_KERNEL_REGISTRY,
-                    XLA_FFI_EXTENSION_KERNEL_REGISTRY_MAJOR,
-                    XLA_FFI_EXTENSION_KERNEL_REGISTRY_MINOR,
-                )
-            } {
-                Ok(Some(p)) => p as *const XLA_FFI_KernelRegistry_Extension,
-                Ok(None) => {
-                    return unsafe {
-                        make_error(
-                            api,
-                            XLA_FFI_ERR_UNIMPLEMENTED,
-                            "XLA_FFI_Extension_KernelRegistry v0.6 unavailable in EXECUTE",
-                        )
-                    };
-                }
-                Err(err) => return err,
-            };
-
-            let reg_api = unsafe { (*ext_ptr).api };
-            if reg_api.is_null() {
-                return unsafe {
-                    make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::api is null")
-                };
-            }
-            let Some(launch_fn) = (unsafe { (*reg_api).launch_kernel }) else {
-                return unsafe {
-                    make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::launch_kernel is null")
-                };
             };
 
             let kargs_vec = owned_args.as_kernel_args();
@@ -1316,42 +1284,56 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                 args: kargs_vec.as_ptr(),
                 num_args: kargs_vec.len() as i64,
             };
-            let params = XLA_FFI_KernelLaunchParams {
-                struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
-                extension_start: ptr::null_mut(),
-                launch_dims: state.launch_dims,
-                shared_mem_bytes: state.desc.smem_bytes,
-                args: &kargs,
-            };
-            let mut launch_args = XLA_FFI_KernelRegistry_Launch_Args {
-                struct_size: xla_struct_size!(XLA_FFI_KernelRegistry_Launch_Args, launch_params),
-                extension_start: ptr::null_mut(),
-                state: unsafe { (*ext_ptr).state },
-                kernel,
-                launch_params: &params,
-            };
-            unsafe { launch_fn(&mut launch_args) }
-        }
-        XLA_FFI_STAGE_RECORD => {
-            RECORD_CALLS.fetch_add(1, Ordering::Relaxed);
-            let state = match unsafe { get_site_state(frame) } {
-                Ok(s) => s,
-                Err(err) => return err,
-            };
-            let kernel = state.xla_kernel.load(Ordering::Acquire) as *const XLA_FFI_Kernel;
-            if kernel.is_null() {
-                return unsafe {
-                    make_error(
-                        api,
-                        XLA_FFI_ERR_FAILED_PRECONDITION,
-                        "kernel handle not registered before RECORD",
+            if stage == XLA_FFI_STAGE_EXECUTE {
+                let ext_ptr = match unsafe {
+                    find_extension(
+                        frame,
+                        XLA_FFI_EXTENSION_KERNEL_REGISTRY,
+                        XLA_FFI_EXTENSION_KERNEL_REGISTRY_MAJOR,
+                        XLA_FFI_EXTENSION_KERNEL_REGISTRY_MINOR,
                     )
+                } {
+                    Ok(Some(p)) => p as *const XLA_FFI_KernelRegistry_Extension,
+                    Ok(None) => {
+                        return unsafe {
+                            make_error(
+                                api,
+                                XLA_FFI_ERR_UNIMPLEMENTED,
+                                "XLA_FFI_Extension_KernelRegistry v0.6 unavailable in EXECUTE",
+                            )
+                        };
+                    }
+                    Err(err) => return err,
                 };
+
+                let reg_api = unsafe { (*ext_ptr).api };
+                if reg_api.is_null() {
+                    return unsafe {
+                        make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::api is null")
+                    };
+                }
+                let Some(launch_fn) = (unsafe { (*reg_api).launch_kernel }) else {
+                    return unsafe {
+                        make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::launch_kernel is null")
+                    };
+                };
+
+                let params = XLA_FFI_KernelLaunchParams {
+                    struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
+                    extension_start: ptr::null_mut(),
+                    launch_dims: state.launch_dims,
+                    shared_mem_bytes: state.desc.smem_bytes,
+                    args: &kargs,
+                };
+                let mut launch_args = XLA_FFI_KernelRegistry_Launch_Args {
+                    struct_size: xla_struct_size!(XLA_FFI_KernelRegistry_Launch_Args, launch_params),
+                    extension_start: ptr::null_mut(),
+                    state: unsafe { (*ext_ptr).state },
+                    kernel,
+                    launch_params: &params,
+                };
+                return unsafe { launch_fn(&mut launch_args) };
             }
-            let owned_args = match unsafe { OwnedLaunchArgs::build(frame, state) } {
-                Ok(v) => v,
-                Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
-            };
             let ext_ptr = match unsafe {
                 find_extension(
                     frame,
@@ -1387,12 +1369,6 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
             }
             let rctx = unsafe { (*rframe).record_ctx };
             let action = unsafe { (*rframe).action };
-
-            let kargs_vec = owned_args.as_kernel_args();
-            let kargs = XLA_FFI_KernelArgs {
-                args: kargs_vec.as_ptr(),
-                num_args: kargs_vec.len() as i64,
-            };
 
             match ffi_abi::validate_record_action(action) {
                 Ok(RecordActionKind::Create) => {
@@ -1546,19 +1522,19 @@ pub unsafe extern "C" fn rime_cpu_abi_handler(
 
 unsafe fn rime_cpu_abi_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits = XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
-    if unsafe { handle_metadata_probe(frame, traits) } {
-        return ptr::null_mut();
+    if let Some(status) = unsafe { handle_metadata_probe(frame, traits) } {
+        return status;
     }
     let api = unsafe { (*frame).api };
     match unsafe { (*frame).stage } {
-        XLA_FFI_STAGE_INSTANTIATE => unsafe { instantiate_common(frame) },
+        XLA_FFI_STAGE_INSTANTIATE => unsafe { instantiate_common(frame, Handler::CpuGemmWitness) },
         XLA_FFI_STAGE_PREPARE | XLA_FFI_STAGE_INITIALIZE => {
             INITIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
             ptr::null_mut()
         }
         XLA_FFI_STAGE_EXECUTE => {
             EXECUTE_CALLS.fetch_add(1, Ordering::Relaxed);
-            let state = match unsafe { get_site_state(frame) } {
+            let state = match unsafe { get_site_state(&*frame) } {
                 Ok(s) => s,
                 Err(err) => return err,
             };
@@ -1648,7 +1624,7 @@ mod tests {
     use rime_facts::TargetSm;
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
-        let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, GEMM_BF16_LEAF_SYMBOL);
         let image = Arc::new(ImageEntry::new(
             cubin,
             [0x11; 32],
@@ -2496,7 +2472,7 @@ mod tests {
         };
         let abi_spec = encode_formal_abi(&abi).unwrap();
         let sym = "rime_test_splitk_zeroed";
-        let cubin = minimal_elf_cubin_for_symbol(sym);
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm103a, sym);
         let entry = ImageEntry::new_with_abi(
             cubin,
             [0x42; 32],

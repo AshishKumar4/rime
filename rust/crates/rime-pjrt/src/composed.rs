@@ -8,6 +8,7 @@ pub(crate) mod chlo;
 pub(crate) mod dot;
 mod eigh;
 mod orderly;
+pub(crate) use orderly::ordered_fold;
 mod qr;
 pub(crate) use eigh::Eigen;
 
@@ -74,6 +75,32 @@ impl Maker<'_> {
     pub(crate) fn compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
         let dims = self.shape(a).dims;
         self.op(Op::Compare(op), &[a, b], Element::Pred, &dims)
+    }
+
+    /// Weak order puts all NaNs in one equivalence class above every number.
+    /// Expand before sorting and fusion so the same predicates also run on Host.
+    pub(crate) fn weak_compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
+        let plain = self.compare(op, a, b);
+        let extra = match op {
+            Compare::Le => self.compare(Compare::Ne, b, b),
+            Compare::Ge => self.compare(Compare::Ne, a, a),
+            Compare::Lt | Compare::Gt => {
+                let (low, high) = if op == Compare::Lt { (a, b) } else { (b, a) };
+                let number = self.compare(Compare::Eq, low, low);
+                let nan = self.compare(Compare::Ne, high, high);
+                self.binary(Binary::And, number, nan)
+            }
+            Compare::Eq | Compare::Ne => {
+                let left = self.compare(Compare::Ne, a, a);
+                let right = self.compare(Compare::Ne, b, b);
+                let both = self.binary(Binary::And, left, right);
+                if op == Compare::Ne {
+                    return self.binary(Binary::Xor, plain, both);
+                }
+                both
+            }
+        };
+        self.binary(Binary::Or, plain, extra)
     }
 
     fn select(&mut self, pred: Value, yes: Value, no: Value) -> Value {

@@ -85,6 +85,7 @@ enum OpKey {
     Unit(UnitOp),
     Constant(Literal),
     DynamicDim(usize, u64),
+    Work(crate::program::WorkField),
     Iota(usize),
     Unary(Unary),
     Binary(Binary),
@@ -126,6 +127,7 @@ enum OpKey {
     Call(usize),
     Send(i64),
     Recv(i64),
+    Region(Box<crate::program::Region>),
     Unknown(String),
 }
 
@@ -3325,7 +3327,7 @@ const fn is_pure_value_op(op: &Op) -> bool {
                 | Op::Same
                 | Op::PartitionId
                 | Op::ReplicaId
-                | Op::DynamicDim { .. }
+                | Op::DynamicDim { .. } | Op::Work(_)
         )
 }
 
@@ -3392,6 +3394,7 @@ fn key(
             | Op::While { .. }
             | Op::Case { .. }
             | Op::Manual { .. }
+            | Op::Region(_)
             | Op::Unknown(_)
             | Op::Barrier
             | Op::After
@@ -3482,10 +3485,12 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         Op::PartitionId => OpKey::Unit(UnitOp::PartitionId),
         Op::ReplicaId => OpKey::Unit(UnitOp::ReplicaId),
         Op::DynamicDim { slot, bound } => OpKey::DynamicDim(*slot, *bound),
+        Op::Work(field) => OpKey::Work(*field),
         Op::After => OpKey::Unit(UnitOp::After),
         Op::Send { channel } => OpKey::Send(*channel),
         Op::Recv { channel } => OpKey::Recv(*channel),
         Op::CustomCall(call) => OpKey::CustomCall(call.clone()),
+        Op::Region(region) => OpKey::Region(region.clone()),
         Op::Unknown(name) => OpKey::Unknown(name.clone()),
     }
 }
@@ -3573,11 +3578,12 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             | Op::Manual { .. }
             | Op::PartitionId
             | Op::ReplicaId
-            | Op::DynamicDim { .. }
+            | Op::DynamicDim { .. } | Op::Work(_)
             | Op::Constrain(_)
             | Op::PropagationBarrier { .. }
             | Op::Place(_)
             | Op::Barrier
+            | Op::Region(_)
             | Op::Unknown(_)
             | Op::After
             | Op::Send { .. }

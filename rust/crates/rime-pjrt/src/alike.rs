@@ -147,6 +147,7 @@ impl Alike<'_> {
             let going = match turns {
                 Turns::While(condition) => alike.frame(condition, state.to_vec(), last).swap_remove(0),
                 Turns::Count(_) => alike.all(),
+                Turns::Extent(_) => by((0..alike.devices).map(|rank| rank / alike.program.partitions)),
             };
             let next = alike.frame(body, state.to_vec(), last);
             state.iter().cloned().zip(&next).map(|(own, next)| both(both(own, next), &going)).collect()
@@ -168,7 +169,7 @@ impl Alike<'_> {
     /// Whether `node` computes the same bytes by its definition as on a device. Of integers it does, but for reductions:
     /// a device takes them in pieces, and what combines them need not be the same for any grouping.
     fn is_exact(&self, node: &Node, reads: &[Value]) -> bool {
-        !matches!(node.op, Op::Reduce { .. } | Op::DynamicDim { .. })
+        !matches!(node.op, Op::Reduce { .. } | Op::DynamicDim { .. } | Op::Work(_))
             && reads.iter().chain(&node.results).all(|value| {
                 let element = self.program.values[*value].element;
                 element == Element::Pred || element.is_integer()
