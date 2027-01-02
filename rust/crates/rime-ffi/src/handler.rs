@@ -16,7 +16,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::bundle::{ImageEntry, LAUNCH_CHECKSUM_BYTES, LAUNCH_HEADER_BYTES, LaunchDescriptor};
+use crate::bundle::{ImageEntry, LAUNCH_CHECKSUM_BYTES, LaunchDescriptor};
 use crate::ffi_abi::{
     self, GemmAbiError, GemmBufferCheckInput, GemmBufferSlicePlan, RecordActionKind,
 };
