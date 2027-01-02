@@ -28,7 +28,8 @@ use crate::codegen::hooks::{
     Axis, Binary, Builder, Coordinate, Dtype, Extent, HookError, Index, Node, Program, Unary, Value,
 };
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
+use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::cute::schedule::builder::emit_load_global_ptr;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
@@ -38,11 +39,11 @@ use crate::codegen::rows::hooked::{
     hooks_symbol_tag, target_thread_reg_budget, validate_collapsed_hooks, validate_row_program,
 };
 use crate::codegen::rows::plan::{
-    GateActivation, MAX_ABI_STREAM_DIVISOR, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
+    GateActivation, MAX_ABI_STREAM_DIVISOR, ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel_turning,
     io_to_buffer_dtype, plain_row_abi, plan_row_kernel, row_legalize_dtype,
     row_target_min_cta_per_sm,
 };
@@ -50,18 +51,12 @@ use crate::codegen::rows::row_map::{
     RowMapOut, row_map_price_opts, row_map_vec_width_and_regs,
 };
 
-/// Hardware-derived register target for unhooked vectorized `rime.gated_read`:
-/// `64` regs (`4` CTAs/SM = 50% occ at 256t) everywhere except Ampere/Ada backward with
-/// `has_other=true` (whose extra base/load pair spills 8 B at 64 regs, so `80` regs = 3 CTAs/SM).
+/// The loop carries the gate and stream vectors, a running product and
+/// one result. Reverse mode also carries its incoming derivative, the
+/// second output and, when present, the residual input.
 pub(crate) fn gated_read_target_regs(spec: GatedReadSpec, facts: NvidiaTargetFacts) -> u32 {
-    if spec.backward
-        && spec.has_other
-        && matches!(facts.family, ProductPath::MmaSync(false))
-    {
-        80
-    } else {
-        64
-    }
+    let vectors = 4 + 2 * u32::from(spec.backward) + u32::from(spec.has_other);
+    (ROW_CONTROL_REGISTERS + vectors * (16 / 4)).min(facts.thread_registers)
 }
 
 /// Specification for Stage 4 fused `gated_read` (forward or backward).
@@ -175,7 +170,7 @@ const fn gated_read_packed_reg_budget(
     facts: NvidiaTargetFacts,
 ) -> u32 {
     target_thread_reg_budget(threads, facts)
-        .saturating_sub(48u32.saturating_add(opts.cotangent_narrow_out_slots))
+        .saturating_sub(ROW_CONTROL_REGISTERS.saturating_add(opts.cotangent_narrow_out_slots))
 }
 
 /// Compile-time vector width (`4` or `8` for contiguous BF16/F16/F32 forward/backward, including
@@ -316,8 +311,8 @@ fn plan_gated_read_inner(
     spec: GatedReadSpec,
     hooks: GatedReadHooks<'_>,
     facts: NvidiaTargetFacts,
-) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
-    let plan = validate_gated_read_spec(spec, hooks, facts)?;
+    plan: RowLaunchPlan,
+) -> Result<PlannedRowKernel, RowSpecError> {
     let ways = spec.ways;
     let ways_u16 = u16::try_from(ways).map_err(|_| RowSpecError::InvalidStreamCount)?;
     let up_div = if spec.run_cols > 0 {
@@ -488,11 +483,10 @@ fn plan_gated_read_inner(
         grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes: 0,
     });
-    let planned = plan_row_kernel(
+    plan_row_kernel(
         spec.target_sm, spec.legalize_dtype(), plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
-    )?;
-    Ok((plan, planned))
+    )
 }
 
 /// Whether `streams_prologue` can be lifted cleanly onto `[R, ways * D]` inside a unified
@@ -508,16 +502,6 @@ fn streams_prologue_liftable(prog: &Program) -> bool {
             && matches!(s.index.col, Axis::Broadcast | Axis::Block(1))
     });
     no_col_coord && sides_ok
-}
-
-/// Whether `GatedReadSpec` + `GatedReadHooks` lowers through the unified `TiledProgram`
-/// (`TileOpAttachment::RowProgram`) compiler (all contiguous `run_cols == 0 && ways <= 8` forward,
-/// backward, `has_other`, `cotangent`, and liftable `streams_prologue` cases).
-fn gated_read_uses_tiled(spec: GatedReadSpec, hooks: GatedReadHooks<'_>) -> bool {
-    spec.run_cols == 0
-        && spec.ways >= 1
-        && spec.ways <= 8
-        && hooks.streams_prologue.is_none_or(streams_prologue_liftable)
 }
 
 fn gated_read_kernel_name(
@@ -556,7 +540,7 @@ fn gated_read_kernel_name(
 }
 
 /// Builds the canonical `hooks::Program` and output descriptors for contiguous `GatedRead`
-/// (`run_cols == 0`, `ways <= 8`, forward/backward, `has_other`, `streams_prologue`, `cotangent`),
+/// (`run_cols == 0`, forward/backward, `has_other`, `streams_prologue`, `cotangent`),
 /// matching exact contiguous rounding semantics bit-for-bit.
 fn gated_read_hooks_program(
     spec: GatedReadSpec,
@@ -627,7 +611,7 @@ fn gated_read_hooks_program(
     };
 
     let mut outs = Vec::with_capacity(4);
-    if !spec.backward {
+    let Some(d_read_val) = d_read_val else {
         let mut acc: Option<Value> = None;
         for s in 0..ways {
             let up_v = read_part(&mut b, s_up, s)?;
@@ -646,9 +630,9 @@ fn gated_read_hooks_program(
         b.output(y, out_dt)?;
         outs.push(RowMapOut::Row(out_dt));
         return Ok((b.finish()?, outs));
-    }
+    };
 
-    let dr_raw = b.binary(Binary::Mul, d_read_val.expect("backward d_read"), inv_ways)?;
+    let dr_raw = b.binary(Binary::Mul, d_read_val, inv_ways)?;
     let dr_s = round_if(&mut b, out_dt, dr_raw)?;
     let one = if !spec.accurate { Some(b.constant(1.0)?) } else { None };
     let mut dst_vals = Vec::with_capacity(usize::from(ways));
@@ -657,13 +641,13 @@ fn gated_read_hooks_program(
         let st_raw = read_part(&mut b, s_st, s)?;
         let st_v = apply_pro(&mut b, st_raw, s)?;
         let sig = b.unary(Unary::Sigmoid, up_v)?;
-        let gp = if spec.accurate {
+        let gp = if let Some(one) = one {
+            let oms = b.binary(Binary::Sub, one, sig)?;
+            b.binary(Binary::Mul, sig, oms)?
+        } else {
             let neg_u = b.unary(Unary::Neg, up_v)?;
             let sig_neg = b.unary(Unary::Sigmoid, neg_u)?;
             b.binary(Binary::Mul, sig, sig_neg)?
-        } else {
-            let oms = b.binary(Binary::Sub, one.expect("fast one"), sig)?;
-            b.binary(Binary::Mul, sig, oms)?
         };
         let g_r = round_if(&mut b, up_dt, sig)?;
         let dup_m = b.binary(Binary::Mul, dr_s, st_v)?;
@@ -710,13 +694,23 @@ fn gated_read_hooks_program(
     Ok((b.finish()?, outs))
 }
 
-fn build_gated_read_tiled_program(
+fn gated_read_schedule(
     spec: GatedReadSpec,
     hooks: GatedReadHooks<'_>,
     facts: NvidiaTargetFacts,
-) -> Result<TiledProgram, RowSpecError> {
+) -> Result<(RowLaunchPlan, Option<TiledProgram>), RowSpecError> {
     check_row_facts(spec.target_sm, facts)?;
     let plan = validate_gated_read_spec(spec, hooks, facts)?;
+    // Every side of a column-parted map keeps a pointer and one
+    // coalesced word vector. Gradients hold two destination streams.
+    let streams = 2 + u32::from(spec.has_other) + 2 * u32::from(spec.backward);
+    let words = 2 + 16 / 4;
+    let capacity = gated_read_packed_reg_budget(hooks.layout_price_opts(spec.ways), plan.threads_per_block, facts);
+    if spec.run_cols != 0 || spec.ways > capacity / (streams * words)
+        || !hooks.streams_prologue.is_none_or(streams_prologue_liftable)
+    {
+        return Ok((plan, None));
+    }
     let (program, outs) =
         gated_read_hooks_program(spec, hooks).map_err(|_| RowSpecError::InvalidChainConfig)?;
     let price = row_map_price_opts(&program, &outs);
@@ -748,6 +742,7 @@ fn build_gated_read_tiled_program(
         &out_specs,
         0,
     )
+    .map(|program| (plan, Some(program)))
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }
 
@@ -757,38 +752,38 @@ pub fn plan_gated_read_with_facts(
     hooks: GatedReadHooks<'_>,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    if gated_read_uses_tiled(spec, hooks) {
-        let tiled = build_gated_read_tiled_program(spec, hooks, facts)?;
-        return plan_tiled_row_program(&tiled, facts);
+    let (plan, tiled) = gated_read_schedule(spec, hooks, facts)?;
+    match tiled {
+        Some(program) => plan_tiled_row_program(&program, facts),
+        None => plan_gated_read_inner(spec, hooks, facts, plan),
     }
-    plan_gated_read_inner(spec, hooks, facts).map(|(_, planned)| planned)
 }
 
 /// Emits a certified Stage 4 `gated_read` kernel (forward or backward, contiguous or interleaved
 /// runs, optional `other` add, optional forward `streams_prologue`, optional post-`d_streams`
-/// cotangent hook). Contiguous `ways <= 8` lowers through `TiledProgram` (`cute/schedule/rows.rs`);
-/// interleaved `run_cols > 0` and wide `ways > 8` share the compact scalar fallback below.
+/// cotangent hook). Contiguous maps whose live streams fit lower through `TiledProgram`.
+/// Interleaved runs and larger working sets iterate over streams.
 pub fn emit_gated_read_ptx_with_facts(
     spec: GatedReadSpec,
     hooks: GatedReadHooks<'_>,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    if gated_read_uses_tiled(spec, hooks) {
-        let tiled = build_gated_read_tiled_program(spec, hooks, facts)?;
+    let (plan, tiled) = gated_read_schedule(spec, hooks, facts)?;
+    if let Some(tiled) = tiled {
         return emit_tiled_row_program_kernel(&tiled, Emitter::GatedRead, facts);
     }
-    let (plan, planned) = plan_gated_read_inner(spec, hooks, facts)?;
+    let planned = plan_gated_read_inner(spec, hooks, facts, plan)?;
     let ways = spec.ways;
     let run_cols = spec.run_cols;
     let stride = plan.threads_per_block;
     let io_bytes = spec.io_dtype.element_bytes();
     let up_bytes = spec.up_dtype.element_bytes();
     let out_bytes = spec.out_dtype.element_bytes();
-    let inv_ways_hex = format!("0f{:08x}", (1.0f32 / (ways as f32)).to_bits());
+    let inverse = || ins::Operand::Imm(ins::Imm::F32((1.0 / ways as f32).to_bits()));
     let kernel_name = gated_read_kernel_name(spec, hooks, stride);
 
-    let mut body = Vec::with_capacity(200);
-    let emit_streams_prologue_reg = |body: &mut Vec<String>, prog: &Program, reg: &str| {
+    let mut body = ins::PtxBody::from(Vec::<Line>::new());
+    let emit_streams_prologue_reg = |body: &mut ins::PtxBody, prog: &Program, reg: &str| {
         let outs = emit_program_at(
             body, prog, RowHookRole::Formed, &[reg], "%r_row", "%r_cflat", "%r_rows", "%r_wcols",
             spec.accurate,
@@ -797,32 +792,24 @@ pub fn emit_gated_read_ptx_with_facts(
             crate::codegen::hooks::emit::emit_round(body, prog.outputs()[0].dtype, res_reg, reg);
         }
     };
-    body.push("// Stage 4 fused hyper-connection gated read (interleaved / wide-way fallback)".into());
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_up".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_up".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_up", [vreg_op("%rd_up")]));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_st".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_streams".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_st", [vreg_op("%rd_st")]));
+    emit_load_global_ptr(&mut body, "%rd_up", "p_up");
+    emit_load_global_ptr(&mut body, "%rd_st", "p_streams");
     if !spec.backward {
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_out".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_out".into()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_out", [vreg_op("%rd_out")]));
+        emit_load_global_ptr(&mut body, "%rd_out", "p_out");
     } else {
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_dr".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_dread".into()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_dr", [vreg_op("%rd_dr")]));
+        emit_load_global_ptr(&mut body, "%rd_dr", "p_dread");
         if spec.has_other {
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_oth".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_other".into()), offset: 0 } }));
-            body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_oth", [vreg_op("%rd_oth")]));
+            emit_load_global_ptr(&mut body, "%rd_oth", "p_other");
         }
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_dup".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_dup".into()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_dup", [vreg_op("%rd_dup")]));
+        emit_load_global_ptr(&mut body, "%rd_dup", "p_dup");
         if let Some((prog, outs)) = hooks.cotangent {
             emit_load_side_ptrs(&mut body, prog.sides().len(), RowHookRole::Cotangent);
             emit_load_output_ptrs(&mut body, outs.len());
         } else {
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_dst".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_dstreams".into()), offset: 0 } }));
-            body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_dst", [vreg_op("%rd_dst")]));
+            emit_load_global_ptr(&mut body, "%rd_dst", "p_dstreams");
         }
     }
     if let Some(prog) = hooks.streams_prologue {
@@ -831,7 +818,7 @@ pub fn emit_gated_read_ptx_with_facts(
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_rows".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_rows".into()), offset: 0 } }));
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_cols".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_cols".into()), offset: 0 } }));
     if hooks.streams_prologue.is_some() {
-        body.push(format!("mul.lo.u32 %r_wcols, %r_cols, {ways};"));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_wcols", [vreg_op("%r_cols"), imm(ways.into())]));
     }
     body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
@@ -846,8 +833,8 @@ pub fn emit_gated_read_ptx_with_facts(
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_row_io", [vreg_op("%rd_row_el"), imm(io_bytes as u64)]));
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_row_up", [vreg_op("%rd_row_el"), imm(up_bytes as u64)]));
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_row_out", [vreg_op("%rd_row_el"), imm(out_bytes as u64)]));
-    body.push(format!("mul.lo.u64 %rd_st_off, %rd_row_io, {ways};"));
-    body.push(format!("mul.lo.u64 %rd_up_off, %rd_row_up, {ways};"));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_st_off", [vreg_op("%rd_row_io"), imm(ways.into())]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_up_off", [vreg_op("%rd_row_up"), imm(ways.into())]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_up_row", [vreg_op("%rd_up"), vreg_op("%rd_up_off")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_st_row", [vreg_op("%rd_st"), vreg_op("%rd_st_off")]));
     if !spec.backward {
@@ -863,22 +850,27 @@ pub fn emit_gated_read_ptx_with_facts(
         }
     }
 
-    let emit_up_off = |body: &mut Vec<String>, s_reg: &str| {
+    let emit_up_off = |body: &mut ins::PtxBody, s_reg: &str| {
         if run_cols == 0 {
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(s_reg)]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_tmp", [vreg_op("%rd_tmp"), vreg_op("%rd_cols64")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [vreg_op("%rd_tmp"), vreg_op("%rd_col64")]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_uoff", [vreg_op("%rd_tmp"), imm(up_bytes as u64)]));
         } else {
-            body.push(format!("mul.wide.u32 %rd_tmp, %r_run, {ways};"));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_tmp", [vreg_op("%r_run"), imm(ways.into())]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_s64", [vreg_op(s_reg)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [vreg_op("%rd_tmp"), vreg_op("%rd_s64")]));
-            body.push(format!("mul.lo.u64 %rd_tmp, %rd_tmp, {run_cols};"));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_tmp", [vreg_op("%rd_tmp"), imm(run_cols.into())]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [vreg_op("%rd_tmp"), vreg_op("%rd_in_run")]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_uoff", [vreg_op("%rd_tmp"), imm(up_bytes as u64)]));
         }
     };
 
+    let begin_streams = |body: &mut ins::PtxBody, start: &str, end: &str| {
+        body.emit(Line::Label(start.into()));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_sd", [vreg_op("%r_s"), imm(ways.into())]));
+        body.emit(Line::guarded("%p_sd", false, Typed::Bra { target: end.into() }));
+    };
     let contiguous = run_cols == 0;
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_col64", [vreg_op("%r_tid")]));
     body.emit(Line::Label("L_col".into()));
@@ -888,12 +880,12 @@ pub fn emit_gated_read_ptx_with_facts(
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_cio", [vreg_op("%rd_col64"), imm(io_bytes as u64)]));
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_cout", [vreg_op("%rd_col64"), imm(out_bytes as u64)]));
     if run_cols > 0 {
-        body.push(format!("div.u32 %r_run, %r_col, {run_cols};"));
-        body.push(format!("rem.u32 %r_in_run, %r_col, {run_cols};"));
+        body.emit(Line::scalar(Alu::DivU32, "%r_run", [vreg_op("%r_col"), imm(run_cols.into())]));
+        body.emit(Line::scalar(Alu::RemU32, "%r_in_run", [vreg_op("%r_col"), imm(run_cols.into())]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_in_run", [vreg_op("%r_in_run")]));
     }
 
-    let emit_streams_prologue = |body: &mut Vec<String>| {
+    let emit_streams_prologue = |body: &mut ins::PtxBody| {
         if let Some(prog) = hooks.streams_prologue {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_cflat", [vreg_op("%r_s"), vreg_op("%r_cols"), vreg_op("%r_col")]));
             emit_streams_prologue_reg(body, prog, "%f_st");
@@ -903,7 +895,7 @@ pub fn emit_gated_read_ptx_with_facts(
     if !spec.backward {
         body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
-        body.push(format!("L_fs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_fse;"));
+        begin_streams(&mut body, "L_fs", "L_fse");
         emit_up_off(&mut body, "%r_s");
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_up_row"), vreg_op("%rd_uoff")]));
         emit_scalar_load_to_f32(&mut body, "%f_up", "%rd_ptr", spec.up_dtype);
@@ -926,18 +918,18 @@ pub fn emit_gated_read_ptx_with_facts(
         body.emit(Line::scalar(Alu::AddU32, "%r_s", [vreg_op("%r_s"), imm(1)]));
         body.emit(Line::instruction(Typed::Bra { target: "L_fs".into() }));
         body.emit(Line::Label("L_fse".into()));
-        body.push(format!("mul.f32 %f_acc, %f_acc, {inv_ways_hex};"));
+        body.emit(Line::scalar(Alu::MulF32, "%f_acc", [vreg_op("%f_acc"), inverse()]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_out_row"), vreg_op("%rd_cout")]));
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
     } else {
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dr_row"), vreg_op("%rd_cout")]));
         emit_scalar_load_to_f32(&mut body, "%f_dr", "%rd_ptr", spec.out_dtype);
-        body.push(format!("mul.f32 %f_sc, %f_dr, {inv_ways_hex};"));
+        body.emit(Line::scalar(Alu::MulF32, "%f_sc", [vreg_op("%f_dr"), inverse()]));
         if contiguous {
             // Round `d_read / ways` to `out_dtype` before pulling back through `logistic(up) * stream`.
             emit_round_to_io_f32(&mut body, "%f_sc", spec.out_dtype);
         }
-        let emit_bwd_stream = |body: &mut Vec<String>, dst_reg: &str, round_for_hook: bool| {
+        let emit_bwd_stream = |body: &mut ins::PtxBody, dst_reg: &str, round_for_hook: bool| {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_up_row"), vreg_op("%rd_uoff")]));
             emit_scalar_load_to_f32(body, "%f_up", "%rd_ptr", spec.up_dtype);
             emit_gate_act_f32(body, "%f_up", "%f_g", Some("%f_gp"), GateActivation::Sigmoid, spec.accurate);
@@ -1010,19 +1002,18 @@ pub fn emit_gated_read_ptx_with_facts(
                 "%r_cols",
                 spec.accurate,
             );
-            let mut cursor = 0usize;
+            let mut values = hook_regs.iter();
             for (out_idx, out_kind) in outs.iter().enumerate() {
                 match *out_kind {
                     CollapsedHookOut::Row(dt) => {
-                        emit_store_row_output(&mut body, out_idx, &hook_regs[cursor], dt, "%r_row", "%r_col", "%r_cols");
-                        cursor += 1;
+                        emit_store_row_output(&mut body, out_idx, values.next().ok_or(RowSpecError::InvalidChainConfig)?, dt, "%r_row", "%r_col", "%r_cols");
                     }
                     CollapsedHookOut::Parted(dt) => {
                         for s in 0..ways {
                             emit_store_parted_output(
                                 &mut body,
                                 out_idx,
-                                &hook_regs[cursor + s as usize],
+                                values.next().ok_or(RowSpecError::InvalidChainConfig)?,
                                 dt,
                                 "%r_row",
                                 s,
@@ -1031,14 +1022,13 @@ pub fn emit_gated_read_ptx_with_facts(
                                 "%r_cols",
                             );
                         }
-                        cursor += ways as usize;
                     }
-                    CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
+                    CollapsedHookOut::RowSums(_) => return Err(RowSpecError::InvalidChainConfig.into()),
                 }
             }
         } else {
             body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
-            body.push(format!("L_bs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_bse;"));
+            begin_streams(&mut body, "L_bs", "L_bse");
             emit_up_off(&mut body, "%r_s");
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_s64", [vreg_op("%r_s")]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_tmp", [vreg_op("%rd_s64"), vreg_op("%rd_d_io")]));
@@ -1051,7 +1041,8 @@ pub fn emit_gated_read_ptx_with_facts(
             body.emit(Line::Label("L_bse".into()));
         }
     }
-    body.push(format!("add.u64 %rd_col64, %rd_col64, {stride}; bra L_col;"));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_col64", [vreg_op("%rd_col64"), imm(stride.into())]));
+    body.emit(Line::instruction(Typed::Bra { target: "L_col".into() }));
 
     body.emit(Line::Label("L_exit".into()));
     if spec.uses_pdl {
@@ -1097,7 +1088,7 @@ pub fn emit_gated_read_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_sd", "%p_sig_zero"]),
     ];
 
-    finalize_planned_row_kernel(
+    finalize_planned_row_kernel_turning(
         Emitter::GatedRead,
         facts,
         planned,
@@ -1105,5 +1096,6 @@ pub fn emit_gated_read_ptx_with_facts(
         None,
         reg_decls,
         body,
+        0,
     )
 }

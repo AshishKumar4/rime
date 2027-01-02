@@ -36,7 +36,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::hooks::emit::{
-    ColumnWindow, Site, defect, load_column_windows, emit_store, emit_stored_address, emit_where_preloaded,
+    ColumnWindow, Site, load_column_windows, emit_store, emit_stored_address, emit_where_preloaded,
 };
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -474,7 +474,7 @@ impl<'a> RowHookSite<'a> {
 /// (or predicate) register name.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_program_at(
-    body: &mut Vec<String>, program: &Program, role: RowHookRole, lanes: &[&str],
+    body: &mut impl crate::codegen::hooks::emit::HookBody, program: &Program, role: RowHookRole, lanes: &[&str],
     row: &str, col: &str, rows: &str, cols: &str, accurate: bool,
 ) -> Vec<String> {
     let site = RowHookSite { role, row, col, rows, cols, accurate };
@@ -484,7 +484,7 @@ pub(crate) fn emit_program_at(
 /// Runs the subset of `program` nodes selected by `wanted` at `site`, reading any sides in
 /// `preloaded` from `%hkv*`/`%hkvp*` at `elem_idx`.
 pub(crate) fn emit_program_where_preloaded(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     program: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],
@@ -498,7 +498,7 @@ pub(crate) fn emit_program_where_preloaded(
     match emit_where_preloaded(body, program, &hook_site, wanted, preloaded, elem_idx) {
         Ok(outputs) => outputs,
         Err(err) => {
-            defect(body, &err.to_string());
+            body.invalid_output(&err.to_string());
             Vec::new()
         }
     }

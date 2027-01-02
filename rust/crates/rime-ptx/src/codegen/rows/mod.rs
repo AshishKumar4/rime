@@ -8027,7 +8027,7 @@ mod tests {
         };
 
         // 32 threads * vec_elems + vec_elems forces 2 full `L_vcol` iterations (264 for BF16/F16, 132 for F32).
-        // ways=3 exercises unrolled pipelining; ways=9 exercises paired loop + odd tail; ways=10 paired loop even.
+        // Cover odd and even stream counts with aligned and shifted bases.
         let rows = 2usize;
         for dt in [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32] {
             let elem_bytes = dt.element_bytes() as usize;
@@ -8202,8 +8202,7 @@ mod tests {
                 let res = run_pos_grid(&bwd, [rows as u32, 1], &params, bufs);
                 (res.buffers[4][shifts[4]..].to_vec(), res.buffers[5][shifts[5]..].to_vec())
             };
-            // For `ways == 9`, shift ONLY `p_dup` to verify single-pointer misalignment guards
-            // the `ways > 8` paired-loop + odd-tail vectorized path cleanly.
+            // Isolate the d_up base so the other aligned streams cannot hide its misalignment.
             let bwd_shifts = if ways == 9 { [0, 0, 0, 0, up_eb, 0] } else { [up_eb, io_eb, out_eb, io_eb, up_eb, io_eb] };
             let (vb_up, vb_st) = run_bwd([0; 6]);
             let (sb_up, sb_st) = run_bwd(bwd_shifts);

@@ -34,7 +34,7 @@ pub const fn io_to_buffer_dtype(io: ReductionIoDType) -> BufferDType {
 
 /// Scalar load from global memory (`ptr_u64`) into `dst_f32` (uses `%uh0`, `%h0`, `%r_cvt`).
 pub fn emit_scalar_load_to_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     dst_f32: &str,
     ptr_u64: &str,
     io_dtype: ReductionIoDType,
@@ -58,7 +58,7 @@ pub fn emit_scalar_load_to_f32(
 
 /// Scalar store from `src_f32` to global memory (`ptr_u64`) (uses `%h0`).
 pub fn emit_scalar_store_from_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     ptr_u64: &str,
     src_f32: &str,
     io_dtype: ReductionIoDType,
@@ -289,7 +289,7 @@ pub fn emit_v4_smem_store_from_f32(body: &mut Vec<String>, saddr_u32: &str, srcs
 }
 
 /// Rounds `reg_f32` in place to `io_dtype` and widens back to `f32` (exact cast-site semantics).
-pub fn emit_round_to_io_f32(body: &mut Vec<String>, reg_f32: &str, io_dtype: ReductionIoDType) {
+pub fn emit_round_to_io_f32(body: &mut impl ins::EmitPtx, reg_f32: &str, io_dtype: ReductionIoDType) {
     match io_dtype {
         ReductionIoDType::F32 => {}
         ReductionIoDType::Bf16 => {
@@ -319,7 +319,7 @@ fn emit_sigmoid_complement(body: &mut impl ins::EmitPtx, x_reg: &str) {
 /// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x == -inf` / `x == +inf`
 /// against `inf * 0` NaNs without zeroing finite subnormal results such as `x = -88.0`.
 pub fn emit_gate_act_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     x_reg: &str,
     act_out: &str,
     slope_out: Option<&str>,

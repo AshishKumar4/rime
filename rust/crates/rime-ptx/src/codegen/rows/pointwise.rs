@@ -1004,7 +1004,7 @@ fn build_mhc_collapsed_bwd_tiled_program(
                 .map(|(v, o)| round_if(b, o.dtype, v))
                 .collect::<Result<_, _>>()?
         } else {
-            sides.push(streams_arg.expect("streams"));
+            sides.push(streams_arg.ok_or(HookError::NoOutput)?);
             let s_st = b.declare(io_dt, st_idx)?;
             if s_u16 > 1 {
                 (0..s_u16).map(|i| b.entry(s_st, i)).collect::<Result<_, _>>()?
