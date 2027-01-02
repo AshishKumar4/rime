@@ -1232,7 +1232,45 @@ fn part_turns(part: &Part, shares: &Shares, steps: u64) -> u64 {
 
 #[allow(dead_code)]
 pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
-    write_with_launch(loops, facts, device, LoopsLaunch::default())
+    write_with_launch(loops, facts, device, LoopsLaunch::default(), None)
+}
+
+/// Project each issuing group back to its source schedule tile. A fold
+/// shares one coordinate across its whole cooperative group. A vector
+/// must stay inside a tile even when the source maps x to columns.
+#[derive(Clone, Copy)]
+struct Coordinate {
+    threads: u64,
+    period: u64,
+    divisor: u64,
+}
+
+impl Coordinate {
+    fn emit(self, out: &mut Writer, cta: &str) -> String {
+        use crate::codegen::inst::{Axis, Imm, Operand, PtxInst, ScalarOp, SpecialReg};
+        if self.period <= self.divisor {
+            let zero = out.reg(Bank::B32);
+            out.instruction(PtxInst::Scalar {
+                op: ScalarOp::MovU32, dst: zero.as_str().into(), srcs: vec![Operand::Imm(Imm::Dec(0))],
+            });
+            return zero;
+        }
+        let mut emit = |bank, op, srcs| {
+            let dst = out.reg(bank);
+            out.instruction(PtxInst::Scalar { op, dst: dst.as_str().into(), srcs });
+            Operand::Reg(dst.as_str().into())
+        };
+        let number = |n| Operand::Imm(Imm::Dec(n));
+        let first = emit(Bank::B64, ScalarOp::MulWideU32, vec![Operand::Reg(cta.into()), number(self.threads)]);
+        let tid = emit(Bank::B32, ScalarOp::MovU32, vec![Operand::Special(SpecialReg::Tid(Axis::X))]);
+        let tid = emit(Bank::B64, ScalarOp::CvtU64U32, vec![tid]);
+        let step = emit(Bank::B64, ScalarOp::AddU64, vec![first, tid]);
+        let local = emit(Bank::B64, ScalarOp::RemU64, vec![step, number(self.period)]);
+        let x = emit(Bank::B64, ScalarOp::DivU64, vec![local, number(self.divisor)]);
+        let dst = out.reg(Bank::B32);
+        out.instruction(PtxInst::Scalar { op: ScalarOp::CvtU32U64, dst: dst.as_str().into(), srcs: vec![x] });
+        dst
+    }
 }
 
 pub(super) fn write_with_launch(
@@ -1240,8 +1278,29 @@ pub(super) fn write_with_launch(
     facts: &NvidiaTargetFacts,
     device: Parallelism,
     launch: LoopsLaunch,
+    tile: Option<super::tiled::TileX>,
 ) -> Result<Written, LoopsError> {
-    let shares = distribution(loops, device, true);
+    let mut scheduling = distribution(loops, device, true);
+    let mut coordinate = None;
+    if let Some(tile) = tile {
+        let part = &loops.parts[0];
+        let dim = part.dims.get(tile.axis).copied().unwrap_or(1);
+        let share = &mut scheduling[0];
+        if !share.folds && share.axis == Some(tile.axis)
+            && (!tile.step.is_multiple_of(share.lanes) || !dim.is_multiple_of(share.lanes))
+        {
+            *share = shares(part, loops, device, false, true);
+        }
+        let lanes = if !share.folds && share.axis == Some(tile.axis) { share.lanes } else { 1 };
+        let outer = part.dims[..tile.axis].iter().product::<u64>();
+        let period = share.threads / outer;
+        let divisor = (period / (dim / lanes)) * (tile.step.min(dim) / lanes);
+        let block = super::threads(share.threads);
+        if divisor != block || outer != 1 {
+            coordinate = Some(Coordinate { threads: block, period, divisor });
+        }
+    }
+    let shares = scheduling;
     let shared_bytes = shares
         .iter()
         .map(|s| {
@@ -1270,7 +1329,7 @@ pub(super) fn write_with_launch(
         wide,
         device.sums,
         facts,
-        launch,
+        (launch, coordinate),
     );
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -1426,18 +1485,18 @@ impl<'a> Body<'a> {
             wide,
             sums,
             facts,
-            LoopsLaunch::default(),
+            (LoopsLaunch::default(), None),
         )
     }
 
-    pub(super) fn new_with_launch(
+    fn new_with_launch(
         loops: &'a Loops,
         (inputs, outputs): (usize, usize),
         scalar_tys: &[Ty],
         wide: bool,
         sums: bool,
         facts: &NvidiaTargetFacts,
-        launch: LoopsLaunch,
+        (launch, coordinate): (LoopsLaunch, Option<Coordinate>),
     ) -> (Self, Vec<String>) {
         let mut out = Writer::new(facts.target_sm);
         if launch.uses_pdl {
@@ -1456,6 +1515,10 @@ impl<'a> Body<'a> {
             params.push(dyn_name.to_owned());
             let cta = out.reg(Bank::B32);
             out.put(format!("mov.u32 {cta}, %ctaid.x;"));
+            let cta = match coordinate {
+                Some(index) => index.emit(&mut out, &cta),
+                None => cta,
+            };
             let raw_hdr = out.reg(Bank::B64);
             out.put(format!("ld.param.u64 {raw_hdr}, [{dyn_name}];"));
             let mut hdr = out.op(Bank::B64, "cvta.to.global.u64", &[&raw_hdr]);
@@ -3810,7 +3873,7 @@ impl<'a> Body<'a> {
         let (bank, bits) = if ty.bytes() == 8 { (Bank::B64, 64) } else { (Bank::B32, 32) };
         let (again, done) = (self.out.label(), self.out.label());
         if let Some(guard) = guard {
-            self.out.branch(done.as_ref(), Some((guard.as_ref(), true)));
+            self.out.branch(done.as_ref(), Some((guard, true)));
         }
         let old = self.out.op(bank, &format!("ld.global.b{bits}"), &[to]);
         self.out.mark_label(again.as_ref());

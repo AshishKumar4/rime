@@ -184,7 +184,7 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
     ]:
         previous = inventory.generated(compiler), inventory.generated(algebra)
         path = copied / "rust" / "crates" / crate / "src" / f"{module}.rs"
-        path.write_bytes(path.read_bytes() + b"\n)
+        path.write_bytes(path.read_bytes() + b"\n")
         assert inventory.generated(compiler) != previous[0]
         assert (inventory.generated(algebra) != previous[1]) == (module == "stated_py")
 

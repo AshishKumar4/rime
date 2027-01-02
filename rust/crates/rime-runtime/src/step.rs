@@ -742,11 +742,19 @@ impl Step {
         header: Value,
         byte_offset: u64,
     ) -> Result<Value, RuntimeError> {
+        self.dynamic_work_words(header, byte_offset, 1)
+    }
+
+    /// Adjacent header fields are one input for kernels consuming a tuple
+    /// of counters (e.g. active token and expert counts).
+    pub fn dynamic_work_words(
+        &mut self, header: Value, byte_offset: u64, words: u64,
+    ) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[header])?;
         if self.slots[slots[0]].dynamic_slot != DynamicSlot::Header {
             return Err(RuntimeError::OutOfScope);
         }
-        self.view_from(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
+        self.view_from(header, byte_offset, BufferDType::U32, &[words], size_of::<u32>() as u64)
     }
 
     fn dynamic_work_tables_value(&self) -> Result<Value, RuntimeError> {

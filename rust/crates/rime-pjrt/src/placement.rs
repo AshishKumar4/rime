@@ -382,11 +382,13 @@ enum Frame {
 
 fn root_of(tensors: &[Tensor], i: usize) -> usize {
     if let Some(t) = tensors.get(i) {
-        if matches!(t.constant, Some(Constant::DynamicDim(_) | Constant::StageTiles(_))) {
-            return tensors
-                .iter()
-                .position(|other| matches!(other.constant, Some(Constant::DynamicDim(_) | Constant::StageTiles(_))))
-                .unwrap_or(i);
+        let base = |tensor: &Tensor| match &tensor.constant {
+            Some(Constant::DynamicDim(_) | Constant::StageTiles(_) | Constant::Work(crate::program::WorkField::Rows)) => Some(false),
+            Some(Constant::LoopPasses(_) | Constant::Work(_)) => Some(true),
+            _ => None,
+        };
+        if let Some(header) = base(t) {
+            return tensors.iter().position(|other| base(other) == Some(header)).unwrap_or(i);
         }
         if let Some((root, _)) = t.within {
             return root;

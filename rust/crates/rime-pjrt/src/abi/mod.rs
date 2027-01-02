@@ -1711,7 +1711,7 @@ unsafe fn storage_layout(layout: *const PJRT_Buffer_MemoryLayout, shape: &Shape)
         match (*layout).type_ {
             PJRT_Buffer_MemoryLayout_Type_Strides => {
                 let s = (*layout).value.strides;
-                Layout::strided(shape, elements(s.byte_strides, s.num_byte_strides)?)
+                Layout::destination(shape, elements(s.byte_strides, s.num_byte_strides)?)
             }
             PJRT_Buffer_MemoryLayout_Type_Tiled => {
                 let t = (*layout).value.tiled;

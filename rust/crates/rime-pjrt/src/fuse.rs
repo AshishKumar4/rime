@@ -375,7 +375,7 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node, hal
             | Op::Manual { .. }
             | Op::PartitionId
             | Op::ReplicaId
-            | Op::DynamicDim { .. }
+            | Op::DynamicDim { .. } | Op::Work(_)
             | Op::After
             | Op::Send { .. }
             | Op::Recv { .. }
@@ -1603,7 +1603,7 @@ impl Fuser<'_> {
                     }
                     if !matches!(
                         own.doing,
-                        Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }, .. })
+                        Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. } | Op::Work(_), .. })
                     ) {
                         for &w in &own.writes {
                             frame_defined.insert(self.views.viewed(w).0);
@@ -4205,7 +4205,7 @@ impl Pass<'_, '_> {
     /// Whether `node` is a constant that is there before anything runs.
     fn is_tensor(&self, node: &Node) -> bool {
         let known = |literal: &Literal| literal.splat && stored(self.shape(node.results[0]).element).is_some();
-        matches!(node.op, Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. })
+        matches!(node.op, Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. } | Op::Work(_))
             || matches!(&node.op, Op::Constant(literal) if !known(literal))
     }
 

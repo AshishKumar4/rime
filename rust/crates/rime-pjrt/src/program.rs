@@ -459,6 +459,42 @@ pub struct Literal {
     pub splat: bool,
 }
 
+/// Read-only PJRT execution inputs. Each named option has the same
+/// name as its zero-operand StableHLO custom call. These lower to views
+/// of the same submission's work header or descriptor table.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WorkField {
+    Rows,
+    DecodeSteps,
+    LoopPasses,
+    EarlyExit,
+    BranchSelector,
+    MoeCounts,
+}
+
+impl WorkField {
+    pub(crate) fn parse(name: &str) -> Result<Option<Self>, Error> {
+        Ok(Some(match name.strip_prefix("rime.dynamic_work.") {
+            None => return Ok(None),
+            Some("rows") => Self::Rows,
+            Some("decode_steps") => Self::DecodeSteps,
+            Some("loop_passes") => Self::LoopPasses,
+            Some("early_exit") => Self::EarlyExit,
+            Some("branch_selector") => Self::BranchSelector,
+            Some("moe_counts") => Self::MoeCounts,
+            Some(_) => return Err(Error::invalid(format!("unknown dynamic work field {name}"))),
+        }))
+    }
+
+    pub fn accepts(self, shape: &Shape) -> bool {
+        shape.element == Element::U32 && match self {
+            Self::Rows => matches!(shape.dims.as_slice(), [n, 3] if *n > 0),
+            Self::MoeCounts => shape.dims == [2],
+            _ => shape.dims.is_empty(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum Op {
     Constant(Literal),
@@ -535,6 +571,7 @@ pub enum Op {
     /// Runtime extent (`S32[]`, `0..=bound`) of bounded-dynamic input slot `slot`, patched into
     /// `DynamicWorkHeader`'s `aux_table[slot]` on CUDA and supplied via `Run::dynamic_extents`.
     DynamicDim { slot: usize, bound: u64 },
+    Work(WorkField),
     /// A token after all its operands, which are tokens.
     After,
     /// Sends its first operand to the host on `channel`, after its second, a token; its result is a token after that.
@@ -5062,6 +5099,16 @@ impl Builder {
             };
             CustomConfig::Opaque(bytes)
         };
+        if let Some(field) = WorkField::parse(&target)? {
+            if !ins.is_empty() || !matches!(outs, [out] if field.accepts(out))
+                || has_side_effect || !aliases.is_empty()
+                || !matches!(&config, CustomConfig::Attrs(attrs) if attrs.is_empty())
+                || parsed_res_layouts.iter().any(Option::is_some)
+            {
+                return self.unfit(op, "dynamic work input");
+            }
+            return Ok(Import::Native(Op::Work(field)));
+        }
         let call = Box::new(CustomCall {
             target,
             api_version,

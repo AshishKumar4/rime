@@ -1464,6 +1464,13 @@ pub fn emit_planned_with_launch(
     parallel: Parallelism,
     launch: LoopsLaunch,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_grid(loops, facts, parallel, launch, None)
+}
+
+fn emit_grid(
+    loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism,
+    launch: LoopsLaunch, tile: Option<tiled::TileX>,
+) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check_for(loops, parallel.sums)?;
     if let Some(DynamicWorkGate::Header(binding)) = launch.dynamic_work
         && !binding.is_valid()
@@ -1483,7 +1490,7 @@ pub fn emit_planned_with_launch(
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let written = write::write_with_launch(&loops, &facts, parallel, launch)?;
+    let written = write::write_with_launch(&loops, &facts, parallel, launch, tile)?;
     let threads = threads(written.steps);
     let shared_bytes = written.shared_bytes;
     let buffers = Buffers {

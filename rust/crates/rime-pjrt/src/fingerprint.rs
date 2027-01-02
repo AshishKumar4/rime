@@ -199,6 +199,7 @@ impl Writer<'_> {
                 self.out.write_u64(*slot as u64);
                 self.out.write_u64(*bound);
             }
+            Op::Work(field) => self.out.write_str(&format!("dynamic work {field:?}")),
             Op::After => self.out.write_str("after"),
             Op::Send { channel } | Op::Recv { channel } => {
                 self.out.write_str(if matches!(op, Op::Send { .. }) { "send" } else { "recv" });

@@ -504,12 +504,12 @@ pub struct CertifiedSource {
 
 impl CertifiedSource {
     pub fn from_kernel(kernel: &rime_ptx::codegen::ir::GeneratedKernel, abi: Vec<u8>) -> Result<Self, FfiError> {
-        use rime_ptx::codegen::abi::{decode_formal_abi, verify_ptx_header_matches_abi};
+        use rime_ptx::codegen::abi::decode_formal_abi;
 
         if decode_formal_abi(&abi).map_err(|msg| FfiError::InvalidBundle(msg.into()))? != kernel.formal_abi {
             return Err(FfiError::InvalidBundle("compiler ABI mismatch".into()));
         }
-        verify_ptx_header_matches_abi(&kernel.ptx_text, &kernel.symbol, &kernel.formal_abi)
+        kernel.verify_emission()
             .map_err(|msg| FfiError::InvalidBundle(msg.into()))?;
         Ok(Self {
             target: kernel.module.target_sm,

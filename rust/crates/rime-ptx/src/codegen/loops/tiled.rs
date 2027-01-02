@@ -38,7 +38,7 @@ use crate::codegen::semantics::{self, BF16, F16, F32, Rounding};
 
 use super::{
     BLOCK, Binary, Buffer, Compare, DynamicWorkGate, Fold, Index, Loops, LoopsError, LoopsLaunch,
-    Node, Parallelism, Part, Store, Ty, Unary, emit_planned_with_launch,
+    Node, Parallelism, Part, Store, Ty, Unary,
 };
 
 
@@ -1390,6 +1390,38 @@ fn single_part_fold_loops(
     }
 }
 
+/// Source logical x coordinate of a schedule lowered onto a flat grid.
+#[derive(Clone, Copy)]
+pub(super) struct TileX {
+    pub axis: usize,
+    pub step: u64,
+}
+
+fn emit_schedule(
+    program: &TiledProgram, loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism, launch: LoopsLaunch,
+) -> Result<Option<GeneratedKernel>, EmitError<LoopsError>> {
+    let mut tile = None;
+    if matches!(launch.dynamic_work, Some(DynamicWorkGate::Word | DynamicWorkGate::Header(_))) {
+        let schedule = &program.schedule;
+        if program.grid_remap != GridRemap::Identity || schedule.cluster != [1, 1, 1] {
+            // Remapped/clustered x uses the native schedule's physical prologue.
+            return Ok(None);
+        }
+        let primary = match &schedule.ops[0] {
+            ScheduleOp::Elementwise { inputs, .. } => inputs[0],
+            ScheduleOp::Reduce { src, .. } => *src,
+            _ => return Ok(None),
+        };
+        let mapping = program.tile_maps.iter().find(|map| map.view_id == primary)
+            .and_then(|map| map.mappings.iter().find(|m| m.source == TileIndexSource::Grid(GridAxis::X)));
+        tile = Some(match mapping {
+            Some(m) => TileX { axis: m.axis, step: m.step },
+            None => TileX { axis: 0, step: loops.parts[0].dims.first().copied().unwrap_or(1) },
+        });
+    }
+    super::emit_grid(loops, facts, parallel, launch, tile).map(Some)
+}
+
 /// Vectorized NVIDIA `TiledScheduleLowerer` for Stage 6 tile-loops: certifies every [`TiledProgram`]
 /// through `verify_schedule` + `validate_tiled_program_with_access_plan`, lowers eligible GMEM
 /// elementwise/reduction tile-loops to 16B-vectorized `FoldCache`/block-cooperative PTX via
@@ -1436,7 +1468,7 @@ impl LoopsTiledLowerer {
         else {
             return Ok(None);
         };
-        emit_planned_with_launch(&loops, facts, parallel, launch).map(Some)
+        emit_schedule(active.as_ref(), &loops, facts, parallel, launch)
     }
 
     /// Lowers `program` for `target` with explicit [`TiledLaunch`] dynamic-work gating and PDL
@@ -1471,9 +1503,11 @@ impl LoopsTiledLowerer {
                 logical_prefix: false,
                 uses_pdl: launch.uses_pdl,
             };
-            let generated = emit_planned_with_launch(&loops, facts, parallel, loops_launch)
-                .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
-            return Ok(LoweredSchedule::from_generated(generated, report));
+            if let Some(generated) = emit_schedule(active.as_ref(), &loops, facts, parallel, loops_launch)
+                .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?
+            {
+                return Ok(LoweredSchedule::from_generated(generated, report));
+            }
         }
         lower_tiled_schedule_with(program, target, launch)
     }
@@ -1625,6 +1659,15 @@ mod tests {
                 .collect();
             let o_loops = from_f32_bytes(&run_lowered(&l_loops, vec![to_f32_bytes(&rx), vec![0u8; r_rows as usize * 4]])[1]);
             let o_cute = from_f32_bytes(&run_lowered(&l_cute, vec![to_f32_bytes(&rx), vec![0u8; r_rows as usize * 4]])[1]);
+            let mut header = DynamicWorkHeader::new();
+            header.num_tiles_x = 1;
+            let gated = LoopsTiledLowerer.lower_tiled_with_launch(&tp_red, sm, TiledLaunch {
+                dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: false,
+            }).unwrap();
+            let active = run_lowered(&gated, vec![to_f32_bytes(&rx), vec![0; r_rows as usize * 4],
+                header.to_le_bytes().to_vec()]);
+            assert_eq!(&from_f32_bytes(&active[1])[..32], &o_loops[..32]);
+            assert!(active[1][32 * 4..].iter().all(|&v| v == 0));
             for r in 0..r_rows as usize {
                 assert!(
                     (o_loops[r] - o_cute[r]).abs() < 1e-4,
@@ -1892,13 +1935,18 @@ mod tests {
             scalars: Vec::new(),
         };
         let parallel = Parallelism::of(&facts).expect("parallelism");
-        let gated_word = emit_planned_with_launch(
+        let gated_word = super::super::emit_planned_with_launch(
             &big_loops,
             facts,
             parallel,
             LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: true, ..Default::default() },
         )
         .expect("emit gated Word loops with PDL");
+        gated_word.verify_emission().unwrap();
+        let mut changed = gated_word.clone();
+        changed.formal_abi.zeroed_ret_indices.clear();
+        assert!(changed.verify_emission().is_err());
+        assert!(changed.with_mma_throughput().is_err());
         let roles = crate::codegen::abi::ptx_entry_pdl_roles(&gated_word.ptx_text, &gated_word.symbol);
         assert!(roles.producer && roles.consumer, "loops PDL roles: {roles:?}");
         assert_eq!(gated_word.formal_abi.zeroed_ret_indices, vec![0]);
@@ -1943,6 +1991,35 @@ mod tests {
 
         // `LoopsTiledLowerer::lower_tiled_with_launch` with `DynamicWorkBinding::global_tiles()`
         // (`p_dyn_hdr` ABI) matches `DynamicWorkHeader::num_tiles_x` and gates tail CTAs cleanly.
+        for dims in [vec![32, 1024], vec![3, 24, 32]] {
+            let n = dims.iter().product::<u64>();
+            let axes = (0..dims.len()).map(Index::dim).collect::<Vec<_>>();
+            let at = Index::ravel(&axes, &dims);
+            let mut source = big_loops.clone();
+            source.inputs[0].count = n;
+            source.outputs[0].count = n;
+            source.parts[0].nodes[0] = Node::Load { input: 0, at: at.clone() };
+            source.parts[0].stores[0] = Store::new(0, at, 2);
+            source.parts[0].dims.clone_from(&dims);
+            let tiled = loops_to_tiled_program(&source, &facts).unwrap().unwrap();
+            let binding = DynamicWorkBinding::global_tiles();
+            let generated = LoopsTiledLowerer::emit_planned_tiled_with_launch(
+                &tiled, facts, parallel, LoopsLaunch {
+                    dynamic_work: Some(DynamicWorkGate::Header(binding)), ..Default::default()
+                }
+            ).unwrap().unwrap();
+            let lowered = LoopsTiledLowerer.lower_tiled_with_launch(&tiled, sm,
+                TiledLaunch { dynamic_work: Some(binding), uses_pdl: false }).unwrap();
+            assert_eq!(generated.ptx_text, lowered.ptx_text);
+            let mut hdr = DynamicWorkHeader::new();
+            hdr.num_tiles_x = 1;
+            let result = run_lowered(&lowered, vec![vec![0; n as usize * 4], vec![0; n as usize * 4],
+                hdr.to_le_bytes().to_vec()]);
+            let active = tiled.schedule.views[0].shape[0] * (n / dims[0]);
+            for (i, v) in from_f32_bytes(&result[1]).into_iter().enumerate() {
+                assert_eq!(v, if i < active as usize { 1.0 } else { 0.0 });
+            }
+        }
         let tp_big = loops_to_tiled_program(&big_loops, &facts)
             .expect("lift big loops")
             .expect("eligible 1D TiledProgram");

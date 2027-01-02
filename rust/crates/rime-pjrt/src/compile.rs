@@ -567,7 +567,7 @@ impl Tensor {
     /// Its elements in row-major order, where they are the same in every run of the program's device number `device`.
     pub fn content(&self, device: u32, partitions: u32) -> Result<Option<Vec<u8>>, Error> {
         match &self.constant {
-            None | Some(Constant::DynamicDim(_) | Constant::StageTiles(_) | Constant::LoopPasses(_)) => Ok(None),
+            None | Some(Constant::DynamicDim(_) | Constant::StageTiles(_) | Constant::LoopPasses(_) | Constant::Work(_)) => Ok(None),
             Some(Constant::Literal(elements)) => literal(elements, &self.shape).map(Some),
             Some(Constant::Device) => Ok(Some((device % partitions).to_le_bytes().to_vec())),
             Some(Constant::Replica) => Ok(Some((device / partitions).to_le_bytes().to_vec())),
@@ -2405,7 +2405,7 @@ impl Placer<'_> {
         let Work { reads, writes, doing, folded } = work;
         if matches!(
             &doing,
-            Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }, .. })
+            Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. } | Op::Work(_), .. })
         ) {
             return Ok(());
         }
@@ -3155,6 +3155,7 @@ fn place(
     let external = footprint(&placer.tensors, &placer.memory, 0);
     let tensors = placer.tensors;
     let stage_tiles = placer.stage_tiles;
+    let direct_tiles = placer.direct_tiles;
     let splits = (input_splits, output_splits);
     Ok(Compiled {
         program,
@@ -3171,7 +3172,7 @@ fn place(
         fingerprint,
         sku: target.sku(),
         stage_tiles,
-        direct_tiles: placer.direct_tiles,
+        direct_tiles,
         input_layouts,
         output_layouts,
     })

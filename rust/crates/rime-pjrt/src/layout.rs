@@ -54,6 +54,41 @@ impl Layout {
         })
     }
 
+    /// A source can broadcast a byte range. Every destination must have
+    /// disjoint element intervals. Two indices overlap iff a nonzero
+    /// difference vector gives an absolute offset below the element size.
+    pub fn destination(shape: &Shape, strides: &[i64]) -> Result<Self, Error> {
+        let layout = Self::strided(shape, strides)?;
+        if layout.strides.is_empty() { return Ok(layout); }
+        let overlap = || Error::invalid("overlapping destination byte strides");
+        if layout.bytes(shape) < shape.bytes() { return Err(overlap()); }
+        let mut axes: Vec<_> = strides.iter().zip(&shape.dims)
+            .filter(|&(_, &n)| n > 1)
+            .map(|(&s, &n)| (i128::from(s.unsigned_abs()), i128::from(n - 1)))
+            .collect();
+        axes.sort_unstable();
+        let width = shape.element.bytes() as i128;
+        let mut span = width;
+        let mut separated = true;
+        for &(stride, limit) in &axes {
+            if stride < width { return Err(overlap()); }
+            separated &= stride >= span;
+            span += stride * limit;
+        }
+        // Only interleaved axes need the exact search. Prune an entire
+        // branch when all smaller strides together cannot reach zero.
+        fn aliases(axes: &[(i128, i128)], span: i128, delta: i128, moved: bool) -> bool {
+            let Some((&(s, n), rest)) = axes.split_last() else { return moved };
+            let reach = span - s * n;
+            let start = (delta - reach).div_euclid(s) + 1;
+            let end = (delta + reach - 1).div_euclid(s);
+            (start.max(if moved { -n } else { 0 })..=end.min(n))
+                .any(|i| aliases(rest, reach, delta - s * i, moved || i != 0))
+        }
+        if !separated && aliases(&axes, span, 0, false) { return Err(overlap()); }
+        Ok(layout)
+    }
+
     pub fn tiled(shape: &Shape, order: &[i64], sizes: &[usize], tiles: &[i64]) -> Result<Self, Error> {
         let mut layout = Self::dense(options::validate_minor_to_major(order, shape.dims.len())?);
         if sizes.is_empty() { return Ok(layout); }

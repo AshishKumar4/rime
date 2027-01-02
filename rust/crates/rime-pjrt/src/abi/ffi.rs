@@ -245,7 +245,7 @@ unsafe impl Sync for SendPtr {}
 /// extents and per-stage launch geometry remain owned by the executable.
 #[derive(Default)]
 pub struct Workload {
-    pub rows: Vec<[u32; 3]>,
+    pub rows: Option<Vec<[u32; 3]>>,
     pub decode_steps: Option<u32>,
     pub loop_passes: Option<u32>,
     pub early_exit: Option<u32>,
@@ -255,9 +255,10 @@ pub struct Workload {
 
 impl Workload {
     fn read(attrs: &[(String, FfiAttr)]) -> Result<Option<Self>, Error> {
+        use crate::program::WorkField;
         let mut workload = None;
         for (name, value) in attrs {
-            let Some(field) = name.strip_prefix("rime.dynamic_work.") else { continue };
+            let Some(field) = WorkField::parse(name)? else { continue };
             let work = workload.get_or_insert_with(Self::default);
             let bad = || Error::invalid(format!("invalid {name}"));
             let word = |bytes: [u8; 8]| u32::try_from(i64::from_le_bytes(bytes)).map_err(|_| bad());
@@ -272,18 +273,17 @@ impl Workload {
                 words.iter().copied().map(word).collect::<Result<Vec<_>, _>>()
             };
             match field {
-                "decode_steps" => work.decode_steps = Some(scalar()?),
-                "loop_passes" => work.loop_passes = Some(scalar()?),
-                "early_exit" => work.early_exit = Some(scalar()?),
-                "branch_selector" => work.branch_selector = Some(scalar()?),
-                "moe_counts" => work.moe_counts = Some(list()?.try_into().map_err(|_| bad())?),
-                "rows" => {
+                WorkField::DecodeSteps => work.decode_steps = Some(scalar()?),
+                WorkField::LoopPasses => work.loop_passes = Some(scalar()?),
+                WorkField::EarlyExit => work.early_exit = Some(scalar()?),
+                WorkField::BranchSelector => work.branch_selector = Some(scalar()?),
+                WorkField::MoeCounts => work.moe_counts = Some(list()?.try_into().map_err(|_| bad())?),
+                WorkField::Rows => {
                     let values = list()?;
                     let (rows, tail) = values.as_chunks::<3>();
                     if !tail.is_empty() { return Err(bad()); }
-                    work.rows = rows.to_vec();
+                    work.rows = Some(rows.to_vec());
                 }
-                _ => return Err(bad()),
             }
         }
         Ok(workload)

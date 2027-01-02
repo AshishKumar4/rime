@@ -853,6 +853,7 @@ pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u
 /// ready for `ptxas` assembly and `.nv.info` zero-spill audit.
 #[derive(Debug, Clone)]
 pub struct GeneratedKernel {
+    pub(super) emission: Emission,
     /// `.visible .entry` symbol of the module's one kernel.
     pub symbol: String,
     pub emitter: Emitter,
@@ -873,10 +874,41 @@ pub struct GeneratedKernel {
     pub prefers_mma_throughput: bool,
 }
 
+/// Bound by the emitter after certification. The canonical ABI includes
+/// the PTX digest, hence the entry's PDL instructions as well as contracts
+/// such as initialization and aliasing which cannot be inferred from PTX.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Emission {
+    symbol: String,
+    target: rime_facts::TargetSm,
+    abi: blake3::Hash,
+}
+
+impl Emission {
+    pub(super) fn bind(
+        symbol: &str, target: rime_facts::TargetSm, abi: &crate::codegen::abi::FormalKernelAbi,
+    ) -> Result<Self, String> {
+        let bytes = crate::codegen::abi::encode_formal_abi(abi)?;
+        Ok(Self { symbol: symbol.into(), target, abi: blake3::hash(&bytes) })
+    }
+}
+
 impl GeneratedKernel {
+    /// Check the public material against the compiler's original emission.
+    pub fn verify_emission(&self) -> Result<(), String> {
+        if Emission::bind(&self.symbol, self.module.target_sm, &self.formal_abi)? != self.emission {
+            return Err("kernel no longer matches its certified emission".into());
+        }
+        crate::codegen::abi::verify_ptx_header_matches_abi(&self.ptx_text, &self.symbol, &self.formal_abi)
+    }
+
     /// Enables bare `.pragma "mma_throughput";` on this certified kernel, raising `ptx_version`
     /// to at least `(9, 3)` and atomically re-binding `ptx_text` and `formal_abi.ptx_blake3`.
     pub fn with_mma_throughput(mut self) -> Result<Self, String> {
+        self.verify_emission()?;
+        if self.module.emit_text()? != self.ptx_text {
+            return Err("module no longer emits its certified PTX".into());
+        }
         let target_ver = self.module.ptx_version.max(PTX_MMA_THROUGHPUT_MIN_VERSION);
         self.module.ptx_version = target_ver;
         self.module.mma_throughput = true;
@@ -889,6 +921,7 @@ impl GeneratedKernel {
             &self.formal_abi,
         )?;
         self.ptx_text = ptx_text;
+        self.emission = Emission::bind(&self.symbol, self.module.target_sm, &self.formal_abi)?;
         Ok(self)
     }
 

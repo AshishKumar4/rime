@@ -17,7 +17,7 @@ use rime_pjrt::compile::{Action, Compiled, Constant, StageTilesPlan, Step as Ope
 use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
 use rime_pjrt::kernel::{Kernel, KernelParamBinding, Launch};
-use rime_pjrt::program::{Binary, Shape, Space};
+use rime_pjrt::program::{Binary, Shape, Space, WorkField};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, IntoResult, RawDeviceBuffer, sys};
 use rime_runtime::{
@@ -794,6 +794,7 @@ struct Part {
     stage_tiles: Vec<StageTilesPlan>,
     direct_tiles: Vec<StageTilesPlan>,
     loop_slot: Option<usize>,
+    work_inputs: HashMap<WorkField, usize>,
     /// Pre-allocated scratch for zero-allocation derived-gate `DimExpr` evaluation (`> 64` nodes).
     eval_scratch: Mutex<Vec<i64>>,
     /// Monotonic replay sequence number written into `DynamicWorkHeader::step_seq`.
@@ -1115,18 +1116,20 @@ impl Part {
             .serial_placement()
             .flatten_counted_loops()
             .with_placement(placements.to_vec());
-        let mut decode_rows = 0;
-        for_each(&compiled.steps, &mut |operation| {
-            if let Action::Launch(kernel) = &operation.action
-                && let Some(spec) = rime_xla::schema::schema_for(&kernel.name)
-                && spec.family == rime_xla::schema::CompositeFamily::AttentionDecodeQsa
-                && let Some(&query) = operation.reads.first()
-                && let Some(&rows) = compiled.tensors[query].shape.dims.first()
-            {
-                decode_rows = decode_rows.max(rows);
+        let mut work_inputs = HashMap::new();
+        for tensor in &compiled.tensors {
+            if let Some(Constant::Work(field)) = tensor.constant {
+                if !field.accepts(&tensor.shape) {
+                    return Err(Error::invalid(format!("invalid work field {field:?} shape")));
+                }
+                let size = tensor.shape.count();
+                if work_inputs.insert(field, size).is_some_and(|old| old != size) {
+                    return Err(Error::invalid(format!("inconsistent work field {field:?} shape")));
+                }
             }
-        });
-        if !compiled.program.dynamic_inputs.is_empty() || !compiled.stage_tiles.is_empty() || decode_rows > 0 {
+        }
+        let decode_rows = work_inputs.get(&WorkField::Rows).copied().unwrap_or(0) / 3;
+        if !compiled.program.dynamic_inputs.is_empty() || !compiled.stage_tiles.is_empty() || !work_inputs.is_empty() {
             step.dynamic_work_header_with(DynamicWorkTables {
                 rows: u32::try_from(decode_rows).map_err(|_| Error::invalid("row table exceeds device index range"))?,
                 stages: u32::try_from(compiled.stage_tiles.len()).map_err(|_| Error::invalid("too many stage words"))?,
@@ -1153,7 +1156,23 @@ impl Part {
             }
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
-            if let Some(Constant::LoopPasses(slot)) = &compiled.tensors[tensor].constant {
+            if let Some(Constant::Work(field)) = compiled.tensors[tensor].constant {
+                let header = step.dynamic_work_header().map_err(failed)?;
+                *value = Some(match field {
+                    WorkField::Rows => step.dynamic_work_rows_view(),
+                    WorkField::MoeCounts => step.dynamic_work_words(header, dynamic_work::OFF_MOE_ACTIVE_TOKENS.into(), 2),
+                    word => {
+                        let offset = match word {
+                            WorkField::BranchSelector => dynamic_work::OFF_BRANCH_SELECTOR,
+                            WorkField::LoopPasses => dynamic_work::OFF_LOOP_PASSES,
+                            WorkField::EarlyExit => dynamic_work::OFF_EARLY_EXIT_MASK,
+                            WorkField::DecodeSteps => dynamic_work::OFF_DECODE_STEPS,
+                            WorkField::Rows | WorkField::MoeCounts => unreachable!(),
+                        };
+                        step.dynamic_work_field(header, offset.into())
+                    }
+                }.map_err(failed)?);
+            } else if let Some(Constant::LoopPasses(slot)) = &compiled.tensors[tensor].constant {
                 loop_slot = Some(*slot);
                 let header = step.dynamic_work_header().map_err(failed)?;
                 *value = Some(step.dynamic_work_field(header, dynamic_work::OFF_LOOP_PASSES.into()).map_err(failed)?);
@@ -1234,6 +1253,7 @@ impl Part {
             stage_tiles: compiled.stage_tiles.clone(),
             direct_tiles: compiled.direct_tiles.clone(),
             loop_slot,
+            work_inputs,
             eval_scratch: Mutex::new(vec![0i64; max_nodes]),
             step_seq: AtomicU64::new(0),
             watch: None,
@@ -1825,7 +1845,32 @@ fn launch(
 
 impl Part {
     /// What its graph is to run on, which is then ready for it.
-    fn arguments<'r>(&self, Run { inputs, outputs, after, .. }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn arguments<'r>(&self, run: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+        let Run { inputs, outputs, after, .. } = run;
+        if let Some(work) = run.context.as_ref().and_then(|ctx| ctx.workload.as_ref()) {
+            for (field, supplied) in [
+                (WorkField::Rows, work.rows.is_some()),
+                (WorkField::MoeCounts, work.moe_counts.is_some()),
+                (WorkField::DecodeSteps, work.decode_steps.is_some()),
+                (WorkField::BranchSelector, work.branch_selector.is_some()),
+                (WorkField::LoopPasses, work.loop_passes.is_some() && self.loop_slot.is_none()),
+                (WorkField::EarlyExit, work.early_exit.is_some() && self.loop_slot.is_none()),
+            ] {
+                if supplied && !self.work_inputs.contains_key(&field) {
+                    return Err(Error::invalid(format!("no {field:?} consumer in executable")));
+                }
+            }
+            if let Some(rows) = &work.rows
+                && rows.len() > self.work_inputs[&WorkField::Rows] / 3
+            {
+                return Err(Error::invalid("KV rows exceed the compiled row bound"));
+            }
+            if let Some(slot) = self.loop_slot
+                && work.loop_passes.is_some_and(|count| count > run.dynamic_extents[slot])
+            {
+                return Err(Error::invalid("loop passes exceed the logical extent"));
+            }
+        }
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
@@ -1865,17 +1910,6 @@ impl Part {
             let error = |why| through.as_ref().and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why));
             let has_dynamic = graph.dynamic_work_header().is_some();
             let work = run.context.as_ref().and_then(|ctx| ctx.workload.as_ref());
-            if let Some(work) = work {
-                let header = graph.dynamic_work_header().ok_or_else(|| Error::invalid("no dynamic work in executable"))?;
-                if work.rows.len() > header.row_kv_capacity as usize {
-                    return Err(Error::invalid("KV rows exceed the compiled query bound"));
-                }
-                if let Some(slot) = self.loop_slot
-                    && work.loop_passes.is_some_and(|count| count > run.dynamic_extents[slot])
-                {
-                    return Err(Error::invalid("loop passes exceed the logical extent"));
-                }
-            }
             let fill_patch = |patch: &mut DynamicWorkPatch<'_>| {
                 patch.header.step_seq = self.step_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 patch.header.active_rows = run.dynamic_extents.first().copied().unwrap_or(0);
@@ -1891,7 +1925,7 @@ impl Part {
                 header.branch_selector = work.and_then(|w| w.branch_selector).unwrap_or(0);
                 [header.moe_active_tokens, header.moe_active_experts] =
                     work.and_then(|w| w.moe_counts).unwrap_or([0, 0]);
-                let rows = work.map_or(&[][..], |w| w.rows.as_slice());
+                let rows = work.and_then(|w| w.rows.as_deref()).unwrap_or_default();
                 header.kv_active_slots = rows.len() as u32;
                 if !rows.is_empty() || work.is_some_and(|w| w.decode_steps.is_some()) {
                     header.flags |= dynamic_work::DYN_FLAG_DECODE_MODE;
@@ -1899,6 +1933,7 @@ impl Part {
                 if work.is_some_and(|w| w.early_exit.is_some()) {
                     header.flags |= dynamic_work::DYN_FLAG_EARLY_EXIT_ENABLED;
                 }
+                patch.rows[rows.len()..].fill(RowKv::default());
                 for (dst, &[reads, start, page_offset]) in patch.rows.iter_mut().zip(rows) {
                     *dst = RowKv { reads, start, page_offset };
                 }
@@ -2272,7 +2307,7 @@ mod tests {
                 let part = Part {
                     device, has_host_work: preview || fail, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
-                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None,
+                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None, work_inputs: HashMap::new(),
                     eval_scratch: Mutex::default(), step_seq: AtomicU64::new(0),
                 };
                 Ok((part, total))
@@ -2390,7 +2425,7 @@ mod tests {
                 joined: vec![world],
                 given: Vec::new(),
                 code_bytes: 0,
-                stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None,
+                stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None, work_inputs: HashMap::new(),
                 eval_scratch: Mutex::default(),
                 step_seq: AtomicU64::new(0),
             };
@@ -4262,6 +4297,64 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "uses the stand-in driver"]
+    fn live_work_fields_are_replayed_as_tensor_inputs() {
+        use rime_pjrt::ffi::ExecutionContext;
+        use rime_pjrt::program::{FfiAttr, Program};
+        let cuda = Arc::new(Cuda::open().unwrap());
+        let fields = [
+            ("rows", "2x3x", 6), ("decode_steps", "", 1), ("loop_passes", "", 1),
+            ("early_exit", "", 1), ("moe_counts", "2x", 2), ("branch_selector", "", 1),
+        ];
+        let types = fields.map(|(_, dims, _)| format!("tensor<{dims}ui32>")).join(", ");
+        let calls = fields.map(|(field, dims, _)| format!(
+            r#"%{field} = "stablehlo.custom_call"() <{{api_version = 4 : i32, call_target_name = "rime.dynamic_work.{field}", backend_config = {{}}}}> : () -> tensor<{dims}ui32>"#
+        )).join("\n");
+        let names = fields.map(|(field, _, _)| format!("%{field}")).join(", ");
+        let mlir = format!(r#""builtin.module"() ({{
+            "func.func"() <{{function_type = () -> ({types}), sym_name = "main"}}> ({{
+                {calls}
+                "func.return"({names}) : ({types}) -> ()
+            }}) : () -> ()
+        }}) : () -> ()"#);
+        let compiled = rime_pjrt::compile::compile(
+            Program::read(mlir.as_bytes()).unwrap(), &Default::default(), cuda.target(),
+        ).unwrap();
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true).unwrap();
+        let parts = rime_pjrt::exchange::Room::run(vec![Arc::clone(&cuda.devices[0])], |peer, device| {
+            Part::load(&compiled, device, &peer, None, 1, &ffi)
+        }).unwrap();
+        let prog = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
+        let outputs = fields.map(|(_, _, count)| cuda.allocate(0, Space::Device, 4 * count).unwrap());
+        for (round, n) in [6, 3, 0].into_iter().enumerate() {
+            let mut expected = Vec::new();
+            let mut options = Vec::new();
+            for (i, (field, _, capacity)) in fields.iter().enumerate() {
+                let count = if *field == "rows" { n } else { *capacity };
+                let words: Vec<_> = (0..count).map(|j| (100 * round + 10 * i + j + 1) as i64).collect();
+                let bytes = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let attr = if count == 1 { FfiAttr::Scalar { element: Element::S64, bytes } }
+                    else { FfiAttr::Array { element: Element::S64, count, bytes } };
+                options.push((format!("rime.dynamic_work.{field}"), attr));
+                let mut values: Vec<_> = words.into_iter().flat_map(|v| (v as u32).to_le_bytes()).collect();
+                values.resize(4 * capacity, 0);
+                expected.push(values);
+            }
+            let run = Run {
+                inputs: vec![], outputs: outputs.to_vec(), after: vec![], transfers: None,
+                context: Some(ExecutionContext::from_custom_options(options).unwrap()),
+                run_id: round as i64, dynamic_extents: vec![],
+            };
+            for event in prog.run(vec![run], Invocation::default()).unwrap() { event.wait().unwrap(); }
+            for (output, want) in outputs.iter().zip(expected) {
+                let mut got = vec![0; want.len()];
+                output.read(0, &mut got).unwrap();
+                assert_eq!(got, want);
+            }
+        }
+    }
+
     /// Compiles a bounded-dynamic StableHLO module ONCE on the stand-in CUDA driver and verifies:
     /// 1. Deduplicated `StageTilesPlan` + PDL roles on `sm_90+` gated `Loops` kernels.
     /// 2. Live `DynamicWorkHeader` + `stage_tiles` + `aux` snapshots update across nonzero replays
@@ -4413,6 +4506,15 @@ mod tests {
                 run_id: (step_idx + 1) as i64,
                 dynamic_extents: vec![actual],
             };
+            let mut run = run;
+            for field in ["loop_passes", "early_exit", "decode_steps", "branch_selector"] {
+                run.context = Some(rime_pjrt::ffi::ExecutionContext::from_custom_options(vec![(
+                    format!("rime.dynamic_work.{field}"),
+                    rime_pjrt::program::FfiAttr::Scalar { element: Element::S64, bytes: 1i64.to_le_bytes().to_vec() },
+                )]).unwrap());
+                assert!(part.arguments(&run).is_err());
+            }
+            run.context = None;
             let events = prog.run(vec![run], Invocation::default()).expect("replay fixed-address dynamic graph");
             for ev in events {
                 ev.wait().expect("wait replay");

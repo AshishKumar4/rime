@@ -793,7 +793,8 @@ impl Client {
         let serial::Made { code: made_code, options: made_options, devices: made_devices } = made;
         let given = options.map_or_else(|| made_options.clone(), <[u8]>::to_vec);
         let (mut asked, mut own) = (Options::read(&given)?, Options::read(&made_options)?);
-        let requested = if asked.devices.is_empty() { made_devices } else { std::mem::take(&mut asked.devices) };
+        let overridden = std::mem::take(&mut asked.devices);
+        let requested = if options.is_some() && !overridden.is_empty() { overridden } else { made_devices };
         let devices = self.backend.target().topology.bind(self.devices(), &requested, origin)?;
         let devices = self.devices_for(asked.devices_count()?, &devices)?;
         let selected = self.backend.compilation_target(&devices)?;
@@ -811,7 +812,7 @@ impl Client {
             return self.load(Arc::new(recompiled), (made_code, given), devices);
         }
         fit(&compiled.program, &asked)?;
-        if self.cluster.is_some() || !origin.is_empty() || options.is_some() {
+        {
             // The binary may have come from another device order, or
             // even a topology with other links that it never used.
             let options = Options { devices: devices.clone(), ..asked };
@@ -3296,8 +3297,14 @@ mod tests {
     #[test]
     fn exported_programs_compute_what_they_say() {
         let client = client();
-        let binary = compiled(&client, "add_one").serialize().unwrap();
+        let code = crate::fixtures::read("add_one.1.27.3.mixed.mlirbc");
+        let assignment = [0x1a, 6, 0x4a, 4, 0x1a, 2, 8, 0];
+        let binary = client.compile(&code, &assignment).unwrap().serialize().unwrap();
         let rebound = client.deserialize_at(&binary, None, &[1]).unwrap();
+        let restored = client.deserialize(&rebound.serialize().unwrap(), None).unwrap();
+        assert_eq!(restored.devices(), &[1]);
+        assert_eq!(restored.compiled.fingerprint, rebound.compiled.fingerprint);
+        assert_eq!(client.load_executable(&restored, Some(&assignment)).unwrap().devices(), &[0]);
         let x = client.buffer(1, Space::Device, Shape { element: Element::F32, dims: vec![3] },
             &[1.0f32, 2.5, -1.0].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
         assert_eq!(numbers(&run(&rebound, &[&x], &[]).unwrap()[0]), [2.0, 3.5, 0.0]);
@@ -3858,6 +3865,24 @@ mod tests {
         assert_eq!(*lock(&seen_outcome), Some(Ok(())));
         assert!(seen_nested_send.load(Ordering::Acquire));
         assert_eq!(numbers(&buf_c), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn destination_layouts_preserve_every_element_byte() {
+        let shape = Shape { element: Element::F32, dims: vec![3, 2] };
+        for u in -16i64..=16 {
+            for v in -16i64..=16 {
+                let mut bytes = std::collections::HashSet::new();
+                let disjoint = (0..3).all(|i| (0..2).all(|j| {
+                    (0..4).all(|byte| bytes.insert(i * u + j * v + byte))
+                }));
+                assert_eq!(Layout::destination(&shape, &[u, v]).is_ok(), disjoint);
+            }
+        }
+        let broadcast = Layout::strided(&shape, &[0, 0]).unwrap();
+        let mut dst = vec![0; shape.bytes()];
+        broadcast.convert(&Layout::default(), &shape, &1f32.to_le_bytes(), &mut dst);
+        assert_eq!(dst, 1f32.to_le_bytes().repeat(6));
     }
 
     #[test]

@@ -561,6 +561,7 @@ variants!(Constant {
     3 => DynamicDim(slot),
     4 => StageTiles(stage),
     5 => LoopPasses(slot),
+    6 => Work(field),
 });
 fields!(Step { action, reads, writes, definitions, assembling, recomputed });
 fields!(Stack { tensor, complete, suffix });
@@ -806,6 +807,10 @@ variants!(Op {
     45 => PropagationBarrier { forward, backward },
     46 => DynamicDim { slot, bound },
     47 => Region(region),
+    48 => Work(field),
+});
+variants!(crate::program::WorkField {
+    0 => Rows, 1 => DecodeSteps, 2 => LoopPasses, 3 => EarlyExit, 4 => BranchSelector, 5 => MoeCounts,
 });
 fields!(CustomCall {
     target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases,
