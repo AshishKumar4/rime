@@ -1,5 +1,7 @@
 //! Typed launch parameters, view placement, and schedule construction.
 
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
+use crate::codegen::ir::PtxType as PtxTy;
 use std::collections::BTreeMap;
 
 use rime_cute::CopyAtom;
@@ -247,8 +249,8 @@ impl KernelAbiBuilder {
 }
 
 pub(crate) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
-    body.push(format!("ld.param.u64 {reg}, [{param}];"));
-    body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
+    body.emit(Line::scalar(Alu::CvtaGlobalU64, reg, [reg(reg)]));
 }
 
 pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
@@ -259,7 +261,7 @@ pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str
 
 pub(crate) fn emit_load_tma_map(body: &mut Vec<String>, reg: &str, param: &str) {
     body.push(format!("mov.u64 {reg}, {param};"));
-    body.push(format!("cvta.param.u64 {reg}, {reg};"));
+    body.emit(Line::scalar(Alu::CvtaParamU64, reg, [reg(reg)]));
 }
 
 pub(crate) fn emit_load_tma_or_ptr(
@@ -277,7 +279,7 @@ pub(crate) fn emit_load_tma_or_ptr(
 
 pub(crate) fn emit_load_u32_params(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
     for &(reg, param) in pairs {
-        body.push(format!("ld.param.u32 {reg}, [{param}];"));
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
     }
 }
 
@@ -288,7 +290,7 @@ pub(crate) fn emit_kbytes_from_k(
     dst: &str,
 ) {
     if dtype.is_block_scaled_fp4() {
-        body.push(format!("shr.u32 {dst}, {k_reg}, 1;"));
+        body.emit(Line::scalar(Alu::ShrU32, dst, [reg(k_reg), imm(1)]));
     } else {
         let shift = match dtype {
             MmaDType::Tf32 => 2u32,
@@ -298,7 +300,7 @@ pub(crate) fn emit_kbytes_from_k(
         if shift > 0 {
             body.push(format!("shl.b32 {dst}, {k_reg}, {shift};"));
         } else {
-            body.push(format!("mov.u32 {dst}, {k_reg};"));
+            body.emit(Line::scalar(Alu::MovU32, dst, [reg(k_reg)]));
         }
     }
 }
@@ -309,10 +311,10 @@ pub(crate) fn emit_stage_advance_parity(
     stage_reg: &str,
     par_reg: &str,
 ) {
-    body.push(format!("add.u32 {stage_reg}, {stage_reg}, 1;"));
-    body.push(format!("setp.eq.u32 %p_wrap, {stage_reg}, {stages};"));
-    body.push(format!("@%p_wrap mov.u32 {stage_reg}, 0;"));
-    body.push(format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"));
+    body.emit(Line::scalar(Alu::AddU32, stage_reg, [reg(stage_reg), imm(1)]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_wrap", [reg(stage_reg), imm(stages as u64)]));
+    body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::MovU32, dst: stage_reg.into(), srcs: vec![imm(0)] }));
+    body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::XorB32, dst: par_reg.into(), srcs: vec![reg(par_reg), imm(1)] }));
 }
 
 pub(crate) fn emit_mbar_spin_wait(
@@ -322,11 +324,11 @@ pub(crate) fn emit_mbar_spin_wait(
     scope: &str,
     label: &str,
 ) {
-    body.push(format!("{label}:"));
+    body.emit(Line::Label(label.to_string()));
     body.push(format!(
         "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_wait, [{bar_reg}], {parity_reg};"
     ));
-    body.push(format!("@!%p_wait bra {label};"));
+    body.emit(Line::guarded("%p_wait", true, Typed::Bra { target: label.to_string() }));
 }
 
 /// Emits the standard PDL launch-dependents epilogue tail (with optional barrier instruction) before `ret;`.
@@ -335,9 +337,9 @@ pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, sync
         if let Some(bar) = sync {
             body.push(bar.into());
         }
-        body.push("griddepcontrol.launch_dependents;".into());
+        body.emit(Line::instruction(Typed::LaunchDependents));
     }
-    body.push("ret;".into());
+    body.emit(Line::instruction(Typed::Ret));
 }
 
 pub(crate) fn emit_mbar_wait(
@@ -455,12 +457,12 @@ pub(crate) fn emit_two_row_stmatrix(
         let box_off = (byte_col / atom) * rows * atom;
         let in_atom = byte_col % atom;
         if in_atom == 0 {
-            body.push("mov.u32 %r_p_off, %r_fs_atom;".into());
+            body.emit(Line::scalar(Alu::MovU32, "%r_p_off", [reg("%r_fs_atom")]));
         } else {
             body.push(format!("add.u32 %r_p_off, %r_fs_atom, {in_atom};"));
         }
         emit_tma_swizzle(body, "%r_p_off", "%r_swz", swizzle);
-        body.push("add.u32 %r_p_off, %r_fs_col, %r_p_off;".into());
+        body.emit(Line::scalar(Alu::AddU32, "%r_p_off", [reg("%r_fs_col"), reg("%r_p_off")]));
         if box_off != 0 {
             body.push(format!("add.u32 %r_p_off, %r_p_off, {box_off};"));
         }
@@ -493,7 +495,7 @@ pub(crate) fn emit_panel_slice(
         let at = 4 * (col0 + 8 * g);
         let (boxed, in_line) = (at / span * block_q * span, at % span);
         if in_line == 0 {
-            body.push("add.u32 %r_dq_at, %r_dq_y, %r_dq_l0;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_dq_at", [reg("%r_dq_y"), reg("%r_dq_l0")]));
         } else {
             body.extend([
                 format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
@@ -507,7 +509,7 @@ pub(crate) fn emit_panel_slice(
                 format!("{bank}{}", 4 * (reg_g0 + g) + row + 1),
             );
             if accumulate {
-                body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {off}];"));
+                body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_dq_add0".into(), "%f_dq_add1".into()], addr: ins::Addr { base: reg("%r_dq_at"), offset: off as i64 } }));
                 if f16_ds {
                     body.extend([
                         format!("fma.rn.f32 %f_dq_add0, {even}, %f_ds_scale, %f_dq_add0;"),
@@ -519,7 +521,7 @@ pub(crate) fn emit_panel_slice(
                         format!("add.f32 %f_dq_add1, {odd}, %f_dq_add1;"),
                     ]);
                 }
-                body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"));
+                body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![reg("%f_dq_add0"), reg("%f_dq_add1")], addr: ins::Addr { base: reg("%r_dq_at"), offset: off as i64 } }));
             } else if f16_ds {
                 body.extend([
                     format!("mul.f32 %f_dq_add0, {even}, %f_ds_scale;"),

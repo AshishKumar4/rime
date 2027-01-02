@@ -5,6 +5,7 @@
 //! families so barrier scopes, cluster peer arrivals, proxy fences, and `tcgen05` TMEM barriers
 //! are never formatted ad hoc in multiple modules.
 
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed};
 pub use rime_schedule::ir::{MemorySpace, Scope};
 use crate::codegen::inst::{
     Addr, EmitPtx, Imm, Operand, PtxInst as Inst, PtxStmt as Stmt, ScalarOp as S,
@@ -208,11 +209,11 @@ pub fn emit_mbar_try_wait_spin(
     scope: Scope,
 ) -> Result<(), String> {
     let (scope_mod, _) = mbarrier_scope_qualifiers(scope)?;
-    body.push(format!("{label}:"));
+    body.emit(Line::Label(label.to_string()));
     body.push(format!(
         "mbarrier.try_wait.parity.acquire.{scope_mod}.shared::cta.b64 {wait_pred}, [{bar_reg}], {parity_expr};"
     ));
-    body.push(format!("@!{wait_pred} bra {label};"));
+    body.emit(Line::guarded(wait_pred, true, Typed::Bra { target: label.to_string() }));
     Ok(())
 }
 

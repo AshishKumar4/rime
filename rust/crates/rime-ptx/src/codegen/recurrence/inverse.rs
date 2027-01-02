@@ -1,5 +1,6 @@
 //! Block forward substitution shared by the standalone triangular solve and the fused WY kernel.
 
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
 use super::chunk_bwd::THREADS;
 use crate::codegen::ir::{PtxRegDecl, PtxType};
 
@@ -38,14 +39,14 @@ pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar:
     // The diagonal blocks: thread `tid < c` the column `tid` of its block (`%r_inv_first` the block's first row, `%r_inv_k` the
     // column within it).
     body.push(format!("setp.lt.u32 %p_inv_live, {tid}, {c};"));
-    body.push("@!%p_inv_live bra L_INV_DIAG_W;".into());
+    body.emit(Line::guarded("%p_inv_live", true, Typed::Bra { target: "L_INV_DIAG_W".into() }));
     body.push(format!("and.b32 %r_inv_first, {tid}, 0x{:X};", !(b - 1)));
     body.push(format!("and.b32 %r_inv_k, {tid}, {};", b - 1));
-    body.push(format!("mul.lo.u32 %r_inv_idx, %r_inv_first, {};", (c + 1) * 4));
-    body.push(format!("add.u32 %r_inv_ptr, {a_addr}, %r_inv_idx;"));
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_inv_idx", [reg("%r_inv_first"), imm(((c + 1) * 4) as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_inv_ptr", [reg(a_addr), reg("%r_inv_idx")]));
     for (k, value) in held.iter().enumerate() {
         body.push(format!("setp.eq.u32 %p_inv_test, %r_inv_k, {k};"));
-        body.push(format!("selp.f32 {value}, 0f3F800000, 0f00000000, %p_inv_test;"));
+        body.emit(Line::scalar(Alu::SelpF32, &value, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), ins::Operand::Imm(ins::Imm::F32(0x00000000)), reg("%p_inv_test")]));
     }
     for r in 1..b {
         let mut k = 0u32;
@@ -73,21 +74,21 @@ pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar:
             });
             k += 1;
         }
-        body.push("neg.f32 %f_inv_sum, %f_inv_sum;".into());
+        body.emit(Line::scalar(Alu::NegF32, "%f_inv_sum", [reg("%f_inv_sum")]));
         body.push(format!("setp.lt.u32 %p_inv_test, %r_inv_k, {r};"));
         body.push(format!("selp.f32 {0}, %f_inv_sum, {0}, %p_inv_test;", held[r as usize]));
     }
-    body.push("L_INV_DIAG_W:".into());
+    body.emit(Line::Label("L_INV_DIAG_W".into()));
     // Written once every thread of the block has read the rows it replaces.
     body.push(bar.into());
-    body.push("@!%p_inv_live bra L_INV_DIAG_S;".into());
+    body.emit(Line::guarded("%p_inv_live", true, Typed::Bra { target: "L_INV_DIAG_S".into() }));
     body.push(format!("mad.lo.u32 %r_inv_idx, %r_inv_first, {c}, {tid};"));
-    body.push("shl.b32 %r_inv_off, %r_inv_idx, 2;".into());
-    body.push(format!("add.u32 %r_inv_col, {a_addr}, %r_inv_off;"));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_inv_off", [reg("%r_inv_idx"), imm(2)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_inv_col", [reg(a_addr), reg("%r_inv_off")]));
     for (r, value) in held.iter().enumerate() {
         body.push(format!("st.shared.f32 [%r_inv_col + {}], {value};", r as u32 * row));
     }
-    body.push("L_INV_DIAG_S:".into());
+    body.emit(Line::Label("L_INV_DIAG_S".into()));
     body.push(bar.into());
     let mut side = b;
     while side < c {
@@ -127,16 +128,16 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
         body.push(format!("add.u32 %r_inv_left, %r_inv_ptr, {left};"));
         body.push(format!("add.u32 %r_inv_right, %r_inv_col, {right};"));
         for r in 0..rows {
-            body.push(format!("mov.f32 %f_tcol{r}, 0f00000000;"));
+            body.emit(Line::scalar(Alu::MovF32, &format!("%f_tcol{r}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
-        body.push("mov.u32 %r_inv_k, 0;".into());
+        body.emit(Line::scalar(Alu::MovU32, "%r_inv_k", [imm(0)]));
         if negate {
             // `R` is lower triangular: strip `s` only reads `k < (s + 1) * rows` (multiple of 4;
             // divergence-free at `side == 32`, and halves warp 0's iterations at `side == 16`).
-            body.push("add.u32 %r_inv_first, %r_inv_idx, 1;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_inv_first", [reg("%r_inv_idx"), imm(1)]));
             body.push(format!("mul.lo.u32 %r_inv_first, %r_inv_first, {rows};"));
         }
-        body.push(format!("{label}:"));
+        body.emit(Line::Label(label.to_string()));
         // Four adjacent reduction terms from each row share one aligned
         // load. The upper triangle of each diagonal inverse is zero.
         for k in 0..4 {
@@ -148,7 +149,7 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
                 r * pitch
             ));
             for k in 0..4 {
-                body.push(format!("fma.rn.f32 %f_tcol{r}, %f_inv_l{k}, %f_inv_r{k}, %f_tcol{r};"));
+                body.emit(Line::scalar(Alu::FmaF32, &format!("%f_tcol{r}"), [reg(&format!("%f_inv_l{k}")), reg(&format!("%f_inv_r{k}")), reg(&format!("%f_tcol{r}"))]));
             }
         }
         let k_limit = if negate { "%r_inv_first".to_owned() } else { side.to_string() };
@@ -162,7 +163,7 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
         ]);
         for r in 0..rows {
             if negate {
-                body.push(format!("neg.f32 %f_tcol{r}, %f_tcol{r};"));
+                body.emit(Line::scalar(Alu::NegF32, &format!("%f_tcol{r}"), [reg(&format!("%f_tcol{r}"))]));
             }
             body.push(format!("st.shared.f32 [%r_inv_dst + {}], %f_tcol{r};", r * pitch));
         }

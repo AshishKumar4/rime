@@ -2,6 +2,7 @@
 //! (`StepGates`), the gate law of their pre-activations (`GateLaw`), and its emission, one owner
 //! for every launch that forms them in its registers (the staged decode step, the chunked forms).
 
+use crate::codegen::inst::{PtxStmt as Line, ScalarOp as Alu, self as ins, register as reg, EmitPtx as _};
 use crate::codegen::reduction::ReductionIoDType;
 
 /// Where a step's decay and write gate come from.
@@ -158,8 +159,8 @@ pub(crate) const LN_2_BITS: u32 = 0x3f31_7218;
 pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
     body.push(format!("mul.f32 %f_gl, {value}, 0f{:08x};", (-std::f32::consts::LOG2_E).to_bits()));
     body.push(format!("{ex2} %f_gl, %f_gl;"));
-    body.push("add.f32 %f_gl, %f_gl, 0f3f800000;".into());
-    body.push(format!("rcp.approx.f32 {value}, %f_gl;"));
+    body.emit(Line::scalar(Alu::AddF32, "%f_gl", [reg("%f_gl"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
+    body.emit(Line::scalar(Alu::RcpF32, value, [reg("%f_gl")]));
 }
 
 /// `dst = softplus(src)`, `max(src, 0) + log1p(exp(-|src|))`, delegating to the shared
@@ -197,8 +198,8 @@ pub(crate) fn emit_log2_decay(body: &mut Vec<String>, law: GateLaw, pre: &str, e
             if let Some(upper) = law.upper_bits {
                 body.push(format!("min.f32 %f_step, %f_step, 0f{upper:08x};"));
             }
-            body.push("mul.f32 %f_gl, %f_rate, %f_step;".into());
-            body.push("neg.f32 %f_gl, %f_gl;".into());
+            body.emit(Line::scalar(Alu::MulF32, "%f_gl", [reg("%f_rate"), reg("%f_step")]));
+            body.emit(Line::scalar(Alu::NegF32, "%f_gl", [reg("%f_gl")]));
         }
     }
     body.push(format!("mul.f32 %f_gl, %f_gl, 0f{LOG2_E_BITS:08x};"));

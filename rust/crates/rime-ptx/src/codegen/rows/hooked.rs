@@ -31,6 +31,7 @@ pub(crate) const fn persistent_reduce_scratch(
     }
 }
 
+use crate::codegen::inst::{PtxStmt as Line, ScalarOp as Alu, register as reg, EmitPtx as _};
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
@@ -383,11 +384,11 @@ pub(crate) fn emit_pack_hook_out_elem(
 ) {
     match dt {
         ReductionIoDType::F32 => {
-            body.push(format!("mov.b32 %r_ho{slot_idx}_{e}, {hreg};"));
+            body.emit(Line::scalar(Alu::MovB32, &format!("%r_ho{slot_idx}_{e}"), [reg(hreg)]));
         }
         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
             if e.is_multiple_of(2) {
-                body.push(format!("mov.f32 %f_ho_ev{slot_idx}, {hreg};"));
+                body.emit(Line::scalar(Alu::MovF32, &format!("%f_ho_ev{slot_idx}"), [reg(hreg)]));
             } else {
                 let pack = if matches!(dt, ReductionIoDType::Bf16) {
                     "cvt.rn.bf16x2.f32"
@@ -586,15 +587,15 @@ pub(crate) fn emit_store_parted_output(
     let base = format!("{OUTPUT_REG}{out_idx}");
     body.push(format!("mov.u32 %hkr0, {cols};"));
     body.push(format!("cvt.u64.u32 %hkd0, {row};"));
-    body.push("cvt.u64.u32 %hkd1, %hkr0;".into());
+    body.emit(Line::scalar(Alu::CvtU64U32, "%hkd1", [reg("%hkr0")]));
     body.push(format!("mul.lo.u64 %hkd2, %hkd1, {streams};"));
-    body.push("mul.lo.u64 %hkd0, %hkd0, %hkd2;".into());
+    body.emit(Line::scalar(Alu::MulLoU64, "%hkd0", [reg("%hkd0"), reg("%hkd2")]));
     if part_idx > 0 {
         body.push(format!("mul.lo.u64 %hkd3, %hkd1, {part_idx};"));
-        body.push("add.u64 %hkd0, %hkd0, %hkd3;".into());
+        body.emit(Line::scalar(Alu::AddU64, "%hkd0", [reg("%hkd0"), reg("%hkd3")]));
     }
     body.push(format!("cvt.u64.u32 %hkd3, {col};"));
-    body.push("add.u64 %hkd0, %hkd0, %hkd3;".into());
+    body.emit(Line::scalar(Alu::AddU64, "%hkd0", [reg("%hkd0"), reg("%hkd3")]));
     body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
     body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
     emit_store(body, value, dtype, "%hkd0");
@@ -648,7 +649,7 @@ fn emit_store_rowsum_at(
     }
     if let Some(lane) = lane_reg {
         body.push(format!("cvt.u64.u32 %hkd1, {lane};"));
-        body.push("add.u64 %hkd0, %hkd0, %hkd1;".into());
+        body.emit(Line::scalar(Alu::AddU64, "%hkd0", [reg("%hkd0"), reg("%hkd1")]));
     }
     body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
     body.push(format!("add.u64 %hkd0, %hkd0, {base};"));

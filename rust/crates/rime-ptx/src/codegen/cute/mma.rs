@@ -7,6 +7,7 @@
 //!   (unscaled & SM120 block-scaled `mxf8f6f4`/`mxf4`/`mxf4nvf4`), warp-tile iteration, and
 //!   fragment/ldmatrix coordinate derivation.
 
+use crate::codegen::inst::{PtxStmt as Line, ScalarOp as Alu, register as reg, immediate as imm};
 pub use rime_cute::{DerivedTile, MmaAtom, MmaAtomKind, MmaOperandType, TiledMma};
 
 pub use crate::codegen::inst::{Tcgen05Collector, Tcgen05Kind};
@@ -347,11 +348,11 @@ pub fn emit_mma_sync_coords(
 ) {
     let wm_reg = if let Some((wm, wn)) = dst.warp_mn {
         if warps_n <= 1 {
-            body.push(format!("mov.u32 {wm}, {warp_reg};"));
-            body.push(format!("mov.u32 {wn}, 0;"));
+            body.emit(Line::scalar(Alu::MovU32, &wm, [reg(warp_reg)]));
+            body.emit(Line::scalar(Alu::MovU32, &wn, [imm(0)]));
         } else if warps_n.is_power_of_two() {
-            body.push(format!("shr.u32 {wm}, {warp_reg}, {};", warps_n.trailing_zeros()));
-            body.push(format!("and.b32 {wn}, {warp_reg}, {};", warps_n - 1));
+            body.emit(Line::scalar(Alu::ShrU32, &wm, [reg(warp_reg), imm(warps_n.trailing_zeros() as u64)]));
+            body.emit(Line::scalar(Alu::AndB32, &wn, [reg(warp_reg), imm((warps_n - 1) as u64)]));
         } else {
             body.push(format!("div.u32 {wm}, {warp_reg}, {warps_n};"));
             body.push(format!("rem.u32 {wn}, {warp_reg}, {warps_n};"));
@@ -366,12 +367,12 @@ pub fn emit_mma_sync_coords(
     body.push(format!("mad.lo.u32 {}, {wm_reg}, 16, {};", dst.row0, dst.grp));
     body.push(format!("add.u32 {}, {}, 8;", dst.row1, dst.row0));
     if let Some([arow, acol, brow, bcol, atrow, atcol]) = dst.ldmatrix {
-        body.push(format!("and.b32 {arow}, {lane_reg}, 15;"));
-        body.push(format!("and.b32 {acol}, {lane_reg}, 16;"));
-        body.push(format!("and.b32 {brow}, {lane_reg}, 7;"));
-        body.push(format!("and.b32 {bcol}, {lane_reg}, 8;"));
+        body.emit(Line::scalar(Alu::AndB32, &arow, [reg(lane_reg), imm(15)]));
+        body.emit(Line::scalar(Alu::AndB32, &acol, [reg(lane_reg), imm(16)]));
+        body.emit(Line::scalar(Alu::AndB32, &brow, [reg(lane_reg), imm(7)]));
+        body.emit(Line::scalar(Alu::AndB32, &bcol, [reg(lane_reg), imm(8)]));
         body.push(format!("shl.b32 {bcol}, {bcol}, 1;"));
-        body.push(format!("shr.u32 {atrow}, {lane_reg}, 1;"));
+        body.emit(Line::scalar(Alu::ShrU32, &atrow, [reg(lane_reg), imm(1)]));
         body.push(format!("and.b32 {atrow}, {atrow}, 8;"));
         body.push(format!("or.b32 {atrow}, {atrow}, {brow};"));
         body.push(format!("mov.u32 {atcol}, {bcol};"));

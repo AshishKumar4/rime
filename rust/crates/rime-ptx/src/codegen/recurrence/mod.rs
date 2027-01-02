@@ -16,6 +16,7 @@ pub mod plan;
 pub mod step;
 pub mod walk;
 
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, EmitPtx as _};
 pub use chunk_bwd::{
     ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx,
@@ -363,7 +364,7 @@ impl KernelAbiBuilder {
 }
 
 pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
-    body.push("L_EXIT:".into());
+    body.emit(Line::Label("L_EXIT".into()));
     emit_pdl_barrier_exit(body, uses_pdl, Some("bar.sync 0;"));
 }
 
@@ -375,13 +376,13 @@ pub(crate) fn emit_strided_u32_loop(
     emit_body: impl FnOnce(&mut Vec<String>),
 ) {
     body.push(format!("mov.u32 {idx}, {init};"));
-    body.push(format!("{lbl}:"));
+    body.emit(Line::Label(lbl.to_string()));
     body.push(format!("setp.ge.u32 {pred}, {idx}, {limit};"));
-    body.push(format!("@{pred} bra {end_lbl};"));
+    body.emit(Line::guarded(&pred, false, Typed::Bra { target: end_lbl.to_string() }));
     emit_body(body);
     body.push(format!("add.u32 {idx}, {idx}, {step};"));
-    body.push(format!("bra {lbl};"));
-    body.push(format!("{end_lbl}:"));
+    body.emit(Line::instruction(Typed::Bra { target: lbl.to_string() }));
+    body.emit(Line::Label(end_lbl.to_string()));
 }
 
 #[cfg(test)]

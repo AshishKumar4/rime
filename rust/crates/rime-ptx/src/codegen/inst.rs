@@ -31,6 +31,12 @@ impl From<&str> for Reg {
     }
 }
 
+impl From<String> for Reg {
+    fn from(name: String) -> Self {
+        Self(name)
+    }
+}
+
 impl Display for Reg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

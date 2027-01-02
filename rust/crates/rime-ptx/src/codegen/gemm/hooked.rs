@@ -5,6 +5,7 @@
 //! epilogue's further outputs among its results, each a formal buffer over the extents its elements span,
 //! their addresses loaded once.
 
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
     mma_dtype_mask,
@@ -1060,12 +1061,12 @@ fn summed(
     };
     body.push(format!("setp.lt.u32 %hkq0, {col}, {cols};"));
     match starts {
-        Some(true) => body.push(format!("mov.f32 {sum}, 0f00000000;")),
+        Some(true) => body.emit(Line::scalar(Alu::MovF32, &sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))])),
         Some(false) => {}
         None => {
             emit_run_place(body, "%hkr0", col, span);
-            body.push("setp.eq.u32 %hkq1, %hkr0, 0;".into());
-            body.push(format!("@%hkq1 mov.f32 {sum}, 0f00000000;"));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%hkq1", [reg("%hkr0"), imm(0)]));
+            body.emit(Line::guarded("%hkq1", false, Typed::Scalar { op: Alu::MovF32, dst: sum.to_string().into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
         }
     }
     body.push(format!("@%hkq0 add.f32 {sum}, {sum}, {value};"));
@@ -1076,16 +1077,16 @@ fn summed(
         Some(false) => {
             body.push(format!("add.u32 %hkr1, {col}, 1;"));
             body.push(format!("setp.eq.u32 %hkq1, %hkr1, {cols};"));
-            body.push("and.pred %hkq1, %hkq1, %hkq0;".into());
+            body.emit(Line::scalar(Alu::AndPred, "%hkq1", [reg("%hkq1"), reg("%hkq0")]));
             "%hkq1"
         }
         None => {
             body.push(format!("add.u32 %hkr1, {col}, 1;"));
             emit_run_place(body, "%hkr0", "%hkr1", span);
-            body.push("setp.eq.u32 %hkq1, %hkr0, 0;".into());
+            body.emit(Line::scalar(Alu::SetpEqU32, "%hkq1", [reg("%hkr0"), imm(0)]));
             body.push(format!("setp.eq.u32 %hkq2, %hkr1, {cols};"));
-            body.push("or.pred %hkq1, %hkq1, %hkq2;".into());
-            body.push("and.pred %hkq1, %hkq1, %hkq0;".into());
+            body.emit(Line::scalar(Alu::OrPred, "%hkq1", [reg("%hkq1"), reg("%hkq2")]));
+            body.emit(Line::scalar(Alu::AndPred, "%hkq1", [reg("%hkq1"), reg("%hkq0")]));
             "%hkq1"
         }
     };
@@ -1096,8 +1097,8 @@ fn summed(
     }
     body.push(format!("@{stores} mul.wide.u32 %hkd1, %hkr0, {};", element.rows));
     body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
-    body.push(format!("@{stores} add.u64 %hkd1, %hkd1, %hkd2;"));
-    body.push(format!("@{stores} shl.b64 %hkd1, %hkd1, 2;"));
+    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![reg("%hkd1"), reg("%hkd2")] }));
+    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![reg("%hkd1"), imm(2)] }));
     body.push(format!("@{stores} add.u64 %hkd1, %hkd1, {base};"));
     body.push(format!("@{stores} st.global.f32 [%hkd1], {sum};"));
 }
