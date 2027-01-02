@@ -77,6 +77,27 @@ impl Maker<'_> {
         self.op(Op::Compare(op), &[a, b], Element::Pred, &dims)
     }
 
+    /// Cache writes share the ordinary unique scatter lowering. The
+    /// input and output cache have identical backing, while the update
+    /// batch and its dynamic addresses have their own leading extent.
+    pub(crate) fn cache_write(
+        &mut self, rows: rime_graph::placement::CacheRows, cache: Value, updates: Value, result: Value,
+    ) {
+        let Shape { element, dims } = self.shape(cache);
+        let batch = self.values[updates].dims[0];
+        let field = crate::program::WorkField::Destinations(rows);
+        let addresses = self.op(Op::Work(field), &[], Element::U32, &[batch]);
+        let mut flat = vec![dims[0] * dims[1]];
+        flat.extend_from_slice(&dims[2..]);
+        let base = self.reshape(cache, &flat);
+        let mut to = vec![Along { start: Some(0), at: None, size: 1 }];
+        to.extend(flat.iter().enumerate().skip(1).map(|(i, &size)| Along { start: None, at: Some(i), size }));
+        let scatter = Scatter { unique: true, to, starts: vec![Some(0)], by: None };
+        let stored = self.op(Op::Scatter(scatter), &[base, addresses, updates], element, &flat);
+        let output = self.reshape(stored, &dims);
+        self.becomes(output, result);
+    }
+
     /// Weak order puts all NaNs in one equivalence class above every number.
     /// Expand before sorting and fusion so the same predicates also run on Host.
     pub(crate) fn weak_compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
@@ -1066,6 +1087,7 @@ impl Maker<'_> {
         let first = self.all(index, &[], 0);
         let inits: Vec<Value> = [first].into_iter().chain(state.iter().copied()).collect();
         let shapes: Vec<Shape> = inits.iter().map(|value| self.shape(*value)).collect();
+        let first_body = self.bodies.len();
         let mut condition = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
         let args = condition.values_of(&shapes);
         let limit = condition.all(index, &[], count as i64);
@@ -1082,7 +1104,9 @@ impl Maker<'_> {
         self.bodies.push(Body { args, nodes, results: [next].into_iter().chain(left).collect() });
         let body = self.bodies.len() - 1;
         let ends = self.values_of(&shapes);
-        self.nodes.push(Node { op: Op::While { condition, body }, operands: inits, results: ends.clone(), captures: Vec::new() });
+        let mut node = Node { op: Op::While { condition, body }, operands: inits, results: ends.clone(), captures: Vec::new() };
+        crate::program::populate_captures(self.bodies, std::slice::from_mut(&mut node), first_body..body + 1);
+        self.nodes.push(node);
         ends[1..].to_vec()
     }
 
@@ -2495,7 +2519,7 @@ pub(crate) fn for_kernels(
             |_, _| (),
             |maker, (), _, node| {
                 let is_made = match &node.op {
-                    Op::Scatter(scatter) => maker.orderly(scatter, &node)?,
+                    Op::Scatter(scatter) => maker.orderly(scatter, &node),
                     _ => false,
                 };
                 if !is_made {

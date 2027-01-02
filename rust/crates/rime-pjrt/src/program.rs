@@ -465,6 +465,8 @@ pub struct Literal {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorkField {
     Rows,
+    /// Per-update physical row, validated for exclusivity on each replay.
+    Destinations(rime_graph::placement::CacheRows),
     DecodeSteps,
     LoopPasses,
     EarlyExit,
@@ -489,6 +491,7 @@ impl WorkField {
     pub fn accepts(self, shape: &Shape) -> bool {
         shape.element == Element::U32 && match self {
             Self::Rows => matches!(shape.dims.as_slice(), [n, 3] if *n > 0),
+            Self::Destinations(_) => matches!(shape.dims.as_slice(), [n] if *n > 0),
             Self::MoeCounts => shape.dims == [2],
             _ => shape.dims.is_empty(),
         }
@@ -939,7 +942,7 @@ impl ValueSlot {
     }
 }
 
-type CustomLayoutPair = (Vec<Option<Vec<usize>>>, Vec<Option<Vec<usize>>>);
+type CustomLayoutPair = (Vec<Option<Vec<usize>>>, Vec<crate::layout::Layout>);
 
 /// The result of decoding one operation. Nested region reads cannot
 /// overwrite another operation's operands, layout or shape expressions.
@@ -950,6 +953,7 @@ enum Import {
     SetDimension(usize, Value),
     Shaped(Op, Value),
     Layouts(Box<CustomCall>, CustomLayoutPair),
+    CacheWrite(rime_graph::placement::CacheRows),
     Scatter(Scatter),
 }
 
@@ -1345,26 +1349,11 @@ impl Builder {
     }
 
     fn dense_array_ints(&self, ty: TypeId, bytes: &[u8]) -> Option<Vec<i64>> {
-        let Type::Element(name) = &self.module.types[ty] else {
-            return None;
-        };
-        let width = crate::read::element_bits(name).filter(|b| *b <= 64)?.div_ceil(8) as usize;
-        if name.contains('f') || !bytes.len().is_multiple_of(width) {
-            return None;
-        }
-        let signed = name.starts_with(['i', 's']) && name != "i1";
-        let unused = 64 - 8 * width as u32;
-        Some(
-            bytes
-                .chunks_exact(width)
-                .map(|chunk| {
-                    let mut word = [0u8; 8];
-                    word[..width].copy_from_slice(chunk);
-                    let raw = u64::from_le_bytes(word);
-                    if signed { (raw as i64) << unused >> unused } else { raw as i64 }
-                })
-                .collect(),
-        )
+        let element = self.attr_element(ty).filter(|e| e.is_integer() || *e == Element::Pred)?;
+        if !bytes.len().is_multiple_of(element.bytes()) { return None; }
+        bytes.chunks_exact(element.bytes()).map(|item| {
+            i64::try_from(Number::read(element, item).integer(element)).ok()
+        }).collect()
     }
 
     /// The integers an attribute lists, however it does.
@@ -1382,13 +1371,12 @@ impl Builder {
                 let Type::Tensor { dims, element, .. } = &self.module.types[dense.ty] else {
                     return None;
                 };
-                let element = self.attr_element(*element).filter(|e| e.class() == Class::Signed)?;
-                let read = |bytes| Number::read(element, bytes).int();
-                let mut items: Vec<i64> = dense.bytes.chunks_exact(element.bytes()).map(read).collect();
+                let mut items = self.dense_array_ints(*element, &dense.bytes)?;
                 if let ([one], true) = (&items[..], dense.splat) {
-                    // One integer or two for each dimension, of which there cannot be many.
-                    let count = dims.iter().try_fold(1u64, |all, size| all.checked_mul((*size)?))?;
-                    items = vec![*one; usize::try_from(count).ok().filter(|n| *n <= self.module.values.len() + 64)?];
+                    let value = *one;
+                    let count = dims.iter().try_fold(1usize, |n, d| n.checked_mul(usize::try_from((*d)?).ok()?))?;
+                    items.try_reserve_exact(count.saturating_sub(items.len())).ok()?;
+                    items.resize(count, value);
                 }
                 Some(items)
             }
@@ -1486,6 +1474,18 @@ impl Builder {
             ty = items[idx];
         }
         Some((offset, self.leaf_count(ty)))
+    }
+
+    /// Resolve a tuple path to one range in the flattened FFI signature.
+    /// Multiple operation results have an implicit outer tuple, whereas
+    /// the sole result can itself contain arbitrarily nested tuples.
+    fn call_leaves(&self, values: &[usize], path: &[i64]) -> Option<std::ops::Range<usize>> {
+        let (&first, rest) = path.split_first()?;
+        let index = usize::try_from(first).ok()?;
+        let ty = self.module.values[*values.get(index)?];
+        let before: usize = values[..index].iter().map(|&v| self.leaf_count(self.module.values[v])).sum();
+        let (start, count) = self.tuple_leaf_offset(ty, rest)?;
+        Some(before + start..before + start + count)
     }
 
     fn define_type(&mut self, ty: TypeId) -> Result<ValueSlot, Error> {
@@ -2086,6 +2086,11 @@ impl Builder {
                 self.lower_multi_op_scatter(op, &expr, spec)?
             }
             Import::Layouts(call, layouts) => self.custom_layout(expr, *call, layouts),
+            Import::CacheWrite(rows) => {
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                maker.cache_write(rows, expr.operands[0], expr.operands[1], expr.results[0]);
+                maker.nodes
+            }
             Import::Native(Op::Compare(direction))
                 if ins[0].element.class() == Class::Float && self.comparison_order(op) == Some("WEAKORDER") =>
             {
@@ -2228,23 +2233,46 @@ impl Builder {
                 op_logical[i] = Some(logical_shape.dims);
             }
         }
-        for (j, m2m_opt) in res_layouts.into_iter().enumerate() {
-            if let Some(m2m) = m2m_opt {
-                let orig_res = results[j];
-                let logical_shape = self.values[orig_res].clone();
-                let p = crate::options::major_to_minor(&m2m);
-                let inv_p = crate::options::inverse_perm(&p);
-                let phys_dims = crate::options::permute_dims(&logical_shape.dims, &m2m);
-                let phys_res = self.fresh_value(Shape { element: logical_shape.element, dims: phys_dims.clone() });
-                results[j] = phys_res;
-                res_logical[j] = Some(logical_shape.dims);
-                suffix.push(Node {
-                    op: Op::transpose(inv_p, &phys_dims),
-                    operands: vec![phys_res],
-                    results: vec![orig_res],
-                    captures: Vec::new(),
-                });
+        for (j, layout) in res_layouts.into_iter().enumerate() {
+            if layout.order.is_none() && layout.tile_sizes.is_empty() { continue; }
+            let orig = results[j];
+            let Shape { element, dims } = self.values[orig].clone();
+            let mut physical = if layout.tile_sizes.is_empty() {
+                crate::options::permute_dims(&dims, layout.order.as_ref().unwrap())
+            } else {
+                layout.physical.clone()
+            };
+            let mut value = self.fresh_value(Shape { element, dims: physical.clone() });
+            results[j] = value;
+            res_logical[j] = Some(dims);
+            for bounds in layout.untile() {
+                let rank = bounds.len();
+                let start = physical.len() - 2 * rank;
+                let mut order: Vec<_> = (0..start).collect();
+                let mut joined = physical[..start].to_vec();
+                for i in start..start + rank {
+                    order.extend([i, i + rank]);
+                    joined.push(physical[i] * physical[i + rank]);
+                }
+                let transposed = order.iter().map(|&i| physical[i]).collect();
+                let tmp = self.fresh_value(Shape { element, dims: transposed });
+                suffix.push(Node { op: Op::transpose(order, &physical), operands: vec![value], results: vec![tmp], captures: vec![] });
+                value = self.fresh_value(Shape { element, dims: joined.clone() });
+                suffix.push(Node { op: Op::Reshape, operands: vec![tmp], results: vec![value], captures: vec![] });
+                physical = joined;
+                if &physical[start..] != bounds {
+                    physical[start..].copy_from_slice(bounds);
+                    let trimmed = self.fresh_value(Shape { element, dims: physical.clone() });
+                    let op = Op::Slice { start: vec![0; physical.len()], stride: vec![1; physical.len()] };
+                    suffix.push(Node { op, operands: vec![value], results: vec![trimmed], captures: vec![] });
+                    value = trimmed;
+                }
             }
+            let op = match layout.order {
+                Some(order) => Op::transpose(crate::options::inverse_perm(&crate::options::major_to_minor(&order)), &physical),
+                None => Op::Same,
+            };
+            suffix.push(Node { op, operands: vec![value], results: vec![orig], captures: vec![] });
         }
         if op_logical.iter().any(Option::is_some) {
             call.operand_logical_dims = op_logical;
@@ -4610,7 +4638,15 @@ impl Builder {
         allow_uneven: bool,
     ) -> Result<Vec<Vec<u32>>, Error> {
         let all = || vec![(0..limit).collect()];
+        let group = |row: &[i64]| {
+            row.iter().filter(|&&id| id != -1).map(|&id| u32::try_from(id).ok()).collect::<Option<Vec<_>>>()
+        };
         let groups = match &self.module.attrs[given] {
+            Attr::Array(rows) => {
+                if rows.is_empty() { return Ok(all()); }
+                rows.iter().map(|&id| group(&self.listed(id)?)).collect::<Option<Vec<_>>>()
+                    .map_or_else(|| self.unfit(op, "replica_groups"), Ok)?
+            }
             Attr::Dict(fields) => {
                 if limit != self.partitions {
                     return self.unfit(op, "replica_groups");
@@ -4618,23 +4654,16 @@ impl Builder {
                 self.meshes.groups(&self.module, fields)?
             }
             Attr::Dense(dense) => {
-                let (rows, cols) = match &self.module.types[dense.ty] {
-                    Type::Tensor { dims, .. } if dims.len() == 2 => {
-                        (dims[0].unwrap_or(0) as usize, dims[1].unwrap_or(0) as usize)
-                    }
+                let cols = match &self.module.types[dense.ty] {
+                    Type::Tensor { dims, .. } => match dims.as_slice() {
+                        [Some(0), _] => return Ok(all()),
+                        [Some(_), Some(n)] if *n != 0 => *n as usize,
+                        _ => return self.unfit(op, "replica_groups"),
+                    },
                     _ => return self.unfit(op, "replica_groups"),
                 };
-                let ids = self.listed(given).map_or_else(|| self.unfit(op, "replica_groups"), Ok)?;
-                if rows == 0 {
-                    return Ok(all());
-                }
-                if cols == 0 || ids.len() != rows * cols {
-                    return self.unfit(op, "replica_groups");
-                }
-                // Groups with fewer devices are padded with -1.
-                let row = |row: &[i64]| row.iter().filter(|id| **id != -1).map(|id| u32::try_from(*id).ok()).collect();
-                let groups: Option<Vec<Vec<u32>>> = ids.chunks(cols).map(row).collect();
-                groups.map_or_else(|| self.unfit(op, "replica_groups"), Ok)?
+                self.listed(given).and_then(|ids| ids.chunks(cols).map(group).collect())
+                    .map_or_else(|| self.unfit(op, "replica_groups"), Ok)?
             }
             _ => return self.unfit(op, "replica_groups"),
         };
@@ -4871,23 +4900,14 @@ impl Builder {
             return Ok(Import::Native(Op::Unknown(format!("stablehlo.custom_call to {target} with called_computations"))));
         }
         let api_version = match self.attr(op, "api_version").map(|id| &self.module.attrs[id]) {
-            None => 1u32,
-            Some(Attr::Integer { value, .. }) => match *value {
-                0 | 1 => 1,
-                2 => 2,
-                3 => 3,
-                4 => 4,
-                _ => return self.unfit(op, "api_version"),
-            },
-            Some(Attr::Case(name)) => match name.as_str() {
-                "API_VERSION_UNSPECIFIED" | "API_VERSION_ORIGINAL" => 1,
-                "API_VERSION_STATUS_RETURNING" => 2,
-                "API_VERSION_STATUS_RETURNING_UNIFIED" => 3,
-                "API_VERSION_TYPED_FFI" => 4,
-                _ => return self.unfit(op, "api_version"),
-            },
-            _ => return self.unfit(op, "api_version"),
-        };
+            None => Some(1),
+            Some(Attr::Integer { value, .. }) if (0..=4).contains(value) => Some((*value as u32).max(1)),
+            Some(Attr::Case(name)) => [
+                "API_VERSION_UNSPECIFIED", "API_VERSION_ORIGINAL", "API_VERSION_STATUS_RETURNING",
+                "API_VERSION_STATUS_RETURNING_UNIFIED", "API_VERSION_TYPED_FFI",
+            ].iter().position(|&n| n == name).map(|v| v.max(1) as u32),
+            _ => None,
+        }.map_or_else(|| self.unfit(op, "api_version"), Ok)?;
         let has_side_effect = matches!(
             self.attr(op, "has_side_effect").map(|id| &self.module.attrs[id]),
             Some(Attr::Bool(true))
@@ -4898,16 +4918,12 @@ impl Builder {
             };
             match &self.module.attrs[id] {
                 Attr::Array(items) => Ok(Some(items.as_slice())),
-                _ => Err(self.unfit::<()>(op, name).unwrap_err()),
+                _ => self.unfit(op, name),
             }
         };
-        let mut op_layouts = layout_array("operand_layouts")?;
-        let mut res_layouts = layout_array("result_layouts")?;
-        // VHLO encodes absent layouts on `custom_call_v1`/`v2` as paired empty arrays `([], [])`.
-        if matches!((op_layouts, res_layouts), (Some([]), Some([]))) {
-            op_layouts = None;
-            res_layouts = None;
-        }
+        // VHLO encodes absent layout lists as empty arrays.
+        let op_layouts = layout_array("operand_layouts")?.filter(|l| !l.is_empty());
+        let res_layouts = layout_array("result_layouts")?.filter(|l| !l.is_empty());
         let parse_layouts = |attr_name: &str,
                              layouts: Option<&[AttrId]>,
                              shapes: &[Shape]|
@@ -4928,120 +4944,59 @@ impl Builder {
             Ok(parsed)
         };
         let parsed_op_layouts = parse_layouts("operand_layouts", op_layouts, ins)?;
-        let parsed_res_layouts = parse_layouts("result_layouts", res_layouts, outs)?;
-        if let Some(tilings) = layout_array("result_tilings")?
-            && !tilings.is_empty()
-        {
-            if tilings.len() != outs.len() {
-                return self.unfit(op, "result_tilings");
+        let result_orders = parse_layouts("result_layouts", res_layouts, outs)?;
+        let tilings = layout_array("result_tilings")?.unwrap_or_default();
+        if !tilings.is_empty() && tilings.len() != outs.len() { return self.unfit(op, "result_tilings"); }
+        let mut parsed_res_layouts = Vec::with_capacity(outs.len());
+        for (i, (order, shape)) in result_orders.into_iter().zip(outs).enumerate() {
+            let tiles = match tilings.get(i).map(|&t| &self.module.attrs[t]) {
+                None => &[][..],
+                Some(Attr::Array(items)) => items.as_slice(),
+                _ => return self.unfit(op, "result_tilings"),
+            };
+            let mut layout = crate::options::BoundaryLayout { order, ..Default::default() };
+            for &tile in tiles {
+                let sizes = self.listed(tile).ok_or_else(|| Error::invalid("expected integer tile sizes"))?;
+                layout.tiles.push(sizes);
             }
-            for &item in tilings {
-                match &self.module.attrs[item] {
-                    Attr::Array(tiles) if tiles.is_empty() => {}
-                    Attr::Array(_) => {
-                        return Err(Error::unimplemented(format!(
-                            "stablehlo.custom_call to {target} with explicit result_tilings"
-                        )));
-                    }
-                    _ => return self.unfit(op, "result_tilings"),
-                }
-            }
+            parsed_res_layouts.push(layout.resolve(shape)?);
         }
+        let reorder = parsed_op_layouts.iter().any(Option::is_some)
+            || parsed_res_layouts.iter().any(|l| l.order.is_some() || !l.tile_sizes.is_empty());
         let mut aliases = Vec::new();
         if let Some(id) = self.attr(op, "output_operand_aliases") {
-            let Attr::Array(items) = &self.module.attrs[id] else {
-                return self.unfit(op, "output_operand_aliases");
-            };
-            let raw_ops = &self.module.ops[op].operands;
-            let raw_res = &self.module.ops[op].results;
-            let mut op_offsets = Vec::with_capacity(raw_ops.len());
-            let mut acc_o = 0usize;
-            for &v in raw_ops {
-                op_offsets.push(acc_o);
-                acc_o += self.leaf_count(self.module.values[v]);
-            }
-            let mut res_offsets = Vec::with_capacity(raw_res.len());
-            let mut acc_r = 0usize;
-            for &v in raw_res {
-                res_offsets.push(acc_r);
-                acc_r += self.leaf_count(self.module.values[v]);
-            }
+            let Attr::Array(items) = &self.module.attrs[id] else { return self.unfit(op, "output_operand_aliases") };
+            let raw = &self.module.ops[op];
+            let mut claimed = (vec![false; outs.len()], vec![false; ins.len()]);
             for &item in items {
-                let Attr::OutputOperandAlias {
-                    output_tuple_indices,
-                    operand_index,
-                    operand_tuple_indices,
-                } = &self.module.attrs[item]
-                else {
-                    return self.unfit(op, "output_operand_aliases");
-                };
-                let raw_op_idx = usize::try_from(*operand_index).map_err(|_| {
-                    Error::invalid("negative operand_index in output_operand_aliases")
-                })?;
-                if raw_op_idx >= raw_ops.len() {
-                    return self.unfit(op, "output_operand_aliases");
-                }
-                let Some((op_sub_off, op_leaves)) =
-                    self.tuple_leaf_offset(self.module.values[raw_ops[raw_op_idx]], operand_tuple_indices)
-                else {
-                    return self.unfit(op, "output_operand_aliases");
-                };
-                let (res_idx, res_leaves) = if raw_res.len() == 1
-                    && matches!(self.module.types[self.module.values[raw_res[0]]], Type::Tuple(_))
-                {
-                    let Some((r_off, r_leaves)) =
-                        self.tuple_leaf_offset(self.module.values[raw_res[0]], output_tuple_indices)
-                    else {
-                        return self.unfit(op, "output_operand_aliases");
-                    };
-                    (r_off, r_leaves)
-                } else if output_tuple_indices.is_empty() && raw_res.len() == 1 {
-                    (0usize, self.leaf_count(self.module.values[raw_res[0]]))
-                } else if let Some((&first, rest)) = output_tuple_indices.split_first() {
-                    let r_raw = usize::try_from(first).map_err(|_| {
-                        Error::invalid("negative output_tuple_index in output_operand_aliases")
-                    })?;
-                    if r_raw >= raw_res.len() {
-                        return self.unfit(op, "output_operand_aliases");
+                let Attr::OutputOperandAlias { output_tuple_indices, operand_index, operand_tuple_indices } =
+                    &self.module.attrs[item] else { return self.unfit(op, "output_operand_aliases") };
+                let source = std::iter::once(*operand_index).chain(operand_tuple_indices.iter().copied()).collect::<Vec<_>>();
+                let single = matches!(raw.results.as_slice(), [v] if
+                    output_tuple_indices.is_empty() || matches!(self.module.types[self.module.values[*v]], Type::Tuple(_)));
+                let dest = single.then_some(0).into_iter().chain(output_tuple_indices.iter().copied()).collect::<Vec<_>>();
+                let from = self.call_leaves(&raw.operands, &source);
+                let to = self.call_leaves(&raw.results, &dest);
+                let (Some(from), Some(to)) = (from, to) else { return invalid("invalid custom call tuple alias path") };
+                if from.is_empty() || from.len() != to.len() { return invalid("custom call alias arity mismatch"); }
+                for (r, a) in to.zip(from) {
+                    if ins[a].element == Element::Token || outs[r].element == Element::Token
+                        || ins[a].bytes() != parsed_res_layouts[r].bytes(&outs[r])
+                        || std::mem::replace(&mut claimed.0[r], true) || std::mem::replace(&mut claimed.1[a], true)
+                    {
+                        return invalid("custom call requires exclusive equal-size aliases");
                     }
-                    let Some((sub_off, r_leaves)) =
-                        self.tuple_leaf_offset(self.module.values[raw_res[r_raw]], rest)
-                    else {
-                        return self.unfit(op, "output_operand_aliases");
-                    };
-                    (res_offsets[r_raw] + sub_off, r_leaves)
-                } else {
-                    return self.unfit(op, "output_operand_aliases");
-                };
-                let op_idx = op_offsets[raw_op_idx] + op_sub_off;
-                if op_leaves != 1
-                    || res_leaves != 1
-                    || res_idx >= outs.len()
-                    || op_idx >= ins.len()
-                    || ins[op_idx].element == Element::Token
-                    || outs[res_idx].element == Element::Token
-                    || ins[op_idx].bytes() != outs[res_idx].bytes()
-                    || aliases.iter().any(|&(r, o)| r == res_idx || o == op_idx)
-                {
-                    return self.unfit(op, "output_operand_aliases");
+                    aliases.push((r, a));
                 }
-                aliases.push((res_idx, op_idx));
             }
         }
         let config = if api_version == 4 {
-            let mut attrs = match self.attr(op, "backend_config").map(|id| &self.module.attrs[id]) {
+            let attrs = match self.attr(op, "backend_config").map(|id| &self.module.attrs[id]) {
                 None => Vec::new(),
                 Some(Attr::String(s)) if s.is_empty() => Vec::new(),
-                Some(Attr::Dict(fields)) => {
-                    let mut out = Vec::with_capacity(fields.len());
-                    for (k, v) in fields {
-                        out.push((k.clone(), self.ffi_attr(op, *v)?));
-                    }
-                    out
-                }
+                Some(Attr::Dict(fields)) => self.ffi_fields(op, fields)?,
                 _ => return self.unfit(op, "backend_config"),
             };
-            attrs.sort_by(|a, b| a.0.cmp(&b.0));
             CustomConfig::Attrs(attrs)
         } else {
             let bytes = match self.attr(op, "backend_config").map(|id| &self.module.attrs[id]) {
@@ -5051,11 +5006,35 @@ impl Builder {
             };
             CustomConfig::Opaque(bytes)
         };
+        if matches!(target.as_str(), "rime.ring_step" | "rime.paged_kv_write") {
+            use rime_graph::placement::CacheRows;
+            let ([cache, updates], [out]) = (ins, outs) else { return invalid("expected cache, updates and one result") };
+            let ([banks, width, trailing @ ..], [batch, row @ ..]) = (&cache.dims[..], &updates.dims[..])
+                else { return invalid("cache writes need a bank and row dimension") };
+            let count = |n: u64| u32::try_from(n).ok().filter(|&i| i > 0)
+                .ok_or_else(|| Error::invalid("invalid cache extent"));
+            let (banks, width, batch) = (count(*banks)?, count(*width)?, count(*batch)?);
+            if cache != out || cache.element != updates.element || trailing != row || has_side_effect
+                || !matches!(aliases.as_slice(), [] | [(0, 0)])
+                || !matches!(&config, CustomConfig::Attrs(attrs) if attrs.is_empty())
+                || reorder
+                || banks.checked_mul(width).is_none()
+            {
+                return invalid("invalid cache update contract");
+            }
+            let rows = if target == "rime.ring_step" {
+                if batch > banks { return invalid("more ring updates than streams"); }
+                CacheRows::Ring { streams: banks, length: width }
+            } else {
+                CacheRows::Paged { pages: banks, size: width }
+            };
+            return Ok(Import::CacheWrite(rows));
+        }
         if let Some(field) = WorkField::parse(&target)? {
             if !ins.is_empty() || !matches!(outs, [out] if field.accepts(out))
                 || has_side_effect || !aliases.is_empty()
                 || !matches!(&config, CustomConfig::Attrs(attrs) if attrs.is_empty())
-                || parsed_res_layouts.iter().any(Option::is_some)
+                || reorder
             {
                 return self.unfit(op, "dynamic work input");
             }
@@ -5070,7 +5049,7 @@ impl Builder {
             operand_logical_dims: Vec::new(),
             result_logical_dims: Vec::new(),
         });
-        if parsed_op_layouts.iter().any(Option::is_some) || parsed_res_layouts.iter().any(Option::is_some) {
+        if reorder {
             Ok(Import::Layouts(call, (parsed_op_layouts, parsed_res_layouts)))
         } else {
             Ok(Import::Native(Op::CustomCall(call)))
@@ -5089,83 +5068,68 @@ impl Builder {
     }
 
     fn ffi_attr(&self, op: OpId, id: AttrId) -> Result<FfiAttr, Error> {
+        let element_of = |ty| self.attr_element(ty).filter(|e| *e != Element::Token)
+            .map_or_else(|| self.unfit(op, "backend_config"), Ok);
+        let scalar = |ty, word: [u8; 8]| {
+            let element = element_of(ty)?;
+            let bytes = word.get(..element.bytes()).ok_or_else(|| Error::invalid("FFI scalar width exceeds its carrier"))?;
+            Ok(FfiAttr::Scalar { element, bytes: bytes.to_vec() })
+        };
         match &self.module.attrs[id] {
             Attr::Bool(b) => Ok(FfiAttr::Scalar { element: Element::Pred, bytes: vec![u8::from(*b)] }),
-            Attr::Integer { ty, value } => {
-                let Some(element) = self.attr_element(*ty) else {
-                    return self.unfit(op, "backend_config");
-                };
-                let bytes = (*value as u64).to_le_bytes()[..element.bytes()].to_vec();
-                Ok(FfiAttr::Scalar { element, bytes })
-            }
-            Attr::Float { ty, bits } => {
-                let Some(element) = self.attr_element(*ty) else {
-                    return self.unfit(op, "backend_config");
-                };
-                let bytes = bits.to_le_bytes()[..element.bytes()].to_vec();
-                Ok(FfiAttr::Scalar { element, bytes })
-            }
+            Attr::Integer { ty, value } => scalar(*ty, value.to_le_bytes()),
+            Attr::Float { ty, bits } => scalar(*ty, bits.to_le_bytes()),
             Attr::String(s) => Ok(FfiAttr::String(s.clone())),
             Attr::DenseArray { ty, bytes } => {
-                let Some(element) = self.attr_element(*ty) else {
-                    return self.unfit(op, "backend_config");
-                };
-                let width = element.bytes();
-                if !bytes.len().is_multiple_of(width) {
-                    return self.unfit(op, "backend_config");
-                }
-                Ok(FfiAttr::Array { element, count: bytes.len() / width, bytes: bytes.clone() })
+                let element = element_of(*ty)?;
+                if !bytes.len().is_multiple_of(element.bytes()) { return invalid("incomplete FFI array element"); }
+                Ok(FfiAttr::Array { element, count: bytes.len() / element.bytes(), bytes: bytes.clone() })
             }
             Attr::Dense(dense) => {
                 let Type::Tensor { dims, element: elem_ty, .. } = &self.module.types[dense.ty] else {
                     return self.unfit(op, "backend_config");
                 };
-                let Some(element) = self.attr_element(*elem_ty) else {
-                    return self.unfit(op, "backend_config");
-                };
-                let count = dims
-                    .iter()
-                    .try_fold(1usize, |n, d| n.checked_mul(usize::try_from((*d)?).ok()?))
+                let element = element_of(*elem_ty)?;
+                let count = dims.iter().try_fold(1usize, |n, d| n.checked_mul(usize::try_from((*d)?).ok()?))
                     .ok_or_else(|| Error::invalid("custom_call dense attribute shape overflows"))?;
                 let bytes = if dense.splat {
-                    let mut expanded = Vec::with_capacity(count * element.bytes());
-                    for _ in 0..count {
-                        expanded.extend_from_slice(&dense.bytes);
-                    }
+                    let len = count.checked_mul(element.bytes()).ok_or_else(|| Error::invalid("FFI array byte count"))?;
+                    let mut expanded = Vec::new();
+                    expanded.try_reserve_exact(len).map_err(|e| Error::exhausted(e.to_string()))?;
+                    for _ in 0..count { expanded.extend_from_slice(&dense.bytes); }
                     expanded
-                } else {
-                    dense.bytes.clone()
-                };
+                } else { dense.bytes.clone() };
                 Ok(FfiAttr::Array { element, count, bytes })
             }
             Attr::Array(items) => {
-                let mut converted = Vec::with_capacity(items.len());
+                // Flatten repeated scalar and typed array fragments into
+                // the single contiguous array accepted by XLA FFI.
+                let mut dtype = None;
+                let mut data = Vec::new();
                 for &item in items {
-                    converted.push(self.ffi_attr(op, item)?);
-                }
-                let Some(FfiAttr::Scalar { element, .. }) = converted.first() else {
-                    return self.unfit(op, "backend_config");
-                };
-                let element = *element;
-                let mut bytes = Vec::with_capacity(converted.len() * element.bytes());
-                for item in converted {
-                    match item {
-                        FfiAttr::Scalar { element: e, bytes: b } if e == element => bytes.extend_from_slice(&b),
+                    let (element, bytes) = match self.ffi_attr(op, item)? {
+                        FfiAttr::Scalar { element, bytes } | FfiAttr::Array { element, bytes, .. } => (element, bytes),
                         _ => return self.unfit(op, "backend_config"),
+                    };
+                    if dtype.replace(element).is_some_and(|old| old != element) {
+                        return invalid("mixed FFI array element types");
                     }
+                    data.extend(bytes);
                 }
-                Ok(FfiAttr::Array { element, count: items.len(), bytes })
+                let element = dtype.ok_or_else(|| Error::invalid("an empty FFI array needs an element type"))?;
+                Ok(FfiAttr::Array { element, count: data.len() / element.bytes(), bytes: data })
             }
-            Attr::Dict(fields) => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    out.push((k.clone(), self.ffi_attr(op, *v)?));
-                }
-                out.sort_by(|a, b| a.0.cmp(&b.0));
-                Ok(FfiAttr::Dict(out))
-            }
+            Attr::Dict(fields) => self.ffi_fields(op, fields).map(FfiAttr::Dict),
             _ => self.unfit(op, "backend_config"),
         }
+    }
+
+    fn ffi_fields(&self, op: OpId, fields: &[(String, AttrId)]) -> Result<Vec<(String, FfiAttr)>, Error> {
+        let mut attrs = fields.iter().map(|(key, id)| Ok((key.clone(), self.ffi_attr(op, *id)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        attrs.sort_by(|a, b| a.0.cmp(&b.0));
+        if attrs.windows(2).any(|pair| pair[0].0 == pair[1].0) { return invalid("duplicate FFI attribute"); }
+        Ok(attrs)
     }
 
     fn reduce(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
@@ -5755,6 +5719,17 @@ impl Builder {
                 }
                 prefix.push(node);
                 Ok(prefix)
+            }
+            Op::BitcastBytes => {
+                // Packing or splitting whole bytes changes only the
+                // fixed innermost lane axis. All outer sizes survive.
+                let (src, dst) = (node.operands[0], node.results[0]);
+                let rank = self.values[src].dims.len().min(self.values[dst].dims.len());
+                for (axis, size) in self.value_dyn_dims(src) {
+                    if axis >= rank { return invalid("bitcast requires complete element lanes"); }
+                    self.dim_sizes.insert((dst, axis), size);
+                }
+                Ok(vec![node])
             }
             Op::Transpose { dims } => {
                 let (src, res) = (node.operands[0], node.results[0]);
@@ -7150,9 +7125,11 @@ impl Builder {
                             prefix.push(Node { op: Op::Select, operands: vec![any_v, first_scalar, into], results: vec![res], captures: Vec::new() });
                             return Ok(prefix);
                         } else {
-                            return Err(Error::unimplemented(
-                                "scatter with empty index vector and non-neutral combiner over dynamic updates",
-                            ));
+                            // No identity exists for this reduction. Iterate
+                            // only valid updates through the scalar combiner.
+                            return self.lower_multi_op_scatter(op, &Expression {
+                                operands: node.operands, results: node.results,
+                            }, scatter);
                         }
                     }
                     prefix.push(node);
@@ -10393,12 +10370,15 @@ fn body_free_values<'a>(
     around
 }
 
-/// Populates `node.captures` for freshly copied `nodes` and their bottom-up nested `bodies`.
-pub(crate) fn populate_captures(program: &mut Program, nodes: &mut [Node], bodies: &[(usize, usize)]) {
-    let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bodies.len());
+/// Populates `node.captures` for new or copied nodes. Each nested body
+/// precedes its parent in `bottom_up`.
+pub(crate) fn populate_captures(
+    bodies: &mut [Body], nodes: &mut [Node], bottom_up: impl ExactSizeIterator<Item = usize>,
+) {
+    let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bottom_up.len());
     let empty = HashSet::new();
-    for &(_, body) in bodies {
-        let around = body_free_values(&mut program.bodies[body], |b| free.get(&b).unwrap_or(&empty), true);
+    for body in bottom_up {
+        let around = body_free_values(&mut bodies[body], |b| free.get(&b).unwrap_or(&empty), true);
         free.insert(body, around);
     }
     body_node_captures(nodes, |b| free.get(&b).unwrap_or(&empty), true);

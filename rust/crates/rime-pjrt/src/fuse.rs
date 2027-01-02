@@ -68,7 +68,7 @@ pub(crate) fn warp_fold_unsplit_limit(
 
 /// Byte identity is shared by fusion, placement and liveness. A view has a different shape
 /// and starts at a possibly different address, but waits for the same producer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Views {
     /// Values that have the same bytes as others, and are not computed.
     pub(crate) same: HashMap<Value, Value>,
@@ -3903,6 +3903,91 @@ impl Fuser<'_> {
             };
             value = self.views.viewed(*into).0;
         }
+    }
+}
+
+/// Fold exclusive zero seeds into additive launch destinations only
+/// after fusion. A fill already local to a phase has no outside traffic
+/// left to save, and a seed shared by distinct users must stay available.
+impl Frame {
+    pub(crate) fn initialized(&self, views: &Views) -> Option<Frame> {
+        let mut changed = None;
+        let mut seeds = HashMap::new();
+        for (index, work) in self.work.iter().enumerate() {
+            let [output] = work.writes[..] else { continue };
+            if !work.reads.is_empty() { continue; }
+            let zero = match &work.doing {
+                Doing::Zero => true,
+                Doing::Loops(loops) => loops.parts.iter().all(|p| p.stores.iter().all(|s| {
+                    s.when.is_none() && s.by.is_none() && matches!(p.nodes[s.of], loops::Node::Const(_, 0))
+                })),
+                _ => false,
+            };
+            if zero { seeds.insert(output, index); }
+        }
+        let mut remove = HashSet::new();
+        let mut uses = HashMap::new();
+        if !seeds.is_empty() {
+            for value in self.work.iter().flat_map(|w| &w.reads).chain(&self.results) {
+                *uses.entry(views.viewed(*value).0).or_insert(0usize) += 1;
+            }
+        }
+        for (index, work) in self.work.iter().enumerate() {
+            let mut replace = |doing| {
+                changed.get_or_insert_with(|| self.clone()).work[index].doing = doing;
+            };
+            match &work.doing {
+                Doing::Loops(loops) if !loops.in_place.is_empty() && !seeds.is_empty() => {
+                    let mut fresh = None;
+                    for (input, &value) in work.reads.iter().enumerate().rev() {
+                        let Some(&producer) = seeds.get(&value) else { continue };
+                        if uses.get(&value) != Some(&1) || !loops.in_place.iter().any(|&(_, i)| i == input) {
+                            continue;
+                        }
+                        if fresh.get_or_insert_with(|| loops.clone()).consume_zero_seed(input) {
+                            remove.insert(producer);
+                            let candidate = changed.get_or_insert_with(|| self.clone());
+                            candidate.work[index].reads.remove(input);
+                        }
+                    }
+                    if let Some(loops) = fresh && let Some(candidate) = &mut changed {
+                        candidate.work[index].doing = Doing::Loops(loops);
+                    }
+                }
+                Doing::Loop { turns, body } => {
+                    let test = match turns {
+                        Turns::While(condition) => condition.initialized(views).map(Turns::While),
+                        _ => None,
+                    };
+                    let turn = body.initialized(views);
+                    if test.is_some() || turn.is_some() {
+                        replace(Doing::Loop {
+                            turns: test.unwrap_or_else(|| turns.clone()),
+                            body: turn.unwrap_or_else(|| body.clone()),
+                        });
+                    }
+                }
+                Doing::Choose { kind, frames } => {
+                    let mut other = None;
+                    for (i, frame) in frames.iter().enumerate() {
+                        if let Some(arm) = frame.initialized(views) {
+                            other.get_or_insert_with(|| frames.clone())[i] = arm;
+                        }
+                    }
+                    if let Some(frames) = other { replace(Doing::Choose { kind: kind.clone(), frames }); }
+                }
+                _ => {}
+            }
+        }
+        if let Some(candidate) = &mut changed {
+            let mut index = 0;
+            candidate.work.retain(|_| {
+                let keep = !remove.contains(&index);
+                index += 1;
+                keep
+            });
+        }
+        changed
     }
 }
 

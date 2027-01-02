@@ -57,7 +57,7 @@ fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
     (params, shared, parse_ptx_body(&body).unwrap_or_else(|why| refused(&code.symbol, why)))
 }
 
-fn launch_kernel(
+pub(crate) fn launch_kernel(
     kernel: &crate::kernel::Kernel,
     reads: &[usize],
     writes: &[usize],
@@ -73,6 +73,7 @@ fn launch_kernel(
     let mut read_bytes: HashMap<usize, u64> = HashMap::new();
     for each in &kernel.launches {
         let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+        for output in each.cleared_results() { memory[results[output]].fill(0); }
         for zero in &each.zeroed_scratch {
             let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
             memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
@@ -181,7 +182,7 @@ fn layout_transfer_ptx_matches_signed_tiled_and_subbyte_storage() {
     use crate::layout::{Layout, LayoutTransfer};
     let target = rime_xla::loops::LoopTarget::new(&B200, None).unwrap();
     let check = |shape: &Shape, source: Layout, dest: Layout| {
-        let transfer = LayoutTransfer { shape: shape.clone(), source, target: dest };
+        let transfer = LayoutTransfer::new(shape.clone(), source, dest).unwrap();
         let mut memory = vec![
             (0..transfer.source.bytes(shape)).map(|i| (53 * i + 5) as u8).collect::<Vec<_>>(),
             vec![0xac; transfer.bytes()],
@@ -198,7 +199,9 @@ fn layout_transfer_ptx_matches_signed_tiled_and_subbyte_storage() {
         let width = element.bytes() as i64;
         let dense = Layout::dense(Some(vec![0, 1]));
         for strides in [[-7 * width, width], [0, -width], [5 * width + 1, width]] {
-            check(&shape, Layout::strided(&shape, &strides).unwrap(), dense.clone());
+            let layout = Layout::strided(&shape, &strides).unwrap();
+            assert!(LayoutTransfer::new(shape.clone(), dense.clone(), layout.clone()).is_err());
+            check(&shape, layout, dense.clone());
         }
         let tiled = Layout::tiled(&shape, &[1, 0], &[2, 1], &[4, 3, 2]).unwrap()
             .packed(&shape, element.width(), 32).unwrap();
@@ -374,12 +377,23 @@ pub(crate) fn run_with_dynamic_extents(
     extents: &[u32],
     transfers: Option<&dyn Transfers>,
 ) -> Result<Held, Error> {
+    run_with_rows(compiled, inputs, extents, transfers, &[])
+}
+
+fn run_with_rows(
+    compiled: &Compiled, inputs: &Held, extents: &[u32], transfers: Option<&dyn Transfers>, rows: &[[u32; 3]],
+) -> Result<Held, Error> {
     Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             let bytes = match &tensor.constant {
                 Some(crate::frames::Constant::DynamicDim(slot) | crate::frames::Constant::LoopPasses(slot)) => {
                     extents.get(*slot).copied().unwrap_or(0).to_le_bytes().to_vec()
+                }
+                Some(crate::frames::Constant::Work(crate::program::WorkField::Destinations(cache))) => {
+                    let mut addresses = vec![0; tensor.shape.count()];
+                    cache.destinations(rows, &mut addresses).map_err(Error::invalid)?;
+                    addresses.into_iter().flat_map(u32::to_le_bytes).collect()
                 }
                 Some(crate::frames::Constant::StageTiles(stage)) => {
                     compiled.stage_tiles[*stage].eval(extents).to_le_bytes().to_vec()
@@ -2888,10 +2902,14 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let scatter = Scatter { unique: false, to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
     let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
     let program = maker.returns(&[found]);
-    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let options = Options { deterministic: true, ..Options::default() };
-    let refused = compile(program, &options, &on).expect_err("a refusal");
-    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    let (compiled, found, want) = compare_runs(&program, B200, true, |_| {
+        let starts = [1_i32, 1, 1, 2, 1, 8].into_iter().flat_map(i32::to_le_bytes).collect();
+        let values = [33_554_432.0f32, 1.0, -33_554_432.0, 2.0, 1.0, 3.0];
+        let updates = values.into_iter().flat_map(|x| x.to_le_bytes().repeat(4)).collect();
+        vec![vec![1.0f32.to_le_bytes().repeat(32), starts, updates]]
+    });
+    assert_eq!(found, want);
+    assert!(!adds_into_memory(&compiled));
 }
 
 /// Disjoint windows may subtract in place. An invalid index clamped onto a valid window
@@ -4218,6 +4236,22 @@ fn cross_width_bitcast_convert_runs_on_gpu_and_shards_leading_axes() {
     let inputs = vec![vec![x_bytes.clone(), vec![0u8; 32]]];
     assert_eq!(run(&compiled, &inputs), run(&host, &inputs));
     assert_eq!(run(&compiled, &inputs)[0][0], x_bytes);
+
+    let dynamic = mlir.replace("tensor<8xf32>", "tensor<?xf32, #stablehlo.bounds<8>>")
+        .replace("tensor<8x4xui8>", "tensor<?x4xui8, #stablehlo.bounds<8, ?>>");
+    let host = crate::client::Client::new(Box::new(crate::host::Host::new(1)));
+    let live = host.compile(dynamic.as_bytes(), &[]).unwrap();
+    let argument = |element, dims, sizes, data: &[u8]| host.buffer_with_dynamic_dims(
+        0, Space::Device, Shape { element, dims }, sizes, vec![0], data,
+    ).unwrap();
+    let x = argument(Element::F32, vec![8], vec![3], &x_bytes);
+    let mask = argument(Element::U8, vec![8, 4], vec![3, 4], &[0; 32]);
+    let (outputs, ready) = live.execute(&[&x, &mask], &[], &[]).unwrap().pop().unwrap();
+    ready.wait().unwrap();
+    assert_eq!(outputs[0].unpadded_dims(), [3]);
+    let mut bytes = [0; 12];
+    outputs[0].read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, x_bytes[..12]);
 
     // Multi-device sharding: split leading dim across 2 devices, keeping the trailing 4-byte axis whole.
     let sharded_mlir = r#"
@@ -6036,6 +6070,39 @@ fn narrowed_composite_epilogue_and_split_guard() {
     }
 }
 
+#[test]
+fn initialized_scatter_and_product_assemble_a_workspace_consumed_by_a_product() {
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    for first in [false, true] {
+        let mut maker = Maker::new(56);
+        let dims: &[u64] = &[128, 128];
+        let values = maker.param(Element::Bf16, dims);
+        let indices = maker.param(Element::S32, &[128]);
+        let a = maker.param(Element::Bf16, dims);
+        let b = maker.param(Element::Bf16, dims);
+        let w = maker.param(Element::Bf16, &[128, 64]);
+        let seed = maker.splat(0, Element::Bf16, dims, 0);
+        let add = Op::Scatter(Scatter {
+            unique: false, by: Some(Binary::Add), starts: vec![Some(0)],
+            to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 128 }],
+        });
+        let sum = maker.op(0, add, &[seed, indices, values], (Element::Bf16, dims));
+        let product = maker.op(0, Op::Dot(dot.clone()), &[a, b], (Element::Bf16, dims));
+        let pieces = if first { [sum, product] } else { [product, sum] };
+        let cat = maker.op(0, Op::Concatenate { dim: 0 }, &pieces, (Element::Bf16, &[256, 128]));
+        let out = maker.op(0, Op::Dot(dot.clone()), &[cat, w], (Element::Bf16, &[256, 64]));
+        let program = maker.returns(&[out]);
+        let (plan, found, expected) = compare_runs(&program, B200, false, |_| {
+            let ones = |n| 0x3f80u16.to_le_bytes().repeat(n);
+            let ids = (0..128i32).flat_map(|i| (i / 2).to_le_bytes()).collect();
+            vec![vec![ones(128 * 128), ids, ones(128 * 128), ones(128 * 128), ones(128 * 64)]]
+        });
+        assert_eq!(found, expected);
+        assert_eq!(initialized_bytes(&plan), [128 * 128 * 2]);
+        assert_eq!(plan.steps.iter().flat_map(|s| &s.assembling).count(), 1);
+    }
+}
+
 /// Direct static `within` write views eliminate DUS and `Concatenate` copies across:
 /// (1) mixed direct `rime.gemm` + retained DUS in reverse physical order across an `Op::Barrier`
 /// (zero seed elided, barrier ordering preserved, exact under `0xa5` poison memory),
@@ -7427,6 +7494,111 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
             2,
             "nested Case capturing outer Barrier starts must retain both Gather nodes: {arm_gathers:?}"
         );
+    }
+}
+
+#[test]
+fn ordered_overlapping_windows_apply_nonassociative_updates_in_input_order() {
+    for indexed in [true, false] {
+        let mut m = Maker::new(73);
+        let into = m.param(Element::S32, &[3]);
+        let width = usize::from(indexed) as u64;
+        let starts = m.param(Element::S32, &[3, width]);
+        let updates = m.param(Element::S32, &[3, 2]);
+        let scatter = Scatter {
+            unique: false, by: Some(Binary::Divide), starts: vec![Some(0), None],
+            to: vec![Along { start: indexed.then_some(0), at: Some(1), size: 2 }],
+        };
+        let out = m.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::S32, &[3]));
+        let program = m.returns(&[out]);
+        let opts = Options { deterministic: true, ..Options::default() };
+        let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let bytes = |xs: &[i32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let input = vec![vec![bytes(&[48, 108, 120]), if indexed { bytes(&[0, 1, 0]) } else { vec![] },
+            bytes(&[2, 3, 2, 5, 4, 2])]];
+        let expected = if indexed { [6, 9, 24] } else { [3, 3, 120] };
+        for target in [Target::default(), on] {
+            let plan = compile(program.clone(), &opts, &target).unwrap();
+            assert_eq!(run(&plan, &input), vec![vec![bytes(&expected)]]);
+        }
+    }
+}
+
+fn initialized_bytes(plan: &Compiled) -> Vec<usize> {
+    let mut fills = Vec::new();
+    for s in &plan.steps {
+        let mut fill = |id: usize| fills.push(plan.tensors[id].shape.bytes());
+        match &s.action {
+            Action::Zero => s.writes.iter().copied().for_each(fill),
+            Action::Launch(k) => for i in k.launches.iter().flat_map(Launch::cleared_results) {
+                fill(s.writes[i]);
+            },
+            _ => {}
+        }
+    }
+    fills
+}
+
+#[test]
+fn routed_slots_accumulate_into_the_smaller_token_allocation() {
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    for width in [4_u64, 4096] {
+        let mut make = Maker::new(87);
+        let slots = make.param(Element::F32, &[9, width]);
+        let ids = make.param(Element::S32, &[9]);
+        let zero = make.splat(0, Element::F32, &[3, width], 0);
+        let op = Op::Scatter(Scatter {
+            unique: false, starts: vec![Some(0)], by: Some(Binary::Add),
+            to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: width }],
+        });
+        let tokens = make.op(0, op, &[zero, ids, slots], (Element::F32, &[3, width]));
+        let program = make.returns(&[tokens]);
+        let plan = compile(program, &Options::default(), &target).unwrap();
+        let inputs = vec![vec![
+            (0..9 * width).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+            [0i32, 1, 1, 0, 3, 0, 3, 1, 1].into_iter().flat_map(i32::to_le_bytes).collect(),
+        ]];
+        let expected: Vec<_> = [(8u64, 3u64), (18, 4), (0, 0)].into_iter().flat_map(|(sum, count)| {
+            (0..width).flat_map(move |i| ((sum * width + count * i) as f32).to_le_bytes())
+        }).collect();
+        assert_eq!(run(&plan, &inputs), vec![vec![expected]]);
+        if width == 4 {
+            assert!(initialized_bytes(&plan).is_empty());
+        } else {
+            assert_eq!(initialized_bytes(&plan), [3 * width as usize * 4]);
+            assert_eq!(plan.steps.iter().filter(|s| matches!(s.action, Action::Launch(_))).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn cache_updates_wrap_and_follow_pages_without_touching_inactive_rows() {
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    for (name, addresses) in [("ring_step", [1, 7]), ("paged_kv_write", [9, 3])] {
+        let mlir = format!(r#""builtin.module"() ({{
+          "func.func"() <{{sym_name = "main", arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{}}],
+            function_type = (tensor<3x4x2xi32>, tensor<3x2xi32>) -> tensor<3x4x2xi32>}}> ({{
+          ^bb0(%cache: tensor<3x4x2xi32>, %in: tensor<3x2xi32>):
+            %updated = "stablehlo.custom_call"(%cache, %in) <{{api_version = 4 : i32,
+              call_target_name = "rime.{name}", backend_config = {{}}}}> :
+                (tensor<3x4x2xi32>, tensor<3x2xi32>) -> tensor<3x4x2xi32>
+            "func.return"(%updated) : (tensor<3x4x2xi32>) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let plan = compile(Program::read(mlir.as_bytes()).unwrap(), &Options::default(), &target).unwrap();
+        let cache: Vec<u8> = (1..=24i32).flat_map(i32::to_le_bytes).collect();
+        let updates: Vec<_> = (51..=56i32).flat_map(i32::to_le_bytes).collect();
+        let inp = vec![vec![cache.clone(), updates.clone()]];
+        let mut expected = cache.clone();
+        for (i, at) in addresses.into_iter().enumerate() {
+            expected[at * 8..][..8].copy_from_slice(&updates[i * 8..][..8]);
+        }
+        assert_eq!(run_with_rows(&plan, &inp, &[], None, &[[2, 3, 2], [3, 0, 0]]).unwrap(), vec![vec![expected]]);
+        assert_eq!(run_with_rows(&plan, &inp, &[], None, &[]).unwrap(), vec![vec![cache]]);
+        assert_eq!(plan.aliases[0], Some(0));
+        if name == "paged_kv_write" {
+            assert!(run_with_rows(&plan, &inp, &[], None, &[[0, 1, 1], [0, 5, 1]]).is_err());
+        }
     }
 }
 
@@ -13483,11 +13655,7 @@ fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
         let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
         let prog = m.returns(&[out_a, out_b]);
         let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
-        assert_eq!(
-            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
-            0,
-            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
-        );
+        assert!(initialized_bytes(&compiled).is_empty(), "small scatter fills belong in their block");
         assert!(
             compiled.steps.len() <= 2,
             "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",

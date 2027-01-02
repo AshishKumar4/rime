@@ -792,6 +792,16 @@ impl Step {
         index: u32,
         dtype: BufferDType,
     ) -> Result<Value, RuntimeError> {
+        self.dynamic_work_aux_view(index, 1, dtype)
+    }
+
+    /// A live vector in the same graph-owned auxiliary table as extents.
+    pub fn dynamic_work_aux_view(
+        &mut self, index: u32, count: u32, dtype: BufferDType,
+    ) -> Result<Value, RuntimeError> {
+        if index.checked_add(count).is_none_or(|end| end > self.dynamic_tables.aux) {
+            return Err(RuntimeError::Buffers("dynamic work auxiliary range exceeds the table".into()));
+        }
         if dtype.element_bytes() != size_of::<u32>() as u64 {
             return Err(RuntimeError::Buffers(format!(
                 "dynamic work aux field dtype {dtype:?} is not 4 bytes"
@@ -811,7 +821,7 @@ impl Step {
             ))
         })?;
         let base = self.dynamic_work_tables_value()?;
-        self.view_from(base, offset, dtype, &[1], size_of::<u32>() as u64)
+        self.view_from(base, offset, dtype, &[u64::from(count)], size_of::<u32>() as u64)
     }
 
     /// Views the `U32[rows * 3]` row-KV descriptor table at the start of the dynamic-work tables.
@@ -958,11 +968,12 @@ impl Step {
             }
             views.push((view, spec.needs_initialized));
         }
-        let zeroed: Vec<usize> = kernel.zeroed().map(|index| rets[index]).collect();
-        for &slot in &zeroed {
-            self.push(vec![write(slot)], Action::Fill { slot, byte: 0, span: None });
+        let effects = rime_graph::placement::launch(&args, &rets, kernel.zeroed(), &views, |slot| self.slots[slot].bytes)
+            .map_err(|why| RuntimeError::Buffers(why.into()))?;
+        for edge in effects.initialize {
+            self.push(vec![edge], Action::Fill { slot: edge.tensor, byte: 0, span: None });
         }
-        let accesses = rime_graph::placement::launch(&args, &rets, &zeroed, &views, |slot| self.slots[slot].bytes);
+        let accesses = effects.execute;
         let kernel = kernel.clone();
         let operands = |slots: Vec<usize>, contracts: Vec<BufferContract>| -> Vec<Operand> {
             let pairs = slots.into_iter().zip(contracts);

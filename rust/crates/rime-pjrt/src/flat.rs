@@ -112,7 +112,7 @@ impl Copier {
         let names: HashMap<Value, Value> = src_args.into_iter().zip(node.operands.iter().copied()).collect();
         let mut copied = self.copy_with(program, &src_nodes, names, force_no_fusion);
         if !copied.bodies.is_empty() {
-            crate::program::populate_captures(program, &mut copied.nodes, &copied.bodies);
+            crate::program::populate_captures(&mut program.bodies, &mut copied.nodes, copied.bodies.iter().map(|&(_, id)| id));
         }
         let results = node
             .results

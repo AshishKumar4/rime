@@ -177,8 +177,14 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
     # Exercise the inventory used by the build script and wheel under a
     # source-only dependency change, including modules with no public name.
     compiler, algebra = "RIME_SOURCE_DIGEST", "RIME_ALGEBRA_SOURCE_DIGEST"
+    # A binding added after this test was written must enter the same
+    # digest as the crate that supplies its computation.
+    bindings = copied / "rust/crates/rime-py/src"
+    (bindings / "pricing.rs").write_text("use rime_algebra::pricing::ChunkPriceSpec;\n", encoding="utf-8")
+    (bindings / "pricing_api.rs").write_text("use crate::pricing::price;\n", encoding="utf-8")
     inventory = parts._Sources(copied)
     for crate, module in [
+        ("rime-py", "pricing"), ("rime-py", "pricing_api"),
         ("rime-cute", "lib"), ("rime-fusion", "lib"), ("rime-pjrt", "lib"), ("rime-graph", "lib"),
         ("rime-py", "stated_py"), ("rime-py", "hooks_py"), ("rime-py", "plan_py"),
     ]:
@@ -186,7 +192,7 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
         path = copied / "rust" / "crates" / crate / "src" / f"{module}.rs"
         path.write_bytes(path.read_bytes() + b"\n")
         assert inventory.generated(compiler) != previous[0]
-        assert (inventory.generated(algebra) != previous[1]) == (module == "stated_py")
+        assert (inventory.generated(algebra) != previous[1]) == (module in {"stated_py", "pricing", "pricing_api"})
 
 
 def test_optional_cuda_registration_preserves_import_and_abi_errors(monkeypatch) -> None:

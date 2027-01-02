@@ -19,7 +19,18 @@ fn axis(layout: &Layout, i: usize, rank: usize) -> usize {
     layout.order.as_ref().map_or(i, |order| order[j])
 }
 
+pub type LayoutKernels<K> = rime_ptx::codegen::cache::Cache<(LayoutTransfer, Ty), K, crate::Error>;
+
 impl LayoutTransfer {
+    pub(crate) fn new(shape: Shape, source: Layout, target: Layout) -> Result<Self, crate::Error> {
+        // The destination word owns every byte, including physical tile padding.
+        // Strided destinations have no general inverse and may share bytes.
+        if !target.strides.is_empty() {
+            return Err(crate::Error::invalid("an executable destination requires a physical word order"));
+        }
+        Ok(Self { shape, source, target })
+    }
+
     pub fn bytes(&self) -> usize { self.target.bytes(&self.shape) }
 
     /// Use the largest naturally aligned scalar that divides the element
@@ -53,14 +64,15 @@ impl LayoutTransfer {
         require(&element, dims.iter().product());
         let mut coords = element.unravel(&dims, grid);
         let mut first = layout.tile_dims.len();
-        for &k in layout.tile_sizes.iter().rev() {
+        for bounds in layout.untile() {
+            let k = bounds.len();
             first -= k;
             let tile = coords.split_off(coords.len() - k);
             let begin = coords.len() - k;
             for (i, inner) in tile.iter().enumerate() {
                 let outer = &mut coords[begin + i];
                 *outer = outer.clone().times(layout.tile_dims[first + i]).plus(inner);
-                require(outer, layout.tile_bounds[first + i]);
+                require(outer, bounds[i]);
             }
         }
         let mut logical = vec![Index::default(); rank];

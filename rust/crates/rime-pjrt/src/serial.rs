@@ -37,7 +37,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 31;
+const FORMAT: u32 = 32;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -812,6 +812,10 @@ variants!(Op {
 });
 variants!(crate::program::WorkField {
     0 => Rows, 1 => DecodeSteps, 2 => LoopPasses, 3 => EarlyExit, 4 => BranchSelector, 5 => MoeCounts,
+    6 => Destinations(rows),
+});
+variants!(rime_graph::placement::CacheRows {
+    0 => Ring { streams, length }, 1 => Paged { pages, size },
 });
 fields!(CustomCall {
     target, api_version, has_side_effect, config, aliases,

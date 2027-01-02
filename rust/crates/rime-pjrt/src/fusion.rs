@@ -748,7 +748,7 @@ fn setting(value: &AttrVal) -> Setting {
     }
 }
 
-fn attr(setting: &Setting) -> AttrVal {
+pub(crate) fn attr(setting: &Setting) -> AttrVal {
     match setting {
         Setting::Bool(value) => AttrVal::Bool(*value),
         Setting::Integer(value) => AttrVal::I64(*value),

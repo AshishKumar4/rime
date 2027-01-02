@@ -373,6 +373,32 @@ fn mlir_program(code: &str) -> PJRT_Program {
     mlir_program_bytes(code.as_bytes())
 }
 
+#[test]
+fn portable_stablehlo_is_the_same_program_online_and_offline() {
+    let client = open();
+    let topology = get!(Client_TopologyDescription(PJRT_Client_TopologyDescription_Args { client })).topology;
+    let code = include_bytes!("../../tests/fixtures/add_one.1.27.3.plain.mlirbc");
+    for name in [c"mlir", c"stablehlo", c"vhlo"] {
+        let mut program = mlir_program_bytes(code);
+        program.format = name.as_ptr();
+        program.format_size = name.to_bytes().len();
+        let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const program })).executable;
+        let live = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+            loaded_executable: loaded,
+        })).executable;
+        let offline = get!(Compile(PJRT_Compile_Args { topology, program: &raw const program })).executable;
+        let mut fingerprints = Vec::new();
+        for executable in [offline, live] {
+            let fp = get!(Executable_Fingerprint(PJRT_Executable_Fingerprint_Args { executable }));
+            fingerprints.push(string(fp.executable_fingerprint, fp.executable_fingerprint_size));
+            get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+        }
+        assert_eq!(fingerprints[0], fingerprints[1]);
+        get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    }
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
 /// The program that adds one to three numbers, and that program on the first device.
 fn add_one(client: *mut PJRT_Client) -> (*mut PJRT_Executable, *mut PJRT_LoadedExecutable) {
     let program = mlir_program(include_str!("../../tests/fixtures/add_one.generic.mlir"));
@@ -1033,15 +1059,25 @@ fn op_sharding_retains_gspmd_placement_and_subgroup_order() {
             [vec![8, 1, 26, 1, 1, 34, 1, 1]]);
         assert_eq!(Shardings::of_results(&compiled.splits.1, &compiled.placements.1).messages, [vec![8, 4]]);
     }
-    let mut meshes = crate::sharding::Meshes::default();
-    meshes.devices = 8;
-    let describe = |s| boundary_sharding(None, Some(&meshes.legacy(s, 1).unwrap()));
-    assert_eq!(describe("{manual}"), [8, 4]);
-    assert_eq!(describe("{maximal device=5}"), [8, 1, 26, 1, 1, 34, 1, 5]);
-    assert_eq!(describe("{devices=[2,2,2]<=[2,4]T(1,0) last_tile_dims={manual,replicated}}"),
-        [8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 4, 1, 5, 2, 6, 3, 7, 66, 2, 4, 0]);
-    assert_eq!(describe("{devices=[2,2,2]<=[8] last_tile_dims={replicated, replicated}}"),
-        [8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 1, 2, 3, 4, 5, 6, 7, 66, 2, 0, 0]);
+    let client = Client::new(Box::new(Host::new(8)));
+    let input = "{devices=[2,2,2]<=[2,4]T(1,0) last_tile_dims={manual,replicated}}";
+    let output = "{devices=[2,2,2]<=[8] last_tile_dims={replicated, replicated}}";
+    let program = format!(r#""builtin.module"() ({{
+      "func.func"() <{{sym_name = "main", function_type = (tensor<8xi32>) -> tensor<8xi32>,
+        arg_attrs = [{{mhlo.sharding = "{input}"}}], res_attrs = [{{mhlo.sharding = "{output}"}}]}}> ({{
+      ^bb0(%x: tensor<8xi32>):
+        "func.return"(%x) : (tensor<8xi32>) -> ()
+      }}) : () -> ()
+    }}) {{mhlo.num_partitions = 8 : i32}} : () -> ()"#);
+    let exec = client.compile(program.as_bytes(), &[26, 2, 40, 8]).unwrap();
+    let reloaded = client.deserialize(&exec.serialize().unwrap(), None).unwrap();
+    for e in [exec, reloaded] {
+        let handle = ExecutableHandle::new(Arc::new(e)).unwrap();
+        assert_eq!(handle.input_shardings.messages,
+            [vec![8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 4, 1, 5, 2, 6, 3, 7, 66, 2, 4, 0]]);
+        assert_eq!(handle.output_shardings.messages,
+            [vec![8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 1, 2, 3, 4, 5, 6, 7, 66, 2, 0, 0]]);
+    }
 }
 
 /// As XLA writes them down: numbers of fields, and lengths of what is packed.
@@ -2971,7 +3007,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: reloaded }));
     assert_eq!(INST_DELETER_CALLS.load(Ordering::Acquire), 2);
 
-    // 4. Explicit non-empty `result_tilings` is rejected cleanly.
+    // 4. The physical result can include padding beyond the handler’s logical shape.
     let tiled_mlir = r#""builtin.module"() ({
       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
       ^bb0(%x: tensor<4xf32>):
@@ -2983,14 +3019,13 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         "func.return"(%y) : (tensor<4xf32>) -> ()
       }) : () -> ()
     }) : () -> ()"#;
-    let mut tiled_prog = mlir_program(tiled_mlir);
-    assert_eq!(
-        ask!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw mut tiled_prog }))
-            .1
-            .unwrap_err()
-            .0,
-        PJRT_Error_Code_UNIMPLEMENTED
-    );
+    let tiled_prog = mlir_program(tiled_mlir);
+    let tiled = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const tiled_prog })).executable;
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: tiled }));
+    let bad_tile = tiled_mlir.replace("[8]", "[0]");
+    let invalid = mlir_program(&bad_tile);
+    assert_eq!(ask!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const invalid }))
+        .1.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
 
     // 5. Lossless FFI error code + message propagation.
     let err_mlir = r#""builtin.module"() ({
@@ -4840,6 +4875,16 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     // Col-major written `[1, 14, 22, 35, 43, 56]` unpermuted back to row-major `[2, 3]` -> `[1, 22, 43, 14, 35, 56]`.
     assert_eq!(values(cc_out), vec![1.0, 22.0, 43.0, 14.0, 35.0, 56.0]);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: cc_out }));
+    // Tiling the [3, 2] physical plane by [3, 1] interleaves
+    // columns back into row order. FFI still receives [2, 3].
+    let tiled = cc_mlir.replace("result_layouts =",
+        "result_tilings = [[dense<[3, 1]> : tensor<2xindex>]], result_layouts =");
+    let tiled_prog = mlir_program(&tiled);
+    let tiled_exec = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const tiled_prog })).executable;
+    let tiled_out = run(tiled_exec, &raw mut exec_opts, cc_in);
+    assert_eq!(values(tiled_out), vec![1.0, 14.0, 22.0, 35.0, 43.0, 56.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: tiled_out }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: tiled_exec }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: cc_in }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: cc_exec }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));

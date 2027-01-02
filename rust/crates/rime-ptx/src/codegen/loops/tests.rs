@@ -358,7 +358,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
     let loops = one(vec![buffer(Ty::Bf16, rows * columns)], buffer(Ty::F32, columns), part);
-    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[], scalars: &[] };
+    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[], initial: &[], scalars: &[] };
     let mut sums = vec![0.0; columns as usize];
     let input: Vec<_> = (0..rows * columns).flat_map(|at| {
         let x = ((at * 19) % 137) as f32;
@@ -1189,7 +1189,8 @@ fn loops_that_make_no_sense_are_refused() {
     };
     assert_eq!([3, 5, 6, 8].map(divided), [false, false, true, true]);
 
-    // Only what was there before can be combined with, or stay; by an instruction there is, where something is true.
+    // An additive scatter either consumes its input or starts at zero.
+    // A partial overwrite still needs its original destination.
     let sums = || scattered(Ty::F32, (5, 8), 8, Some(Binary::Add));
     let is_refused = |change: &dyn Fn(&mut Loops)| {
         let mut loops = sums();
@@ -1197,7 +1198,15 @@ fn loops_that_make_no_sense_are_refused() {
         matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))
     };
     assert!(!is_refused(&|_| {}));
-    assert!(is_refused(&|loops| loops.in_place.clear()));
+    let mut fresh = sums();
+    fresh.in_place.clear();
+    let kernel = emit(&fresh, TargetSm::Sm103a).unwrap();
+    assert_eq!(kernel.formal_abi.zeroed_ret_indices, [0]);
+    assert!(kernel.formal_abi.allowed_aliases.is_empty());
+    assert!(is_refused(&|loops| {
+        loops.in_place.clear();
+        loops.parts[0].stores[0].by = None;
+    }));
     assert!(is_refused(&|loops| loops.parts[0].stores[0].by = Some(Binary::Subtract)));
     assert!(is_refused(&|loops| loops.parts[0].stores[0].when = Some(0)));
 
@@ -6358,7 +6367,7 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         };
         let phase_written = write::write_phases(&phases, &facts, device).expect("write_phases col_var");
         assert_eq!(phase_written.turns, written.turns, "write_phases must share multi-stage turn bound");
-        let buffers = Buffers { inputs: &col_var.inputs, outputs: &col_var.outputs, in_place: &[], scalars: &[] };
+        let buffers = Buffers { inputs: &col_var.inputs, outputs: &col_var.outputs, in_place: &[], initial: &[], scalars: &[] };
         let kernel =
             certified(Emitter::Loops, written, &buffers, (BLOCK, 0), facts, LoopsLaunch::default()).expect("certify col_var");
         let x: Vec<f32> = (0..(rows * k_len * cols) as usize).map(|i| ((i * 13) % 29) as f32 - 14.0).collect();
@@ -7893,4 +7902,31 @@ fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
         scalars: Vec::new(),
     };
     assert!(emit(&bad_store, TargetSm::Sm100a).is_err(), "fold-only value stored to non-fold index must fail");
+}
+
+#[test]
+fn expert_order_accounts_for_padded_counter_sweeps_and_full_histogram_reads() {
+    let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+    facts.multiprocessors = 148;
+    for slots in [8, 65_536] {
+        let order = StableOrder::new(slots, 513, false, facts).unwrap();
+        let scatter = order.passes().last().unwrap();
+        let (abi, _) = scatter.plan(facts).unwrap();
+        let threads = u64::from(abi.required_block[0]);
+        let blocks = u64::from(order.blocks());
+        let turns = u64::from(slots).div_ceil(blocks * threads);
+        let lanes = blocks * turns * threads;
+        let price = scatter.work();
+        let shared_sweeps = lanes * (12 * (threads / 32) + 4);
+        assert!(price.shared_bytes >= shared_sweeps as f64);
+        assert!(price.l2_bytes >= (blocks * order.scratch_bytes() + lanes * 4) as f64);
+        if slots == 8 {
+            assert_eq!(order.scratch_bytes(), 0);
+            assert!(price.shared_bytes >= (shared_sweeps + 16 * threads) as f64);
+        } else {
+            let previous = u64::from(slots).div_ceil(threads * (threads / 32));
+            assert!(blocks > previous, "previous {previous}, selected {blocks}");
+            assert_eq!(order.passes().count(), 2);
+        }
+    }
 }

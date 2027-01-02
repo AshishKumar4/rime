@@ -3,7 +3,7 @@
 //! above it. Tiles split trailing physical axes, outer coordinates first.
 
 mod transfer;
-pub use transfer::LayoutTransfer;
+pub use transfer::{LayoutKernels, LayoutTransfer};
 
 use crate::abi::pjrt_abi;
 use crate::options;
@@ -16,7 +16,7 @@ pub(crate) struct Layout {
     pub strides: Vec<i64>,
     pub tile_dims: Vec<i64>,
     pub tile_sizes: Vec<usize>,
-    physical: Vec<u64>,
+    pub(crate) physical: Vec<u64>,
     tile_bounds: Vec<u64>,
     element_bits: u32,
     tail_alignment: u64,
@@ -182,6 +182,16 @@ impl Layout {
         layout.physical = physical;
         layout.span = Some(bytes as usize);
         Ok(layout)
+    }
+
+    /// Restore the pre-tile dimensions in reverse order. Interleaving
+    /// each quotient with its remainder makes their merge a reshape.
+    pub(crate) fn untile(&self) -> impl Iterator<Item = &[u64]> {
+        let mut at = self.tile_bounds.len();
+        self.tile_sizes.iter().rev().map(move |&rank| {
+            at -= rank;
+            &self.tile_bounds[at..at + rank]
+        })
     }
 
     pub fn bytes(&self, shape: &Shape) -> usize {

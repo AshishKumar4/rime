@@ -11,9 +11,8 @@
 //! there: rows that go to places apart along those dimensions then meet nowhere, as their windows along the others are
 //! the same.
 
-use crate::Error;
 use crate::number::Element;
-use crate::program::{Along, Binary, Body, Compare, Gather, Node, Op, Scatter, Shape};
+use crate::program::{Along, Binary, Body, Compare, Gather, Node, Op, Scatter, Shape, Value};
 
 use super::Maker;
 
@@ -28,7 +27,7 @@ enum Place {
 
 /// How updates combined `by` this, of `element`, are to be put in one order: not at all, where they come to the same in
 /// any; by combining those of a place with each other first, where that comes to what combining them one by one with
-/// what is there does; or not in any way here.
+/// what is there does; or in a counted loop when the combiner is order-sensitive.
 enum Combined {
     InAnyOrder,
     WithEachOther,
@@ -50,27 +49,32 @@ pub(crate) const fn ordered_fold(op: Binary, element: Element) -> bool {
 }
 
 impl Maker<'_> {
+    fn row_at(&mut self, value: Value, index: Value) -> Value {
+        let Shape { element, mut dims } = self.shape(value);
+        dims[0] = 1;
+        let zero = self.all(self.values[index].element, &[], 0);
+        let mut args = vec![value, index];
+        args.resize(1 + dims.len(), zero);
+        self.op(Op::DynamicSlice, &args, element, &dims)
+    }
+
     /// Has what `node`, a scatter, computes be its updates that go to one place combined in the order they are given;
     /// whether it is. It is not where they come to the same in any order, or no two go to one place.
-    pub(super) fn orderly(&mut self, scatter: &Scatter, node: &Node) -> Result<bool, Error> {
+    pub(super) fn orderly(&mut self, scatter: &Scatter, node: &Node) -> bool {
         let [into, starts, updates] = node.operands[..] else {
-            return Ok(false);
+            return false;
         };
         let (whole, given) = (self.shape(into), self.shape(updates));
         if whole.count() == 0 || given.count() == 0 {
             self.becomes(into, node.results[0]);
-            return Ok(true);
+            return true;
         }
         if scatter.unique {
-            return Ok(false);
+            return false;
         }
         match combined(scatter.by, whole.element) {
-            Combined::InAnyOrder => return Ok(false),
-            Combined::WithEachOther => {}
-            Combined::OneByOne => {
-                let why = format!("a scatter that combines {} by {:?}, in no one order", whole.element, scatter.by);
-                return Err(Error::unimplemented(format!("{why}, under deterministic ops")));
-            }
+            Combined::InAnyOrder => return false,
+            Combined::WithEachOther | Combined::OneByOne => {}
         }
         // The dimensions of the updates that their starts are along, in the starts' order; the operand's that each
         // update has one place along, by a start or by being of a batch, and of those the ones a window is wide along;
@@ -92,8 +96,9 @@ impl Maker<'_> {
         let count: u64 = sizes.iter().product();
         let spread: Vec<u64> = wide.iter().map(|dim| scatter.to[*dim].size).collect();
         let rows = count * spread.iter().product::<u64>();
-        if rows == 1 {
-            return Ok(false);
+        let sequential = scatter.by.is_some_and(|by| ordered_fold(by, given.element));
+        if rows == 1 && !sequential {
+            return false;
         }
         // The updates as rows: those of each update along the dimensions its start places, one after another, each the
         // rest of its window.
@@ -108,6 +113,22 @@ impl Maker<'_> {
         // manufacturing an index to send the other rows out of bounds.
         if indexed.is_empty() {
             let dims: Vec<_> = scatter.to.iter().map(|along| along.size).collect();
+            if let Some(by) = scatter.by.filter(|_| sequential) {
+                let mut old = into;
+                for (dim, &size) in dims.iter().enumerate() { old = self.slice(old, dim, (0, size)); }
+                let row = self.counted(rows, &[old], |b, i, acc| {
+                    let update = b.row_at(in_rows, i);
+                    let update = b.reshape(update, &dims);
+                    vec![b.binary(by, acc[0], update)]
+                })[0];
+                let output = if dims == whole.dims { row } else {
+                    let zero = self.all(Element::S64, &[], 0);
+                    let operands = [&[into, row][..], &vec![zero; dims.len()]].concat();
+                    self.like(Op::DynamicUpdateSlice, &operands)
+                };
+                self.becomes(output, node.results[0]);
+                return true;
+            }
             let row = match scatter.by {
                 None => self.slice(in_rows, 0, (rows - 1, rows)),
                 Some(by) => {
@@ -130,7 +151,7 @@ impl Maker<'_> {
                 row = self.like(Op::DynamicUpdateSlice, &operands);
             }
             self.becomes(row, node.results[0]);
-            return Ok(true);
+            return true;
         }
 
         // Where each row goes, as one number over the dimensions a start places, which orders places as the operand
@@ -170,6 +191,37 @@ impl Maker<'_> {
         let nowhere = self.all(Element::S64, &per_row, places as i64);
         let key = self.select(inside, key, nowhere);
         let key = self.reshape(key, &[rows]);
+        let mut to = scatter.to.clone();
+        for (nth, (dim, _)) in indexed.iter().enumerate() {
+            to[*dim] = Along { start: Some(nth), at: None, size: 1 };
+        }
+        let windowed = rest.iter().filter(|dim| scatter.to[**dim].at.is_some());
+        windowed.enumerate().for_each(|(nth, dim)| to[*dim].at = Some(1 + nth));
+        let starts_are = vec![Some(0), None];
+        let coordinates = |b: &mut Maker<'_>, key| {
+            let mut stride = places;
+            let mut along = Vec::with_capacity(indexed.len());
+            for (nth, (dim, _)) in indexed.iter().enumerate() {
+                stride /= whole.dims[*dim];
+                let at = b.by(Binary::Divide, key, stride as i64);
+                let at = if nth == 0 { at } else { b.by(Binary::Remainder, at, whole.dims[*dim] as i64) };
+                along.push(b.reshape(at, &[rows, 1]));
+            }
+            b.concatenate(&along, 1)
+        };
+        if sequential {
+            // For a non-associative combiner each window consumes the
+            // immediately preceding result. Its row still runs in parallel.
+            let addresses = coordinates(self, key);
+            let op = Op::Scatter(Scatter { unique: true, to, starts: starts_are, by: scatter.by });
+            let output = self.counted(rows, &[into], |b, i, state| {
+                let pos = b.row_at(addresses, i);
+                let row = b.row_at(in_rows, i);
+                vec![b.like(op, &[state[0], pos, row])]
+            })[0];
+            self.becomes(output, node.results[0]);
+            return true;
+        }
         let key_element = if places < i32::MAX as u64 { Element::S32 } else { Element::S64 };
         let key = self.convert(key, key_element);
 
@@ -218,24 +270,7 @@ impl Maker<'_> {
         let key = self.select(last, key, nowhere);
         let key = self.convert(key, Element::S64);
 
-        // Where each goes along each dimension a start places: past the end of the first where it goes nowhere.
-        let mut stride = places;
-        let mut along = Vec::with_capacity(indexed.len());
-        for (nth, (dim, _)) in indexed.iter().enumerate() {
-            stride /= whole.dims[*dim];
-            let at = self.by(Binary::Divide, key, stride as i64);
-            let at = if nth == 0 { at } else { self.by(Binary::Remainder, at, whole.dims[*dim] as i64) };
-            along.push(self.reshape(at, &[rows, 1]));
-        }
-        let starts = self.concatenate(&along, 1);
-        let mut to = scatter.to.clone();
-        for (nth, (dim, _)) in indexed.iter().enumerate() {
-            to[*dim] = Along { start: Some(nth), at: None, size: 1 };
-        }
-        let windowed = rest.iter().filter(|dim| scatter.to[**dim].at.is_some());
-        windowed.enumerate().for_each(|(nth, dim)| to[*dim].at = Some(1 + nth));
-        // What is there, combined with all that goes there, put there.
-        let starts_are = vec![Some(0), None];
+        let starts = coordinates(self, key);
         let updates = match scatter.by {
             Some(by) => {
                 let there = Op::Gather(Gather { from: to.clone(), starts: starts_are.clone() });
@@ -247,6 +282,6 @@ impl Maker<'_> {
         let put = Op::Scatter(Scatter { unique: true, to, starts: starts_are, by: None });
         let found = self.like(put, &[into, starts, updates]);
         self.becomes(found, node.results[0]);
-        Ok(true)
+        true
     }
 }

@@ -295,6 +295,19 @@ fn gspmd_boundary_placement_controls_data_and_partitions() {
     let module = source("{maximal device=1}", 1);
     let loaded = client.compile(module.as_bytes(), &[]).unwrap();
     assert_eq!(loaded.devices(), [1]);
+    for (name, bytes) in [
+        ("i1", [0, 1, 1, 0]), ("ui2", [3, 0, 2, 1]), ("i4", [15, 7, 8, 0]),
+    ] {
+        let code = source("{maximal device=1}", 2).replace("4xf32", &format!("4x{name}"));
+        let program = Program::read(code.as_bytes()).unwrap();
+        let opts = Options { partitions: 2, ..Options::default() };
+        let owners = vec![vec![vec![0; 4]], vec![bytes.to_vec()]];
+        for device in [None, Some(B200)] {
+            let target = Target { device, devices: vec![0, 1], ..Target::default() };
+            let plan = compile(program.clone(), &opts, &target).unwrap();
+            assert_eq!(run(&plan, &owners), vec![owners[1].clone(); 2]);
+        }
+    }
     let data = |index: u32| vec![[0x80000000u32, 0x7fc00029, index, 0xfefeffff]
         .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()];
     for (placement, n) in [
