@@ -419,13 +419,13 @@ fn transaction_bytes(
 }
 
 /// The parameter the tensor map in `register` was read from, for a producer whose loop starts at `start`: the
-/// register's only writes in the kernel are `mov.u64 r, <param>` and `cvta.param.u64 r, r` right after it, both before
+/// register's only writes in the kernel are `mov.u64 r, <param>` and `cvta.param.u64 r, r`, in that order, both before
 /// the loop, and no branch passes them on the way to it.
 fn map_parameter(stmts: &[PtxStmt], start: usize, register: &str) -> Result<String, String> {
     let writes: Vec<usize> =
         (0..stmts.len()).filter(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, register))).collect();
     let param = match writes[..] {
-        [read, converted] if converted == read + 1 && converted < start && !bypassed(stmts, read, start) => {
+        [read, converted] if converted < start && !bypassed(stmts, read, start) && !bypassed(stmts, converted, start) => {
             let cvta = matches!(&stmts[converted], PtxStmt::Op { guard: None, inst: PtxInst::Scalar {
                 op: ScalarOp::CvtaParamU64, srcs, ..
             } } if matches!(srcs.as_slice(), [Operand::Reg(src)] if src.as_str() == register));
@@ -1109,39 +1109,85 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<RingEffec
 
 type TemplateMatchSpan = (usize, usize, Option<(usize, usize)>);
 
-/// Check each protocol event and return the inclusive `(issue_start, issue_end)` slice of the template's
-/// TMA `Item::Issue { loads: true, .. }` stage when present.
+/// Resolve local control edges bijectively. A branch to a block outside
+/// the side still has to use the exit that the caller supplied.
+struct LocalEdges<'a> {
+    blocks: BTreeSet<&'a str>,
+    targets: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> LocalEdges<'a> {
+    fn matches(&mut self, expected: &'a PtxStmt, actual: &'a PtxStmt) -> bool {
+        let (block, target) = match (expected, actual) {
+            (PtxStmt::Label(block), PtxStmt::Label(target)) => (block.as_str(), target.as_str()),
+            (PtxStmt::Op { guard: a, inst: PtxInst::Bra { target: block } },
+             PtxStmt::Op { guard: b, inst: PtxInst::Bra { target } })
+                if a == b && self.blocks.contains(block.as_str()) => (block.as_str(), target.as_str()),
+            _ => return expected == actual,
+        };
+        if let Some(&previous) = self.targets.get(block) {
+            return previous == target;
+        }
+        if self.targets.values().any(|&previous| previous == target) {
+            return false;
+        }
+        self.targets.insert(block, target);
+        true
+    }
+}
+
 fn matched_with_issue(
     stmts: &[PtxStmt],
     template: &Template,
     effects: &mut RingEffects,
 ) -> Result<TemplateMatchSpan, String> {
-    let name = &template.name;
-    // Anchored at its first label, which is the kernel's only one of that name.
-    let label_of = |item: &Item| match item {
-        Item::Stmt(stmt) => match &**stmt {
-            PtxStmt::Label(label) => Some(label.clone()),
-            PtxStmt::Op { .. } => None,
-        },
+    // The first concrete operation precedes any open stage. Prefix
+    // labels have no semantics independent of their incoming edges.
+    let (offset, first) = template.items.iter().enumerate().find_map(|(index, item)| match item {
+        Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { .. }) => Some((index, &**stmt)),
         _ => None,
-    };
-    let first_label = template.items.iter().position(|item| label_of(item).is_some());
-    let Some(anchor) = first_label.and_then(|i| label_of(&template.items[i])) else {
-        return Err(format!("{name}: its template has no label"));
-    };
-    let labelled: Vec<usize> =
-        (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Label(l) if *l == anchor)).collect();
-    let &[at] = labelled.as_slice() else {
-        return Err(format!("{name}: its loop label {anchor} is not printed once"));
-    };
-    let start = at.checked_sub(first_label.unwrap_or(0)).ok_or_else(|| format!("{name}: it starts before the kernel"))?;
+    }).ok_or_else(|| format!("{}: no protocol operation", template.name))?;
+    let mut failure = None;
+    for (pc, op) in stmts.iter().enumerate() {
+        if op != first || effects.required.contains(&pc) {
+            continue;
+        }
+        let Some(start) = pc.checked_sub(offset) else { continue };
+        let mut found = RingEffects::default();
+        match match_side(stmts, template, start, &mut found) {
+            Ok(span) if found.required.is_disjoint(&effects.required) => {
+                effects.required.extend(found.required);
+                return Ok(span);
+            }
+            Ok(_) => failure = Some(format!("{}: overlapping protocol events", template.name)),
+            Err(why) => failure = Some(why),
+        }
+    }
+    Err(failure.unwrap_or_else(|| format!("{}: missing protocol entry", template.name)))
+}
+
+fn match_side(
+    stmts: &[PtxStmt],
+    template: &Template,
+    start: usize,
+    effects: &mut RingEffects,
+) -> Result<TemplateMatchSpan, String> {
+    let name = &template.name;
+    let blocks = template.items.iter().filter_map(|item| {
+        if let Item::Stmt(stmt) = item && let PtxStmt::Label(block) = &**stmt {
+            Some(block.as_str())
+        } else {
+            None
+        }
+    }).collect();
+    let mut edges = LocalEdges { blocks, targets: HashMap::new() };
     let mut q = start;
     let mut issue_span = None;
     let mut steady_prep_span: Option<(usize, usize)> = None;
     for (i, item) in template.items.iter().enumerate() {
         match item {
             Item::Stmt(expected) => {
-                if stmts.get(q) != Some(&**expected) {
+                if !stmts.get(q).is_some_and(|op| edges.matches(expected, op)) {
                     let found = stmts.get(q).map_or_else(|| "the kernel's end".to_owned(), |s| format!("`{s}`"));
                     return Err(format!("{name}: `{expected}` expected, {found} printed"));
                 }
@@ -1157,7 +1203,8 @@ fn matched_with_issue(
                 let Some(Item::Stmt(next)) = template.items.get(i + 1) else {
                     return Err(format!("{name}: a stage ends its template"));
                 };
-                let until = (q..stmts.len()).find(|&j| stmts[j] == **next).ok_or_else(|| format!("{name}: `{next}` never printed"))?;
+                let until = (q..stmts.len()).find(|&j| edges.matches(next, &stmts[j]))
+                    .ok_or_else(|| format!("{name}: missing event {next}"))?;
                 inert(&stmts[q..until], item, &template.inputs, ClusterIssue { kernel: stmts, entry: start })
                     .map_err(|why| format!("{name}: {why}"))?;
                 if matches!(item, Item::Issue { loads: true, .. }) && q < until {
@@ -1729,6 +1776,28 @@ mod tests {
     }
 
     /// Every ring the engines print, at every depth with its steps known or not and on both transports, is its template.
+    #[test]
+    fn ring_obligations_follow_edges_through_local_label_renaming() {
+        for stages in [1, 2, 4] {
+            let (mut stmts, rings) = pipelined_kernel(stages, None);
+            let before = check_rings(&stmts, &rings).unwrap();
+            for stmt in &mut stmts {
+                match stmt {
+                    PtxStmt::Label(label) | PtxStmt::Op { inst: PtxInst::Bra { target: label }, .. } =>
+                        *label = format!("renamed_{label}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(before.required, check_rings(&stmts, &rings).unwrap().required);
+            let (pc, _) = back_edges(&stmts).into_iter().find(|(head, tail)| {
+                before.required.contains(head) && before.required.contains(tail)
+            }).unwrap();
+            let PtxStmt::Label(label) = &mut stmts[pc] else { unreachable!() };
+            label.push_str("_unreachable");
+            assert!(check_rings(&stmts, &rings).is_err());
+        }
+    }
+
     #[test]
     fn every_printed_ring_is_its_template() {
         for stages in 1..=6 {

@@ -563,7 +563,6 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 inductive codegen.legalize.IsaLegalityError where
 | NotCudaTarget : codegen.legalize.IsaLegalityError
 | CatalogFactUnavailable : codegen.legalize.IsaLegalityError
-| RequiresArchAcceleratedTarget : codegen.legalize.IsaLegalityError
 | FamilyUnsupportedOnTarget : codegen.legalize.IsaLegalityError
 | UnsupportedDTypeForTarget : codegen.legalize.IsaLegalityError
 | TmaUnsupportedOnTarget : codegen.legalize.IsaLegalityError
@@ -666,21 +665,20 @@ structure codegen.attention.plan.AttentionPlanRequest where
   requested_stages : Std.U32
   requested_splits : Std.U32
 
-/-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
+/-- [rime_ptx::codegen::legalize::ProductPath]
     Source: 'crates/rime-ptx/src/codegen/legalize.rs'
     Visibility: public -/
 @[rime_discriminant isize]
-inductive codegen.legalize.NvidiaIsaFamily where
-| AmpereAdaMmaSync : codegen.legalize.NvidiaIsaFamily
-| HopperWgmmaTma : codegen.legalize.NvidiaIsaFamily
-| BlackwellTcgen05Tmem : codegen.legalize.NvidiaIsaFamily
-| BlackwellConsumerMmaTma : codegen.legalize.NvidiaIsaFamily
+inductive codegen.legalize.ProductPath where
+| MmaSync : Bool → codegen.legalize.ProductPath
+| Wgmma : codegen.legalize.ProductPath
+| Tcgen05 : codegen.legalize.ProductPath
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   block_q : Std.U32
   block_kv : Std.U32
   head_dim : Std.U32
@@ -703,7 +701,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   is_bwd : Bool
   dtype : codegen.ir.MmaDType
   block_q : Std.U32
@@ -747,7 +745,7 @@ structure codegen.legalize.RingTiming where
     Visibility: public -/
 structure codegen.legalize.NvidiaTargetFacts where
   target_sm : rime_facts.TargetSm
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   max_smem_bytes : Std.U32
   smem_per_sm : Std.U32
   reserved_smem_per_cta : Std.U32
@@ -896,7 +894,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   tile_m : Std.U32
   tile_n : Std.U32
   tile_k : Std.U32
@@ -991,7 +989,7 @@ structure codegen.legalize.IsaRequest where
     Source: 'crates/rime-ptx/src/codegen/legalize.rs'
     Visibility: public -/
 structure codegen.legalize.LegalizedIsaPlan where
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   ptx_version : (Std.U32 × Std.U32)
   max_smem_bytes : Std.U32
   max_tmem_columns : Std.U32
@@ -1079,7 +1077,7 @@ structure codegen.recurrence.plan.RecurrencePlanRequest where
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs'
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrenceLaunchPlan where
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   chunk_size : Std.U32
   key_dim : Std.U32
   value_block : Std.U32
@@ -1097,7 +1095,7 @@ structure codegen.recurrence.plan.RecurrenceLaunchPlan where
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs'
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
-  family : codegen.legalize.NvidiaIsaFamily
+  family : codegen.legalize.ProductPath
   stage : codegen.recurrence.RecurrenceStage
   decay : codegen.recurrence.DecayKind
   dtype : codegen.ir.MmaDType

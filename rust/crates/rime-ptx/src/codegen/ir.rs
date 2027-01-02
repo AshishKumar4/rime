@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use rime_facts::TargetSm;
 
-use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, Tcgen05A, WgmmaA};
+use crate::codegen::inst::{EmitPtx, immediate as n, register as r, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, Tcgen05A, WgmmaA};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::ratchet::Emitter;
 
@@ -486,19 +486,10 @@ pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
     }
 }
 
-fn emit_smem_desc_pack(
-    body: &mut Vec<String>,
-    desc_reg: &str,
-    desc_base_expr: &str,
-    src32_reg: &str,
-    tmp32_reg: &str,
-    tmp64_reg: &str,
-) {
-    body.extend([
-        format!("shr.u32 {tmp32_reg}, {src32_reg}, 4;"),
-        format!("and.b32 {tmp32_reg}, {tmp32_reg}, 0x3FFF;"),
-        format!("cvt.u64.u32 {tmp64_reg}, {tmp32_reg};"),
-        format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
+fn emit_smem_desc_pack(body: &mut impl EmitPtx, dst: &str, template: u64, field: &str, wide: &str) {
+    body.emit_all([
+        PtxStmt::scalar(ScalarOp::CvtU64U32, wide, [r(field)]),
+        PtxStmt::scalar(ScalarOp::OrB64, dst, [r(wide), n(template)]),
     ]);
 }
 
@@ -508,27 +499,22 @@ fn emit_smem_desc_pack(
 /// via `add.u64 {desc_reg}, {desc_reg}, {(off - prev) >> 4};` with zero carry into LBO bits
 /// `[29:16]`, keeping descriptors uniform across unrolled `tcgen05` / `wgmma` K-loops.
 pub fn emit_smem_desc_step(
-    body: &mut Vec<String>,
-    (desc_reg, desc_base_expr): (&str, &str),
+    body: &mut impl EmitPtx,
+    (desc_reg, template): (&str, u64),
     (base_reg, off, prev_off): (&str, u32, Option<u32>),
     (step_reg, tmp64_reg): (&str, &str),
 ) {
     debug_assert!(off.is_multiple_of(16), "SMEM descriptor offset {off} must be 16-byte aligned");
     match prev_off {
         None => {
-            let src_reg = if off == 0 {
-                base_reg
-            } else {
-                body.push(format!("add.u32 {step_reg}, {base_reg}, {off};"));
-                step_reg
-            };
-            emit_smem_desc_pack(body, desc_reg, desc_base_expr, src_reg, step_reg, tmp64_reg);
+            emit_smem_desc_field_base(body, step_reg, base_reg, None, off);
+            emit_smem_desc_pack(body, desc_reg, template, step_reg, tmp64_reg);
         }
         Some(prev) => {
             debug_assert!(off >= prev, "SMEM descriptor offset must be non-decreasing ({off} < {prev})");
             let delta = (off - prev) >> 4;
             if delta != 0 {
-                body.push(format!("add.u64 {desc_reg}, {desc_reg}, {delta};"));
+                body.emit(PtxStmt::scalar(ScalarOp::AddU64, desc_reg, [r(desc_reg), n(delta.into())]));
             }
         }
     }
@@ -539,34 +525,31 @@ pub fn emit_smem_desc_step(
 /// `(addr >> 4) < 0x4000`, so adding any aligned in-tile byte delta `((off - base_off) >> 4)` in
 /// `u32` never carries out of bits `[13:0]`.
 fn emit_smem_desc_field_base(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dst32: &str,
     base_reg: &str,
     extra_reg: Option<&str>,
     base_off: u32,
 ) {
-    let src32 = match extra_reg {
-        Some(ex) => {
-            body.push(format!("add.u32 {dst32}, {base_reg}, {ex};"));
-            if base_off != 0 {
-                body.push(format!("add.u32 {dst32}, {dst32}, {base_off};"));
-            }
-            dst32
-        }
-        None if base_off != 0 => {
-            body.push(format!("add.u32 {dst32}, {base_reg}, {base_off};"));
-            dst32
-        }
-        None => base_reg,
-    };
-    body.push(format!("shr.u32 {dst32}, {src32}, 4;"));
-    body.push(format!("and.b32 {dst32}, {dst32}, 0x3FFF;"));
+    let mut base = base_reg;
+    if let Some(extra) = extra_reg {
+        body.emit(PtxStmt::scalar(ScalarOp::AddU32, dst32, [r(base), r(extra)]));
+        base = dst32;
+    }
+    if base_off != 0 {
+        body.emit(PtxStmt::scalar(ScalarOp::AddU32, dst32, [r(base), n(base_off.into())]));
+        base = dst32;
+    }
+    body.emit_all([
+        PtxStmt::scalar(ScalarOp::ShrU32, dst32, [r(base), n(4)]),
+        PtxStmt::scalar(ScalarOp::AndB32, dst32, [r(dst32), n(0x3fff)]),
+    ]);
 }
 
 /// Builds a 64-bit Hopper/Blackwell SMEM matrix descriptor base once per stage from `base_reg`
 /// (+ optional `extra_reg` + `base_off`), masked to bits `[13:0]` and OR'd with `template`.
 pub fn emit_smem_desc_base(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dst64: &str,
     tmp32: &str,
     base_reg: &str,
@@ -575,20 +558,19 @@ pub fn emit_smem_desc_base(
     template: u64,
 ) {
     emit_smem_desc_field_base(body, tmp32, base_reg, extra_reg, base_off);
-    body.push(format!("cvt.u64.u32 {dst64}, {tmp32};"));
-    body.push(format!("or.b64 {dst64}, {dst64}, {template};"));
+    emit_smem_desc_pack(body, dst64, template, tmp32, dst64);
 }
 
 /// Emits `%r_cwg_a = %r_cwg * stride_bytes` and returns `Some("%r_cwg_a")` only when a Hopper
 /// WGMMA kernel runs multiple cooperative consumer warpgroups with a nonzero A-slice stride;
 /// single-warpgroup and ping-pong loops omit the multiply so `%rd_da` stays lane-uniform.
 pub(crate) fn emit_hopper_cwg_a_offset(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     consumer_wgs: u32,
     stride_bytes: u32,
 ) -> Option<&'static str> {
     if consumer_wgs > 1 && stride_bytes > 0 {
-        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {stride_bytes};"));
+        body.emit(PtxStmt::scalar(ScalarOp::MulLoU32, "%r_cwg_a", [r("%r_cwg"), n(stride_bytes.into())]));
         Some("%r_cwg_a")
     } else {
         None
@@ -599,24 +581,24 @@ pub(crate) fn emit_hopper_cwg_a_offset(
 /// cooperative `%r_cwg_a` stride multiply via [`emit_hopper_cwg_a_offset`], and optional WGMMA
 /// lane coordinates (`%r_w4`, `%r_ln`, `%r_grp`, `%r_lquad`, `%r_pr`).
 pub(crate) fn emit_hopper_consumer_entry(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     cons_inc_regs: u32,
     consumer_wgs: u32,
     cwg_a_stride_bytes: u32,
     emit_wgmma_coords: bool,
 ) -> Option<&'static str> {
-    body.push("L_PROD_EXIT:".into());
-    body.push("ret;".into());
-    body.push("L_CONSUMER:".into());
-    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
-    body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
+    body.emit(PtxStmt::Label("L_PROD_EXIT".into()));
+    body.emit(PtxStmt::instruction(PtxInst::Ret));
+    body.emit(PtxStmt::Label("L_CONSUMER".into()));
+    body.emit(PtxStmt::instruction(PtxInst::SetMaxNReg { raise: true, count: cons_inc_regs }));
+    body.emit(PtxStmt::scalar(ScalarOp::SubU32, "%r_cwg", [r("%r_wg"), n(1)]));
     let a_cwg_reg = emit_hopper_cwg_a_offset(body, consumer_wgs, cwg_a_stride_bytes);
     if emit_wgmma_coords {
-        body.push("shr.u32 %r_w4, %r_twg, 5;".into());
-        body.push("and.b32 %r_ln, %r_twg, 31;".into());
-        body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-        body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-        body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+        body.emit(PtxStmt::scalar(ScalarOp::ShrU32, "%r_w4", [r("%r_twg"), n(5)]));
+        body.emit(PtxStmt::scalar(ScalarOp::AndB32, "%r_ln", [r("%r_twg"), n(31)]));
+        body.emit(PtxStmt::scalar(ScalarOp::ShrU32, "%r_grp", [r("%r_ln"), n(2)]));
+        body.emit(PtxStmt::scalar(ScalarOp::AndB32, "%r_lquad", [r("%r_ln"), n(3)]));
+        body.emit(PtxStmt::scalar(ScalarOp::ShlB32, "%r_pr", [r("%r_lquad"), n(1)]));
     }
     a_cwg_reg
 }
@@ -626,20 +608,20 @@ pub(crate) fn emit_hopper_consumer_entry(
 /// for every `(a_off, b_off)` pair. Each distinct offset adds `(off - base) >> 4` independently
 /// in `u32` before `cvt.u64.u32` + `or.b64` with the constant descriptor template — avoiding any
 /// serialized 64-bit `add.u64` carry chain (`IADD3.X`) across tight Hopper/Blackwell MMA loops.
-pub fn emit_smem_desc_steps(
-    body: &mut Vec<String>,
+pub fn emit_smem_desc_steps<B: EmitPtx>(
+    body: &mut B,
     base_reg: &str,
     a_extra: Option<&str>,
     templates: (u64, u64),
     offsets: &[(u32, u32)],
-    mut emit_step: impl FnMut(&mut Vec<String>, u32, &str, &str),
+    mut emit_step: impl FnMut(&mut B, u32, &str, &str),
 ) {
     let a_base = offsets.iter().map(|&(a, _)| a).min().unwrap_or(0);
     let b_base = offsets.iter().map(|&(_, b)| b).min().unwrap_or(0);
     emit_smem_desc_field_base(body, "%r_da_base", base_reg, a_extra, a_base);
     emit_smem_desc_field_base(body, "%r_db_base", base_reg, None, b_base);
     let (mut prev_a, mut prev_b) = (None, None);
-    let emit_desc = |body: &mut Vec<String>,
+    let emit_desc = |body: &mut B,
                      off: u32,
                      base: u32,
                      prev: &mut Option<u32>,
@@ -656,11 +638,10 @@ pub fn emit_smem_desc_steps(
         let src32 = if delta == 0 {
             base_u32
         } else {
-            body.push(format!("add.u32 {tmp_u32}, {base_u32}, {delta};"));
+            body.emit(PtxStmt::scalar(ScalarOp::AddU32, tmp_u32, [r(base_u32), n(delta.into())]));
             tmp_u32
         };
-        body.push(format!("cvt.u64.u32 {dst_u64}, {src32};"));
-        body.push(format!("or.b64 {dst_u64}, {dst_u64}, {template};"));
+        emit_smem_desc_pack(body, dst_u64, template, src32, dst_u64);
     };
     for (idx, &(a_off, b_off)) in offsets.iter().enumerate() {
         emit_desc(body, a_off, a_base, &mut prev_a, "%r_da_base", "%r_da", "%rd_da", templates.0);
@@ -783,13 +764,13 @@ pub fn emit_tcgen05_local_row_map(
     tmp_lane_reg: &str,
 ) {
     if local_m == 64 {
-        body.push(format!("and.b32 {tmp_lane_reg}, {tid_reg}, 31;"));
-        body.push(format!("setp.lt.u32 {active_pred}, {tmp_lane_reg}, 16;"));
-        body.push(format!("and.b32 {row_dst}, {tmp_lane_reg}, 15;"));
-        body.push(format!("mad.lo.u32 {row_dst}, {warp_reg}, 16, {row_dst};"));
+        body.emit(PtxStmt::scalar(ScalarOp::AndB32, tmp_lane_reg, [r(tid_reg), n(31)]));
+        body.emit(PtxStmt::scalar(ScalarOp::SetpLtU32, active_pred, [r(tmp_lane_reg), n(16)]));
+        body.emit(PtxStmt::scalar(ScalarOp::AndB32, row_dst, [r(tmp_lane_reg), n(15)]));
+        body.emit(PtxStmt::scalar(ScalarOp::MadLoU32, row_dst, [r(warp_reg), n(16), r(row_dst)]));
     } else {
-        body.push(format!("mov.u32 {row_dst}, {tid_reg};"));
-        body.push(format!("setp.eq.u32 {active_pred}, {tid_reg}, {tid_reg};"));
+        body.emit(PtxStmt::scalar(ScalarOp::MovU32, row_dst, [r(tid_reg)]));
+        body.emit(PtxStmt::scalar(ScalarOp::SetpEqU32, active_pred, [r(tid_reg), r(tid_reg)]));
     }
 }
 

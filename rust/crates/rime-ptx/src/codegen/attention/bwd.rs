@@ -3166,16 +3166,14 @@ fn emit_tcgen05_issue_setup<'a>(
     body: &mut Vec<String>,
     idesc: u32,
     tmem_dst: (&'a str, u32),
-    (a_desc_base, b_desc_base): (u64, u64),
-) -> (&'a str, String, String) {
-    body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
-    let tmem_dst_reg = if tmem_dst.1 == 0 {
+) -> &'a str {
+    body.emit(Line::scalar(Alu::MovU32, "%r_idesc", [imm(idesc.into())]));
+    if tmem_dst.1 == 0 {
         tmem_dst.0
     } else {
-        body.push(format!("add.u32 %r_tmem_dst, {}, {};", tmem_dst.0, tmem_dst.1));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tmem_dst", [vreg_op(tmem_dst.0), imm(tmem_dst.1.into())]));
         "%r_tmem_dst"
-    };
-    (tmem_dst_reg, format!("{a_desc_base:#018x}"), format!("{b_desc_base:#018x}"))
+    }
 }
 
 /// Finds the smallest period `p` dividing `n` (`1 <= p < n`) where both offset sequences advance by
@@ -3214,8 +3212,8 @@ pub(crate) fn emit_tcgen05_ss_k_steps(
     tiled: cute::TiledMma,
     kind: cute::Tcgen05Kind,
     tmem_dst_reg: &str,
-    (a_base_reg, a_desc_expr, a_offs): (&str, &str, &[u32]),
-    (b_base_reg, b_desc_expr, b_offs): (&str, &str, &[u32]),
+    (a_base_reg, a_desc_expr, a_offs): (&str, u64, &[u32]),
+    (b_base_reg, b_desc_expr, b_offs): (&str, u64, &[u32]),
     acc_pred: &str,
 ) {
     if let Some((p, outer)) = periodic_step_plan(a_offs, b_offs) {
@@ -3297,8 +3295,7 @@ pub(crate) fn emit_tcgen05_gemm_issue_bar(
 
     let skip_uid = body.len();
     body.emit(Line::guarded("%p_mma", true, Typed::Bra { target: format!("L_TC_SKIP_{skip_uid}") }));
-    let (tmem_dst_reg, a_desc_expr, b_desc_expr) =
-        emit_tcgen05_issue_setup(body, idesc, tmem_dst, (a_desc_base, b_desc_base));
+    let tmem_dst_reg = emit_tcgen05_issue_setup(body, idesc, tmem_dst);
     // Each pair of operands' products in turn onto the first's (an fp32 gradient's halves, `halves_tiled`).
     for (pair, &((a_base_reg, a_const_off), (b_base_reg, b_const_off))) in bases.iter().enumerate() {
         let a_offs: Vec<u32> = (0..steps)
@@ -3327,8 +3324,8 @@ pub(crate) fn emit_tcgen05_gemm_issue_bar(
             tiled,
             kind,
             tmem_dst_reg,
-            (a_base_reg, &a_desc_expr, &a_offs),
-            (b_base_reg, &b_desc_expr, &b_offs),
+            (a_base_reg, a_desc_base, &a_offs),
+            (b_base_reg, b_desc_base, &b_offs),
             pair_acc,
         );
     }
@@ -3403,9 +3400,8 @@ pub(crate) fn emit_tcgen05_tmem_a_gemm_issue(
         body.push(format!("add.u32 %r_tmem_dst, {}, {};", tmem_dst.0, tmem_dst.1));
         "%r_tmem_dst"
     };
-    let b_desc_expr = format!("{b_desc_base:#018x}");
     let b_step = tk * b_atom_bytes;
-    super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base.0, b_base.1, None), ("%r_step_b", "%rd_tmp"));
+    super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_base.0, b_base.1, None), ("%r_step_b", "%rd_tmp"));
     if steps >= 2 && b_step.is_multiple_of(16) {
         let uid = body.len();
         body.extend([
@@ -3432,7 +3428,7 @@ pub(crate) fn emit_tcgen05_tmem_a_gemm_issue(
             let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
             body.push(format!("add.u32 %r_tmem_a, {}, {a_col};", tmem_a.0));
             if s > 0 {
-                super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base.0, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+                super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_base.0, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
                 prev_b = Some(b_off);
             }
             emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
@@ -8713,8 +8709,6 @@ fn emit_hopper_wgmma_ss_opt(
     if fence {
         cute::emit_wgmma_fence(body);
     }
-    let a_desc_expr = format!("{a_desc_base:#018x}");
-    let b_desc_expr = format!("{b_desc_base:#018x}");
     let emit_atom = |body: &mut Vec<String>, scale_d: bool| {
         cute::emit_wgmma_atom(
             body,
@@ -8741,14 +8735,14 @@ fn emit_hopper_wgmma_ss_opt(
             + b_part
             + if b_mn_major { s * wk * b_atom_bytes } else { tma_atom_subtile_offset(tile_n, b_atom_bytes, sub_k_bytes, s) };
         let scale_d = accumulate || s > 0;
-        super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_src, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+        super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_src, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_b = Some(b_off);
         if let Some(half_delta) = split_a_delta {
             // Fused split-grad A halves (`dO_lo` at `+half_delta`, then `dO_hi` at `+0`): shares `%rd_desc_b`
             // per K-step and emits one commit group, preventing `ptxas` CSE from hoisting 64-bit B descriptors.
             super::emit_smem_desc_step(
                 body,
-                ("%rd_desc_a", &a_desc_expr),
+                ("%rd_desc_a", a_desc_base),
                 (a_src, a_off + half_delta, prev_a),
                 ("%r_step_a", "%rd_tmp"),
             );
@@ -8757,7 +8751,7 @@ fn emit_hopper_wgmma_ss_opt(
             prev_a = Some(a_off);
             emit_atom(body, true);
         } else {
-            super::emit_smem_desc_step(body, ("%rd_desc_a", &a_desc_expr), (a_src, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
+            super::emit_smem_desc_step(body, ("%rd_desc_a", a_desc_base), (a_src, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
             prev_a = Some(a_off);
             emit_atom(body, scale_d);
         }
@@ -8870,12 +8864,11 @@ pub(crate) fn emit_hopper_wgmma_rs(
     let atom = cute::MmaAtom::wgmma(cute::mma_operand_type(dtype), n_cols, wk);
 
     cute::emit_wgmma_fence(body);
-    let b_desc_expr = format!("{b_desc_base:#018x}");
     let mut prev_b = None;
     for s in 0..steps {
         let b_off = s * wk * b_atom_bytes;
         let scale_d = accumulate || s > 0;
-        super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+        super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_b = Some(b_off);
         let a_base = s * 4;
         let a_regs = [

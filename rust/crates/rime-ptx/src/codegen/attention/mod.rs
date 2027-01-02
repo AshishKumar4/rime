@@ -6334,15 +6334,14 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("add.u32 %r_mma_col, %r_mma_col, {};", g * span),
         ]);
         let (q_base_reg, q_base_off) = if persistent { ("%r_q_addr", 0u32) } else { ("%r_smem32", q_off) };
-        let qk_desc_expr = format!("{qk_desc_hi}");
         let (mut prev_q, mut prev_k) = (None, None);
         for step in 0..qk_steps {
             let q_step_off =
                 q_base_off + g * rows * d_atom_bytes + tma_atom_subtile_offset(local_q, d_atom_bytes, tc_k_bytes, step);
             let k_step_off = tma_atom_subtile_offset(local_kv, d_atom_bytes, tc_k_bytes, step);
             let acc = if step == 0 { "%p_acc_zero" } else { "%p_acc_one" };
-            emit_smem_desc_step(body, ("%rd_desc_q", &qk_desc_expr), (q_base_reg, q_step_off, prev_q), ("%r_step_a", "%rd_tmp"));
-            emit_smem_desc_step(body, ("%rd_desc_k", &qk_desc_expr), ("%r_k_addr", k_step_off, prev_k), ("%r_step_b", "%rd_tmp"));
+            emit_smem_desc_step(body, ("%rd_desc_q", qk_desc_hi), (q_base_reg, q_step_off, prev_q), ("%r_step_a", "%rd_tmp"));
+            emit_smem_desc_step(body, ("%rd_desc_k", qk_desc_hi), ("%r_k_addr", k_step_off, prev_k), ("%r_step_b", "%rd_tmp"));
             prev_q = Some(q_step_off);
             prev_k = Some(k_step_off);
             crate::codegen::cute::emit_tcgen05_mma(
@@ -6784,7 +6783,6 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("add.u32 %r_mma_col, %r_mma_col, {};", g * span),
             format!("add.u32 %r_mma_out, %r_tmem, {};", g * span + o_col),
         ]);
-        let v_desc_expr = format!("{v_desc_hi}");
         let pv_mid = pv_steps / 2;
         let emit_pv_steps = |body: &mut Vec<String>, range: std::ops::Range<u32>| {
             let mut prev_v = None;
@@ -6792,7 +6790,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 let acc = if step == 0 { "%p_pv_acc" } else { "%p_acc_one" };
                 let v_step_off = step * tc_k * v_atom_bytes;
                 body.emit(Line::scalar(Alu::AddU32, "%r_mma_a", [vreg_op("%r_mma_col"), literal((step * p_step_cols) as u64)]));
-                emit_smem_desc_step(body, ("%rd_desc_v", &v_desc_expr), ("%r_v_addr", v_step_off, prev_v), ("%r_step_b", "%rd_tmp"));
+                emit_smem_desc_step(body, ("%rd_desc_v", v_desc_hi), ("%r_v_addr", v_step_off, prev_v), ("%r_step_b", "%rd_tmp"));
                 prev_v = Some(v_step_off);
                 crate::codegen::cute::emit_tcgen05_mma(
                     body,
@@ -9885,13 +9883,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     crate::codegen::cute::emit_wgmma_fence(&mut body);
     let wk_bytes = spec.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let v_wk_bytes = wk * tma_atom_bytes(spec.dtype, v_swz, part);
-    let qk_desc_expr = format!("{desc_base}");
     let (mut prev_q, mut prev_k) = (None, None);
     for step in 0..qk_steps {
         let q_step_off = tma_atom_subtile_offset(spec.block_q, d_atom_bytes, wk_bytes, step);
         let k_step_off = tma_atom_subtile_offset(spec.block_kv, d_atom_bytes, wk_bytes, step);
-        emit_smem_desc_step(&mut body, ("%rd_dq", &qk_desc_expr), ("%r_q_addr", q_step_off, prev_q), ("%r_step_a", "%rd_tmp"));
-        emit_smem_desc_step(&mut body, ("%rd_dk", &qk_desc_expr), ("%r_k_addr", k_step_off, prev_k), ("%r_step_b", "%rd_tmp"));
+        emit_smem_desc_step(&mut body, ("%rd_dq", desc_base), ("%r_q_addr", q_step_off, prev_q), ("%r_step_a", "%rd_tmp"));
+        emit_smem_desc_step(&mut body, ("%rd_dk", desc_base), ("%r_k_addr", k_step_off, prev_k), ("%r_step_b", "%rd_tmp"));
         prev_q = Some(q_step_off);
         prev_k = Some(k_step_off);
         crate::codegen::cute::emit_wgmma_atom(
@@ -9914,12 +9911,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     }
     // Register-resident RS-mode `PV` WGMMA with MN-major `V` (`imm-trans-b = 1`) of the values at `v`.
     let multiply_values = |body: &mut Vec<String>, v: &str| {
-        let v_desc_expr = format!("{desc_v_base}");
         let mut prev_v = None;
         for step in 0..pv_steps {
             let p_base = step * 4;
             let v_step_off = step * v_wk_bytes;
-            emit_smem_desc_step(body, ("%rd_dk", &v_desc_expr), (v, v_step_off, prev_v), ("%r_step_b", "%rd_tmp"));
+            emit_smem_desc_step(body, ("%rd_dk", desc_v_base), (v, v_step_off, prev_v), ("%r_step_b", "%rd_tmp"));
             prev_v = Some(v_step_off);
             let a_regs = [
                 format!("%r_p{p_base}"),

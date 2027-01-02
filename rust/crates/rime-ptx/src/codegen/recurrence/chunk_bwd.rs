@@ -1929,7 +1929,7 @@ pub(super) fn emit_chunk_product(
             let layout = smem_desc_template(swz, phys_rows, mn, false);
             emit_smem_desc_monotonic_step(
                 body,
-                (desc, &layout.to_string()),
+                (desc, layout),
                 (base, step_off(step), step.checked_sub(1).map(step_off)),
                 (addr, desc),
             );

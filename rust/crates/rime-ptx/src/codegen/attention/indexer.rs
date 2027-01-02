@@ -2099,13 +2099,12 @@ fn build_ws_indexer_kernel(
                     b.push("setp.ne.u32 %p_acc_d, %r_d0, 0;".into());
                     "%p_acc_d"
                 };
-                let desc_expr = format!("{desc_hi}");
                 let (mut prev_q, mut prev_k) = (None, None);
                 for step in 0..k_steps {
                     let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
                     let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
-                    emit_smem_desc_step(b, ("%rd_desc_a", &desc_expr), ("%r_qbase", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
-                    emit_smem_desc_step(b, ("%rd_desc_b", &desc_expr), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
+                    emit_smem_desc_step(b, ("%rd_desc_a", desc_hi), ("%r_qbase", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
+                    emit_smem_desc_step(b, ("%rd_desc_b", desc_hi), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
                     prev_q = Some(q_off_s);
                     prev_k = Some(k_off_s);
                     cute::emit_tcgen05_mma(
@@ -2266,7 +2265,6 @@ fn build_ws_indexer_kernel(
             },
             |b, zero_first| {
                 cute::emit_wgmma_fence(b);
-                let desc_expr = format!("{desc_hi}");
                 let (mut prev_q, mut prev_k) = (None, None);
                 for step in 0..k_steps {
                     let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
@@ -2274,8 +2272,8 @@ fn build_ws_indexer_kernel(
                     if step == 0 {
                         b.push("add.u32 %r_step_a, %r_qbase, %r_q_wg_off;".into());
                     }
-                    emit_smem_desc_step(b, ("%rd_desc_a", &desc_expr), ("%r_step_a", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
-                    emit_smem_desc_step(b, ("%rd_desc_b", &desc_expr), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
+                    emit_smem_desc_step(b, ("%rd_desc_a", desc_hi), ("%r_step_a", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
+                    emit_smem_desc_step(b, ("%rd_desc_b", desc_hi), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
                     prev_q = Some(q_off_s);
                     prev_k = Some(k_off_s);
                     cute::emit_wgmma_atom(b, wg_atom, spec.dtype, cute::WgmmaA::SmemDesc("%rd_desc_a"), "%rd_desc_b", "%f_d", 0, !(zero_first && step == 0), false, false);

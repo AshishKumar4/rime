@@ -1395,6 +1395,93 @@ def rime_facts.TargetSm.compute_capability
   | rime_facts.TargetSm.TpuV6e => ok none
   | rime_facts.TargetSm.Tpu7x => ok none
 
+/-- [rime_facts::{rime_facts::TargetSm}::is_arch_accelerated]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::is_arch_accelerated]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::is_arch_accelerated"]
+def rime_facts.TargetSm.is_arch_accelerated
+  (self : rime_facts.TargetSm) : Result Bool := do
+  match self with
+  | rime_facts.TargetSm.Sm75 => ok false
+  | rime_facts.TargetSm.Sm80 => ok false
+  | rime_facts.TargetSm.Sm86 => ok false
+  | rime_facts.TargetSm.Sm87 => ok false
+  | rime_facts.TargetSm.Sm89 => ok false
+  | rime_facts.TargetSm.Sm90 => ok false
+  | rime_facts.TargetSm.Sm90a => ok true
+  | rime_facts.TargetSm.Sm100 => ok false
+  | rime_facts.TargetSm.Sm100a => ok true
+  | rime_facts.TargetSm.Sm103 => ok false
+  | rime_facts.TargetSm.Sm103a => ok true
+  | rime_facts.TargetSm.Sm110 => ok false
+  | rime_facts.TargetSm.Sm110a => ok true
+  | rime_facts.TargetSm.Sm120 => ok false
+  | rime_facts.TargetSm.Sm120a => ok true
+  | rime_facts.TargetSm.Sm121 => ok false
+  | rime_facts.TargetSm.Sm121a => ok true
+  | rime_facts.TargetSm.TpuV2 => ok false
+  | rime_facts.TargetSm.TpuV3 => ok false
+  | rime_facts.TargetSm.TpuV4 => ok false
+  | rime_facts.TargetSm.TpuV5e => ok false
+  | rime_facts.TargetSm.TpuV5p => ok false
+  | rime_facts.TargetSm.TpuV6e => ok false
+  | rime_facts.TargetSm.Tpu7x => ok false
+
+/-- [rime_facts::{rime_facts::TargetSm}::supports_mma_sync]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::supports_mma_sync]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::supports_mma_sync"]
+def rime_facts.TargetSm.supports_mma_sync
+  (self : rime_facts.TargetSm) : Result Bool := do
+  let o ← rime_facts.TargetSm.compute_capability self
+  match o with
+  | none => ok false
+  | some p => let (i, _) := p
+              if 8#u32 <= i
+              then ok true
+              else ok false
+
+/-- [rime_facts::{rime_facts::TargetSm}::supports_fp8]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::supports_fp8]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::supports_fp8"]
+def rime_facts.TargetSm.supports_fp8
+  (self : rime_facts.TargetSm) : Result Bool := do
+  let o ← rime_facts.TargetSm.compute_capability self
+  match o with
+  | none => ok false
+  | some p =>
+    let (i, i1) := p
+    match i with
+    | 8#uscalar => match i1 with
+                   | 9#uscalar => ok true
+                   | _ => ok false
+    | _ => if 9#u32 <= i
+           then ok true
+           else ok false
+
+/-- [rime_facts::{rime_facts::TargetSm}::supports_block_scale]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::supports_block_scale]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::supports_block_scale"]
+def rime_facts.TargetSm.supports_block_scale
+  (self : rime_facts.TargetSm) : Result Bool := do
+  let b ← rime_facts.TargetSm.is_arch_accelerated self
+  if b
+  then
+    let o ← rime_facts.TargetSm.compute_capability self
+    match o with
+    | none => ok false
+    | some p => let (i, _) := p
+                if 10#u32 <= i
+                then ok true
+                else ok false
+  else ok false
+
 /-- [rime_facts::{rime_facts::TargetSm}::supports_tma]:
     Source: 'crates/rime-facts/src/lib.rs'
     Name pattern: [rime_facts::{rime_facts::TargetSm}::supports_tma]
@@ -1420,6 +1507,92 @@ def rime_facts.TargetSm.supports_tma
   | rime_facts.TargetSm.Sm120a => ok true
   | rime_facts.TargetSm.Sm121 => ok true
   | rime_facts.TargetSm.Sm121a => ok true
+  | rime_facts.TargetSm.TpuV2 => ok false
+  | rime_facts.TargetSm.TpuV3 => ok false
+  | rime_facts.TargetSm.TpuV4 => ok false
+  | rime_facts.TargetSm.TpuV5e => ok false
+  | rime_facts.TargetSm.TpuV5p => ok false
+  | rime_facts.TargetSm.TpuV6e => ok false
+  | rime_facts.TargetSm.Tpu7x => ok false
+
+/-- [rime_facts::{rime_facts::TargetSm}::emission_floor]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::emission_floor]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::emission_floor"]
+def rime_facts.TargetSm.emission_floor
+  (self : rime_facts.TargetSm) : Result (Std.U32 × Std.U32) := do
+  let b ← rime_facts.TargetSm.supports_block_scale self
+  if b
+  then ok (8#u32, 7#u32)
+  else
+    let b1 ← rime_facts.TargetSm.supports_tma self
+    if b1
+    then ok (8#u32, 6#u32)
+    else
+      let b2 ← rime_facts.TargetSm.supports_fp8 self
+      if b2
+      then ok (8#u32, 1#u32)
+      else ok (7#u32, 8#u32)
+
+/-- [rime_facts::{rime_facts::TargetSm}::supports_wgmma]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::supports_wgmma]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::supports_wgmma"]
+def rime_facts.TargetSm.supports_wgmma
+  (self : rime_facts.TargetSm) : Result Bool := do
+  match self with
+  | rime_facts.TargetSm.Sm75 => ok false
+  | rime_facts.TargetSm.Sm80 => ok false
+  | rime_facts.TargetSm.Sm86 => ok false
+  | rime_facts.TargetSm.Sm87 => ok false
+  | rime_facts.TargetSm.Sm89 => ok false
+  | rime_facts.TargetSm.Sm90 => ok false
+  | rime_facts.TargetSm.Sm90a => ok true
+  | rime_facts.TargetSm.Sm100 => ok false
+  | rime_facts.TargetSm.Sm100a => ok false
+  | rime_facts.TargetSm.Sm103 => ok false
+  | rime_facts.TargetSm.Sm103a => ok false
+  | rime_facts.TargetSm.Sm110 => ok false
+  | rime_facts.TargetSm.Sm110a => ok false
+  | rime_facts.TargetSm.Sm120 => ok false
+  | rime_facts.TargetSm.Sm120a => ok false
+  | rime_facts.TargetSm.Sm121 => ok false
+  | rime_facts.TargetSm.Sm121a => ok false
+  | rime_facts.TargetSm.TpuV2 => ok false
+  | rime_facts.TargetSm.TpuV3 => ok false
+  | rime_facts.TargetSm.TpuV4 => ok false
+  | rime_facts.TargetSm.TpuV5e => ok false
+  | rime_facts.TargetSm.TpuV5p => ok false
+  | rime_facts.TargetSm.TpuV6e => ok false
+  | rime_facts.TargetSm.Tpu7x => ok false
+
+/-- [rime_facts::{rime_facts::TargetSm}::supports_tcgen05]:
+    Source: 'crates/rime-facts/src/lib.rs'
+    Name pattern: [rime_facts::{rime_facts::TargetSm}::supports_tcgen05]
+    Visibility: public -/
+@[rust_fun "rime_facts::{rime_facts::TargetSm}::supports_tcgen05"]
+def rime_facts.TargetSm.supports_tcgen05
+  (self : rime_facts.TargetSm) : Result Bool := do
+  match self with
+  | rime_facts.TargetSm.Sm75 => ok false
+  | rime_facts.TargetSm.Sm80 => ok false
+  | rime_facts.TargetSm.Sm86 => ok false
+  | rime_facts.TargetSm.Sm87 => ok false
+  | rime_facts.TargetSm.Sm89 => ok false
+  | rime_facts.TargetSm.Sm90 => ok false
+  | rime_facts.TargetSm.Sm90a => ok false
+  | rime_facts.TargetSm.Sm100 => ok false
+  | rime_facts.TargetSm.Sm100a => ok true
+  | rime_facts.TargetSm.Sm103 => ok false
+  | rime_facts.TargetSm.Sm103a => ok true
+  | rime_facts.TargetSm.Sm110 => ok false
+  | rime_facts.TargetSm.Sm110a => ok true
+  | rime_facts.TargetSm.Sm120 => ok false
+  | rime_facts.TargetSm.Sm120a => ok false
+  | rime_facts.TargetSm.Sm121 => ok false
+  | rime_facts.TargetSm.Sm121a => ok false
   | rime_facts.TargetSm.TpuV2 => ok false
   | rime_facts.TargetSm.TpuV3 => ok false
   | rime_facts.TargetSm.TpuV4 => ok false
@@ -4642,12 +4815,11 @@ def codegen.attention.plan.grad_dtype
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.halves_tiled
-  (family : codegen.legalize.NvidiaIsaFamily) : Result Bool := do
+  (family : codegen.legalize.ProductPath) : Result Bool := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  | codegen.legalize.ProductPath.MmaSync _ => ok false
+  | codegen.legalize.ProductPath.Wgmma => ok true
+  | codegen.legalize.ProductPath.Tcgen05 => ok true
 
 /-- [rime_ptx::codegen::ir::checked_align_up]:
     Source: 'crates/rime-ptx/src/codegen/ir.rs'
@@ -4713,7 +4885,7 @@ def codegen.attention.plan.checked_aligned_tile_bytes
 /-- [rime_ptx::codegen::attention::plan::halves_bytes]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.halves_bytes
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (split_grads : Bool) (elems : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
   := do
@@ -4742,7 +4914,7 @@ def codegen.attention.plan.halves_bytes
 /-- [rime_ptx::codegen::attention::plan::delta_grad_bytes]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.delta_grad_bytes
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (split_grads : Bool) (elems : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
   := do
@@ -4828,17 +5000,16 @@ def codegen.attention.plan.query_slot_bytes
 /-- [rime_ptx::codegen::attention::plan::hopper_reduces_dq]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.hopper_reduces_dq
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (block_q : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
   (split_grads : Bool) :
   Result (core.result.Result Bool codegen.attention.plan.AttentionPlanError)
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if b
   then
     let r ←
@@ -4898,7 +5069,7 @@ def codegen.attention.plan.wide_heads
 /-- [rime_ptx::codegen::attention::plan::hopper_dq_buf_bytes]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.hopper_dq_buf_bytes
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (walks_keys : Bool) (adds_query_grads : Bool) (split_grads : Bool)
   (ordered_band : Bool) (local_q : Std.U32) (head_dim : Std.U32)
   (value_dim : Std.U32) :
@@ -4906,10 +5077,9 @@ def codegen.attention.plan.hopper_dq_buf_bytes
   := do
   let is_hopper ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if is_hopper
   then
     if walks_keys
@@ -5105,17 +5275,16 @@ def codegen.attention.plan.splits_key_tile
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.owns_probability_tile
-  (family : codegen.legalize.NvidiaIsaFamily) (block_kv : Std.U32)
+  (family : codegen.legalize.ProductPath) (block_kv : Std.U32)
   (head_dim : Std.U32) (value_dim : Std.U32) (key_grads : Bool) (keeps : Bool)
   :
   Result Bool
   := do
   let blackwell ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if keeps
   then
     if key_grads
@@ -5256,28 +5425,26 @@ def codegen.attention.plan.bwd_tail_smem
 /-- [rime_ptx::codegen::attention::plan::code_areas]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.code_areas
-  (family : codegen.legalize.NvidiaIsaFamily) (stages : Std.U32) :
+  (family : codegen.legalize.ProductPath) (stages : Std.U32) :
   Result Std.U32
   := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok stages
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 2#u32
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 2#u32
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok stages
+  | codegen.legalize.ProductPath.MmaSync _ => ok stages
+  | codegen.legalize.ProductPath.Wgmma => ok 2#u32
+  | codegen.legalize.ProductPath.Tcgen05 => ok 2#u32
 
 /-- [rime_ptx::codegen::attention::plan::key_tile_sets]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.key_tile_sets
-  (family : codegen.legalize.NvidiaIsaFamily) (stages : Std.U32)
-  (staged : Std.U32) :
+  (family : codegen.legalize.ProductPath) (stages : Std.U32) (staged : Std.U32)
+  :
   Result Std.U32
   := do
   let converts_in_step ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+    | codegen.legalize.ProductPath.MmaSync _ => ok true
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if converts_in_step
   then if staged > 0#u32
        then ok 1#u32
@@ -5288,26 +5455,25 @@ def codegen.attention.plan.key_tile_sets
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.hopper_values_ring
-  (family : codegen.legalize.NvidiaIsaFamily) (local_dv : Std.U32)
+  (family : codegen.legalize.ProductPath) (local_dv : Std.U32)
   (staged_key_bytes : Std.U32) (stages : Std.U32) :
   Result Bool
   := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+  | codegen.legalize.ProductPath.MmaSync _ => ok false
+  | codegen.legalize.ProductPath.Wgmma =>
     if local_dv > 0#u32
     then if staged_key_bytes = 0#u32
          then ok (stages = 2#u32)
          else ok false
     else ok false
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  | codegen.legalize.ProductPath.Tcgen05 => ok false
 
 /-- [rime_ptx::codegen::attention::plan::ring_barrier_bytes]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.ring_barrier_bytes
-  (family : codegen.legalize.NvidiaIsaFamily) (local_dv : Std.U32)
+  (family : codegen.legalize.ProductPath) (local_dv : Std.U32)
   (staged_key_bytes : Std.U32) (stages : Std.U32) :
   Result Std.U32
   := do
@@ -5600,188 +5766,13 @@ def codegen.attention.plan.takes_split_grads
 def codegen.legalize.dtype_supported_on
   (sm : rime_facts.TargetSm) (dtype : codegen.ir.MmaDType) : Result Bool := do
   match dtype with
-  | codegen.ir.MmaDType.Bf16 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok true
-    | rime_facts.TargetSm.Sm86 => ok true
-    | rime_facts.TargetSm.Sm87 => ok true
-    | rime_facts.TargetSm.Sm89 => ok true
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok true
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
-  | codegen.ir.MmaDType.F16 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok true
-    | rime_facts.TargetSm.Sm86 => ok true
-    | rime_facts.TargetSm.Sm87 => ok true
-    | rime_facts.TargetSm.Sm89 => ok true
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok true
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
-  | codegen.ir.MmaDType.Tf32 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok true
-    | rime_facts.TargetSm.Sm86 => ok true
-    | rime_facts.TargetSm.Sm87 => ok true
-    | rime_facts.TargetSm.Sm89 => ok true
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok true
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
-  | codegen.ir.MmaDType.F8E4M3 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok false
-    | rime_facts.TargetSm.Sm86 => ok false
-    | rime_facts.TargetSm.Sm87 => ok false
-    | rime_facts.TargetSm.Sm89 => ok true
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok true
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
-  | codegen.ir.MmaDType.F8E5M2 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok false
-    | rime_facts.TargetSm.Sm86 => ok false
-    | rime_facts.TargetSm.Sm87 => ok false
-    | rime_facts.TargetSm.Sm89 => ok true
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok true
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
-  | codegen.ir.MmaDType.NvFp4 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok false
-    | rime_facts.TargetSm.Sm86 => ok false
-    | rime_facts.TargetSm.Sm87 => ok false
-    | rime_facts.TargetSm.Sm89 => ok false
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok false
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
-  | codegen.ir.MmaDType.MxFp4 =>
-    match sm with
-    | rime_facts.TargetSm.Sm75 => ok false
-    | rime_facts.TargetSm.Sm80 => ok false
-    | rime_facts.TargetSm.Sm86 => ok false
-    | rime_facts.TargetSm.Sm87 => ok false
-    | rime_facts.TargetSm.Sm89 => ok false
-    | rime_facts.TargetSm.Sm90 => ok false
-    | rime_facts.TargetSm.Sm90a => ok false
-    | rime_facts.TargetSm.Sm100 => ok false
-    | rime_facts.TargetSm.Sm100a => ok true
-    | rime_facts.TargetSm.Sm103 => ok false
-    | rime_facts.TargetSm.Sm103a => ok true
-    | rime_facts.TargetSm.Sm110 => ok false
-    | rime_facts.TargetSm.Sm110a => ok false
-    | rime_facts.TargetSm.Sm120 => ok false
-    | rime_facts.TargetSm.Sm120a => ok true
-    | rime_facts.TargetSm.Sm121 => ok false
-    | rime_facts.TargetSm.Sm121a => ok true
-    | rime_facts.TargetSm.TpuV2 => ok false
-    | rime_facts.TargetSm.TpuV3 => ok false
-    | rime_facts.TargetSm.TpuV4 => ok false
-    | rime_facts.TargetSm.TpuV5e => ok false
-    | rime_facts.TargetSm.TpuV5p => ok false
-    | rime_facts.TargetSm.TpuV6e => ok false
-    | rime_facts.TargetSm.Tpu7x => ok false
+  | codegen.ir.MmaDType.Bf16 => rime_facts.TargetSm.supports_mma_sync sm
+  | codegen.ir.MmaDType.F16 => rime_facts.TargetSm.supports_mma_sync sm
+  | codegen.ir.MmaDType.Tf32 => rime_facts.TargetSm.supports_mma_sync sm
+  | codegen.ir.MmaDType.F8E4M3 => rime_facts.TargetSm.supports_fp8 sm
+  | codegen.ir.MmaDType.F8E5M2 => rime_facts.TargetSm.supports_fp8 sm
+  | codegen.ir.MmaDType.NvFp4 => rime_facts.TargetSm.supports_block_scale sm
+  | codegen.ir.MmaDType.MxFp4 => rime_facts.TargetSm.supports_block_scale sm
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::is_block_scaled_fp4]:
     Source: 'crates/rime-ptx/src/codegen/ir.rs'
@@ -5895,20 +5886,18 @@ def codegen.attention.plan.check_attention_request
 /-- [rime_ptx::codegen::attention::plan::overlapped_stages]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.overlapped_stages
-  (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) :
+  (family : codegen.legalize.ProductPath) (is_bwd : Bool) :
   Result Std.U32
   := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 2#u32
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-    if is_bwd
-    then ok 3#u32
-    else ok 2#u32
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+  | codegen.legalize.ProductPath.MmaSync _ => ok 2#u32
+  | codegen.legalize.ProductPath.Wgmma => if is_bwd
+                                          then ok 3#u32
+                                          else ok 2#u32
+  | codegen.legalize.ProductPath.Tcgen05 =>
     if is_bwd
     then ok 2#u32
     else ok 3#u32
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 2#u32
 
 /-- [rime_ptx::codegen::attention::plan::check_decode_caps]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -6740,23 +6729,21 @@ def codegen.attention.plan.hopper_rows_hold_values
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.validate_prefill_tiles
-  (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
+  (family : codegen.legalize.ProductPath) (is_bwd : Bool)
   (dtype : codegen.ir.MmaDType) (local_q : Std.U32) (block_kv : Std.U32)
   (head_dim : Std.U32) (value_dim : Std.U32) (uses_cta_group_2 : Bool) :
   Result (core.result.Result Unit codegen.attention.plan.AttentionPlanError)
   := do
   let is_blackwell_dc ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   let is_hopper ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if is_blackwell_dc
   then
     let b ← codegen.ir.MmaDType.is_block_scaled_fp4 dtype
@@ -7084,7 +7071,7 @@ def codegen.attention.plan.validate_prefill_tiles
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.tensor_cores_take_decode
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (head_dim : Std.U32) (value_dim : Std.U32) :
   Result Bool
   := do
@@ -7237,18 +7224,17 @@ def codegen.attention.plan.blackwell_prefill_consumers
 /-- [rime_ptx::codegen::attention::plan::forward_held_steps]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.forward_held_steps
-  (family : codegen.legalize.NvidiaIsaFamily) (block_q : Std.U32)
+  (family : codegen.legalize.ProductPath) (block_q : Std.U32)
   (block_kv : Std.U32) (value_dim : Std.U32) (stages : Std.U32) :
   Result Std.U32
   := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 1#u32
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 1#u32
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+  | codegen.legalize.ProductPath.MmaSync _ => ok 1#u32
+  | codegen.legalize.ProductPath.Wgmma => ok 1#u32
+  | codegen.legalize.ProductPath.Tcgen05 =>
     let i ← codegen.attention.plan.blackwell_prefill_consumers block_q
     codegen.attention.plan.blackwell_prefill_lookahead i block_kv value_dim
       stages 512#u32
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 1#u32
 
 /-- [rime_ptx::codegen::attention::plan::forward_row_bits]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -7297,8 +7283,8 @@ def codegen.attention.plan.halved_widths
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.prefill_step_work
   (req : codegen.attention.plan.AttentionPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-  (block_q : Std.U32) (block_kv : Std.U32) (stages : Std.U32) :
+  (family : codegen.legalize.ProductPath) (is_bwd : Bool) (block_q : Std.U32)
+  (block_kv : Std.U32) (stages : Std.U32) :
   Result (Std.U64 × Std.U64 × Std.U32)
   := do
   let hd ← lift (UScalar.cast .U64 req.head_dim)
@@ -7414,10 +7400,9 @@ def codegen.attention.plan.blackwell_fwd_fits_2cta
   := do
   let b ←
     match facts.family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     if cta_div = 1#u32
@@ -8210,11 +8195,11 @@ def codegen.attention.plan.bwd_pair_smem_bytes
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.split_bf16_128_bwd
-  (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-  (walks_keys : Bool) (dtype : codegen.ir.MmaDType) (block_q : Std.U32)
-  (block_kv : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
-  (key_grads : Bool) (query_grads : Bool) (adds_query_grads : Bool)
-  (stages : Std.U32) (split_grads : Bool) (ordered_band : Bool) :
+  (family : codegen.legalize.ProductPath) (is_bwd : Bool) (walks_keys : Bool)
+  (dtype : codegen.ir.MmaDType) (block_q : Std.U32) (block_kv : Std.U32)
+  (head_dim : Std.U32) (value_dim : Std.U32) (key_grads : Bool)
+  (query_grads : Bool) (adds_query_grads : Bool) (stages : Std.U32)
+  (split_grads : Bool) (ordered_band : Bool) :
   Result Bool
   := do
   if is_bwd
@@ -8224,10 +8209,9 @@ def codegen.attention.plan.split_bf16_128_bwd
     else
       let b ←
         match family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       if b
       then
         let b1 ←
@@ -8313,16 +8297,15 @@ def codegen.attention.plan.round_tmem_columns
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.dq_packs_ds_in_tmem
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (block_kv : Std.U32) (head_dim : Std.U32) :
   Result Bool
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let o ← codegen.attention.plan.walk_columns block_kv head_dim
@@ -8344,10 +8327,10 @@ def codegen.attention.plan.dq_packs_ds_in_tmem
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.dq_asym_staged
-  (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-  (walks_keys : Bool) (dtype : codegen.ir.MmaDType) (block_q : Std.U32)
-  (block_kv : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
-  (stages : Std.U32) (split_grads : Bool) :
+  (family : codegen.legalize.ProductPath) (is_bwd : Bool) (walks_keys : Bool)
+  (dtype : codegen.ir.MmaDType) (block_q : Std.U32) (block_kv : Std.U32)
+  (head_dim : Std.U32) (value_dim : Std.U32) (stages : Std.U32)
+  (split_grads : Bool) :
   Result Bool
   := do
   if is_bwd
@@ -8356,10 +8339,9 @@ def codegen.attention.plan.dq_asym_staged
     then
       let b ←
         match family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       if b
       then
         if stages = 1#u32
@@ -8767,19 +8749,18 @@ def codegen.attention.plan.backward_columns
 /-- [rime_ptx::codegen::attention::plan::derive_prefill_tmem]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.derive_prefill_tmem
-  (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-  (walks_keys : Bool) (one_tile : Bool) (local_q : Std.U32)
-  (block_kv : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
-  (key_grads : Bool) (query_grads : Bool) (adds_query_grads : Bool)
-  (p_cols : Std.U32) (stages : Std.U32) (max_tmem_columns : Std.U32) :
+  (family : codegen.legalize.ProductPath) (is_bwd : Bool) (walks_keys : Bool)
+  (one_tile : Bool) (local_q : Std.U32) (block_kv : Std.U32)
+  (head_dim : Std.U32) (value_dim : Std.U32) (key_grads : Bool)
+  (query_grads : Bool) (adds_query_grads : Bool) (p_cols : Std.U32)
+  (stages : Std.U32) (max_tmem_columns : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     if is_bwd
@@ -9135,38 +9116,19 @@ def codegen.attention.plan.derive_prefill_resources
                     ok (core.result.Result.Err
                       codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                   | some v =>
-                    let (nif, is_blackwell_dc) ←
+                    let (pp, is_blackwell_dc) ←
                       match cfg.family with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
-                          false)
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma,
-                          false)
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok
-                          (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                          true)
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok
-                          (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                          false)
+                      | codegen.legalize.ProductPath.MmaSync _ =>
+                        ok (cfg.family, false)
+                      | codegen.legalize.ProductPath.Wgmma =>
+                        ok (codegen.legalize.ProductPath.Wgmma, false)
+                      | codegen.legalize.ProductPath.Tcgen05 =>
+                        ok (codegen.legalize.ProductPath.Tcgen05, true)
                     let is_hopper ←
-                      match nif with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok true
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok false
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      match pp with
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok true
+                      | codegen.legalize.ProductPath.Tcgen05 => ok false
                     let r ←
                       codegen.attention.plan.prefill_pv_k is_blackwell_dc
                         cfg.is_bwd cfg.dtype cfg.block_kv
@@ -9198,7 +9160,7 @@ def codegen.attention.plan.derive_prefill_resources
                             else v / cfg.cta_div
                           let r1 ←
                             codegen.attention.plan.compute_prefill_smem_for_cfg
-                              { cfg with family := nif } local_q local_kv
+                              { cfg with family := pp } local_q local_kv
                               local_dv val
                           let cf1 ←
                             core.result.Result.Insts.CoreOpsTry.branch r1
@@ -9231,8 +9193,8 @@ def codegen.attention.plan.derive_prefill_resources
                               | some v3 =>
                                 let p_cols ← v3 / 32#u32
                                 let r3 ←
-                                  codegen.attention.plan.derive_prefill_tmem
-                                    nif cfg.is_bwd cfg.walks_keys cfg.one_tile
+                                  codegen.attention.plan.derive_prefill_tmem pp
+                                    cfg.is_bwd cfg.walks_keys cfg.one_tile
                                     local_q cfg.block_kv cfg.head_dim v
                                     cfg.key_grads cfg.query_grads
                                     cfg.adds_query_grads p_cols cfg.stages
@@ -9439,34 +9401,19 @@ def codegen.attention.plan.derive_prefill_resources
                   ok (core.result.Result.Err
                     codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                 | some v =>
-                  let (nif, is_blackwell_dc) ←
+                  let (pp, is_blackwell_dc) ←
                     match cfg.family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
-                        false)
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma,
-                        false)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok
-                        (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                        true)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok
-                        (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                        false)
+                    | codegen.legalize.ProductPath.MmaSync _ =>
+                      ok (cfg.family, false)
+                    | codegen.legalize.ProductPath.Wgmma =>
+                      ok (codegen.legalize.ProductPath.Wgmma, false)
+                    | codegen.legalize.ProductPath.Tcgen05 =>
+                      ok (codegen.legalize.ProductPath.Tcgen05, true)
                   let is_hopper ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    match pp with
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok true
+                    | codegen.legalize.ProductPath.Tcgen05 => ok false
                   let r ←
                     codegen.attention.plan.prefill_pv_k is_blackwell_dc
                       cfg.is_bwd cfg.dtype cfg.block_kv
@@ -9498,8 +9445,8 @@ def codegen.attention.plan.derive_prefill_resources
                           else v / cfg.cta_div
                         let r1 ←
                           codegen.attention.plan.compute_prefill_smem_for_cfg
-                            { cfg with family := nif } local_q local_kv
-                            local_dv val
+                            { cfg with family := pp } local_q local_kv local_dv
+                            val
                         let cf1 ←
                           core.result.Result.Insts.CoreOpsTry.branch r1
                         match cf1 with
@@ -9529,7 +9476,7 @@ def codegen.attention.plan.derive_prefill_resources
                             | some v3 =>
                               let p_cols ← v3 / 32#u32
                               let r3 ←
-                                codegen.attention.plan.derive_prefill_tmem nif
+                                codegen.attention.plan.derive_prefill_tmem pp
                                   cfg.is_bwd cfg.walks_keys cfg.one_tile
                                   local_q cfg.block_kv cfg.head_dim v
                                   cfg.key_grads cfg.query_grads
@@ -9795,34 +9742,19 @@ def codegen.attention.plan.derive_prefill_resources
                   ok (core.result.Result.Err
                     codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                 | some v =>
-                  let (nif, is_blackwell_dc) ←
+                  let (pp, is_blackwell_dc) ←
                     match cfg.family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
-                        false)
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma,
-                        false)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok
-                        (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                        true)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok
-                        (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                        false)
+                    | codegen.legalize.ProductPath.MmaSync _ =>
+                      ok (cfg.family, false)
+                    | codegen.legalize.ProductPath.Wgmma =>
+                      ok (codegen.legalize.ProductPath.Wgmma, false)
+                    | codegen.legalize.ProductPath.Tcgen05 =>
+                      ok (codegen.legalize.ProductPath.Tcgen05, true)
                   let is_hopper ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    match pp with
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok true
+                    | codegen.legalize.ProductPath.Tcgen05 => ok false
                   let r ←
                     codegen.attention.plan.prefill_pv_k is_blackwell_dc
                       cfg.is_bwd cfg.dtype cfg.block_kv
@@ -9854,8 +9786,8 @@ def codegen.attention.plan.derive_prefill_resources
                           else v / cfg.cta_div
                         let r1 ←
                           codegen.attention.plan.compute_prefill_smem_for_cfg
-                            { cfg with family := nif } local_q local_kv
-                            local_dv val
+                            { cfg with family := pp } local_q local_kv local_dv
+                            val
                         let cf1 ←
                           core.result.Result.Insts.CoreOpsTry.branch r1
                         match cf1 with
@@ -9885,7 +9817,7 @@ def codegen.attention.plan.derive_prefill_resources
                             | some v3 =>
                               let p_cols ← v3 / 32#u32
                               let r3 ←
-                                codegen.attention.plan.derive_prefill_tmem nif
+                                codegen.attention.plan.derive_prefill_tmem pp
                                   cfg.is_bwd cfg.walks_keys cfg.one_tile
                                   local_q cfg.block_kv cfg.head_dim v
                                   cfg.key_grads cfg.query_grads
@@ -10091,29 +10023,19 @@ def codegen.attention.plan.derive_prefill_resources
                 ok (core.result.Result.Err
                   codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
               | some v =>
-                let (nif, is_blackwell_dc) ←
+                let (pp, is_blackwell_dc) ←
                   match cfg.family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
-                      false)
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                    ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                      true)
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok
-                      (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                      false)
+                  | codegen.legalize.ProductPath.MmaSync _ =>
+                    ok (cfg.family, false)
+                  | codegen.legalize.ProductPath.Wgmma =>
+                    ok (codegen.legalize.ProductPath.Wgmma, false)
+                  | codegen.legalize.ProductPath.Tcgen05 =>
+                    ok (codegen.legalize.ProductPath.Tcgen05, true)
                 let is_hopper ←
-                  match nif with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  match pp with
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok true
+                  | codegen.legalize.ProductPath.Tcgen05 => ok false
                 let r ←
                   codegen.attention.plan.prefill_pv_k is_blackwell_dc
                     cfg.is_bwd cfg.dtype cfg.block_kv
@@ -10144,7 +10066,7 @@ def codegen.attention.plan.derive_prefill_resources
                         else v / cfg.cta_div
                       let r1 ←
                         codegen.attention.plan.compute_prefill_smem_for_cfg
-                          { cfg with family := nif } local_q local_kv local_dv
+                          { cfg with family := pp } local_q local_kv local_dv
                           val
                       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                       match cf1 with
@@ -10172,7 +10094,7 @@ def codegen.attention.plan.derive_prefill_resources
                           | some v3 =>
                             let p_cols ← v3 / 32#u32
                             let r3 ←
-                              codegen.attention.plan.derive_prefill_tmem nif
+                              codegen.attention.plan.derive_prefill_tmem pp
                                 cfg.is_bwd cfg.walks_keys cfg.one_tile local_q
                                 cfg.block_kv cfg.head_dim v cfg.key_grads
                                 cfg.query_grads cfg.adds_query_grads p_cols
@@ -10402,7 +10324,7 @@ def codegen.attention.plan.walks_one_key_tile
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.output_delta_resources
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32)
   (split_grads : Bool) (accurate : Bool) :
   Result (core.result.Result codegen.attention.plan.PrefillResources
@@ -10451,15 +10373,9 @@ def codegen.attention.plan.output_delta_resources
                   let smem_bytes ← rime_cute.storage.SmemStorage.bytes val4
                   let b ←
                     match family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
                   if b
                   then
                     let tmem_columns ←
@@ -10757,7 +10673,7 @@ def codegen.attention.plan.decode_packed_heads
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.forward_part_ctas
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (values_in_key : Bool) (staged_key_bytes : Std.U32) (block_q : Std.U32)
   (block_kv : Std.U32) (value_dim : Std.U32) :
   Result Std.U32
@@ -10765,10 +10681,9 @@ def codegen.attention.plan.forward_part_ctas
   let parts ← codegen.attention.plan.value_parts false value_dim
   let hopper ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   let i ← codegen.attention.plan.value_part false value_dim
   let o ← codegen.ir.MmaDType.checked_tile_bytes dtype i
   let o1 ← codegen.ir.MmaDType.checked_tile_bytes dtype value_dim
@@ -11016,20 +10931,16 @@ def codegen.attention.plan.pick_prefill_kv
   else
     if is_bwd
     then
-      let (nif, first_kv) ←
+      let (pp, first_kv) ←
         match facts.family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-          ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, block_q)
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-          ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, 128#u32)
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-          ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, 128#u32)
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-          ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-            block_q)
+        | codegen.legalize.ProductPath.MmaSync _ => ok (facts.family, block_q)
+        | codegen.legalize.ProductPath.Wgmma =>
+          ok (codegen.legalize.ProductPath.Wgmma, 128#u32)
+        | codegen.legalize.ProductPath.Tcgen05 =>
+          ok (codegen.legalize.ProductPath.Tcgen05, 128#u32)
       let r ←
         codegen.attention.plan.try_req_candidate req
-          { facts with family := nif } true block_q first_kv stages
+          { facts with family := pp } true block_q first_kv stages
       match r with
       | core.result.Result.Ok res => ok (core.result.Result.Ok (first_kv, res))
       | core.result.Result.Err why =>
@@ -11038,7 +10949,7 @@ def codegen.attention.plan.pick_prefill_kv
         else
           let r1 ←
             codegen.attention.plan.try_req_candidate req
-              { facts with family := nif } true block_q 64#u32 stages
+              { facts with family := pp } true block_q 64#u32 stages
           match r1 with
           | core.result.Result.Ok res =>
             ok (core.result.Result.Ok (64#u32, res))
@@ -11093,9 +11004,9 @@ def codegen.attention.plan.pick_prefill_rows
 def codegen.attention.plan.hopper_takes_parts
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   let part_ctas ←
-    codegen.attention.plan.forward_part_ctas
-      codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma req.dtype
-      req.values_in_key req.staged_key_bytes 64#u32 64#u32 req.value_dim
+    codegen.attention.plan.forward_part_ctas codegen.legalize.ProductPath.Wgmma
+      req.dtype req.values_in_key req.staged_key_bytes 64#u32 64#u32
+      req.value_dim
   let i ← codegen.attention.plan.value_parts false req.value_dim
   ok (part_ctas < i)
 
@@ -11125,7 +11036,7 @@ def codegen.attention.plan.pick_prefill_for_stages
         residual
   else
     match facts.family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+    | codegen.legalize.ProductPath.MmaSync _ =>
       let r ←
         codegen.attention.plan.pick_prefill_kv req facts false 64#u32 stages
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
@@ -11138,7 +11049,7 @@ def codegen.attention.plan.pick_prefill_for_stages
           (Std.U32 × Std.U32 × codegen.attention.plan.PrefillResources)
           (core.convert.FromSame codegen.attention.plan.AttentionPlanError)
           residual
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+    | codegen.legalize.ProductPath.Wgmma =>
       let takes ← codegen.attention.plan.hopper_takes_parts req
       let holds ←
         codegen.attention.plan.hopper_rows_hold_values 128#u32 128#u32
@@ -11150,7 +11061,7 @@ def codegen.attention.plan.pick_prefill_for_stages
              then ok 128#u32
              else ok 64#u32
       codegen.attention.plan.pick_prefill_rows req facts i stages
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+    | codegen.legalize.ProductPath.Tcgen05 =>
       let r ←
         codegen.attention.plan.pick_prefill_kv req facts false 256#u32 stages
       match r with
@@ -11163,19 +11074,6 @@ def codegen.attention.plan.pick_prefill_for_stages
         match r1 with
         | core.result.Result.Ok _ => ok r1
         | core.result.Result.Err _ => ok (core.result.Result.Err first_err)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-      let r ←
-        codegen.attention.plan.pick_prefill_kv req facts false 64#u32 stages
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let (bkv, res) := val
-        ok (core.result.Result.Ok (64#u32, bkv, res))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          (Std.U32 × Std.U32 × codegen.attention.plan.PrefillResources)
-          (core.convert.FromSame codegen.attention.plan.AttentionPlanError)
-          residual
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_staged]: loop body 0:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -11341,40 +11239,37 @@ def codegen.attention.plan.pick_prefill
   else
     if is_bwd
     then
-      let (nif, b) ←
+      let (pp, b) ←
         match facts.family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-          ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-          ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-          ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-          ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
+        | codegen.legalize.ProductPath.MmaSync _ => ok (facts.family, false)
+        | codegen.legalize.ProductPath.Wgmma =>
+          ok (codegen.legalize.ProductPath.Wgmma, false)
+        | codegen.legalize.ProductPath.Tcgen05 =>
+          ok (codegen.legalize.ProductPath.Tcgen05, true)
       if b
       then
         let r ←
           codegen.attention.plan.pick_prefill_staged req
-            { facts with family := nif } true 128#u32
+            { facts with family := pp } true 128#u32
         match r with
         | core.result.Result.Ok _ => ok r
         | core.result.Result.Err _ =>
           let r1 ←
             codegen.attention.plan.pick_prefill_staged req
-              { facts with family := nif } true 64#u32
+              { facts with family := pp } true 64#u32
           match r1 with
           | core.result.Result.Ok _ => ok r1
           | core.result.Result.Err _ => ok r
       else
         let r ←
           codegen.attention.plan.pick_prefill_staged req
-            { facts with family := nif } true 64#u32
+            { facts with family := pp } true 64#u32
         match r with
         | core.result.Result.Ok _ => ok r
         | core.result.Result.Err _ =>
           let r1 ←
             codegen.attention.plan.pick_prefill_staged req
-              { facts with family := nif } true 32#u32
+              { facts with family := pp } true 32#u32
           match r1 with
           | core.result.Result.Ok _ => ok r1
           | core.result.Result.Err _ => ok r
@@ -11612,7 +11507,7 @@ def codegen.attention.plan.pick_decode_key_tile
 /-- [rime_ptx::codegen::attention::plan::decode_rows]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.decode_rows
-  (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio : Std.U32)
+  (family : codegen.legalize.ProductPath) (gqa_ratio : Std.U32)
   (seq_q : Std.U32) (value_dim : Std.U32) :
   Result Std.U32
   := do
@@ -11621,10 +11516,9 @@ def codegen.attention.plan.decode_rows
   let packed_queries ← core.num.U64.saturating_mul i i1
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     if packed_queries > 128#u64
@@ -11640,10 +11534,9 @@ def codegen.attention.plan.decode_rows
   else
     let b1 ←
       match family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync _ => ok false
+      | codegen.legalize.ProductPath.Wgmma => ok true
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then
       let b2 ←
@@ -11660,7 +11553,7 @@ def codegen.attention.plan.decode_rows
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.decode_tile_rows
   (req : codegen.attention.plan.AttentionPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio : Std.U32) :
+  (family : codegen.legalize.ProductPath) (gqa_ratio : Std.U32) :
   Result Std.U32
   := do
   if req.requested_block_q > 0#u32
@@ -11749,16 +11642,18 @@ def codegen.attention.plan.decode_runs_on_forward
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (tile_k : Std.U32) :
   Result rime_cute.swizzle.SwizzleMode
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync b1 =>
+      if b1
+      then ok false
+      else ok true
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if b
   then ok rime_cute.swizzle.SwizzleMode.None
   else
@@ -11768,10 +11663,12 @@ def codegen.gemm.plan.derive_gemm_swizzle
     | some v =>
       let b1 ←
         match family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+        | codegen.legalize.ProductPath.MmaSync b2 =>
+          if b2
+          then ok true
+          else ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok false
       if b1
       then
         let b2 ← codegen.ir.MmaDType.is_block_scaled_fp4 dtype
@@ -15140,7 +15037,7 @@ def codegen.gemm.plan.check_gemm_block_quant_align
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.check_gemm_scale_mode
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) :
+  (family : codegen.legalize.ProductPath) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
   := do
   let (gkk, b) ←
@@ -15258,10 +15155,12 @@ def codegen.gemm.plan.check_gemm_scale_mode
       | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
         let b2 ←
           match family with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+          | codegen.legalize.ProductPath.MmaSync b3 =>
+            if b3
+            then ok true
+            else ok false
+          | codegen.legalize.ProductPath.Wgmma => ok false
+          | codegen.legalize.ProductPath.Tcgen05 => ok true
         if b2
         then
           let b3 ←
@@ -15302,10 +15201,12 @@ def codegen.gemm.plan.check_gemm_scale_mode
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
         let b2 ←
           match family with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+          | codegen.legalize.ProductPath.MmaSync b3 =>
+            if b3
+            then ok true
+            else ok false
+          | codegen.legalize.ProductPath.Wgmma => ok false
+          | codegen.legalize.ProductPath.Tcgen05 => ok true
         if b2
         then
           let b3 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
@@ -15584,12 +15485,12 @@ def codegen.gemm.plan.tgmm_mn_rows
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.mn_major_reads_dtype
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) :
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) :
   Result Bool
   := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+  | codegen.legalize.ProductPath.MmaSync _ => ok false
+  | codegen.legalize.ProductPath.Wgmma =>
     match dtype with
     | codegen.ir.MmaDType.Bf16 => ok true
     | codegen.ir.MmaDType.F16 => ok true
@@ -15598,7 +15499,7 @@ def codegen.gemm.plan.mn_major_reads_dtype
     | codegen.ir.MmaDType.F8E5M2 => ok false
     | codegen.ir.MmaDType.NvFp4 => ok false
     | codegen.ir.MmaDType.MxFp4 => ok false
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+  | codegen.legalize.ProductPath.Tcgen05 =>
     match dtype with
     | codegen.ir.MmaDType.Bf16 => ok true
     | codegen.ir.MmaDType.F16 => ok true
@@ -15607,7 +15508,6 @@ def codegen.gemm.plan.mn_major_reads_dtype
     | codegen.ir.MmaDType.F8E5M2 => ok true
     | codegen.ir.MmaDType.NvFp4 => ok false
     | codegen.ir.MmaDType.MxFp4 => ok false
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::swizzle_rank]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
@@ -15635,7 +15535,7 @@ def codegen.gemm.plan.min_swizzle_mode
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.gemm_n_minor_swizzle
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (box_n : Std.U32) (swizzle : rime_cute.swizzle.SwizzleMode) :
   Result (Option rime_cute.swizzle.SwizzleMode)
   := do
@@ -15656,18 +15556,17 @@ def codegen.gemm.plan.gemm_n_minor_swizzle
     Visibility: public -/
 def codegen.gemm.plan.tgmm_operand_lies
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) (gathered : Bool)
-  (columns : Std.U32) :
+  (family : codegen.legalize.ProductPath) (gathered : Bool) (columns : Std.U32)
+  :
   Result Bool
   := do
   if gathered
   then
     let b ←
       match family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync _ => ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok true
     if b
     then
       let b1 ← codegen.gemm.plan.tgmm_mn_rows req
@@ -15700,7 +15599,7 @@ def codegen.gemm.plan.blackwell_tgmm_rows_mn
   then
     let b1 ←
       codegen.gemm.plan.mn_major_reads_dtype
-        codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem req.dtype
+        codegen.legalize.ProductPath.Tcgen05 req.dtype
     if b1
     then ok true
     else
@@ -15890,17 +15789,16 @@ def codegen.gemm.plan.derive_tcgen05_halves_swizzle
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle_for_tile
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (local_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32) :
   Result rime_cute.swizzle.SwizzleMode
   := do
   let base ← codegen.gemm.plan.derive_gemm_swizzle family dtype tile_k
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     if local_m = 64#u32
@@ -15916,16 +15814,15 @@ def codegen.gemm.plan.derive_gemm_swizzle_for_tile
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.gemm_tma_swizzle_legal
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (tile_k : Std.U32) (swizzle : rime_cute.swizzle.SwizzleMode) :
   Result Bool
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let b1 ←
@@ -15961,7 +15858,7 @@ def codegen.ir.MmaDType.mma_sync_k
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.derive_gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) :
+  (family : codegen.legalize.ProductPath) :
   Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
   := do
   let is_fp4 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
@@ -16019,12 +15916,10 @@ def codegen.gemm.plan.derive_gemm_tile_k
           do
           let b1 ←
             match family with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok false
-          let (nif, i) ←
+            | codegen.legalize.ProductPath.MmaSync _ => ok false
+            | codegen.legalize.ProductPath.Wgmma => ok false
+            | codegen.legalize.ProductPath.Tcgen05 => ok true
+          let (pp, i) ←
             if b1
             then
               do
@@ -16044,15 +15939,9 @@ def codegen.gemm.plan.derive_gemm_tile_k
                 else
                   let b3 ←
                     match family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
                   let i1 ←
                     if b3
                     then if red_k >= 128#u32
@@ -16063,13 +15952,9 @@ def codegen.gemm.plan.derive_gemm_tile_k
               else
                 let b3 ←
                   match family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok false
+                  | codegen.legalize.ProductPath.Tcgen05 => ok true
                 let i1 ←
                   if b3
                   then if red_k >= 128#u32
@@ -16081,12 +15966,9 @@ def codegen.gemm.plan.derive_gemm_tile_k
               do
               let b2 ←
                 match family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok true
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok false
+                | codegen.legalize.ProductPath.MmaSync _ => ok false
+                | codegen.legalize.ProductPath.Wgmma => ok false
+                | codegen.legalize.ProductPath.Tcgen05 => ok true
               let i1 ←
                 if b2
                 then if red_k >= 128#u32
@@ -16094,7 +15976,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
                      else ok 64#u32
                 else ok 64#u32
               ok (family, i1)
-          ok (md, gsm, nif, i)
+          ok (md, gsm, pp, i)
         else
           if is_fp8
           then
@@ -16146,19 +16028,15 @@ def codegen.gemm.plan.derive_gemm_tile_k
               | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
               | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
               | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-            let (md2, nif, i) ←
+            let (md2, pp, i) ←
               if b1
               then
                 do
                 let b2 ←
                   match family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok true
+                  | codegen.legalize.ProductPath.Tcgen05 => ok true
                 if b2
                 then
                   let b3 ←
@@ -16170,7 +16048,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
                     | codegen.ir.MmaDType.F8E5M2 => ok false
                     | codegen.ir.MmaDType.NvFp4 => ok false
                     | codegen.ir.MmaDType.MxFp4 => ok false
-                  let (nif1, i1) ←
+                  let (pp1, i1) ←
                     if b3
                     then
                       do
@@ -16201,19 +16079,9 @@ def codegen.gemm.plan.derive_gemm_tile_k
                       then
                         let b5 ←
                           match family with
-                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                            =>
-                            ok false
-                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                            ok true
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                            =>
-                            ok true
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                            =>
-                            ok false
+                          | codegen.legalize.ProductPath.MmaSync _ => ok false
+                          | codegen.legalize.ProductPath.Wgmma => ok true
+                          | codegen.legalize.ProductPath.Tcgen05 => ok true
                         let i2 ←
                           if b5
                           then if red_k >= 64#u32
@@ -16227,7 +16095,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
                           then ok 64#u32
                           else ok 32#u32
                         ok (family, i2)
-                  ok (md, nif1, i1)
+                  ok (md, pp1, i1)
                 else
                   let b3 ←
                     match gkk with
@@ -16240,23 +16108,15 @@ def codegen.gemm.plan.derive_gemm_tile_k
                     | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                     | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
                       ok false
-                  let (nif1, i1) ←
+                  let (pp1, i1) ←
                     if b3
                     then
                       do
                       let b4 ←
                         match family with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok true
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
+                        | codegen.legalize.ProductPath.MmaSync _ => ok false
+                        | codegen.legalize.ProductPath.Wgmma => ok true
+                        | codegen.legalize.ProductPath.Tcgen05 => ok true
                       let i2 ←
                         if b4
                         then if red_k >= 64#u32
@@ -16271,7 +16131,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
                         then ok 64#u32
                         else ok 32#u32
                       ok (family, i2)
-                  ok (md, nif1, i1)
+                  ok (md, pp1, i1)
               else
                 do
                 let b2 ←
@@ -16284,23 +16144,15 @@ def codegen.gemm.plan.derive_gemm_tile_k
                     ok false
                   | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-                let (nif1, i1) ←
+                let (pp1, i1) ←
                   if b2
                   then
                     do
                     let b3 ←
                       match family with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok true
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok true
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     let i2 ←
                       if b3
                       then if red_k >= 64#u32
@@ -16314,8 +16166,8 @@ def codegen.gemm.plan.derive_gemm_tile_k
                                then ok 64#u32
                                else ok 32#u32
                     ok (family, i2)
-                ok (md, nif1, i1)
-            ok (md2, gsm, nif, i)
+                ok (md, pp1, i1)
+            ok (md2, gsm, pp, i)
   if tile_k = 0#u32
   then
     ok (core.result.Result.Err
@@ -16330,23 +16182,19 @@ def codegen.gemm.plan.derive_gemm_tile_k
       else
         let b1 ←
           match family1 with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            ok false
+          | codegen.legalize.ProductPath.MmaSync _ => ok false
+          | codegen.legalize.ProductPath.Wgmma => ok false
+          | codegen.legalize.ProductPath.Tcgen05 => ok true
         if b1
         then
           let k_unit ←
             match family1 with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+            | codegen.legalize.ProductPath.MmaSync _ =>
               codegen.ir.MmaDType.mma_sync_k md1
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+            | codegen.legalize.ProductPath.Wgmma =>
               codegen.ir.MmaDType.wgmma_k md1
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+            | codegen.legalize.ProductPath.Tcgen05 =>
               codegen.ir.MmaDType.tcgen05_k md1
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              codegen.ir.MmaDType.mma_sync_k md1
           let b2 ← core.num.U32.is_multiple_of tile_k k_unit
           if b2
           then ok (core.result.Result.Ok tile_k)
@@ -16371,14 +16219,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
             else
               let k_unit ←
                 match family1 with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                | codegen.legalize.ProductPath.MmaSync _ =>
                   codegen.ir.MmaDType.mma_sync_k md1
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                | codegen.legalize.ProductPath.Wgmma =>
                   codegen.ir.MmaDType.wgmma_k md1
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                | codegen.legalize.ProductPath.Tcgen05 =>
                   codegen.ir.MmaDType.tcgen05_k md1
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  codegen.ir.MmaDType.mma_sync_k md1
               let b3 ← core.num.U32.is_multiple_of tile_k k_unit
               if b3
               then ok (core.result.Result.Ok tile_k)
@@ -16404,14 +16250,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
               else
                 let k_unit ←
                   match family1 with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                  | codegen.legalize.ProductPath.MmaSync _ =>
                     codegen.ir.MmaDType.mma_sync_k md1
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                  | codegen.legalize.ProductPath.Wgmma =>
                     codegen.ir.MmaDType.wgmma_k md1
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  | codegen.legalize.ProductPath.Tcgen05 =>
                     codegen.ir.MmaDType.tcgen05_k md1
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    codegen.ir.MmaDType.mma_sync_k md1
                 let b4 ← core.num.U32.is_multiple_of tile_k k_unit
                 if b4
                 then ok (core.result.Result.Ok tile_k)
@@ -16421,14 +16265,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
             else
               let k_unit ←
                 match family1 with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                | codegen.legalize.ProductPath.MmaSync _ =>
                   codegen.ir.MmaDType.mma_sync_k md1
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                | codegen.legalize.ProductPath.Wgmma =>
                   codegen.ir.MmaDType.wgmma_k md1
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                | codegen.legalize.ProductPath.Tcgen05 =>
                   codegen.ir.MmaDType.tcgen05_k md1
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  codegen.ir.MmaDType.mma_sync_k md1
               let b4 ← core.num.U32.is_multiple_of tile_k k_unit
               if b4
               then ok (core.result.Result.Ok tile_k)
@@ -16438,22 +16280,19 @@ def codegen.gemm.plan.derive_gemm_tile_k
     else
       let b1 ←
         match family1 with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       if b1
       then
         let k_unit ←
           match family1 with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+          | codegen.legalize.ProductPath.MmaSync _ =>
             codegen.ir.MmaDType.mma_sync_k md1
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+          | codegen.legalize.ProductPath.Wgmma =>
             codegen.ir.MmaDType.wgmma_k md1
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+          | codegen.legalize.ProductPath.Tcgen05 =>
             codegen.ir.MmaDType.tcgen05_k md1
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            codegen.ir.MmaDType.mma_sync_k md1
         let b2 ← core.num.U32.is_multiple_of tile_k k_unit
         if b2
         then ok (core.result.Result.Ok tile_k)
@@ -16478,14 +16317,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
           else
             let k_unit ←
               match family1 with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+              | codegen.legalize.ProductPath.MmaSync _ =>
                 codegen.ir.MmaDType.mma_sync_k md1
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+              | codegen.legalize.ProductPath.Wgmma =>
                 codegen.ir.MmaDType.wgmma_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+              | codegen.legalize.ProductPath.Tcgen05 =>
                 codegen.ir.MmaDType.tcgen05_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                codegen.ir.MmaDType.mma_sync_k md1
             let b3 ← core.num.U32.is_multiple_of tile_k k_unit
             if b3
             then ok (core.result.Result.Ok tile_k)
@@ -16511,14 +16348,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
             else
               let k_unit ←
                 match family1 with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                | codegen.legalize.ProductPath.MmaSync _ =>
                   codegen.ir.MmaDType.mma_sync_k md1
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                | codegen.legalize.ProductPath.Wgmma =>
                   codegen.ir.MmaDType.wgmma_k md1
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                | codegen.legalize.ProductPath.Tcgen05 =>
                   codegen.ir.MmaDType.tcgen05_k md1
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  codegen.ir.MmaDType.mma_sync_k md1
               let b4 ← core.num.U32.is_multiple_of tile_k k_unit
               if b4
               then ok (core.result.Result.Ok tile_k)
@@ -16528,14 +16363,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
           else
             let k_unit ←
               match family1 with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+              | codegen.legalize.ProductPath.MmaSync _ =>
                 codegen.ir.MmaDType.mma_sync_k md1
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+              | codegen.legalize.ProductPath.Wgmma =>
                 codegen.ir.MmaDType.wgmma_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+              | codegen.legalize.ProductPath.Tcgen05 =>
                 codegen.ir.MmaDType.tcgen05_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                codegen.ir.MmaDType.mma_sync_k md1
             let b4 ← core.num.U32.is_multiple_of tile_k k_unit
             if b4
             then ok (core.result.Result.Ok tile_k)
@@ -17774,16 +17607,15 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.blackwell_a_mcast_peers_of
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (cta_group : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (cta_group : Std.U32)
   (cluster_ctas : Std.U32) :
   Result Std.U32
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     if cta_group = 2#u32
@@ -17797,16 +17629,15 @@ def codegen.gemm.plan.blackwell_a_mcast_peers_of
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.blackwell_is_layout_b
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32)
   (cta_group : Std.U32) :
   Result Bool
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then if cta_group = 2#u32
        then ok (tile_m = 128#u32)
@@ -17843,10 +17674,9 @@ def codegen.gemm.plan.blackwell_plain_dense_tma_base
     then
       let b2 ←
         match facts.family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       if b2
       then
         if facts.supports_tma
@@ -18812,8 +18642,7 @@ def codegen.gemm.plan.mma_sync_warp_grid
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.mma_sync_warpgroups
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tm : Std.U32)
-  (tn : Std.U32) :
+  (exec_family : codegen.legalize.ProductPath) (tm : Std.U32) (tn : Std.U32) :
   Result Std.U32
   := do
   let b ← codegen.gemm.plan.GemmKernelKind.is_dense req.kind
@@ -18821,10 +18650,12 @@ def codegen.gemm.plan.mma_sync_warpgroups
   then
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync b2 =>
+        if b2
+        then ok false
+        else ok true
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then
       let b2 ←
@@ -18901,7 +18732,7 @@ def codegen.gemm.plan.mma_sync_warpgroups
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.derive_mma_sync_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Bool) codegen.gemm.plan.GemmPlanError)
@@ -18937,10 +18768,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
       do
       let b2 ←
         match exec_family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync b3 =>
+          if b3
+          then ok false
+          else ok true
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok false
       let b3 ←
         if b2
         then if has_step_scales
@@ -18963,10 +18796,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
         do
         let b2 ←
           match exec_family1 with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+          | codegen.legalize.ProductPath.MmaSync b3 =>
+            if b3
+            then ok true
+            else ok false
+          | codegen.legalize.ProductPath.Wgmma => ok false
+          | codegen.legalize.ProductPath.Tcgen05 => ok false
         let i ← if b2
                   then 192#u64 * 128#u64
                   else 128#u64 * 128#u64
@@ -19049,17 +18884,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
                     do
                     let b4 ←
                       match exec_family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok false
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok true
+                      | codegen.legalize.ProductPath.MmaSync b5 =>
+                        if b5
+                        then ok true
+                        else ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok false
                     if b4
                     then 192#u64 * 128#u64
                     else 128#u64 * 128#u64
@@ -19128,20 +18958,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
                           do
                           let b4 ←
                             match exec_family2 with
-                            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                              =>
-                              ok false
-                            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                              =>
-                              ok false
-                            |
-                              codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                              =>
-                              ok false
-                            |
-                              codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                              =>
-                              ok true
+                            | codegen.legalize.ProductPath.MmaSync b5 =>
+                              if b5
+                              then ok true
+                              else ok false
+                            | codegen.legalize.ProductPath.Wgmma => ok false
+                            | codegen.legalize.ProductPath.Tcgen05 => ok false
                           if b4
                           then 192#u64 * 128#u64
                           else 128#u64 * 128#u64
@@ -19232,20 +19054,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
                           do
                           let b4 ←
                             match exec_family2 with
-                            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                              =>
-                              ok false
-                            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                              =>
-                              ok false
-                            |
-                              codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                              =>
-                              ok false
-                            |
-                              codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                              =>
-                              ok true
+                            | codegen.legalize.ProductPath.MmaSync b5 =>
+                              if b5
+                              then ok true
+                              else ok false
+                            | codegen.legalize.ProductPath.Wgmma => ok false
+                            | codegen.legalize.ProductPath.Tcgen05 => ok false
                           if b4
                           then 192#u64 * 128#u64
                           else 128#u64 * 128#u64
@@ -19317,19 +19131,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
                         do
                         let b4 ←
                           match exec_family2 with
-                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                            =>
-                            ok false
-                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                            ok false
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                            =>
-                            ok false
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                            =>
-                            ok true
+                          | codegen.legalize.ProductPath.MmaSync b5 =>
+                            if b5
+                            then ok true
+                            else ok false
+                          | codegen.legalize.ProductPath.Wgmma => ok false
+                          | codegen.legalize.ProductPath.Tcgen05 => ok false
                         if b4
                         then 192#u64 * 128#u64
                         else 128#u64 * 128#u64
@@ -19420,19 +19227,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
                         do
                         let b4 ←
                           match exec_family2 with
-                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                            =>
-                            ok false
-                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                            ok false
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                            =>
-                            ok false
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                            =>
-                            ok true
+                          | codegen.legalize.ProductPath.MmaSync b5 =>
+                            if b5
+                            then ok true
+                            else ok false
+                          | codegen.legalize.ProductPath.Wgmma => ok false
+                          | codegen.legalize.ProductPath.Tcgen05 => ok false
                         if b4
                         then 192#u64 * 128#u64
                         else 128#u64 * 128#u64
@@ -19460,7 +19260,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.derive_gemm_family_tile_cluster
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (requested_cluster : Std.U32) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Bool) codegen.gemm.plan.GemmPlanError)
@@ -19485,10 +19285,9 @@ def codegen.gemm.plan.derive_gemm_family_tile_cluster
   then
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+      | codegen.legalize.ProductPath.MmaSync _ => ok true
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then
       if requested_cluster > 1#u32
@@ -19500,15 +19299,15 @@ def codegen.gemm.plan.derive_gemm_family_tile_cluster
           exec_family facts
     else
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+      | codegen.legalize.ProductPath.MmaSync _ =>
         if requested_cluster > 1#u32
         then
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
           codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk }
-            codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync facts
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+            exec_family facts
+      | codegen.legalize.ProductPath.Wgmma =>
         let r ←
           codegen.gemm.plan.derive_hopper_tile { req with kind := gkk } facts
         let cf ← core.result.Result.Insts.CoreOpsTry.branch r
@@ -19527,28 +19326,20 @@ def codegen.gemm.plan.derive_gemm_family_tile_cluster
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32 × Bool)
             (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+      | codegen.legalize.ProductPath.Tcgen05 =>
         codegen.gemm.plan.derive_blackwell_dc_tile_cluster
           { req with kind := gkk } facts requested_cluster
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-        if requested_cluster > 1#u32
-        then
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else
-          codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk }
-            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma facts
   else
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+    | codegen.legalize.ProductPath.MmaSync _ =>
       if requested_cluster > 1#u32
       then
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk }
-          codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync facts
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+          exec_family facts
+    | codegen.legalize.ProductPath.Wgmma =>
       let r ←
         codegen.gemm.plan.derive_hopper_tile { req with kind := gkk } facts
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
@@ -19567,23 +19358,15 @@ def codegen.gemm.plan.derive_gemm_family_tile_cluster
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32 × Bool)
           (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+    | codegen.legalize.ProductPath.Tcgen05 =>
       codegen.gemm.plan.derive_blackwell_dc_tile_cluster
         { req with kind := gkk } facts requested_cluster
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-      if requested_cluster > 1#u32
-      then
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else
-        codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk }
-          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma facts
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_family_tile]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.derive_gemm_family_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Bool) codegen.gemm.plan.GemmPlanError)
@@ -19594,8 +19377,8 @@ def codegen.gemm.plan.derive_gemm_family_tile
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.check_gemm_block_quant_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
-  (tile_n : Std.U32) (cta_group : Std.U32) (warpgroups : Std.U32) :
+  (family : codegen.legalize.ProductPath) (tile_m : Std.U32) (tile_n : Std.U32)
+  (cta_group : Std.U32) (warpgroups : Std.U32) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
   := do
   let b ← codegen.gemm.plan.GemmKernelKind.is_dense req.kind
@@ -19620,7 +19403,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
                   else ok 32#u32
       let seg_out_n ←
         match family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+        | codegen.legalize.ProductPath.MmaSync _ =>
           do
           let (_, wn) ←
             codegen.gemm.plan.mma_sync_warp_grid tile_m tile_n warpgroups
@@ -19628,11 +19411,11 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
           if is_swiglu
           then warp_n / 2#u32
           else ok warp_n
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+        | codegen.legalize.ProductPath.Wgmma =>
           if is_swiglu
           then tile_n / 2#u32
           else ok tile_n
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+        | codegen.legalize.ProductPath.Tcgen05 =>
           if is_swiglu
           then do
                let i ← tile_n / cta_group
@@ -19641,19 +19424,10 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
             do
             let b3 ←
               codegen.gemm.plan.blackwell_is_layout_b
-                codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem tile_m
-                cta_group
+                codegen.legalize.ProductPath.Tcgen05 tile_m cta_group
             if b3
             then tile_n / 2#u32
             else ok tile_n
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-          do
-          let (_, wn) ←
-            codegen.gemm.plan.mma_sync_warp_grid tile_m tile_n warpgroups
-          let warp_n ← tile_n / wn
-          if is_swiglu
-          then warp_n / 2#u32
-          else ok warp_n
       if seg_out_n = 0#u32
       then
         ok (core.result.Result.Err
@@ -19672,16 +19446,15 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.gemm_local_m
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32)
   (cta_group : Std.U32) (cluster_ctas : Std.U32) :
   Result Std.U32
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   let div ←
     if b
     then if cluster_ctas >= 2#u32
@@ -20108,7 +19881,7 @@ def codegen.gemm.plan.plan_splitk_gemv
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   (kind : codegen.gemm.plan.GemmKernelKind)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
+  (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32) :
   Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
   := do
   let b ←
@@ -20124,10 +19897,9 @@ def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   then
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+      | codegen.legalize.ProductPath.MmaSync _ => ok true
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then
       let o ← lift (U32.checked_mul tile_m 40#u32)
@@ -20161,7 +19933,7 @@ def codegen.gemm.plan.numbers_splits
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_splits_k
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (_exec_family : codegen.legalize.NvidiaIsaFamily) :
+  (_exec_family : codegen.legalize.ProductPath) :
   Result Bool
   := do
   let b ←
@@ -20208,7 +19980,7 @@ def codegen.gemm.plan.gemm_splits_k
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.derive_plan_splits_and_ctas
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (cluster_ctas : Std.U32)
   (persistent : Bool) (tiles_m : Std.U32) (tiles_n : Std.U32)
   (k_tiles : Std.U32) (output_steps : Std.U32) (stage_split_cap : Bool) :
@@ -20284,15 +20056,17 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
     Visibility: public -/
 def codegen.gemm.plan.copies_beside
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) :
+  (exec_family : codegen.legalize.ProductPath) :
   Result Bool
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync b1 =>
+      if b1
+      then ok false
+      else ok true
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if b
   then
     let b1 ←
@@ -20316,15 +20090,14 @@ def codegen.gemm.plan.copies_beside
     Visibility: public -/
 def codegen.gemm.plan.uses_blackwell_warp_spec
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool) :
+  (exec_family : codegen.legalize.ProductPath) (uses_tma : Bool) :
   Result Bool
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let (gkk, b1) ←
@@ -20348,10 +20121,12 @@ def codegen.gemm.plan.uses_blackwell_warp_spec
     else
       let b2 ←
         match exec_family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+        | codegen.legalize.ProductPath.MmaSync b3 =>
+          if b3
+          then ok true
+          else ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok false
       if b2
       then
         if uses_tma
@@ -20369,10 +20144,12 @@ def codegen.gemm.plan.uses_blackwell_warp_spec
   else
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+      | codegen.legalize.ProductPath.MmaSync b2 =>
+        if b2
+        then ok true
+        else ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then
       if uses_tma
@@ -20482,7 +20259,7 @@ def codegen.gemm.plan.block_scale_sfb_chunks
     Visibility: public -/
 def codegen.gemm.plan.block_scale_smem_bytes_per_stage
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool)
+  (exec_family : codegen.legalize.ProductPath) (uses_tma : Bool)
   (tile_n : Std.U32) (tile_k : Std.U32) :
   Result Std.U32
   := do
@@ -20719,16 +20496,15 @@ def codegen.gemm.plan.raw_stage_bytes
 /-- [rime_ptx::codegen::gemm::plan::tgmm_mn_atom_swizzle]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.tgmm_mn_atom_swizzle
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (columns : Std.U32) :
   Result (Option rime_cute.swizzle.SwizzleMode)
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let b1 ←
@@ -20777,7 +20553,7 @@ def codegen.gemm.plan.tgmm_mn_atom_swizzle
 /-- [rime_ptx::codegen::gemm::plan::tgmm_mn_atom_swizzles]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.tgmm_mn_atom_swizzles
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (a_cols : Std.U32) (b_cols : Std.U32) :
   Result (Option (rime_cute.swizzle.SwizzleMode ×
     rime_cute.swizzle.SwizzleMode))
@@ -20814,7 +20590,7 @@ def codegen.gemm.plan.tgmm_mn_reads_supported
 /-- [rime_ptx::codegen::gemm::plan::gemm_n_minor_box_n]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_n_minor_box_n
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (epilogue : codegen.gemm.plan.GemmEpilogue) (local_n : Std.U32) :
   Result Std.U32
   := do
@@ -20824,10 +20600,9 @@ def codegen.gemm.plan.gemm_n_minor_box_n
   else
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync _ => ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok true
     if b1
     then
       if local_n = 192#u32
@@ -20835,11 +20610,9 @@ def codegen.gemm.plan.gemm_n_minor_box_n
       else
         let b2 ←
           match exec_family with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            ok false
+          | codegen.legalize.ProductPath.MmaSync _ => ok false
+          | codegen.legalize.ProductPath.Wgmma => ok false
+          | codegen.legalize.ProductPath.Tcgen05 => ok true
         if b2
         then if local_n = 256#u32
              then ok 128#u32
@@ -20848,10 +20621,9 @@ def codegen.gemm.plan.gemm_n_minor_box_n
     else
       let b2 ←
         match exec_family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       if b2
       then if local_n = 256#u32
            then ok 128#u32
@@ -20861,16 +20633,15 @@ def codegen.gemm.plan.gemm_n_minor_box_n
 /-- [rime_ptx::codegen::gemm::plan::tgmm_gather4_ok]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.tgmm_gather4_ok
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (swz : rime_cute.swizzle.SwizzleMode) (tile_k : Std.U32) :
   Result Bool
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let b1 ←
@@ -20888,7 +20659,7 @@ def codegen.gemm.plan.tgmm_gather4_ok
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_loaded_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (rows : codegen.gemm.plan.GemmRows) (tgmm_a_cols : Std.U32)
   (local_n : Std.U32) (tile_k : Std.U32)
   (swizzle : rime_cute.swizzle.SwizzleMode) :
@@ -20918,10 +20689,9 @@ def codegen.gemm.plan.gemm_loaded_rows
       let g_b ← Array.index_usize gathers 1#usize
       let b2 ←
         match exec_family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       let tf32_atom32b ←
         if b2
         then
@@ -21017,18 +20787,17 @@ def codegen.gemm.plan.gemm_loaded_rows
 /-- [rime_ptx::codegen::gemm::plan::is_tensor_core_family]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.is_tensor_core_family
-  (family : codegen.legalize.NvidiaIsaFamily) : Result Bool := do
+  (family : codegen.legalize.ProductPath) : Result Bool := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  | codegen.legalize.ProductPath.MmaSync _ => ok false
+  | codegen.legalize.ProductPath.Wgmma => ok true
+  | codegen.legalize.ProductPath.Tcgen05 => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::stages_rows]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.stages_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) :
+  (exec_family : codegen.legalize.ProductPath) :
   Result Bool
   := do
   let b ← codegen.gemm.plan.is_tensor_core_family exec_family
@@ -21041,7 +20810,7 @@ def codegen.gemm.plan.stages_rows
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_raw_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (loaded : codegen.gemm.plan.GemmRows) (local_m : Std.U32) (local_n : Std.U32)
   (tile_k : Std.U32) :
   Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
@@ -21055,7 +20824,7 @@ def codegen.gemm.plan.gemm_raw_bytes
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_stage_swizzle
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (rows : codegen.gemm.plan.GemmRows) (local_m : Std.U32) (tile_n : Std.U32)
   (tile_k : Std.U32) :
   Result rime_cute.swizzle.SwizzleMode
@@ -21080,7 +20849,7 @@ def codegen.gemm.plan.gemm_stage_swizzle
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_lay_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (rows : codegen.gemm.plan.GemmRows)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32)) :
   Result (core.result.Result (rime_cute.swizzle.SwizzleMode ×
@@ -21155,7 +20924,7 @@ def codegen.gemm.plan.balanced_grouped_m_tiles
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_shallow_2cta_target_stages
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32)) :
   Result Std.U32
@@ -21181,10 +20950,9 @@ def codegen.gemm.plan.blackwell_shallow_2cta_target_stages
   then
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync _ => ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok true
     if b1
     then
       let b2 ←
@@ -21679,7 +21447,7 @@ def codegen.gemm.plan.blackwell_shallow_2cta_target_stages
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_shallow_2cta_fits
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32)) (tmem_columns : Std.U32)
   (smem_bytes : Std.U32) :
@@ -21712,7 +21480,7 @@ def codegen.gemm.plan.blackwell_shallow_2cta_fits
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.ring_stage_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) (cta_group : Std.U32)
   (cluster_ctas : Std.U32) (loaded : codegen.gemm.plan.GemmRows)
   (extra : Std.U32) :
@@ -21804,7 +21572,7 @@ def codegen.gemm.plan.ring_stage_bytes
 @[rust_loop_body]
 def codegen.gemm.plan.blackwell_shallow_2cta_stage_cap_loop.body
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (tmem_columns : Std.U32)
   (tile_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32)
   (cluster_ctas : Std.U32) (stride : Std.U32) (min_s : Std.U32)
@@ -21831,7 +21599,7 @@ def codegen.gemm.plan.blackwell_shallow_2cta_stage_cap_loop.body
 @[rust_loop]
 def codegen.gemm.plan.blackwell_shallow_2cta_stage_cap_loop
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (tmem_columns : Std.U32)
   (tile_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32)
   (cluster_ctas : Std.U32) (stride : Std.U32) (min_s : Std.U32)
@@ -21848,7 +21616,7 @@ def codegen.gemm.plan.blackwell_shallow_2cta_stage_cap_loop
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_shallow_2cta_stage_cap
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32))
   (loaded : codegen.gemm.plan.GemmRows) (extra_bytes : Std.U32)
@@ -21946,17 +21714,16 @@ def codegen.gemm.plan.blackwell_ep_try_row
     Visibility: public -/
 def codegen.gemm.plan.blackwell_epilogue_smem_box
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32)
   (tile_n : Std.U32) (cta_group : Std.U32) (splits : Std.U32)
   (avail_smem : Std.U32) (allow_double : Bool) :
   Result (Std.U32 × Std.U32 × Std.U32)
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let (gkk, b1) ←
@@ -23200,15 +22967,14 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
     Visibility: public -/
 def codegen.gemm.plan.blackwell_gmm_prefix_smem_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (avail_smem : Std.U32) :
+  (exec_family : codegen.legalize.ProductPath) (avail_smem : Std.U32) :
   Result Std.U32
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let b1 ←
@@ -23248,16 +23014,15 @@ def codegen.gemm.plan.blackwell_gmm_prefix_smem_bytes
     Visibility: public -/
 def codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (a_tma : Bool)
-  (b_tma : Bool) (splits : Std.U32) :
+  (exec_family : codegen.legalize.ProductPath) (a_tma : Bool) (b_tma : Bool)
+  (splits : Std.U32) :
   Result Bool
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let b1 ←
@@ -23342,7 +23107,7 @@ def codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32)
   (tile_n : Std.U32) (cta_group : Std.U32) (splits : Std.U32) (a_tma : Bool)
   (b_tma : Bool) (slack : Std.U32) :
   Result Std.U32
@@ -23362,7 +23127,7 @@ def codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32))
   (loaded : (Bool × Bool × Bool)) (avail : Std.U32) :
   Result Std.U32
@@ -23520,17 +23285,16 @@ def codegen.gemm.plan.hopper_ep_try_atom
     Visibility: public -/
 def codegen.gemm.plan.hopper_epilogue_tma_box
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (warpgroups : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (warpgroups : Std.U32)
   (tile_n : Std.U32) (slack_smem : Std.U32) (uses_tma : Bool)
   (persistent : Bool) :
   Result (Std.U32 × Std.U32 × Std.U32)
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if b
   then
     let b1 ←
@@ -25230,7 +24994,7 @@ def codegen.gemm.plan.epilogue_min_ring_avail
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_ring
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) (cta_group : Std.U32)
   (cluster_ctas : Std.U32) (warpgroups : Std.U32) (persistent : Bool)
@@ -25251,11 +25015,9 @@ def codegen.gemm.plan.gemm_ring
         do
         let b ←
           match exec_family with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            ok false
+          | codegen.legalize.ProductPath.MmaSync _ => ok false
+          | codegen.legalize.ProductPath.Wgmma => ok true
+          | codegen.legalize.ProductPath.Tcgen05 => ok false
         if b
         then
           let (gkk, b1) ←
@@ -25281,12 +25043,9 @@ def codegen.gemm.plan.gemm_ring
                 val 4#u32
             let b2 ←
               match exec_family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok false
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok false
+              | codegen.legalize.ProductPath.MmaSync _ => ok false
+              | codegen.legalize.ProductPath.Wgmma => ok true
+              | codegen.legalize.ProductPath.Tcgen05 => ok false
             let ep_bytes ←
               if b2
               then
@@ -25361,12 +25120,9 @@ def codegen.gemm.plan.gemm_ring
           else
             let b2 ←
               match exec_family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok true
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok false
+              | codegen.legalize.ProductPath.MmaSync _ => ok false
+              | codegen.legalize.ProductPath.Wgmma => ok false
+              | codegen.legalize.ProductPath.Tcgen05 => ok true
             if b2
             then
               let b3 ←
@@ -25385,13 +25141,9 @@ def codegen.gemm.plan.gemm_ring
                     facts.max_smem_bytes val 4#u32
                 let b4 ←
                   match exec_family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok true
+                  | codegen.legalize.ProductPath.Tcgen05 => ok false
                 let ep_bytes ←
                   if b4
                   then
@@ -25470,15 +25222,12 @@ def codegen.gemm.plan.gemm_ring
                 then
                   let b4 ←
                     match exec_family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync b5 =>
+                      if b5
+                      then ok false
+                      else ok true
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok false
                   if b4
                   then
                     if loaded.a_tma
@@ -25521,13 +25270,12 @@ def codegen.gemm.plan.gemm_ring
               then
                 let b3 ←
                   match exec_family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok true
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync b4 =>
+                    if b4
+                    then ok false
+                    else ok true
+                  | codegen.legalize.ProductPath.Wgmma => ok false
+                  | codegen.legalize.ProductPath.Tcgen05 => ok false
                 if b3
                 then
                   if loaded.a_tma
@@ -25568,11 +25316,9 @@ def codegen.gemm.plan.gemm_ring
         else
           let b1 ←
             match exec_family with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok false
+            | codegen.legalize.ProductPath.MmaSync _ => ok false
+            | codegen.legalize.ProductPath.Wgmma => ok false
+            | codegen.legalize.ProductPath.Tcgen05 => ok true
           if b1
           then
             let (gkk, b2) ←
@@ -25598,12 +25344,9 @@ def codegen.gemm.plan.gemm_ring
                   val 4#u32
               let b3 ←
                 match exec_family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok false
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok false
+                | codegen.legalize.ProductPath.MmaSync _ => ok false
+                | codegen.legalize.ProductPath.Wgmma => ok true
+                | codegen.legalize.ProductPath.Tcgen05 => ok false
               let ep_bytes ←
                 if b3
                 then
@@ -25681,13 +25424,12 @@ def codegen.gemm.plan.gemm_ring
               then
                 let b3 ←
                   match exec_family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok true
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync b4 =>
+                    if b4
+                    then ok false
+                    else ok true
+                  | codegen.legalize.ProductPath.Wgmma => ok false
+                  | codegen.legalize.ProductPath.Tcgen05 => ok false
                 if b3
                 then
                   if loaded.a_tma
@@ -25730,12 +25472,12 @@ def codegen.gemm.plan.gemm_ring
             then
               let b2 ←
                 match exec_family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok false
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok false
+                | codegen.legalize.ProductPath.MmaSync b3 =>
+                  if b3
+                  then ok false
+                  else ok true
+                | codegen.legalize.ProductPath.Wgmma => ok false
+                | codegen.legalize.ProductPath.Tcgen05 => ok false
               if b2
               then
                 if loaded.a_tma
@@ -25779,11 +25521,12 @@ def codegen.gemm.plan.gemm_ring
           do
           let b ←
             match exec_family with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok false
+            | codegen.legalize.ProductPath.MmaSync b1 =>
+              if b1
+              then ok false
+              else ok true
+            | codegen.legalize.ProductPath.Wgmma => ok false
+            | codegen.legalize.ProductPath.Tcgen05 => ok false
           if b
           then
             if loaded.a_tma
@@ -25893,7 +25636,7 @@ def codegen.gemm.plan.pinned_ring_k_cap
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.ring_streams_across_tiles
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (persistent : Bool)
+  (exec_family : codegen.legalize.ProductPath) (persistent : Bool)
   (uses_mbarrier : Bool) :
   Result Bool
   := do
@@ -25907,25 +25650,26 @@ def codegen.gemm.plan.ring_streams_across_tiles
 /-- [rime_ptx::codegen::gemm::plan::gemm_uses_mbarrier]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_uses_mbarrier
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (loaded : codegen.gemm.plan.GemmRows) :
   Result Bool
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then ok true
   else
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+      | codegen.legalize.ProductPath.MmaSync b2 =>
+        if b2
+        then ok true
+        else ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then if loaded.a_tma
          then ok loaded.b_tma
@@ -25936,7 +25680,7 @@ def codegen.gemm.plan.gemm_uses_mbarrier
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_stages
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32))
   (warpgroups : Std.U32) (persistent : Bool)
@@ -26014,12 +25758,9 @@ def codegen.gemm.plan.gemm_stages
             then
               let b1 ←
                 match exec_family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok true
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok false
+                | codegen.legalize.ProductPath.MmaSync _ => ok false
+                | codegen.legalize.ProductPath.Wgmma => ok true
+                | codegen.legalize.ProductPath.Tcgen05 => ok true
               let i ← if b1
                         then ok req.requested_stages
                         else ok 1#u32
@@ -26061,7 +25802,7 @@ def codegen.gemm.plan.gemm_stages
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (rows : codegen.gemm.plan.GemmRows)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32)) :
@@ -26109,7 +25850,7 @@ def codegen.gemm.plan.gemm_exec_family
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (rows : codegen.gemm.plan.GemmRows) :
-  Result (core.result.Result codegen.legalize.NvidiaIsaFamily
+  Result (core.result.Result codegen.legalize.ProductPath
     codegen.gemm.plan.GemmPlanError)
   := do
   let b ← codegen.gemm.plan.is_tensor_core_family facts.family
@@ -26124,14 +25865,13 @@ def codegen.gemm.plan.gemm_exec_family
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
-        ok (core.result.Result.Ok
-          codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
+        ok (core.result.Result.Ok (codegen.legalize.ProductPath.MmaSync false))
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_grid]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_grid
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32))
   (persistent : Bool) (stage_split_cap : Bool) :
@@ -26236,17 +25976,16 @@ def codegen.gemm.plan.gemm_grid
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_threads
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (warpgroups : Std.U32)
   (uses_tma : Bool) :
   Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   let threads ←
     if b
     then do
@@ -26278,7 +26017,7 @@ def codegen.gemm.plan.gemm_threads
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_tmem
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) (cta_group : Std.U32)
   (takes_turns : Bool) :
@@ -26287,10 +26026,9 @@ def codegen.gemm.plan.gemm_tmem
   := do
   let b ←
     match exec_family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then
     let scale_columns ←
@@ -26361,7 +26099,7 @@ def codegen.gemm.plan.blackwell_tcgen05_cta_occupancy_tier
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_epilogue_slack_smem
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32)) (persistent : Bool)
   (has_staged_reads : Bool) (tmem_columns : Std.U32) (base_smem : Std.U32) :
@@ -26513,7 +26251,7 @@ def codegen.gemm.plan.hopper_epilogue_slack_smem
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.ampere_2cta_per_sm
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) (tile_m : Std.U32)
   (tile_n : Std.U32) (warpgroups : Std.U32) (uses_tma : Bool)
   (stage_smem_bytes : Std.U32) :
@@ -26524,10 +26262,12 @@ def codegen.gemm.plan.ampere_2cta_per_sm
   then
     let b1 ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync b2 =>
+        if b2
+        then ok false
+        else ok true
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     if b1
     then
       if uses_tma
@@ -26556,7 +26296,7 @@ def codegen.gemm.plan.ampere_2cta_per_sm
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_try_double_ctas
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (exec_family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32))
   (warpgroups : Std.U32) (persistent : Bool) (a_tma : Bool)
@@ -27005,14 +26745,14 @@ def codegen.gemm.plan.block_scaled_was_a_occupancy
 def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
   (tile_m : Std.U32) (stages : Std.U32) (groups : Std.U32)
   (tmem_columns : Std.U32) (cta_group : Std.U32) (ep_elem_bytes : Std.U32)
-  (ts : rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
-  (i : Std.U32) (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32)
-  (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32) (i8 : Std.U32) (i9 : Std.U32)
-  (i10 : Std.U32) (i11 : Std.U32) (b : Bool) (b1 : Bool) (b2 : Bool)
-  (b3 : Bool) (b4 : Bool) (b5 : Bool) (b6 : Bool)
-  (o : Option codegen.legalize.RingTiming) (min_ep : Std.U32) (i12 : Std.U32)
-  (i13 : Std.U32) (i14 : Std.U32) (i15 : Std.U32) (i16 : Std.U32)
-  (ring : Std.U32) (min_ep1 : Std.U32) (target_occ : Std.U32) (ep : Std.U32) :
+  (ts : rime_facts.TargetSm) (pp : codegen.legalize.ProductPath) (i : Std.U32)
+  (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32)
+  (i6 : Std.U32) (i7 : Std.U32) (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32)
+  (i11 : Std.U32) (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool) (b4 : Bool)
+  (b5 : Bool) (b6 : Bool) (o : Option codegen.legalize.RingTiming)
+  (min_ep : Std.U32) (i12 : Std.U32) (i13 : Std.U32) (i14 : Std.U32)
+  (i15 : Std.U32) (i16 : Std.U32) (ring : Std.U32) (min_ep1 : Std.U32)
+  (target_occ : Std.U32) (ep : Std.U32) :
   Result (ControlFlow Std.U32 (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Std.U32))
   := do
@@ -27038,7 +26778,7 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
               codegen.gemm.plan.block_scaled_was_a_occupancy
                 {
                   target_sm := ts,
-                  family := nif,
+                  family := pp,
                   max_smem_bytes := i,
                   smem_per_sm := i1,
                   reserved_smem_per_cta := i2,
@@ -27079,19 +26819,19 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
 def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop
   (tile_m : Std.U32) (stages : Std.U32) (groups : Std.U32)
   (tmem_columns : Std.U32) (cta_group : Std.U32) (ep_elem_bytes : Std.U32)
-  (ts : rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
-  (i : Std.U32) (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32)
-  (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32) (i8 : Std.U32) (i9 : Std.U32)
-  (i10 : Std.U32) (i11 : Std.U32) (b : Bool) (b1 : Bool) (b2 : Bool)
-  (b3 : Bool) (b4 : Bool) (b5 : Bool) (b6 : Bool)
-  (o : Option codegen.legalize.RingTiming) (min_ep : Std.U32) (i12 : Std.U32)
-  (i13 : Std.U32) (i14 : Std.U32) (i15 : Std.U32) (i16 : Std.U32)
-  (ring : Std.U32) (min_ep1 : Std.U32) (target_occ : Std.U32) (ep : Std.U32) :
+  (ts : rime_facts.TargetSm) (pp : codegen.legalize.ProductPath) (i : Std.U32)
+  (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32)
+  (i6 : Std.U32) (i7 : Std.U32) (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32)
+  (i11 : Std.U32) (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool) (b4 : Bool)
+  (b5 : Bool) (b6 : Bool) (o : Option codegen.legalize.RingTiming)
+  (min_ep : Std.U32) (i12 : Std.U32) (i13 : Std.U32) (i14 : Std.U32)
+  (i15 : Std.U32) (i16 : Std.U32) (ring : Std.U32) (min_ep1 : Std.U32)
+  (target_occ : Std.U32) (ep : Std.U32) :
   Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32)
   := do
   loop
     (fun ep1 => codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
-      tile_m stages groups tmem_columns cta_group ep_elem_bytes ts nif i i1 i2
+      tile_m stages groups tmem_columns cta_group ep_elem_bytes ts pp i i1 i2
       i3 i4 i5 i6 i7 i8 i9 i10 i11 b b1 b2 b3 b4 b5 b6 o min_ep i12 i13 i14 i15
       i16 ring min_ep1 target_occ ep1)
     ep
@@ -28184,7 +27924,7 @@ def codegen.gemm.plan.swapped_ab_tmem
 /-- [rime_ptx::codegen::gemm::plan::swapped_ab_check_b_n_minor]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.swapped_ab_check_b_n_minor
-  (b_n_minor : Bool) (family : codegen.legalize.NvidiaIsaFamily)
+  (b_n_minor : Bool) (family : codegen.legalize.ProductPath)
   (dtype : codegen.ir.MmaDType) (n : Std.U32) (local_n : Std.U32) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
   := do
@@ -28567,10 +28307,9 @@ def codegen.gemm.plan.block_scaled_was_a_eligible
     then
       let b2 ←
         match facts.family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       if b2
       then
         if facts.supports_tma
@@ -28630,7 +28369,7 @@ def codegen.gemm.plan.is_was_a_request
 /-- [rime_ptx::codegen::gemm::plan::tile_requires_both_tma]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.tile_requires_both_tma
-  (exec_family : codegen.legalize.NvidiaIsaFamily) (cta_group : Std.U32)
+  (exec_family : codegen.legalize.ProductPath) (cta_group : Std.U32)
   (cluster_ctas : Std.U32) (tile_n : Std.U32) :
   Result Bool
   := do
@@ -28642,10 +28381,9 @@ def codegen.gemm.plan.tile_requires_both_tma
   else
     let b ←
       match exec_family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync _ => ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok true
     if b
     then ok (tile_n > 256#u32)
     else ok false
@@ -28713,13 +28451,9 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                 let (swizzle, loaded, raw_bytes) := val3
                 let b3 ←
                   match val with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok true
+                  | codegen.legalize.ProductPath.Tcgen05 => ok false
                 if b3
                 then
                   if cluster_ctas > 1#u32
@@ -28810,22 +28544,14 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                         val7
                                       let b6 ←
                                         match val with
-                                        |
-                                          codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                                          =>
+                                        | codegen.legalize.ProductPath.MmaSync
+                                          _ =>
                                           ok false
-                                        |
-                                          codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                                          =>
+                                        | codegen.legalize.ProductPath.Wgmma =>
                                           ok false
-                                        |
-                                          codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                                        | codegen.legalize.ProductPath.Tcgen05
                                           =>
                                           ok true
-                                        |
-                                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                                          =>
-                                          ok false
                                       let ep_slack ←
                                         if b6
                                         then
@@ -29008,22 +28734,12 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                     val7
                                   let b6 ←
                                     match val with
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                                      =>
+                                    | codegen.legalize.ProductPath.MmaSync _ =>
                                       ok false
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                                      =>
+                                    | codegen.legalize.ProductPath.Wgmma =>
                                       ok false
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                                      =>
+                                    | codegen.legalize.ProductPath.Tcgen05 =>
                                       ok true
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                                      =>
-                                      ok false
                                   let ep_slack ←
                                     if b6
                                     then
@@ -29207,22 +28923,13 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                       val7
                                     let b6 ←
                                       match val with
-                                      |
-                                        codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                                      | codegen.legalize.ProductPath.MmaSync _
                                         =>
                                         ok false
-                                      |
-                                        codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                                        =>
+                                      | codegen.legalize.ProductPath.Wgmma =>
                                         ok false
-                                      |
-                                        codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                                        =>
+                                      | codegen.legalize.ProductPath.Tcgen05 =>
                                         ok true
-                                      |
-                                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                                        =>
-                                        ok false
                                     let ep_slack ←
                                       if b6
                                       then
@@ -29398,22 +29105,12 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                   val7
                                 let b6 ←
                                   match val with
-                                  |
-                                    codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                                    =>
+                                  | codegen.legalize.ProductPath.MmaSync _ =>
                                     ok false
-                                  |
-                                    codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                                    =>
+                                  | codegen.legalize.ProductPath.Wgmma =>
                                     ok false
-                                  |
-                                    codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                                    =>
+                                  | codegen.legalize.ProductPath.Tcgen05 =>
                                     ok true
-                                  |
-                                    codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                                    =>
-                                    ok false
                                 let ep_slack ←
                                   if b6
                                   then
@@ -29589,22 +29286,12 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                     val7
                                   let b6 ←
                                     match val with
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                                      =>
+                                    | codegen.legalize.ProductPath.MmaSync _ =>
                                       ok false
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                                      =>
+                                    | codegen.legalize.ProductPath.Wgmma =>
                                       ok false
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                                      =>
+                                    | codegen.legalize.ProductPath.Tcgen05 =>
                                       ok true
-                                    |
-                                      codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                                      =>
-                                      ok false
                                   let ep_slack ←
                                     if b6
                                     then
@@ -29775,22 +29462,12 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                 val7
                               let b6 ←
                                 match val with
-                                |
-                                  codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                                  =>
+                                | codegen.legalize.ProductPath.MmaSync _ =>
                                   ok false
-                                |
-                                  codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
-                                  =>
+                                | codegen.legalize.ProductPath.Wgmma =>
                                   ok false
-                                |
-                                  codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                                  =>
+                                | codegen.legalize.ProductPath.Tcgen05 =>
                                   ok true
-                                |
-                                  codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                                  =>
-                                  ok false
                               let ep_slack ←
                                 if b6
                                 then
@@ -29945,17 +29622,14 @@ def codegen.gemm.plan.plan_gemm_rows_cluster
       then
         if req.requested_tile_m = 128#u32
         then
-          let (nif, b) ←
+          let (pp, b) ←
             match facts.family with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-              ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-              ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-              ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                false)
+            | codegen.legalize.ProductPath.MmaSync _ =>
+              ok (facts.family, false)
+            | codegen.legalize.ProductPath.Wgmma =>
+              ok (codegen.legalize.ProductPath.Wgmma, false)
+            | codegen.legalize.ProductPath.Tcgen05 =>
+              ok (codegen.legalize.ProductPath.Tcgen05, true)
           if b
           then
             let (gkk, b1) ←
@@ -29979,7 +29653,7 @@ def codegen.gemm.plan.plan_gemm_rows_cluster
               if facts.portable_cluster_ctas >= 2#u32
               then
                 codegen.gemm.plan.plan_gemm_rows_cluster_once
-                  { req with kind := gkk } { facts with family := nif } rows
+                  { req with kind := gkk } { facts with family := pp } rows
                   2#u32
               else ok r
             else ok r
@@ -30110,15 +29784,14 @@ def codegen.gemm.plan.weight_only_tile_n_ok
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.weight_only_uses_tcgen05
-  (family : codegen.legalize.NvidiaIsaFamily) (tile_n : Std.U32) :
+  (family : codegen.legalize.ProductPath) (tile_n : Std.U32) :
   Result Bool
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
   if b
   then ok (tile_n >= 64#u32)
   else ok false
@@ -30389,7 +30062,7 @@ def codegen.gemm.plan.weight_only_tcgen05_trailer_layout
 def codegen.gemm.plan.weight_only_tcgen05_resolved_layout_loop.body
   (gsm : codegen.gemm.plan.GemmScaleMode) (i : Std.U32) (i1 : Std.U32)
   (stages : Std.U32) (ts : rime_facts.TargetSm)
-  (nif : codegen.legalize.NvidiaIsaFamily) (tier_cap : Std.U32) (i2 : Std.U32)
+  (pp : codegen.legalize.ProductPath) (tier_cap : Std.U32) (i2 : Std.U32)
   (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
   (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32) (i11 : Std.U32) (i12 : Std.U32)
   (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool) (b4 : Bool) (b5 : Bool)
@@ -30425,7 +30098,7 @@ def codegen.gemm.plan.weight_only_tcgen05_resolved_layout_loop.body
                 tile_k base
                 {
                   target_sm := ts,
-                  family := nif,
+                  family := pp,
                   max_smem_bytes := tier_cap,
                   smem_per_sm := i2,
                   reserved_smem_per_cta := i3,
@@ -30493,7 +30166,7 @@ def codegen.gemm.plan.weight_only_tcgen05_resolved_layout_loop.body
 def codegen.gemm.plan.weight_only_tcgen05_resolved_layout_loop
   (gsm : codegen.gemm.plan.GemmScaleMode) (i : Std.U32) (i1 : Std.U32)
   (stages : Std.U32) (ts : rime_facts.TargetSm)
-  (nif : codegen.legalize.NvidiaIsaFamily) (tier_cap : Std.U32) (i2 : Std.U32)
+  (pp : codegen.legalize.ProductPath) (tier_cap : Std.U32) (i2 : Std.U32)
   (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
   (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32) (i11 : Std.U32) (i12 : Std.U32)
   (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool) (b4 : Bool) (b5 : Bool)
@@ -30508,7 +30181,7 @@ def codegen.gemm.plan.weight_only_tcgen05_resolved_layout_loop
   := do
   loop
     (fun ep1 => codegen.gemm.plan.weight_only_tcgen05_resolved_layout_loop.body
-      gsm i i1 stages ts nif tier_cap i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 b b1
+      gsm i i1 stages ts pp tier_cap i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 b b1
       b2 b3 b4 b5 b6 o tile_m tile_n tile_k min_ep min_ep_rel min_mbar min_pref
       min_gath min_trailer ring tier_cap1 min_p min_slot min_packed ep1)
     ep
@@ -31322,16 +30995,13 @@ def codegen.gemm.plan.weight_only_tile
         else ok false
       ok (facts, b)
     else ok (facts, false)
-  let (nif, is_blackwell_tc) ←
+  let (pp, is_blackwell_tc) ←
     match facts1.family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-      ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-      ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
+    | codegen.legalize.ProductPath.MmaSync _ => ok (facts1.family, false)
+    | codegen.legalize.ProductPath.Wgmma =>
+      ok (codegen.legalize.ProductPath.Wgmma, false)
+    | codegen.legalize.ProductPath.Tcgen05 =>
+      ok (codegen.legalize.ProductPath.Tcgen05, true)
   let pref_n ←
     if req.requested_tile_n > 0#u32
     then ok req.requested_tile_n
@@ -31352,7 +31022,7 @@ def codegen.gemm.plan.weight_only_tile
   let b ← codegen.gemm.plan.weight_only_tile_n_ok pref_n is_gated
   if b
   then
-    let tcgen05 ← codegen.gemm.plan.weight_only_uses_tcgen05 nif pref_n
+    let tcgen05 ← codegen.gemm.plan.weight_only_uses_tcgen05 pp pref_n
     let (gsm, pref_m) ←
       if req.requested_tile_m > 0#u32
       then ok (req.scale_mode, req.requested_tile_m)
@@ -31395,7 +31065,7 @@ def codegen.gemm.plan.weight_only_tile
                       then
                         let i4 ←
                           codegen.gemm.plan.weight_only_cta_smem_cap
-                            { facts1 with family := nif } 2#u32
+                            { facts1 with family := pp } 2#u32
                         if i4 > 0#u32
                         then
                           let b2 ←
@@ -31473,7 +31143,7 @@ def codegen.gemm.plan.weight_only_tile
                       then
                         let i4 ←
                           codegen.gemm.plan.weight_only_cta_smem_cap
-                            { facts1 with family := nif } 2#u32
+                            { facts1 with family := pp } 2#u32
                         if i4 > 0#u32
                         then
                           let b2 ←
@@ -31555,7 +31225,7 @@ def codegen.gemm.plan.weight_only_tile
                         then
                           let i4 ←
                             codegen.gemm.plan.weight_only_cta_smem_cap
-                              { facts1 with family := nif } 2#u32
+                              { facts1 with family := pp } 2#u32
                           if i4 > 0#u32
                           then
                             let b2 ←
@@ -31630,7 +31300,7 @@ def codegen.gemm.plan.weight_only_tile
                   then
                     let i4 ←
                       codegen.gemm.plan.weight_only_cta_smem_cap
-                        { facts1 with family := nif } 2#u32
+                        { facts1 with family := pp } 2#u32
                     if i4 > 0#u32
                     then
                       let b2 ←
@@ -31685,7 +31355,7 @@ def codegen.gemm.plan.weight_only_tile
             do
             let k ←
               codegen.gemm.plan.weight_only_tcgen05_pick_k pref_m pref_n
-                { req with scale_mode := gsm } { facts1 with family := nif }
+                { req with scale_mode := gsm } { facts1 with family := pp }
             if k > 0#u32
             then ok k
             else ok 32#u32
@@ -31701,7 +31371,7 @@ def codegen.gemm.plan.weight_only_tile
             do
             let (fm, fk) ←
               codegen.gemm.plan.weight_only_tcgen05_pick_for_n pref_m pref_n
-                { req with scale_mode := gsm } { facts1 with family := nif }
+                { req with scale_mode := gsm } { facts1 with family := pp }
             if fm > 0#u32
             then ok (fm, pref_n, fk)
             else
@@ -31712,7 +31382,7 @@ def codegen.gemm.plan.weight_only_tile
                   let (fm2, fk2) ←
                     codegen.gemm.plan.weight_only_tcgen05_pick_for_n pref_m
                       64#u32 { req with scale_mode := gsm }
-                      { facts1 with family := nif }
+                      { facts1 with family := pp }
                   if fm2 > 0#u32
                   then ok (fm2, 64#u32, fk2)
                   else ok (pref_m, pref_n, pref_k)
@@ -32244,8 +31914,8 @@ def codegen.gemm.plan.read_rows
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.stages_apart
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily)
-  (reads : codegen.gemm.plan.GemmReads) :
+  (family : codegen.legalize.ProductPath) (reads : codegen.gemm.plan.GemmReads)
+  :
   Result Bool
   := do
   let b ← codegen.gemm.plan.stages_rows req family
@@ -32261,7 +31931,7 @@ def codegen.gemm.plan.stages_apart
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.gemm_a_rows_tma_aligned
   (req : codegen.gemm.plan.GemmPlanRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) :
+  (family : codegen.legalize.ProductPath) :
   Result Bool
   := do
   let b ← codegen.gemm.plan.GemmKernelKind.is_tgmm req.kind
@@ -32726,39 +32396,41 @@ def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
     Source: 'crates/rime-ptx/src/codegen/legalize.rs'
     Visibility: public -/
 def codegen.legalize.family_runs_on
-  (family : codegen.legalize.NvidiaIsaFamily)
-  (native : codegen.legalize.NvidiaIsaFamily) :
+  (family : codegen.legalize.ProductPath)
+  (native : codegen.legalize.ProductPath) :
   Result Bool
   := do
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+  | codegen.legalize.ProductPath.MmaSync b =>
+    if b
+    then
+      let b1 ←
+        match native with
+        | codegen.legalize.ProductPath.MmaSync b2 =>
+          if b2
+          then ok false
+          else ok true
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok false
+      ok (¬ b1)
+    else ok true
+  | codegen.legalize.ProductPath.Wgmma =>
     match native with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
+  | codegen.legalize.ProductPath.Tcgen05 =>
     match native with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-    let b ←
-      match native with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
-    ok (¬ b)
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok true
 
 /-- [rime_ptx::codegen::legalize::family_on]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.family_on
-  (family : codegen.legalize.NvidiaIsaFamily)
-  (native : codegen.legalize.NvidiaIsaFamily) :
-  Result (core.result.Result codegen.legalize.NvidiaIsaFamily
+  (family : codegen.legalize.ProductPath)
+  (native : codegen.legalize.ProductPath) :
+  Result (core.result.Result codegen.legalize.ProductPath
     codegen.legalize.IsaLegalityError)
   := do
   let b ← codegen.legalize.family_runs_on family native
@@ -32773,79 +32445,31 @@ def codegen.legalize.family_on
     Visibility: public -/
 def codegen.legalize.isa_family_for
   (sm : rime_facts.TargetSm) :
-  Result (core.result.Result codegen.legalize.NvidiaIsaFamily
+  Result (core.result.Result codegen.legalize.ProductPath
     codegen.legalize.IsaLegalityError)
   := do
-  match sm with
-  | rime_facts.TargetSm.Sm75 =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.Sm80 =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
-  | rime_facts.TargetSm.Sm86 =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
-  | rime_facts.TargetSm.Sm87 =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
-  | rime_facts.TargetSm.Sm89 =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
-  | rime_facts.TargetSm.Sm90 =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm90a =>
-    ok (core.result.Result.Ok codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma)
-  | rime_facts.TargetSm.Sm100 =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm100a =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem)
-  | rime_facts.TargetSm.Sm103 =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm103a =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem)
-  | rime_facts.TargetSm.Sm110 =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm110a =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm120 =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm120a =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma)
-  | rime_facts.TargetSm.Sm121 =>
-    ok (core.result.Result.Err
-      codegen.legalize.IsaLegalityError.RequiresArchAcceleratedTarget)
-  | rime_facts.TargetSm.Sm121a =>
-    ok (core.result.Result.Ok
-      codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma)
-  | rime_facts.TargetSm.TpuV2 =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.TpuV3 =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.TpuV4 =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.TpuV5e =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.TpuV5p =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.TpuV6e =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
-  | rime_facts.TargetSm.Tpu7x =>
-    ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
+  let b ← rime_facts.TargetSm.supports_tcgen05 sm
+  if b
+  then ok (core.result.Result.Ok codegen.legalize.ProductPath.Tcgen05)
+  else
+    let b1 ← rime_facts.TargetSm.supports_wgmma sm
+    if b1
+    then ok (core.result.Result.Ok codegen.legalize.ProductPath.Wgmma)
+    else
+      let b2 ← rime_facts.TargetSm.supports_mma_sync sm
+      if b2
+      then
+        let b3 ← rime_facts.TargetSm.supports_tma sm
+        ok (core.result.Result.Ok (codegen.legalize.ProductPath.MmaSync b3))
+      else
+        ok (core.result.Result.Err
+          codegen.legalize.IsaLegalityError.NotCudaTarget)
 
 /-- [rime_ptx::codegen::legalize::threads_invalid]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.threads_invalid
-  (req : codegen.legalize.IsaRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) (max_threads : Std.U32) :
+  (req : codegen.legalize.IsaRequest) (family : codegen.legalize.ProductPath)
+  (max_threads : Std.U32) :
   Result Bool
   := do
   if req.threads_per_block = 0#u32
@@ -32861,11 +32485,9 @@ def codegen.legalize.threads_invalid
         then
           let b1 ←
             match family with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok false
+            | codegen.legalize.ProductPath.MmaSync _ => ok false
+            | codegen.legalize.ProductPath.Wgmma => ok true
+            | codegen.legalize.ProductPath.Tcgen05 => ok false
           if b1
           then ok (req.threads_per_block < 128#u32)
           else ok false
@@ -32875,18 +32497,16 @@ def codegen.legalize.threads_invalid
 /-- [rime_ptx::codegen::legalize::tmem_required_missing]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.tmem_required_missing
-  (req : codegen.legalize.IsaRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) :
+  (req : codegen.legalize.IsaRequest) (family : codegen.legalize.ProductPath) :
   Result Bool
   := do
   if req.uses_mma
   then
     let b ←
       match family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync _ => ok false
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok true
     if b
     then ok (req.tmem_columns = 0#u32)
     else ok false
@@ -32908,7 +32528,7 @@ def codegen.legalize.tmem_alignment_invalid
 /-- [rime_ptx::codegen::legalize::supports_tma_for]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.supports_tma_for
-  (family : codegen.legalize.NvidiaIsaFamily)
+  (family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result Bool
   := do
@@ -32916,19 +32536,20 @@ def codegen.legalize.supports_tma_for
   then
     let b ←
       match family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      | codegen.legalize.ProductPath.MmaSync b1 =>
+        if b1
+        then ok false
+        else ok true
+      | codegen.legalize.ProductPath.Wgmma => ok false
+      | codegen.legalize.ProductPath.Tcgen05 => ok false
     ok (¬ b)
   else ok false
 
 /-- [rime_ptx::codegen::legalize::mma_tiles_invalid]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.mma_tiles_invalid
-  (req : codegen.legalize.IsaRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) (align_m : Std.U32)
-  (align_n : Std.U32) (align_k : Std.U32) :
+  (req : codegen.legalize.IsaRequest) (family : codegen.legalize.ProductPath)
+  (align_m : Std.U32) (align_n : Std.U32) (align_k : Std.U32) :
   Result Bool
   := do
   if req.tile_m = 0#u32
@@ -32950,10 +32571,9 @@ def codegen.legalize.mma_tiles_invalid
             if b2
             then
               match family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                ok (req.tile_n > 256#u32)
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+              | codegen.legalize.ProductPath.MmaSync _ => ok false
+              | codegen.legalize.ProductPath.Wgmma => ok (req.tile_n > 256#u32)
+              | codegen.legalize.ProductPath.Tcgen05 =>
                 let max_m ←
                   if req.uses_cta_group_2
                   then ok 256#u32
@@ -32967,8 +32587,6 @@ def codegen.legalize.mma_tiles_invalid
                 if req.tile_m > max_m
                 then ok true
                 else ok (¬ valid_n)
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok false
             else ok true
           else ok true
         else ok true
@@ -32976,19 +32594,16 @@ def codegen.legalize.mma_tiles_invalid
 /-- [rime_ptx::codegen::legalize::legalize_threads_and_mem]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.legalize_threads_and_mem
-  (req : codegen.legalize.IsaRequest)
-  (family : codegen.legalize.NvidiaIsaFamily)
+  (req : codegen.legalize.IsaRequest) (family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result (Std.U32 × Std.U32)
     codegen.legalize.IsaLegalityError)
   := do
   let max_tmem ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 0#u32
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 0#u32
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-      ok facts.max_tmem_columns
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 0#u32
+    | codegen.legalize.ProductPath.MmaSync _ => ok 0#u32
+    | codegen.legalize.ProductPath.Wgmma => ok 0#u32
+    | codegen.legalize.ProductPath.Tcgen05 => ok facts.max_tmem_columns
   if req.stages = 0#u32
   then ok (core.result.Result.Err codegen.legalize.IsaLegalityError.StagesZero)
   else
@@ -33130,8 +32745,7 @@ def codegen.legalize.legalize_threads_and_mem
 /-- [rime_ptx::codegen::legalize::legalize_features_and_cluster]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.legalize_features_and_cluster
-  (req : codegen.legalize.IsaRequest)
-  (family : codegen.legalize.NvidiaIsaFamily)
+  (req : codegen.legalize.IsaRequest) (family : codegen.legalize.ProductPath)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result Unit codegen.legalize.IsaLegalityError)
   := do
@@ -33142,10 +32756,12 @@ def codegen.legalize.legalize_features_and_cluster
       do
       let b ←
         match family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+        | codegen.legalize.ProductPath.MmaSync b1 =>
+          if b1
+          then ok true
+          else ok false
+        | codegen.legalize.ProductPath.Wgmma => ok true
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       ok (family, b)
     else ok (family, false)
   let (family2, supports_clc) ←
@@ -33154,20 +32770,20 @@ def codegen.legalize.legalize_features_and_cluster
       do
       let b ←
         match family1 with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+        | codegen.legalize.ProductPath.MmaSync _ => ok false
+        | codegen.legalize.ProductPath.Wgmma => ok false
+        | codegen.legalize.ProductPath.Tcgen05 => ok true
       ok (family1, b)
     else ok (family1, false)
   let (portable_cluster, hw_cluster) ←
     match family2 with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok (1#u32, 1#u32)
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+    | codegen.legalize.ProductPath.MmaSync b =>
+      if b
+      then ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
+      else ok (1#u32, 1#u32)
+    | codegen.legalize.ProductPath.Wgmma =>
       ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-      ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+    | codegen.legalize.ProductPath.Tcgen05 =>
       ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
   if req.uses_tma
   then
@@ -33198,17 +32814,9 @@ def codegen.legalize.legalize_features_and_cluster
                     then
                       let b ←
                         match family2 with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
+                        | codegen.legalize.ProductPath.MmaSync _ => ok false
+                        | codegen.legalize.ProductPath.Wgmma => ok false
+                        | codegen.legalize.ProductPath.Tcgen05 => ok true
                       if b
                       then
                         if req.uses_cta_group_2
@@ -33257,19 +32865,9 @@ def codegen.legalize.legalize_features_and_cluster
                       then
                         let b ←
                           match family2 with
-                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
-                            =>
-                            ok false
-                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                            ok false
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                            =>
-                            ok true
-                          |
-                            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                            =>
-                            ok false
+                          | codegen.legalize.ProductPath.MmaSync _ => ok false
+                          | codegen.legalize.ProductPath.Wgmma => ok false
+                          | codegen.legalize.ProductPath.Tcgen05 => ok true
                         if b
                         then
                           if req.uses_cta_group_2
@@ -33329,17 +32927,9 @@ def codegen.legalize.legalize_features_and_cluster
                   then
                     let b ←
                       match family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     if b
                     then
                       if req.uses_cta_group_2
@@ -33387,17 +32977,9 @@ def codegen.legalize.legalize_features_and_cluster
                     then
                       let b ←
                         match family2 with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
+                        | codegen.legalize.ProductPath.MmaSync _ => ok false
+                        | codegen.legalize.ProductPath.Wgmma => ok false
+                        | codegen.legalize.ProductPath.Tcgen05 => ok true
                       if b
                       then
                         if req.uses_cta_group_2
@@ -33460,17 +33042,9 @@ def codegen.legalize.legalize_features_and_cluster
                   then
                     let b ←
                       match family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     if b
                     then
                       if req.uses_cta_group_2
@@ -33518,17 +33092,9 @@ def codegen.legalize.legalize_features_and_cluster
                     then
                       let b ←
                         match family2 with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
+                        | codegen.legalize.ProductPath.MmaSync _ => ok false
+                        | codegen.legalize.ProductPath.Wgmma => ok false
+                        | codegen.legalize.ProductPath.Tcgen05 => ok true
                       if b
                       then
                         if req.uses_cta_group_2
@@ -33587,15 +33153,9 @@ def codegen.legalize.legalize_features_and_cluster
                 then
                   let b ←
                     match family2 with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
                   if b
                   then
                     if req.uses_cta_group_2
@@ -33643,17 +33203,9 @@ def codegen.legalize.legalize_features_and_cluster
                   then
                     let b ←
                       match family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     if b
                     then
                       if req.uses_cta_group_2
@@ -33719,17 +33271,9 @@ def codegen.legalize.legalize_features_and_cluster
                   then
                     let b ←
                       match family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     if b
                     then
                       if req.uses_cta_group_2
@@ -33777,17 +33321,9 @@ def codegen.legalize.legalize_features_and_cluster
                     then
                       let b ←
                         match family2 with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
+                        | codegen.legalize.ProductPath.MmaSync _ => ok false
+                        | codegen.legalize.ProductPath.Wgmma => ok false
+                        | codegen.legalize.ProductPath.Tcgen05 => ok true
                       if b
                       then
                         if req.uses_cta_group_2
@@ -33846,15 +33382,9 @@ def codegen.legalize.legalize_features_and_cluster
                 then
                   let b ←
                     match family2 with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
                   if b
                   then
                     if req.uses_cta_group_2
@@ -33902,17 +33432,9 @@ def codegen.legalize.legalize_features_and_cluster
                   then
                     let b ←
                       match family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     if b
                     then
                       if req.uses_cta_group_2
@@ -33974,15 +33496,9 @@ def codegen.legalize.legalize_features_and_cluster
                 then
                   let b ←
                     match family2 with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
                   if b
                   then
                     if req.uses_cta_group_2
@@ -34030,17 +33546,9 @@ def codegen.legalize.legalize_features_and_cluster
                   then
                     let b ←
                       match family2 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
                     if b
                     then
                       if req.uses_cta_group_2
@@ -34098,13 +33606,9 @@ def codegen.legalize.legalize_features_and_cluster
               then
                 let b ←
                   match family2 with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok false
+                  | codegen.legalize.ProductPath.Tcgen05 => ok true
                 if b
                 then
                   if req.uses_cta_group_2
@@ -34152,15 +33656,9 @@ def codegen.legalize.legalize_features_and_cluster
                 then
                   let b ←
                     match family2 with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
                   if b
                   then
                     if req.uses_cta_group_2
@@ -34201,23 +33699,22 @@ def codegen.legalize.legalize_features_and_cluster
 /-- [rime_ptx::codegen::legalize::legalize_mma_tiles]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.legalize_mma_tiles
-  (req : codegen.legalize.IsaRequest)
-  (family : codegen.legalize.NvidiaIsaFamily) :
+  (req : codegen.legalize.IsaRequest) (family : codegen.legalize.ProductPath) :
   Result (core.result.Result Unit codegen.legalize.IsaLegalityError)
   := do
   if req.uses_mma
   then
     let (align_m, align_n, align_k) ←
       match family with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+      | codegen.legalize.ProductPath.MmaSync _ =>
         do
         let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype
         ok (16#u32, 8#u32, i)
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+      | codegen.legalize.ProductPath.Wgmma =>
         do
         let i ← codegen.ir.MmaDType.wgmma_k req.mma_dtype
         ok (64#u32, 8#u32, i)
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+      | codegen.legalize.ProductPath.Tcgen05 =>
         do
         let k_unit ← codegen.ir.MmaDType.tcgen05_k req.mma_dtype
         if req.uses_cta_group_2
@@ -34242,10 +33739,6 @@ def codegen.legalize.legalize_mma_tiles
                       then ok 128#u32
                       else ok 64#u32
             ok (i, 8#u32, k_unit)
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-        do
-        let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype
-        ok (16#u32, 8#u32, i)
     let b ←
       codegen.legalize.mma_tiles_invalid req family align_m align_n align_k
     if b
@@ -34290,50 +33783,23 @@ def codegen.legalize.legalize_nvidia_request_with_facts
             let o ← rime_facts.TargetSm.min_ptx_isa req.target_sm
             let min_from_facts ←
               lift (core.option.Option.unwrap_or o (7#u32, 8#u32))
-            let (i, i1) ←
-              match req.target_sm with
-              | rime_facts.TargetSm.Sm75 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm80 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm86 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm87 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm89 => ok (8#u32, 1#u32)
-              | rime_facts.TargetSm.Sm90 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm90a => ok (8#u32, 6#u32)
-              | rime_facts.TargetSm.Sm100 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm100a => ok (8#u32, 7#u32)
-              | rime_facts.TargetSm.Sm103 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm103a => ok (8#u32, 8#u32)
-              | rime_facts.TargetSm.Sm110 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm110a => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm120 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm120a => ok (8#u32, 7#u32)
-              | rime_facts.TargetSm.Sm121 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Sm121a => ok (8#u32, 8#u32)
-              | rime_facts.TargetSm.TpuV2 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.TpuV3 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.TpuV4 => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.TpuV5e => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.TpuV5p => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.TpuV6e => ok (7#u32, 8#u32)
-              | rime_facts.TargetSm.Tpu7x => ok (7#u32, 8#u32)
-            let (i2, i3) := min_from_facts
+            let feat_min ← rime_facts.TargetSm.emission_floor req.target_sm
+            let (i, i1) := min_from_facts
+            let (i2, i3) := feat_min
             let (i4, i5) ←
-              if i2 > i
+              if i > i2
               then ok min_from_facts
               else
-                if i2 = i
-                then if i3 > i1
+                if i = i2
+                then if i1 > i3
                      then ok min_from_facts
-                     else ok (i, i1)
-                else ok (i, i1)
+                     else ok feat_min
+                else ok feat_min
             let warp_group_threads ←
               match val1 with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 32#u32
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 128#u32
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok 32#u32
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok 32#u32
+              | codegen.legalize.ProductPath.MmaSync _ => ok 32#u32
+              | codegen.legalize.ProductPath.Wgmma => ok 128#u32
+              | codegen.legalize.ProductPath.Tcgen05 => ok 32#u32
             if req.uses_cta_group_2
             then
               ok (core.result.Result.Ok
@@ -34401,6 +33867,16 @@ def codegen.loops.stream_waves
   let i6 ← lift (UScalar.cast .U64 flight)
   let i7 ← i5 * i6
   codegen.legalize.div_ceil_u64 window i7
+
+/-- [rime_ptx::codegen::opt::memory::retain_cut]:
+    Source: 'crates/rime-ptx/src/codegen/opt/memory.rs' -/
+def codegen.opt.memory.retain_cut
+  (busy : Bool) (last : Bool) (enters_loop : Bool) : Result Bool := do
+  if busy
+  then ok true
+  else if last
+       then ok enters_loop
+       else ok false
 
 /-- [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}::from]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs'
@@ -34665,7 +34141,7 @@ def codegen.recurrence.plan.tma_outer_box_dim
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs'
     Visibility: public -/
 def codegen.recurrence.plan.tma_row_swizzle_ok
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (inner_elems : Std.U32) (swizzle : rime_cute.swizzle.SwizzleMode) :
   Result Bool
   := do
@@ -34683,11 +34159,9 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
         | rime_cute.swizzle.SwizzleMode.None =>
           let b1 ←
             match family with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok false
+            | codegen.legalize.ProductPath.MmaSync _ => ok false
+            | codegen.legalize.ProductPath.Wgmma => ok true
+            | codegen.legalize.ProductPath.Tcgen05 => ok true
           if b1
           then ok (v = 16#u32)
           else ok true
@@ -34709,7 +34183,7 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs'
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_swizzle
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (key_dim : Std.U32) :
   Result rime_cute.swizzle.SwizzleMode
   := do
@@ -34719,16 +34193,18 @@ def codegen.recurrence.plan.derive_chunked_swizzle
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs'
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_v_swizzle
-  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
   (value_block : Std.U32) (k_swizzle : rime_cute.swizzle.SwizzleMode) :
   Result rime_cute.swizzle.SwizzleMode
   := do
   let b ←
     match family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync b1 =>
+      if b1
+      then ok false
+      else ok true
+    | codegen.legalize.ProductPath.Wgmma => ok false
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if b
   then ok rime_cute.swizzle.SwizzleMode.None
   else
@@ -34761,7 +34237,7 @@ def codegen.recurrence.plan.family_tiles
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   match cfg.family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+  | codegen.legalize.ProductPath.MmaSync _ =>
     let (md, b) ←
       match cfg.dtype with
       | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
@@ -34810,7 +34286,7 @@ def codegen.recurrence.plan.family_tiles
     else
       ok (core.result.Result.Err
         codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+  | codegen.legalize.ProductPath.Wgmma =>
     let (rs, b) ←
       match cfg.stage with
       | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
@@ -34920,7 +34396,7 @@ def codegen.recurrence.plan.family_tiles
       else
         ok (core.result.Result.Err
           codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+  | codegen.legalize.ProductPath.Tcgen05 =>
     let b ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
     if b
     then
@@ -35151,55 +34627,6 @@ def codegen.recurrence.plan.family_tiles
               else
                 ok (core.result.Result.Err
                   codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-    let (md, b) ←
-      match cfg.dtype with
-      | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
-      | codegen.ir.MmaDType.F16 => ok (codegen.ir.MmaDType.F16, true)
-      | codegen.ir.MmaDType.Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
-      | codegen.ir.MmaDType.F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-      | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-      | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-      | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
-    if b
-    then
-      let mk ← codegen.ir.MmaDType.mma_sync_k md
-      let b1 ← codegen.recurrence.plan.rows_fit cfg.stage tile_m 16#u32
-      if b1
-      then
-        if tile_n = 0#u32
-        then
-          ok (core.result.Result.Err
-            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-        else
-          if tile_n > 128#u32
-          then
-            ok (core.result.Result.Err
-              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-          else
-            let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
-            if b2
-            then
-              if tile_k = 0#u32
-              then
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-              else
-                let b3 ← core.num.U32.is_multiple_of tile_k mk
-                if b3
-                then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                else
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-            else
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-      else
-        ok (core.result.Result.Err
-          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-    else
-      ok (core.result.Result.Err
-        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs'
@@ -35281,7 +34708,7 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
 /-- [rime_ptx::codegen::recurrence::plan::chunked_threads]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
 def codegen.recurrence.plan.chunked_threads
-  (family : codegen.legalize.NvidiaIsaFamily)
+  (family : codegen.legalize.ProductPath)
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32) :
   Result (Option Std.U32)
   := do
@@ -35291,23 +34718,18 @@ def codegen.recurrence.plan.chunked_threads
     | codegen.recurrence.RecurrenceStage.InterChunkState => ok true
     | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
   match family with
-  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+  | codegen.legalize.ProductPath.MmaSync _ =>
     if state
     then let i ← tile_m / 16#u32
          ok (U32.checked_mul i 32#u32)
     else ok (some 128#u32)
-  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+  | codegen.legalize.ProductPath.Wgmma =>
     let consumers ← if state
                       then tile_m / 64#u32
                       else ok 1#u32
     let i ← consumers + 1#u32
     ok (U32.checked_mul i 128#u32)
-  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok (some 128#u32)
-  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-    if state
-    then let i ← tile_m / 16#u32
-         ok (U32.checked_mul i 32#u32)
-    else ok (some 128#u32)
+  | codegen.legalize.ProductPath.Tcgen05 => ok (some 128#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::round_tmem_cols]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
@@ -35713,11 +35135,9 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
           else ok false
         let is_blackwell_dc ←
           match cfg.family with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            ok false
+          | codegen.legalize.ProductPath.MmaSync _ => ok false
+          | codegen.legalize.ProductPath.Wgmma => ok false
+          | codegen.legalize.ProductPath.Tcgen05 => ok true
         if is_blackwell_dc
         then
           if direct_pkd_gram
@@ -41338,29 +40758,28 @@ def codegen.recurrence.plan.carry_register_bytes
   (extra_fixed : Std.U32) :
   Result Std.U32
   := do
-  let (nif, b) ←
+  let (pp, b) ←
     match facts.family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-      ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-      ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
+    | codegen.legalize.ProductPath.MmaSync _ => ok (facts.family, false)
+    | codegen.legalize.ProductPath.Wgmma =>
+      ok (codegen.legalize.ProductPath.Wgmma, false)
+    | codegen.legalize.ProductPath.Tcgen05 =>
+      ok (codegen.legalize.ProductPath.Tcgen05, true)
   let owners ← if b
                  then ok 64#u32
                  else ok 128#u32
   let fixed ←
-    match nif with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+    match pp with
+    | codegen.legalize.ProductPath.MmaSync b1 =>
       match decay with
       | codegen.recurrence.DecayKind.None => ok 120#u32
-      | codegen.recurrence.DecayKind.PerHead => ok 128#u32
+      | codegen.recurrence.DecayKind.PerHead =>
+        if b1
+        then ok 120#u32
+        else ok 128#u32
       | codegen.recurrence.DecayKind.PerKeyDim => ok 120#u32
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 120#u32
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 120#u32
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 120#u32
+    | codegen.legalize.ProductPath.Wgmma => ok 120#u32
+    | codegen.legalize.ProductPath.Tcgen05 => ok 120#u32
   let i ← fixed + extra_fixed
   let i1 ← 2#u32 * owners
   let i2 ← bytes / i1
@@ -41382,10 +40801,9 @@ def codegen.recurrence.plan.wy_copies_ahead
   := do
   let b ←
     match facts.family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   if b
   then ok false
   else if value_block = value_dim
@@ -41408,22 +40826,18 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
   let overlay_h_ds ← if single
                        then ok (¬ striped)
                        else ok false
-  let (nif, uses_tmem) ←
+  let (pp, uses_tmem) ←
     match facts.family with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-      ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-      ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
+    | codegen.legalize.ProductPath.MmaSync _ => ok (facts.family, false)
+    | codegen.legalize.ProductPath.Wgmma =>
+      ok (codegen.legalize.ProductPath.Wgmma, false)
+    | codegen.legalize.ProductPath.Tcgen05 =>
+      ok (codegen.legalize.ProductPath.Tcgen05, true)
   let b ←
-    match nif with
-    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
-    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    match pp with
+    | codegen.legalize.ProductPath.MmaSync _ => ok false
+    | codegen.legalize.ProductPath.Wgmma => ok true
+    | codegen.legalize.ProductPath.Tcgen05 => ok false
   let align_1024 ← if b
                      then ok (elem_bytes = 2#u32)
                      else ok false
@@ -41439,10 +40853,10 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
                         else ok 0#u32
     let i ← val.dh_16_off - val.dh_f32_off
     let registers ←
-      codegen.recurrence.plan.carry_register_bytes { facts with family := nif }
+      codegen.recurrence.plan.carry_register_bytes { facts with family := pp }
         req.decay i extra_fixed
     let ahead ←
-      codegen.recurrence.plan.wy_copies_ahead { facts with family := nif } vb
+      codegen.recurrence.plan.wy_copies_ahead { facts with family := pp } vb
         req.value_dim elem_bytes
     let reuse ←
       if val.total_bytes > facts.max_smem_bytes
@@ -41578,13 +40992,9 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
               else
                 let b2 ←
                   match facts.family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok true
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok false
+                  | codegen.legalize.ProductPath.MmaSync _ => ok false
+                  | codegen.legalize.ProductPath.Wgmma => ok false
+                  | codegen.legalize.ProductPath.Tcgen05 => ok true
                 if b2
                 then
                   let r2 ←
@@ -43877,14 +43287,13 @@ def codegen.rows.plan.sinkhorn_work
 @[rust_loop_body]
 def codegen.rows.plan.sinkhorn_ckpt_budget_loop.body
   (iters : Std.U32) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
-  (ts : rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
-  (i : Std.U32) (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32)
-  (i5 : Std.U32) (max_ctas : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
-  (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32) (b : Bool) (b1 : Bool)
-  (b2 : Bool) (b3 : Bool) (b4 : Bool) (b5 : Bool) (b6 : Bool)
-  (o : Option codegen.legalize.RingTiming) (max_ctas1 : Std.U32)
-  (best_c : Std.U64) (best_work : Std.U64) (best_avail : Std.U32) (c : Std.U32)
-  :
+  (ts : rime_facts.TargetSm) (pp : codegen.legalize.ProductPath) (i : Std.U32)
+  (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32)
+  (max_ctas : Std.U32) (i6 : Std.U32) (i7 : Std.U32) (i8 : Std.U32)
+  (i9 : Std.U32) (i10 : Std.U32) (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool)
+  (b4 : Bool) (b5 : Bool) (b6 : Bool) (o : Option codegen.legalize.RingTiming)
+  (max_ctas1 : Std.U32) (best_c : Std.U64) (best_work : Std.U64)
+  (best_avail : Std.U32) (c : Std.U32) :
   Result (ControlFlow (Std.U64 × Std.U64 × Std.U32 × Std.U32) Std.U32)
   := do
   if c <= max_ctas1
@@ -43893,7 +43302,7 @@ def codegen.rows.plan.sinkhorn_ckpt_budget_loop.body
       codegen.rows.plan.cta_smem_cap
         {
           target_sm := ts,
-          family := nif,
+          family := pp,
           max_smem_bytes := i,
           smem_per_sm := i1,
           reserved_smem_per_cta := i2,
@@ -43942,20 +43351,19 @@ def codegen.rows.plan.sinkhorn_ckpt_budget_loop.body
 @[rust_loop]
 def codegen.rows.plan.sinkhorn_ckpt_budget_loop
   (iters : Std.U32) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
-  (ts : rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
-  (i : Std.U32) (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32)
-  (i5 : Std.U32) (max_ctas : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
-  (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32) (b : Bool) (b1 : Bool)
-  (b2 : Bool) (b3 : Bool) (b4 : Bool) (b5 : Bool) (b6 : Bool)
-  (o : Option codegen.legalize.RingTiming) (max_ctas1 : Std.U32)
-  (best_c : Std.U64) (best_work : Std.U64) (best_avail : Std.U32) (c : Std.U32)
-  :
+  (ts : rime_facts.TargetSm) (pp : codegen.legalize.ProductPath) (i : Std.U32)
+  (i1 : Std.U32) (i2 : Std.U32) (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32)
+  (max_ctas : Std.U32) (i6 : Std.U32) (i7 : Std.U32) (i8 : Std.U32)
+  (i9 : Std.U32) (i10 : Std.U32) (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool)
+  (b4 : Bool) (b5 : Bool) (b6 : Bool) (o : Option codegen.legalize.RingTiming)
+  (max_ctas1 : Std.U32) (best_c : Std.U64) (best_work : Std.U64)
+  (best_avail : Std.U32) (c : Std.U32) :
   Result Std.U32
   := do
   loop
     (fun (best_c1, best_work1, best_avail1, c1) =>
       codegen.rows.plan.sinkhorn_ckpt_budget_loop.body iters base_smem
-      per_ckpt_smem ts nif i i1 i2 i3 i4 i5 max_ctas i6 i7 i8 i9 i10 b b1 b2 b3
+      per_ckpt_smem ts pp i i1 i2 i3 i4 i5 max_ctas i6 i7 i8 i9 i10 b b1 b2 b3
       b4 b5 b6 o max_ctas1 best_c1 best_work1 best_avail1 c1)
     (best_c, best_work, best_avail, c)
 
