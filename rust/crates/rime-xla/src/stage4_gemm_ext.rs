@@ -194,6 +194,35 @@ impl Stage4GemmExtPlan {
         Ok((spec, facts))
     }
 
+    fn product(&self) -> Option<(crate::stage4_gemm::ProductSurface, bool)> {
+        use crate::stage4_gemm::ProductSurface;
+        Some(match self.kind {
+            Stage4GemmExtKind::Syrk {
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
+            } => {
+                let batch = batch.unwrap_or(1);
+                (ProductSurface {
+                    dtype, output: output_dtype, batch, b_batch: batch, m, n: m, k, a_km,
+                    b_kn: a_km, triangular: true, epilogue: GemmEpilogue::Plain, accumulate,
+                }, requested_tile != 0)
+            }
+            Stage4GemmExtKind::BatchedGemm {
+                dtype, output_dtype, epilogue, batch, b_batch, m, n, k, a_km, b_kn, accumulate, ..
+            } => (ProductSurface {
+                dtype, output: output_dtype, batch, b_batch: if b_batch == 0 { batch } else { b_batch },
+                m, n, k, a_km, b_kn, triangular: false, epilogue, accumulate,
+            }, false),
+            Stage4GemmExtKind::ChainedGemm { .. } => return None,
+        })
+    }
+
+    fn price(
+        &self, req: &RegionPlanRequest, planned: PlanResult, compare: bool, scratch_bytes: u64,
+    ) -> Result<PlanResult, XlaError> {
+        let Some((surface, pinned)) = self.product() else { return Ok(planned) };
+        surface.decide(req, planned, &Default::default(), compare && !pinned && !self.uses_pdl, scratch_bytes)
+    }
+
     fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         match &spec {
@@ -517,8 +546,9 @@ fn build_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     results_optional: bool,
-) -> Result<Result<(Stage4GemmExtPlan, bool), String>, XlaError> {
+) -> Result<Result<(Stage4GemmExtPlan, bool, bool), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
+    let explicit = attrs.declares("explicit") && attrs.take_bool("explicit", false)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let mut want_inplace = req.has_inplace_accumulator;
     let kind = match req.composite_name.as_str() {
@@ -787,6 +817,7 @@ fn build_plan(
             kind,
         },
         want_inplace,
+        explicit,
     )))
 }
 
@@ -797,18 +828,19 @@ enum Stage4GemmExtSpec {
 }
 
 pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
-    Ok(plan_stage4_gemm_ext_composite_detailed(req, false)?.outcome)
+    Ok(plan_stage4_gemm_ext_composite_detailed(req, false, false)?.outcome)
 }
 
 pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
+    defer_to_xla_reference: bool,
 ) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let (plan, want_inplace) = match build_plan(req, target_sm, results_optional)? {
+    let (plan, want_inplace, explicit) = match build_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -849,7 +881,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
                 zeroed_scratch_regions: &[],
             },
         ];
-        return Ok(finalize_stage4_plan_launches(
+        let admitted = finalize_stage4_plan_launches(
             req,
             target_sm,
             Vec::new(),
@@ -860,7 +892,8 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
             plan.composite_name(),
             results_optional,
         )?
-        .with_launch(pair.sums.launch_plan));
+        .with_launch(pair.sums.launch_plan);
+        return plan.price(req, admitted, defer_to_xla_reference && !explicit, pair.scratch_bytes);
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -892,7 +925,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Vec::new()
     };
     let backend_config = plan.encode()?;
-    Ok(finalize_stage4_plan_abi(
+    let admitted = finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -904,7 +937,8 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         plan.composite_name(),
         results_optional,
     )?
-    .with_launch(planned.launch_plan))
+    .with_launch(planned.launch_plan);
+    plan.price(req, admitted, defer_to_xla_reference && !explicit, 0)
 }
 
 pub fn compile_stage4_gemm_ext_kernel(
@@ -1174,6 +1208,42 @@ mod tests {
     }
 
     #[test]
+    fn batched_and_symmetric_products_have_a_measured_comparison_surface() {
+        let device = DeviceTarget { sm_major: 9, sm_minor: 0, sm_count: 132, ..b300_target() };
+        for symmetric in [true, false] {
+            let mut args = vec![tensor(Dtype::Bf16, &[8, 2048, 4096], false)];
+            if !symmetric {
+                args.push(tensor(Dtype::Bf16, &[8, 2048, 4096], false));
+            }
+            let mut req = RegionPlanRequest {
+                composite_name: if symmetric { COMPOSITE_SYRK } else { COMPOSITE_BATCHED_GEMM }.into(),
+                composite_version: 1, target: device, operands: args,
+                results: vec![tensor(Dtype::Bf16, &[8, 2048, 2048], false)],
+                attrs: Vec::new(), has_inplace_accumulator: false,
+            };
+            let native = crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+            let seconds = native.plan_seconds().unwrap().unwrap();
+            assert!(seconds > 0.0 && seconds.is_finite());
+            let PlanOutcome::Accepted(accepted) = &native.outcome else { panic!("missing native product") };
+            let plan = Stage4GemmExtPlan::decode(&accepted.backend_config).unwrap();
+            let (surface, pinned) = plan.product().unwrap();
+            assert!(!pinned);
+            assert_eq!(surface.triangular, symmetric);
+            let (_, facts) = plan.to_spec_and_facts().unwrap();
+            let library = surface.reference(&facts, 0.0, &Default::default()).unwrap().unwrap();
+            let decision = plan_region_with_output_dims(&req).unwrap();
+            if library < seconds {
+                assert!(matches!(decision.outcome, PlanOutcome::Reference(_)));
+                assert!(decision.plan_seconds().unwrap().is_none());
+            } else {
+                assert_eq!(decision, native);
+            }
+            req.attrs.push(("explicit".into(), crate::wire::AttrValue::Bool(true)));
+            assert_eq!(plan_region_with_output_dims(&req).unwrap(), native);
+        }
+    }
+
+    #[test]
     fn batched_gemm_a_and_b_layouts_plan_encode_compile_and_reject_invalid() {
         let b300 = b300_target();
         for (a_layout, b_layout, a_dims, b_dims) in [
@@ -1196,7 +1266,7 @@ mod tests {
                 ],
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan_res) = plan_region(&req).unwrap() else {
+            let PlanOutcome::Accepted(plan_res) = crate::plan::plan_region_standalone(&req).unwrap() else {
                 panic!("expected batched_gemm ({a_layout}, {b_layout}) accepted");
             };
             let dec = Stage4GemmExtPlan::decode(&plan_res.backend_config).unwrap();
@@ -1331,7 +1401,7 @@ mod tests {
             attrs: vec![("output_dtype".into(), crate::wire::AttrValue::Str("f32".into()))],
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(bcast_resp) = plan_region(&bcast_req).unwrap() else {
+        let PlanOutcome::Accepted(bcast_resp) = crate::plan::plan_region_standalone(&bcast_req).unwrap() else {
             panic!("expected accepted broadcast rime.batched_gemm");
         };
         let compiled_bcast = compile_kernel(&CompileKernelRequest {
@@ -1436,7 +1506,7 @@ mod tests {
                 attrs: vec![("a_layout".into(), crate::wire::AttrValue::Str(layout.into()))],
                 has_inplace_accumulator: false,
             };
-            let detailed = plan_region_with_output_dims(&req).unwrap();
+            let detailed = crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
             assert!(detailed.gemm_launch.is_some());
             assert_eq!(detailed.splits, Some(1));
             let PlanOutcome::Accepted(plan) = detailed.outcome else {
@@ -1505,7 +1575,7 @@ mod tests {
                 attrs: attrs.clone(),
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+            let PlanOutcome::Accepted(plan) = crate::plan::plan_region_standalone(&req).unwrap() else {
                 panic!("expected Accepted for {name} inplace attrs={attrs:?}");
             };
             assert_eq!(
@@ -1578,7 +1648,7 @@ mod tests {
                 attrs,
                 has_inplace_accumulator: false,
             };
-            let split_detailed = plan_region_with_output_dims(&split_req).unwrap();
+            let split_detailed = crate::plan::plan_region_standalone_with_output_dims(&split_req).unwrap();
             assert!(split_detailed.splits.is_some_and(|s| s > 1));
             let PlanOutcome::Accepted(split_plan) = split_detailed.outcome else {
                 panic!("expected Accepted for {out_str} det={det} split-K rime.batched_gemm");

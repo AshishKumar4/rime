@@ -2330,6 +2330,41 @@ impl PyResidualCalibrator {
         ))
     }
 
+    /// Train every arm on identical rows and hold out complete workloads,
+    /// devices or device/family cells. Graphs contain the same observations
+    /// as the tabular features, with their launch dependency edges.
+    #[staticmethod]
+    #[pyo3(signature = (observations, graphs, floors, holdout, workers, **options))]
+    fn compare_schedules(
+        observations: &Bound<'_, PyAny>,
+        graphs: &Bound<'_, PyAny>,
+        floors: Vec<f64>,
+        holdout: &str,
+        workers: usize,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Vec<[f64; 6]>> {
+        use held_out::{HoldOut, ScheduleObservation};
+        let split = match holdout {
+            "group" => HoldOut::Group,
+            "sku" => HoldOut::Sku,
+            "cell" => HoldOut::Cell,
+            _ => return Err(val_err("expected a group, sku, or cell holdout")),
+        };
+        let count = std::num::NonZeroUsize::new(workers).ok_or_else(|| val_err("expected positive workers"))?;
+        let timings = parse_residual_observations(observations)?;
+        let graphs = graphs.try_iter()?.map(|item| crate::online_cal_py::parse_graph(&item?))
+            .collect::<PyResult<Vec<_>>>()?;
+        if timings.len() != graphs.len() || timings.len() != floors.len() {
+            return Err(val_err("every observation requires its launch graph and physics floor"));
+        }
+        let data: Vec<_> = timings.into_iter().zip(graphs).zip(floors)
+            .map(|((timing, graph), floor)| ScheduleObservation { timing, graph, floor }).collect();
+        let cfg = fit_config(options)?;
+        observations.py().allow_threads(move || {
+            held_out::compare_schedules(&data, split, &cfg, &held_out::graph_config(), count)
+        }).map_err(val_err)
+    }
+
     /// Estimates every observation from a calibrator fitted without its group, over `folds` folds (a
     /// group each where not given), `options` those of `fit`, and scores the estimates.
     #[staticmethod]

@@ -19,8 +19,6 @@ use crate::nvgpu_lean::NvgpuLeanFacts;
 
 pub(crate) const RMS_EPS: f64 = 1e-6;
 
-/// Canonical binary wire magic for [`GraphScheduleRanker::to_bytes`] / [`GraphScheduleRanker::from_bytes`].
-const RANKER_BYTES_MAGIC: [u8; 8] = *b"rimerk1\0";
 /// Fixed binary header size: 8-byte magic + 4 × `u64` dims + `f64` `max_abs_log_residual`.
 const RANKER_HEADER_BYTES: usize = 8 + 4 * 8 + 8;
 
@@ -89,7 +87,7 @@ pub fn schedule_graph_from_launches<T: LaunchFeatureView>(
 }
 
 /// One directed Graph/Schedule IR instance consumed by [`GraphScheduleRanker`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScheduleGraph {
     /// Per-node dimensionless feature vectors (all same width `node_dim >= 1`).
     pub node_features: Vec<Vec<f64>>,
@@ -681,32 +679,29 @@ impl GraphScheduleRanker {
     pub fn to_bytes(&self) -> Vec<u8> {
         let total_params = self.param_count();
         let mut out = Vec::with_capacity(RANKER_HEADER_BYTES + total_params * 8);
-        out.extend_from_slice(&RANKER_BYTES_MAGIC);
-        out.extend_from_slice(&(self.node_dim as u64).to_le_bytes());
-        out.extend_from_slice(&(self.global_dim as u64).to_le_bytes());
-        out.extend_from_slice(&(self.hidden_dim as u64).to_le_bytes());
-        out.extend_from_slice(&(self.mp_layers.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.max_abs_log_residual.to_le_bytes());
-        let push_slice = |buf: &mut Vec<u8>, xs: &[f64]| {
-            for &x in xs {
-                buf.extend_from_slice(&x.to_le_bytes());
-            }
-        };
-        push_slice(&mut out, &self.w_in);
-        push_slice(&mut out, &self.b_in);
+        use crate::calibrator_bytes::{RankerHeader, put_header, put_f64, put_weights};
+        put_header(&mut out, &RankerHeader {
+            nodes: self.node_dim as u64,
+            globals: self.global_dim as u64,
+            hidden: self.hidden_dim as u64,
+            layers: self.mp_layers.len() as u64,
+            bound: self.max_abs_log_residual,
+        });
+        put_weights(&mut out, &self.w_in);
+        put_weights(&mut out, &self.b_in);
         for l in &self.mp_layers {
-            push_slice(&mut out, &l.w_self);
-            push_slice(&mut out, &l.w_in_msg);
-            push_slice(&mut out, &l.w_out_msg);
-            push_slice(&mut out, &l.bias);
-            push_slice(&mut out, &l.rms_gamma);
+            put_weights(&mut out, &l.w_self);
+            put_weights(&mut out, &l.w_in_msg);
+            put_weights(&mut out, &l.w_out_msg);
+            put_weights(&mut out, &l.bias);
+            put_weights(&mut out, &l.rms_gamma);
         }
-        push_slice(&mut out, &self.w_attn);
-        out.extend_from_slice(&self.b_attn.to_le_bytes());
-        push_slice(&mut out, &self.w_head);
-        push_slice(&mut out, &self.b_head);
-        push_slice(&mut out, &self.w_out);
-        out.extend_from_slice(&self.b_out.to_le_bytes());
+        put_weights(&mut out, &self.w_attn);
+        put_f64(&mut out, self.b_attn);
+        put_weights(&mut out, &self.w_head);
+        put_weights(&mut out, &self.b_head);
+        put_weights(&mut out, &self.w_out);
+        put_f64(&mut out, self.b_out);
         out
     }
 
@@ -715,20 +710,14 @@ impl GraphScheduleRanker {
     /// verifying canonical round-trip equality.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BoundsError> {
         let refused = || BoundsError::InvalidModel("not the bytes of a GraphScheduleRanker".into());
-        if bytes.len() < RANKER_HEADER_BYTES || bytes[..8] != RANKER_BYTES_MAGIC {
-            return Err(refused());
-        }
-        let read_u64 = |off: usize| -> u64 {
-            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
-        };
-        let read_f64_at = |off: usize| -> f64 {
-            f64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
-        };
-        let node_dim = usize::try_from(read_u64(8)).map_err(|_| refused())?;
-        let global_dim = usize::try_from(read_u64(16)).map_err(|_| refused())?;
-        let hidden_dim = usize::try_from(read_u64(24)).map_err(|_| refused())?;
-        let num_mp_layers = usize::try_from(read_u64(32)).map_err(|_| refused())?;
-        let max_abs_log_residual = read_f64_at(40);
+        use crate::calibrator_bytes::{read_header, read_weights, read_f64};
+        let (header, mut pos) = read_header(bytes).ok_or_else(refused)?;
+        let dimension = |word| usize::try_from(word).map_err(|_| refused());
+        let node_dim = dimension(header.nodes)?;
+        let global_dim = dimension(header.globals)?;
+        let hidden_dim = dimension(header.hidden)?;
+        let num_mp_layers = dimension(header.layers)?;
+        let max_abs_log_residual = header.bound;
         let layout = checked_ranker_layout(node_dim, global_dim, hidden_dim, num_mp_layers)?;
         let payload_bytes = layout
             .total_params
@@ -739,38 +728,35 @@ impl GraphScheduleRanker {
             return Err(refused());
         }
 
-        let mut pos = RANKER_HEADER_BYTES;
-        let take_f64 = |p: &mut usize| -> f64 {
-            let x = read_f64_at(*p);
-            *p += 8;
-            x
+        let take_f64 = |pos: &mut usize| {
+            let (value, next) = read_f64(bytes, *pos).ok_or_else(refused)?;
+            *pos = next;
+            Ok::<_, BoundsError>(value)
         };
-        let take_vec = |p: &mut usize, len: usize| -> Vec<f64> {
-            let mut v = Vec::with_capacity(len);
-            for _ in 0..len {
-                v.push(take_f64(p));
-            }
-            v
+        let take_vec = |pos: &mut usize, len: usize| {
+            let (values, next) = read_weights(bytes, *pos, len as u64).ok_or_else(refused)?;
+            *pos = next;
+            Ok::<_, BoundsError>(values)
         };
 
-        let w_in = take_vec(&mut pos, layout.w_in_len);
-        let b_in = take_vec(&mut pos, hidden_dim);
+        let w_in = take_vec(&mut pos, layout.w_in_len)?;
+        let b_in = take_vec(&mut pos, hidden_dim)?;
         let mut mp_layers = Vec::with_capacity(num_mp_layers);
         for _ in 0..num_mp_layers {
             mp_layers.push(MpLayerWeights {
-                w_self: take_vec(&mut pos, layout.layer_mat_len),
-                w_in_msg: take_vec(&mut pos, layout.layer_mat_len),
-                w_out_msg: take_vec(&mut pos, layout.layer_mat_len),
-                bias: take_vec(&mut pos, hidden_dim),
-                rms_gamma: take_vec(&mut pos, hidden_dim),
+                w_self: take_vec(&mut pos, layout.layer_mat_len)?,
+                w_in_msg: take_vec(&mut pos, layout.layer_mat_len)?,
+                w_out_msg: take_vec(&mut pos, layout.layer_mat_len)?,
+                bias: take_vec(&mut pos, hidden_dim)?,
+                rms_gamma: take_vec(&mut pos, hidden_dim)?,
             });
         }
-        let w_attn = take_vec(&mut pos, hidden_dim);
-        let b_attn = take_f64(&mut pos);
-        let w_head = take_vec(&mut pos, layout.w_head_len);
-        let b_head = take_vec(&mut pos, hidden_dim);
-        let w_out = take_vec(&mut pos, hidden_dim);
-        let b_out = take_f64(&mut pos);
+        let w_attn = take_vec(&mut pos, hidden_dim)?;
+        let b_attn = take_f64(&mut pos)?;
+        let w_head = take_vec(&mut pos, layout.w_head_len)?;
+        let b_head = take_vec(&mut pos, hidden_dim)?;
+        let w_out = take_vec(&mut pos, hidden_dim)?;
+        let b_out = take_f64(&mut pos)?;
         debug_assert_eq!(pos, bytes.len());
 
         let ranker = Self {

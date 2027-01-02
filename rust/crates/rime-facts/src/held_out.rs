@@ -6,6 +6,7 @@
 //! other groups' rows for each fold: a group is held out whole, on every SKU it ran on.
 
 use std::collections::BTreeMap;
+use crate::neural_ranker::{GraphScheduleRanker, NeuralRankerConfig, RankedGraphExample, RankerScratch, ScheduleGraph};
 
 use crate::bounds::{BoundsError, FitConfig, ResidualCalibrator, ResidualEstimate, ResidualObservation};
 
@@ -209,6 +210,143 @@ pub fn cross_validate(
     Ok((held_out_report(observations, &estimates)?, estimates))
 }
 
+
+/// One fully joined timing. The measured label is never used to construct a feature.
+#[derive(Debug, Clone)]
+pub struct ScheduleObservation {
+    pub timing: ResidualObservation,
+    pub graph: ScheduleGraph,
+    pub floor: f64,
+}
+
+/// Fits the same comparison for each held-out group, device and device/family cell.
+#[derive(Clone, Copy)]
+pub enum HoldOut {
+    Group,
+    Sku,
+    Cell,
+}
+
+/// Architecture used for all graph fits and serving latency measurements.
+pub fn graph_config() -> NeuralRankerConfig {
+    NeuralRankerConfig { hidden_dim: 32, num_mp_layers: 1, epochs: 100, ..Default::default() }
+}
+
+/// All models see the same training indices. The hybrid is a predeclared
+/// equal mixture of log predictions, with no weight chosen on held-out labels.
+pub struct Comparison {
+    pub regression: ResidualCalibrator,
+    pub ranking: ResidualCalibrator,
+    pub neural: GraphScheduleRanker,
+}
+
+impl Comparison {
+    pub fn fit(rows: &[&ScheduleObservation], config: &FitConfig, neural: &NeuralRankerConfig) -> Result<Self, BoundsError> {
+        let train: Vec<_> = rows.iter().map(|row| &row.timing).collect();
+        let mut control = *config;
+        control.gbdt.ranking_weight = 0.0;
+        let regression = ResidualCalibrator::fit_rows(&train, &control)?;
+        let ranking = ResidualCalibrator::fit_rows(&train, config)?;
+        let mut ids = BTreeMap::new();
+        let examples: Vec<_> = rows.iter().map(|row| {
+            let t = &row.timing;
+            let base_log_seconds = t.physics_seconds.ln();
+            let group_id = t.group_id.as_ref().map(|group| {
+                let next = ids.len();
+                ids.entry((&t.sku, &t.family, group)).or_insert(next).to_string()
+            });
+            RankedGraphExample {
+                graph: row.graph.clone(),
+                base_log_seconds,
+                target_log_residual: t.observed_seconds.ln() - base_log_seconds,
+                group_id,
+            }
+        }).collect();
+        Ok(Self {
+            regression,
+            ranking,
+            neural: GraphScheduleRanker::fit_listwise(&examples, neural)?,
+        })
+    }
+
+    pub fn score(&self, row: &ScheduleObservation, scratch: &mut RankerScratch)
+        -> Result<[f64; 6], BoundsError>
+    {
+        let t = &row.timing;
+        let base = t.physics_seconds;
+        let predict = |model: &ResidualCalibrator| model.predict_with_features(
+            base, Some(&t.sku), Some(&t.family), t.features.as_deref(), t.base_is_rime,
+        ).map(|estimate| estimate.mu_seconds);
+        let ranked = predict(&self.ranking)?;
+        let graph = base * self.neural.predict_log_residual_with_scratch(&row.graph, scratch)?.exp();
+        let blend = crate::quote::combine_predictions(ranked, graph, true);
+        let active = t.base_is_rime && self.ranking.gbdt_active_for(Some(&t.sku), Some(&t.family));
+        let deployed = crate::quote::combine_predictions(ranked, graph, active);
+        Ok([base, predict(&self.regression)?, ranked, graph, blend, deployed].map(|s| s.max(row.floor)))
+    }
+}
+
+/// Each prediction is out of sample for the entire requested holdout.
+/// A named workload is held out across every device and family.
+pub fn compare_schedules(
+    rows: &[ScheduleObservation],
+    holdout: HoldOut,
+    config: &FitConfig,
+    neural: &NeuralRankerConfig,
+    workers: std::num::NonZeroUsize,
+) -> Result<Vec<[f64; 6]>, BoundsError> {
+    let observations: Vec<_> = rows.iter().map(|r| r.timing.clone()).collect();
+    let (fold_of, folds) = match holdout {
+        HoldOut::Group => folds_of(&observations, None)?,
+        HoldOut::Sku | HoldOut::Cell => {
+            let mut ids = BTreeMap::new();
+            let assigned = observations.iter().map(|obs| {
+                let key = (&obs.sku, matches!(holdout, HoldOut::Cell).then_some(&obs.family));
+                let next = ids.len();
+                *ids.entry(key).or_insert(next)
+            }).collect();
+            (assigned, ids.len())
+        }
+    };
+    if folds < 2 {
+        return Err(invalid("comparison requires at least two holdouts"));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if row.timing.features.as_deref() != Some(row.graph.global_features.as_slice()) {
+            return Err(invalid(format!("inconsistent graph and tabular features at {index}")));
+        }
+        if !(row.floor.is_finite() && row.floor > 0.0) {
+            return Err(invalid(format!("invalid physics floor for observation {index}")));
+        }
+    }
+    let count = workers.get().min(folds);
+    let mut result = vec![[0.0; 6]; rows.len()];
+    std::thread::scope(|scope| {
+        let work = |worker| {
+            let mut out = Vec::new();
+            let mut scratch = RankerScratch::default();
+            for fold in (worker..folds).step_by(count) {
+                let train: Vec<_> = rows.iter().zip(&fold_of)
+                    .filter_map(|(row, &f)| (fold != f).then_some(row)).collect();
+                let fit = Comparison::fit(&train, config, neural)?;
+                for (i, (row, &f)) in rows.iter().zip(&fold_of).enumerate() {
+                    if fold == f {
+                        out.push((i, fit.score(row, &mut scratch)?));
+                    }
+                }
+            }
+            Ok::<_, BoundsError>(out)
+        };
+        let tasks: Vec<_> = (0..count).map(|worker| scope.spawn(move || work(worker))).collect();
+        for task in tasks {
+            for (index, scores) in task.join().expect("comparison worker panicked")? {
+                result[index] = scores;
+            }
+        }
+        Ok(result)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +365,45 @@ mod tests {
 
     fn estimate(seconds: f64) -> ResidualEstimate {
         ResidualEstimate::from_lognormal(1.0, seconds.ln(), 0.1).unwrap()
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn held_labels_never_enter_a_competing_schedule_fit() {
+        let mut data = Vec::new();
+        for sku in ["alpha", "beta"] {
+            for group in ["one", "two"] {
+                for x in [1.0, 2.0] {
+                    let mut features = vec![0.0; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+                    features[0] = x;
+                    features[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
+                    data.push(ScheduleObservation {
+                        timing: ResidualObservation {
+                            sku: sku.into(), family: "gemm".into(), group_id: Some(group.into()),
+                            physics_seconds: 1.0, observed_seconds: x,
+                            features: Some(features.clone()), base_is_rime: true,
+                        },
+                        floor: 1.25,
+                        graph: ScheduleGraph { node_features: vec![vec![x]], global_features: features, edges: vec![] },
+                    });
+                }
+            }
+        }
+        let graph = NeuralRankerConfig { epochs: 2, hidden_dim: 4, ..graph_config() };
+        let compare = |rows: &[ScheduleObservation], mode| {
+            compare_schedules(rows, mode, &FitConfig::default(), &graph, std::num::NonZeroUsize::new(2).unwrap()).unwrap()
+        };
+        for split in [HoldOut::Group, HoldOut::Sku, HoldOut::Cell] {
+            let first = compare(&data, split);
+            let mut perturbed = data.clone();
+            // One workload crosses SKUs. In device folds, one device crosses workloads.
+            let other = if matches!(split, HoldOut::Group) { 4 } else { 2 };
+            perturbed[other].timing.observed_seconds *= 10.0;
+            let second = compare(&perturbed, split);
+            assert_eq!(first[0], second[0]);
+            assert!(first.iter().flatten().all(|&price| price >= 1.25));
+            assert_ne!(first[7], second[7]);
+        }
     }
 
     #[test]

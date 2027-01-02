@@ -72,7 +72,7 @@ fn map_req<'a, 'py>(
         .ok_or_else(|| val_err(format!("{kind} mapping missing '{key}'")))
 }
 
-fn parse_graph(obj: &Bound<'_, PyAny>) -> PyResult<ScheduleGraph> {
+pub(crate) fn parse_graph(obj: &Bound<'_, PyAny>) -> PyResult<ScheduleGraph> {
     let m = parse_mapping(obj, ALLOWED_GRAPH_KEYS, "ScheduleGraph")?;
     let node_features: Vec<Vec<f64>> = map_req(&m, "node_features", "ScheduleGraph")?.extract()?;
     let edges: Vec<(usize, usize)> = match m.get("edges") {
@@ -101,6 +101,52 @@ impl PyNodeSiliconProfile {
     #[new]
     fn new(data: &Bound<'_, PyAny>) -> PyResult<Self> {
         Self::from_dict(data)
+    }
+
+    /// Run a planner with node-specific pricing. The optional batched
+    /// oracle receives only legal, admitted alternatives, in prior order.
+    #[pyo3(signature = (plan, *, oracle=None, finalists=None))]
+    fn plan_with_profile(
+        &self, py: Python<'_>, plan: Py<PyAny>, oracle: Option<Py<PyAny>>, finalists: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        use std::num::NonZeroUsize;
+        use std::sync::{Arc, Mutex};
+        use rime_facts::quote::{PlanningContext, TimingOracle};
+        let error = Arc::new(Mutex::new(None));
+        let oracle = match (oracle, finalists.and_then(NonZeroUsize::new)) {
+            (None, None) if finalists.is_none() => None,
+            (Some(callback), Some(count)) => {
+                let failure = error.clone();
+                let time: Arc<TimingOracle> = Arc::new(move |candidates| {
+                    Python::with_gil(|py| -> PyResult<_> {
+                        let requests = PyList::empty(py);
+                        for candidate in candidates {
+                            let item = PyDict::new(py);
+                            item.set_item("family", candidate.family)?;
+                            item.set_item("dimensions", &candidate.dimensions)?;
+                            item.set_item("tile", &candidate.tile)?;
+                            item.set_item("launch_count", candidate.launch_count)?;
+                            requests.append(item)?;
+                        }
+                        let timings: Vec<Option<(u64, f64, f64)>> =
+                            callback.bind(py).call1((requests,))?.extract()?;
+                        Ok(oracle_timings(timings))
+                    }).map_err(|err| {
+                        let message = err.to_string();
+                        *failure.lock().expect("oracle error lock") = Some(err);
+                        rime_facts::bounds::BoundsError::InvalidModel(message)
+                    })
+                });
+                Some((count, time))
+            }
+            _ => return Err(val_err("supply an oracle together with a positive finalist count")),
+        };
+        let context = PlanningContext::new(self.inner.clone(), oracle);
+        let result = context.run(|| plan.call0(py));
+        if let Some(err) = error.lock().expect("oracle error lock").take() {
+            return Err(err);
+        }
+        result
     }
 
     #[staticmethod]
@@ -164,6 +210,9 @@ impl PyNodeSiliconProfile {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("sku", self.inner.sku())?;
+        if let Some(reference) = self.inner.l2_reference() {
+            d.set_item("l2_reference", reference)?;
+        }
         d.set_item("spec_clock_mhz", self.inner.spec_clock_mhz())?;
         d.set_item("measured_clock_mhz", self.inner.measured_clock_mhz())?;
         d.set_item("clock_scale", self.inner.clock_scale())?;
@@ -179,6 +228,7 @@ impl PyNodeSiliconProfile {
     fn from_dict(data: &Bound<'_, PyAny>) -> PyResult<Self> {
         const ALLOWED: &[&str] = &[
             "sku",
+            "l2_reference",
             "spec_clock_mhz",
             "measured_clock_mhz",
             "clock_scale",
@@ -209,7 +259,7 @@ impl PyNodeSiliconProfile {
             clock_scale: opt_f64("clock_scale")?,
             spec_launch_gap_seconds: opt_f64("spec_launch_gap_seconds")?,
         };
-        let inner = NodeSiliconProfile::from_serialized(
+        let mut inner = NodeSiliconProfile::from_serialized(
             &sku,
             measured_clock_mhz,
             dram_scale,
@@ -219,6 +269,9 @@ impl PyNodeSiliconProfile {
             derived,
         )
         .map_err(val_err)?;
+        if let Some(reference) = opt_f64("l2_reference")? {
+            inner = inner.with_l2_reference(reference).map_err(val_err)?;
+        }
         Ok(Self { inner })
     }
 
@@ -269,6 +322,12 @@ impl PyNodeSiliconProfile {
     }
 }
 
+fn oracle_timings(timings: Vec<Option<(u64, f64, f64)>>) -> Vec<Option<OracleTiming>> {
+    timings.into_iter().map(|opt| {
+        opt.map(|(cycles, sim_clock_mhz, log_sigma)| OracleTiming { cycles, sim_clock_mhz, log_sigma })
+    }).collect()
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (priors, oracle_timings, profile=None, candidate_features=None, launch_counts=None, min_prob_best=0.05, num_draws=512, seed=0))]
@@ -283,16 +342,7 @@ fn facts_refine_finalists_with_oracle(
     seed: u64,
 ) -> PyResult<(Vec<PyResidualEstimate>, PyCandidateSelection)> {
     let prior_vals: Vec<_> = priors.into_iter().map(|opt| opt.map(|p| p.inner)).collect();
-    let oracles: Vec<Option<OracleTiming>> = oracle_timings
-        .into_iter()
-        .map(|opt| {
-            opt.map(|(cycles, sim_clock_mhz, log_sigma)| OracleTiming {
-                cycles,
-                sim_clock_mhz,
-                log_sigma,
-            })
-        })
-        .collect();
+    let oracles = self::oracle_timings(oracle_timings);
     let feat_slices: Option<Vec<Option<&[f64]>>> = candidate_features
         .as_ref()
         .map(|fs| fs.iter().map(|opt| opt.as_deref()).collect());
