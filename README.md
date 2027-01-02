@@ -13,7 +13,7 @@ Formally verified GPU tensor compiler and runtime in Rust
 [Documentation](https://rime.dewml.dev) · [Tutorials](https://rime.dewml.dev/tutorials/first-graph/) · [Verification](https://rime.dewml.dev/guides/verification/) · [Architecture](rust/docs/architecture.md) · [nvgpu-lean](https://nvgpu.dewml.dev) · [Dew](https://dewml.dev)
 </div>
 
-Rime is a GPU tensor compiler and runtime written in Rust. Its nine core compiler crates enforce `#![forbid(unsafe_code)]`, require no build-time CUDA or `jaxlib` linkage, and extract directly to Lean 4 via Charon and Aeneas for machine-checked proofs (384 audited guarantees, 3,275 theorems, zero `sorry`). Narrow FFI, solver, OS filesystem, PJRT, and CUDA runtime boundary modules carry Verus SMT proofs (8 harnesses, 123 verified functions), Miri checks, and Kani bounded model checks.
+Rime is a GPU tensor compiler and runtime written in Rust. Its nine core compiler crates enforce `#![forbid(unsafe_code)]`, require no build-time CUDA or `jaxlib` linkage, and extract directly to Lean 4 via Charon and Aeneas so machine-checked proofs verify the shipping Rust for exact MILP optimality certificates, unbounded CuTe layout and swizzle bijectivity, numerical exactness, static workspace non-overlap, and cross-rank collective deadlock freedom. Narrow FFI, solver, OS filesystem, PJRT, and CUDA runtime boundary modules carry Verus SMT proofs directly over the production Rust, complemented by Miri and Kani checks.
 
 Rime compiles tensor graphs through canonical Merkle keys, algebraic CuTe layouts (`rime-cute`), typed e-graph saturation with HiGHS MILP extraction, a device-agnostic `TiledProgram` schedule IR, direct Ampere/Hopper/Blackwell PTX codegen (`sm_80` to `sm_120a`) with a unified post-lowering SSA/PTX optimizer at `certify_kernel`, an in-process XLA:GPU composite pass (`librime_xla.so`), and a standalone `rime_cuda` JAX PJRT plugin that runs whole training and decode steps as single shape-polymorphic CUDA graphs via `DynamicWorkHeader`.
 
@@ -24,7 +24,7 @@ APIs and wire formats are still changing (`0.2.23-rc.*`). Where vendor libraries
 - [Core subsystems](#core-subsystems)
 - [Using Rime](#using-rime)
 - [Pipeline and workspace crates](#pipeline-and-workspace-crates)
-- [Formal verification](#formal-verification)
+- [Guarantees, proof depth, and evidence](#guarantees-proof-depth-and-evidence)
 - [Prior art and current limits](#prior-art-and-current-limits)
 - [Building, checking, and packaging](#building-checking-and-packaging)
 - [Status and roadmap](#status-and-roadmap)
@@ -159,16 +159,21 @@ The wheel exposes `CanonSession`, `RegionBuilder`, `facts_catalog_targets`, `der
 | `rime-pjrt-client` | C harness | C PJRT client checking struct layouts and plugin behavior |
 | `rime-runtime` | Audited CUDA boundary, Verus | `cuda-core` loader, ABI-checked launches, monolithic CUDA graphs (`WHILE`/`IF`/`SWITCH`, PDL, `DynamicWorkHeader`, NCCL; needs CUDA 13 headers) |
 
-## Formal verification
+## Guarantees, proof depth, and evidence
 
-Rime proves properties directly over the shipping Rust crates:
+Rime separates guarantees mechanically proved on the shipping Rust from model-level lemmas and empirical tests so readers know exactly what rests on a machine-checked proof and what rests on testing:
 
-- **Lean 4 via Charon and Aeneas (`tools/aeneas_lean.sh`):** Charon translates Rust MIR of eight crates (`rime-facts`, `rime-cute`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, `rime-xla`, `rime-graph`) to LLBC, and Aeneas emits pure functional Lean 4 checked into `rust/lean/Generated/`. CI fails if extraction drifts by one line. `Rime.Audit` checks **384 registered public guarantees** backed by **3,275 theorems**, with zero `sorry`, no axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`), exact external-model inventories, and strict zero-divisor checks. `Rime/Ptx/Opt.lean` proves CFG register-allocation and cut invariants for `codegen/opt/`, and `Rime/Semantics/ElemAddEndToEnd.lean` composes `RimeGraph -> TiledProgram -> NV.PTX -> NV.SASS` against `nvgpu-lean`'s `ptxas`-compiled SASS for a 256-element `sm_90a` `f32` vector add.
-- **Verus (`tools/verus.sh`):** **8 harnesses** (`rust/verus/TRUST_SURFACE.json`) directly include production boundary modules (`rime-xla`, `rime-ffi`, `rime-highs`, `rime-fs`, `rime-algebra::remat::live`, `rime-pjrt`, `rime-runtime`, `rime-pjrt-cuda`) and verify **123 functions** over **10** audited `external_body` primitives and **0** `assume_specification` entries.
-- **Kani (`tools/kani.sh`) and Miri (`tools/miri.sh`):** bounded model checking over codecs and arithmetic invariants, plus UB, provenance, alignment, and padding checks across unsafe FFI and filesystem code.
-- **Spock (`rust/spock/`):** on-demand state-machine and syscall-trace checks for multi-process atomic publish and crash recovery.
+| Level | Guarantee | Mechanism and scope | Why finite testing cannot establish it |
+|---|---|---|---|
+| **Level 1** (Extracted Rust -> Lean 4, zero `sorry`, standard axioms) | Certificate-checked MILP optimality (`rime-algebra`) | `check_choice`, `check_optimal`, and `check_search_cover` extracted from shipping Rust validate untrusted HiGHS outputs | Certifies feasibility, acyclicity, JAX typing, and exact lexicographic optimality over the modeled objective and rewrite search space |
+| **Level 1** (Extracted Rust -> Lean 4) | Unbounded CuTe layout, swizzle, and block-scale safety (`rime-cute`) | `Layout` algebra (`compose`, `complement`, `divide`), `Swizzle` involutions, `swizzle_banks` 8-row bank-conflict freedom, `SmemStorage` non-overlap, 128x4 FP4/MXFP8 scale bijections, and `nvgpu-lean` descriptor agreement | Holds across *all* legal shapes and tile sizes rather than finite tested geometries |
+| **Level 1** (Extracted Rust -> Lean 4) | Numerical exactness and instruction refinement (`rime-facts`, `rime-algebra`, `rime-ptx`) | 34-limb `ExactSum` permutation invariance and monotonicity, lossless dtype containment, strict zero-divisor avoidance, `check_cert` rewrite soundness, and `Rime/Ptx/{Semantics,Floats}.lean` refinement against `nvgpu-lean` | Eliminates order-dependent objective drift and silent narrowing across all bit encodings |
+| **Level 1** (Extracted Rust -> Lean 4) | Workspace non-overlap and collective deadlock freedom (`rime-graph`, `rime-canon`) | `Rime.Graph.Check` validates step dependency order and static workspace non-overlap; `Rime.Graph.Ranks` (`never_stuck`) proves accepted rank schedules never deadlock; `rime-canon` proves equal digests imply isomorphic structure up to BLAKE3 collisions | Guarantees zero workspace corruption and zero cross-rank collective hang across arbitrary loop turns |
+| **Level 1** (Verus Z3 SMT on production Rust, zero `assume_specification`) | Memory safety across `unsafe` FFI and runtime boundaries (`rust/verus/`) | Eight harnesses directly `#include` production boundary modules (`rime-xla`, `rime-ffi`, `rime-highs`, `rime-fs`, `rime-algebra::remat::live`, `rime-pjrt`, `rime-runtime`, `rime-pjrt-cuda`) | Proves bounds, alignment, non-aliasing, struct offsets, `DynamicWorkHeader` table layout, and remat peak memory for all inputs |
+| **Level 2** (Formal model, conditional lemma, or concrete kernel in Lean 4) | CFG opt invariants (`Rime/Ptx/Opt.lean`), single-ring protocol (`Rime/Schedule/Protocol.lean`), conditional graph lemmas (`GraphPruning.lean`), and concrete `ElemAddEndToEnd` | Proved with zero `sorry` on formal IR/CFG models (not yet Aeneas-extracted from `opt/*.rs` or live emitters) or for one real `ptxas`-compiled `sm_90a` 256-element `f32` vector add | Verifies core algorithms and provides a concrete graph-to-SASS witness while live-emitter extraction remains in progress |
+| **Level 3** (Empirical verification, not formally proved) | `ptxas`/`nvdisasm` register and spill checks, `certify_kernel` protocol/overlap audit, Miri, Kani, Spock, and `nvgpu-lean` / silicon differential runs | Real ELF assembly checks, abstract-interpreter happens-before auditing, UB/provenance tests, bounded model checks, and emulated/physical GPU execution | Validates assembler output, third-party libraries, and hardware behavior outside the formal boundary |
 
-What is **not** proved: `rustc`, `ptxas`, the CUDA driver, hardware silicon, HiGHS (untrusted oracle checked by Lean-proved validators), allocator OOM past `isize::MAX`, and whole-compiler semantic equivalence beyond the verified crates and `ElemAddEndToEnd`.
+What is **not** proved: `rustc`, `ptxas`, the CUDA driver, hardware silicon, HiGHS (untrusted oracle checked by Lean-proved validators), allocator OOM past `isize::MAX`, and whole-compiler semantic equivalence beyond the extracted crates and concrete `ElemAddEndToEnd`.
 
 ## Prior art and current limits
 

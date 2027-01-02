@@ -50,10 +50,10 @@ Note: `target_by_generation` expects generation keys (`"sm80"`, `"sm90"`, `"sm10
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --release
 
-# Lean 4 Charon/Aeneas zero-drift extraction + proof build + Rime.Audit (384 guarantees, 3,275 theorems)
+# Lean 4 Charon/Aeneas zero-drift extraction + proof build + Rime.Audit
 sh tools/aeneas_lean.sh
 
-# Verus SMT boundary proofs (8 harnesses, 123 functions, rust/verus/TRUST_SURFACE.json)
+# Verus SMT boundary proofs over production Rust (rust/verus/TRUST_SURFACE.json)
 sh tools/verus.sh
 
 # Kani bounded model checking
