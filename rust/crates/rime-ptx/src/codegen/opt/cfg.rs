@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use super::ir::{Id, Inst, Op, Registers};
 use crate::codegen::inst::{Guard, PtxBody, PtxStmt, Tcgen05A, WgmmaA};
 use crate::codegen::ir::PtxKernel;
-use crate::codegen::sync_check::{OwnedArrival, Ring, WsRole};
+use crate::codegen::sync_check::check_rings;
 
 #[derive(Default)]
 pub(super) struct Block {
@@ -26,7 +26,6 @@ impl Block {
 pub(super) struct Function {
     pub blocks: Vec<Block>,
     pub regs: Registers,
-    pub has_rings: bool,
 }
 
 impl Function {
@@ -34,7 +33,9 @@ impl Function {
         let mut regs = Registers::new(&kernel.reg_decls);
         let mut blocks = vec![Block::default()];
         let mut labels = HashMap::new();
-        for stmt in kernel.body.stmts()? {
+        let stmts = kernel.body.stmts()?;
+        let effects = check_rings(stmts, kernel.body.rings())?;
+        for (site, stmt) in stmts.iter().enumerate() {
             let last = blocks.last_mut().unwrap();
             match stmt {
                 PtxStmt::Label(name) => {
@@ -46,7 +47,8 @@ impl Function {
                 }
                 PtxStmt::Op { guard, inst } => {
                     let op = Op::map(guard.as_ref(), inst, |_, r| regs.index[r.as_str()]);
-                    let boundary = matches!(op.inst, Inst::SetMaxNReg { .. } | Inst::NoUnroll);
+                    let boundary = effects.required.contains(&site)
+                        || matches!(op.inst, Inst::SetMaxNReg { .. } | Inst::NoUnroll);
                     if boundary && !last.ops.is_empty() {
                         blocks.push(Block::default());
                     }
@@ -60,7 +62,6 @@ impl Function {
                 }
             }
         }
-        let mut back = HashMap::new();
         for i in 0..blocks.len() {
             let last = blocks[i].ops.last();
             let branch = last.and_then(|op| match &op.inst {
@@ -71,26 +72,10 @@ impl Function {
             if let Some(j) = branch {
                 blocks[i].succ.push(j);
                 blocks[j].pred.push(i);
-                if j <= i {
-                    back.insert(j, i);
-                }
             }
             if falls && i + 1 < blocks.len() && branch != Some(i + 1) {
                 blocks[i].succ.push(i + 1);
                 blocks[i + 1].pred.push(i);
-            }
-        }
-        // check_transactions matches the entry initialization immediately
-        // before this loop label and the complete producer through its latch.
-        for ring in kernel.body.rings() {
-            let Ring::WarpSpecialized(side) = ring else { continue };
-            let header = match &side.role {
-                WsRole::Producer { k_loop, arrival: OwnedArrival::Transactions(_), .. }
-                | WsRole::Fetch { k_loop, beside: Some(_), .. } => labels[k_loop.as_str()],
-                _ => continue,
-            };
-            for block in &mut blocks[header.saturating_sub(1)..=back[&header]] {
-                block.locked = true;
             }
         }
         for b in &blocks {
@@ -122,7 +107,7 @@ impl Function {
                 }
             }
         }
-        Ok(Self { blocks, regs, has_rings: !kernel.body.rings().is_empty() })
+        Ok(Self { blocks, regs })
     }
 
     pub fn lower(self, kernel: &mut PtxKernel) {

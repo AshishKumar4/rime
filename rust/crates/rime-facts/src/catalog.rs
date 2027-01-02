@@ -445,6 +445,79 @@ impl ProvenanceDep {
     }
 }
 
+/// Physical resource and telemetry identity is independent of code compatibility.
+/// Backends supply the code target. The planner sees the live architecture
+/// and per-device measurements even when two devices accept identical code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceTarget<Code> {
+    pub code: Code,
+    pub spec: TargetSpec,
+    pub architecture: Architecture,
+}
+
+impl DeviceTarget<TargetSm> {
+    /// The caller supplies the actual driver limits and any online measurements.
+    /// Do not inherit throughput, memory capacity or topology from the ISA floor.
+    pub fn from_driver(
+        spec: TargetSpec, mut architecture: Architecture, driver_isa: (u32, u32),
+    ) -> Result<Self, FactsError> {
+        if spec.shared_limit.is_none_or(|bytes| bytes <= 0)
+            || spec.multiprocessors.is_none() || architecture.multiprocessor.is_none()
+        {
+            return Err(FactsError::InvalidRate { rate: "device resources" });
+        }
+        let code = capability(&spec.generation)
+            .and_then(|cc| TargetSm::compatible_ptx(cc, driver_isa))
+            .ok_or_else(|| FactsError::UnknownTarget(spec.generation.clone()))?;
+        let isa = &mut architecture.legality;
+        isa.tma &= code.supports_tma();
+        isa.dependent_launch &= code.supports_tma();
+        isa.block_scales &= code.supports_block_scale();
+        if !code.supports_tcgen05() { isa.tmem_columns = None; }
+        isa.issuers.retain(|issuer| match issuer.as_str() {
+            "tcgen05" => code.supports_tcgen05() && isa.tmem_columns.is_some(),
+            "wgmma" => code.supports_wgmma(),
+            "mma.sync" => code.supports_mma_sync(),
+            _ => false,
+        });
+        Ok(Self { code, spec, architecture })
+    }
+
+    /// Bind absolute telemetry, including for devices with no catalog
+    /// baseline against which a relative calibration could be computed.
+    pub fn calibrated(mut self, probe: &crate::online_cal::SiliconProbeReading) -> Result<Self, FactsError> {
+        if probe.sku != self.spec.device_kind
+            && crate::quote::canonical_device_kind(&probe.sku) != Some(self.spec.device_kind.as_str())
+        {
+            return Err(FactsError::SkuMismatch {
+                expected_sku: self.spec.device_kind.clone(), actual_sku: probe.sku.clone(),
+                expected_isa: self.spec.generation.clone(), actual_isa: self.spec.generation.clone(),
+            });
+        }
+        let clock = probe.sm_clock_mhz * 1e6;
+        for (rate, value) in [
+            ("clock", Some(clock)), ("DRAM bandwidth", probe.dram_bytes_per_s),
+            ("L2 bandwidth", probe.l2_bytes_per_s), ("tensor throughput", probe.tensor16_flops_per_s),
+            ("launch gap", probe.launch_gap_seconds),
+        ] {
+            if value.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err(FactsError::InvalidRate { rate }); }
+        }
+        let key = self.spec.device_kind.clone();
+        let mut measured = self.spec.part().unwrap_or_default();
+        measured.loaded_clock = Some(clock);
+        measured.bytes_per_second = probe.dram_bytes_per_s.or(measured.bytes_per_second);
+        measured.l2_bytes_per_second = probe.l2_bytes_per_s.or(measured.l2_bytes_per_second);
+        measured.launch = probe.launch_gap_seconds.or(measured.launch);
+        self.spec.measured.insert(key.clone(), measured);
+        if let Some(flops) = probe.tensor16_flops_per_s {
+            let mut peaks = self.spec.peaks().cloned().unwrap_or_default();
+            peaks.insert("bf16".into(), flops);
+            self.spec.dense_peaks.insert(key, peaks);
+        }
+        Ok(self)
+    }
+}
+
 /// Catalog target paired with projection-bound leaf dependencies for each provenance row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogTarget {
@@ -1391,11 +1464,9 @@ pub fn peer_link_rate(device_kind: &str) -> Option<f64> {
     })
 }
 
-/// Strict architecture lookup by generation name.
-///
-/// Explicitly rejects unknown future compute capabilities (returns `None` instead of guessing
-/// consumer Blackwell). Every known SM family (`7.5`, `8.0`, `8.6`, `8.7`, `8.9`, `9.0`, `10.0`,
-/// `10.3`, `11.0`, `12.0`, `12.1`) and TPU (`v5e`, `v6e`, `v5p`, `tpu7x`) is explicitly enumerated.
+/// Resolve physical parts with known measurements first. For an unprofiled
+/// device only the portable code features are known until the driver supplies
+/// resources and calibration, so no named SKU's rates or limits are borrowed.
 pub fn architecture_for(generation: &str) -> Option<Architecture> {
     if let Some(tpu) = arch_tpu(generation) {
         return Some(tpu);
@@ -1409,7 +1480,20 @@ pub fn architecture_for(generation: &str) -> Option<Architecture> {
         (10, 0) | (11, 0) => Some(arch_blackwell_base()),
         (10, 3) => Some(arch_blackwell_from_facts(require_pinned_facts("b300"))),
         (12, 0) | (12, 1) => Some(arch_blackwell_consumer()),
-        _ => None,
+        cc => {
+            let code = TargetSm::compatible_ptx(cc, (u32::MAX, u32::MAX))?;
+            Some(Architecture {
+                legality: IsaLegality {
+                    issuers: str_vec(&["mma.sync"]),
+                    tma: code.supports_tma(),
+                    dependent_launch: code.supports_tma(),
+                    ..IsaLegality::default()
+                },
+                multiprocessor: None,
+                rates: ArchitectureRates::default(),
+                control: None,
+            })
+        }
     }
 }
 
@@ -2318,6 +2402,14 @@ pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget,
         .iter()
         .find(|(gen_key, _)| gen_key == generation)
         .map(|(_, target)| target.clone())
+        .or_else(|| {
+            capability(generation)?;
+            architecture_for(generation)?;
+            Some(CatalogTarget {
+                spec: empty_spec(generation.to_owned(), generation.to_owned()),
+                provenance_deps: Vec::new(),
+            })
+        })
         .ok_or_else(|| FactsError::UnknownTarget(generation.to_string()))
 }
 
@@ -2328,6 +2420,10 @@ pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget,
 /// token-boundary prefix matching so `"NVIDIA A100"` never collides with `"NVIDIA A10"` and
 /// `"NVIDIA L40S"` never collides with `"NVIDIA L4"`.
 pub fn resolve_generation(identifier: &str) -> Option<String> {
+    if let Some((major, minor)) = capability(identifier) {
+        let generation = format!("sm{major}{minor}");
+        return architecture_for(&generation).map(|_| generation);
+    }
     let gens = generations();
     if let Some((gen_key, _)) = gens.iter().find(|(gen_key, _)| gen_key == identifier) {
         return Some(gen_key.clone());
@@ -2409,8 +2505,21 @@ mod tests {
 
     #[test]
     fn unknown_future_capability_never_guesses_consumer_blackwell() {
-        assert!(architecture_for("sm150").is_none());
-        assert!(architecture_for("sm91").is_none());
+        for (generation, floor) in [("sm150", (12, 1)), ("sm91", (9, 0))] {
+            let mut spec = target_by_generation(generation).unwrap();
+            assert!(spec.architecture().multiprocessor.is_none());
+            assert!(spec.architecture().rates.tensor_rates.is_empty());
+            spec.multiprocessors = NonZeroU32::new(79);
+            spec.shared_limit = Some(65_536);
+            let device = DeviceTarget::from_driver(spec, arch_hopper(), (9, 0)).unwrap();
+            assert_eq!(device.code.compute_capability(), Some(floor));
+            assert!(!device.code.is_arch_accelerated());
+            assert_eq!(device.spec.shared_limit, Some(65_536));
+            assert!(!device.architecture.wgmma());
+            assert_eq!(device.architecture.legality.tmem_columns, None);
+            let older = TargetSm::compatible_ptx(capability(generation).unwrap(), (8, 1)).unwrap();
+            assert_eq!(older.compute_capability(), Some((8, 9)));
+        }
         // A CUDA generation the catalog has no target for is still CUDA, of its capability.
         assert_eq!((capability("sm70"), capability("sm_91a")), (Some((7, 0)), Some((9, 1))));
         assert!(architecture_for("sm87").is_some());

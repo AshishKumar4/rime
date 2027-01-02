@@ -14,13 +14,14 @@ use rime_schedule::ir::{
     ScheduleOp, TensorView, TpuCapabilities,
 };
 use rime_schedule::tile_graph::{
+    ProbabilityInput, PullbackOutput, ScoreTransform,
     ElementwiseBinOp, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
     TiledProgramReport, TiledScheduleLowerer, ViewTileMap,
 };
 use rime_schedule::verify::VerifiedReport;
 
 use crate::attention_emit::{
-    TpuCoordCtx, TpuScoreInputs, TpuSoftmaxBwdGradViews, emit_tpu_flash_softmax_finalize,
+    TpuCoordCtx, TpuScoreInputs, TpuGradientViews, emit_tpu_flash_softmax_finalize,
     emit_tpu_flash_softmax_sink_bwd, emit_tpu_online_softmax, emit_tpu_softmax_bwd,
 };
 use crate::hook_emit::{HookOpScratch, emit_tpu_hook_op, plan_hook_scratches};
@@ -2192,9 +2193,15 @@ impl TpuEmitState {
                         }
                         return Ok(());
                     }
-                    if let Some(rime_schedule::tile_graph::SoftmaxBackward {
-                        dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
-                    }) = red_kind.softmax_backward() {
+                    if let ReduceKind::SoftmaxPullback {
+                        probability: ProbabilityInput::Recompute {
+                            gradient: dp_view, stats, save,
+                            scores: Some(ScoreTransform {
+                                mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
+                            }),
+                        }, output, ..
+                    } = red_kind {
+                        let lse_view = stats.value;
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
                         let dst_loc = ctx.view_ssa[dst].clone();
                         let dp_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, dp_view);
@@ -2203,7 +2210,7 @@ impl TpuEmitState {
                             mask_view, bias_view, score_cfg.q_seg_view, score_cfg.kv_seg_view, score_cfg.q_start_view,
                         ].map(resolve_opt_loc);
                         let vis_loc = vis_view.map(|id| {
-                            if matches!(red_kind, ReduceKind::SoftmaxBwdAccumD { .. }) {
+                            if output == PullbackOutput::Dot {
                                 ctx.view_ssa[&id].clone()
                             } else {
                                 resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id)
@@ -2218,43 +2225,42 @@ impl TpuEmitState {
                             scale_bits, kv_bounds_from, score_cfg,
                         };
                         let vis_arg = vis_view.zip(vis_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc));
-                        let d_loc_opt = match red_kind {
-                            ReduceKind::SoftmaxBwdGrad { d_view, p_view, d_out_view, .. } => Some((
+                        let d_loc_opt = match (output, save) {
+                            (PullbackOutput::Gradient { d_view, d_out_view, dbias_view }, Some(store)) => {
+                                let p_view = store.view;
+                                Some((
                                 d_view, resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, d_view),
                                 p_view, ctx.view_ssa[&p_view].clone(),
                                 d_out_view.map(|id| (id, ctx.view_ssa[&id].clone())),
                                 dbias_view.map(|id| (id, ctx.view_ssa[&id].clone())),
-                            )),
+                                ))
+                            }
                             _ => None,
                         };
                         let grad_arg = d_loc_opt.as_ref().map(|(dv_id, dloc, pv_id, ploc, dov_opt, dbv_opt)| {
-                            TpuSoftmaxBwdGradViews {
+                            TpuGradientViews {
                                 d: (ctx.view_by_id[dv_id], dloc),
                                 p: (ctx.view_by_id[pv_id], ploc),
                                 d_out: dov_opt.as_ref().map(|(id, loc)| (ctx.view_by_id[id], loc)),
                                 dbias: dbv_opt.as_ref().map(|(id, loc)| (ctx.view_by_id[id], loc)),
                             }
                         });
+                        let tail = stats.residual.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
                         emit_tpu_softmax_bwd(
                             &mut self.out, indent, &mut next_ssa, &coord_ctx, src_v, dst_v,
                             ctx.view_by_id[&dp_view], ctx.view_by_id[&lse_view], &score_inputs,
                             vis_arg, grad_arg, lse_log2, &src_loc, &dst_loc, &dp_loc, &lse_loc,
+                            stats.residual.zip(tail.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                         )?;
                         self.consumer_ring_slice.remove(dst);
-                        if let ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } = red_kind {
-                            self.consumer_ring_slice.remove(&vv);
-                        }
-                        if let ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, dbias_view, .. } = red_kind {
-                            self.consumer_ring_slice.remove(&p_view);
-                            if let Some(dov) = d_out_view { self.consumer_ring_slice.remove(&dov); }
-                            if let Some(dbv) = dbias_view { self.consumer_ring_slice.remove(&dbv); }
-                        }
+                        for id in red_kind.pullback_writes() { self.consumer_ring_slice.remove(&id); }
                         return Ok(());
                     }
                     if let ReduceKind::FlashSoftmaxFinalize {
-                        max_view, sum_view, lse_view, sinks_view, q_bounds_from, lse_log2,
+                        max_view, sum_view, stats, sinks_view, q_bounds_from, lse_log2,
                     } = red_kind
                     {
+                        let lse_view = stats.value;
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
                         let dst_loc = ctx.view_ssa[dst].clone();
                         let m_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, max_view);
@@ -2266,12 +2272,14 @@ impl TpuEmitState {
                             ctx.view_by_id[&max_view], ctx.view_by_id[&sum_view], ctx.view_by_id[&lse_view],
                             sinks_view.zip(sk_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             q_bounds_from, lse_log2, &src_loc, &dst_loc, &m_loc, &l_loc, &lse_loc,
+                            stats.residual.map(|id| (ctx.view_by_id[&id], &ctx.view_ssa[&id])),
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         self.consumer_ring_slice.remove(&lse_view);
+                        if let Some(id) = stats.residual { self.consumer_ring_slice.remove(&id); }
                         return Ok(());
                     }
-                    if let ReduceKind::FlashSoftmaxSinkBwd {
+                    if let ReduceKind::SinkPullback {
                         lse_view, vis_view, sinks_view, dsinks_view, q_bounds_from, lse_log2,
                     } = red_kind
                     {

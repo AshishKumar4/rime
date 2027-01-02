@@ -6,7 +6,7 @@ use crate::codegen::cute::{
     emit_wgmma_wait, smem_desc_template,
 };
 use crate::codegen::ir::MmaDType;
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::ProductPath;
 
 use super::super::chunk_bwd::{
     ChunkReadout, ChunkRecurrenceBwdSpec, emit_f32_swizzle_off, emit_pack_quad,
@@ -24,7 +24,7 @@ use super::{multiply_fragments, pack_instruction};
 /// stripe (`zero` scalar `dS`/`Q`/`K` SMEM loads and `zero` `C7511`).
 #[derive(Clone, Copy)]
 pub(in crate::codegen::recurrence) struct OffDiagTc {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     /// `[64, 64]` BF16 swizzled score/adjoint matrix (`%r_s16_addr` in Solve, spare in Readout).
     pub ds16_off: u32,
     /// `4 × [16, 64]` BF16 swizzled staging buffer for scaled `K`/`Q` sub-chunks.
@@ -39,7 +39,7 @@ pub(in crate::codegen::recurrence) struct OffDiagTc {
 impl OffDiagTc {
     pub(in crate::codegen::recurrence) const fn acc_regs(self) -> u32 {
         match self.family {
-            NvidiaIsaFamily::HopperWgmmaTma => 32,
+            ProductPath::Wgmma => 32,
             _ => 8,
         }
     }
@@ -436,7 +436,7 @@ fn emit_tc_offdiag(
     let docs = documents_within(spec);
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let is_solve = matches!(gradient, Gradient::Solve { .. });
-    let is_hopper = ho.family == NvidiaIsaFamily::HopperWgmmaTma;
+    let is_hopper = ho.family == ProductPath::Wgmma;
 
     // 1. Prepare `ds16` (Readout packs FP32 `dS` -> BF16 swizzled once) or scale `F1 *= 2^g` + zero `col_off` (Solve).
     if !is_solve {
@@ -791,7 +791,7 @@ pub(in crate::codegen::recurrence) fn pull(
             && stripe == CHUNK
             && offset + stripe <= width
             && !matches!(readout, ChunkReadout::Apart { .. })
-            && (ho.family != NvidiaIsaFamily::HopperWgmmaTma || core)
+            && (ho.family != ProductPath::Wgmma || core)
     });
     if let Some(ho) = use_tc_offdiag {
         emit_tc_offdiag(

@@ -32,7 +32,7 @@ use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxKernel, PtxRegDecl, PtxType, SwizzleMode,
     align_up, checked_align_up, emit_smem_desc_step, emit_tcgen05_local_row_map, hopper_setmaxnreg_budgets,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaRequest, ProductPath, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::{
     BufferDType, TileRows, TmaCopy, emit_tma_swizzle, emit_tma_tile_atoms_offset, tma_atom_bytes,
@@ -150,11 +150,11 @@ pub struct IndexerSelectedLayout {
 }
 
 impl IndexerBackend {
-    const fn isa_family(self) -> NvidiaIsaFamily {
+    const fn isa_family(self) -> ProductPath {
         match self {
-            Self::MmaSync => NvidiaIsaFamily::AmpereAdaMmaSync,
-            Self::HopperWgmma => NvidiaIsaFamily::HopperWgmmaTma,
-            Self::BlackwellTcgen05 => NvidiaIsaFamily::BlackwellTcgen05Tmem,
+            Self::MmaSync => ProductPath::MmaSync(false),
+            Self::HopperWgmma => ProductPath::Wgmma,
+            Self::BlackwellTcgen05 => ProductPath::Tcgen05,
         }
     }
 
@@ -427,8 +427,8 @@ impl IndexerScoresSpec {
         let (d_pad_16, pack_heads, h_step, head_iters) = self.validate_dimensions()?;
         match sel.backend {
             IndexerBackend::MmaSync => {}
-            IndexerBackend::HopperWgmma if facts.family == NvidiaIsaFamily::HopperWgmmaTma => {}
-            IndexerBackend::BlackwellTcgen05 if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem => {}
+            IndexerBackend::HopperWgmma if facts.family == ProductPath::Wgmma => {}
+            IndexerBackend::BlackwellTcgen05 if facts.family == ProductPath::Tcgen05 => {}
             _ => return Err(AttentionPlanError::TileUnsupportedOnFamily),
         }
         let d_pad = if sel.k_resident {
@@ -482,8 +482,8 @@ impl IndexerScoresSpec {
             }
         }
         let native_backend = match facts.family {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem if !pack_heads => Some(IndexerBackend::BlackwellTcgen05),
-            NvidiaIsaFamily::HopperWgmmaTma if !pack_heads => Some(IndexerBackend::HopperWgmma),
+            ProductPath::Tcgen05 if !pack_heads => Some(IndexerBackend::BlackwellTcgen05),
+            ProductPath::Wgmma if !pack_heads => Some(IndexerBackend::HopperWgmma),
             _ => None,
         };
         if let Some(nb) = native_backend {
@@ -566,8 +566,8 @@ fn indexer_layout_seconds(
     //   warp-level `mma.sync` reaches ~0.25x of Blackwell `tcgen05` peak and ~0.5x of Hopper `wgmma` peak.
     let mma_scale = match (lay.backend, facts.family) {
         (IndexerBackend::BlackwellTcgen05, _) if lay.block_m < 128 => 2.0,
-        (IndexerBackend::MmaSync, NvidiaIsaFamily::BlackwellTcgen05Tmem) => 4.0,
-        (IndexerBackend::MmaSync, NvidiaIsaFamily::HopperWgmmaTma) => 2.0,
+        (IndexerBackend::MmaSync, ProductPath::Tcgen05) => 4.0,
+        (IndexerBackend::MmaSync, ProductPath::Wgmma) => 2.0,
         _ => 1.0,
     };
     let mma_flops = 2.0 * mma_scale * p * h_iters * bm * bk * dp;
@@ -2919,9 +2919,9 @@ mod tests {
         let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         for (sm, facts, want_fam, want_min_ctas) in [
-            (TargetSm::Sm90a, sm90, NvidiaIsaFamily::HopperWgmmaTma, 1u32),
-            (TargetSm::Sm100a, sm100, NvidiaIsaFamily::BlackwellTcgen05Tmem, 2u32),
-            (TargetSm::Sm103a, sm103, NvidiaIsaFamily::BlackwellTcgen05Tmem, 2u32),
+            (TargetSm::Sm90a, sm90, ProductPath::Wgmma, 1u32),
+            (TargetSm::Sm100a, sm100, ProductPath::Tcgen05, 2u32),
+            (TargetSm::Sm103a, sm103, ProductPath::Tcgen05, 2u32),
         ] {
             let qsa_long = IndexerScoresSpec::new(sm, MmaDType::Bf16, (1, 32_768, 8, 128), (8_192, 8_192), None, (None, None, false));
             let lay = qsa_long.layout(facts).unwrap();

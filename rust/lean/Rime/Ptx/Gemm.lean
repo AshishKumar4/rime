@@ -1585,7 +1585,7 @@ private theorem check_gemm_block_quant_align_spec
 
 @[step]
 private theorem check_gemm_scale_mode_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (family : codegen.legalize.NvidiaIsaFamily) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (family : codegen.legalize.ProductPath) :
     codegen.gemm.plan.check_gemm_scale_mode req family ⦃ r =>
       match r with
       | .Err _ => True
@@ -2027,10 +2027,10 @@ theorem validate_gemm_epilogue_and_scales_sound
 Blackwell Consumer (`sm_120a`) block-scaled FP4. -/
 @[step]
 theorem derive_gemm_swizzle_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (tile_k : Std.U32) :
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (tile_k : Std.U32) :
     codegen.gemm.plan.derive_gemm_swizzle family dtype tile_k ⦃ sw =>
-      (family = .AmpereAdaMmaSync → sw = .None) ∧
-      (family = .BlackwellConsumerMmaTma → (dtype = .NvFp4 ∨ dtype = .MxFp4) → sw = .None) ⦄ := by
+      (family = (.MmaSync false) → sw = .None) ∧
+      (family = (.MmaSync true) → (dtype = .NvFp4 ∨ dtype = .MxFp4) → sw = .None) ⦄ := by
   unfold codegen.gemm.plan.derive_gemm_swizzle
   have hpick : ∀ (v : U32),
       (if v ≥ 128#u32 then do
@@ -2088,16 +2088,16 @@ theorem derive_gemm_swizzle_spec
       · simp only [↓reduceIte, WP.spec_ok]
     · simp only [h, ↓reduceIte]; exact h64
   cases family with
-  | AmpereAdaMmaSync =>
+  | warp =>
     simp only [bind_ok, ↓reduceIte, WP.spec_ok]; exact ⟨by simp, by simp⟩
-  | HopperWgmmaTma | BlackwellTcgen05Tmem =>
+  | group | tensor =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     step as ⟨o⟩
     cases o with
     | none => simp only [WP.spec_ok]; exact ⟨by simp, by simp⟩
     | some v =>
       apply WP.spec_mono (hpick v); intro _ _; exact ⟨by simp, by simp⟩
-  | BlackwellConsumerMmaTma =>
+  | bulk =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     step as ⟨o, _⟩
     cases o with
@@ -2206,12 +2206,12 @@ and `B32` for `M=64` Blackwell DC tiles (forbidding `B128` on BF16 `M=64, N=192`
 BF16 `M=64, N=48`). -/
 @[step]
 theorem derive_gemm_swizzle_for_tile_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (local_m tile_n tile_k : Std.U32) :
     codegen.gemm.plan.derive_gemm_swizzle_for_tile family dtype local_m tile_n tile_k ⦃ sw =>
-      (family = .AmpereAdaMmaSync → sw = .None) ∧
-      (family = .BlackwellConsumerMmaTma → (dtype = .NvFp4 ∨ dtype = .MxFp4) → sw = .None) ∧
-      (family = .BlackwellTcgen05Tmem → local_m.val = 64 →
+      (family = (.MmaSync false) → sw = .None) ∧
+      (family = (.MmaSync true) → (dtype = .NvFp4 ∨ dtype = .MxFp4) → sw = .None) ∧
+      (family = .Tcgen05 → local_m.val = 64 →
         (sw = .B128 →
           gemmTileBytesNat dtype (tile_k.val / 2) ≥ 128 ∧
           gemmTileBytesNat dtype (tile_k.val / 2) % 128 = 0 ∧
@@ -2230,16 +2230,16 @@ theorem derive_gemm_swizzle_for_tile_spec
   unfold codegen.gemm.plan.derive_gemm_swizzle_for_tile
   step as ⟨base, hbase_amp, hbase_sm120⟩
   cases family with
-  | AmpereAdaMmaSync =>
+  | warp =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     exact ⟨fun _ => hbase_amp rfl, by simp, by simp⟩
-  | HopperWgmmaTma =>
+  | group =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     exact ⟨by simp, by simp, by simp⟩
-  | BlackwellConsumerMmaTma =>
+  | bulk =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     exact ⟨by simp, fun _ => hbase_sm120 rfl, by simp⟩
-  | BlackwellTcgen05Tmem =>
+  | tensor =>
     simp only [bind_ok, ↓reduceIte]
     by_cases hm64 : local_m = 64#u32
     · simp only [hm64, ↓reduceIte]
@@ -2301,18 +2301,18 @@ theorem derive_gemm_swizzle_for_tile_spec
 `tcgen05` TMA descriptors never pair `SwizzleMode.None` with `k_row_bytes > 16`. -/
 @[step]
 theorem gemm_tma_swizzle_legal_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (tile_k : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.gemm_tma_swizzle_legal family dtype tile_k swizzle ⦃ b =>
       b = true →
-        (family = .HopperWgmmaTma ∨ family = .BlackwellTcgen05Tmem) →
+        (family = .Wgmma ∨ family = .Tcgen05) →
         swizzle ≠ .None ∨ gemmTileBytesNat dtype tile_k.val ≤ 16 ⦄ := by
   unfold codegen.gemm.plan.gemm_tma_swizzle_legal
   cases family with
-  | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+  | warp | bulk =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     intro _ h; rcases h with h | h <;> cases h
-  | HopperWgmmaTma | BlackwellTcgen05Tmem =>
+  | group | tensor =>
     simp only [bind_ok, ↓reduceIte]
     cases swizzle with
     | B32 | B64 | B128 =>
@@ -2333,7 +2333,7 @@ theorem gemm_tma_swizzle_legal_spec
 
 @[step]
 private theorem derive_gemm_tile_k_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (family : codegen.legalize.NvidiaIsaFamily) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (family : codegen.legalize.ProductPath) :
     codegen.gemm.plan.derive_gemm_tile_k req family ⦃ r =>
       match r with
       | .Err _ => True
@@ -2384,8 +2384,8 @@ private theorem derive_gemm_tile_k_spec
        else if has_step_scales = true then ok (md, gsm, family, 128#u32)
        else if is_fp4 = true then do
          let b1 ← match family with
-           | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-           | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+           | (.MmaSync false) => ok false | .Wgmma => ok false
+           | .Tcgen05 => ok true | (.MmaSync true) => ok false
          let (nif, i) ←
            if b1 = true then do
              let b2 ← match gkk with
@@ -2396,20 +2396,20 @@ private theorem derive_gemm_tile_k_spec
                if red_k ≥ 256#u32 then ok (family, 256#u32)
                else do
                  let b3 ← match family with
-                   | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-                   | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+                   | (.MmaSync false) => ok false | .Wgmma => ok false
+                   | .Tcgen05 => ok true | (.MmaSync true) => ok false
                  let i1 ← if b3 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
                  ok (family, i1)
              else do
                let b3 ← match family with
-                 | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-                 | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+                 | (.MmaSync false) => ok false | .Wgmma => ok false
+                 | .Tcgen05 => ok true | (.MmaSync true) => ok false
                let i1 ← if b3 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
                ok (family, i1)
            else do
              let b2 ← match family with
-               | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-               | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+               | (.MmaSync false) => ok false | .Wgmma => ok false
+               | .Tcgen05 => ok true | (.MmaSync true) => ok false
              let i1 ← if b2 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
              ok (family, i1)
          ok (md, gsm, nif, i)
@@ -2438,8 +2438,8 @@ private theorem derive_gemm_tile_k_spec
          let (md2, nif, i) ←
            if b1 = true then do
              let b2 ← match family with
-               | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-               | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+               | (.MmaSync false) => ok false | .Wgmma => ok true
+               | .Tcgen05 => ok true | (.MmaSync true) => ok false
              if b2 = true then do
                let b3 ← match md with
                  | .Bf16 => ok true | .F16 => ok true | .Tf32 => ok false
@@ -2456,8 +2456,8 @@ private theorem derive_gemm_tile_k_spec
                      | .LinearCe => ok false | .LinearCeMerge => ok false
                    if b4 = true then do
                      let b5 ← match family with
-                       | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-                       | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+                       | (.MmaSync false) => ok false | .Wgmma => ok true
+                       | .Tcgen05 => ok true | (.MmaSync true) => ok false
                      let i2 ← if b5 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
                      ok (family, i2)
                    else do
@@ -2472,8 +2472,8 @@ private theorem derive_gemm_tile_k_spec
                let (nif1, i1) ←
                  if b3 = true then do
                    let b4 ← match family with
-                     | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-                     | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+                     | (.MmaSync false) => ok false | .Wgmma => ok true
+                     | .Tcgen05 => ok true | (.MmaSync true) => ok false
                    let i2 ← if b4 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
                    ok (family, i2)
                  else do
@@ -2488,8 +2488,8 @@ private theorem derive_gemm_tile_k_spec
              let (nif1, i1) ←
                if b2 = true then do
                  let b3 ← match family with
-                   | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-                   | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+                   | (.MmaSync false) => ok false | .Wgmma => ok true
+                   | .Tcgen05 => ok true | (.MmaSync true) => ok false
                  let i2 ← if b3 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
                  ok (family, i2)
                else do
@@ -2500,10 +2500,10 @@ private theorem derive_gemm_tile_k_spec
     by_cases hreq : req.requested_tile_k > 0#u32
     · simp only [hreq, ↓reduceIte, WP.spec_ok]
     · simp only [hreq, ↓reduceIte]
-      have hwrap4 : ∀ (x : Result (codegen.ir.MmaDType × codegen.legalize.NvidiaIsaFamily × U32)),
+      have hwrap4 : ∀ (x : Result (codegen.ir.MmaDType × codegen.legalize.ProductPath × U32)),
           x ⦃ _ => True ⦄ → (do let (md2, nif, i) ← x; ok (md2, gsm, nif, i)) ⦃ _ => True ⦄ := by
         intro x hx; exact WP.spec_bind hx (fun ⟨a, b, c⟩ _ => show ok (a, gsm, b, c) ⦃ _ => True ⦄ by simp only [WP.spec_ok])
-      have hwrap : ∀ (x : Result (codegen.legalize.NvidiaIsaFamily × U32)),
+      have hwrap : ∀ (x : Result (codegen.legalize.ProductPath × U32)),
           x ⦃ _ => True ⦄ → (do let (nif, i) ← x; ok (md, nif, i)) ⦃ _ => True ⦄ := by
         intro x hx; exact WP.spec_bind hx (fun ⟨a, b⟩ _ => show ok (md, a, b) ⦃ _ => True ⦄ by simp only [WP.spec_ok])
       have hpair : ∀ (x : Result U32),
@@ -2526,11 +2526,11 @@ private theorem derive_gemm_tile_k_spec
               simp only [bind_ok, ↓reduceIte]
               apply hwrap4
               cases family with
-              | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+              | warp | bulk =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair
                 by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
-              | HopperWgmmaTma | BlackwellTcgen05Tmem =>
+              | group | tensor =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
@@ -2548,10 +2548,10 @@ private theorem derive_gemm_tile_k_spec
               simp only [bind_ok, ↓reduceIte]
               apply hwrap4
               cases family with
-              | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+              | warp | bulk =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 exact (WP.spec_ok _).mpr trivial
-              | HopperWgmmaTma | BlackwellTcgen05Tmem =>
+              | group | tensor =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
@@ -2577,14 +2577,14 @@ private theorem derive_gemm_tile_k_spec
               cases gsm <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
             · simp only [h128, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]
-          have hfp4_wrap : ∀ (x : Result (codegen.legalize.NvidiaIsaFamily × U32)),
+          have hfp4_wrap : ∀ (x : Result (codegen.legalize.ProductPath × U32)),
               x ⦃ _ => True ⦄ → (do let (nif, i) ← x; ok (md, gsm, nif, i)) ⦃ _ => True ⦄ := by
             intro x hx; exact WP.spec_bind hx (fun ⟨a, b⟩ _ => show ok (md, gsm, a, b) ⦃ _ => True ⦄ by simp only [WP.spec_ok])
           cases family with
-          | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+          | warp | group | bulk =>
             simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
             exact (WP.spec_ok _).mpr trivial
-          | BlackwellTcgen05Tmem =>
+          | tensor =>
             simp only [bind_ok, ↓reduceIte]
             apply hfp4_wrap
             cases gkk with
@@ -2609,20 +2609,20 @@ private theorem derive_gemm_tile_k_spec
     have hku :
         (do
           let k_unit ← match family1 with
-            | .AmpereAdaMmaSync => codegen.ir.MmaDType.mma_sync_k md1
-            | .HopperWgmmaTma => codegen.ir.MmaDType.wgmma_k md1
-            | .BlackwellTcgen05Tmem => codegen.ir.MmaDType.tcgen05_k md1
-            | .BlackwellConsumerMmaTma => codegen.ir.MmaDType.mma_sync_k md1
+            | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+            | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
+            | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
+            | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
           let bm ← core.num.U32.is_multiple_of tile_k k_unit
           if bm = true then ok (core.result.Result.Ok tile_k)
           else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)) ⦃ r =>
           match r with | .Err _ => True | .Ok tk => tk.val ≥ 1 ⦄ := by
       have hk1 :
           (match family1 with
-           | .AmpereAdaMmaSync => codegen.ir.MmaDType.mma_sync_k md1
-           | .HopperWgmmaTma => codegen.ir.MmaDType.wgmma_k md1
-           | .BlackwellTcgen05Tmem => codegen.ir.MmaDType.tcgen05_k md1
-           | .BlackwellConsumerMmaTma => codegen.ir.MmaDType.mma_sync_k md1) ⦃ ku => ku.val ≥ 8 ⦄ := by
+           | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+           | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
+           | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
+           | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1) ⦃ ku => ku.val ≥ 8 ⦄ := by
         cases family1 <;> cases md1 <;>
           simp [codegen.ir.MmaDType.mma_sync_k, codegen.ir.MmaDType.wgmma_k, codegen.ir.MmaDType.tcgen05_k]
       apply WP.spec_bind hk1
@@ -2635,14 +2635,14 @@ private theorem derive_gemm_tile_k_spec
     have htail :
         (do
           let b0 ← match family1 with
-            | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-            | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+            | (.MmaSync false) => ok false | .Wgmma => ok false
+            | .Tcgen05 => ok true | (.MmaSync true) => ok false
           if b0 = true then do
             let k_unit ← match family1 with
-              | .AmpereAdaMmaSync => codegen.ir.MmaDType.mma_sync_k md1
-              | .HopperWgmmaTma => codegen.ir.MmaDType.wgmma_k md1
-              | .BlackwellTcgen05Tmem => codegen.ir.MmaDType.tcgen05_k md1
-              | .BlackwellConsumerMmaTma => codegen.ir.MmaDType.mma_sync_k md1
+              | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+              | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
+              | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
+              | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
             let b1 ← core.num.U32.is_multiple_of tile_k k_unit
             if b1 = true then ok (core.result.Result.Ok tile_k)
             else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -2656,10 +2656,10 @@ private theorem derive_gemm_tile_k_spec
                 ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
                 let k_unit ← match family1 with
-                  | .AmpereAdaMmaSync => codegen.ir.MmaDType.mma_sync_k md1
-                  | .HopperWgmmaTma => codegen.ir.MmaDType.wgmma_k md1
-                  | .BlackwellTcgen05Tmem => codegen.ir.MmaDType.tcgen05_k md1
-                  | .BlackwellConsumerMmaTma => codegen.ir.MmaDType.mma_sync_k md1
+                  | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+                  | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
+                  | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
+                  | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
                 let b2 ← core.num.U32.is_multiple_of tile_k k_unit
                 if b2 = true then ok (core.result.Result.Ok tile_k)
                 else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -2673,27 +2673,27 @@ private theorem derive_gemm_tile_k_spec
                   ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else do
                   let k_unit ← match family1 with
-                    | .AmpereAdaMmaSync => codegen.ir.MmaDType.mma_sync_k md1
-                    | .HopperWgmmaTma => codegen.ir.MmaDType.wgmma_k md1
-                    | .BlackwellTcgen05Tmem => codegen.ir.MmaDType.tcgen05_k md1
-                    | .BlackwellConsumerMmaTma => codegen.ir.MmaDType.mma_sync_k md1
+                    | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+                    | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
+                    | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
+                    | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
                   let b3 ← core.num.U32.is_multiple_of tile_k k_unit
                   if b3 = true then ok (core.result.Result.Ok tile_k)
                   else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
                 let k_unit ← match family1 with
-                  | .AmpereAdaMmaSync => codegen.ir.MmaDType.mma_sync_k md1
-                  | .HopperWgmmaTma => codegen.ir.MmaDType.wgmma_k md1
-                  | .BlackwellTcgen05Tmem => codegen.ir.MmaDType.tcgen05_k md1
-                  | .BlackwellConsumerMmaTma => codegen.ir.MmaDType.mma_sync_k md1
+                  | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+                  | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
+                  | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
+                  | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
                 let b3 ← core.num.U32.is_multiple_of tile_k k_unit
                 if b3 = true then ok (core.result.Result.Ok tile_k)
                 else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)) ⦃ r =>
           match r with | .Err _ => True | .Ok tk => tk.val ≥ 1 ⦄ := by
       have hb0 :
           (match family1 with
-           | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-           | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
+           | (.MmaSync false) => ok false | .Wgmma => ok false
+           | .Tcgen05 => ok true | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
         cases family1 <;> simp only [WP.spec_ok]
       apply WP.spec_bind hb0
       intro b0 _
@@ -3699,14 +3699,14 @@ private theorem blackwell_select_raw_tile_spec
       exact ⟨Or.inr rfl, fun h => absurd (by rw [← hgkk]; exact hd) h, fun _ _ => hmp2⟩
 
 /-- Number of N-tiles sharing A via Blackwell 4-CTA `2x2` multicast (`2` for 4-CTA paired Blackwell, else `1`). -/
-def blackwellAMcastPeersNat (f : codegen.legalize.NvidiaIsaFamily) (cta_group_2 : Bool) (cluster_ctas : ℕ) : ℕ :=
+def blackwellAMcastPeersNat (f : codegen.legalize.ProductPath) (cta_group_2 : Bool) (cluster_ctas : ℕ) : ℕ :=
   match f with
-  | .BlackwellTcgen05Tmem => if cta_group_2 = true ∧ cluster_ctas = 4 then 2 else 1
+  | .Tcgen05 => if cta_group_2 = true ∧ cluster_ctas = 4 then 2 else 1
   | _ => 1
 
 @[step]
 private theorem blackwell_a_mcast_peers_of_spec
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (cta_group cluster_ctas : Std.U32) :
+    (exec_family : codegen.legalize.ProductPath) (cta_group cluster_ctas : Std.U32) :
     codegen.gemm.plan.blackwell_a_mcast_peers_of exec_family cta_group cluster_ctas ⦃ p =>
       p.val = blackwellAMcastPeersNat exec_family (decide (cta_group = 2#u32)) cluster_ctas.val ∧
       1 ≤ p.val ∧ p.val ≤ 2 ⦄ := by
@@ -3725,9 +3725,9 @@ private theorem blackwell_a_mcast_peers_of_spec
 
 @[step]
 private theorem blackwell_is_layout_b_spec
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m cta_group : Std.U32) :
+    (exec_family : codegen.legalize.ProductPath) (tile_m cta_group : Std.U32) :
     codegen.gemm.plan.blackwell_is_layout_b exec_family tile_m cta_group ⦃ b =>
-      b = true ↔ exec_family = .BlackwellTcgen05Tmem ∧ cta_group.val = 2 ∧ tile_m.val = 128 ⦄ := by
+      b = true ↔ exec_family = .Tcgen05 ∧ cta_group.val = 2 ∧ tile_m.val = 128 ⦄ := by
   unfold codegen.gemm.plan.blackwell_is_layout_b
   cases exec_family
   · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -3755,7 +3755,7 @@ private theorem blackwell_plain_dense_tma_base_spec
       b = true →
         req.kind = .Dense ∧
         req.scale_mode = .None ∧
-        facts.family = .BlackwellTcgen05Tmem ∧
+        facts.family = .Tcgen05 ∧
         facts.supports_tma = true ⦄ := by
   unfold codegen.gemm.plan.blackwell_plain_dense_tma_base
   cases req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -4389,7 +4389,7 @@ private theorem mma_sync_warp_grid_spec (tile_m tile_n warpgroups : Std.U32) :
 @[step]
 private theorem mma_sync_warpgroups_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (tm tn : Std.U32) :
+    (exec_family : codegen.legalize.ProductPath) (tm tn : Std.U32) :
     codegen.gemm.plan.mma_sync_warpgroups req exec_family tm tn ⦃ wg =>
       wg.val = 1 ∨ wg.val = 2 ⦄ := by
   unfold codegen.gemm.plan.mma_sync_warpgroups
@@ -4399,8 +4399,8 @@ private theorem mma_sync_warpgroups_spec
   · simp only [↓reduceIte]
     have hb1 :
         (match exec_family with
-         | .AmpereAdaMmaSync => ok true | .HopperWgmmaTma => ok false
-         | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
+         | (.MmaSync false) => ok true | .Wgmma => ok false
+         | .Tcgen05 => ok false | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
       cases exec_family <;> simp only [WP.spec_ok]
     apply WP.spec_bind hb1; intro b1 _
     cases b1
@@ -4473,7 +4473,7 @@ private theorem mma_sync_warpgroups_spec
 @[step]
 private theorem derive_mma_sync_tile_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_mma_sync_tile req exec_family facts ⦃ r =>
       match r with
@@ -4516,8 +4516,8 @@ private theorem derive_mma_sync_tile_spec
   have hdwg :
       (if b1_dense = true then do
          let b2 ← match exec_family with
-           | .AmpereAdaMmaSync => ok true | .HopperWgmmaTma => ok false
-           | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok false
+           | (.MmaSync false) => ok true | .Wgmma => ok false
+           | .Tcgen05 => ok false | (.MmaSync true) => ok false
          let b3 ← if b2 = true then if has_step_scales = true then ok false else ok (¬ is_fp4) else ok false
          ok (exec_family, b3)
        else ok (exec_family, false)) ⦃ _ => True ⦄ := by
@@ -4533,8 +4533,8 @@ private theorem derive_mma_sync_tile_spec
        else if dense_ampere_wg2 = true then do let ma1 ← 128#u64 * 256#u64; ok (exec_family1, ma1)
        else do
          let b2 ← match exec_family1 with
-           | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-           | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok true
+           | (.MmaSync false) => ok false | .Wgmma => ok false
+           | .Tcgen05 => ok false | (.MmaSync true) => ok true
          let i ← if b2 = true then 192#u64 * 128#u64 else 128#u64 * 128#u64
          ok (exec_family1, i)) ⦃ _ => True ⦄ := by
     cases has_step_scales
@@ -4555,8 +4555,8 @@ private theorem derive_mma_sync_tile_spec
           else if wg ≥ 2#u32 then 128#u64 * 256#u64
           else do
             let b4 ← match exec_family2 with
-              | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-              | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok true
+              | (.MmaSync false) => ok false | .Wgmma => ok false
+              | .Tcgen05 => ok false | (.MmaSync true) => ok true
             if b4 = true then 192#u64 * 128#u64 else 128#u64 * 128#u64
         let i2 ← core.num.U64.saturating_mul (UScalar.cast .U64 tm) (UScalar.cast .U64 tn)
         if i2 > wg_area then ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -4574,8 +4574,8 @@ private theorem derive_mma_sync_tile_spec
          else if wg ≥ 2#u32 then 128#u64 * 256#u64
          else do
            let b4 ← match exec_family2 with
-             | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-             | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok true
+             | (.MmaSync false) => ok false | .Wgmma => ok false
+             | .Tcgen05 => ok false | (.MmaSync true) => ok true
            if b4 = true then 192#u64 * 128#u64 else 128#u64 * 128#u64) ⦃ _ => True ⦄ := by
       cases has_step_scales
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -4727,7 +4727,7 @@ private theorem derive_mma_sync_tile_spec
 @[step]
 private theorem derive_gemm_family_tile_cluster_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (requested_cluster : Std.U32) :
     codegen.gemm.plan.derive_gemm_family_tile_cluster req exec_family facts requested_cluster ⦃ r =>
@@ -4736,12 +4736,12 @@ private theorem derive_gemm_family_tile_cluster_spec
       | .Ok res =>
         let (tm, tn, cg, cl, wg, _) := res
         tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-        (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
+        (exec_family = .Tcgen05 → tn.val ≤ 512) ∧
         (cg.val = 1 ∨ cg.val = 2) ∧
         1 ≤ cl.val ∧ cl.val ≤ 4 ∧
         (wg.val = 1 ∨ wg.val = 2) ∧
         (¬ KindAllows2Cta req.kind → cg.val = 1) ∧
-        (exec_family = .HopperWgmmaTma → cg.val = 1 ∧
+        (exec_family = .Wgmma → cg.val = 1 ∧
           (cl.val = 2 → req.kind = .Dense ∧ tm.val = 256 ∧ req.persistent = true ∧ req.uses_clc = false)) ⦄ := by
   unfold codegen.gemm.plan.derive_gemm_family_tile_cluster
   have hgk :
@@ -4760,11 +4760,11 @@ private theorem derive_gemm_family_tile_cluster_spec
   dsimp only at hgkk
   have hdispatch :
       (match exec_family with
-       | .AmpereAdaMmaSync =>
+       | (.MmaSync false) =>
          if requested_cluster > 1#u32 then
            ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } .AmpereAdaMmaSync facts
-       | .HopperWgmmaTma => do
+         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } (.MmaSync false) facts
+       | .Wgmma => do
          let r ← codegen.gemm.plan.derive_hopper_tile { req with kind := gkk } facts
          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
          match cf with
@@ -4779,28 +4779,28 @@ private theorem derive_gemm_family_tile_cluster_spec
            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
              (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32 × Bool)
              (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
-       | .BlackwellTcgen05Tmem => codegen.gemm.plan.derive_blackwell_dc_tile_cluster { req with kind := gkk } facts requested_cluster
-       | .BlackwellConsumerMmaTma =>
+       | .Tcgen05 => codegen.gemm.plan.derive_blackwell_dc_tile_cluster { req with kind := gkk } facts requested_cluster
+       | (.MmaSync true) =>
          if requested_cluster > 1#u32 then
            ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } .BlackwellConsumerMmaTma facts) ⦃ r =>
+         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } (.MmaSync true) facts) ⦃ r =>
         match r with
         | .Err _ => True
         | .Ok res =>
           let (tm, tn, cg, cl, wg, _) := res
           tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-          (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
+          (exec_family = .Tcgen05 → tn.val ≤ 512) ∧
           (cg.val = 1 ∨ cg.val = 2) ∧
           1 ≤ cl.val ∧ cl.val ≤ 4 ∧
           (wg.val = 1 ∨ wg.val = 2) ∧
           (¬ KindAllows2Cta req.kind → cg.val = 1) ∧
-          (exec_family = .HopperWgmmaTma → cg.val = 1 ∧
+          (exec_family = .Wgmma → cg.val = 1 ∧
             (cl.val = 2 → req.kind = .Dense ∧ tm.val = 256 ∧ req.persistent = true ∧ req.uses_clc = false)) ⦄ := by
     cases exec_family
     · by_cases hrc : requested_cluster > 1#u32
       · simp only [hrc, ↓reduceIte, WP.spec_ok]
       · simp only [hrc, ↓reduceIte]
-        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } .AmpereAdaMmaSync facts) ?_
+        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } (.MmaSync false) facts) ?_
         intro r hr; cases r with | Err _ => trivial | Ok res =>
           rcases res with ⟨tm, tn, cg, cl, wg, pp⟩
           dsimp at hr ⊢
@@ -4821,12 +4821,12 @@ private theorem derive_gemm_family_tile_cluster_spec
         else ok (core.result.Result.Ok (tm, tn, cg, cl, wg, pp))) ⦃ _ ⦄
         have hok :
             tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-            (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
+            (codegen.legalize.ProductPath.Wgmma = .Tcgen05 → tn.val ≤ 512) ∧
             (cg.val = 1 ∨ cg.val = 2) ∧
             1 ≤ cl.val ∧ cl.val ≤ 4 ∧
             (wg.val = 1 ∨ wg.val = 2) ∧
             (¬ KindAllows2Cta req.kind → cg.val = 1) ∧
-            (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma = .HopperWgmmaTma → cg.val = 1 ∧
+            (codegen.legalize.ProductPath.Wgmma = .Wgmma → cg.val = 1 ∧
               (cl.val = 2 → req.kind = .Dense ∧ tm.val = 256 ∧ req.persistent = true ∧ req.uses_clc = false)) :=
           ⟨hr.1, hr.2.1, (fun h => by cases h), Or.inl hr.2.2.1, hr.2.2.2.1, by omega, hr.2.2.2.2.2.1,
             fun h => hr.2.2.2.2.2.2.1 (by rw [hgkk]; exact h),
@@ -4848,7 +4848,7 @@ private theorem derive_gemm_family_tile_cluster_spec
     · by_cases hrc : requested_cluster > 1#u32
       · simp only [hrc, ↓reduceIte, WP.spec_ok]
       · simp only [hrc, ↓reduceIte]
-        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } .BlackwellConsumerMmaTma facts) ?_
+        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } (.MmaSync true) facts) ?_
         intro r hr; cases r with | Err _ => trivial | Ok res =>
           rcases res with ⟨tm, tn, cg, cl, wg, pp⟩
           dsimp at hr ⊢
@@ -4863,7 +4863,7 @@ private theorem derive_gemm_family_tile_cluster_spec
       by_cases hrc : requested_cluster > 1#u32
       · simp only [hrc, ↓reduceIte, WP.spec_ok]
       · simp only [hrc, ↓reduceIte]
-        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } .AmpereAdaMmaSync facts) ?_
+        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } (.MmaSync false) facts) ?_
         intro r hr; cases r with | Err _ => trivial | Ok res =>
           rcases res with ⟨tm, tn, cg, cl, wg, pp⟩
           dsimp at hr ⊢
@@ -4875,7 +4875,7 @@ private theorem derive_gemm_family_tile_cluster_spec
       by_cases hrc : requested_cluster > 1#u32
       · simp only [hrc, ↓reduceIte, WP.spec_ok]
       · simp only [hrc, ↓reduceIte]
-        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } .BlackwellConsumerMmaTma facts) ?_
+        refine WP.spec_mono (derive_mma_sync_tile_spec { req with kind := gkk } (.MmaSync true) facts) ?_
         intro r hr; cases r with | Err _ => trivial | Ok res =>
           rcases res with ⟨tm, tn, cg, cl, wg, pp⟩
           dsimp at hr ⊢
@@ -4885,7 +4885,7 @@ private theorem derive_gemm_family_tile_cluster_spec
 @[step]
 private theorem derive_gemm_family_tile_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_gemm_family_tile req exec_family facts ⦃ r =>
       match r with
@@ -4893,12 +4893,12 @@ private theorem derive_gemm_family_tile_spec
       | .Ok res =>
         let (tm, tn, cg, cl, wg, _) := res
         tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-        (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
+        (exec_family = .Tcgen05 → tn.val ≤ 512) ∧
         (cg.val = 1 ∨ cg.val = 2) ∧
         1 ≤ cl.val ∧ cl.val ≤ 4 ∧
         (wg.val = 1 ∨ wg.val = 2) ∧
         (¬ KindAllows2Cta req.kind → cg.val = 1) ∧
-        (exec_family = .HopperWgmmaTma → cg.val = 1 ∧
+        (exec_family = .Wgmma → cg.val = 1 ∧
           (cl.val = 2 → req.kind = .Dense ∧ tm.val = 256 ∧ req.persistent = true ∧ req.uses_clc = false)) ⦄ := by
   unfold codegen.gemm.plan.derive_gemm_family_tile
   exact derive_gemm_family_tile_cluster_spec req exec_family facts 0#u32
@@ -4952,7 +4952,7 @@ private theorem is_weight_only_spec (s : codegen.gemm.plan.GemmScaleMode) :
 
 @[step]
 private theorem check_gemm_block_quant_tile_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (family : codegen.legalize.NvidiaIsaFamily)
+    (req : codegen.gemm.plan.GemmPlanRequest) (family : codegen.legalize.ProductPath)
     (tile_m tile_n cta_group warpgroups : Std.U32) (hcg : cta_group.val > 0) :
     codegen.gemm.plan.check_gemm_block_quant_tile req family tile_m tile_n cta_group warpgroups ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.check_gemm_block_quant_tile
@@ -4978,17 +4978,17 @@ private theorem check_gemm_block_quant_tile_spec
     intro blk _
     have hseg :
         (match family with
-         | .AmpereAdaMmaSync => do
+         | (.MmaSync false) => do
              let (_, wn) ← codegen.gemm.plan.mma_sync_warp_grid tile_m tile_n warpgroups
              let warp_n ← tile_n / wn
              if is_swiglu = true then warp_n / 2#u32 else ok warp_n
-         | .HopperWgmmaTma => if is_swiglu = true then tile_n / 2#u32 else ok tile_n
-         | .BlackwellTcgen05Tmem =>
+         | .Wgmma => if is_swiglu = true then tile_n / 2#u32 else ok tile_n
+         | .Tcgen05 =>
            if is_swiglu = true then do let i ← tile_n / cta_group; i / 2#u32
            else do
-             let b3 ← codegen.gemm.plan.blackwell_is_layout_b .BlackwellTcgen05Tmem tile_m cta_group
+             let b3 ← codegen.gemm.plan.blackwell_is_layout_b .Tcgen05 tile_m cta_group
              if b3 = true then tile_n / 2#u32 else ok tile_n
-         | .BlackwellConsumerMmaTma => do
+         | (.MmaSync true) => do
              let (_, wn) ← codegen.gemm.plan.mma_sync_warp_grid tile_m tile_n warpgroups
              let warp_n ← tile_n / wn
              if is_swiglu = true then warp_n / 2#u32 else ok warp_n) ⦃ _ => True ⦄ := by
@@ -5029,7 +5029,7 @@ private theorem check_gemm_block_quant_tile_spec
 
 @[step]
 private theorem gemm_local_m_spec
-    (f : codegen.legalize.NvidiaIsaFamily) (tile_m cta_group cluster_ctas : Std.U32) :
+    (f : codegen.legalize.ProductPath) (tile_m cta_group cluster_ctas : Std.U32) :
     codegen.gemm.plan.gemm_local_m f tile_m cta_group cluster_ctas ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.gemm_local_m
   have hdiv : ∀ (div : Std.U32), (if div = 0#u32 then ok tile_m else tile_m / div) ⦃ _ => True ⦄ := by
@@ -5116,8 +5116,8 @@ private theorem derive_gemm_active_ctas_spec
     · simp only [h0, ↓reduceIte, WP.spec_ok]; scalar_tac
 
 /-- A family whose tensor cores multiply what lies in shared memory. -/
-def TensorCores (f : codegen.legalize.NvidiaIsaFamily) : Prop :=
-  f = .HopperWgmmaTma ∨ f = .BlackwellTcgen05Tmem
+def TensorCores (f : codegen.legalize.ProductPath) : Prop :=
+  f = .Wgmma ∨ f = .Tcgen05
 
 /-- A kernel that multiplies tiles, and does not stream rows (GEMV, weights in 8 bits) or merge results. -/
 def MultipliesTiles (req : codegen.gemm.plan.GemmPlanRequest) : Prop :=
@@ -5131,7 +5131,7 @@ def MnTgmm (req : codegen.gemm.plan.GemmPlanRequest) : Prop :=
 
 /-- Exact condition under which a Blackwell CTA can execute more than one TMEM turn. -/
 def GemmTmemTakesTurns (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (cta_group_2 : Bool)
+    (f : codegen.legalize.ProductPath) (cta_group_2 : Bool)
     (tile_m tile_n cluster_ctas splits active_ctas : ℕ) (persistent : Bool) : Prop :=
   req.scale_mode = .StepScales1x128 ∨
   (req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) ∨
@@ -5146,7 +5146,7 @@ def BlockScaledWasA (req : codegen.gemm.plan.GemmPlanRequest)
     (p : codegen.gemm.plan.GemmLaunchPlan) : Prop :=
   req.kind = .GroupedGmm ∧
   (req.scale_mode = .BlockScaledMxFp8 ∨ req.scale_mode = .BlockScaledNvFp4) ∧
-  p.family = .BlackwellTcgen05Tmem ∧
+  p.family = .Tcgen05 ∧
   ((p.cluster_ctas.val = 1 ∧ p.uses_cta_group_2 = false ∧ p.tile_n.val = 128) ∨
    (p.cluster_ctas.val = 2 ∧ p.uses_cta_group_2 = true ∧ p.tile_n.val = 256)) ∧
   (p.tile_m.val = 8 ∨ p.tile_m.val = 16 ∨ p.tile_m.val = 32 ∨ p.tile_m.val = 64)
@@ -5155,7 +5155,7 @@ def BlockScaledWasA (req : codegen.gemm.plan.GemmPlanRequest)
 def BlackwellDenseSwappedAb (req : codegen.gemm.plan.GemmPlanRequest)
     (p : codegen.gemm.plan.GemmLaunchPlan) : Prop :=
   req.kind = .Dense ∧
-  p.family = .BlackwellTcgen05Tmem ∧
+  p.family = .Tcgen05 ∧
   ((p.cluster_ctas.val = 1 ∧ p.uses_cta_group_2 = false ∧ p.tile_n.val = 128 ∧
     (p.tile_m.val = 8 ∨ p.tile_m.val = 16 ∨ p.tile_m.val = 32)) ∨
    ((p.cluster_ctas.val = 2 ∨ p.cluster_ctas.val = 4) ∧ p.uses_cta_group_2 = true ∧ p.tile_n.val = 256 ∧
@@ -5178,15 +5178,15 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
   p.tile_n.val ≥ 8 ∧
   p.tile_k.val ≥ 1 ∧
   1 ≤ p.stages.val ∧
-  (¬(WeightOnly req.scale_mode ∧ p.family = .BlackwellTcgen05Tmem ∧ 64 ≤ p.tile_n.val) → p.stages.val ≤ 32) ∧
-  ((p.family = .AmpereAdaMmaSync ∨
-    (p.family = .BlackwellConsumerMmaTma ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true)) ∨
-    (WeightOnly req.scale_mode ∧ ¬(p.family = .BlackwellTcgen05Tmem ∧ 64 ≤ p.tile_n.val))) → p.stages.val ≤ 8) ∧
+  (¬(WeightOnly req.scale_mode ∧ p.family = .Tcgen05 ∧ 64 ≤ p.tile_n.val) → p.stages.val ≤ 32) ∧
+  ((p.family = (.MmaSync false) ∨
+    (p.family = (.MmaSync true) ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true)) ∨
+    (WeightOnly req.scale_mode ∧ ¬(p.family = .Tcgen05 ∧ 64 ≤ p.tile_n.val))) → p.stages.val ≤ 8) ∧
   ((req.kind ≠ .SplitKGemv ∧ req.kind ≠ .SplitKGemvMerge ∧ req.kind ≠ .LinearCeMerge) →
     p.stage_stride_bytes.val > 0 ∧ p.stage_stride_bytes.val % 1024 = 0 ∧
     p.smem_bytes.val ≥ p.stage_stride_bytes.val * p.stages.val + gemmStageTrailerNat p.stages.val ∧
     (req.kind ≠ .LinearCe →
-      ((facts.family ≠ .HopperWgmmaTma ∧ facts.family ≠ .BlackwellTcgen05Tmem) ∨
+      ((facts.family ≠ .Wgmma ∧ facts.family ≠ .Tcgen05) ∨
         (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) →
       p.smem_bytes.val = p.stage_stride_bytes.val * p.stages.val + gemmStageTrailerNat p.stages.val) ∧
     (req.kind = .LinearCe → ¬ TensorCores facts.family → p.tile_m.val * 40 ≤ p.smem_bytes.val) ∧
@@ -5209,7 +5209,7 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
   (req.kind ≠ .SplitKGemv →
     128 ≤ p.threads_per_block.val ∧
     (p.threads_per_block.val % 128 = 0 ∨
-      ((WeightOnly req.scale_mode ∧ p.family = .BlackwellTcgen05Tmem ∧ 64 ≤ p.tile_n.val ∧
+      ((WeightOnly req.scale_mode ∧ p.family = .Tcgen05 ∧ 64 ≤ p.tile_n.val ∧
         (p.threads_per_block.val = 320 ∨ p.threads_per_block.val = 448)) ∨
        (BlockScaledWasA req p ∧ p.threads_per_block.val = 224)))) ∧
   p.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ p.tmem_columns.val ≤ 512 ∧
@@ -5223,10 +5223,10 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
     p.uses_clc = false ∧ p.persistent = true) ∧
   (MnTgmm req → p.swizzle = .None) ∧
   (¬ TensorCores facts.family → p.uses_tma = false → p.swizzle = .None) ∧
-  (MultipliesTiles req → facts.family = .BlackwellTcgen05Tmem → 32 ≤ p.tmem_columns.val) ∧
-  (MultipliesTiles req → req.kind ≠ .GroupedTgmm → facts.family = .HopperWgmmaTma →
+  (MultipliesTiles req → facts.family = .Tcgen05 → 32 ≤ p.tmem_columns.val) ∧
+  (MultipliesTiles req → req.kind ≠ .GroupedTgmm → facts.family = .Wgmma →
     p.threads_per_block.val = (1 + p.warpgroups.val) * 128) ∧
-  (facts.family = .HopperWgmmaTma → p.uses_cta_group_2 = false ∧
+  (facts.family = .Wgmma → p.uses_cta_group_2 = false ∧
     (p.cluster_ctas.val = 2 → req.kind = .Dense ∧ p.tile_m.val = 256 ∧ p.persistent = true ∧
       req.uses_clc = false ∧ p.b_uses_tma = true)) ∧
   (p.uses_tma = true → TensorCores facts.family → ¬ MnTgmm req →
@@ -5663,12 +5663,12 @@ private theorem plan_splitk_gemv_spec
 @[step]
 private theorem linear_ce_summary_scratch_bytes_spec
     (kind : codegen.gemm.plan.GemmKernelKind)
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
+    (exec_family : codegen.legalize.ProductPath) (tile_m : Std.U32) :
     codegen.gemm.plan.linear_ce_summary_scratch_bytes kind exec_family tile_m ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok v =>
-        (kind = .LinearCe → (exec_family = .AmpereAdaMmaSync ∨ exec_family = .BlackwellConsumerMmaTma) →
+        (kind = .LinearCe → (exec_family = (.MmaSync false) ∨ exec_family = (.MmaSync true)) →
           tile_m.val * 40 ≤ v.val) ∧
         (kind ≠ .LinearCe → v.val = 0) ⦄ := by
   unfold codegen.gemm.plan.linear_ce_summary_scratch_bytes
@@ -5679,10 +5679,10 @@ private theorem linear_ce_summary_scratch_bytes_spec
   | LinearCe =>
     simp only [bind_ok, ↓reduceIte]
     cases exec_family with
-    | HopperWgmmaTma | BlackwellTcgen05Tmem =>
+    | group | tensor =>
       simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       exact ⟨(fun _ h => by rcases h with h | h <;> cases h), fun h => absurd rfl h⟩
-    | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+    | warp | bulk =>
       simp only [bind_ok, ↓reduceIte, lift]
       cases hm : U32.checked_mul tile_m 40#u32 with
       | none => simp only [WP.spec_ok]
@@ -5702,7 +5702,7 @@ private theorem linear_ce_summary_scratch_bytes_spec
 /-- Which products split K is always told. -/
 @[step]
 private theorem gemm_splits_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) :
+    (f : codegen.legalize.ProductPath) :
     codegen.gemm.plan.gemm_splits_k req f ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.gemm_splits_k
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
@@ -5730,7 +5730,7 @@ private theorem gemm_splits_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
 respects the requested live-stage cap on automatic dense packed splits, and has at least one block at work. -/
 @[step]
 private theorem derive_plan_splits_and_ctas_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (cluster_ctas : Std.U32) (persistent : Bool) (tiles_m tiles_n k_tiles output_steps : Std.U32)
     (stage_split_cap : Bool)
     (hcl1 : 1 ≤ cluster_ctas.val) (hcl2 : cluster_ctas.val ≤ 8) (htm1 : 1 ≤ tiles_m.val)
@@ -5914,22 +5914,22 @@ private theorem output_steps_spec (dtype : codegen.ir.MmaDType) (tile_m tile_n t
 
 @[step]
 private theorem copies_beside_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (exec_family : codegen.legalize.NvidiaIsaFamily) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (exec_family : codegen.legalize.ProductPath) :
     codegen.gemm.plan.copies_beside req exec_family ⦃ b =>
-      b = true ↔ (exec_family = .AmpereAdaMmaSync ∧ req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode) ⦄ := by
+      b = true ↔ (exec_family = (.MmaSync false) ∧ req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode) ⦄ := by
   unfold codegen.gemm.plan.copies_beside WeightOnly
   cases exec_family <;> cases req.kind <;> cases req.scale_mode <;>
     simp [WP.spec_ok, codegen.gemm.plan.GemmScaleMode.is_weight_only]
 
 @[step]
 private theorem ring_streams_across_tiles_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (req : codegen.gemm.plan.GemmPlanRequest) (exec_family : codegen.legalize.ProductPath)
     (persistent uses_mbarrier : Bool) :
     codegen.gemm.plan.ring_streams_across_tiles req exec_family persistent uses_mbarrier ⦃ st =>
       st = true ↔
         persistent = true ∧
           (uses_mbarrier = true ∨
-            (exec_family = .AmpereAdaMmaSync ∧ req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ⦄ := by
+            (exec_family = (.MmaSync false) ∧ req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ⦄ := by
   unfold codegen.gemm.plan.ring_streams_across_tiles
   cases persistent
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; tauto
@@ -5943,7 +5943,7 @@ private theorem ring_streams_across_tiles_spec
 @[step]
 private theorem uses_blackwell_warp_spec_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool) :
+    (exec_family : codegen.legalize.ProductPath) (uses_tma : Bool) :
     codegen.gemm.plan.uses_blackwell_warp_spec req exec_family uses_tma ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.uses_blackwell_warp_spec
   cases exec_family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -5977,7 +5977,7 @@ private theorem block_scale_sfb_chunks_spec (tile_n : Std.U32) :
 @[step]
 private theorem block_scale_smem_bytes_per_stage_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool)
+    (exec_family : codegen.legalize.ProductPath) (uses_tma : Bool)
     (tile_n tile_k : Std.U32) :
     codegen.gemm.plan.block_scale_smem_bytes_per_stage req exec_family uses_tma tile_n tile_k ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.block_scale_smem_bytes_per_stage
@@ -6039,13 +6039,13 @@ private theorem block_scale_tmem_cols_spec
     step as ⟨_, _⟩
 
 @[step]
-private theorem is_tensor_core_family_spec (f : codegen.legalize.NvidiaIsaFamily) :
+private theorem is_tensor_core_family_spec (f : codegen.legalize.ProductPath) :
     codegen.gemm.plan.is_tensor_core_family f ⦃ b => b = true ↔ TensorCores f ⦄ := by
   unfold codegen.gemm.plan.is_tensor_core_family TensorCores; cases f <;> simp
 
 @[step]
 private theorem stages_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) :
+    (f : codegen.legalize.ProductPath) :
     codegen.gemm.plan.stages_rows req f ⦃ b => b = true ↔ (TensorCores f ∧ req.kind ≠ .GroupedTgmm) ⦄ := by
   unfold codegen.gemm.plan.stages_rows
   step as ⟨b, hb⟩
@@ -6140,7 +6140,7 @@ private theorem raw_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
 
 @[step]
 private theorem gemm_raw_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (loaded : codegen.gemm.plan.GemmRows)
+    (f : codegen.legalize.ProductPath) (loaded : codegen.gemm.plan.GemmRows)
     (local_m local_n tile_k : Std.U32) :
     codegen.gemm.plan.gemm_raw_bytes req f loaded local_m local_n tile_k ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.gemm_raw_bytes
@@ -6148,20 +6148,20 @@ private theorem gemm_raw_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
 
 /-- The types whose B the tensor cores read N-minor from stages whose swizzle keeps pieces of 16 bytes whole: BF16 and
 F16 in `wgmma`, and all but TF32 and those of 4 bits in `tcgen05` (PTX ISA 9.7.18.10.1). -/
-def ReadsNMinor (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) : Prop :=
-  (f = .HopperWgmmaTma ∧ (dtype = .Bf16 ∨ dtype = .F16)) ∨
-  (f = .BlackwellTcgen05Tmem ∧ (dtype = .Bf16 ∨ dtype = .F16 ∨ dtype = .F8E4M3 ∨ dtype = .F8E5M2))
+def ReadsNMinor (f : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) : Prop :=
+  (f = .Wgmma ∧ (dtype = .Bf16 ∨ dtype = .F16)) ∨
+  (f = .Tcgen05 ∧ (dtype = .Bf16 ∨ dtype = .F16 ∨ dtype = .F8E4M3 ∨ dtype = .F8E5M2))
 
 /-- The tensor cores read MN-major exactly the types `ReadsNMinor` names. -/
 @[step]
-theorem mn_major_reads_dtype_spec (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) :
+theorem mn_major_reads_dtype_spec (f : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) :
     codegen.gemm.plan.mn_major_reads_dtype f dtype ⦃ b => (b = true ↔ ReadsNMinor f dtype) ⦄ := by
   unfold codegen.gemm.plan.mn_major_reads_dtype
   cases f <;> cases dtype <;> simp [ReadsNMinor]
 
 /-- `gemm_n_minor_swizzle` never panics, and lets a B lie N-minor only where the tensor cores read it so. -/
 @[step]
-theorem gemm_n_minor_swizzle_spec (f : codegen.legalize.NvidiaIsaFamily)
+theorem gemm_n_minor_swizzle_spec (f : codegen.legalize.ProductPath)
     (dtype : codegen.ir.MmaDType) (box_n : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.gemm_n_minor_swizzle f dtype box_n swizzle ⦃ r => r.isSome = true → ReadsNMinor f dtype ⦄ := by
   unfold codegen.gemm.plan.gemm_n_minor_swizzle
@@ -6192,7 +6192,7 @@ theorem tgmm_mn_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) :
 
 @[step]
 private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (reads : codegen.gemm.plan.GemmReads) :
+    (f : codegen.legalize.ProductPath) (reads : codegen.gemm.plan.GemmReads) :
     codegen.gemm.plan.stages_apart req f reads
       ⦃ b => b = true → (TensorCores f ∧ req.kind ≠ .GroupedTgmm) ∨ MnTgmm req ⦄ := by
   unfold codegen.gemm.plan.stages_apart
@@ -6226,7 +6226,7 @@ private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
 /-- TMA loads a kernel gradient's operand as it lies only on a family of tensor cores. -/
 @[step]
 private theorem tgmm_operand_lies_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (gathered : Bool) (columns : Std.U32) :
+    (f : codegen.legalize.ProductPath) (gathered : Bool) (columns : Std.U32) :
     codegen.gemm.plan.tgmm_operand_lies req f gathered columns ⦃ b => b = true → TensorCores f ⦄ := by
   unfold codegen.gemm.plan.tgmm_operand_lies
   cases gathered
@@ -6277,7 +6277,7 @@ private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmRead
 
 @[step]
 private theorem tgmm_mn_atom_swizzle_spec
-    (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (columns : Std.U32) :
+    (f : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (columns : Std.U32) :
     codegen.gemm.plan.tgmm_mn_atom_swizzle f dtype columns ⦃ _ => True ⦄ := by
   have hfallback :
       (do
@@ -6308,7 +6308,7 @@ private theorem tgmm_mn_atom_swizzle_spec
 
 @[step]
 private theorem tgmm_mn_atom_swizzles_spec
-    (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (a_cols b_cols : Std.U32) :
+    (f : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (a_cols b_cols : Std.U32) :
     codegen.gemm.plan.tgmm_mn_atom_swizzles f dtype a_cols b_cols ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tgmm_mn_atom_swizzles
   step as ⟨oa⟩
@@ -6326,7 +6326,7 @@ private theorem tgmm_gathers_spec (mode : codegen.gemm.plan.GemmGatherMode) :
 
 @[step]
 private theorem tgmm_gather4_ok_spec
-    (f : codegen.legalize.NvidiaIsaFamily) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) (tile_k : Std.U32) :
+    (f : codegen.legalize.ProductPath) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) (tile_k : Std.U32) :
     codegen.gemm.plan.tgmm_gather4_ok f swz tile_k ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tgmm_gather4_ok
   cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -6334,7 +6334,7 @@ private theorem tgmm_gather4_ok_spec
   all_goals step
 
 /-- Any swizzle is legal where no descriptor names one. -/
-private theorem gemm_tma_swizzle_legal_of_mma_sync (f : codegen.legalize.NvidiaIsaFamily)
+private theorem gemm_tma_swizzle_legal_of_mma_sync (f : codegen.legalize.ProductPath)
     (dtype : codegen.ir.MmaDType) (tile_k : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) (hf : ¬ TensorCores f) :
     codegen.gemm.plan.gemm_tma_swizzle_legal f dtype tile_k swizzle = ok true := by
   unfold codegen.gemm.plan.gemm_tma_swizzle_legal
@@ -6342,7 +6342,7 @@ private theorem gemm_tma_swizzle_legal_of_mma_sync (f : codegen.legalize.NvidiaI
 
 @[step]
 private theorem gemm_n_minor_box_n_spec
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (epilogue : codegen.gemm.plan.GemmEpilogue) (local_n : Std.U32) :
     codegen.gemm.plan.gemm_n_minor_box_n exec_family epilogue local_n ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.gemm_n_minor_box_n
@@ -6357,7 +6357,7 @@ private theorem gemm_n_minor_box_n_spec
 swizzle fits or that are one piece of 16 bytes wide. Without tensor cores it loads all it may. -/
 @[step]
 private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (rows : codegen.gemm.plan.GemmRows)
+    (f : codegen.legalize.ProductPath) (rows : codegen.gemm.plan.GemmRows)
     (tgmm_a_cols local_n tile_k : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.gemm_loaded_rows req f rows tgmm_a_cols local_n tile_k swizzle ⦃ r =>
       (r.a_tma = true → rows.a_tma = true) ∧
@@ -6397,10 +6397,10 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       step as ⟨g_b, _⟩
       have hb2 :
           (match f with
-           | .AmpereAdaMmaSync => ok false
-           | .HopperWgmmaTma => ok false
-           | .BlackwellTcgen05Tmem => ok true
-           | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
+           | (.MmaSync false) => ok false
+           | .Wgmma => ok false
+           | .Tcgen05 => ok true
+           | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
         cases f <;> simp only [WP.spec_ok]
       apply WP.spec_bind hb2
       intro b2 _
@@ -6497,22 +6497,22 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
 all that multiply. -/
 @[step]
 private theorem gemm_threads_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (warpgroups : Std.U32) (uses_tma : Bool) (hwg : warpgroups.val = 1 ∨ warpgroups.val = 2) :
     codegen.gemm.plan.gemm_threads req f facts warpgroups uses_tma ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok t =>
         128 ≤ t.val ∧ t.val ≤ 1024 ∧ t.val ≤ facts.max_threads_per_block.val ∧ t.val % 128 = 0 ∧
-        (f = .HopperWgmmaTma → req.kind ≠ .GroupedTgmm → t.val = (1 + warpgroups.val) * 128) ⦄ := by
+        (f = .Wgmma → req.kind ≠ .GroupedTgmm → t.val = (1 + warpgroups.val) * 128) ⦄ := by
   unfold codegen.gemm.plan.gemm_threads
-  refine WP.spec_bind (show _ ⦃ (b : Bool) => b = true ↔ f = .HopperWgmmaTma ⦄ from ?_) fun b hb => ?_
+  refine WP.spec_bind (show _ ⦃ (b : Bool) => b = true ↔ f = .Wgmma ⦄ from ?_) fun b hb => ?_
   · cases f <;> simp
   refine WP.spec_bind (show _ ⦃ (t : Std.U32) =>
       128 ≤ t.val ∧ t.val ≤ 384 ∧ t.val % 128 = 0 ∧
-      (f = .HopperWgmmaTma → req.kind ≠ .GroupedTgmm → t.val = (1 + warpgroups.val) * 128) ⦄ from ?_) fun t ht => ?_
+      (f = .Wgmma → req.kind ≠ .GroupedTgmm → t.val = (1 + warpgroups.val) * 128) ⦄ from ?_) fun t ht => ?_
   · cases b
-    · have hf : f ≠ .HopperWgmmaTma := fun h => by have := hb.mpr h; simp at this
+    · have hf : f ≠ .Wgmma := fun h => by have := hb.mpr h; simp at this
       simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨w⟩
       cases w
@@ -6545,23 +6545,23 @@ cores, whoever loads the operands. When `takes_turns = false`, it allocates a si
 `tile_n + scale_columns` without dividing shared scale columns. -/
 @[step]
 private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group : Std.U32) (takes_turns : Bool) :
     codegen.gemm.plan.gemm_tmem req f facts tile_m tile_n tile_k cta_group takes_turns ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok res =>
         (res.1.val = 1 ∨ res.1.val = 2) ∧ res.2.val ≤ facts.max_tmem_columns.val ∧ res.2.val ≤ 512 ∧
-        (f = .BlackwellTcgen05Tmem → 32 ≤ res.2.val) ∧
+        (f = .Tcgen05 → 32 ≤ res.2.val) ∧
         (takes_turns = false → res.1.val = 1) ∧
-        (f ≠ .BlackwellTcgen05Tmem → res.1.val = 1) ⦄ := by
+        (f ≠ .Tcgen05 → res.1.val = 1) ⦄ := by
   unfold codegen.gemm.plan.gemm_tmem
-  refine WP.spec_bind (show _ ⦃ (b : Bool) => b = true ↔ f = .BlackwellTcgen05Tmem ⦄ from ?_) fun b hb => ?_
+  refine WP.spec_bind (show _ ⦃ (b : Bool) => b = true ↔ f = .Tcgen05 ⦄ from ?_) fun b hb => ?_
   · cases f <;> simp
   cases b
-  · have hf : f ≠ .BlackwellTcgen05Tmem := fun h => by have := hb.mpr h; simp at this
+  · have hf : f ≠ .Tcgen05 := fun h => by have := hb.mpr h; simp at this
     simp [hf]
-  · have hfb : f = .BlackwellTcgen05Tmem := hb.mp rfl
+  · have hfb : f = .Tcgen05 := hb.mp rfl
     simp only [↓reduceIte]
     step as ⟨scale_columns⟩
     step as ⟨is_lb, _⟩
@@ -6594,7 +6594,7 @@ private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
         exact ⟨ht, hmax, h512, fun _ => h32, (fun h => by cases h), fun h => absurd hfb h⟩
 
 /-- What holds of a ring of `stages` of `stage_bytes` in `smem_bytes` of shared memory. -/
-def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily)
+def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts) (tile_m : ℕ) (stages stage_bytes smem_bytes : ℕ) : Prop :=
   1 ≤ stages ∧ stages ≤ 32 ∧ stage_bytes > 0 ∧ stage_bytes % 1024 = 0 ∧
   stage_bytes * stages + gemmStageTrailerNat stages ≤ smem_bytes ∧
@@ -6626,7 +6626,7 @@ private theorem copy_bytes_spec (raw : codegen.gemm.plan.RawOperand) (rows inner
 /-- `ring_stage_bytes` never panics. -/
 @[step]
 private theorem ring_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (tile_m tile_n tile_k cta_group cluster_ctas : Std.U32)
+    (f : codegen.legalize.ProductPath) (tile_m tile_n tile_k cta_group cluster_ctas : Std.U32)
     (loaded : codegen.gemm.plan.GemmRows) (extra : Std.U32)
     (hcg : 0 < cta_group.val) (_hcl : 0 < cluster_ctas.val) :
     codegen.gemm.plan.ring_stage_bytes req f tile_m tile_n tile_k cta_group cluster_ctas loaded extra ⦃ _ => True ⦄ := by
@@ -6698,11 +6698,11 @@ set_option linter.unusedSimpArgs false in
 /-- Hopper epilogue SMEM fits inside `slack_smem` and is zero outside Hopper dense/grouped GEMMs. -/
 @[step]
 private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (warpgroups tile_n slack_smem : Std.U32)
+    (exec_family : codegen.legalize.ProductPath) (warpgroups tile_n slack_smem : Std.U32)
     (uses_tma persistent : Bool) :
     codegen.gemm.plan.hopper_epilogue_tma_box req exec_family warpgroups tile_n slack_smem uses_tma persistent ⦃ r =>
       r.2.2.val ≤ slack_smem.val ∧
-      (exec_family ≠ .HopperWgmmaTma ∨ (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm) → r.2.2.val = 0) ⦄ := by
+      (exec_family ≠ .Wgmma ∨ (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm) → r.2.2.val = 0) ⦄ := by
   unfold codegen.gemm.plan.hopper_epilogue_tma_box
   cases exec_family <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
   all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
@@ -6759,13 +6759,13 @@ private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRe
                   else codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes warpgroups slack_smem 16#u32 is_dense persistent
           else ok (0#u32, 0#u32, 0#u32)) : Result (Std.U32 × Std.U32 × Std.U32)) ⦃ r =>
         r.2.2.val ≤ slack_smem.val ∧
-        (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma ≠ .HopperWgmmaTma ∨
+        (codegen.legalize.ProductPath.Wgmma ≠ .Wgmma ∨
           (k ≠ .Dense ∧ k ≠ .GroupedGmm ∧ k ≠ .GroupedTgmm) → r.2.2.val = 0) ⦄ := by
     intro k god is_dense is_gmm is_tgmm hd hg ht hdg
     have hvac : ∀ (r : Std.U32 × Std.U32 × Std.U32),
         r.2.2.val ≤ slack_smem.val →
         r.2.2.val ≤ slack_smem.val ∧
-          (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma ≠ .HopperWgmmaTma ∨
+          (codegen.legalize.ProductPath.Wgmma ≠ .Wgmma ∨
             (k ≠ .Dense ∧ k ≠ .GroupedGmm ∧ k ≠ .GroupedTgmm) → r.2.2.val = 0) := fun r h =>
       ⟨h, fun hne => by
         rcases hne with h1 | ⟨hnd, hng, hnt⟩
@@ -6925,10 +6925,10 @@ private theorem blackwell_ep_try_row_spec
 /-- `blackwell_gmm_prefix_smem_bytes` fits within `avail_smem` and is zero outside Blackwell `GroupedGmm`. -/
 @[step]
 private theorem blackwell_gmm_prefix_smem_bytes_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily) (avail_smem : Std.U32) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.ProductPath) (avail_smem : Std.U32) :
     codegen.gemm.plan.blackwell_gmm_prefix_smem_bytes req f avail_smem ⦃ b =>
       b.val ≤ avail_smem.val ∧
-      ((f ≠ .BlackwellTcgen05Tmem ∨ req.kind ≠ .GroupedGmm) → b.val = 0) ⦄ := by
+      ((f ≠ .Tcgen05 ∨ req.kind ≠ .GroupedGmm) → b.val = 0) ⦄ := by
   unfold codegen.gemm.plan.blackwell_gmm_prefix_smem_bytes
   cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   all_goals try exact ⟨Nat.zero_le _, fun _ => rfl⟩
@@ -6958,7 +6958,7 @@ private theorem blackwell_gmm_prefix_smem_bytes_spec
 /-- `blackwell_dense_tma_epilogue_allowed` never panics. -/
 @[step]
 private theorem blackwell_dense_tma_epilogue_allowed_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily)
+    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.ProductPath)
     (a_tma b_tma : Bool) (splits : Std.U32) :
     codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed req f a_tma b_tma splits ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed
@@ -7003,11 +7003,11 @@ set_option maxHeartbeats 800000 in
 /-- `blackwell_epilogue_smem_box` fits within `avail_smem` and is zero outside Blackwell `Dense`/`GroupedGmm`/`GroupedTgmm`. -/
 @[step]
 private theorem blackwell_epilogue_smem_box_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily)
+    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.ProductPath)
     (tile_m tile_n cta_group splits avail_smem : Std.U32) (allow_double : Bool) :
     codegen.gemm.plan.blackwell_epilogue_smem_box req f tile_m tile_n cta_group splits avail_smem allow_double ⦃ r =>
       r.2.2.val ≤ avail_smem.val ∧
-      ((f ≠ .BlackwellTcgen05Tmem ∨
+      ((f ≠ .Tcgen05 ∨
         (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) → r.2.2.val = 0) ⦄ := by
   have htry_64_32 (out_row_bytes seg_bytes : Std.U64) (ep_rows : Std.U32)
       (god : codegen.gemm.plan.GemmOutputDType) (want_double : Bool) :
@@ -7038,7 +7038,7 @@ private theorem blackwell_epilogue_smem_box_spec
   have hbody (gkk : codegen.gemm.plan.GemmKernelKind) (god : codegen.gemm.plan.GemmOutputDType)
       (local_m : Std.U32) (hcg0 : cta_group.val ≠ 0) :
       (do
-        let layout_b ← codegen.gemm.plan.blackwell_is_layout_b .BlackwellTcgen05Tmem tile_m cta_group
+        let layout_b ← codegen.gemm.plan.blackwell_is_layout_b .Tcgen05 tile_m cta_group
         let ep_rows ← if layout_b = true then ok 128#u32 else ok local_m
         let is_tgmm ← codegen.gemm.plan.GemmKernelKind.is_tgmm gkk
         let is_gated ←
@@ -7237,7 +7237,7 @@ private theorem blackwell_epilogue_smem_box_spec
          if local_m != 64#u32 then
            if local_m != 128#u32 then ok (0#u32, 0#u32, 0#u32)
            else do
-             let layout_b ← codegen.gemm.plan.blackwell_is_layout_b .BlackwellTcgen05Tmem tile_m cta_group
+             let layout_b ← codegen.gemm.plan.blackwell_is_layout_b .Tcgen05 tile_m cta_group
              let ep_rows ← if layout_b = true then ok 128#u32 else ok local_m
              let is_tgmm ← codegen.gemm.plan.GemmKernelKind.is_tgmm gkk
              let is_gated ←
@@ -7336,7 +7336,7 @@ private theorem blackwell_epilogue_smem_box_spec
                    else ok (0#u32, 0#u32, 0#u32)
                else ok (0#u32, 0#u32, 0#u32)
          else do
-           let layout_b ← codegen.gemm.plan.blackwell_is_layout_b .BlackwellTcgen05Tmem tile_m cta_group
+           let layout_b ← codegen.gemm.plan.blackwell_is_layout_b .Tcgen05 tile_m cta_group
            let ep_rows ← if layout_b = true then ok 128#u32 else ok local_m
            let is_tgmm ← codegen.gemm.plan.GemmKernelKind.is_tgmm gkk
            let is_gated ←
@@ -7459,7 +7459,7 @@ private theorem blackwell_epilogue_smem_box_spec
   have hkind_ok := hb1 rfl
   have hvac : ∀ r : Std.U32 × Std.U32 × Std.U32, r.2.2.val ≤ avail_smem.val →
       r.2.2.val ≤ avail_smem.val ∧
-      ((codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem ≠ .BlackwellTcgen05Tmem ∨
+      ((codegen.legalize.ProductPath.Tcgen05 ≠ .Tcgen05 ∨
         (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) → r.2.2.val = 0) :=
     fun r hr => ⟨hr, fun h => by
       rcases h with h | ⟨h1, h2, h3⟩
@@ -7487,7 +7487,7 @@ private theorem blackwell_epilogue_smem_box_spec
 @[step]
 private theorem blackwell_tiled_epilogue_smem_override_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (tile : Std.U32 × Std.U32 × Std.U32 × Std.U32)
     (loaded : Bool × Bool × Bool) (avail : Std.U32) :
     codegen.gemm.plan.blackwell_tiled_epilogue_smem_override req exec_family tile loaded avail ⦃ b =>
@@ -7574,12 +7574,12 @@ private theorem u32_saturating_sub_val (x y : Std.U32) :
 and is zero outside Blackwell `Dense`/`GroupedGmm`/`GroupedTgmm`. -/
 @[step]
 private theorem blackwell_epilogue_and_prefix_smem_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily)
+    (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.ProductPath)
     (tile_m tile_n cta_group splits : Std.U32) (a_tma b_tma : Bool) (slack : Std.U32) :
     codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
       req f tile_m tile_n cta_group splits a_tma b_tma slack ⦃ b =>
       b.val ≤ slack.val ∧
-      ((f ≠ .BlackwellTcgen05Tmem ∨
+      ((f ≠ .Tcgen05 ∨
         (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) →
         b.val = 0) ⦄ := by
   unfold codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
@@ -7667,12 +7667,12 @@ private theorem is_packed_raw_spec (raw : codegen.gemm.plan.RawOperand) :
   cases raw <;> simp [WP.spec_ok]
 
 @[step]
-private theorem gemm_uses_mbarrier_spec (f : codegen.legalize.NvidiaIsaFamily)
+private theorem gemm_uses_mbarrier_spec (f : codegen.legalize.ProductPath)
     (loaded : codegen.gemm.plan.GemmRows) :
     codegen.gemm.plan.gemm_uses_mbarrier f loaded ⦃ b =>
       b = false ↔
-        (f = .AmpereAdaMmaSync ∨
-          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ⦄ := by
+        (f = (.MmaSync false) ∨
+          (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ⦄ := by
   unfold codegen.gemm.plan.gemm_uses_mbarrier
   cases f <;> cases loaded.a_tma <;> cases loaded.b_tma <;> simp [bind_ok, WP.spec_ok]
 
@@ -7828,7 +7828,7 @@ private theorem epilogue_min_ring_avail_spec
 `total = stride * stages + gemmStageTrailerNat stages ≤ max_smem_bytes`. -/
 @[step]
 private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group cluster_ctas warpgroups : Std.U32) (persistent : Bool)
     (loaded : codegen.gemm.plan.GemmRows) (extra splits requested_stages max_stages : Std.U32)
     (hcg : 0 < cta_group.val) (hcl : 0 < cluster_ctas.val) :
@@ -7892,18 +7892,18 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
         have hbw_tiled_ov (gkk : codegen.gemm.plan.GemmKernelKind)
             (raw_both : Bool) (avail : Std.U32) :
             codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
-              { req with kind := gkk } .BlackwellTcgen05Tmem
+              { req with kind := gkk } .Tcgen05
               (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail ⦃ b =>
               b.val ≤ avail.val ⦄ :=
           blackwell_tiled_epilogue_smem_override_spec
-            { req with kind := gkk } .BlackwellTcgen05Tmem
+            { req with kind := gkk } .Tcgen05
             (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail
         have hbw_ep (gkk : codegen.gemm.plan.GemmKernelKind) (ld : codegen.gemm.plan.GemmRows) (avail : Std.U32) :
             codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-              { req with kind := gkk } .BlackwellTcgen05Tmem tile_m tile_n cta_group splits
+              { req with kind := gkk } .Tcgen05 tile_m tile_n cta_group splits
               ld.a_tma ld.b_tma avail ⦃ b => b.val ≤ avail.val ⦄ :=
           WP.spec_mono
-            (blackwell_epilogue_and_prefix_smem_spec { req with kind := gkk } .BlackwellTcgen05Tmem
+            (blackwell_epilogue_and_prefix_smem_spec { req with kind := gkk } .Tcgen05
               tile_m tile_n cta_group splits ld.a_tma ld.b_tma avail)
             (fun _ h => h.1)
         have hring_bw (gkk : codegen.gemm.plan.GemmKernelKind) :
@@ -7926,13 +7926,13 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                         else ok (loaded.b_raw, false)
                       let tiled_ep ←
                         codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
-                          { req with kind := gkk } .BlackwellTcgen05Tmem
+                          { req with kind := gkk } .Tcgen05
                           (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail
                       let i ←
                         if tiled_ep > 0#u32 then ok tiled_ep
                         else
                           codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                            { req with kind := gkk } .BlackwellTcgen05Tmem
+                            { req with kind := gkk } .Tcgen05
                             tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma avail
                       ok ({ loaded with a_raw := ro, b_raw := ro1 }, i)
                   if ep4 > 0#u32 then ok ep4
@@ -7941,7 +7941,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                     if avail3 = 0#u32 then ok 0#u32
                     else
                       codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                        { req with kind := gkk } .BlackwellTcgen05Tmem
+                        { req with kind := gkk } .Tcgen05
                         tile_m tile_n cta_group splits loaded1.a_tma loaded1.b_tma avail3
               if ep_bytes > 0#u32 then do
                 let i ← ep_bytes + 1024#u32
@@ -8054,7 +8054,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
             (do
               let b4 ← if loaded.a_tma = true then ok true else ok loaded.b_tma
               let t ← codegen.gemm.plan.hopper_epilogue_tma_box
-                { req with kind := gkk } .HopperWgmmaTma warpgroups tile_n avail b4 persistent
+                { req with kind := gkk } .Wgmma warpgroups tile_n avail b4 persistent
               if t.1 > 0#u32 then ok t.2.2 else ok 0#u32) ⦃ b => b.val ≤ avail.val ⦄ := by
           have hb4 : (if loaded.a_tma = true then ok true else ok loaded.b_tma) ⦃ _ => True ⦄ := by
             cases loaded.a_tma
@@ -8062,7 +8062,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
             · simp only [↓reduceIte, WP.spec_ok]
           apply WP.spec_bind hb4
           intro b4 _
-          apply WP.spec_bind (hopper_epilogue_tma_box_spec { req with kind := gkk } .HopperWgmmaTma warpgroups tile_n avail b4 persistent)
+          apply WP.spec_bind (hopper_epilogue_tma_box_spec { req with kind := gkk } .Wgmma warpgroups tile_n avail b4 persistent)
           rintro ⟨atom, _, bytes⟩ ⟨hep_le, _⟩
           by_cases ha0 : atom > 0#u32
           · simp only [ha0, ↓reduceIte, WP.spec_ok]; exact hep_le
@@ -8160,18 +8160,18 @@ private theorem balanced_grouped_m_tiles_spec (m groups tile_m : Std.U32) :
     step as ⟨i6, _⟩
 
 /-- Shallow-K Blackwell 2-CTA/SM stage target: when positive, certifies unscaled single-CTA
-`BlackwellTcgen05Tmem` Dense/GroupedGmm with positive dimensions and `tile_m ∈ {64, 128}`, `tile_n ≤ 128`. -/
+`tensor` Dense/GroupedGmm with positive dimensions and `tile_m ∈ {64, 128}`, `tile_n ≤ 128`. -/
 @[step]
 private theorem blackwell_shallow_2cta_target_stages_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cluster_ctas : Std.U32) :
     codegen.gemm.plan.blackwell_shallow_2cta_target_stages req exec_family facts
       (tile_m, tile_n, tile_k, cluster_ctas) ⦃ r =>
       r.val > 0 →
         (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧
-        exec_family = .BlackwellTcgen05Tmem ∧
+        exec_family = .Tcgen05 ∧
         req.scale_mode = .None ∧
         cluster_ctas.val = 1 ∧
         req.m.val > 0 ∧ req.n.val > 0 ∧ req.k.val > 0 ∧
@@ -8190,7 +8190,7 @@ private theorem blackwell_shallow_2cta_target_stages_spec
   · rw [ite_eq_right (by decide), WP.spec_ok]; intro h; exact absurd h (by decide)
   rw [ite_eq_left rfl]
   have hkind' := hkind rfl
-  apply WP.spec_bind (Pₘ := fun (b1 : Bool) => b1 = true → exec_family = .BlackwellTcgen05Tmem)
+  apply WP.spec_bind (Pₘ := fun (b1 : Bool) => b1 = true → exec_family = .Tcgen05)
   · cases exec_family <;> rw [WP.spec_ok] <;> intro h <;> first | rfl | cases h
   intro b1 hfam
   cases b1
@@ -8269,7 +8269,7 @@ private theorem blackwell_shallow_2cta_target_stages_spec
         else ok 0#u32
       else ok 0#u32) ⦃ r =>
         r.val > 0 →
-          (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧ exec_family = .BlackwellTcgen05Tmem ∧
+          (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧ exec_family = .Tcgen05 ∧
           req.scale_mode = .None ∧ cluster_ctas.val = 1 ∧ req.m.val > 0 ∧ req.n.val > 0 ∧ req.k.val > 0 ∧
           (tile_m.val = 64 ∨ tile_m.val = 128) ∧ 1 ≤ tile_n.val ∧ tile_n.val ≤ 128 ∧ 1 ≤ tile_k.val ⦄ := by
     by_cases hkt2 : k_tiles >= 2#u32
@@ -8367,7 +8367,7 @@ private theorem blackwell_shallow_2cta_target_stages_spec
         else ok 0#u32
        else ok 0#u32) ⦃ r =>
         r.val > 0 →
-          (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧ exec_family = .BlackwellTcgen05Tmem ∧
+          (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧ exec_family = .Tcgen05 ∧
           req.scale_mode = .None ∧ cluster_ctas.val = 1 ∧ req.m.val > 0 ∧ req.n.val > 0 ∧ req.k.val > 0 ∧
           (tile_m.val = 64 ∨ tile_m.val = 128) ∧ 1 ≤ tile_n.val ∧ tile_n.val ≤ 128 ∧ 1 ≤ tile_k.val ⦄ := by
     by_cases htm64 : tile_m = 64#u32
@@ -8399,14 +8399,14 @@ private theorem blackwell_shallow_2cta_target_stages_spec
 @[step]
 private theorem blackwell_shallow_2cta_fits_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cluster_ctas tmem_columns smem_bytes : Std.U32) :
     codegen.gemm.plan.blackwell_shallow_2cta_fits req exec_family facts
       (tile_m, tile_n, tile_k, cluster_ctas) tmem_columns smem_bytes ⦃ b =>
       b = true →
         (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧
-        exec_family = .BlackwellTcgen05Tmem ∧
+        exec_family = .Tcgen05 ∧
         req.scale_mode = .None ∧
         cluster_ctas.val = 1 ∧
         req.m.val > 0 ∧ req.n.val > 0 ∧ req.k.val > 0 ∧
@@ -8435,7 +8435,7 @@ private theorem blackwell_shallow_2cta_fits_spec
 @[step]
 private theorem blackwell_shallow_2cta_stage_cap_loop_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (tmem_columns tile_m tile_n tile_k cluster_ctas stride min_s ep_reserve s : Std.U32)
     (hmin : 1 ≤ min_s.val) :
@@ -8464,7 +8464,7 @@ private theorem blackwell_shallow_2cta_stage_cap_loop_spec
 @[step]
 private theorem blackwell_shallow_2cta_stage_cap_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group cluster_ctas : Std.U32)
     (loaded : codegen.gemm.plan.GemmRows) (extra_bytes tmem_columns k_tiles : Std.U32)
@@ -8505,7 +8505,7 @@ private theorem blackwell_shallow_2cta_stage_cap_spec
 its tiles have steps, `cp.async` rings stay `≤ 8`, and packed per-tile-resetting rings stay `≤ pinnedRingKCapNat`. -/
 @[step]
 private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group cluster_ctas warpgroups : Std.U32) (persistent : Bool)
     (loaded : codegen.gemm.plan.GemmRows) (raw_bytes splits tmem_columns : Std.U32)
     (hcg : 0 < cta_group.val) (hcl : 0 < cluster_ctas.val) :
@@ -8514,10 +8514,10 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
       | .Err _ => True
       | .Ok res =>
         GemmStagesOk req f facts tile_m.val res.1.val res.2.1.val res.2.2.val ∧ 1 ≤ tile_k.val ∧
-        ((f = .AmpereAdaMmaSync ∨
-          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) → res.1.val ≤ 8) ∧
-        ((((f = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-           (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
+        ((f = (.MmaSync false) ∨
+          (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) → res.1.val ≤ 8) ∧
+        ((((f = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+           (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
           persistent = false) →
           (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) →
           req.kind ≠ .GroupedTgmm →
@@ -8535,8 +8535,8 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   step as ⟨uses_mbarrier, hmbar_spec⟩
   step as ⟨streams_across_tiles, hstr_iff⟩
   have hstr_spec :
-      (((f = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-        (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
+      (((f = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+        (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
        persistent = false) → streams_across_tiles = false := by
     intro hreset
     cases hst : streams_across_tiles
@@ -8613,7 +8613,7 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
     · simp only [hsk, ↓reduceIte, WP.spec_ok]; exact le_refl _
   apply WP.spec_bind hms3
   intro max_stages1 hms3_le
-  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaIsaFamily × Std.U32) => p.1 = f)
+  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.ProductPath × Std.U32) => p.1 = f)
   · by_cases hr0 : req.requested_stages = 0#u32
     · simp only [hr0, ↓reduceIte]
       by_cases hk1_cap : k_cap = 1#u32
@@ -8637,14 +8637,14 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
     obtain ⟨hst1, hst6, hst_max, hpos, hmod, heq, hle, _, _⟩ := hr
     dsimp only at hst1 hst6 hst_max hpos hmod heq hle ⊢
     have hst8 :
-        (f = .AmpereAdaMmaSync ∨
-          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) →
+        (f = (.MmaSync false) ∨
+          (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) →
         stages.val ≤ 8 := fun hcp => by
       have := hms_spec (hmbar_spec.mpr hcp)
       omega
     have hst_kcap :
-        (((f = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
+        (((f = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+          (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
          persistent = false) →
         (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) →
         req.kind ≠ .GroupedTgmm →
@@ -8687,7 +8687,7 @@ private theorem gemm_exec_family_spec (req : codegen.gemm.plan.GemmPlanRequest)
       match r with
       | .Err _ => True
       | .Ok f =>
-        f = facts.family ∨ (f = .AmpereAdaMmaSync ∧ ¬ TensorCores facts.family ∧ rows.a_tma = false) ⦄ := by
+        f = facts.family ∨ (f = (.MmaSync false) ∧ ¬ TensorCores facts.family ∧ rows.a_tma = false) ⦄ := by
   unfold codegen.gemm.plan.gemm_exec_family
   step as ⟨b, hb⟩
   cases b
@@ -8697,7 +8697,7 @@ private theorem gemm_exec_family_spec (req : codegen.gemm.plan.GemmPlanRequest)
 
 @[step]
 private theorem gemm_stage_swizzle_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (rows : codegen.gemm.plan.GemmRows)
+    (f : codegen.legalize.ProductPath) (rows : codegen.gemm.plan.GemmRows)
     (local_m tile_n tile_k : Std.U32) :
     codegen.gemm.plan.gemm_stage_swizzle req f rows local_m tile_n tile_k ⦃ sw =>
       (MnTgmm req → sw = .None) ∧
@@ -8729,7 +8729,7 @@ private theorem gemm_stage_swizzle_spec (req : codegen.gemm.plan.GemmPlanRequest
 and the boxes fit. -/
 @[step]
 private theorem gemm_lay_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (rows : codegen.gemm.plan.GemmRows)
+    (f : codegen.legalize.ProductPath) (rows : codegen.gemm.plan.GemmRows)
     (tile_m tile_n tile_k cta_group cluster_ctas : Std.U32)
     (hcg : 0 < cta_group.val) (_hcl : 0 < cluster_ctas.val) :
     codegen.gemm.plan.gemm_lay_rows req f rows (tile_m, tile_n, tile_k, cta_group, cluster_ctas) ⦃ r =>
@@ -8759,7 +8759,7 @@ private theorem gemm_lay_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
 
 @[step]
 private theorem gemm_tile_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (rows : codegen.gemm.plan.GemmRows) (tile_m tile_n cta_group cluster_ctas : Std.U32)
     (hcg : 0 < cta_group.val) (hcl : 0 < cluster_ctas.val) :
     codegen.gemm.plan.gemm_tile_k req f facts rows (tile_m, tile_n, cta_group, cluster_ctas) ⦃ _ => True ⦄ := by
@@ -8795,10 +8795,10 @@ private theorem gemm_tile_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
 and a kernel that walks its tiles column by column has no wider band. -/
 @[step]
 private theorem gemm_grid_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group cluster_ctas : Std.U32) (persistent stage_split_cap : Bool)
     (hm : req.m.val > 0) (hn : req.n.val > 0) (hk : req.k.val > 0)
-    (htm : 8 ≤ tile_m.val) (htn : 8 ≤ tile_n.val) (htn_bw : f = .BlackwellTcgen05Tmem → tile_n.val ≤ 512)
+    (htm : 8 ≤ tile_m.val) (htn : 8 ≤ tile_n.val) (htn_bw : f = .Tcgen05 → tile_n.val ≤ 512)
     (htk : 1 ≤ tile_k.val)
     (hcl1 : 1 ≤ cluster_ctas.val) (hcl2 : cluster_ctas.val ≤ 8) :
     codegen.gemm.plan.gemm_grid req f facts (tile_m, tile_n, tile_k, cta_group, cluster_ctas) persistent stage_split_cap ⦃ r =>
@@ -9147,7 +9147,7 @@ private theorem blackwell_tcgen05_cta_occupancy_tier_spec
 @[step]
 private theorem blackwell_epilogue_slack_smem_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cluster_ctas : Std.U32)
     (persistent has_staged_reads : Bool)
@@ -9196,11 +9196,11 @@ private theorem blackwell_epilogue_slack_smem_spec
 @[step]
 private theorem ampere_2cta_per_sm_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n warpgroups : Std.U32) (uses_tma : Bool) (stage_smem_bytes : Std.U32) :
     codegen.gemm.plan.ampere_2cta_per_sm req exec_family facts tile_m tile_n warpgroups uses_tma stage_smem_bytes ⦃ b =>
-      b = true → exec_family = .AmpereAdaMmaSync ⦄ := by
+      b = true → exec_family = (.MmaSync false) ⦄ := by
   unfold codegen.gemm.plan.ampere_2cta_per_sm
   step as ⟨b, _⟩
   cases b
@@ -9266,12 +9266,12 @@ private theorem weight_only_tile_n_ok_spec (tile_n : Std.U32) (is_gated : Bool) 
         · intro h; cases h
       · simp only [h32, ↓reduceIte, WP.spec_ok]; intro h; cases h
 
-/-- Blackwell `tcgen05` weight-only route predicate (`BlackwellTcgen05Tmem` with `tile_n ≥ 64`). -/
+/-- Blackwell `tcgen05` weight-only route predicate (`tensor` with `tile_n ≥ 64`). -/
 @[step]
 private theorem weight_only_uses_tcgen05_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (tile_n : Std.U32) :
+    (family : codegen.legalize.ProductPath) (tile_n : Std.U32) :
     codegen.gemm.plan.weight_only_uses_tcgen05 family tile_n ⦃ b =>
-      b = true ↔ (family = .BlackwellTcgen05Tmem ∧ 64 ≤ tile_n.val) ⦄ := by
+      b = true ↔ (family = .Tcgen05 ∧ 64 ≤ tile_n.val) ⦄ := by
   unfold codegen.gemm.plan.weight_only_uses_tcgen05
   cases family <;> simp [WP.spec_ok]
 
@@ -10715,10 +10715,10 @@ private theorem weight_only_tile_spec
       | .Err _ => True
       | .Ok t =>
         (t.1.val = 16 ∨ t.1.val = 32 ∨ t.1.val = 64 ∨
-          (facts.family = .BlackwellTcgen05Tmem ∧ 64 ≤ t.2.1.val ∧ t.1.val = 128)) ∧
+          (facts.family = .Tcgen05 ∧ 64 ≤ t.2.1.val ∧ t.1.val = 128)) ∧
         (t.2.1.val = 32 ∨ t.2.1.val = 64 ∨ t.2.1.val = 128) ∧
         (t.2.2.val = 32 ∨ t.2.2.val = 64 ∨
-          (facts.family = .BlackwellTcgen05Tmem ∧ 64 ≤ t.2.1.val ∧ t.2.2.val = 128)) ⦄ := by
+          (facts.family = .Tcgen05 ∧ 64 ≤ t.2.1.val ∧ t.2.2.val = 128)) ⦄ := by
   unfold codegen.gemm.plan.weight_only_tile
   step as ⟨is_gated, _⟩
   have hact_g : (if req.m < req.groups then ok req.m else ok req.groups) ⦃ _ => True ⦄ := by
@@ -10742,7 +10742,7 @@ private theorem weight_only_tile_spec
   rintro ⟨facts1, wide_n_ok⟩ hf1
   dsimp only at hf1
   subst facts1
-  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaIsaFamily × Bool) => p.1 = facts.family)
+  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.ProductPath × Bool) => p.1 = facts.family)
   · cases facts.family <;> simp only [WP.spec_ok]
   rintro ⟨nif, is_blackwell_tc⟩ hnif
   dsimp only at hnif
@@ -10992,7 +10992,7 @@ private theorem plan_weight_only_gmm_spec
       have htn_nz : tile_n.val ≠ 0 := by omega
       cases use_tcgen05
       · simp only [Bool.false_eq_true, ↓reduceIte] at htpb ⊢
-        have hnot_tc : ¬ (facts.family = .BlackwellTcgen05Tmem ∧ 64 ≤ tile_n.val) := fun h => by
+        have hnot_tc : ¬ (facts.family = .Tcgen05 ∧ 64 ≤ tile_n.val) := fun h => by
           have := htc.mpr h; cases this
         have htm_hi : tile_m.val ≤ 64 := by
           rcases htm_raw with h | h | h | ⟨hfam, htn64, _⟩
@@ -11248,7 +11248,7 @@ private theorem block_scaled_was_a_eligible_spec
       b = true →
         req.kind = .GroupedGmm ∧
         (req.scale_mode = .BlockScaledMxFp8 ∨ req.scale_mode = .BlockScaledNvFp4) ∧
-        facts.family = .BlackwellTcgen05Tmem ∧
+        facts.family = .Tcgen05 ∧
         facts.supports_tma = true ∧
         req.uses_clc = false ⦄ := by
   unfold codegen.gemm.plan.block_scaled_was_a_eligible
@@ -11292,7 +11292,7 @@ private theorem is_was_a_request_spec
       b = true →
         req.kind = .GroupedGmm ∧
         (req.scale_mode = .BlockScaledMxFp8 ∨ req.scale_mode = .BlockScaledNvFp4) ∧
-        facts.family = .BlackwellTcgen05Tmem ∧
+        facts.family = .Tcgen05 ∧
         facts.supports_tma = true ∧
         req.uses_clc = false ∧
         (req.requested_tile_m.val = 8 ∨ req.requested_tile_m.val = 16 ∨
@@ -12172,7 +12172,7 @@ private theorem plan_block_scaled_was_a_gmm_with_ep_spec
     (a_tma : Bool) (requested_cluster ep_elem_bytes : Std.U32)
     (hgm : req.kind = .GroupedGmm)
     (hbs : req.scale_mode = .BlockScaledMxFp8 ∨ req.scale_mode = .BlockScaledNvFp4)
-    (hfam : facts.family = .BlackwellTcgen05Tmem)
+    (hfam : facts.family = .Tcgen05)
     (hclc : req.uses_clc = false)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
     (_hm : req.m.val > 0) (_hn : req.n.val > 0) (_hk : req.k.val > 0) :
@@ -12348,7 +12348,7 @@ private theorem plan_block_scaled_was_a_gmm_spec
     (rows : codegen.gemm.plan.GemmRows) (requested_cluster : Std.U32)
     (hgm : req.kind = .GroupedGmm)
     (hbs : req.scale_mode = .BlockScaledMxFp8 ∨ req.scale_mode = .BlockScaledNvFp4)
-    (hfam : facts.family = .BlackwellTcgen05Tmem)
+    (hfam : facts.family = .Tcgen05)
     (hclc : req.uses_clc = false)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
     (hm : req.m.val > 0) (hn : req.n.val > 0) (hk : req.k.val > 0) :
@@ -12369,7 +12369,7 @@ private theorem blackwell_dense_swapped_ab_eligible_spec
       b = true →
         req.kind = .Dense ∧
         req.scale_mode = .None ∧
-        facts.family = .BlackwellTcgen05Tmem ∧
+        facts.family = .Tcgen05 ∧
         facts.supports_tma = true ∧
         req.uses_clc = false ⦄ := by
   unfold codegen.gemm.plan.blackwell_dense_swapped_ab_eligible
@@ -12382,7 +12382,7 @@ private theorem blackwell_dense_swapped_ab_eligible_spec
         (if req.accumulate = true then ok false else ok (¬ req.uses_clc)) ⦃ b =>
           b = true →
             req.kind = .Dense ∧ req.scale_mode = .None ∧
-            facts.family = .BlackwellTcgen05Tmem ∧ facts.supports_tma = true ∧
+            facts.family = .Tcgen05 ∧ facts.supports_tma = true ∧
             req.uses_clc = false ⦄ := by
       cases req.accumulate
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -12487,7 +12487,7 @@ private theorem is_swapped_ab_request_spec
       b = true →
         req.kind = .Dense ∧
         req.scale_mode = .None ∧
-        facts.family = .BlackwellTcgen05Tmem ∧
+        facts.family = .Tcgen05 ∧
         req.uses_clc = false ∧
         ¬ isPackedRaw rows.a_raw ∧ ¬ isPackedRaw rows.b_raw ∧
         ((swappedAbCtaGroupNat req requested_cluster = 1 ∧
@@ -12611,7 +12611,7 @@ private theorem is_swapped_ab_request_spec
 
 @[step]
 private theorem swapped_ab_check_b_n_minor_spec
-    (b_n_minor : Bool) (family : codegen.legalize.NvidiaIsaFamily)
+    (b_n_minor : Bool) (family : codegen.legalize.ProductPath)
     (dtype : codegen.ir.MmaDType) (n local_n : Std.U32) :
     codegen.gemm.plan.swapped_ab_check_b_n_minor b_n_minor family dtype n local_n ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.swapped_ab_check_b_n_minor
@@ -12775,7 +12775,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (rows : codegen.gemm.plan.GemmRows) (requested_cluster : Std.U32)
     (hd : req.kind = .Dense) (hsm : req.scale_mode = .None)
-    (hfam : facts.family = .BlackwellTcgen05Tmem) (hclc : req.uses_clc = false)
+    (hfam : facts.family = .Tcgen05) (hclc : req.uses_clc = false)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
     (hm : req.m.val > 0) (hn : req.n.val > 0) (hk : req.k.val > 0)
     (hcg_tm :
@@ -12958,7 +12958,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
 @[step]
 private theorem gemm_try_double_ctas_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (f : codegen.legalize.ProductPath) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group cluster_ctas warpgroups : Std.U32)
     (persistent a_tma : Bool) (stage_smem smem_bytes splits : Std.U32)
     (active_ctas tmem_turns tmem_columns : Std.U32)
@@ -12966,8 +12966,8 @@ private theorem gemm_try_double_ctas_spec
     (hact : 1 ≤ active_ctas.val)
     (hcmax : tmem_columns.val ≤ facts.max_tmem_columns.val) (hc512 : tmem_columns.val ≤ 512)
     (hturns : tmem_turns.val = 1 ∨ tmem_turns.val = 2)
-    (hc32 : f = .BlackwellTcgen05Tmem → 32 ≤ tmem_columns.val)
-    (hnonbw : f ≠ .BlackwellTcgen05Tmem → tmem_turns.val = 1)
+    (hc32 : f = .Tcgen05 → 32 ≤ tmem_columns.val)
+    (hnonbw : f ≠ .Tcgen05 → tmem_turns.val = 1)
     (hcur_turns : ¬ GemmTmemTakesTurns req f (decide (cta_group = 2#u32)) tile_m.val tile_n.val
         cluster_ctas.val splits.val active_ctas.val persistent → tmem_turns.val = 1) :
     codegen.gemm.plan.gemm_try_double_ctas req f facts (tile_m, tile_n, tile_k, cta_group, cluster_ctas)
@@ -12978,7 +12978,7 @@ private theorem gemm_try_double_ctas_spec
         1 ≤ res.1.val ∧
         res.2.2.val ≤ facts.max_tmem_columns.val ∧ res.2.2.val ≤ 512 ∧
         (res.2.1.val = 1 ∨ res.2.1.val = 2) ∧
-        (f = .BlackwellTcgen05Tmem → 32 ≤ res.2.2.val) ∧
+        (f = .Tcgen05 → 32 ≤ res.2.2.val) ∧
         (¬ GemmTmemTakesTurns req f (decide (cta_group = 2#u32)) tile_m.val tile_n.val
             cluster_ctas.val splits.val res.1.val persistent → res.2.1.val = 1) ⦄ := by
   unfold codegen.gemm.plan.gemm_try_double_ctas
@@ -12994,7 +12994,7 @@ private theorem gemm_try_double_ctas_spec
   apply WP.spec_bind (Pₘ := fun (bw : Bool) =>
     bw = true →
       (req.kind = .Dense ∨ req.kind = .GroupedGmm) ∧
-      f = .BlackwellTcgen05Tmem ∧ req.scale_mode = .None ∧
+      f = .Tcgen05 ∧ req.scale_mode = .None ∧
       cluster_ctas.val = 1 ∧ req.m.val > 0 ∧ req.n.val > 0 ∧
       (tile_m.val = 64 ∨ tile_m.val = 128) ∧ 1 ≤ tile_n.val)
   · cases amp
@@ -13053,7 +13053,7 @@ private theorem gemm_try_double_ctas_spec
           1 ≤ res.1.val ∧
           res.2.2.val ≤ facts.max_tmem_columns.val ∧ res.2.2.val ≤ 512 ∧
           (res.2.1.val = 1 ∨ res.2.1.val = 2) ∧
-          (f = .BlackwellTcgen05Tmem → 32 ≤ res.2.2.val) ∧
+          (f = .Tcgen05 → 32 ≤ res.2.2.val) ∧
           (¬ GemmTmemTakesTurns req f (decide (cta_group = 2#u32)) tile_m.val tile_n.val
               cluster_ctas.val splits.val res.1.val true → res.2.1.val = 1) ⦄ := by
     intro hor
@@ -13069,7 +13069,7 @@ private theorem gemm_try_double_ctas_spec
     cases hbw_c : bw
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       have hamp_t : amp = true := hor.resolve_right (by rw [hbw_c]; decide)
-      have hf_amp : f = .AmpereAdaMmaSync := hamp hamp_t
+      have hf_amp : f = (.MmaSync false) := hamp hamp_t
       have ht1 : tmem_turns.val = 1 := hnonbw (by rw [hf_amp]; intro h; cases h)
       exact ⟨hdc1, hcmax, hc512, hturns, hc32, fun _ => ht1⟩
     simp only [↓reduceIte]
@@ -13155,7 +13155,7 @@ private theorem gemm_try_double_ctas_spec
 
 @[step]
 private theorem tile_requires_both_tma_spec
-    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (exec_family : codegen.legalize.ProductPath)
     (cta_group cluster_ctas tile_n : Std.U32) :
     codegen.gemm.plan.tile_requires_both_tma exec_family cta_group cluster_ctas tile_n ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tile_requires_both_tma
@@ -13182,8 +13182,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
       | .Err _ => True
       | .Ok p => GemmPlanOk p req facts ∧
           (¬ MnTgmm req → ¬ BlockScaledWasA req p → rows.b_n_minor = false → rows.b_tma = rows.a_tma → p.b_uses_tma = p.uses_tma) ∧
-          ((((facts.family = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-             (facts.family = .BlackwellConsumerMmaTma ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
+          ((((facts.family = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+             (facts.family = (.MmaSync true) ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
               (p.uses_tma = true ∨ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)))) ∨
             p.persistent = false) →
             (isPackedRaw rows.a_raw ∨ isPackedRaw rows.b_raw) →
@@ -13283,7 +13283,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
   dsimp only at hlaid ⊢
   obtain ⟨hsw_mn, hsw, hla, hlegal, hkminor, hraw_a, hraw_b⟩ := hlaid
   have hbody :
-      (f = .HopperWgmmaTma → cluster_ctas.val = 2 → loaded.b_tma = true) →
+      (f = .Wgmma → cluster_ctas.val = 2 → loaded.b_tma = true) →
       (do
         let r5 ← codegen.gemm.plan.gemm_threads req f facts warpgroups loaded.a_tma
         let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
@@ -13318,10 +13318,10 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                 | core.ops.control_flow.ControlFlow.Continue val7 =>
                   let (stages, stage_stride_bytes, base_smem) := val7
                   let b5 ← match f with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+                    | (codegen.legalize.ProductPath.MmaSync false) => ok false
+                    | codegen.legalize.ProductPath.Wgmma => ok false
+                    | codegen.legalize.ProductPath.Tcgen05 => ok true
+                    | (codegen.legalize.ProductPath.MmaSync true) => ok false
                   let ep_slack ←
                     if b5 = true then
                       codegen.gemm.plan.blackwell_epilogue_slack_smem req f facts (tile_m, tile_n, tile_k, cluster_ctas)
@@ -13366,8 +13366,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         | .Err _ => True
         | .Ok p => GemmPlanOk p req facts ∧
             (¬ MnTgmm req → ¬ BlockScaledWasA req p → rows.b_n_minor = false → rows.b_tma = rows.a_tma → p.b_uses_tma = p.uses_tma) ∧
-            ((((facts.family = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-               (facts.family = .BlackwellConsumerMmaTma ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
+            ((((facts.family = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+               (facts.family = (.MmaSync true) ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
                 (p.uses_tma = true ∨ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)))) ∨
               p.persistent = false) →
               (isPackedRaw rows.a_raw ∨ isPackedRaw rows.b_raw) →
@@ -13453,7 +13453,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
     have hep_sel :
         (if hop_ep > 0#u32 then ok hop_ep else ok bw_total) ⦃ ep_smem =>
           ep_smem.val ≤ ep_slack.val ∧
-          (((f ≠ .HopperWgmmaTma ∧ f ≠ .BlackwellTcgen05Tmem) ∨
+          (((f ≠ .Wgmma ∧ f ≠ .Tcgen05) ∨
             (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) →
             ep_smem.val = 0) ⦄ := by
       by_cases hh : hop_ep > 0#u32
@@ -13492,7 +13492,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
     dsimp only at hr9
     obtain ⟨hact1, hcmax1, hc512_1, hturns1, hc32_1, hturns1_f⟩ := hr9
     have hexact' : req.kind ≠ .LinearCe →
-        ((facts.family ≠ .HopperWgmmaTma ∧ facts.family ≠ .BlackwellTcgen05Tmem) ∨
+        ((facts.family ≠ .Wgmma ∧ facts.family ≠ .Tcgen05) ∨
           (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) →
         smem_bytes.val = stage_bytes.val * stages.val + gemmStageTrailerNat stages.val := by
       intro hne hnot_hd
@@ -13505,9 +13505,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         · exact Or.inr hk')
       have := hexact hne
       omega
-    have hst8' : (facts.family = .AmpereAdaMmaSync ∨
-        (facts.family = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true)) ∨
-        (WeightOnly req.scale_mode ∧ ¬(facts.family = .BlackwellTcgen05Tmem ∧ 64 ≤ tile_n.val))) → stages.val ≤ 8 := by
+    have hst8' : (facts.family = (.MmaSync false) ∨
+        (facts.family = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true)) ∨
+        (WeightOnly req.scale_mode ∧ ¬(facts.family = .Tcgen05 ∧ 64 ≤ tile_n.val))) → stages.val ≤ 8 := by
       rintro (h | ⟨h, hnt⟩ | ⟨hwo, _⟩)
       · exact hst8 (Or.inl (hf.elim (fun h1 => h1.trans h) (fun h1 => h1.1)))
       · rcases hf with h1 | h1
@@ -13515,8 +13515,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         · exact hst8 (Or.inl h1.1)
       · exact absurd hwo hnot_wo
     have hst_kcap' :
-        (((facts.family = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-          (facts.family = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true) ∧
+        (((facts.family = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+          (facts.family = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true) ∧
            (loaded.a_tma = true ∨ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)))) ∨
          persistent = false) →
         (isPackedRaw rows.a_raw ∨ isPackedRaw rows.b_raw) →
@@ -13524,8 +13524,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         stages.val ≤ pinnedRingKCapNat req.k.val tile_k.val splits.val (isDenseKind req.kind) := by
       intro hreset hpack hntgmm
       have hreset' :
-          ((f = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-           (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
+          ((f = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+           (f = (.MmaSync true) ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
           persistent = false := by
         rcases hreset with (⟨h, hng⟩ | ⟨h, hnt, hok⟩) | hnp
         · exact Or.inl (Or.inl ⟨hf.elim (fun h1 => h1.trans h) (fun h1 => h1.1), hng⟩)
@@ -13540,12 +13540,12 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         rw [hraw_a, hraw_b]; exact hpack
       exact hst_kcap hreset' hpack' hntgmm
     have hhop_ok :
-        facts.family = .HopperWgmmaTma →
+        facts.family = .Wgmma →
         decide (cta_group = 2#u32) = false ∧
         (cluster_ctas.val = 2 → req.kind = .Dense ∧ tile_m.val = 256 ∧ persistent = true ∧
           req.uses_clc = false ∧ loaded.b_tma = true) := by
       intro hfh
-      have hfeq : f = .HopperWgmmaTma := (hcores (Or.inl hfh)).trans hfh
+      have hfeq : f = .Wgmma := (hcores (Or.inl hfh)).trans hfh
       obtain ⟨hcg_h, hcl_h⟩ := hhop_cl hfeq
       refine ⟨hcg1 hcg_h, fun h2 => ?_⟩
       obtain ⟨hkd, htm256, hpr, hclc0⟩ := hcl_h h2
@@ -13559,8 +13559,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
       apply hnt
       rcases hf with h1 | h1
       · rw [← h1]; exact ht
-      · have hne : f ≠ .BlackwellTcgen05Tmem := by rw [h1.1]; intro h; cases h
-        have hfb_ne : facts.family ≠ .BlackwellTcgen05Tmem := fun h => h1.2.1 (Or.inr h)
+      · have hne : f ≠ .Tcgen05 := by rw [h1.1]; intro h; cases h
+        have hfb_ne : facts.family ≠ .Tcgen05 := fun h => h1.2.1 (Or.inr h)
         unfold GemmTmemTakesTurns blackwellAMcastPeersNat at ht ⊢
         generalize hff : facts.family = ff at hfb_ne ⊢
         rcases f with _ | _ | _ | _ <;> try exact absurd rfl hne
@@ -13597,7 +13597,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         rw [← (hkminor hmn (hminor h) (hboth (hminor h) h)).2 (hsync h)]
         exact hl
   have hcont :
-      (f = .HopperWgmmaTma → cluster_ctas.val = 2 → loaded.b_tma = true) →
+      (f = .Wgmma → cluster_ctas.val = 2 → loaded.b_tma = true) →
       (do
         let b4 ← codegen.gemm.plan.tile_requires_both_tma f cta_group cluster_ctas tile_n
         if b4 = true then
@@ -13636,10 +13636,10 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                       | core.ops.control_flow.ControlFlow.Continue val7 =>
                         let (stages, stage_stride_bytes, base_smem) := val7
                         let b5 ← match f with
-                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-                          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+                          | (codegen.legalize.ProductPath.MmaSync false) => ok false
+                          | codegen.legalize.ProductPath.Wgmma => ok false
+                          | codegen.legalize.ProductPath.Tcgen05 => ok true
+                          | (codegen.legalize.ProductPath.MmaSync true) => ok false
                         let ep_slack ←
                           if b5 = true then
                             codegen.gemm.plan.blackwell_epilogue_slack_smem req f facts (tile_m, tile_n, tile_k, cluster_ctas)
@@ -13716,10 +13716,10 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                   | core.ops.control_flow.ControlFlow.Continue val7 =>
                     let (stages, stage_stride_bytes, base_smem) := val7
                     let b5 ← match f with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+                      | (codegen.legalize.ProductPath.MmaSync false) => ok false
+                      | codegen.legalize.ProductPath.Wgmma => ok false
+                      | codegen.legalize.ProductPath.Tcgen05 => ok true
+                      | (codegen.legalize.ProductPath.MmaSync true) => ok false
                     let ep_slack ←
                       if b5 = true then
                         codegen.gemm.plan.blackwell_epilogue_slack_smem req f facts (tile_m, tile_n, tile_k, cluster_ctas)
@@ -13764,8 +13764,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         | .Err _ => True
         | .Ok p => GemmPlanOk p req facts ∧
             (¬ MnTgmm req → ¬ BlockScaledWasA req p → rows.b_n_minor = false → rows.b_tma = rows.a_tma → p.b_uses_tma = p.uses_tma) ∧
-            ((((facts.family = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-               (facts.family = .BlackwellConsumerMmaTma ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
+            ((((facts.family = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+               (facts.family = (.MmaSync true) ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
                 (p.uses_tma = true ∨ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)))) ∨
               p.persistent = false) →
               (isPackedRaw rows.a_raw ∨ isPackedRaw rows.b_raw) →
@@ -13783,7 +13783,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         · rw [ite_eq_right hbt]; exact (WP.spec_ok _).mpr trivial
       · rw [ite_eq_right hat]; exact (WP.spec_ok _).mpr trivial
   clear hbody
-  apply WP.spec_bind (Pₘ := fun b3 : Bool => b3 = true ↔ f = .HopperWgmmaTma)
+  apply WP.spec_bind (Pₘ := fun b3 : Bool => b3 = true ↔ f = .Wgmma)
   · cases f <;> rw [WP.spec_ok] <;> constructor <;> intro h <;> first | rfl | cases h
   intro b3 hb3
   cases b3
@@ -13817,8 +13817,8 @@ private theorem plan_gemm_rows_cluster_spec (req : codegen.gemm.plan.GemmPlanReq
       | .Err _ => True
       | .Ok p => GemmPlanOk p req facts ∧
           (¬ MnTgmm req → ¬ BlockScaledWasA req p → rows.b_n_minor = false → rows.b_tma = rows.a_tma → p.b_uses_tma = p.uses_tma) ∧
-          ((((facts.family = .AmpereAdaMmaSync ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
-             (facts.family = .BlackwellConsumerMmaTma ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
+          ((((facts.family = (.MmaSync false) ∧ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)) ∨
+             (facts.family = (.MmaSync true) ∧ ¬(p.uses_tma = true ∧ p.b_uses_tma = true) ∧
               (p.uses_tma = true ∨ ¬(req.kind = .GroupedGmm ∧ ¬ WeightOnly req.scale_mode)))) ∨
             p.persistent = false) →
             (isPackedRaw rows.a_raw ∨ isPackedRaw rows.b_raw) →
@@ -13836,7 +13836,7 @@ private theorem plan_gemm_rows_cluster_spec (req : codegen.gemm.plan.GemmPlanReq
     · rw [ite_eq_left hrc0]
       by_cases htm128 : req.requested_tile_m = 128#u32
       · rw [ite_eq_left htm128]
-        apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaIsaFamily × Bool) => p.1 = facts.family)
+        apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.ProductPath × Bool) => p.1 = facts.family)
         · cases facts.family <;> simp only [WP.spec_ok]
         rintro ⟨nif, b⟩ hnif
         dsimp only at hnif; subst hnif
@@ -13887,7 +13887,7 @@ private theorem plan_gemm_rows_cluster_spec (req : codegen.gemm.plan.GemmPlanReq
 /-- TMA loads the `dY` of a kernel gradient whose operands lie MN-major only on a family of tensor cores. -/
 @[step]
 private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) :
+    (f : codegen.legalize.ProductPath) :
     codegen.gemm.plan.gemm_a_rows_tma_aligned req f ⦃ b => MnTgmm req → b = true → TensorCores f ⦄ := by
   unfold codegen.gemm.plan.gemm_a_rows_tma_aligned
   step as ⟨g, hg⟩

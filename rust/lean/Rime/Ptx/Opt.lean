@@ -1,4 +1,5 @@
 import Rime.Ptx.Semantics
+import RimePtx.Funs
 import Rime.Cute.Swizzle
 import Lean
 
@@ -320,6 +321,21 @@ theorem preserve_cuts (block rest : List Action) (busy : Bool) :
 /-! Arithmetic on the Aeneas-extracted PTX operations used by the optimizer. -/
 open Aeneas Aeneas.Std Result rime_ptx
 
+/-- The optimizer executes the extracted decision at each candidate
+barrier. A loop-entry edge retains the final cut even when idle. -/
+theorem retain_cut_spec (busy last enters : Bool) :
+    codegen.opt.memory.retain_cut busy last enters ⦃ keep =>
+      keep = (busy || (last && enters)) ⦄ := by
+  cases busy <;> cases last <;> cases enters <;> simp [codegen.opt.memory.retain_cut, WP.spec_ok]
+
+theorem retain_cut_trace (busy last enters : Bool) (rest : List Action) :
+    codegen.opt.memory.retain_cut busy last enters ⦃ keep =>
+      cuts busy (if keep then .sync :: rest else rest) = cuts busy (.sync :: rest) ⦄ := by
+  apply WP.spec_mono (retain_cut_spec busy last enters)
+  intro keep h
+  subst keep
+  cases busy <;> cases last <;> cases enters <;> rfl
+
 theorem thread_part_last (w : Std.U32) (base lane offset : Std.U64) (hw : w.val ≤ 64) :
     (do let t ← codegen.semantics.int_add w base offset
         codegen.semantics.int_add w t lane) ⦃ r =>
@@ -441,6 +457,7 @@ theorem cancel_swizzle (s : rime_cute.swizzle.Swizzle) (x : Std.U32)
 #print axioms load_reuse
 #print axioms store_forward
 #print axioms preserve_cuts
+#print axioms retain_cut_trace
 #print axioms thread_part_last
 #print axioms stride_reduced
 #print axioms hoist_invariant

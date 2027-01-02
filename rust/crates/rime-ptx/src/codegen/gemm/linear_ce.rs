@@ -53,7 +53,7 @@ use crate::codegen::ir::{
     SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
     hopper_setmaxnreg_budgets,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaRequest, ProductPath, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
@@ -1568,13 +1568,13 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let kernel = match planned.exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Tcgen05 => {
             build_linear_ce_blackwell(spec, plan, facts, planned.kernel_name, planned.params)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Wgmma => {
             build_linear_ce_hopper(spec, plan, planned.kernel_name, planned.params)
         }
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductPath::MmaSync(_) => {
             build_linear_ce_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };

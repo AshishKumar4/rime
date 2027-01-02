@@ -62,7 +62,7 @@ use crate::codegen::ir::{
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::legalize::{
-    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request_with_facts,
+    IsaRequest, LegalizedIsaPlan, ProductPath, NvidiaTargetFacts, legalize_nvidia_request_with_facts,
 };
 
 impl From<LayoutError> for RecurrencePlanError {
@@ -89,8 +89,8 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
 /// so 64-row chunk products accumulate directly in warp registers without TMEM round-trips.
 pub(super) fn chunk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
     match facts.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            facts.running(NvidiaIsaFamily::BlackwellConsumerMmaTma).map_err(RecurrencePlanError::Legalize)
+        ProductPath::Tcgen05 => {
+            facts.running(ProductPath::MmaSync(true)).map_err(RecurrencePlanError::Legalize)
         }
         _ => Ok(facts),
     }
@@ -183,7 +183,7 @@ pub fn select_recurrence_tile(
                     // and frees 8 KiB each in `sa_off` and `sb_off` for zero-extra-SMEM pipelined
                     // `wgmma.m64n16k16` off-diagonal `gram::pull`.
                     let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
-                    if facts.family == NvidiaIsaFamily::HopperWgmmaTma
+                    if facts.family == ProductPath::Wgmma
                         && req.decay == DecayKind::PerKeyDim
                         && req.dtype == MmaDType::Bf16
                         && req.key_dim > RECURRENCE_CHUNK

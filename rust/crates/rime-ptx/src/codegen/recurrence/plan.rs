@@ -12,7 +12,7 @@ use rime_cute::SmemStorage;
 use crate::codegen::gemm::plan::derive_gemm_swizzle;
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
-    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
+    IsaLegalityError, ProductPath, NvidiaTargetFacts, dtype_supported_on,
 };
 use crate::codegen::recurrence::{DecayKind, RecurrenceStage};
 
@@ -96,7 +96,7 @@ pub struct RecurrencePlanRequest {
 /// Certified hardware launch plan for Stage 4 recurrence & depthwise conv1d kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecurrenceLaunchPlan {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub chunk_size: u32,
     pub key_dim: u32,
     pub value_block: u32,
@@ -118,7 +118,7 @@ pub struct RecurrenceLaunchPlan {
 /// Tile configuration of a chunked plan (`derive_recurrence_plan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkedRecurrenceConfig {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub stage: RecurrenceStage,
     pub decay: DecayKind,
     pub dtype: MmaDType,
@@ -239,7 +239,7 @@ pub fn tma_outer_box_dim(outer_rows: u32) -> u32 {
 /// `SwizzleMode::None` is legal only for a single 16-byte core-matrix row (`row_bytes == 16`);
 /// swizzled modes (`B32`/`B64`/`B128`) require `row_bytes >= swz && row_bytes % swz == 0`.
 pub fn tma_row_swizzle_ok(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     inner_elems: u32,
     swizzle: SwizzleMode,
@@ -255,7 +255,7 @@ pub fn tma_row_swizzle_ok(
         SwizzleMode::None => {
             if matches!(
                 family,
-                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+                ProductPath::Tcgen05 | ProductPath::Wgmma
             ) {
                 row_bytes == 16
             } else {
@@ -270,7 +270,7 @@ pub fn tma_row_swizzle_ok(
 
 /// Derives the widest hardware-legal TMA swizzle mode for the K/Q operand row (`key_dim`).
 pub fn derive_chunked_swizzle(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     key_dim: u32,
 ) -> SwizzleMode {
@@ -282,12 +282,12 @@ pub fn derive_chunked_swizzle(
 /// widest legal swizzle so asymmetric `(Dk, Dv)` pairs (e.g. `Dk=128, Dv=32` or `Dk=128, Dv=8`)
 /// produce legal TMA descriptors on both `tmap_k` and `tmap_v`.
 pub fn derive_chunked_v_swizzle(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     value_block: u32,
     k_swizzle: SwizzleMode,
 ) -> SwizzleMode {
-    if matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+    if matches!(family, ProductPath::MmaSync(false)) {
         return SwizzleMode::None;
     }
     if tma_row_swizzle_ok(family, dtype, value_block, k_swizzle) {
@@ -336,7 +336,7 @@ fn family_tiles(
     tile_k: u32,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
     match cfg.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Tcgen05 => {
             if cfg.dtype.is_block_scaled_fp4() {
                 if !matches!(cfg.stage, RecurrenceStage::IntraChunkSolve) || tile_m != 128 {
                     return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
@@ -358,7 +358,7 @@ fn family_tiles(
             }
             Ok((tile_m, tile_n, tile_k))
         }
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Wgmma => {
             if !matches!(cfg.stage, RecurrenceStage::IntraChunkSolve)
                 && !matches!(cfg.dtype, MmaDType::Bf16 | MmaDType::F16)
             {
@@ -383,7 +383,7 @@ fn family_tiles(
             }
             Ok((tile_m, tile_n, tile_k))
         }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+        ProductPath::MmaSync(_) => {
             if !matches!(cfg.dtype, MmaDType::Bf16 | MmaDType::F16) {
                 return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
             }
@@ -407,15 +407,15 @@ fn family_tiles(
 /// The threads of a stage's CTA. A chunk's state is one product per row tile of its keys (`tile_m`): a consumer
 /// warpgroup's m64 on Hopper beside its producer warpgroup, a warp's m16 under `mma.sync`. Every other stage's tile is
 /// one product, which `mma.sync` takes as four warps; Blackwell's tensor memory takes any tile with one warpgroup.
-fn chunked_threads(family: NvidiaIsaFamily, stage: RecurrenceStage, tile_m: u32) -> Option<u32> {
+fn chunked_threads(family: ProductPath, stage: RecurrenceStage, tile_m: u32) -> Option<u32> {
     let state = matches!(stage, RecurrenceStage::InterChunkState);
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Wgmma => {
             let consumers = if state { tile_m / 64 } else { 1 };
             (consumers + 1).checked_mul(128)
         }
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => Some(128),
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+        ProductPath::Tcgen05 => Some(128),
+        ProductPath::MmaSync(_) => {
             if state {
                 (tile_m / 16).checked_mul(32)
             } else {
@@ -543,7 +543,7 @@ pub fn derive_chunked_recurrence_resources(
     let smem_bytes = derive_chunked_smem_layout(cfg)?.total_bytes;
     let direct_pkd_gram = matches!(cfg.stage, RecurrenceStage::IntraChunkSolve)
         && matches!(cfg.decay, DecayKind::PerKeyDim);
-    let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let is_blackwell_dc = matches!(cfg.family, ProductPath::Tcgen05);
     let tmem_columns: u32 = if is_blackwell_dc && !direct_pkd_gram {
         let base: u32 = match cfg.stage {
             RecurrenceStage::IntraChunkSolve => cfg.chunk_size,
@@ -1028,9 +1028,9 @@ pub(super) fn carry_register_bytes(
     bytes: u32,
     extra_fixed: u32,
 ) -> u32 {
-    let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
+    let owners = if matches!(facts.family, ProductPath::Tcgen05) { 64 } else { 128 };
     let fixed = match (facts.family, decay) {
-        (NvidiaIsaFamily::AmpereAdaMmaSync, DecayKind::PerHead) => 128,
+        (ProductPath::MmaSync(false), DecayKind::PerHead) => 128,
         _ => 120,
     };
     let registers = fixed + extra_fixed + bytes / (2 * owners);
@@ -1047,7 +1047,7 @@ pub(super) fn wy_copies_ahead(
     value_dim: u32,
     elem_bytes: u32,
 ) -> bool {
-    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
+    !matches!(facts.family, ProductPath::Wgmma)
         && value_block == value_dim
         && elem_bytes == 2
 }
@@ -1061,8 +1061,8 @@ pub(super) fn resident_backward_tiles_mode(
     let elem_bytes = chunk_elem_bytes(req.dtype);
     let single = is_wy_key && vb == req.value_dim;
     let overlay_h_ds = single && !striped;
-    let uses_tmem = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let align_1024 = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && elem_bytes == 2;
+    let uses_tmem = matches!(facts.family, ProductPath::Tcgen05);
+    let align_1024 = matches!(facts.family, ProductPath::Wgmma) && elem_bytes == 2;
     let full = backward_tiles(
         is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem, align_1024, elem_bytes, striped,
     )?;
@@ -1264,7 +1264,7 @@ fn chunk_bwd_tmem_cols(
     if smem_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
-    let tmem_columns: u32 = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    let tmem_columns: u32 = if matches!(facts.family, ProductPath::Tcgen05) {
         let raw_cols = chunk_bwd_tmem_cols(is_wy_key, req.decay, chunk_size, vb)?;
         let rounded = round_tmem_cols(raw_cols)?;
         if rounded > facts.max_tmem_columns {

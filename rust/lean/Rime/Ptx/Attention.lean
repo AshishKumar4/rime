@@ -65,25 +65,25 @@ def alignedTileBytesNat (dt : codegen.ir.MmaDType) (elems : Nat) : Nat :=
 
 /-- Exact PV contraction K extent matching `prefill_pv_k` (Blackwell DC forward pads `block_kv`
 up to a multiple of `tcgen05K dtype`, e.g. `16 -> 32` for `F8E4M3`). -/
-def prefillPvK (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
+def prefillPvK (family : codegen.legalize.ProductPath) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (block_kv : Nat) : Nat :=
   match family with
-  | .BlackwellTcgen05Tmem =>
+  | .Tcgen05 =>
     if is_bwd = true then block_kv else alignUp block_kv (tcgen05K dtype)
   | _ => block_kv
 
 /-- The sets of key and value tiles a forward keeps (`key_tile_sets`): one a stage, but one for all where the threads that
 multiply a stage take a cache of codes (`staged` bytes a key) into the tiles right before (`mma.sync`). -/
-def keyTileSets (family : codegen.legalize.NvidiaIsaFamily) (stages staged : Nat) : Nat :=
+def keyTileSets (family : codegen.legalize.ProductPath) (stages staged : Nat) : Nat :=
   match family with
-  | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => if 0 < staged then 1 else stages
+  | (.MmaSync false) | (.MmaSync true) => if 0 < staged then 1 else stages
   | _ => stages
 
 /-- The staging areas of a cache of codes a forward keeps (`code_areas`): a stage each where the threads that multiply a
 stage take it into the tiles, two for a loader of its own, whose stages alternate between them. -/
-def codeAreas (family : codegen.legalize.NvidiaIsaFamily) (stages : Nat) : Nat :=
+def codeAreas (family : codegen.legalize.ProductPath) (stages : Nat) : Nat :=
   match family with
-  | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => stages
+  | (.MmaSync false) | (.MmaSync true) => stages
   | _ => 2
 
 /-- The parts a forward's value head splits into (`value_parts`), each a CTA's: the fewest of at most 256 columns; a
@@ -106,7 +106,7 @@ def valuesShareKeys (is_bwd values_in_key : Bool) (staged cta_div bkv pv_k part_
 
 /-- The value columns each stage of a prefill CTA holds beside its keys (`derive_prefill_resources`): none where a
 forward reads them from its keys' tile (`valuesShareKeys`), else its part of the value head (`valuePart`). -/
-def prefillLocalDv (family : codegen.legalize.NvidiaIsaFamily) (is_bwd values_in_key : Bool)
+def prefillLocalDv (family : codegen.legalize.ProductPath) (is_bwd values_in_key : Bool)
     (dtype : codegen.ir.MmaDType) (staged bkv dv : Nat) : Nat :=
   if valuesShareKeys is_bwd values_in_key staged 1 bkv (prefillPvK family is_bwd dtype bkv)
       (tileBytesNat dtype (valuePart is_bwd dv)) (tileBytesNat dtype dv) then 0
@@ -114,16 +114,16 @@ def prefillLocalDv (family : codegen.legalize.NvidiaIsaFamily) (is_bwd values_in
 
 theorem valuePart_bwd (dv : Nat) : valuePart true dv = dv := by simp [valuePart, valueParts]
 
-theorem prefillLocalDv_bwd (family : codegen.legalize.NvidiaIsaFamily) (values_in_key : Bool)
+theorem prefillLocalDv_bwd (family : codegen.legalize.ProductPath) (values_in_key : Bool)
     (dtype : codegen.ir.MmaDType) (staged bkv dv : Nat) : prefillLocalDv family true values_in_key dtype staged bkv dv = dv := by
   simp [prefillLocalDv, valuesShareKeys, valuePart_bwd]
 
 /-- The bytes of a prefill forward's barriers a stage (`ring_barrier_bytes`): the keys' two, and where a Hopper forward's
 values have a ring of their own (`hopper_values_ring`: a tile of their own, `dv` columns, no cache of codes, two stages)
 theirs. -/
-def ringBarrierBytes (family : codegen.legalize.NvidiaIsaFamily) (dv staged stages : Nat) : Nat :=
+def ringBarrierBytes (family : codegen.legalize.ProductPath) (dv staged stages : Nat) : Nat :=
   match family with
-  | .HopperWgmmaTma => if 0 < dv ∧ staged = 0 ∧ stages = 2 then 32 else 16
+  | .Wgmma => if 0 < dv ∧ staged = 0 ∧ stages = 2 then 32 else 16
   | _ => 16
 
 /-- The type of the output gradient's tiles (`grad_dtype`): fp32 words, as TF32's, where it arrives in fp32 (`split`,
@@ -133,16 +133,16 @@ def gradDt (dtype : codegen.ir.MmaDType) (split : Bool) : codegen.ir.MmaDType :=
 
 /-- Whether a family's products take an fp32 output gradient's halves from tiles of their own (`halves_tiled`):
 `wgmma`'s and `tcgen05`'s. -/
-def halvesTiled : codegen.legalize.NvidiaIsaFamily → Bool
-  | .HopperWgmmaTma | .BlackwellTcgen05Tmem => true
+def halvesTiled : codegen.legalize.ProductPath → Bool
+  | .Wgmma | .Tcgen05 => true
   | _ => false
 
 /-- The shared memory of an fp32 output gradient's halves' tiles, `elems` of them in `dtype` (`halves_bytes`). -/
-def halvesBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
+def halvesBytes (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
   if split = true ∧ halvesTiled family = true then 2 * alignedTileBytesNat dtype elems else 0
 
 /-- A delta call's tiles of its output gradient (`delta_grad_bytes`): its halves' or its words'. -/
-def deltaGradBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
+def deltaGradBytes (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
   if split = true ∧ halvesTiled family = true then halvesBytes family dtype split elems
   else alignedTileBytesNat (gradDt dtype split) elems
 
@@ -184,9 +184,9 @@ def prefillSplitsKeyTile (bkv hd dv : Nat) (keys : Bool) : Bool :=
   keys && decide (512 < hd + dv + max bkv hd)
 
 /-- Whether Blackwell `BackwardDq` packs `dS` in disjoint TMEM columns (`dq_packs_ds_in_tmem`). -/
-def dqPacksDsInTmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (bkv hd : Nat) : Bool :=
+def dqPacksDsInTmem (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (bkv hd : Nat) : Bool :=
   match family with
-  | .BlackwellTcgen05Tmem =>
+  | .Tcgen05 =>
     let base := hd + 2 * bkv
     if base > 512 then false
     else
@@ -197,21 +197,21 @@ def dqPacksDsInTmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen
   | _ => false
 
 /-- Whether Blackwell `BackwardDq` uses asymmetric `2*K + 1*V` staging (`dq_asym_staged`). -/
-def dqAsymStaged (family : codegen.legalize.NvidiaIsaFamily) (is_bwd walks_keys : Bool)
+def dqAsymStaged (family : codegen.legalize.ProductPath) (is_bwd walks_keys : Bool)
     (dtype : codegen.ir.MmaDType) (bq bkv hd dv stages : Nat) (split : Bool) : Bool :=
   is_bwd && walks_keys &&
-  (match family with | .BlackwellTcgen05Tmem => true | _ => false) &&
+  (match family with | .Tcgen05 => true | _ => false) &&
   decide (stages = 1) && !split &&
   decide (bq = 128) && decide (bkv = 64) &&
   decide (hd > 128 ∨ dv > 128) && decide (hd ≤ 256) && decide (dv ≤ 256) &&
   dqPacksDsInTmem family dtype bkv hd
 
 /-- Whether Blackwell split-CTA backward uses the `128x64` BF16/FP8 ping-pong layout (`split_bf16_128_bwd`). -/
-def splitBf16128Bwd (family : codegen.legalize.NvidiaIsaFamily) (is_bwd walks_keys : Bool)
+def splitBf16128Bwd (family : codegen.legalize.ProductPath) (is_bwd walks_keys : Bool)
     (dtype : codegen.ir.MmaDType) (bq bkv hd dv : Nat)
     (key_grads query_grads adds_query_grads : Bool) (stages : Nat) (split ordered : Bool) : Bool :=
   is_bwd && !walks_keys &&
-  (match family with | .BlackwellTcgen05Tmem => true | _ => false) &&
+  (match family with | .Tcgen05 => true | _ => false) &&
   (match dtype with | .F16 => false | _ => true) &&
   decide (stages = 1) && !split && !ordered &&
   key_grads && query_grads && !adds_query_grads &&
@@ -222,7 +222,7 @@ def splitBf16128Bwd (family : codegen.legalize.NvidiaIsaFamily) (is_bwd walks_ke
 /-- Exact minimum shared memory bytes for a prefill tile (`compute_prefill_smem_for_cfg`), matching
 forward (Q + KV stages + code areas + trailer) and backward (header + held + ring + P/dS or
 Blackwell `split_bf16_128` / `dq_asym` / TMEM `dS` layouts, `dQ` writeback floor, `owns`, and band scratch). -/
-def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
+def prefillSmemBytesMin (family : codegen.legalize.ProductPath) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (split : Bool) (local_q local_kv hd dv block_kv stages staged : Nat)
     (key_grads queries adds_query_grads owns keys ordered one_walk : Bool) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
@@ -252,18 +252,18 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
 
 /-- Whether a backward CTA holds a third tile of probabilities (`owns_probability_tile`): on Blackwell, where the bias's
 gradient reads probabilities other than `dV`'s (`keeps`) and the CTA makes `dV` of a tile of keys it holds alone. -/
-def ownsProbTile (family : codegen.legalize.NvidiaIsaFamily) (bkv hd dv : Nat) (keys keeps : Bool) : Bool :=
+def ownsProbTile (family : codegen.legalize.ProductPath) (bkv hd dv : Nat) (keys keeps : Bool) : Bool :=
   if keeps then
     if keys then
       match family with
-      | .BlackwellTcgen05Tmem => !prefillSplitsKeyTile bkv hd dv keys
+      | .Tcgen05 => !prefillSplitsKeyTile bkv hd dv keys
       | _ => false
     else false
   else false
 
 /-- The columns `P` packs a Blackwell forward's `block_kv` scores into. -/
 def prefillPCols (dtype : codegen.ir.MmaDType) (bkv : Nat) : Nat :=
-  prefillPvK .BlackwellTcgen05Tmem false dtype bkv * mmaElemBits dtype / 32
+  prefillPvK .Tcgen05 false dtype bkv * mmaElemBits dtype / 32
 
 private theorem bkv_hd_le_prefillTmemNeed (p q bkv hd stages : Nat) :
     bkv + hd ≤ prefillTmemNeed false p q bkv hd stages := by
@@ -283,18 +283,18 @@ def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
   | _ => 128#u32
 
 /-- Whether Hopper backward reduces `dQ` via TMA (`hopper_reduces_dq`): `4 * local_q * hd ≤ q_slot + do_slot`. -/
-def hopperReducesDq (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+def hopperReducesDq (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (split : Bool) (local_q hd dv : Nat) : Bool :=
   match family with
-  | .HopperWgmmaTma =>
+  | .Wgmma =>
     decide (local_q * hd * 4 ≤ alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv))
   | _ => false
 
 /-- The shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
-def hopperDqBufBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+def hopperDqBufBytes (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (walks_keys adds_dq split ordered : Bool) (local_q hd dv : Nat) : Nat :=
   match family with
-  | .HopperWgmmaTma =>
+  | .Wgmma =>
     if walks_keys = false ∧ adds_dq = true ∧ ordered = false ∧
        hd ≤ (wideLimit dtype).val ∧ dv ≤ (wideLimit dtype).val ∧
        hopperReducesDq family dtype split local_q hd dv = true
@@ -309,26 +309,26 @@ def hopperFittedDqBufBytes (base dq_buf max_smem : Nat) : Nat :=
 /-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide (a backward's at
 most 256, a forward's as wide as shared memory holds its tiles) and values `value_dim` wide, a part of which
 (`valuePart`, a backward's whole) is the `N` of `P · V`, in `dtype`. -/
-def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (is_bwd : Bool)
+def PrefillFamilyTilesOk (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (is_bwd : Bool)
     (block_q block_kv head_dim value_dim : Nat) : Prop :=
   16 ≤ block_kv ∧ block_kv ≤ 256 ∧ block_kv % 16 = 0 ∧
   16 ≤ head_dim ∧ (is_bwd = true → head_dim ≤ 256) ∧ head_dim % 16 = 0 ∧
   16 ≤ value_dim ∧ valuePart is_bwd value_dim ≤ 256 ∧ value_dim % 16 = 0 ∧
-  (family = .BlackwellTcgen05Tmem →
+  (family = .Tcgen05 →
     (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false) ∨ (block_q = 32 ∧ is_bwd = true)) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
-  (family ≠ .BlackwellTcgen05Tmem →
+  (family ≠ .Tcgen05 →
     (block_q = 64 ∨
       (block_q = 128 ∧ (is_bwd = false ∨
-        (family ≠ .HopperWgmmaTma ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val) ∨
-        (family = .HopperWgmmaTma ∧ head_dim ≤ 64 ∧ value_dim ≤ 64))) ∨
-      (block_q = 192 ∧ is_bwd = false ∧ family = .HopperWgmmaTma) ∨
-      (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
+        (family ≠ .Wgmma ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val) ∨
+        (family = .Wgmma ∧ head_dim ≤ 64 ∧ value_dim ≤ 64))) ∨
+      (block_q = 192 ∧ is_bwd = false ∧ family = .Wgmma) ∨
+      (block_q = 32 ∧ is_bwd = true ∧ family ≠ .Wgmma)) ∧
     (is_bwd = true → block_kv = block_q ∨
       (block_q = 64 ∧ block_kv = 128 ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val)) ∧
-    (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
+    (family ≠ .Wgmma → block_kv ≤ 128) ∧
     (is_bwd = true → (wideLimit dtype).val < head_dim ∨ (wideLimit dtype).val < value_dim →
-      block_q = 32 ∨ (block_q = 64 ∧ dtype ≠ .Tf32) ∨ family = .HopperWgmmaTma))
+      block_q = 32 ∨ (block_q = 64 ∧ dtype ≠ .Tf32) ∨ family = .Wgmma))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
     (ha : a = 8 ∨ a = 16 ∨ a = 32 ∨ a = 64)
@@ -688,7 +688,7 @@ theorem derive_decode_kv_splits_spec
 
 /-- The shared memory of a delta call from the output (`output_delta_resources`): zero in default coalesced vector
 mode (`!accurate`), or the header and its tiles of `dO` and of `O`'s `min(bkv, bq)` rows in `accurate` mode. -/
-def outputDeltaSmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split accurate : Bool)
+def outputDeltaSmem (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (split accurate : Bool)
     (bq bkv dv : Nat) : Nat :=
   if accurate then 1024 + deltaGradBytes family dtype split (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
   else 0
@@ -739,7 +739,7 @@ private def PrefillCandOkWalk
   128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 1024 ∧
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
-  (facts.family = .BlackwellTcgen05Tmem →
+  (facts.family = .Tcgen05 →
     ((deltaOfOutput is_bwd makes = false ∨ accurate = true) → 32 ≤ res.tmem_columns.val) ∧
     (is_bwd = true →
       if deltaOfOutput is_bwd makes then (accurate = true → min block_kv.val block_q.val ≤ res.tmem_columns.val)
@@ -842,7 +842,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
       req.staged_key_bytes.val true true false (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val true req.keeps_probabilities) false false
       (walksOneTile false req.mask p.block_q.val p.block_kv.val)
       ≤ p.smem_bytes.val ∧
-    (facts.family = .BlackwellTcgen05Tmem →
+    (facts.family = .Tcgen05 →
       32 ≤ p.tmem_columns.val ∧
       prefillTmemNeed (walksOneTile false req.mask p.block_q.val p.block_kv.val) (prefillPCols req.dtype p.block_kv.val)
         p.block_q.val p.block_kv.val (valuePart false p.value_dim.val) p.stages.val ≤ p.tmem_columns.val)) ∧
@@ -861,7 +861,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
         (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads req.keeps_probabilities)
         (backwardWalksKeys true req.makes) req.makes.ordered_band (walksOneTile true req.mask p.block_q.val p.block_kv.val)
         ≤ p.smem_bytes.val) ∧
-    (facts.family = .BlackwellTcgen05Tmem →
+    (facts.family = .Tcgen05 →
       ((deltaOfOutput true req.makes = false ∨ req.accurate = true) → 32 ≤ p.tmem_columns.val) ∧
       (if deltaOfOutput true req.makes then (req.accurate = true → min p.block_kv.val p.block_q.val ≤ p.tmem_columns.val)
        else prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads
@@ -1142,7 +1142,7 @@ private theorem checked_aligned_tile_bytes_spec (dt : codegen.ir.MmaDType) (elem
 
 /-- Whether a family's products take an fp32 gradient's halves from tiles (`halves_tiled`), as `halvesTiled` has it. -/
 @[step]
-private theorem halves_tiled_spec (family : codegen.legalize.NvidiaIsaFamily) :
+private theorem halves_tiled_spec (family : codegen.legalize.ProductPath) :
     codegen.attention.plan.halves_tiled family ⦃ b => b = halvesTiled family ⦄ := by
   unfold codegen.attention.plan.halves_tiled halvesTiled
   cases family <;> simp
@@ -1179,7 +1179,7 @@ private theorem band_scratch_bytes_spec (ordered keys : Bool) (local_q block_kv 
 
 /-- An fp32 gradient's halves' tiles (`halves_bytes`), as `halvesBytes` has them. -/
 @[step]
-private theorem halves_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+private theorem halves_bytes_spec (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (split : Bool) (elems : Std.U32) :
     codegen.attention.plan.halves_bytes family dtype split elems ⦃ r =>
       match r with
@@ -1210,7 +1210,7 @@ private theorem halves_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (d
 
 /-- A delta call's tiles of its output gradient (`delta_grad_bytes`), as `deltaGradBytes` has them. -/
 @[step]
-private theorem delta_grad_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+private theorem delta_grad_bytes_spec (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (split : Bool) (elems : Std.U32) :
     codegen.attention.plan.delta_grad_bytes family dtype split elems ⦃ r =>
       match r with
@@ -1546,7 +1546,7 @@ private theorem round_tmem_columns_spec (needed : Std.U32) :
 
 @[step]
 private theorem dq_packs_ds_in_tmem_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (block_kv head_dim : Std.U32) :
     codegen.attention.plan.dq_packs_ds_in_tmem family dtype block_kv head_dim ⦃ b =>
       b = dqPacksDsInTmem family dtype block_kv.val head_dim.val ⦄ := by
@@ -1594,7 +1594,7 @@ private theorem dq_packs_ds_in_tmem_spec
 
 @[step]
 private theorem dq_asym_staged_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd walks_keys : Bool)
+    (family : codegen.legalize.ProductPath) (is_bwd walks_keys : Bool)
     (dtype : codegen.ir.MmaDType) (block_q block_kv head_dim value_dim stages : Std.U32)
     (split_grads : Bool) :
     codegen.attention.plan.dq_asym_staged family is_bwd walks_keys dtype block_q block_kv head_dim value_dim stages split_grads ⦃ b =>
@@ -1670,7 +1670,7 @@ private theorem dq_asym_staged_spec
 
 @[step]
 private theorem split_bf16_128_bwd_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd walks_keys : Bool)
+    (family : codegen.legalize.ProductPath) (is_bwd walks_keys : Bool)
     (dtype : codegen.ir.MmaDType) (block_q block_kv head_dim value_dim : Std.U32)
     (key_grads query_grads adds_query_grads : Bool) (stages : Std.U32)
     (split_grads ordered_band : Bool) :
@@ -1748,7 +1748,7 @@ private theorem split_bf16_128_bwd_spec
 
 @[step]
 private theorem derive_prefill_tmem_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd walks_keys one_tile : Bool)
+    (family : codegen.legalize.ProductPath) (is_bwd walks_keys one_tile : Bool)
     (local_q block_kv head_dim value_dim : Std.U32) (key_grads query_grads adds_query_grads : Bool)
     (p_cols stages max_tmem_columns : Std.U32) :
     codegen.attention.plan.derive_prefill_tmem family is_bwd walks_keys one_tile local_q block_kv head_dim value_dim key_grads
@@ -1758,7 +1758,7 @@ private theorem derive_prefill_tmem_spec
       | .Err _ => True
       | .Ok c =>
         c.val ≤ max_tmem_columns.val ∧ c.val ≤ 512 ∧
-        (family = .BlackwellTcgen05Tmem →
+        (family = .Tcgen05 →
           32 ≤ c.val ∧
           (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val key_grads query_grads adds_query_grads ≤ c.val) ∧
           (is_bwd = false →
@@ -1785,10 +1785,10 @@ private theorem derive_prefill_tmem_spec
       · simp only [hgt, ↓reduceIte, WP.spec_ok]
       · simp only [hgt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, hc32, hc512, hvc hle512⟩
   cases family with
-  | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+  | warp | group | bulk =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     exact ⟨Nat.zero_le _, by decide, fun h => nomatch h⟩
-  | BlackwellTcgen05Tmem =>
+  | tensor =>
     simp only [bind_ok, ↓reduceIte]
     cases is_bwd
     · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1948,7 +1948,7 @@ private theorem query_slot_bytes_spec
 /-- Hopper TMA `dQ` reduction eligibility (`hopper_reduces_dq`), exact against `hopperReducesDq`. -/
 @[step]
 private theorem hopper_reduces_dq_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (block_q head_dim value_dim : Std.U32) (split_grads : Bool) :
     codegen.attention.plan.hopper_reduces_dq family dtype block_q head_dim value_dim split_grads ⦃ r =>
       match r with
@@ -2006,7 +2006,7 @@ private theorem hopper_reduces_dq_spec
 /-- Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`), as `hopperDqBufBytes` has it. -/
 @[step]
 private theorem hopper_dq_buf_bytes_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (walks_keys adds_dq split ordered : Bool) (local_q head_dim value_dim : Std.U32) :
     codegen.attention.plan.hopper_dq_buf_bytes family dtype walks_keys adds_dq split ordered
       local_q head_dim value_dim ⦃ r =>
@@ -2489,7 +2489,7 @@ private theorem with_probability_slots_spec (ring : Std.U32) (vw : Option Std.U3
 
 /-- `forward_part_ctas` never panics. -/
 @[step]
-private theorem forward_part_ctas_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+private theorem forward_part_ctas_spec (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (values_in_key : Bool) (staged block_q block_kv value_dim : Std.U32) :
     codegen.attention.plan.forward_part_ctas family dtype values_in_key staged block_q block_kv value_dim
       ⦃ _ => True ⦄ := by
@@ -2582,7 +2582,7 @@ private theorem hopper_bwd_consumers_spec (walks_keys wide : Bool) (local_q bloc
 
 @[step]
 private theorem validate_prefill_tiles_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
+    (family : codegen.legalize.ProductPath) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q block_kv head_dim value_dim : Std.U32) (uses_cta_group_2 : Bool) :
     codegen.attention.plan.validate_prefill_tiles family is_bwd dtype local_q block_kv head_dim value_dim
       uses_cta_group_2 ⦃ r =>
@@ -2695,7 +2695,7 @@ private theorem validate_prefill_tiles_spec
         | Err _ => trivial
         | Ok _ => exact ⟨by scalar_tac, hr⟩
   cases family with
-  | BlackwellTcgen05Tmem =>
+  | tensor =>
     simp only [bind_ok, ↓reduceIte]
     step as ⟨bfp4⟩
     cases bfp4
@@ -2766,7 +2766,7 @@ private theorem validate_prefill_tiles_spec
               · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte, WP.spec_ok]
-  | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+  | warp | group | bulk =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     apply WP.spec_bind (warp_mma_takes_spec _ dtype)
     intro takes _
@@ -2931,7 +2931,7 @@ private theorem validate_prefill_tiles_spec
       · simp only [↓reduceIte, WP.spec_ok]
 
 /-- Whether a backward CTA holds a third tile of probabilities (`ownsProbTile`). -/
-private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaFamily)
+private theorem owns_probability_tile_spec (family : codegen.legalize.ProductPath)
     (block_kv head_dim value_dim : Std.U32) (key_grads keeps : Bool) :
     codegen.attention.plan.owns_probability_tile family block_kv head_dim value_dim key_grads keeps ⦃ b =>
       b = ownsProbTile family block_kv.val head_dim.val value_dim.val key_grads keeps ⦄ := by
@@ -2942,7 +2942,7 @@ private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaF
   cases b <;> decide
 
 @[step]
-private theorem key_tile_sets_spec (family : codegen.legalize.NvidiaIsaFamily) (stages staged : Std.U32) :
+private theorem key_tile_sets_spec (family : codegen.legalize.ProductPath) (stages staged : Std.U32) :
     codegen.attention.plan.key_tile_sets family stages staged ⦃ n => n.val = keyTileSets family stages.val staged.val ⦄ := by
   unfold codegen.attention.plan.key_tile_sets
   by_cases h : staged > 0#u32
@@ -2952,19 +2952,19 @@ private theorem key_tile_sets_spec (family : codegen.legalize.NvidiaIsaFamily) (
     cases family <;> simp [keyTileSets, h, h']
 
 @[step]
-private theorem code_areas_spec (family : codegen.legalize.NvidiaIsaFamily) (stages : Std.U32) :
+private theorem code_areas_spec (family : codegen.legalize.ProductPath) (stages : Std.U32) :
     codegen.attention.plan.code_areas family stages ⦃ n => n.val = codeAreas family stages.val ⦄ := by
   unfold codegen.attention.plan.code_areas
   cases family <;> simp [codeAreas]
 
 /-- A prefill forward's barriers a stage (`ring_barrier_bytes`): `ringBarrierBytes`. -/
 @[step]
-private theorem ring_barrier_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (local_dv staged stages : Std.U32) :
+private theorem ring_barrier_bytes_spec (family : codegen.legalize.ProductPath) (local_dv staged stages : Std.U32) :
     codegen.attention.plan.ring_barrier_bytes family local_dv staged stages ⦃ b =>
       b.val = ringBarrierBytes family local_dv.val staged.val stages.val ⦄ := by
   unfold codegen.attention.plan.ring_barrier_bytes codegen.attention.plan.hopper_values_ring ringBarrierBytes
   cases family
-  case HopperWgmmaTma =>
+  case group =>
     by_cases h1 : local_dv > 0#u32
     · have h1' : 0 < local_dv.val := by scalar_tac
       by_cases h2 : staged = 0#u32
@@ -3715,7 +3715,7 @@ private theorem derive_prefill_resources_spec
           cfg.walks_keys cfg.ordered_band cfg.one_walk_tile ≤ res.smem_bytes.val ∧
         128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 1024 ∧
         res.tmem_columns.val ≤ 512 ∧
-        (cfg.family = .BlackwellTcgen05Tmem →
+        (cfg.family = .Tcgen05 →
           32 ≤ res.tmem_columns.val ∧
           (cfg.is_bwd = true →
             prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.query_grads cfg.adds_query_grads ≤
@@ -3756,19 +3756,19 @@ private theorem derive_prefill_resources_spec
         have hlkv_eq : local_kv.val = cfg.block_kv.val := by rw [hlkv, hdiv_val, Nat.div_one]
         have hfam :
             (match cfg.family with
-             | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-             | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-             | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-             | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)) ⦃ q =>
-              q.1 = cfg.family ∧ (q.2 = true ↔ cfg.family = .BlackwellTcgen05Tmem) ⦄ := by
+             | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), false)
+             | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, false)
+             | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)
+             | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), false)) ⦃ q =>
+              q.1 = cfg.family ∧ (q.2 = true ↔ cfg.family = .Tcgen05) ⦄ := by
           cases cfg.family <;> simp [WP.spec_ok]
         apply WP.spec_bind hfam
         rintro ⟨nif, is_blackwell_dc⟩ ⟨hnif, hbw_iff⟩
         dsimp at hnif hbw_iff ⊢
         have hhop :
             (match nif with
-             | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-             | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
+             | (.MmaSync false) => ok false | .Wgmma => ok true
+             | .Tcgen05 => ok false | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
           cases nif <;> simp only [WP.spec_ok]
         apply WP.spec_bind hhop
         intro is_hopper _
@@ -3848,7 +3848,7 @@ private theorem derive_prefill_resources_spec
             have hpb := attn_u32_checked_mul_some hpm
             dsimp only
             step as ⟨p_cols, hp_cols⟩
-            have hpc : cfg.family = .BlackwellTcgen05Tmem → cfg.is_bwd = false →
+            have hpc : cfg.family = .Tcgen05 → cfg.is_bwd = false →
                 p_cols.val = prefillPCols cfg.dtype cfg.block_kv.val := by
               intro hbw hfw
               unfold prefillPCols
@@ -3859,7 +3859,7 @@ private theorem derive_prefill_resources_spec
             | Ok tmem =>
               simp only [attn_try_branch_ok, bind_ok]
               rw [hnif, hlq_eq, hpart] at hr2
-              have htm : cfg.family = .BlackwellTcgen05Tmem →
+              have htm : cfg.family = .Tcgen05 →
                   32 ≤ tmem.val ∧
                   (cfg.is_bwd = true →
                     prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.query_grads
@@ -3938,7 +3938,7 @@ private theorem walks_one_key_tile_spec (is_bwd : Bool) (mask : codegen.attentio
 /-- A delta call from the output takes its own kernel's resources (`output_delta_resources`): the header and its two
 tiles, 128 threads, and on Blackwell `dP`'s columns, a power of two from 32 that its rows fill. -/
 @[step]
-private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+private theorem output_delta_resources_spec (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (block_q block_kv value_dim : Std.U32) (split accurate : Bool) :
     codegen.attention.plan.output_delta_resources family dtype block_q block_kv value_dim split accurate ⦃ r =>
       match r with
@@ -3946,10 +3946,10 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
       | .Ok res => outputDeltaSmem family dtype split accurate block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
           res.threads_per_block.val = (if accurate then
             (match family with
-             | .BlackwellTcgen05Tmem => 128
+             | .Tcgen05 => 128
              | _ => if 64 < block_q.val then 256 else 128)
           else 512) ∧ res.tmem_columns.val ≤ 512 ∧
-          (family = .BlackwellTcgen05Tmem → accurate = true →
+          (family = .Tcgen05 → accurate = true →
             32 ≤ res.tmem_columns.val ∧ (min block_kv.val block_q.val ≤ 512 → min block_kv.val block_q.val ≤ res.tmem_columns.val)) ⦄ := by
   unfold codegen.attention.plan.output_delta_resources
   apply WP.spec_bind (Pₘ := fun (rows : U32) => rows.val = min block_kv.val block_q.val)
@@ -4010,7 +4010,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
                     simp only [↓reduceIte]
                     omega
                   cases family
-                  case BlackwellTcgen05Tmem =>
+                  case tensor =>
                     simp only [bind_ok, ↓reduceIte]
                     step as ⟨tc, _, htc32, htc512, htc_le⟩
                     exact ⟨hsm, by decide, htc512, htc32, fun hle => by rw [← hrows]; exact htc_le (by omega)⟩
@@ -4073,7 +4073,7 @@ private theorem blackwell_fwd_fits_2cta_spec
     codegen.attention.plan.blackwell_fwd_fits_2cta
       facts cta_div block_kv tmem_columns smem_bytes ⦃ b =>
       b = true ↔
-        (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+        (facts.family = .Tcgen05 ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
          tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
          (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val) ⦄ := by
   unfold codegen.attention.plan.blackwell_fwd_fits_2cta
@@ -4129,13 +4129,13 @@ private theorem blackwell_fwd_promote_2cta_threads_spec
     (cta_div block_kv threads_per_block tmem_columns smem_bytes : Std.U32) :
     codegen.attention.plan.blackwell_fwd_promote_2cta_threads
       facts cta_div block_kv threads_per_block tmem_columns smem_bytes ⦃ t =>
-      (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+      (facts.family = .Tcgen05 ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
        threads_per_block = 192#u32 ∧ tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
        (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val ∧
        ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val ∧
          (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val) →
        t = 256#u32) ∧
-      (¬(facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+      (¬(facts.family = .Tcgen05 ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
          threads_per_block = 192#u32 ∧ tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
          (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val ∧
          ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val ∧
@@ -4247,7 +4247,7 @@ private theorem try_prefill_candidate_walk_spec
             (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps)
             (backwardWalksKeys is_bwd makes) (is_bwd && makes.ordered_band) one_walk_tile ≤ res.smem_bytes.val) →
         128 ≤ res.threads_per_block.val → res.threads_per_block.val ≤ 1024 → res.tmem_columns.val ≤ 512 →
-        (facts.family = .BlackwellTcgen05Tmem →
+        (facts.family = .Tcgen05 →
           ((deltaOfOutput is_bwd makes = false ∨ accurate = true) → 32 ≤ res.tmem_columns.val) ∧
           (is_bwd = true →
             if deltaOfOutput is_bwd makes then (accurate = true → min block_kv.val block_q.val ≤ res.tmem_columns.val)
@@ -4736,10 +4736,10 @@ private theorem pick_prefill_kv_spec
       simp only [↓reduceIte]
       have hfam :
           (match facts.family with
-           | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, block_q)
-           | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, 128#u32)
-           | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, 128#u32)
-           | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, block_q)) ⦃ q =>
+           | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), block_q)
+           | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, 128#u32)
+           | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, 128#u32)
+           | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), block_q)) ⦃ q =>
             q.1 = facts.family ⦄ := by
         cases facts.family <;> simp [WP.spec_ok]
       apply attn_spec_bind_prod2 hfam
@@ -5019,7 +5019,7 @@ private theorem decode_default_block_kv_spec (page_size : Std.U32) (prefer_64 : 
     cases prefer_64 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
 
 @[step]
-private theorem overlapped_stages_spec (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) :
+private theorem overlapped_stages_spec (family : codegen.legalize.ProductPath) (is_bwd : Bool) :
     codegen.attention.plan.overlapped_stages family is_bwd ⦃ s => 1 ≤ s.val ∧ s.val ≤ 3 ⦄ := by
   unfold codegen.attention.plan.overlapped_stages
   cases family <;> cases is_bwd <;> simp
@@ -5333,7 +5333,7 @@ private theorem forward_row_bits_spec (keys_staged : Bool) (staged_bits : Std.U6
 
 /-- `forward_held_steps` never panics. -/
 @[step]
-private theorem forward_held_steps_spec (family : codegen.legalize.NvidiaIsaFamily)
+private theorem forward_held_steps_spec (family : codegen.legalize.ProductPath)
     (block_q block_kv value_dim stages : Std.U32) :
     codegen.attention.plan.forward_held_steps family block_q block_kv value_dim stages ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.forward_held_steps
@@ -5348,7 +5348,7 @@ private theorem forward_held_steps_spec (family : codegen.legalize.NvidiaIsaFami
 /-- `prefill_step_work` never panics: its counts saturate. -/
 @[step]
 private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPlanRequest)
-    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
+    (family : codegen.legalize.ProductPath) (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
     codegen.attention.plan.prefill_step_work req family is_bwd block_q block_kv stages ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.prefill_step_work
   simp only [core.num.U64.saturating_mul, lift, bind_ok]
@@ -5521,10 +5521,10 @@ private theorem pick_prefill_spec
     · simp only [↓reduceIte]
       have hfam :
           (match facts.family with
-           | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-           | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-           | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-           | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)) ⦃ q =>
+           | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), false)
+           | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, false)
+           | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)
+           | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), false)) ⦃ q =>
             q.1 = facts.family ⦄ := by
         cases facts.family <;> simp [WP.spec_ok]
       apply attn_spec_bind_prod2 hfam
@@ -5559,7 +5559,7 @@ private theorem pick_prefill_spec
 
 /-- Whether tensor cores take a decode (`tensor_cores_take_decode`) is decided without failing. -/
 @[step]
-private theorem tensor_cores_take_decode_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+private theorem tensor_cores_take_decode_spec (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (head_dim value_dim : Std.U32) :
     codegen.attention.plan.tensor_cores_take_decode family dtype head_dim value_dim ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.tensor_cores_take_decode
@@ -5751,7 +5751,7 @@ private theorem pick_decode_key_tile_spec
 
 /-- A decode's tile has one, two, or four warpgroups of rows (`decode_rows`). -/
 @[step]
-private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q value_dim : Std.U32) :
+private theorem decode_rows_spec (family : codegen.legalize.ProductPath) (gqa_ratio seq_q value_dim : Std.U32) :
     codegen.attention.plan.decode_rows family gqa_ratio seq_q value_dim ⦃ r => 64 ≤ r.val ∧ r.val ≤ 256 ⦄ := by
   unfold codegen.attention.plan.decode_rows
   simp only [lift, bind_ok, core.num.U64.saturating_mul]
@@ -5772,7 +5772,7 @@ private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gq
 
 @[step]
 private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPlanRequest)
-    (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio : Std.U32) :
+    (family : codegen.legalize.ProductPath) (gqa_ratio : Std.U32) :
     codegen.attention.plan.decode_tile_rows req family gqa_ratio ⦃ r => 1 ≤ r.val ⦄ := by
   unfold codegen.attention.plan.decode_tile_rows
   split
@@ -5992,9 +5992,9 @@ private theorem plan_decode_forward_spec
     obtain ⟨htiles, _, hsm_max, htp128, htp1024, htp_hw, htm_hw, htm512, _⟩ := hcand'
     have hbq_pos : block_q.val > 0 := by
       cases hfam_c : facts.family with
-      | BlackwellTcgen05Tmem =>
+      | tensor =>
         have hq := (htiles.2.2.2.2.2.2.2.2.2.1 hfam_c).1; omega
-      | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+      | warp | group | bulk =>
         have hq := (htiles.2.2.2.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
     have hbkv_pos : block_kv.val > 0 := by have := htiles.1; omega
     simp only [lift, bind_ok]
@@ -6177,9 +6177,9 @@ private theorem plan_attention_prefill_spec
       obtain ⟨htiles, hsm_min, hsm_max, htp128, htp256, htp_hw, htm_hw, htm512, htm_bw⟩ := hcand
       have hbq_pos : bq.val > 0 := by
         cases hfam_c : facts.family with
-        | BlackwellTcgen05Tmem =>
+        | tensor =>
           have hq := (htiles.2.2.2.2.2.2.2.2.2.1 hfam_c).1; omega
-        | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+        | warp | group | bulk =>
           have hq := (htiles.2.2.2.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
       have hbkv_pos : bkv.val > 0 := by have := htiles.1; omega
       refine ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,

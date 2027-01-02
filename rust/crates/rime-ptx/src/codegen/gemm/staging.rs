@@ -22,7 +22,7 @@ use crate::codegen::hooks::{Binary, Coordinate, Node, Program, Value};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::gemm::ring::RawSlots;
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::ProductPath;
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
 /// Lanes of the warp that fetches rows.
@@ -33,9 +33,9 @@ pub(crate) const SETTLE_THREADS: u32 = 64;
 pub(crate) const HOPPER_SETTLE_THREADS: u32 = 96;
 
 /// Settling thread count for `family`: Hopper uses warps 1..3 (`96`), Blackwell uses warps 6..7 (`64`).
-pub(crate) const fn settle_threads_for(family: NvidiaIsaFamily) -> u32 {
+pub(crate) const fn settle_threads_for(family: ProductPath) -> u32 {
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => HOPPER_SETTLE_THREADS,
+        ProductPath::Wgmma => HOPPER_SETTLE_THREADS,
         _ => SETTLE_THREADS,
     }
 }
@@ -2683,7 +2683,7 @@ mod tests {
         GemmReads, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, derive_gemm_plan_for_layout, emit_grouped_gmm_ptx,
         emit_stage4_gemm_ptx,
     };
-    use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+    use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
     };
@@ -3296,10 +3296,10 @@ mod tests {
         let value = |i: usize, of: usize| bf16_to_f32(f32_to_bf16(((i * 7 + 3) % of) as f32 * 0.125 - 0.75));
         let n_out = 26usize;
         for (target_sm, family) in [
-            (TargetSm::Sm80, NvidiaIsaFamily::AmpereAdaMmaSync),
-            (TargetSm::Sm90a, NvidiaIsaFamily::HopperWgmmaTma),
-            (TargetSm::Sm100a, NvidiaIsaFamily::BlackwellTcgen05Tmem),
-            (TargetSm::Sm120a, NvidiaIsaFamily::BlackwellConsumerMmaTma),
+            (TargetSm::Sm80, ProductPath::MmaSync(false)),
+            (TargetSm::Sm90a, ProductPath::Wgmma),
+            (TargetSm::Sm100a, ProductPath::Tcgen05),
+            (TargetSm::Sm120a, ProductPath::MmaSync(true)),
         ] {
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             let tensor_cores = matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a);

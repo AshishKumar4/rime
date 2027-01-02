@@ -76,7 +76,7 @@ use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
     SwizzleMode, core_matrix_lbo_sbo, encode_smem_matrix_desc, swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::tma::{BufferDType, emit_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Initializes per-warpgroup Hopper epilogue SMEM base and `stmatrix`/row offsets.
@@ -499,11 +499,11 @@ pub const fn grouped_offsets_arg_index(b_parts: u8, k_parted: bool) -> u8 {
 fn k_parted_supported(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
-    ef: NvidiaIsaFamily,
+    ef: ProductPath,
     hooks: Hooks<'_>,
 ) -> bool {
     let req = spec.req;
-    matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    ef.uses_tmem()
         && plan.uses_tma
         && plan.b_uses_tma
         && !spec.b_kn
@@ -1110,7 +1110,7 @@ fn build_gmm_hopper(
     let active_ctas = plan.active_ctas;
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
-    let gmm_ep = hopper_smem_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
+    let gmm_ep = hopper_smem_epilogue(req, plan, ProductPath::Wgmma);
     let prod_hooked = !staging.is_empty() && (hooks.a.is_some() || hooks.b.is_some());
     let (prod_dec_regs, cons_inc_regs) = super::persistent::hopper_gemm_setmaxnreg_budgets(
         consumer_wgs,
@@ -3404,7 +3404,7 @@ pub fn plan_grouped_gmm_called(
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let admit_plan = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         let ef = if is_weight_only && plan.tmem_columns == 0 {
-            NvidiaIsaFamily::AmpereAdaMmaSync
+            ProductPath::MmaSync(false)
         } else {
             plan.exec_family()
         };
@@ -3428,7 +3428,7 @@ pub fn plan_grouped_gmm_called(
         hooks.sums_on(ef, plan, req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
         // Single-warpgroup `cp.async` rings drain between tiles, which fails protocol audit on deep packed stages.
-        let own_ring = matches!(ef, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        let own_ring = matches!(ef, ProductPath::MmaSync(_))
             && !plan.b_uses_tma
             && plan.threads_per_block < 256;
         if own_ring && hooks.packed_depth(req).is_some() {
@@ -3475,7 +3475,7 @@ pub fn plan_grouped_gmm_called(
         facts,
     );
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
-        NvidiaIsaFamily::AmpereAdaMmaSync
+        ProductPath::MmaSync(false)
     } else {
         plan.exec_family()
     };
@@ -3618,11 +3618,11 @@ pub fn emit_grouped_gmm_ptx_called(
         super::weight_only::build_tcgen05_block_scaled_was_a(spec, plan, facts, kernel_name, params, call)
     } else {
         match planned.exec_family {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            ProductPath::Tcgen05 => {
                 build_ws_tcgen05_gmm_kernel(spec, plan, b_kn_swz, kernel_name, params, call)
             }
-            NvidiaIsaFamily::HopperWgmmaTma => build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, call),
-            NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            ProductPath::Wgmma => build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, call),
+            ProductPath::MmaSync(_) => {
                 build_gmm_mma_sync(spec, plan, kernel_name, params, call)
             }
         }
@@ -3638,7 +3638,7 @@ pub fn emit_grouped_gmm_ptx_called(
     // Cycle-validated on Blackwell (`sm_100a` / `sm_103a`): `.pragma "mma_throughput";` removes
     // epilogue dependency barriers on unscaled BF16->BF16 hooked GeGLU-packed grouped GEMMs with
     // side-reading multi-output epilogue hooks (non-scattered, non-accumulating, `b_parts == 1`).
-    generated.prefers_mma_throughput = matches!(spec.target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+    generated.prefers_mma_throughput = spec.target_sm.supports_tcgen05()
         && spec.req.dtype == MmaDType::Bf16
         && spec.req.output_dtype == GemmOutputDType::Bf16
         && spec.req.scale_mode == GemmScaleMode::None
@@ -5120,7 +5120,7 @@ fn build_tgmm_hopper(
     body.push("ret;".into());
 
     // Consumer warpgroups: each multiplies its 64 rows of every tile's steps, then stores them.
-    let tgmm_ep = hopper_smem_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
+    let tgmm_ep = hopper_smem_epilogue(req, plan, ProductPath::Wgmma);
     body.push("L_CONSUMER:".into());
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
     body.push("sub.u32 %r_tid, %r_tid, 128;".into());
@@ -5860,7 +5860,7 @@ fn plan_grouped_tgmm_internal(
         let loads = TgmmLoads::planned(req, *plan, hooks.reads());
         // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
         if is_block_scaled_in
-            && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && (!plan.family.uses_tmem()
                 || loads != TgmmLoads::KMajor
                 || gathers != [false, false])
         {
@@ -6155,7 +6155,7 @@ fn emit_tgmm_from_planned(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let kernel = match plan.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_tgmm_blackwell(
+        ProductPath::Tcgen05 => build_tgmm_blackwell(
             spec,
             plan,
             TgmmLoads::planned(spec.req, plan, hooks.reads()),
@@ -6163,7 +6163,7 @@ fn emit_tgmm_from_planned(
             planned.params,
             hooks,
         ),
-        NvidiaIsaFamily::HopperWgmmaTma => build_tgmm_hopper(
+        ProductPath::Wgmma => build_tgmm_hopper(
             spec,
             plan,
             TgmmLoads::planned(spec.req, plan, hooks.reads()),
@@ -6171,7 +6171,7 @@ fn emit_tgmm_from_planned(
             planned.params,
             hooks,
         ),
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductPath::MmaSync(_) => {
             build_tgmm_mma_sync(spec, plan, planned.kernel_name, planned.params, hooks)
         }
     };

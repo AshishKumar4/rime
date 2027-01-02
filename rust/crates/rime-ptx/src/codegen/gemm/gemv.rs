@@ -35,7 +35,7 @@ use crate::codegen::hooks::Extent;
 use crate::codegen::ir::{
     GeneratedKernel, PtxRegDecl, PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaRequest, ProductPath, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
@@ -354,7 +354,7 @@ pub fn plan_splitk_gemv_hooked(
         uses_tma: false,
         // `mma.sync` is the native product of the families that have no other; elsewhere it is an ordinary instruction.
         uses_mma: rows > 1
-            && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma),
+            && matches!(facts.family, ProductPath::MmaSync(_)),
         uses_cta_group_2: false,
         uses_clc: false,
         uses_pdl: req.uses_pdl,

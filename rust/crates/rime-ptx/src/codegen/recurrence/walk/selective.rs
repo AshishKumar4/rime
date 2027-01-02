@@ -75,7 +75,7 @@ pub(super) fn partial_rows(layout: &WalkLayout, states: u32) -> u32 {
 /// includes 40 registers per token. Keep the rate gradients beside the
 /// rows when that live set fills a thread, preserving the span geometry.
 fn rates_beside(spec: &ChannelWalkSpec, layout: &WalkLayout, facts: NvidiaTargetFacts) -> bool {
-    matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::AmpereAdaMmaSync)
+    matches!(facts.family, crate::codegen::legalize::ProductPath::MmaSync(false))
         && spec.slots().is_none()
         && layout.turns > 1
         && held(spec, true) + 40 * layout.turn > facts.thread_registers

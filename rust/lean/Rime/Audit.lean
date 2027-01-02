@@ -1244,16 +1244,16 @@ def guarantees : List Guarantee := [
     domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free certification of dims, groups, PDL, CLC, FP8/FP4, SwiGLU/GeGLU, LinearCe, SplitKGemv, accumulate and scale alignments" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_swizzle,
     proof := `Rime.Ptx.derive_gemm_swizzle_spec
-    domain := "every NvidiaIsaFamily, MmaDType and tile_k: panic-free TMA swizzle forcing None on Ampere/Ada and SM120 FP4" },
+    domain := "every ProductPath, MmaDType and tile_k: panic-free TMA swizzle forcing None on Ampere/Ada and SM120 FP4" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_tcgen05_halves_swizzle,
     proof := `Rime.Ptx.derive_tcgen05_halves_swizzle_spec
     domain := "every MmaDType and extent: panic-free Tcgen05Rings64 half-tile swizzle guaranteeing positive divisibility of half-extent bytes" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_swizzle_for_tile,
     proof := `Rime.Ptx.derive_gemm_swizzle_for_tile_spec
-    domain := "every NvidiaIsaFamily, MmaDType, local_m, tile_n and tile_k: panic-free TMA swizzle enforcing Ampere/SM120 FP4 None and 2D Tcgen05Rings64 halves_swizzle cap on M=64 Blackwell DC tiles" },
+    domain := "every ProductPath, MmaDType, local_m, tile_n and tile_k: panic-free TMA swizzle enforcing Ampere/SM120 FP4 None and 2D Tcgen05Rings64 halves_swizzle cap on M=64 Blackwell DC tiles" },
   { entry := `rime_ptx.codegen.gemm.plan.gemm_tma_swizzle_legal,
     proof := `Rime.Ptx.gemm_tma_swizzle_legal_spec
-    domain := "every NvidiaIsaFamily, MmaDType, tile_k and SwizzleMode: panic-free TMA core-matrix descriptor legality forbidding SwizzleMode.None with k_row_bytes > 16 on Hopper WGMMA and Blackwell DC tcgen05" },
+    domain := "every ProductPath, MmaDType, tile_k and SwizzleMode: panic-free TMA core-matrix descriptor legality forbidding SwizzleMode.None with k_row_bytes > 16 on Hopper WGMMA and Blackwell DC tcgen05" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan,
     proof := `Rime.Ptx.derive_gemm_plan_sound
     domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada for Dense, native Blackwell/Hopper GroupedGmm/GroupedTgmm, SplitKGemv/Merge and LinearCe/Merge, with the splits asked for, at most 65535, and at most 65535 rows of a GEMV"

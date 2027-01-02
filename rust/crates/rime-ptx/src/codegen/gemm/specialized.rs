@@ -29,7 +29,7 @@ use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxType,
     SwizzleMode, checked_align_up, hopper_setmaxnreg_budgets,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::prefetch::one_tile;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::BufferDType;
@@ -103,7 +103,7 @@ fn lower_specialized_tiled(
     target_sm: TargetSm,
     isa_plan: crate::codegen::legalize::LegalizedIsaPlan,
     mut plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     b_kn_swz: Option<SwizzleMode>,
     ret_dims: &[[DimConstraint; 5]],
 ) -> Result<(PlannedGemmKernel, LoweredSchedule), EmitError<GemmPlanError>> {
@@ -156,7 +156,7 @@ fn product_ring(
     use_tma_store: bool,
     swizzles: [SwizzleMode; 2],
 ) -> ProductPipeline {
-    let use_tmem = plan.exec_family() == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let use_tmem = plan.exec_family() == ProductPath::Tcgen05;
     let groups = if use_tmem { 1 } else { plan.tile_m.div_ceil(64) };
     let half = u64::from(facts.smem_per_sm / 2).saturating_sub(u64::from(facts.reserved_smem_per_cta));
     let output = if use_tma_store { 128 * 128 } else { 0 };
@@ -180,7 +180,7 @@ fn product_ring(
 }
 
 fn specialized_threads_per_block(plan: &GemmLaunchPlan) -> u32 {
-    if matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma) {
+    if matches!(plan.exec_family(), ProductPath::Wgmma) {
         plan.threads_per_block
     } else {
         128
@@ -316,7 +316,7 @@ fn prepare_syrk_tiled(
     }
     let tile_req = if spec.requested_tile > 0 {
         spec.requested_tile
-    } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && spec.m >= 128 {
+    } else if facts.family.uses_tmem() && spec.m >= 128 {
         128
     } else {
         64
@@ -371,7 +371,7 @@ fn prepare_syrk_tiled(
         && tma_aligned
         && matches!(
             exec_family,
-            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+            ProductPath::Tcgen05 | ProductPath::Wgmma
         )
         && !(matches!(spec.dtype, MmaDType::Tf32) && spec.a_km);
     plan.uses_tma = use_pipelined;
@@ -497,8 +497,8 @@ fn prepare_chained_gemm_tiled(
     }
     let max_n = *spec.n_dims.iter().max().ok_or(GemmPlanError::InvalidDimensions)?;
     let shortest = *spec.n_dims.iter().min().ok_or(GemmPlanError::InvalidDimensions)?;
-    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let is_hopper = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma);
+    let is_blackwell_dc = facts.family.uses_tmem();
+    let is_hopper = facts.family.warpgroup();
     let per_p_overhead = 3u32 + if spec.has_bias { 2 } else { 0 };
     let base_reg_overhead = 32u32;
     let reg_budget = if is_hopper {
@@ -769,14 +769,14 @@ pub fn emit_batched_gemm_ptx(spec: BatchedGemmSpec) -> Result<GeneratedKernel, E
 fn batched_plan_request(spec: BatchedGemmSpec, facts: NvidiaTargetFacts) -> GemmPlanRequest {
     let tile_m_req = if matches!(
         facts.family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+        ProductPath::Tcgen05 | ProductPath::Wgmma
     ) && spec.m >= 128
     {
         128
     } else {
         64
     };
-    let tile_n_req = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let tile_n_req = if facts.family.uses_tmem()
         && tile_m_req == 128
         && spec.n >= 256
         && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
@@ -880,7 +880,7 @@ fn prepare_batched_gemm_tiled(
         && tma_aligned
         && matches!(
             exec_family,
-            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+            ProductPath::Tcgen05 | ProductPath::Wgmma
         )
         && !(matches!(spec.dtype, MmaDType::Tf32) && (spec.a_km || spec.b_kn));
     plan.uses_tma = use_pipelined;
@@ -930,7 +930,7 @@ fn prepare_batched_gemm_tiled(
         &spec_key,
     );
     let pipeline = if use_pipelined {
-        let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let use_tmem = exec_family.uses_tmem();
         let splits_eff = plan.splits.max(1);
         let k_tiles_per_split = spec.k.div_ceil(plan.tile_k).div_ceil(splits_eff).max(1);
         let eff_stages = plan.stages.min(k_tiles_per_split).max(1);
@@ -975,7 +975,7 @@ fn prepare_batched_gemm_tiled(
         product_ring(&plan, facts, bg_out_tiles, stage_bytes, eff_stages,
             use_tma_store, input_swizzles(dtype, widths))
     } else {
-        let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+        let threads = if exec_family.warpgroup() {
             ((plan.tile_m / 64).max(1) * 128).min(256)
         } else {
             128
@@ -1098,7 +1098,7 @@ fn prepare_batched_pair(
     };
     if raw_plan.splits <= 1
         || !raw_plan.uses_tma
-        || !matches!(raw_plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !matches!(raw_plan.exec_family(), ProductPath::Tcgen05)
     {
         return Ok(None);
     }

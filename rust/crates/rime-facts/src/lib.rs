@@ -5,7 +5,7 @@
 //! This crate is the single Rust owner of hardware facts, ISA legality, pricing models, and
 //! operation work rules shared by `rime-algebra`, `rime-schedule`, `rime-ptx`, and Python via
 //! `dew._rime.facts`. Target architectures are strictly explicit: `sm90` never silently promotes
-//! to `sm90a`, and unknown future compute capabilities never fall back to consumer Blackwell.
+//! to `sm90a`. Live devices bind an independent, compatible code target through `DeviceTarget`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(charon, feature(register_tool), register_tool(charon))]
@@ -19,6 +19,8 @@ pub mod op_work;
 pub mod work;
 
 use thiserror::Error;
+
+pub use catalog::DeviceTarget;
 
 /// Strict target architecture identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -223,6 +225,46 @@ impl TargetSm {
             Self::Sm90a | Self::Sm100a | Self::Sm103a | Self::Sm110a | Self::Sm120a | Self::Sm121a
         )
     }
+
+    pub const fn supports_mma_sync(self) -> bool {
+        matches!(self.compute_capability(), Some((8.., _)))
+    }
+
+    pub const fn supports_fp8(self) -> bool {
+        matches!(self.compute_capability(), Some((8, 9) | (9.., _)))
+    }
+
+    pub const fn supports_block_scale(self) -> bool {
+        self.is_arch_accelerated() && matches!(self.compute_capability(), Some((10.., _)))
+    }
+
+    pub const fn supports_k96(self) -> bool {
+        self.supports_tcgen05() && matches!(self.compute_capability(), Some((10, 3)))
+    }
+
+    /// Lower bound for the instructions the emitter uses on this PTX target.
+    pub const fn emission_floor(self) -> (u32, u32) {
+        if self.supports_block_scale() { (8, 7) }
+        else if self.supports_tma() { (8, 6) }
+        else if self.supports_fp8() { (8, 1) }
+        else { (7, 8) }
+    }
+
+    /// Architecture-specific PTX is not forward compatible. The generic
+    /// targets are ordered by device capability, not PTX dialect version.
+    pub fn compatible_ptx(capability: (u32, u32), driver_isa: (u32, u32)) -> Option<Self> {
+        Self::CUDA_TARGETS.iter().copied().filter(|&sm| {
+            sm.compute_capability().is_some_and(|cc| cc <= capability
+                && (!sm.is_arch_accelerated() || capability == cc))
+                && sm.min_ptx_isa().is_some_and(|v| v.max(sm.emission_floor()) <= driver_isa)
+                && sm.supports_mma_sync()
+        }).max_by_key(|sm| (sm.compute_capability(), sm.is_arch_accelerated()))
+    }
+
+    const CUDA_TARGETS: &'static [Self] = &[
+        Self::Sm80, Self::Sm86, Self::Sm87, Self::Sm89, Self::Sm90, Self::Sm90a, Self::Sm100, Self::Sm100a,
+        Self::Sm103, Self::Sm103a, Self::Sm110, Self::Sm110a, Self::Sm120, Self::Sm120a, Self::Sm121, Self::Sm121a,
+    ];
 
     pub const fn supports_wgmma(self) -> bool {
         matches!(self, Self::Sm90a)

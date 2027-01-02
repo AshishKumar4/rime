@@ -10,7 +10,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up, checked_align_up,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
@@ -944,7 +944,7 @@ pub(super) enum ProductOutput {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_store_product(
     body: &mut Vec<String>,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     (dtype, io_dtype): (MmaDType, ReductionIoDType),
     n: u32,
     col_off: u32,
@@ -1795,7 +1795,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx(
 struct ChunkFwdVars {
     plan: RecurrenceLaunchPlan,
     req: RecurrencePlanRequest,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     eb: u32,
     eb_shift: u32,
@@ -2878,7 +2878,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     let decays = !matches!(req.decay, DecayKind::None);
     let by_key = matches!(req.decay, DecayKind::PerKeyDim);
     let uses_tma = !streamed_dk && uses_chunk_tma(family, spec);
-    let core_matrix = core_matrix && (!streamed_dk || family == NvidiaIsaFamily::HopperWgmmaTma);
+    let core_matrix = core_matrix && (!streamed_dk || family == ProductPath::Wgmma);
 
     let mut body = Vec::with_capacity(1024);
     body.push("// Stage 4 chunked forward output: O = (Q 2^g) H_c + (Q K^T 2^(g_i - g_j), causal) V_new".into());

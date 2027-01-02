@@ -2918,13 +2918,19 @@ fn validate_mixed_sources_layout(
     let mut plan = validate_mixed_sources_spec(spec, facts)?;
     // Use `est_regs` strictly for multi-CTA occupancy (`fits_two`) and cost-model ranking, never
     // to reject legal explicit `threads_per_block` launches that fit within hardware register limits.
-    let est_regs = mixed_sources_est_regs(opts);
+    // One vector remains live for the state carried by a shifted row.
+    // A split final source reads a second vector only when the state is
+    // already live. Account for the byte width of each register transfer.
+    let replay_inputs = u32::from(spec.shifted) + u32::from(opts.last_partial);
+    let lanes = 16 / spec.io_dtype.element_bytes();
+    let live_bytes = replay_inputs * lanes * spec.io_dtype.element_bytes();
+    let est_regs = mixed_sources_est_regs(opts) + live_bytes.div_ceil(4);
     // Keep exact `2` (fwd) / `8` (bwd) slots matching `rows/plan.rs`: slot 0 holds `scores -> shares`
     // in place, slot 1 caches `p_starts`, and backward `d_score` reuses retired `dsh` (slot 4).
     let src_slots: u32 = if opts.backward { 8 } else { 2 };
     let m_acc = mixed_sources_pass1_accs(spec, opts);
     let warp_bytes = plan.warps_per_block.saturating_mul(4).max(4);
-    let target_cta = if plan.threads_per_block <= 512
+    let target_cta = if facts.resident_blocks >= 2
         && plan.threads_per_block * 2 <= facts.resident_threads
         && est_regs <= facts.block_registers / (plan.threads_per_block * 2)
     {
@@ -2947,7 +2953,7 @@ fn validate_mixed_sources_layout(
         )
         .max(1);
     let reg_budget = (facts.block_registers / target_res_threads).min(facts.thread_registers);
-    let reg_headroom = reg_budget.saturating_sub(8);
+    let reg_headroom = reg_budget.saturating_sub(2 * std::mem::size_of::<u64>() as u32 / 4);
     let per_extra_src_regs = m_acc + u32::from(opts.backward);
     let max_by_regs = 1u32.saturating_add(reg_headroom.saturating_sub(est_regs) / per_extra_src_regs);
     let cap = max_by_regs.min(spec.sources).max(1);
@@ -2969,7 +2975,9 @@ fn validate_mixed_sources_layout(
     } else {
         0
     };
-    let half_cap = facts.max_smem_bytes / 2;
+    let half_cap = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta)
+        .min(facts.max_smem_bytes);
+    let occupancy = |bytes| if bytes <= half_cap { target_cta } else { 1 };
     let base_head = plan
         .reduce_scratch_bytes
         .checked_add(head_tail_bytes)
@@ -3007,11 +3015,7 @@ fn validate_mixed_sources_layout(
         }
         plan.stage_smem_bytes = total - shares_off;
         plan.total_smem_bytes = total;
-        let fits_two = total <= facts.max_smem_bytes / 2
-            && plan.threads_per_block <= 512
-            && plan.threads_per_block * 2 <= facts.resident_threads
-            && est_regs <= facts.block_registers / (plan.threads_per_block * 2);
-        plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
+        plan.min_cta_per_sm = occupancy(total);
         return Ok((
             plan,
             MixedSourcesSmemLayout {
@@ -3040,7 +3044,6 @@ fn validate_mixed_sources_layout(
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
 
-    let half_cap = facts.max_smem_bytes / 2;
     let (dw_off, dw_k_tile) = if opts.want_dweights {
         let per_k_bytes = plan
             .threads_per_block
@@ -3094,11 +3097,7 @@ fn validate_mixed_sources_layout(
     }
     plan.stage_smem_bytes = total - shares_off;
     plan.total_smem_bytes = total;
-    let fits_two = total <= half_cap
-        && plan.threads_per_block <= 512
-        && plan.threads_per_block * 2 <= facts.resident_threads
-        && est_regs <= facts.block_registers / (plan.threads_per_block * 2);
-    plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
+    plan.min_cta_per_sm = occupancy(total);
     Ok((
         plan,
         MixedSourcesSmemLayout {
@@ -3504,7 +3503,11 @@ fn plan_mixed_sources_inner(
     });
     let planned = plan_row_kernel(
         spec.target_sm, spec.io_dtype, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
-        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
+        if opts.backward && table_folded {
+            super::primitives::RowDomain::Partitions { operand: extent, rows_arg: row_dim_arg, result: dq_ret_idx }
+        } else {
+            super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X }
+        },
     )?;
     Ok((plan, layout, planned))
 }
@@ -4017,7 +4020,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
     };
 
-    // Pass 1: chunk sources in register-budgeted groups of `pass1_batch` (`<= 4`) so `query`,
+    // Pass 1: chunk sources in register-budgeted groups of `pass1_batch` so `query`,
     // `dout`, and `dstream` are loaded once per chunk (up to 4x less HBM traffic) and all
     // `pass1_batch * m_acc` scalars reduce via a single-barrier `emit_block_reduce_f32_batch`.
     let pass1_batch = layout.pass1_batch;

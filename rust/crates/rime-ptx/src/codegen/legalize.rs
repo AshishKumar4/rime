@@ -25,7 +25,7 @@ pub struct NvidiaTargetFacts {
     pub target_sm: TargetSm,
     /// The family whose products a kernel issues: the target's own (`for_sm`), or one it also runs
     /// (`family_runs_on`), as attention multiplies TF32 with `mma.sync` (`attention::products_facts`).
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub max_smem_bytes: u32,
     /// Total per-SM shared memory capacity in bytes (used with `reserved_smem_per_cta` for
     /// multi-CTA SM occupancy limits, e.g. 228 KiB on H100/B200/B300, 100 KiB on A10/L4/RTX Pro).
@@ -144,7 +144,7 @@ impl NvidiaTargetFacts {
 
     /// These facts as code of `family` runs on the device: its products issued as `family`'s, where the device's own
     /// family runs them (`family_on`); every other fact the device's.
-    pub const fn running(self, family: NvidiaIsaFamily) -> Result<Self, IsaLegalityError> {
+    pub const fn running(self, family: ProductPath) -> Result<Self, IsaLegalityError> {
         match family_on(family, self.family) {
             Ok(family) => Ok(Self { family, ..self }),
             Err(error) => Err(error),
@@ -156,21 +156,44 @@ impl NvidiaTargetFacts {
         let family = isa_family_for(sm)?;
         let spec = target_for_sm(sm).map_err(|_| IsaLegalityError::CatalogFactUnavailable)?;
         let arch = spec.architecture();
+        let smem = sku_of(sm).and_then(pinned_facts_for).and_then(|f| f.smem_per_sm)
+            .map(catalog_u32).transpose()?;
+        Self::from_catalog(sm, family, &spec, &arch, smem, ring_timing(sm, sm.supports_tma())?)
+    }
+
+    /// Live device resources must never be read from the part that
+    /// happens to share the selected portable code target.
+    pub fn for_device(
+        device: &rime_facts::DeviceTarget<TargetSm>, smem_per_sm: u32, timing: Option<RingTiming>,
+    ) -> Result<Self, IsaLegalityError> {
+        let sm = device.code;
+        let arch = &device.architecture;
+        let issue = if arch.legality.tmem_columns.is_some() && sm.supports_tcgen05() {
+            ProductPath::Tcgen05
+        } else if arch.wgmma() && sm.supports_wgmma() {
+            ProductPath::Wgmma
+        } else {
+            ProductPath::MmaSync(arch.legality.tma && sm.supports_tma())
+        };
+        Self::from_catalog(sm, issue, &device.spec, arch, Some(smem_per_sm), timing)
+    }
+
+    fn from_catalog(
+        sm: TargetSm, family: ProductPath, spec: &rime_facts::catalog::TargetSpec,
+        arch: &rime_facts::catalog::Architecture, shared: Option<u32>, ring: Option<RingTiming>,
+    ) -> Result<Self, IsaLegalityError> {
         let mp = arch
-            .multiprocessor
+            .multiprocessor.as_ref()
             .ok_or(IsaLegalityError::CatalogFactUnavailable)?;
         let multiprocessors = spec
             .multiprocessors
             .ok_or(IsaLegalityError::CatalogFactUnavailable)?
             .get();
-        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let tmem_products = family.uses_tmem() && arch.legality.tmem_columns.is_some();
         let max_smem_bytes = catalog_u32(spec.shared_budget())?;
         let reserved_smem_per_cta = catalog_u32(mp.reserved_shared)?;
-        let smem_per_sm = match sku_of(sm)
-            .and_then(pinned_facts_for)
-            .and_then(|f| f.smem_per_sm)
-        {
-            Some(v) => catalog_u32(v)?,
+        let smem_per_sm = match shared {
+            Some(v) => v,
             None => max_smem_bytes
                 .checked_add(reserved_smem_per_cta)
                 .ok_or(IsaLegalityError::CatalogFactUnavailable)?,
@@ -181,7 +204,7 @@ impl NvidiaTargetFacts {
             max_smem_bytes,
             smem_per_sm,
             reserved_smem_per_cta,
-            max_tmem_columns: catalog_u32(arch.legality.tmem_columns.unwrap_or(0))?,
+            max_tmem_columns: if tmem_products { catalog_u32(arch.legality.tmem_columns.unwrap_or(0))? } else { 0 },
             max_threads_per_block: catalog_u32(mp.block_threads)?,
             resident_threads: catalog_u32(mp.resident_threads)?,
             resident_blocks: catalog_u32(mp.resident_blocks)?,
@@ -192,12 +215,12 @@ impl NvidiaTargetFacts {
             hw_cluster_ctas: catalog_u32(arch.legality.nonportable_max_cluster_ctas)?,
             supports_tma: arch.legality.tma,
             supports_pdl: arch.legality.dependent_launch,
-            supports_clc: is_blackwell_dc,
-            supports_cta_group_2: is_blackwell_dc,
+            supports_clc: tmem_products,
+            supports_cta_group_2: tmem_products && arch.legality.nonportable_max_cluster_ctas >= 2,
             supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
-            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
-            supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
-            ring: ring_timing(sm, arch.legality.tma)?,
+            supports_fp4: arch.legality.block_scales && sm.supports_block_scale(),
+            supports_pingpong: family.warpgroup(),
+            ring,
         })
     }
 }
@@ -228,17 +251,39 @@ fn ring_timing(sm: TargetSm, tma: bool) -> Result<Option<RingTiming>, IsaLegalit
     }))
 }
 
-/// Hardware tensor-core / async-copy family selected strictly from `TargetSm`.
+/// An instruction choice, independent of the device identity. Warp
+/// products can use either the ordinary asynchronous copy or a tensor
+/// map. The asynchronous engines consume tensor-map panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NvidiaIsaFamily {
-    /// `sm_80`, `sm_86`, `sm_89`: `mma.sync.aligned` + `cp.async` + `ldmatrix`.
-    AmpereAdaMmaSync,
-    /// `sm_90a`: `wgmma.mma_async` + TMA `cp.async.bulk.tensor` + `mbarrier` + `setmaxnreg`.
-    HopperWgmmaTma,
-    /// `sm_100a`, `sm_103a`: `tcgen05.mma` + TMEM + 1/2-CTA + TMA + CLC + PDL.
-    BlackwellTcgen05Tmem,
-    /// `sm_120a`: `mma.sync.aligned` (incl. block-scaled FP4/FP8) + TMA + `mbarrier`.
-    BlackwellConsumerMmaTma,
+pub enum ProductPath {
+    MmaSync(bool),
+    Wgmma,
+    Tcgen05,
+}
+
+impl ProductPath {
+    pub const fn uses_tma(self) -> bool {
+        !matches!(self, Self::MmaSync(false))
+    }
+
+    pub const fn uses_tmem(self) -> bool {
+        matches!(self, Self::Tcgen05)
+    }
+
+    pub const fn warpgroup(self) -> bool {
+        matches!(self, Self::Wgmma)
+    }
+}
+
+/// Source-level projections for consumers of the original catalog API.
+pub type NvidiaIsaFamily = ProductPath;
+
+#[allow(non_upper_case_globals)]
+impl ProductPath {
+    pub const AmpereAdaMmaSync: Self = Self::MmaSync(false);
+    pub const HopperWgmmaTma: Self = Self::Wgmma;
+    pub const BlackwellTcgen05Tmem: Self = Self::Tcgen05;
+    pub const BlackwellConsumerMmaTma: Self = Self::MmaSync(true);
 }
 
 /// Requested kernel feature envelope checked before emitting PTX.
@@ -265,7 +310,7 @@ pub struct IsaRequest {
 /// Certified legalized ISA lowering plan produced by `legalize_nvidia_request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegalizedIsaPlan {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub ptx_version: (u32, u32),
     pub max_smem_bytes: u32,
     pub max_tmem_columns: u32,
@@ -280,7 +325,6 @@ pub enum IsaLegalityError {
     NotCudaTarget,
     /// The `rime-facts` catalog does not describe this target completely.
     CatalogFactUnavailable,
-    RequiresArchAcceleratedTarget,
     /// The facts' family issues products the target does not run (`family_runs_on`).
     FamilyUnsupportedOnTarget,
     UnsupportedDTypeForTarget,
@@ -304,80 +348,43 @@ pub enum IsaLegalityError {
 
 /// Whether a kernel whose products are `family`'s runs on a target of the `native` family: `mma.sync` with `cp.async` on
 /// every one, with TMA on Hopper's and every one after; `wgmma` and `tcgen05` on their own.
-pub const fn family_runs_on(family: NvidiaIsaFamily, native: NvidiaIsaFamily) -> bool {
+pub const fn family_runs_on(family: ProductPath, native: ProductPath) -> bool {
     match family {
-        NvidiaIsaFamily::AmpereAdaMmaSync => true,
-        NvidiaIsaFamily::BlackwellConsumerMmaTma => !matches!(native, NvidiaIsaFamily::AmpereAdaMmaSync),
-        NvidiaIsaFamily::HopperWgmmaTma => matches!(native, NvidiaIsaFamily::HopperWgmmaTma),
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => matches!(native, NvidiaIsaFamily::BlackwellTcgen05Tmem),
+        ProductPath::MmaSync(false) => true,
+        ProductPath::MmaSync(true) => !matches!(native, ProductPath::MmaSync(false)),
+        ProductPath::Wgmma => matches!(native, ProductPath::Wgmma),
+        ProductPath::Tcgen05 => matches!(native, ProductPath::Tcgen05),
     }
 }
 
 /// `family`, where a target of the `native` family runs its products (`family_runs_on`).
-const fn family_on(family: NvidiaIsaFamily, native: NvidiaIsaFamily) -> Result<NvidiaIsaFamily, IsaLegalityError> {
+const fn family_on(family: ProductPath, native: ProductPath) -> Result<ProductPath, IsaLegalityError> {
     if family_runs_on(family, native) { Ok(family) } else { Err(IsaLegalityError::FamilyUnsupportedOnTarget) }
 }
 
-/// Maps an explicit `TargetSm` to its exact `NvidiaIsaFamily` without promoting generic `sm_90`
-/// / `sm_100` / `sm_103` / `sm_120` into arch-accelerated `'a'` targets.
-pub const fn isa_family_for(sm: TargetSm) -> Result<NvidiaIsaFamily, IsaLegalityError> {
-    match sm {
-        TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm87 | TargetSm::Sm89 => {
-            Ok(NvidiaIsaFamily::AmpereAdaMmaSync)
-        }
-        TargetSm::Sm90a => Ok(NvidiaIsaFamily::HopperWgmmaTma),
-        TargetSm::Sm100a | TargetSm::Sm103a => Ok(NvidiaIsaFamily::BlackwellTcgen05Tmem),
-        TargetSm::Sm120a | TargetSm::Sm121a => Ok(NvidiaIsaFamily::BlackwellConsumerMmaTma),
-        TargetSm::Sm90
-        | TargetSm::Sm100
-        | TargetSm::Sm103
-        | TargetSm::Sm110
-        | TargetSm::Sm110a
-        | TargetSm::Sm120
-        | TargetSm::Sm121 => Err(IsaLegalityError::RequiresArchAcceleratedTarget),
-        TargetSm::Sm75
-        | TargetSm::TpuV2
-        | TargetSm::TpuV3
-        | TargetSm::TpuV4
-        | TargetSm::TpuV5e
-        | TargetSm::TpuV5p
-        | TargetSm::TpuV6e
-        | TargetSm::Tpu7x => Err(IsaLegalityError::NotCudaTarget),
+/// Select the strongest product opcode permitted by the actual PTX
+/// target. Generic targets can still use warp products and tensor maps.
+pub const fn isa_family_for(sm: TargetSm) -> Result<ProductPath, IsaLegalityError> {
+    if sm.supports_tcgen05() {
+        Ok(ProductPath::Tcgen05)
+    } else if sm.supports_wgmma() {
+        Ok(ProductPath::Wgmma)
+    } else if sm.supports_mma_sync() {
+        Ok(ProductPath::MmaSync(sm.supports_tma()))
+    } else {
+        Err(IsaLegalityError::NotCudaTarget)
     }
 }
 
-/// Whether `dtype` is legally supported by hardware tensor cores on `sm`.
 pub const fn dtype_supported_on(sm: TargetSm, dtype: MmaDType) -> bool {
     match dtype {
-        MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32 => matches!(
-            sm,
-            TargetSm::Sm80
-                | TargetSm::Sm86
-                | TargetSm::Sm87
-                | TargetSm::Sm89
-                | TargetSm::Sm90a
-                | TargetSm::Sm100a
-                | TargetSm::Sm103a
-                | TargetSm::Sm120a
-                | TargetSm::Sm121a
-        ),
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => matches!(
-            sm,
-            TargetSm::Sm89
-                | TargetSm::Sm90a
-                | TargetSm::Sm100a
-                | TargetSm::Sm103a
-                | TargetSm::Sm120a
-                | TargetSm::Sm121a
-        ),
-        MmaDType::NvFp4 | MmaDType::MxFp4 => matches!(
-            sm,
-            TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a | TargetSm::Sm121a
-        ),
+        MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32 => sm.supports_mma_sync(),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 => sm.supports_fp8(),
+        MmaDType::NvFp4 | MmaDType::MxFp4 => sm.supports_block_scale(),
     }
 }
 
-const fn threads_invalid(req: IsaRequest, family: NvidiaIsaFamily, max_threads: u32) -> bool {
+const fn threads_invalid(req: IsaRequest, family: ProductPath, max_threads: u32) -> bool {
     if req.threads_per_block == 0
         || req.threads_per_block > max_threads
         || !req.threads_per_block.is_multiple_of(32)
@@ -385,13 +392,13 @@ const fn threads_invalid(req: IsaRequest, family: NvidiaIsaFamily, max_threads: 
         return true;
     }
     req.uses_mma
-        && matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(family, ProductPath::Wgmma)
         && req.threads_per_block < 128
 }
 
-const fn tmem_required_missing(req: IsaRequest, family: NvidiaIsaFamily) -> bool {
+const fn tmem_required_missing(req: IsaRequest, family: ProductPath) -> bool {
     req.uses_mma
-        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(family, ProductPath::Tcgen05)
         && req.tmem_columns == 0
 }
 
@@ -399,8 +406,8 @@ const fn tmem_alignment_invalid(cols: u32) -> bool {
     cols > 0 && (cols < 32 || (cols & (cols - 1)) != 0)
 }
 
-const fn supports_tma_for(family: NvidiaIsaFamily, facts: NvidiaTargetFacts) -> bool {
-    facts.supports_tma && !matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
+const fn supports_tma_for(family: ProductPath, facts: NvidiaTargetFacts) -> bool {
+    facts.supports_tma && !matches!(family, ProductPath::MmaSync(false))
 }
 
 /// Single source of truth for Blackwell `cta_group::2` 2-subtile wide-N legality
@@ -423,7 +430,7 @@ pub const fn blackwell_wide_n_tile_valid(
 
 const fn mma_tiles_invalid(
     req: IsaRequest,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     align_m: u32,
     align_n: u32,
     align_k: u32,
@@ -438,7 +445,7 @@ const fn mma_tiles_invalid(
         return true;
     }
     match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Tcgen05 => {
             let max_m = if req.uses_cta_group_2 { 256 } else { 128 };
             let valid_n = req.tile_n <= 256
                 || blackwell_wide_n_tile_valid(
@@ -449,19 +456,19 @@ const fn mma_tiles_invalid(
                 );
             req.tile_m > max_m || !valid_n
         }
-        NvidiaIsaFamily::HopperWgmmaTma => req.tile_n > 256,
+        ProductPath::Wgmma => req.tile_n > 256,
         _ => false,
     }
 }
 
 fn legalize_threads_and_mem(
     req: IsaRequest,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32), IsaLegalityError> {
     let max_smem = facts.max_smem_bytes;
     let max_tmem = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => facts.max_tmem_columns,
+        ProductPath::Tcgen05 => facts.max_tmem_columns,
         _ => 0,
     };
     if req.stages == 0 {
@@ -497,21 +504,21 @@ fn legalize_threads_and_mem(
 
 fn legalize_features_and_cluster(
     req: IsaRequest,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     facts: NvidiaTargetFacts,
 ) -> Result<(), IsaLegalityError> {
     let supports_tma = supports_tma_for(family, facts);
     let supports_pdl = facts.supports_pdl
         && matches!(
             family,
-            NvidiaIsaFamily::HopperWgmmaTma
-                | NvidiaIsaFamily::BlackwellTcgen05Tmem
-                | NvidiaIsaFamily::BlackwellConsumerMmaTma
+            ProductPath::Wgmma
+                | ProductPath::Tcgen05
+                | ProductPath::MmaSync(true)
         );
     let supports_clc =
-        facts.supports_clc && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        facts.supports_clc && matches!(family, ProductPath::Tcgen05);
     let (portable_cluster, hw_cluster) = match family {
-        NvidiaIsaFamily::AmpereAdaMmaSync => (1u32, 1u32),
+        ProductPath::MmaSync(false) => (1u32, 1u32),
         _ => (facts.portable_cluster_ctas, facts.hw_cluster_ctas),
     };
     let ctas = req.cluster_ctas;
@@ -533,7 +540,7 @@ fn legalize_features_and_cluster(
             ctas,
             max: portable_cluster,
         })
-    } else if req.uses_cta_group_2 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    } else if req.uses_cta_group_2 && !matches!(family, ProductPath::Tcgen05) {
         Err(IsaLegalityError::CtaGroup2UnsupportedOnTarget)
     } else if req.uses_cta_group_2 && (ctas < 2 || !ctas.is_multiple_of(2)) {
         Err(IsaLegalityError::CtaGroup2RequiresEvenCluster)
@@ -542,16 +549,16 @@ fn legalize_features_and_cluster(
     }
 }
 
-fn legalize_mma_tiles(req: IsaRequest, family: NvidiaIsaFamily) -> Result<(), IsaLegalityError> {
+fn legalize_mma_tiles(req: IsaRequest, family: ProductPath) -> Result<(), IsaLegalityError> {
     if !req.uses_mma {
         return Ok(());
     }
     let (align_m, align_n, align_k) = match family {
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+        ProductPath::MmaSync(_) => {
             (16, 8, req.mma_dtype.mma_sync_k())
         }
-        NvidiaIsaFamily::HopperWgmmaTma => (64, 8, req.mma_dtype.wgmma_k()),
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Wgmma => (64, 8, req.mma_dtype.wgmma_k()),
+        ProductPath::Tcgen05 => {
             let k_unit = req.mma_dtype.tcgen05_k();
             // Block-scaled FP4 (`mxf4`/`mxf4nvf4`) encodes `M / 128` in scaled IDesc bits [28:27]
             // and requires 128 TMEM rows per participating CTA (`128` for 1-CTA, `256` for 2-CTA);
@@ -593,13 +600,7 @@ pub fn legalize_nvidia_request_with_facts(
     legalize_mma_tiles(req, family)?;
 
     let min_from_facts = req.target_sm.min_ptx_isa().unwrap_or((7, 8));
-    let feat_min = match req.target_sm {
-        TargetSm::Sm103a | TargetSm::Sm121a => (8, 8),
-        TargetSm::Sm100a | TargetSm::Sm120a => (8, 7),
-        TargetSm::Sm90a => (8, 6),
-        TargetSm::Sm89 => (8, 1),
-        _ => (7, 8),
-    };
+    let feat_min = req.target_sm.emission_floor();
     let ptx_version = if min_from_facts.0 > feat_min.0
         || (min_from_facts.0 == feat_min.0 && min_from_facts.1 > feat_min.1)
     {
@@ -609,7 +610,7 @@ pub fn legalize_nvidia_request_with_facts(
     };
 
     let warp_group_threads = match family {
-        NvidiaIsaFamily::HopperWgmmaTma => 128,
+        ProductPath::Wgmma => 128,
         _ => 32,
     };
 
@@ -654,16 +655,15 @@ mod tests {
             uses_clc: false,
             uses_pdl: false,
         };
-        // Generic sm_90 MUST NOT silently promote to sm_90a!
-        assert_eq!(
-            legalize_nvidia_request(base),
-            Err(IsaLegalityError::RequiresArchAcceleratedTarget)
-        );
+        let generic = legalize_nvidia_request(base).unwrap();
+        assert_eq!(generic.family, ProductPath::MmaSync(true));
+        assert_eq!(generic.max_tmem_columns, 0);
+        assert_eq!(generic.warp_group_threads, 32);
 
         let mut sm90a = base;
         sm90a.target_sm = TargetSm::Sm90a;
         let ok90 = legalize_nvidia_request(sm90a).unwrap();
-        assert_eq!(ok90.family, NvidiaIsaFamily::HopperWgmmaTma);
+        assert_eq!(ok90.family, ProductPath::Wgmma);
 
         // Portable cluster limit is 8; 16 requires explicit nonportable opt-in.
         let mut big_cluster = sm90a;
@@ -695,7 +695,7 @@ mod tests {
             uses_pdl: true,
         };
         let ok103 = legalize_nvidia_request(b300).unwrap();
-        assert_eq!(ok103.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        assert_eq!(ok103.family, ProductPath::Tcgen05);
         assert_eq!(ok103.cta_group_size, 2);
         assert_eq!(ok103.ptx_version, (8, 8));
 
@@ -756,7 +756,7 @@ mod tests {
         };
         assert_eq!(
             legalize_nvidia_request(sm89).unwrap().family,
-            NvidiaIsaFamily::AmpereAdaMmaSync
+            ProductPath::MmaSync(false)
         );
         sm89.uses_tma = true;
         assert_eq!(
@@ -846,7 +846,7 @@ pub(crate) fn kani_any_nvidia_target_and_facts() -> (TargetSm, MmaDType, crate::
         supports_cta_group_2: is_blackwell_dc,
         supports_fp8: dtype_supported_on(target_sm, MmaDType::F8E4M3),
         supports_fp4: dtype_supported_on(target_sm, MmaDType::NvFp4),
-        supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
+        supports_pingpong: matches!(family, ProductPath::Wgmma),
         ring: None,
     };
     (target_sm, dtype, swizzle, facts)
@@ -903,10 +903,10 @@ mod kani_proofs {
             target_sm,
             // Any family: the legalizer takes only one the target runs.
             family: match kani::any::<u8>() % 4 {
-                0 => NvidiaIsaFamily::AmpereAdaMmaSync,
-                1 => NvidiaIsaFamily::HopperWgmmaTma,
-                2 => NvidiaIsaFamily::BlackwellTcgen05Tmem,
-                _ => NvidiaIsaFamily::BlackwellConsumerMmaTma,
+                0 => ProductPath::MmaSync(false),
+                1 => ProductPath::Wgmma,
+                2 => ProductPath::Tcgen05,
+                _ => ProductPath::MmaSync(true),
             },
             max_smem_bytes: kani::any(),
             smem_per_sm: kani::any(),
@@ -934,18 +934,18 @@ mod kani_proofs {
         kani::assume(facts.max_threads_per_block <= 1024);
         let res = legalize_nvidia_request_with_facts(req, facts);
         if let Ok(plan) = res {
-            // Generic targets NEVER promote to arch-accelerated targets.
-            assert!(!matches!(
-                target_sm,
-                TargetSm::Sm90 | TargetSm::Sm100 | TargetSm::Sm103 | TargetSm::Sm120 | TargetSm::TpuV6e
-            ));
+            assert!(target_sm.compute_capability().is_some());
+            if !target_sm.is_arch_accelerated() {
+                assert!(matches!(plan.family, ProductPath::MmaSync(_)));
+                assert_eq!(plan.max_tmem_columns, 0);
+            }
             assert_eq!(plan.family, facts.family);
             assert!(family_runs_on(plan.family, isa_family_for(target_sm).unwrap()));
             // SMEM and TMEM budgets always respected.
             assert!(req.smem_bytes <= plan.max_smem_bytes);
             assert!(req.tmem_columns <= plan.max_tmem_columns);
             // Non-Blackwell datacenter targets NEVER allow TMEM, CLC, or 2-CTA.
-            if !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+            if !matches!(plan.family, ProductPath::Tcgen05) {
                 assert_eq!(req.tmem_columns, 0);
                 assert!(!req.uses_clc);
                 assert!(!req.uses_cta_group_2);
@@ -953,15 +953,15 @@ mod kani_proofs {
             }
             // Ampere/Ada NEVER allows TMA or cluster != 1.
             assert!(req.cluster_ctas >= 1);
-            if matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+            if matches!(plan.family, ProductPath::MmaSync(false)) {
                 assert!(!req.uses_tma);
                 assert_eq!(req.cluster_ctas, 1);
             }
-            if req.uses_mma && matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) {
+            if req.uses_mma && matches!(plan.family, ProductPath::Wgmma) {
                 assert!(req.threads_per_block >= 128);
                 assert!(req.tile_n <= 256);
             }
-            if req.uses_mma && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+            if req.uses_mma && matches!(plan.family, ProductPath::Tcgen05) {
                 assert!(req.tmem_columns >= 32 && req.tmem_columns.is_power_of_two());
                 assert!(req.tile_m <= 128 * plan.cta_group_size);
                 let max_n = if req.uses_cta_group_2 && req.tile_m == 256 { 512 } else { 256 };
@@ -975,7 +975,7 @@ mod kani_proofs {
                 assert!(req.cluster_ctas >= 2 && req.cluster_ctas.is_multiple_of(2));
             }
         } else if target_sm == TargetSm::Sm90a
-            && facts.family == NvidiaIsaFamily::HopperWgmmaTma
+            && facts.family == ProductPath::Wgmma
             && mma_dtype == MmaDType::Bf16
             && req.tile_m == 128
             && req.tile_n == 128

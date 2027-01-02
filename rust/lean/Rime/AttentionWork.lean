@@ -442,9 +442,9 @@ theorem plan_causal_forward_macs (req : codegen.attention.plan.AttentionPlanRequ
   · rw [hheads, hq]
     exact causal_forward_macs_le a.heads a.seq p.block_q.val p.block_kv.val _ _ _ _
 
-/-- Whether `family` is Blackwell Datacenter `tcgen05` (`NvidiaIsaFamily::BlackwellTcgen05Tmem`). -/
-def isBlackwellFamily : codegen.legalize.NvidiaIsaFamily → Bool
-  | .BlackwellTcgen05Tmem => true
+/-- Whether `family` is Blackwell Datacenter `tcgen05` (`ProductPath::Tcgen05`). -/
+def isBlackwellFamily : codegen.legalize.ProductPath → Bool
+  | .Tcgen05 => true
   | _ => false
 
 /-- Blackwell `tcgen05` `M < 128` MMA-width multipliers `(qMmaMult, kvMmaMult, dqMmaMult)` matching

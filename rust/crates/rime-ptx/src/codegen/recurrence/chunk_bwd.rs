@@ -23,7 +23,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaRequest, ProductPath, NvidiaTargetFacts};
 use super::RecurrenceLaunchPlan;
 use crate::codegen::tma::{TmaDataType, emit_tma_tile_atoms_rolled, tma_atom_loop_registers, tma_atom_subtile_offset};
 use crate::codegen::recurrence::{
@@ -683,10 +683,10 @@ pub(super) const fn tile_atom_bytes(row_bytes: u32) -> u32 {
 /// Whether a chunked recurrence launch uses native 4D TMA (`cp.async.bulk.tensor.4d`) on dense
 /// Hopper/Blackwell sequences (`requested_chunks == 0`) with 16-bit operands (`ChunkBwdWyKey`
 /// keeps `wy_copies_ahead` / 128B alignment, and TF32 stays non-TMA).
-pub(super) const fn uses_chunk_tma(family: NvidiaIsaFamily, spec: ChunkRecurrenceBwdSpec) -> bool {
+pub(super) const fn uses_chunk_tma(family: ProductPath, spec: ChunkRecurrenceBwdSpec) -> bool {
     matches!(
         family,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellConsumerMmaTma
+        ProductPath::Wgmma | ProductPath::MmaSync(true)
     ) && !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey)
         && spec.requested_chunks == 0
         && !matches!(spec.req.dtype, MmaDType::Tf32)
@@ -695,21 +695,21 @@ pub(super) const fn uses_chunk_tma(family: NvidiaIsaFamily, spec: ChunkRecurrenc
 /// Whether `spec`'s chunked SMEM tiles use TMA/WGMMA swizzled core-matrix atoms (`B128`/`B64`/`B32`):
 /// always true for 16-bit Hopper (`wgmma`), and true for Blackwell when 4D TMA stages the tiles.
 pub(super) const fn chunk_uses_core_matrix(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     spec: ChunkRecurrenceBwdSpec,
 ) -> bool {
     let eb = chunk_elem_bytes(spec.req.dtype);
-    (matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2)
+    (family.warpgroup() && eb == 2)
         || uses_chunk_tma(family, spec)
 }
 
 /// Whether `spec`'s chunked contractions issue Hopper asynchronous-proxy `wgmma` instructions
 /// (16-bit BF16/F16 on `HopperWgmmaTma`, excluding TF32/F32 synchronous `mma.sync` / scalar FMA).
 pub(super) const fn chunk_uses_async_mma(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     spec: ChunkRecurrenceBwdSpec,
 ) -> bool {
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    family.warpgroup()
         && chunk_elem_bytes(spec.req.dtype) == 2
         && spec.uses_tensor_cores()
 }
@@ -810,7 +810,7 @@ pub(super) fn chunk_base_registers(
     extra_u32s: &[&str],
     extra_u64s: &[&str],
     extra_f32s: &[&str],
-    (family, dtype): (NvidiaIsaFamily, MmaDType),
+    (family, dtype): (ProductPath, MmaDType),
     slice_widths: impl IntoIterator<Item = u32>,
 ) -> Vec<PtxRegDecl> {
     const BASE_PREDS: &[&str] = &[
@@ -1126,7 +1126,7 @@ pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
 
 /// The rows of a 64-row product's first `n` columns in `%f_c` scaled by `emit_write_scales`, ready for a product to
 /// accumulate onto (a warpgroup's after a fence: its accumulators changed outside it).
-pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: NvidiaIsaFamily, dtype: MmaDType, n: u32) {
+pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: ProductPath, dtype: MmaDType, n: u32) {
     let acc = slice_acc_prefix(family, dtype, n);
     for g in 0..n / 8 {
         for (r, scale) in ["%f_rs0", "%f_rs1"].into_iter().enumerate() {
@@ -1136,7 +1136,7 @@ pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: NvidiaIsaFamily, d
             }
         }
     }
-    if family == NvidiaIsaFamily::HopperWgmmaTma {
+    if family == ProductPath::Wgmma {
         emit_wgmma_fence(body);
     }
 }
@@ -1778,7 +1778,7 @@ pub(super) fn emit_copy_rows(
     }
 }
 
-pub(super) fn chunk_layout_elem(family: NvidiaIsaFamily, spec: ChunkRecurrenceBwdSpec) -> (u32, u32, bool) {
+pub(super) fn chunk_layout_elem(family: ProductPath, spec: ChunkRecurrenceBwdSpec) -> (u32, u32, bool) {
     let eb = chunk_elem_bytes(spec.req.dtype);
     (eb, eb.trailing_zeros(), chunk_uses_core_matrix(family, spec))
 }
@@ -1811,16 +1811,16 @@ use Accumulators::Gram as GRAM;
 /// An independent warpgroup product spans the operand's columns in
 /// one instruction (16-bit Hopper `wgmma`). A warp slice (`mma.sync`,
 /// including TF32 across all families) reuses a chunk's worth of accumulators.
-pub(super) fn product_columns(family: NvidiaIsaFamily, dtype: MmaDType, width: u32) -> u32 {
-    if family == NvidiaIsaFamily::HopperWgmmaTma && dtype != MmaDType::Tf32 {
+pub(super) fn product_columns(family: ProductPath, dtype: MmaDType, width: u32) -> u32 {
+    if family == ProductPath::Wgmma && dtype != MmaDType::Tf32 {
         width
     } else {
         width.min(CHUNK)
     }
 }
 
-fn disjoint_slice_bank_prefix(family: NvidiaIsaFamily, dtype: MmaDType, n: u32) -> Option<String> {
-    (family == NvidiaIsaFamily::HopperWgmmaTma && dtype != MmaDType::Tf32 && n != CHUNK && n > 0)
+fn disjoint_slice_bank_prefix(family: ProductPath, dtype: MmaDType, n: u32) -> Option<String> {
+    (family == ProductPath::Wgmma && dtype != MmaDType::Tf32 && n != CHUNK && n > 0)
         .then(|| format!("%f_cw{n}_"))
 }
 
@@ -1832,7 +1832,7 @@ fn disjoint_slice_bank_prefix(family: NvidiaIsaFamily, dtype: MmaDType, n: u32) 
 /// non-`CHUNK` Hopper width its own disjoint virtual bank lets `ptxas` group and coalesce
 /// physical registers cleanly without increasing register pressure.
 pub(super) fn slice_acc_prefix(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     n: u32,
 ) -> std::borrow::Cow<'static, str> {
@@ -1845,7 +1845,7 @@ pub(super) fn slice_acc_prefix(
 /// Register bank declarations for every distinct non-`CHUNK` Hopper `SLICE` width emitted by a
 /// kernel (sorted and deduplicated for deterministic PTX output).
 pub(super) fn slice_acc_bank_decls(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     widths: impl IntoIterator<Item = u32>,
 ) -> Vec<PtxRegDecl> {
@@ -1879,7 +1879,7 @@ pub(super) enum RightOperand {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_chunk_product(
     body: &mut Vec<String>,
-    (family, core_matrix): (NvidiaIsaFamily, bool),
+    (family, core_matrix): (ProductPath, bool),
     into: Accumulators,
     dtype: MmaDType,
     accurate: bool,
@@ -1965,7 +1965,7 @@ pub(super) fn emit_chunk_product(
         }
     };
     match (family, dtype) {
-        (NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16 | MmaDType::F16) => {
+        (ProductPath::Wgmma, MmaDType::Bf16 | MmaDType::F16) => {
             let atom = MmaAtom::wgmma(mma_operand_type(dtype), n, 16);
             let tiled = TiledMma::new(atom, [1, 1, 1], [1, 1, k_steps])
                 .expect("valid Hopper recurrence TiledMma");
@@ -2299,7 +2299,7 @@ pub(super) fn emit_chunk_product(
 /// pairs as the tensor products that update them. A larger fragment
 /// lives in a row-major shared tile.
 pub(super) struct Carry {
-    pub(super) family: NvidiaIsaFamily,
+    pub(super) family: ProductPath,
     pub(super) core_matrix: bool,
     pub(super) padded: u32,
     pub(super) values: u32,
@@ -2704,7 +2704,7 @@ pub(super) enum SmemAccumMode {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_drain_tc_to_smem_f32(
     body: &mut Vec<String>,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     n: u32,
     smem_dst_base: &str,
@@ -3309,7 +3309,7 @@ pub fn emit_scaled_query_adjoint(
     let g_in_header = extra.g_in_header;
     let async_mma = chunk_uses_async_mma(family, spec);
     let uses_tma = !striped_dk && uses_chunk_tma(family, spec);
-    if striped_dk && family != NvidiaIsaFamily::HopperWgmmaTma {
+    if striped_dk && family != ProductPath::Wgmma {
         core_matrix = false;
     }
     let (c, dk, dv, bv) = (plan.chunk_size, req.key_dim, req.value_dim, plan.value_block);
@@ -4511,7 +4511,7 @@ impl StatePairs {
     /// Derives the shared-memory tile (if any) that can hold a prefix of `dH` in `ChunkBwdWyKey`,
     /// shared identically between `select_recurrence_tile` register admission and PTX emission.
     fn wy_adjoint_tile(
-        family: NvidiaIsaFamily,
+        family: ProductPath,
         req: RecurrencePlanRequest,
         dk: u32,
         vq: u32,
@@ -4726,7 +4726,7 @@ pub(super) fn wy_key_fits_registers(
     striped: bool,
 ) -> bool {
     let eb = chunk_elem_bytes(req.dtype);
-    let core_matrix = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
+    let core_matrix = facts.family.warpgroup() && eb == 2;
     let adjoint_tile = StatePairs::wy_adjoint_tile(facts.family, req, dk, vq, striped)
         .map(WyAdjointTile::smem_reg_and_keys);
     let pairs = StatePairs::new(dk, vq, eb, 128, core_matrix, adjoint_tile, facts);
@@ -5024,7 +5024,7 @@ fn emit_step_decay_intra_reduce(body: &mut Vec<String>, scratch: &str, reg_off: 
 fn emit_step_decay_intra(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     core_matrix: bool,
     dk: u32,
     width: u32,
@@ -5070,7 +5070,7 @@ fn emit_step_decay_intra(
                 token_stride(hk, width), core_matrix, threads, &format!("SDK_{s}"),
             );
             publish(body);
-            if family == NvidiaIsaFamily::HopperWgmmaTma {
+            if family == ProductPath::Wgmma {
                 body.push("wgmma.fence.sync.aligned;".into());
             }
             emit_chunk_product(
@@ -5259,7 +5259,7 @@ fn emit_step_decay_intra(
 fn emit_step_decay_finish(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     core_matrix: bool,
     dk: u32,
     width: u32,
@@ -5470,7 +5470,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         && dk == CHUNK
         && plan.threads_per_block == 128
         && !matches!(spec.readout, ChunkReadout::Apart { .. })
-        && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix);
+        && (family != ProductPath::Wgmma || core_matrix);
     let hoist_do = striped && prefetch && single;
     let hoist_v = hoist_do && !req.delta_rule && !(kda_offdiag_eligible && vq < 128);
     let qk_ring = hoist_do && plan.stages == 2;

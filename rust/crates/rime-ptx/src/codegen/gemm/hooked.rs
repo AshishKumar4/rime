@@ -20,7 +20,7 @@ use crate::codegen::hooks::emit::{
 };
 use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
 
 /// The product MMA type a read program's one output is, which an operand read through it is multiplied as.
@@ -475,7 +475,7 @@ impl<'a> Hooks<'a> {
     /// holds whole runs, so no run's columns lie in two CTAs or two warps.
     pub fn sums_on(
         &self,
-        family: NvidiaIsaFamily,
+        family: ProductPath,
         plan: &super::plan::GemmLaunchPlan,
         req: GemmPlanRequest,
     ) -> Result<(), GemmPlanError> {
@@ -501,7 +501,7 @@ impl<'a> Hooks<'a> {
                 .iter()
                 .filter_map(|output| output.summed)
                 .all(|span| tile.is_multiple_of(u32::from(span)));
-        if family != NvidiaIsaFamily::BlackwellTcgen05Tmem || !whole_runs {
+        if family != ProductPath::Tcgen05 || !whole_runs {
             return Err(GemmPlanError::ProgramUnfit);
         }
         Ok(())

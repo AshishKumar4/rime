@@ -11,7 +11,7 @@ use crate::codegen::gemm::plan::{PARTS_MERGED_AT_ONCE, derive_gemm_swizzle};
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up, hopper_setmaxnreg_budgets};
 use crate::codegen::prefetch::CP_ASYNC_PENDING;
 use crate::codegen::legalize::{
-    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, div_ceil_u64, ring_stages,
+    IsaLegalityError, ProductPath, NvidiaTargetFacts, dtype_supported_on, div_ceil_u64, ring_stages,
 };
 use rime_cute::SmemStorage;
 use rime_facts::work::split_parts;
@@ -170,7 +170,7 @@ pub const fn makes_take(is_bwd: bool, makes: BackwardMakes, dtype: MmaDType) -> 
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionLaunchPlan {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub block_q: u32,
     pub block_kv: u32,
     pub head_dim: u32,
@@ -196,7 +196,7 @@ pub struct AttentionLaunchPlan {
 /// Tile configuration passed to the shared prefill SMEM/TMEM/thread resource derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillTileConfig {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub is_bwd: bool,
     pub dtype: MmaDType,
     pub block_q: u32,
@@ -248,13 +248,13 @@ pub const fn grad_dtype(dtype: MmaDType, split_grads: bool) -> MmaDType {
 /// Whether `family`'s products take an fp32 output gradient's halves from tiles of their own, in the call's type and
 /// laid out as its 16-bit gradient's (`wgmma`'s and `tcgen05`'s, which read shared memory alone); `mma.sync`'s take
 /// them from its fp32 words in registers.
-pub const fn halves_tiled(family: NvidiaIsaFamily) -> bool {
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
+pub const fn halves_tiled(family: ProductPath) -> bool {
+    matches!(family, ProductPath::Wgmma | ProductPath::Tcgen05)
 }
 
 /// A delta call's tiles of its output gradient, `elems` of it (`output_delta_resources`): its halves' where the products
 /// read an fp32 gradient's from tiles of their own (`halves_tiled`), else its words' (`grad_dtype`).
-fn delta_grad_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
+fn delta_grad_bytes(family: ProductPath, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
     if split_grads && halves_tiled(family) {
         halves_bytes(family, dtype, split_grads, elems)
     } else {
@@ -310,14 +310,14 @@ pub(crate) fn query_slot_bytes(
 /// (`cp.reduce.async.bulk.tensor`): `HopperWgmmaTma` and `4 * block_q * head_dim <= q_slot + do_slot`.
 /// Single source of truth shared across `plan::hopper_dq_buf_bytes`, `bwd::reduces_dq`, and `cost.rs`.
 pub(crate) fn hopper_reduces_dq(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     block_q: u32,
     head_dim: u32,
     value_dim: u32,
     split_grads: bool,
 ) -> Result<bool, AttentionPlanError> {
-    if !matches!(family, NvidiaIsaFamily::HopperWgmmaTma) {
+    if !matches!(family, ProductPath::Wgmma) {
         return Ok(false);
     }
     let (q_slot, do_slot) = query_slot_bytes(dtype, block_q, head_dim, value_dim, split_grads)?;
@@ -346,7 +346,7 @@ pub(crate) fn hopper_reduces_dq(
 /// with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}` whenever it fits within `max_smem_bytes` (`hopper_fitted_dq_buf_bytes`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_dq_buf_bytes(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     walks_keys: bool,
     adds_query_grads: bool,
@@ -356,7 +356,7 @@ pub(crate) fn hopper_dq_buf_bytes(
     head_dim: u32,
     value_dim: u32,
 ) -> Result<u32, AttentionPlanError> {
-    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let is_hopper = matches!(family, ProductPath::Wgmma);
     if !is_hopper
         || walks_keys
         || !adds_query_grads
@@ -557,7 +557,7 @@ fn prefill_fwd_smem(
 
 /// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
 /// where the call's gradient is of its own type or its family's products take them from registers.
-fn halves_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
+fn halves_bytes(family: ProductPath, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
     if !(split_grads && halves_tiled(family)) {
         return Ok(0);
     }
@@ -678,16 +678,16 @@ fn check_attention_request(
 /// The fewest stages a kernel's emission overlaps its loads with: a second, so that a load runs beside the products of
 /// the stage before, and on a `tcgen05` forward a third, since the first product of the next tile runs beside the
 /// second of this one and holds its stage too. A ring takes more where its part's latencies do (`deepen_prefill`, `deepen_qsa`).
-const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
+const fn overlapped_stages(family: ProductPath, is_bwd: bool) -> u32 {
     match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Tcgen05 => {
             if is_bwd {
                 2
             } else {
                 3
             }
         }
-        NvidiaIsaFamily::HopperWgmmaTma if is_bwd => 3,
+        ProductPath::Wgmma if is_bwd => 3,
         _ => 2,
     }
 }
@@ -979,7 +979,7 @@ fn decode_kv_splits(
 /// Whether tensor cores of `family` take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a
 /// part of the values a CTA, `value_parts`): 16-bit types, and fp32 as TF32 where `mma.sync` multiplies it (the family
 /// `attention::products_family` gives).
-pub fn tensor_cores_take_decode(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
+pub fn tensor_cores_take_decode(family: ProductPath, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32 => {
             match validate_prefill_tiles(family, false, dtype, 64, 16, head_dim, value_dim, false) {
@@ -1048,9 +1048,9 @@ pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32
 /// and TMEM pressure for 2-CTA/SM residency), 256 rows on Blackwell when `packed_queries > 128` and `value_dim <= 128`
 /// (2 softmax warpgroups sharing one K/V ring to halve K/V reads on multi-query admission), else 128 on Blackwell and
 /// on Hopper where registers hold the values.
-const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_dim: u32) -> u32 {
+const fn decode_rows(family: ProductPath, gqa_ratio: u32, seq_q: u32, value_dim: u32) -> u32 {
     let packed_queries = (gqa_ratio as u64).saturating_mul(seq_q as u64);
-    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if matches!(family, ProductPath::Tcgen05) {
         if packed_queries > 128 && value_dim <= 128 {
             256
         } else if packed_queries > 64 {
@@ -1058,7 +1058,7 @@ const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_
         } else {
             64
         }
-    } else if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    } else if matches!(family, ProductPath::Wgmma)
         && hopper_rows_hold_values(128, 128, value_dim)
         && packed_queries > 64
     {
@@ -1070,7 +1070,7 @@ const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_
 
 /// The rows of a decode's forward tile: those asked for (`requested_block_q`, which the tile picker takes or refuses), else
 /// the family's for these heads (`decode_rows`).
-const fn decode_tile_rows(req: AttentionPlanRequest, family: NvidiaIsaFamily, gqa_ratio: u32) -> u32 {
+const fn decode_tile_rows(req: AttentionPlanRequest, family: ProductPath, gqa_ratio: u32) -> u32 {
     if req.requested_block_q > 0 {
         req.requested_block_q
     } else {
@@ -1320,7 +1320,7 @@ const fn round_tmem_columns(needed: u32) -> u32 {
 /// mode, the backward's own `dP` product over the tile's `dO` and `min(block_kv, block_q)` rows of `O` with header +
 /// aligned tiles (and Blackwell TMEM columns).
 pub fn output_delta_resources(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     block_q: u32,
     block_kv: u32,
@@ -1346,7 +1346,7 @@ pub fn output_delta_resources(
     let smem = smem_reserve(smem, 1, 1024)?;
     let smem = smem_reserve_pair(smem, do_bytes, o_bytes)?;
     let smem_bytes = smem.bytes();
-    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if !matches!(family, ProductPath::Tcgen05) {
         return Ok(PrefillResources {
             smem_bytes,
             tmem_columns: 0,
@@ -1454,16 +1454,16 @@ pub const fn values_share_keys(
 /// within a warpgroup) with two stages; from three on, a stage of keys and values together overlaps them already, and
 /// barriers of the values' own only add waits (emulated H100, heads of 128 in tiles of 128 by 64 at three stages:
 /// 52.9k cycles without them, 60.0k with).
-pub const fn hopper_values_ring(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32, stages: u32) -> bool {
+pub const fn hopper_values_ring(family: ProductPath, local_dv: u32, staged_key_bytes: u32, stages: u32) -> bool {
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => local_dv > 0 && staged_key_bytes == 0 && stages == 2,
+        ProductPath::Wgmma => local_dv > 0 && staged_key_bytes == 0 && stages == 2,
         _ => false,
     }
 }
 
 /// The bytes of a prefill forward's barriers for each of its `stages` stages: the keys' full and empty ones, and the
 /// values' where they have a ring of their own (`hopper_values_ring`).
-pub const fn ring_barrier_bytes(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32, stages: u32) -> u32 {
+pub const fn ring_barrier_bytes(family: ProductPath, local_dv: u32, staged_key_bytes: u32, stages: u32) -> u32 {
     if hopper_values_ring(family, local_dv, staged_key_bytes, stages) { 32 } else { 16 }
 }
 
@@ -1516,7 +1516,7 @@ pub const fn probability_slot_bytes(dtype: MmaDType, block_kv: u32) -> Option<u3
 /// The CTAs of a one-CTA forward's grid for each tile of a head's queries: one for each part of its value head
 /// (`value_parts`), but one for all of them where a Hopper CTA takes every part (`hopper_value_warpgroups`).
 pub const fn forward_part_ctas(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     values_in_key: bool,
     staged_key_bytes: u32,
@@ -1525,7 +1525,7 @@ pub const fn forward_part_ctas(
     value_dim: u32,
 ) -> u32 {
     let parts = value_parts(false, value_dim);
-    let hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let hopper = matches!(family, ProductPath::Wgmma);
     let shares = match (dtype.checked_tile_bytes(value_part(false, value_dim)), dtype.checked_tile_bytes(value_dim)) {
         (Some(part_bytes), Some(value_bytes)) => {
             values_share_keys(false, values_in_key, staged_key_bytes, 1, block_kv, block_kv, part_bytes, value_bytes)
@@ -1634,14 +1634,14 @@ pub const fn walks_one_cached_tile(
 /// reads probabilities other than `dV`'s (`keeps`) and `P` holds those of the `dV` that the CTA makes. A tile of keys that
 /// two CTAs share leaves `dV` to the other, whose `P` is its own.
 pub const fn owns_probability_tile(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     block_kv: u32,
     head_dim: u32,
     value_dim: u32,
     key_grads: bool,
     keeps: bool,
 ) -> bool {
-    let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let blackwell = matches!(family, ProductPath::Tcgen05);
     keeps && key_grads && blackwell && !splits_key_tile(block_kv, head_dim, value_dim, key_grads)
 }
 
@@ -1703,7 +1703,7 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
 /// softmax warpgroup's scores and output (`value_dim` wide). Where a CTA walks one tile of keys, a warpgroup's output lies
 /// over its scores past `P`, which nothing reads once `P` is written.
 #[allow(clippy::too_many_arguments)] fn derive_prefill_tmem(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     is_bwd: bool,
     walks_keys: bool,
     one_tile: bool,
@@ -1718,7 +1718,7 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
     stages: u32,
     max_tmem_columns: u32,
 ) -> Result<u32, AttentionPlanError> {
-    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if !matches!(family, ProductPath::Tcgen05) {
         return Ok(0);
     }
     let needed = if is_bwd {
@@ -1883,7 +1883,7 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
 /// Validates tensor-core FlashAttention prefill tile shapes and dtype legality for `family`.
 /// Shared by both the certifying planner (`plan.rs`) and `AttentionCodegenSpec::to_isa_request`.
 #[allow(clippy::too_many_arguments)] pub fn validate_prefill_tiles(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     is_bwd: bool,
     dtype: MmaDType,
     local_q: u32,
@@ -1892,8 +1892,8 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
     value_dim: u32,
     uses_cta_group_2: bool,
 ) -> Result<(), AttentionPlanError> {
-    let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let is_blackwell_dc = matches!(family, ProductPath::Tcgen05);
+    let is_hopper = matches!(family, ProductPath::Wgmma);
     if is_blackwell_dc {
         // `kind::tf32` reads MN-major operands, as `P · V` the values, only swizzled 128 bytes in atoms of 32, which no stage
         // here takes: TF32 multiplies on `mma.sync` (`attention::products_family`).
@@ -1976,10 +1976,10 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
 /// The sets of key and value tiles a forward keeps: one a stage, but one for all where the threads that multiply a stage
 /// take a cache of codes (`staged` bytes a key) into the tiles right before (`mma.sync`), which then serve every stage;
 /// a loader of its own (Hopper's, Blackwell's) takes one stage's while the products read another's.
-pub(crate) fn key_tile_sets(family: NvidiaIsaFamily, stages: u32, staged: u32) -> u32 {
+pub(crate) fn key_tile_sets(family: ProductPath, stages: u32, staged: u32) -> u32 {
     let converts_in_step = match family {
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => true,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => false,
+        ProductPath::MmaSync(_) => true,
+        ProductPath::Wgmma | ProductPath::Tcgen05 => false,
     };
     if converts_in_step && staged > 0 { 1 } else { stages }
 }
@@ -1987,10 +1987,10 @@ pub(crate) fn key_tile_sets(family: NvidiaIsaFamily, stages: u32, staged: u32) -
 /// The staging areas of a cache of codes (`staged` bytes a key) a forward keeps: a stage each where the threads that
 /// multiply a stage take it into the tiles (`mma.sync`, `key_tile_sets`); two for a loader of its own (Hopper's,
 /// Blackwell's), whose stages alternate between them (`codes::CodeStage::emit_area`).
-pub(crate) fn code_areas(family: NvidiaIsaFamily, stages: u32) -> u32 {
+pub(crate) fn code_areas(family: ProductPath, stages: u32) -> u32 {
     match family {
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => stages,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 2,
+        ProductPath::MmaSync(_) => stages,
+        ProductPath::Wgmma | ProductPath::Tcgen05 => 2,
     }
 }
 
@@ -1998,12 +1998,12 @@ pub(crate) fn code_areas(family: NvidiaIsaFamily, stages: u32) -> u32 {
 /// `[head_dim + 2 * block_kv .. + p_cols)` without growing the power-of-two TMEM allocation,
 /// freeing `p_bytes` of shared memory so wide heads (`D=256`) fit a 2-stage K/V ring in 225 KiB.
 pub const fn dq_packs_ds_in_tmem(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     block_kv: u32,
     head_dim: u32,
 ) -> bool {
-    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if !matches!(family, ProductPath::Tcgen05) {
         return false;
     }
     let Some(base) = walk_columns(block_kv, head_dim) else {
@@ -2021,7 +2021,7 @@ pub const fn dq_packs_ds_in_tmem(
 /// staging so `block_q = 128, block_kv = 64` fits `D = 256` in `225 KiB <= 227 KiB` with full TMA overlap.
 #[allow(clippy::too_many_arguments)]
 pub const fn dq_asym_staged(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     is_bwd: bool,
     walks_keys: bool,
     dtype: MmaDType,
@@ -2034,7 +2034,7 @@ pub const fn dq_asym_staged(
 ) -> bool {
     is_bwd
         && walks_keys
-        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(family, ProductPath::Tcgen05)
         && stages == 1
         && !split_grads
         && block_q == 128
@@ -2052,7 +2052,7 @@ pub const fn dq_asym_staged(
 /// Excludes `F16`, which uses CTA-wide `|dS|` max rescaling (`bwd::uses_f16_ds_scale`).
 #[allow(clippy::too_many_arguments)]
 pub const fn split_bf16_128_bwd(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     is_bwd: bool,
     walks_keys: bool,
     dtype: MmaDType,
@@ -2069,7 +2069,7 @@ pub const fn split_bf16_128_bwd(
 ) -> bool {
     is_bwd
         && !walks_keys
-        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(family, ProductPath::Tcgen05)
         && !matches!(dtype, MmaDType::F16)
         && stages == 1
         && !split_grads
@@ -2330,8 +2330,8 @@ pub fn derive_prefill_resources(
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
+    let is_blackwell_dc = matches!(cfg.family, ProductPath::Tcgen05);
+    let is_hopper = matches!(cfg.family, ProductPath::Wgmma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
     let part_bytes = match cfg.dtype.checked_tile_bytes(part) {
         Some(v) => v,
@@ -2421,7 +2421,7 @@ pub(crate) const fn blackwell_fwd_fits_2cta(
     tmem_columns: u32,
     smem_bytes: u32,
 ) -> bool {
-    matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    matches!(facts.family, ProductPath::Tcgen05)
         && cta_div == 1
         && block_kv <= 64
         && (tmem_columns as u64) * 2 <= facts.max_tmem_columns as u64
@@ -2588,7 +2588,7 @@ fn pick_prefill_kv(
     // - `mma.sync`: square (`block_q x block_q`).
     if is_bwd {
         let first_kv = match facts.family {
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
+            ProductPath::Wgmma | ProductPath::Tcgen05 => 128,
             _ => block_q,
         };
         return match try_req_candidate(req, facts, true, block_q, first_kv, stages) {
@@ -2630,14 +2630,14 @@ fn pick_prefill_for_stages(
     }
     // A forward has two warpgroups share keys and values where they fit: 256 rows on Blackwell, 128 on Hopper.
     match facts.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => match pick_prefill_kv(req, facts, false, 256, stages) {
+        ProductPath::Tcgen05 => match pick_prefill_kv(req, facts, false, 256, stages) {
             Ok((bkv, res)) => Ok((256, bkv, res)),
             Err(first_err) => match pick_prefill_rows(req, facts, 128, stages) {
                 Ok(tile) => Ok(tile),
                 Err(_) => Err(first_err),
             },
         },
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Wgmma => {
             // A tile of 64 rows where its CTA takes every part of the values (`hopper_value_warpgroups`), whose scores
             // no part's CTA then finds again, or where two warpgroups' registers would not hold its part of them
             // (`hopper_rows_hold_values`).
@@ -2654,7 +2654,7 @@ fn pick_prefill_for_stages(
 
 /// Whether a Hopper forward's tile of 64 rows and 64 keys takes every part of its value head (`hopper_value_warpgroups`).
 fn hopper_takes_parts(req: AttentionPlanRequest) -> bool {
-    let part_ctas = forward_part_ctas(NvidiaIsaFamily::HopperWgmmaTma, req.dtype, req.values_in_key, req.staged_key_bytes, 64, 64, req.value_dim);
+    let part_ctas = forward_part_ctas(ProductPath::Wgmma, req.dtype, req.values_in_key, req.staged_key_bytes, 64, 64, req.value_dim);
     part_ctas < value_parts(false, req.value_dim)
 }
 
@@ -2688,7 +2688,7 @@ fn pick_prefill(
     if !is_bwd {
         return pick_prefill_staged(req, facts, false, 0);
     }
-    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if matches!(facts.family, ProductPath::Tcgen05) {
         return match pick_prefill_staged(req, facts, true, 128) {
             Ok(tile) => Ok(tile),
             Err(first_err) => match pick_prefill_staged(req, facts, true, 64) {
@@ -2792,7 +2792,7 @@ const fn at_most(a: u64, b: u64) -> u64 {
 /// A count past `u64` stays at its largest, which no step of a ring takes (`RingTiming::step`).
 const fn prefill_step_work(
     req: AttentionPlanRequest,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     is_bwd: bool,
     block_q: u32,
     block_kv: u32,
@@ -2845,9 +2845,9 @@ const fn forward_row_bits(keys_staged: bool, staged_bits: u64, values_in_key: bo
 
 /// The steps whose products hold a forward's stage: on Blackwell the tiles of scores its warpgroups hold at once
 /// (`blackwell_prefill_lookahead`), the next one's multiplied before this one's values; one elsewhere.
-const fn forward_held_steps(family: NvidiaIsaFamily, block_q: u32, block_kv: u32, value_dim: u32, stages: u32) -> u32 {
+const fn forward_held_steps(family: ProductPath, block_q: u32, block_kv: u32, value_dim: u32, stages: u32) -> u32 {
     match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Tcgen05 => {
             blackwell_prefill_lookahead(blackwell_prefill_consumers(block_q), block_kv, value_dim, stages, 512)
         }
         _ => 1,

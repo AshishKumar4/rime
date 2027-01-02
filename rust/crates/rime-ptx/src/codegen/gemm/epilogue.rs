@@ -29,7 +29,7 @@ use crate::codegen::ir::{
     MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
 };
 use crate::codegen::legalize::{
-    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
+    IsaRequest, LegalizedIsaPlan, ProductPath, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -861,7 +861,7 @@ pub fn derive_gemm_plan_for_destination(
         let family = plan.exec_family();
         let trailer = super::plan::gemm_stage_trailer_bytes(plan.stages);
         match family {
-            NvidiaIsaFamily::HopperWgmmaTma => {
+            ProductPath::Wgmma => {
                 let base_smem = plan.stages * plan.stage_stride_bytes + trailer;
                 if dest.scratch {
                     // Scratch reductions and ordered partial planes coalesce through SMEM one
@@ -907,7 +907,7 @@ pub fn derive_gemm_plan_for_destination(
                     };
                 }
             }
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            ProductPath::Tcgen05 => {
                 let base_smem = plan
                     .stage_stride_bytes
                     .saturating_mul(plan.stages)
@@ -972,7 +972,7 @@ pub fn derive_gemm_plan_for_destination(
                     plan.smem_bytes = base_smem.saturating_add(single_ep);
                 }
             }
-            NvidiaIsaFamily::AmpereAdaMmaSync if !plan.uses_tma => {
+            ProductPath::MmaSync(false) if !plan.uses_tma => {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
             }
             _ => {}
@@ -1245,7 +1245,7 @@ pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
                 "%r_g4_y4", "%r_g4_y5", "%r_g4_y6", "%r_g4_y7",
                 "%r_g4_y8", "%r_g4_y9", "%r_g4_y10", "%r_g4_y11",
                 "%r_g4_y12", "%r_g4_y13", "%r_g4_y14", "%r_g4_y15",
-                "%r_g4_r", "%r_g4_v", "%r_g4_t",
+                "%r_g4_r", "%r_g4_t",
             ],
         ),
         PtxRegDecl::named(PtxType::U64, &["%rd_g4_p"]),
@@ -1267,45 +1267,71 @@ pub(crate) fn emit_gather4_load_indices(
     tag: &str,
 ) {
     debug_assert!(rows > 0 && rows.is_multiple_of(4));
-    body.push("shl.b32 %r_g4_ptr, %r_lane, 2;".into());
-    body.push(format!("add.u32 %r_g4_ptr, {gbuf_reg}, %r_g4_ptr;"));
-    let rounds = rows.div_ceil(32);
-    for round in 0..rounds {
-        let base_off = round * 32;
-        if round == 0 {
-            body.push("mov.u32 %r_g4_r, %r_lane;".into());
-        } else {
-            body.push(format!("add.u32 %r_g4_r, %r_lane, {base_off};"));
+    use crate::codegen::inst::{
+        Addr, EmitPtx, Imm, Operand, PtxInst as Inst, PtxStmt as Stmt, ScalarOp as S, Space,
+        immediate as n, register as r,
+    };
+    // A warp stages 128 route IDs at a time. Only complete, aligned
+    // groups may issue a vector read. A partial group reads each valid
+    // word separately and leaves the other indices at the TMA sentinel.
+    let lanes = ["%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"];
+    let invalid = Operand::Imm(Imm::Hex(u32::MAX.into()));
+    for offset in (0..rows).step_by(128) {
+        let store = format!("L_GATHER_STORE_{tag}_{offset}");
+        let tail = format!("L_GATHER_TAIL_{tag}_{offset}");
+        let done = format!("L_GATHER_DONE_{tag}_{offset}");
+        body.emit(Stmt::scalar(S::ShlB32, "%r_g4_r", [r("%r_lane"), n(2)]));
+        if rows - offset < 128 {
+            body.emit(Stmt::scalar(S::SetpGeU32, "%p_g4", [r("%r_g4_r"), n((rows - offset).into())]));
+            body.emit(Stmt::guarded("%p_g4", false, Inst::Bra { target: done.clone() }));
         }
-        let partial = (round + 1) * 32 > rows;
-        if partial {
-            body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {rows};"));
-            body.push(format!("@!%p_g4 bra L_G4I_SKIP_{tag}_{round};"));
+        body.emit_all([
+            Stmt::scalar(S::MadLoU32, "%r_g4_ptr", [r("%r_g4_r"), n(4), r(gbuf_reg)]),
+            Stmt::scalar(S::AddU32, "%r_g4_r", [r(base_row), r("%r_g4_r")]),
+        ]);
+        if base_row_offset + offset != 0 {
+            body.emit(Stmt::scalar(S::AddU32, "%r_g4_r", [r("%r_g4_r"), n((base_row_offset + offset).into())]));
         }
-        if base_row_offset > 0 {
-            body.push(format!("add.u32 %r_g4_r, %r_g4_r, {base_row_offset};"));
+        body.emit_all([
+            Stmt::scalar(S::MadWideU32, "%rd_g4_p", [r("%r_g4_r"), n(4), r(gather_ptr)]),
+            Stmt::scalar(S::CvtU32U64, "%r_g4_t", [r("%rd_g4_p")]),
+            Stmt::scalar(S::AndB32, "%r_g4_t", [r("%r_g4_t"), n(15)]),
+            Stmt::scalar(S::SetpNeU32, "%p_g4", [r("%r_g4_t"), n(0)]),
+            Stmt::guarded("%p_g4", false, Inst::Bra { target: tail.clone() }),
+            Stmt::scalar(S::MaxU32, "%r_g4_t", [r(row_lim), r("%r_g4_r")]),
+            Stmt::scalar(S::SubU32, "%r_g4_t", [r("%r_g4_t"), r("%r_g4_r")]),
+            Stmt::scalar(S::SetpLtU32, "%p_g4", [r("%r_g4_t"), n(4)]),
+            Stmt::guarded("%p_g4", false, Inst::Bra { target: tail.clone() }),
+            Stmt::instruction(Inst::Load { space: Space::Global, ty: PtxType::U32,
+                dst: lanes.map(Into::into).to_vec(), addr: Addr { base: r("%rd_g4_p"), offset: 0 } }),
+            Stmt::instruction(Inst::Bra { target: store.clone() }),
+            Stmt::Label(tail),
+        ]);
+        for (i, dst) in lanes.iter().enumerate() {
+            body.emit_all([
+                Stmt::scalar(S::MovU32, dst, [invalid.clone()]),
+                Stmt::scalar(S::AddU32, "%r_g4_t", [r("%r_g4_r"), n(i as u64)]),
+                Stmt::scalar(S::SetpLtU32, "%p_g4", [r("%r_g4_t"), r(row_lim)]),
+                Stmt::guarded("%p_g4", false, Inst::Load {
+                    space: Space::Global, ty: PtxType::U32, dst: vec![(*dst).into()],
+                    addr: Addr { base: r("%rd_g4_p"), offset: 4 * i as i64 },
+                }),
+            ]);
         }
-        body.push(format!("add.u32 %r_g4_r, {base_row}, %r_g4_r;"));
-        body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {row_lim};"));
-        body.push("mov.u32 %r_g4_v, 0xffffffff;".into());
-        body.push(format!("@!%p_g4 bra L_G4I_ST_{tag}_{round};"));
-        body.push("mul.wide.u32 %rd_g4_p, %r_g4_r, 4;".into());
-        body.push(format!("add.u64 %rd_g4_p, {gather_ptr}, %rd_g4_p;"));
-        body.push("ld.global.u32 %r_g4_t, [%rd_g4_p];".into());
-        body.push(format!("setp.lt.u32 %p_g4, %r_g4_t, {m_src};"));
-        body.push("@%p_g4 mov.u32 %r_g4_v, %r_g4_t;".into());
-        body.push(format!("L_G4I_ST_{tag}_{round}:"));
-        let smem_off = round * 128;
-        if smem_off == 0 {
-            body.push("st.shared.u32 [%r_g4_ptr], %r_g4_v;".into());
-        } else {
-            body.push(format!("st.shared.u32 [%r_g4_ptr + {smem_off}], %r_g4_v;"));
+        body.emit(Stmt::Label(store));
+        for dst in lanes {
+            body.emit_all([
+                Stmt::scalar(S::SetpLtU32, "%p_g4", [r(dst), r(m_src)]),
+                Stmt::scalar(S::SelpU32, dst, [r(dst), invalid.clone(), r("%p_g4")]),
+            ]);
         }
-        if partial {
-            body.push(format!("L_G4I_SKIP_{tag}_{round}:"));
-        }
+        body.emit(Stmt::instruction(Inst::Store {
+            space: Space::Shared, ty: PtxType::U32, src: lanes.map(r).to_vec(),
+            addr: Addr { base: r("%r_g4_ptr"), offset: 4 * i64::from(offset) },
+        }));
+        if rows - offset < 128 { body.emit(Stmt::Label(done)); }
     }
-    body.push("bar.warp.sync 0xffffffff;".into());
+    body.emit(Stmt::instruction(Inst::BarWarpSync { mask: invalid }));
 }
 
 /// Emits Blackwell `cp.async.bulk.tensor.2d...tile::gather4` loads (lane 0) for `rows` gathered
@@ -1658,7 +1684,7 @@ pub struct PlannedGemmKernel {
     pub target_sm: TargetSm,
     pub isa_plan: LegalizedIsaPlan,
     pub launch_plan: Option<GemmLaunchPlan>,
-    pub exec_family: NvidiaIsaFamily,
+    pub exec_family: ProductPath,
     pub b_kn_swz: Option<SwizzleMode>,
     pub tmem_columns: u32,
     pub threads_per_block: u32,
@@ -1681,7 +1707,7 @@ impl PlannedGemmKernel {
         target_sm: TargetSm,
         isa_plan: LegalizedIsaPlan,
         plan: GemmLaunchPlan,
-        exec_family: NvidiaIsaFamily,
+        exec_family: ProductPath,
         b_kn_swz: Option<SwizzleMode>,
         kernel_name: String,
         (params, formal_abi): (Vec<PtxParam>, FormalKernelAbi),
@@ -1725,7 +1751,7 @@ pub fn legalize_gemm_isa_request(
     target_sm: TargetSm,
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     facts: NvidiaTargetFacts,
 ) -> Result<LegalizedIsaPlan, GemmPlanError> {
     if facts.target_sm != target_sm {
@@ -1734,7 +1760,7 @@ pub fn legalize_gemm_isa_request(
     let uses_mma = exec_family == plan.family
         || matches!(
             plan.family,
-            NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+            ProductPath::MmaSync(_)
         );
     let transposed_wo = super::plan::is_weight_only_tcgen05(req, plan)
         || super::plan::is_block_scaled_tcgen05_was_a(req, plan)
@@ -1765,7 +1791,7 @@ pub fn legalize_gemm_isa_request(
         && !super::plan::tgmm_mn_rows(req)
         && matches!(
             exec_family,
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+            ProductPath::Wgmma | ProductPath::Tcgen05
         )
     {
         check_tma_swizzle_row(target_sm, req.dtype, plan.tile_k, plan.swizzle)
@@ -1810,7 +1836,7 @@ pub(super) fn blackwell_half_smem_stages(
     out_tiles: u64,
     facts: NvidiaTargetFacts,
 ) -> Option<u32> {
-    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if !matches!(plan.exec_family(), ProductPath::Tcgen05)
         || plan.stages <= 2
         || out_tiles < u64::from(facts.multiprocessors)
         || plan.tmem_columns.saturating_mul(2) > facts.max_tmem_columns
@@ -1838,7 +1864,7 @@ pub const fn resolve_gemm_ptx_version(
     output_dtype: GemmOutputDType,
     weight_only: bool,
 ) -> (u32, u32) {
-    if matches!(target_sm, TargetSm::Sm89)
+    if target_sm.supports_fp8() && !target_sm.supports_tma()
         && (weight_only
             || matches!(dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2)
             || matches!(output_dtype, GemmOutputDType::F8E4M3 | GemmOutputDType::MxFp8))
@@ -2742,7 +2768,7 @@ impl NMinorB {
     /// reads in its own whole pieces. Its kernel and its ABI ask it alike.
     pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool, b_read: bool) -> Option<Self> {
         let mma_sync =
-            matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma);
+            matches!(plan.family, ProductPath::MmaSync(_));
         let (_, warps_n) = crate::codegen::gemm::plan::mma_sync_warp_grid(plan.tile_m, plan.tile_n, plan.warpgroups);
         let warp_n = (plan.tile_n / warps_n).max(8);
         (b_kn
@@ -3614,7 +3640,7 @@ pub(crate) fn mma_sync_smem_atomic_reduce_chunk(
 ) -> Option<u32> {
     if !matches!(
         plan.exec_family(),
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+        ProductPath::MmaSync(_)
     ) || plan.splits <= 1
         || ordered_planes
         || has_hook

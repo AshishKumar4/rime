@@ -1,3 +1,4 @@
+--start-from=rime_ptx::codegen::opt::memory::retain_cut
 --start-from=rime_ptx::codegen::legalize::isa_family_for
 --start-from=rime_ptx::codegen::legalize::dtype_supported_on
 --start-from=rime_ptx::codegen::legalize::legalize_nvidia_request_with_facts
@@ -52,6 +53,13 @@
 --include=rime_facts::_::min_ptx_isa
 --include=rime_facts::_::compute_capability
 --include=rime_facts::_::supports_tma
+--include=rime_facts::_::supports_mma_sync
+--include=rime_facts::_::supports_fp8
+--include=rime_facts::_::supports_block_scale
+--include=rime_facts::_::supports_wgmma
+--include=rime_facts::_::supports_tcgen05
+--include=rime_facts::_::is_arch_accelerated
+--include=rime_facts::_::emission_floor
 --include=rime_schedule::plan::snake_band
 --include=rime_schedule::plan::band_within
 --include=rime_schedule::plan::at_least_one

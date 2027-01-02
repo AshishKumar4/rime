@@ -2044,11 +2044,12 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 let preserves_shape = matches!(
                     red_att,
                     Some(
-                        crate::tile_graph::ReduceKind::SoftmaxBwdGrad { .. }
-                            | crate::tile_graph::ReduceKind::Normalize { .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
+                        crate::tile_graph::ReduceKind::Normalize { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxPullback {
+                                output: crate::tile_graph::PullbackOutput::Gradient { .. }, ..
+                            }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { .. }
-                            | crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd { .. }
+                            | crate::tile_graph::ReduceKind::SinkPullback { .. }
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
                             | crate::tile_graph::ReduceKind::RmsNormBwd { .. }
                             | crate::tile_graph::ReduceKind::ChunkDecay { .. }
@@ -2121,158 +2122,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             }
                         }
                     }
-                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdAccumD {
-                        dp_view,
-                        lse_view,
-                        mask_view,
-                        bias_view,
-                        vis_view,
-                        score_cfg,
-                        ..
-                    }) => {
-                        for r_id in [dp_view, lse_view]
-                            .into_iter()
-                            .chain(mask_view)
-                            .chain(bias_view)
-                            .chain(score_cfg.q_seg_view)
-                            .chain(score_cfg.kv_seg_view)
-                            .chain(score_cfg.q_start_view)
-                        {
-                            if canonical_root(*dst) == canonical_root(r_id) {
-                                return Err(ScheduleContractError::AliasConflict {
-                                    op: "SoftmaxBwdAccumD",
-                                    output: *dst,
-                                    input: r_id,
-                                });
-                            }
-                            let rv = find_view(r_id)?;
-                            check_readable(&initialized, &consumer_active, rv, "SoftmaxBwdAccumD input")?;
-                            hb.check_read(&consumer_active, rv, role, epoch)?;
-                        }
-                        if let Some(vv_id) = vis_view {
-                            let vv = find_view(vv_id)?;
-                            check_writable(vv, "SoftmaxBwdAccumD vis_view")?;
-                            for other in [*dst, *src, dp_view, lse_view]
-                                .into_iter()
-                                .chain(mask_view)
-                                .chain(bias_view)
-                                .chain(score_cfg.q_seg_view)
-                                .chain(score_cfg.kv_seg_view)
-                                .chain(score_cfg.q_start_view)
-                            {
-                                if canonical_root(vv_id) == canonical_root(other) {
-                                    return Err(ScheduleContractError::AliasConflict {
-                                        op: "SoftmaxBwdAccumD",
-                                        output: vv_id,
-                                        input: other,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad {
-                        dp_view,
-                        lse_view,
-                        d_view,
-                        p_view,
-                        mask_view,
-                        bias_view,
-                        vis_view,
-                        d_out_view,
-                        dbias_view,
-                        score_cfg,
-                        ..
-                    }) => {
-                        let pv = find_view(p_view)?;
-                        check_writable(pv, "SoftmaxBwdGrad p_view")?;
-                        if canonical_root(p_view) == canonical_root(*dst) {
-                            return Err(ScheduleContractError::AliasConflict {
-                                op: "SoftmaxBwdGrad",
-                                output: p_view,
-                                input: *dst,
-                            });
-                        }
-                        for (w_opt, label) in [(d_out_view, "d_out_view"), (dbias_view, "dbias_view")] {
-                            if let Some(wid) = w_opt {
-                                let wv = find_view(wid)?;
-                                check_writable(wv, label)?;
-                                if canonical_root(wid) == canonical_root(*dst)
-                                    || canonical_root(wid) == canonical_root(p_view)
-                                {
-                                    return Err(ScheduleContractError::AliasConflict {
-                                        op: "SoftmaxBwdGrad",
-                                        output: wid,
-                                        input: *dst,
-                                    });
-                                }
-                            }
-                        }
-                        if let (Some(a), Some(b)) = (d_out_view, dbias_view)
-                            && canonical_root(a) == canonical_root(b)
-                        {
-                            return Err(ScheduleContractError::AliasConflict {
-                                op: "SoftmaxBwdGrad",
-                                output: a,
-                                input: b,
-                            });
-                        }
-                        for r_id in [*src, dp_view, lse_view, d_view]
-                            .into_iter()
-                            .chain(mask_view)
-                            .chain(bias_view)
-                            .chain(vis_view)
-                            .chain(score_cfg.q_seg_view)
-                            .chain(score_cfg.kv_seg_view)
-                            .chain(score_cfg.q_start_view)
-                        {
-                            for w_id in [*dst, p_view].into_iter().chain(d_out_view).chain(dbias_view) {
-                                if canonical_root(w_id) == canonical_root(r_id) {
-                                    return Err(ScheduleContractError::AliasConflict {
-                                        op: "SoftmaxBwdGrad",
-                                        output: w_id,
-                                        input: r_id,
-                                    });
-                                }
-                            }
-                            if r_id != *src {
-                                let rv = find_view(r_id)?;
-                                check_readable(&initialized, &consumer_active, rv, "SoftmaxBwdGrad input")?;
-                                hb.check_read(&consumer_active, rv, role, epoch)?;
-                            }
-                        }
-                    }
-                    Some(crate::tile_graph::ReduceKind::FlashSoftmaxFinalize {
-                        max_view,
-                        sum_view,
-                        lse_view,
-                        sinks_view,
-                        ..
-                    }) => {
-                        let lv = find_view(lse_view)?;
-                        check_writable(lv, "FlashSoftmaxFinalize lse_view")?;
-                        if canonical_root(lse_view) == canonical_root(*dst) {
-                            return Err(ScheduleContractError::AliasConflict {
-                                op: "FlashSoftmaxFinalize",
-                                output: lse_view,
-                                input: *dst,
-                            });
-                        }
-                        for r_id in [max_view, sum_view].into_iter().chain(sinks_view) {
-                            for w_id in [*dst, lse_view] {
-                                if canonical_root(w_id) == canonical_root(r_id) {
-                                    return Err(ScheduleContractError::AliasConflict {
-                                        op: "FlashSoftmaxFinalize",
-                                        output: w_id,
-                                        input: r_id,
-                                    });
-                                }
-                            }
-                            let rv = find_view(r_id)?;
-                            check_readable(&initialized, &consumer_active, rv, "FlashSoftmaxFinalize input")?;
-                            hb.check_read(&consumer_active, rv, role, epoch)?;
-                        }
-                    }
-                    Some(crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd {
+                    Some(crate::tile_graph::ReduceKind::SinkPullback {
                         lse_view,
                         vis_view,
                         sinks_view,
@@ -2281,10 +2131,10 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     }) => {
                         if let Some(dsv) = dsinks_view {
                             let wv = find_view(dsv)?;
-                            check_writable(wv, "FlashSoftmaxSinkBwd dsinks_view")?;
+                            check_writable(wv, "SinkPullback dsinks_view")?;
                             if canonical_root(dsv) == canonical_root(*dst) {
                                 return Err(ScheduleContractError::AliasConflict {
-                                    op: "FlashSoftmaxSinkBwd",
+                                    op: "SinkPullback",
                                     output: dsv,
                                     input: *dst,
                                 });
@@ -2294,14 +2144,14 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             for w_id in std::iter::once(*dst).chain(dsinks_view) {
                                 if canonical_root(w_id) == canonical_root(r_id) {
                                     return Err(ScheduleContractError::AliasConflict {
-                                        op: "FlashSoftmaxSinkBwd",
+                                        op: "SinkPullback",
                                         output: w_id,
                                         input: r_id,
                                     });
                                 }
                             }
                             let rv = find_view(r_id)?;
-                            check_readable(&initialized, &consumer_active, rv, "FlashSoftmaxSinkBwd input")?;
+                            check_readable(&initialized, &consumer_active, rv, "SinkPullback input")?;
                             hb.check_read(&consumer_active, rv, role, epoch)?;
                         }
                     }
@@ -2385,6 +2235,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     }
                     Some(
                         k @ (crate::tile_graph::ReduceKind::Normalize { .. }
+                        | crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { .. }
                         | crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
                         | crate::tile_graph::ReduceKind::ChunkCumsum { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
@@ -2399,14 +2250,24 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             check_readable(&initialized, &consumer_active, dv, "RowDotSum dst")?;
                             hb.check_read(&consumer_active, dv, role, epoch)?;
                         }
+                        let mut writes = vec![*dst];
+                        if matches!(k, crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
+                            | crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { .. })
+                        {
+                            k.visit_auxiliary_views(|output, read| {
+                                if !read {
+                                    if let Some(&input) = writes.iter().find(|&&v| canonical_root(v) == canonical_root(output)) {
+                                        return Err(ScheduleContractError::AliasConflict { op: "Reduce", output, input });
+                                    }
+                                    writes.push(output);
+                                }
+                                Ok(())
+                            })?;
+                        }
                         k.visit_auxiliary_views(|vid, is_read| {
                             if is_read {
-                                if canonical_root(*dst) == canonical_root(vid) {
-                                    return Err(ScheduleContractError::AliasConflict {
-                                        op: "Reduce",
-                                        output: *dst,
-                                        input: vid,
-                                    });
+                                if let Some(&output) = writes.iter().find(|&&v| canonical_root(v) == canonical_root(vid)) {
+                                    return Err(ScheduleContractError::AliasConflict { op: "Reduce", output, input: vid });
                                 }
                                 let rv = find_view(vid)?;
                                 check_readable(&initialized, &consumer_active, rv, "Reduce aux read")?;
@@ -2565,39 +2426,24 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             mark_written(av_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                         }
                     }
-                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdAccumD {
-                        vis_view: Some(vv_id),
-                        ..
-                    }) => {
-                        let vv = find_view(vv_id)?;
-                        hb.check_write(vv, role, epoch, None)?;
-                        consumer_active.remove(&vv_id);
-                        mark_written(vv_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                    }
-                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad {
-                        p_view,
-                        d_out_view,
-                        dbias_view,
-                        ..
-                    }) => {
-                        let pv = find_view(p_view)?;
-                        hb.check_write(pv, role, epoch, None)?;
-                        consumer_active.remove(&p_view);
-                        mark_written(p_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                        for wid in d_out_view.into_iter().chain(dbias_view) {
+                    Some(k @ crate::tile_graph::ReduceKind::SoftmaxPullback { .. }) => {
+                        for wid in k.pullback_writes() {
+                            if saved.is_some_and(|s| s.view == wid) { continue; }
                             let wv = find_view(wid)?;
                             hb.check_write(wv, role, epoch, None)?;
                             consumer_active.remove(&wid);
                             mark_written(wid, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                         }
                     }
-                    Some(crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { lse_view, .. }) => {
-                        let lv = find_view(lse_view)?;
-                        hb.check_write(lv, role, epoch, None)?;
-                        consumer_active.remove(&lse_view);
-                        mark_written(lse_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                    Some(crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { stats, .. }) => {
+                        for id in [stats.value].into_iter().chain(stats.residual) {
+                            let view = find_view(id)?;
+                            hb.check_write(view, role, epoch, None)?;
+                            consumer_active.remove(&id);
+                            mark_written(id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                        }
                     }
-                    Some(crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd {
+                    Some(crate::tile_graph::ReduceKind::SinkPullback {
                         dsinks_view: Some(dsv),
                         ..
                     }) => {
@@ -2680,7 +2526,13 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         detail: detail.into(),
                     });
                 }
+                use crate::tile_graph::TileOpAttachment::{BlockQuantize, IndexedAdd};
+                if let Some(att @ (IndexedAdd { .. } | BlockQuantize { .. })) = op_att {
+                    crate::tile_graph::validate_row_transfer(att, op, &schedule.views)
+                        .map_err(|detail| ScheduleContractError::ShapeMismatch { op: "Elementwise", detail: detail.into() })?;
+                }
                 let extra_row_outs: Vec<BufferId> = match op_att {
+                    Some(BlockQuantize { scales, .. }) => vec![*scales],
                     Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. })
                     | Some(crate::tile_graph::TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                         outputs.iter().map(|&(oid, _)| oid).collect()
@@ -2694,7 +2546,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     op_att,
                     Some(crate::tile_graph::TileOpAttachment::RaggedGroupedGemm { .. })
                 );
-                let is_row_prog = !extra_row_outs.is_empty() || is_ragged_gemm;
+                let is_row_prog = !extra_row_outs.is_empty() || is_ragged_gemm || matches!(op_att, Some(IndexedAdd { .. }));
                 for (i, &inp) in inputs.iter().enumerate() {
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
@@ -2866,8 +2718,14 @@ impl TargetCapabilities {
     /// Derives hardware legality capabilities directly from `rime-facts` `TargetSpec`
     /// (single source of truth; portable cluster limit read directly from `IsaLegality`).
     pub fn from_target_spec(spec: &rime_facts::catalog::TargetSpec) -> Self {
-        let arch = spec.architecture();
-        let max_smem_bytes = spec.shared_budget().max(0) as u64;
+        Self::from_architecture(&spec.architecture(), spec.shared_budget().max(0) as u64)
+    }
+
+    pub fn from_device<C>(target: &rime_facts::DeviceTarget<C>) -> Self {
+        Self::from_architecture(&target.architecture, target.spec.shared_budget().max(0) as u64)
+    }
+
+    fn from_architecture(arch: &rime_facts::catalog::Architecture, max_smem_bytes: u64) -> Self {
         let max_tmem_columns = arch
             .legality
             .tmem_columns

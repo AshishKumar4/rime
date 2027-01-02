@@ -16,7 +16,7 @@ use rime_schedule::ir::{
     TargetCapabilities, TensorView,
 };
 use rime_schedule::tile_graph::{
-    AttentionScoreConfig, DrainMode, FlashAttentionConfig, GridAxis, GridRemap, ReduceKind,
+    AttentionScoreConfig, DrainMode, FlashAttentionConfig, GridAxis, GridRemap, PullbackOutput, ReduceKind, ScoreTransform,
     SinksKind, TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram, TiledScheduleLowerer,
     ViewTileMap, validate_tiled_program_with_access_plan,
 };
@@ -1026,13 +1026,20 @@ fn parse_op_attachments(
                     TileOpAttachment::Product { transpose_lhs, transpose_rhs }
                 }
             }
-            "softmax_bwd_accum_d" => {
+            "softmax_bwd_accum_d" | "softmax_bwd_grad" => {
                 let scale: f32 = req(d, "scale")?.extract()?;
                 let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
                 let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
-                TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD {
-                    dp_view: req(d, "dp_view")?.extract()?,
-                    lse_view: req(d, "lse_view")?.extract()?,
+                let (output, save) = if kind == "softmax_bwd_grad" {
+                    (PullbackOutput::Gradient {
+                        d_view: req(d, "d_view")?.extract()?,
+                        d_out_view: opt_or(d, "d_out_view", None)?,
+                        dbias_view: opt_or(d, "dbias_view", None)?,
+                    }, Some(req(d, "p_view")?.extract()?))
+                } else {
+                    (PullbackOutput::Dot, None)
+                };
+                TileOpAttachment::Reduce(ScoreTransform {
                     mask_view: opt_or(d, "mask_view", None)?,
                     bias_view: opt_or(d, "bias_view", None)?,
                     vis_view: opt_or(d, "vis_view", None)?,
@@ -1040,27 +1047,7 @@ fn parse_op_attachments(
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                     score_cfg: AttentionScoreConfig::default(),
                     lse_log2: opt_or(d, "lse_log2", false)?,
-                })
-            }
-            "softmax_bwd_grad" => {
-                let scale: f32 = req(d, "scale")?.extract()?;
-                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
-                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
-                TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
-                    dp_view: req(d, "dp_view")?.extract()?,
-                    lse_view: req(d, "lse_view")?.extract()?,
-                    d_view: req(d, "d_view")?.extract()?,
-                    p_view: req(d, "p_view")?.extract()?,
-                    mask_view: opt_or(d, "mask_view", None)?,
-                    bias_view: opt_or(d, "bias_view", None)?,
-                    vis_view: opt_or(d, "vis_view", None)?,
-                    d_out_view: opt_or(d, "d_out_view", None)?,
-                    dbias_view: opt_or(d, "dbias_view", None)?,
-                    scale_bits: scale.to_bits(),
-                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
-                    score_cfg: AttentionScoreConfig::default(),
-                    lse_log2: opt_or(d, "lse_log2", false)?,
-                })
+                }.pullback(req(d, "dp_view")?.extract()?, req(d, "lse_view")?.extract()?, output, save))
             }
             "rms_norm" => {
                 let eps: f32 = opt_or(d, "eps", 1e-6f32)?;

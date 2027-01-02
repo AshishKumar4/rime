@@ -27,7 +27,7 @@ use crate::codegen::abi::{
     GridDimRule, ScalarParamRule, ScratchFactor,
 };
 use crate::codegen::inst::{PtxInst, ScalarOp, Space, SpecialReg};
-use crate::codegen::machine::values::eval_scalar;
+use crate::codegen::inst::eval_scalar;
 use crate::codegen::semantics::{self, Comparison};
 use crate::codegen::typing::Ty;
 

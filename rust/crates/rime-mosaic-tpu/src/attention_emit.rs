@@ -1,6 +1,6 @@
 //! Mosaic TPU MLIR emitters for 12-point BHSD FlashAttention forward & backward reductions
-//! (`OnlineSoftmax`, `SoftmaxBwdAccumD`, `SoftmaxBwdGrad`, `FlashSoftmaxFinalize`,
-//! `FlashSoftmaxSinkBwd`), sharing ONE logit/mask/softcap/causal/window/segment-id builder.
+//! (`OnlineSoftmax`, `PullbackOutput::Dot`, `PullbackOutput::Gradient`, `FlashSoftmaxFinalize`,
+//! `SinkPullback`), sharing ONE logit/mask/softcap/causal/window/segment-id builder.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -32,7 +32,7 @@ pub(crate) struct TpuScoreInputs<'a> {
     pub score_cfg: AttentionScoreConfig,
 }
 
-pub(crate) struct TpuSoftmaxBwdGradViews<'a> {
+pub(crate) struct TpuGradientViews<'a> {
     pub d: (&'a TensorView, &'a (String, String)),
     pub p: (&'a TensorView, &'a (String, String)),
     pub d_out: Option<(&'a TensorView, &'a (String, String))>,
@@ -168,7 +168,7 @@ struct EvaluatedScores {
     zero_2d: String,
 }
 
-/// Shared score evaluation for `OnlineSoftmax`, `SoftmaxBwdAccumD`, and `SoftmaxBwdGrad`:
+/// Shared score evaluation for `OnlineSoftmax`, `PullbackOutput::Dot`, and `PullbackOutput::Gradient`:
 /// 1. `s_scaled = S * scale`
 /// 2. Optional softcap: `t = tanh(s_scaled / cap); s_cap = cap * t` (applied BEFORE bias & mask)
 /// 3. Optional additive bias: `logits = s_cap + bias`
@@ -553,6 +553,7 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
     m_loc: &(String, String),
     l_loc: &(String, String),
     lse_loc: &(String, String),
+    tail: Option<(&TensorView, &(String, String))>,
 ) -> Result<(), TpuLowerError> {
     let (m, d) = (acc_v.shape[0], acc_v.shape[1]);
     let m_vty = format_mlir_vector(&[m], ScalarDType::F32);
@@ -659,10 +660,10 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
     let _ = writeln!(out, "{indent}{scale2d} = vector.broadcast {scale1} : {m1_vty} to {o_f32_vty}");
     let _ = writeln!(out, "{indent}{o_val} = arith.mulf {acc_f32}, {scale2d} : {o_f32_vty}");
     let _ = writeln!(out, "{indent}{log2_l} = math.log2 {l_safe} : {m_vty}");
+    let m_l2 = next_ssa("fn_ml2");
     if lse_log2 {
         let l2e_s = next_ssa("fn_fl2s");
         let l2e_m = next_ssa("fn_fl2m");
-        let m_l2 = next_ssa("fn_ml2");
         let _ = writeln!(out, "{indent}{l2e_s} = arith.constant 0x{log2e_bits:08X} : f32");
         let _ = writeln!(out, "{indent}{l2e_m} = vector.broadcast {l2e_s} : f32 to {m_vty}");
         let _ = writeln!(out, "{indent}{m_l2} = arith.mulf {m_final}, {l2e_m} : {m_vty}");
@@ -677,6 +678,23 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
 
     emit_tpu_store_f32_vec(out, indent, next_ssa, o_v, o_loc, o_val, "fn_ocvt")?;
     emit_tpu_store_f32_vec(out, indent, next_ssa, lse_v, lse_loc, lse_val, "fn_lcvt")?;
+    if let Some((view, loc)) = tail {
+        let (a, b) = if lse_log2 { (&m_l2, &log2_l) } else { (&m_final, &ln_l) };
+        let mut sub = |x: &str, y: &str| {
+            let r = next_ssa("fn_error");
+            let _ = writeln!(out, "{indent}{r} = arith.subf {x}, {y} : {m_vty}");
+            r
+        };
+        let bv = sub(&lse_raw, a);
+        let av = sub(&lse_raw, &bv);
+        let da = sub(a, &av);
+        let db = sub(b, &bv);
+        let lo = next_ssa("fn_lo");
+        let valid_lo = next_ssa("fn_valid_lo");
+        let _ = writeln!(out, "{indent}{lo} = arith.addf {da}, {db} : {m_vty}");
+        let _ = writeln!(out, "{indent}{valid_lo} = arith.select {has_key}, {lo}, {z_m} : {m_i1_vty}, {m_vty}");
+        emit_tpu_store_f32_vec(out, indent, next_ssa, view, loc, valid_lo, "fn_tail")?;
+    }
     Ok(())
 }
 
@@ -794,8 +812,8 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
     Ok(())
 }
 
-/// Emits exact FP32 FlashAttention backward score kernel (`SoftmaxBwdAccumD` Pass 1 or
-/// `SoftmaxBwdGrad` Pass 2) in OpenXLA Mosaic TPU MLIR: computes `D = sum_k P * dP` directly in
+/// Emits exact FP32 FlashAttention backward score kernel (`PullbackOutput::Dot` Pass 1 or
+/// `PullbackOutput::Gradient` Pass 2) in OpenXLA Mosaic TPU MLIR: computes `D = sum_k P * dP` directly in
 /// FP32, applies softcap derivative `(1 - tanh^2)` strictly to `d(QK^T)` (never `dBias`), emits
 /// optional `dBias`, and guards non-finite LSE / masked / OOB / doc-0 entries so every gradient
 /// stays strictly finite with bit-exact zero `dQ` on single-key rows.
@@ -811,12 +829,13 @@ pub(crate) fn emit_tpu_softmax_bwd(
     lse_v: &TensorView,
     score_inputs: &TpuScoreInputs<'_>,
     vis_v: Option<(&TensorView, &(String, String))>,
-    grad_views: Option<TpuSoftmaxBwdGradViews<'_>>,
+    grad_views: Option<TpuGradientViews<'_>>,
     lse_log2: bool,
     src_loc: &(String, String),
     dst_loc: &(String, String),
     dp_loc: &(String, String),
     lse_loc: &(String, String),
+    tail: Option<(&TensorView, &(String, String))>,
 ) -> Result<(), TpuLowerError> {
     let (m, n) = (src_v.shape[0], src_v.shape[1]);
     let s_vty = format_mlir_vector(&[m, n], ScalarDType::F32);
@@ -865,6 +884,21 @@ pub(crate) fn emit_tpu_softmax_bwd(
         let _ = writeln!(out, "{indent}{safe_diff} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
         let _ = writeln!(out, "{indent}{diff_l2} = arith.mulf {safe_diff}, {l2e_v} : {s_vty}");
     }
+    let diff_l2 = if let Some((view, loc)) = tail {
+        let residual = emit_tpu_load_f32_vec(out, indent, next_ssa, view, loc, "sb_tail")?;
+        let col = next_ssa("sb_tailcol");
+        let matrix = next_ssa("sb_tailmat");
+        let corrected = next_ssa("sb_corrected");
+        let _ = writeln!(out, "{indent}{col} = vector.shape_cast {residual} : {m_vty} to {m1_vty}");
+        let _ = writeln!(out, "{indent}{matrix} = vector.broadcast {col} : {m1_vty} to {s_vty}");
+        let adjustment = if lse_log2 { matrix } else {
+            let scaled = next_ssa("sb_tailscaled");
+            let _ = writeln!(out, "{indent}{scaled} = arith.mulf {matrix}, {l2e_v} : {s_vty}");
+            scaled
+        };
+        let _ = writeln!(out, "{indent}{corrected} = arith.subf {diff_l2}, {adjustment} : {s_vty}");
+        corrected
+    } else { diff_l2 };
     let _ = writeln!(out, "{indent}{raw_p} = math.exp2 {diff_l2} : {s_vty}");
     let _ = writeln!(out, "{indent}{p_f32} = arith.select {valid}, {raw_p}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
     let _ = writeln!(out, "{indent}{safe_dp} = arith.select {valid}, {dp_f32}, {} : {mask_vty}, {s_vty}", ev.zero_2d);

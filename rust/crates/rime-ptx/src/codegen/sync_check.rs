@@ -28,7 +28,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::codegen::abi::FormalKernelAbi;
-use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, parse_ptx_body};
+use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, SpecialReg, Imm, parse_ptx_body};
 use crate::codegen::ir::PtxKernel;
 
 /// What a Mode B ring printed, which its kernel's body checks its sync ops against (`sync_check`): the labels its
@@ -142,11 +142,11 @@ pub(crate) enum TransferEffect {
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 32] = [
+const RING_REGISTERS: [&str; 30] = [
     "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
     "%r_hoff", "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%r_twg", "%r_rank", "%r_peer",
-    "%rh_mcast", "%rd_pbar",
-    "%p_kdone", "%p_kempty", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel", "%p_leader",
+    "%rd_pbar",
+    "%p_kdone", "%p_kempty", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel",
     "%p_peer",
 ];
 
@@ -172,7 +172,7 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
 /// A load's map is the parameter it
 /// was read from (`mov.u64 r, <param>; cvta.param.u64 r, r;`).
 pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> Result<(), String> {
-    let Ok(stmts) = kernel.body.stmts() else { return Ok(()) };
+    let stmts = kernel.body.stmts()?;
     if kernel.body.rings().is_empty() {
         return Ok(());
     }
@@ -214,10 +214,11 @@ fn check_scheduled(
     let mut site = 0;
     let mut event = events.next();
     for stmt in stmts {
-        let PtxStmt::Op { inst, .. } = stmt else { continue };
+        let PtxStmt::Op { inst, guard } = stmt else { continue };
         match inst {
             PtxInst::Scalar { op: ScalarOp::MovU64 | ScalarOp::CvtaParamU64, dst, srcs } => {
                 let param = match srcs.as_slice() {
+                    _ if guard.is_some() => None,
                     [Operand::Symbol(name)] => Some(name.as_str()),
                     [Operand::Reg(src)] => maps.get(src.as_str()).copied(),
                     _ => None,
@@ -230,7 +231,12 @@ fn check_scheduled(
                 continue;
             }
             PtxInst::MbarArrive { expect_tx: Some(_), .. } | PtxInst::TmaLoad { .. } => {}
-            _ => continue,
+            _ => {
+                inst.map_regs(&mut |access, reg| {
+                    if access != Access::Use { maps.remove(reg.as_str()); }
+                });
+                continue;
+            }
         }
         let tx = event.ok_or("transaction absent from the schedule")?;
         if tx.slot >= tx.stages {
@@ -245,7 +251,7 @@ fn check_scheduled(
             }
             (TransferEffect::Load { parameter, sites, boxes, multicast, byte_extent },
                 PtxInst::TmaLoad { map, coords, cta_group_2, peers, gather4: false, .. })
-                if *cta_group_2 == tx.paired && peers.is_some() == *multicast
+                if *sites > 0 && *boxes > 0 && *cta_group_2 == tx.paired && peers.is_some() == *multicast
                     && maps.get(map.as_str()).copied() == Some(parameter.as_str()) =>
             {
                 let moved = box_bytes(parameter, coords.len())?.checked_mul(u64::from(*boxes));
@@ -281,8 +287,8 @@ fn expected_bytes(
             WsRole::Fetch { beside: Some(expected), .. } => expected,
             _ => continue,
         };
-        let template = ws_side(side);
-        let (loop_start, loop_end, issue_span) = matched_with_issue(stmts, &template)?;
+        let template = ws_side(side)?;
+        let (loop_start, loop_end, issue_span) = matched_with_issue(stmts, &template, &mut RingEffects::default())?;
         let span = issue_span.unwrap_or((loop_start, loop_end));
         let (rank0, rank1) =
             transaction_bytes(stmts, loop_start, span, template.cluster_peer.is_some(), box_bytes)
@@ -298,54 +304,79 @@ fn expected_bytes(
     Ok(())
 }
 
-/// Walks the strictly-forward CFG of a cluster TMA issue `span` for one CTA rank (`is_leader`),
-/// returning `(index_in_span, is_multicast)` for every TMA load actually executed by that rank.
-/// Rejects backward or out-of-span branches, predicated non-branch instructions, unexpected
-/// predicates, and multicast loads using any mask register other than `%rh_mcast`.
-fn cluster_rank_loads(span: &[PtxStmt], is_leader: bool) -> Result<Vec<(usize, bool)>, String> {
-    let label_pos = |name: &str| span.iter().position(|s| matches!(s, PtxStmt::Label(l) if l == name));
-    let mut loads = Vec::new();
-    let mut pc = 0usize;
-    while pc < span.len() {
-        match &span[pc] {
-            PtxStmt::Label(_) => pc += 1,
-            PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { target } }
-                if g.pred.as_str() == "%p_leader" =>
-            {
-                let dest = label_pos(target)
-                    .filter(|&p| p > pc)
-                    .ok_or_else(|| format!("cluster TMA branch `{target}` must jump strictly forward inside issue span"))?;
-                let taken = if g.negated { !is_leader } else { is_leader };
-                pc = if taken { dest } else { pc + 1 };
-            }
-            PtxStmt::Op { guard: None, inst: PtxInst::Bra { target } } => {
-                let dest = label_pos(target)
-                    .filter(|&p| p > pc)
-                    .ok_or_else(|| format!("cluster TMA branch `{target}` must jump strictly forward inside issue span"))?;
-                pc = dest;
-            }
-            PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. }) => {
-                if let PtxInst::TmaLoad { peers, .. } = inst {
-                    let is_mcast = match peers {
-                        Some(Operand::Reg(r)) if r.as_str() == "%rh_mcast" => true,
-                        Some(_) => return Err("cluster TMA multicast load must use %rh_mcast".into()),
-                        None => false,
-                    };
-                    loads.push((pc, is_mcast));
-                }
-                pc += 1;
-            }
-            stmt => return Err(format!("unexpected `{stmt}` inside cluster TMA issue")),
+/// A cluster issue is a forward-only decision on the hardware CTA rank.
+/// Resolve the predicate and mask by their dominating definitions. Both
+/// ranks must agree on the recipients of every reachable multicast.
+struct ClusterIssue<'a> {
+    kernel: &'a [PtxStmt],
+    entry: usize,
+}
+
+impl ClusterIssue<'_> {
+    fn definition(&self, name: &Reg, before: usize, opcode: ScalarOp) -> Result<(usize, &[Operand]), String> {
+        let mut writes = self.kernel.iter().enumerate().filter(|(_, stmt)| {
+            matches!(stmt, PtxStmt::Op { inst, .. } if defines(inst, name.as_str()))
+        });
+        if let Some((at, PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, srcs, .. } })) = writes.next()
+            && *op == opcode && at < before && writes.next().is_none()
+            && !bypassed(self.kernel, at, self.entry)
+        {
+            return Ok((at, srcs));
         }
+        Err(format!("cluster operand {name} needs a unique dominating {opcode:?}"))
     }
-    Ok(loads)
+
+    fn rank_op(&self, dst: &Reg, opcode: ScalarOp, rhs: u64) -> Result<(), String> {
+        let (at, operands) = self.definition(dst, self.entry, opcode)?;
+        if let [Operand::Reg(rank), Operand::Imm(value)] = operands
+            && value.bits() == rhs
+            && matches!(self.definition(rank, at, ScalarOp::MovU32)?.1,
+                [Operand::Special(SpecialReg::ClusterCtaRank)])
+        {
+            return Ok(());
+        }
+        Err(format!("{dst} is not derived from the CTA rank"))
+    }
+
+    fn loads(&self, span: &[PtxStmt], rank: usize) -> Result<Vec<(usize, bool)>, String> {
+        let mut loads = Vec::new();
+        let mut pc = 0;
+        while let Some(stmt) = span.get(pc) {
+            match stmt {
+                PtxStmt::Label(_) => {}
+                PtxStmt::Op { guard, inst: PtxInst::Bra { target } } => {
+                    let dest = span.iter().position(|s| matches!(s, PtxStmt::Label(l) if l == target))
+                        .filter(|&p| p > pc).ok_or("branch leaves or repeats a cluster issue")?;
+                    let taken = if let Some(g) = guard {
+                        self.rank_op(&g.pred, ScalarOp::SetpEqU32, 0)?;
+                        (rank == 0) != g.negated
+                    } else {
+                        true
+                    };
+                    if taken { pc = dest; continue; }
+                }
+                PtxStmt::Op { guard: None, inst: PtxInst::TmaLoad { peers, .. } } => {
+                    if let Some(mask) = peers {
+                        let Operand::Reg(reg) = mask else { return Err("missing cluster mask register".into()) };
+                        let (_, operands) = self.definition(reg, self.entry, ScalarOp::MovU16)?;
+                        if !matches!(operands, [Operand::Imm(bits)] if bits.bits() == 0b11) {
+                            return Err("multicast mask does not cover both ranks".into());
+                        }
+                    }
+                    loads.push((pc, peers.is_some()));
+                }
+                PtxStmt::Op { guard: None, .. } => {}
+                _ => return Err("conditional operation in a cluster issue".into()),
+            }
+            pc += 1;
+        }
+        Ok(loads)
+    }
 }
 
 /// The bytes the TMA loads within `span` bring each rank's slot `(rank0, rank1)`, each its map's
 /// box (`box_bytes` of the parameter it was read from, at the load's dimensionality). For a cluster
-/// multicast producer, walks the forward CFG independently for rank 0 (`is_leader = true`) and
-/// rank 1 (`is_leader = false`): unicast loads contribute to their issuing rank only, while
-/// `%rh_mcast` multicast loads contribute to both ranks, ignoring unreachable dead instructions.
+/// multicast producer, only executed loads contribute to the destination ranks.
 fn transaction_bytes(
     stmts: &[PtxStmt],
     loop_start: usize,
@@ -372,25 +403,19 @@ fn transaction_bytes(
         return Ok((moved, moved));
     }
     let span = &stmts[start..=end];
-    let r0_loads = cluster_rank_loads(span, true)?;
-    let r1_loads = cluster_rank_loads(span, false)?;
-    let mut r0_bytes = 0u64;
-    let mut r1_bytes = 0u64;
-    for (idx, is_mcast) in r0_loads {
-        let bytes = load_bytes(&span[idx])?;
-        r0_bytes = r0_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
-        if is_mcast {
-            r1_bytes = r1_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+    let issue = ClusterIssue { kernel: stmts, entry: loop_start };
+    let mut moved = [0u64; 2];
+    for rank in 0..2 {
+        for (index, multicast) in issue.loads(span, rank)? {
+            let bytes = load_bytes(&span[index])?;
+            for (recipient, total) in moved.iter_mut().enumerate() {
+                if recipient == rank || multicast {
+                    *total = total.checked_add(bytes).ok_or("transaction byte count overflow")?;
+                }
+            }
         }
     }
-    for (idx, is_mcast) in r1_loads {
-        let bytes = load_bytes(&span[idx])?;
-        r1_bytes = r1_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
-        if is_mcast {
-            r0_bytes = r0_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
-        }
-    }
-    Ok((r0_bytes, r1_bytes))
+    Ok((moved[0], moved[1]))
 }
 
 /// The parameter the tensor map in `register` was read from, for a producer whose loop starts at `start`: the
@@ -401,7 +426,9 @@ fn map_parameter(stmts: &[PtxStmt], start: usize, register: &str) -> Result<Stri
         (0..stmts.len()).filter(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, register))).collect();
     let param = match writes[..] {
         [read, converted] if converted == read + 1 && converted < start && !bypassed(stmts, read, start) => {
-            let cvta = stmts[converted] == stmt_of(&format!("cvta.param.u64 {register}, {register};"));
+            let cvta = matches!(&stmts[converted], PtxStmt::Op { guard: None, inst: PtxInst::Scalar {
+                op: ScalarOp::CvtaParamU64, srcs, ..
+            } } if matches!(srcs.as_slice(), [Operand::Reg(src)] if src.as_str() == register));
             match &stmts[read] {
                 PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::MovU64, srcs, .. } } if cvta => {
                     match srcs.as_slice() {
@@ -421,9 +448,7 @@ fn map_parameter(stmts: &[PtxStmt], start: usize, register: &str) -> Result<Stri
 enum Item {
     /// A statement the ring prints, exactly.
     Stmt(Box<PtxStmt>),
-    /// What a step issues into its slot: `cp.async` copies, or TMA loads onto the barrier in `%r_pbar` where
-    /// `loads` (a producer completing its slot by transactions; when `cluster_mcast` holds, includes a leader-only
-    /// `@!%p_leader bra <own_label>;` multicast block with `peers = %rh_mcast`).
+    /// A copy stage or a tensor transfer into the current barrier generation.
     Issue { loads: bool, cluster_mcast: bool },
     /// Steady-state preparation of an interleaved `cp.async` ring: runs after `wait_group` and `bar.sync 0`
     /// even while draining (`%p_pref == false`), so all `cp.async` and shared-memory writes must be unreachable
@@ -456,8 +481,7 @@ struct Template {
     elected: bool,
     /// Whether the template guards per-warpgroup empty-barrier releases on `%p_rel` (`%r_twg < 1`).
     rel_wg: bool,
-    /// Whether this side runs in a 2-CTA Hopper cluster (uses `%r_rank`, `%p_leader`, `%r_peer`, `%rh_mcast`,
-    /// and `%p_peer` when `leader_only` empty arrival is enabled).
+    /// Cluster peer address and any rank-dependent release.
     cluster_peer: Option<(String, bool)>,
     /// Whether its template guards on `%r_tid` for inline warp-0 `elect.sync`, so `%r_tid` must read `%tid.x`.
     reads_tid: bool,
@@ -472,11 +496,11 @@ fn template(
     rel_wg: bool,
     cluster_peer: Option<(String, bool)>,
     lines: &[String],
-) -> Template {
+) -> Result<Template, String> {
     let cluster_mcast = cluster_peer.is_some();
     let items: Vec<Item> = lines
         .iter()
-        .map(|line| match line.as_str() {
+        .map(|line| Ok(match line.as_str() {
             "<issue>" => Item::Issue { loads: false, cluster_mcast: false },
             "<load>" => Item::Issue { loads: true, cluster_mcast },
             "<steady_prep>" => Item::SteadyPrep,
@@ -484,20 +508,20 @@ fn template(
             "<compute>" => Item::Compute,
             "<multiply>" => Item::Multiply,
             "<after>" => Item::After,
-            text => Item::Stmt(Box::new(stmt_of(text))),
-        })
-        .collect();
+            text => Item::Stmt(Box::new(stmt_of(text)?)),
+        }))
+        .collect::<Result<_, String>>()?;
     let elected = items.iter().any(|item| {
         matches!(item, Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { guard: Some(g), .. } if g.pred.as_str() == "%p_t0"))
     });
     let reads_tid = items.iter().any(|item| {
         matches!(item, Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { inst: PtxInst::ElectSync { .. }, .. }))
     });
-    Template { name, items, inputs, mbarriers, started_before, elected, rel_wg, cluster_peer, reads_tid }
+    Ok(Template { name, items, inputs, mbarriers, started_before, elected, rel_wg, cluster_peer, reads_tid })
 }
 
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
-fn pipelined(ring: &RingSkeleton) -> Template {
+fn pipelined(ring: &RingSkeleton) -> Result<Template, String> {
     let RingSkeleton { tag, stages, stride, kt, refills, interleaved } = ring;
     let lines: Vec<String> = if *stages >= 3 && *refills {
         let prefill = stages - 1;
@@ -670,7 +694,7 @@ fn turn_select(turns: &OwnedTurns, full: &str) -> [String; 3] {
 }
 
 /// A warp-specialized side's template (`WsRing::consume`, `WsRing::produce`).
-fn ws_side(side: &WsSide) -> Template {
+fn ws_side(side: &WsSide) -> Result<Template, String> {
     let WsSide { stages, stride, full, empty, wait, arrive, cluster_peer, turns, role } = side;
     let mut lines: Vec<String> = Vec::new();
     // The arrival on its CTA's empty barrier that frees the slot whose barrier lies `at` past the empty ones, where
@@ -925,9 +949,14 @@ fn ws_side(side: &WsSide) -> Template {
     template(name, inputs, true, started, rel_wg, cluster_peer.clone(), &lines)
 }
 
-/// Whether every ring of `rings` in `stmts` is its template exactly (the module's rules), or the first statement
-/// that is not.
-pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), String> {
+/// Site identities in the verified input. Only the protocol's own
+/// statements are cuts. An issue or compute region remains optimizable.
+#[derive(Default)]
+pub(crate) struct RingEffects {
+    pub required: BTreeSet<usize>,
+}
+
+pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<RingEffects, String> {
     for ring in rings {
         if let Ring::WarpSpecialized(side) = ring
             && side.turns.is_some()
@@ -947,8 +976,13 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
             Ring::WarpSpecialized(side) => Some(ws_side(side)),
             Ring::Scheduled(_) => None,
         })
-        .collect();
-    let spans = templates.iter().map(|t| matched(stmts, t)).collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
+    let mut effects = RingEffects::default();
+    if templates.is_empty() { return Ok(effects); }
+    let spans = templates.iter().map(|t| {
+        let (start, end, _) = matched_with_issue(stmts, t, &mut effects)?;
+        Ok::<_, String>((start, end))
+    }).collect::<Result<Vec<_>, _>>()?;
     let mbarrier_spans: Vec<(usize, usize)> =
         templates.iter().zip(&spans).filter(|(t, _)| t.mbarriers).map(|(_, &span)| span).collect();
     let edges = back_edges(stmts);
@@ -979,6 +1013,7 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
                 let repeated = edges.iter().any(|&(head, edge)| {
                     head <= at && at <= edge && mbarrier_spans.iter().any(|&(start, end)| head <= end && start <= edge)
                 });
+                effects.required.insert(at);
                 if !start || repeated {
                     return Err(format!("`{stmt}` writes a ring counter outside its ring"));
                 }
@@ -987,11 +1022,18 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
     }
     // A side that elects thread 0 reads `%p_t0` as the kernel sets it, alone, from the thread's own index: `%r_tid`
     // read from `%tid.x` and compared with 0, unwritten between, and neither skipped by a branch to the side.
-    let thread = stmt_of("mov.u32 %r_tid, %tid.x;");
-    let first = stmt_of("setp.eq.u32 %p_t0, %r_tid, 0;");
+    let thread = stmt_of("mov.u32 %r_tid, %tid.x;")?;
+    let first = stmt_of("setp.eq.u32 %p_t0, %r_tid, 0;")?;
     let writes = |register: &str| -> Vec<usize> {
         (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Op { inst, .. } if defines(inst, register))).collect()
     };
+    for (at, stmt) in stmts.iter().enumerate() {
+        if let PtxStmt::Op { inst: PtxInst::Scalar { dst, .. }, .. } = stmt
+            && matches!(dst.as_str(), "%r_tid" | "%p_t0" | "%r_twg" | "%p_rel")
+        {
+            effects.required.insert(at);
+        }
+    }
     let bypassed = |from: usize, to: usize| bypassed(stmts, from, to);
     for (template, &(start, end)) in templates.iter().zip(&spans) {
         if template.reads_tid {
@@ -1017,8 +1059,8 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
     }
     // A WGMMA consumer releasing once per warpgroup reads `%r_twg = %r_tid & 127` and `%p_rel = (%r_twg < 1)`, set
     // once from `%r_tid` before the side and never bypassed or overwritten.
-    let twg_def = stmt_of("and.b32 %r_twg, %r_tid, 127;");
-    let rel_def = stmt_of("setp.lt.u32 %p_rel, %r_twg, 1;");
+    let twg_def = stmt_of("and.b32 %r_twg, %r_tid, 127;")?;
+    let rel_def = stmt_of("setp.lt.u32 %p_rel, %r_twg, 1;")?;
     for (template, &(start, _)) in templates.iter().zip(&spans) {
         if !template.rel_wg {
             continue;
@@ -1044,35 +1086,13 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
             ));
         }
     }
-    // A 2-CTA cluster side reads `%r_rank = %cluster_ctarank`, `%p_leader = (%r_rank == 0)`,
-    // `%r_peer = %r_rank ^ 1`, and `%rh_mcast = 3`, each set once before the side
-    // and never bypassed or overwritten.
-    let rank_def = stmt_of("mov.u32 %r_rank, %cluster_ctarank;");
-    let leader_def = stmt_of("setp.eq.u32 %p_leader, %r_rank, 0;");
-    let peer_pred_def = stmt_of("setp.ne.u32 %p_peer, %r_rank, 0;");
-    let peer_def = stmt_of("xor.b32 %r_peer, %r_rank, 1;");
-    let mcast_def = stmt_of("mov.u16 %rh_mcast, 3;");
-    for (template, &(start, _)) in templates.iter().zip(&spans) {
-        let Some((_, leader_only)) = template.cluster_peer.as_ref() else {
-            continue;
-        };
-        let check_once = |reg: &str, expected: &PtxStmt| -> Option<usize> {
-            match writes(reg).as_slice() {
-                [only] if stmts[*only] == *expected && *only < start && !bypassed(*only, start) => Some(*only),
-                _ => None,
+    for (template, &(entry, _)) in templates.iter().zip(&spans) {
+        if let Some((peer, leader_only)) = &template.cluster_peer {
+            let issue = ClusterIssue { kernel: stmts, entry };
+            issue.rank_op(&Reg::from(peer.as_str()), ScalarOp::XorB32, 1)?;
+            if *leader_only {
+                issue.rank_op(&Reg::from("%p_peer"), ScalarOp::SetpNeU32, 0)?;
             }
-        };
-        let valid = check_once("%r_rank", &rank_def).is_some_and(|rk| {
-            check_once("%p_leader", &leader_def).is_some_and(|ld| rk < ld)
-                && (!*leader_only || check_once("%p_peer", &peer_pred_def).is_some_and(|pp| rk < pp))
-                && check_once("%r_peer", &peer_def).is_some_and(|pr| rk < pr)
-                && check_once("%rh_mcast", &mcast_def).is_some()
-        });
-        if !valid {
-            return Err(format!(
-                "{}: cluster multicast registers (%r_rank, %p_leader, %r_peer, %rh_mcast) are not set once before the side",
-                template.name
-            ));
         }
     }
     // A ring whose template does not start its counters has their start before it, which no branch jumps over.
@@ -1084,23 +1104,17 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
             }
         }
     }
-    Ok(())
-}
-
-/// Where `template` stands in `stmts`, its first statement to its last, once each of its statements is matched exactly
-/// in order and each caller's stage between them is inert ([`inert`]); or why it is not there.
-fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), String> {
-    let (start, end, _) = matched_with_issue(stmts, template)?;
-    Ok((start, end))
+    Ok(effects)
 }
 
 type TemplateMatchSpan = (usize, usize, Option<(usize, usize)>);
 
-/// Like [`matched`], also returning the inclusive `(issue_start, issue_end)` slice of the template's
+/// Check each protocol event and return the inclusive `(issue_start, issue_end)` slice of the template's
 /// TMA `Item::Issue { loads: true, .. }` stage when present.
 fn matched_with_issue(
     stmts: &[PtxStmt],
     template: &Template,
+    effects: &mut RingEffects,
 ) -> Result<TemplateMatchSpan, String> {
     let name = &template.name;
     // Anchored at its first label, which is the kernel's only one of that name.
@@ -1131,6 +1145,7 @@ fn matched_with_issue(
                     let found = stmts.get(q).map_or_else(|| "the kernel's end".to_owned(), |s| format!("`{s}`"));
                     return Err(format!("{name}: `{expected}` expected, {found} printed"));
                 }
+                effects.required.insert(q);
                 q += 1;
             }
             Item::Issue { .. }
@@ -1143,7 +1158,7 @@ fn matched_with_issue(
                     return Err(format!("{name}: a stage ends its template"));
                 };
                 let until = (q..stmts.len()).find(|&j| stmts[j] == **next).ok_or_else(|| format!("{name}: `{next}` never printed"))?;
-                inert(&stmts[q..until], item, &template.inputs)
+                inert(&stmts[q..until], item, &template.inputs, ClusterIssue { kernel: stmts, entry: start })
                     .map_err(|why| format!("{name}: {why}"))?;
                 if matches!(item, Item::Issue { loads: true, .. }) && q < until {
                     issue_span = Some((q, until - 1));
@@ -1276,7 +1291,7 @@ fn check_steady_drain_no_copies(steady: &[PtxStmt], prep_len: usize) -> Result<(
 /// registers nor the `inputs` its template reads, branches only to its own labels, and synchronizes not at all, but
 /// that an issued stage copies with `cp.async`, or (`loads`) is the unconditional TMA loads, one at least, onto the
 /// slot's barrier in `%r_pbar` that complete the transactions its producer expects, straight through.
-fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String> {
+fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String], issue: ClusterIssue<'_>) -> Result<(), String> {
     let own = |target: &str| span.iter().any(|stmt| matches!(stmt, PtxStmt::Label(l) if l == target));
     let unconditional = || span.iter().all(|stmt| matches!(stmt, PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. })));
     if let Item::Issue { loads: true, cluster_mcast } = stage {
@@ -1288,11 +1303,11 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
         } else {
             // Walk the forward CFG independently for both cluster ranks so unreachable multicast
             // loads (e.g. skipped by an unconditional jump) never satisfy `inert`.
-            let r0 = cluster_rank_loads(span, true)?;
-            let r1 = cluster_rank_loads(span, false)?;
+            let r0 = issue.loads(span, 0)?;
+            let r1 = issue.loads(span, 1)?;
             let mcast_loads = r0.iter().chain(r1.iter()).filter(|&&(_, is_mcast)| is_mcast).count();
             if mcast_loads == 0 {
-                return Err("cluster TMA issue requires at least one reached %rh_mcast multicast B load".into());
+                return Err("cluster issue has no reachable multicast load".into());
             }
         }
     }
@@ -1400,13 +1415,16 @@ fn defines(inst: &PtxInst, register: &str) -> bool {
     found
 }
 
-fn stmt_of(text: &str) -> PtxStmt {
-    parse_ptx_body(&[text]).expect("a statement of the check parses").remove(0)
+fn stmt_of(text: &str) -> Result<PtxStmt, String> {
+    let mut stmts = parse_ptx_body(&[text])?;
+    if stmts.len() != 1 { return Err("ring event must have exactly one statement".into()); }
+    stmts.pop().ok_or_else(|| "empty ring event".into())
 }
 
 /// Whether `stmt` is the unguarded `mov.u32 register, 0`.
 fn is_mov_zero(stmt: &PtxStmt, register: &str) -> bool {
-    *stmt == stmt_of(&format!("mov.u32 {register}, 0;"))
+    matches!(stmt, PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::MovU32, dst, srcs } }
+        if dst.as_str() == register && matches!(srcs.as_slice(), [Operand::Imm(Imm::Dec(0))]))
 }
 
 #[cfg(test)]
@@ -2116,6 +2134,32 @@ mod tests {
         with_maps.extend(good.clone());
         let boxes = |_param: &str, _dim: usize| Ok(4096);
         expected_bytes(&with_maps, &rings, &boxes).expect("reachable unicast + multicast bytes match 8192");
+        // Rename both resources while retaining all dataflow and CFG edges.
+        let rename = |r: &Reg| match r.as_str() {
+            "%p_leader" => Reg::from("%rank_zero"),
+            "%rh_mcast" => Reg::from("%both"),
+            _ => r.clone(),
+        };
+        let mut renamed: Vec<_> = with_maps.iter().map(|s| match s {
+            PtxStmt::Label(_) => s.clone(),
+            PtxStmt::Op { guard, inst } => PtxStmt::Op {
+                guard: guard.as_ref().map(|g| crate::codegen::inst::Guard {
+                    pred: rename(&g.pred), negated: g.negated,
+                }),
+                inst: inst.map_regs(&mut |_, r| rename(r)),
+            },
+        }).collect();
+        check_rings(&renamed, &rings).unwrap();
+        expected_bytes(&renamed, &rings, &boxes).unwrap();
+        for s in &mut renamed {
+            if let PtxStmt::Op { inst: PtxInst::Scalar { dst, srcs, .. }, .. } = s
+                && *dst == Reg::from("%both")
+            {
+                srcs[0] = Operand::Imm(Imm::Dec(1));
+            }
+        }
+        assert!(check_rings(&renamed, &rings).is_err());
+        assert!(expected_bytes(&renamed, &rings, &boxes).is_err());
         let mut dead_with_maps = map_setup;
         dead_with_maps.extend(dead_mcast);
         assert!(

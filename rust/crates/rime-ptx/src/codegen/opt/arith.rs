@@ -5,21 +5,15 @@ use super::analysis::Values;
 use super::ir::{Arg, Id, Inst, Op, Registers};
 use crate::codegen::inst::{Imm, ScalarOp as S, SpecialReg};
 use crate::codegen::ir::PtxType;
-use crate::codegen::semantics::{int_add, int_sub, low, mul_lo, prmt, shl, shr};
+use crate::codegen::semantics::{low, prmt, shr};
 
 fn integer(op: S, a: u64, b: u64) -> Option<u64> {
-    let width = op.typing().result.bits;
-    Some(match op {
-        S::AddU32 | S::AddU64 => int_add(width, a, b),
-        S::SubU32 | S::SubU64 => int_sub(width, a, b),
-        S::MulLoU32 | S::MulLoU64 => mul_lo(width, a, b),
-        S::AndB32 | S::AndB64 => low(width, a & b),
-        S::OrB32 | S::OrB64 => low(width, a | b),
-        S::XorB32 | S::XorB64 => low(width, a ^ b),
-        S::ShlB32 | S::ShlB64 => shl(width, a, b),
-        S::ShrU32 | S::ShrU64 => shr(false, width, a, b),
-        _ => return None,
-    })
+    match op {
+        S::AddU32 | S::AddU64 | S::SubU32 | S::SubU64 | S::MulLoU32 | S::MulLoU64
+        | S::AndB32 | S::AndB64 | S::OrB32 | S::OrB64 | S::XorB32 | S::XorB64
+        | S::ShlB32 | S::ShlB64 | S::ShrU32 | S::ShrU64 => crate::codegen::inst::eval_scalar(op, [a, b, 0]),
+        _ => None,
+    }
 }
 
 impl Values {

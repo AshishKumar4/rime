@@ -75,18 +75,18 @@ def tmaOuterBoxNat (n : Nat) : Nat :=
 
 /-- Exact per-operand TMA row/swizzle legality matching `tma_row_swizzle_ok` and
 `tma::check_tma_swizzle_row`. -/
-def TmaRowSwizzleOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+def TmaRowSwizzleOk (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (inner : Nat) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   let rb := tileBytesNat dtype inner
   16 ≤ rb ∧ rb % 16 = 0 ∧
-  (swz = .None → (family = .BlackwellTcgen05Tmem ∨ family = .HopperWgmmaTma) → rb = 16) ∧
+  (swz = .None → (family = .Tcgen05 ∨ family = .Wgmma) → rb = 16) ∧
   (swz = .B32 → 32 ≤ rb ∧ rb % 32 = 0) ∧
   (swz = .B64 → 64 ≤ rb ∧ rb % 64 = 0) ∧
   (swz = .B128 → 128 ≤ rb ∧ rb % 128 = 0)
 
 /-- Full 3D TMA descriptor legality across BOTH inner row/swizzle AND outer box (`1 <= box <= 256`,
 exact divisor of `outer`, matching `tma::validate_tma_tiled_spec` and `emit_tma_3d_atoms_offset`). -/
-def Tma3dDescOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+def Tma3dDescOk (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (outer inner outer_box : Nat) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   1 ≤ outer_box ∧ outer_box ≤ 256 ∧ outer % outer_box = 0 ∧
   TmaRowSwizzleOk family dtype inner swz
@@ -169,7 +169,7 @@ core-matrix base requirement for 16-bit operands) rather than 128 bytes. -/
 def wyAlign1024 (facts : codegen.legalize.NvidiaTargetFacts)
     (dtype : codegen.ir.MmaDType := .Bf16) : Bool :=
   match facts.family with
-  | .HopperWgmmaTma => decide (chunkElemBytes dtype = 2)
+  | .Wgmma => decide (chunkElemBytes dtype = 2)
   | _ => false
 
 /-- Tile alignment in bytes for `ChunkBwdWyKey`: 1024 on Hopper (`align_1024 = true`), 128 elsewhere. -/
@@ -227,7 +227,7 @@ on warp tensor cores over one value block with 16-bit elements. -/
 def copiesAhead (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Nat)
     (dtype : codegen.ir.MmaDType := .Bf16) : Bool :=
   (match facts.family with
-    | .HopperWgmmaTma => false
+    | .Wgmma => false
     | _ => true) && vb == dv && chunkElemBytes dtype == 2
 
 /-- A WY/key launch over its head's whole value width (`single`): it stores `dW` from its registers. -/
@@ -239,7 +239,7 @@ def wyOverlay (wy : Bool) (vb dv : Nat) (striped : Bool) : Bool := wySingle wy v
 /-- Whether the family's WY/key launch keeps tensor memory's barriers in its header (tcgen05's). -/
 def usesTmem (facts : codegen.legalize.NvidiaTargetFacts) : Bool :=
   match facts.family with
-  | .BlackwellTcgen05Tmem => true
+  | .Tcgen05 => true
   | _ => false
 
 def reuseInputs (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (dtype : codegen.ir.MmaDType)
@@ -254,10 +254,10 @@ the accumulator. The block still allocates registers for all four warps. -/
 def carryRegisterBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
     (bytes : Nat) (extra_fixed : Nat := 0) : Nat :=
   let owners : Nat := match facts.family with
-    | .BlackwellTcgen05Tmem => 64
+    | .Tcgen05 => 64
     | _ => 128
   let fixed : Nat := match facts.family, decay with
-    | .AmpereAdaMmaSync, .PerHead => 128
+    | (.MmaSync false), .PerHead => 128
     | _, _ => 120
   let count := fixed + extra_fixed + bytes / (2 * owners)
   if count ≤ facts.thread_registers.val ∧ count ≤ facts.block_registers.val / 128 then bytes else 0
@@ -421,24 +421,24 @@ def RowsFit (stage : codegen.recurrence.RecurrenceStage) (tm unit : Nat) : Prop 
 /-- What a family's MMA takes of a stage's tile of `tm × tn × tk` in `dtype` (`family_tiles`). A chunk's state holds
 its key rows as products of 64 rows (a consumer warpgroup's) on Hopper and of 16 (a warp's) under `mma.sync`; every
 other stage's tile is one product of 64 rows there. -/
-abbrev FamilyTileOk (family : codegen.legalize.NvidiaIsaFamily) (stage : codegen.recurrence.RecurrenceStage)
+abbrev FamilyTileOk (family : codegen.legalize.ProductPath) (stage : codegen.recurrence.RecurrenceStage)
     (dtype : codegen.ir.MmaDType) (tm tn tk : Nat) : Prop :=
   1 ≤ tn ∧ tn % 8 = 0 ∧ tk > 0 ∧
-  (family = .BlackwellTcgen05Tmem →
+  (family = .Tcgen05 →
     (isFp4DType dtype = true → stage = .IntraChunkSolve ∧ tm = 128) ∧
     (tm = 64 ∨ tm = 128) ∧ tn ≤ 256 ∧ tk % tcgen05K dtype = 0) ∧
-  (family = .HopperWgmmaTma →
+  (family = .Wgmma →
     (stage ≠ .IntraChunkSolve → dtype = .Bf16 ∨ dtype = .F16) ∧
     RowsFit stage tm 64 ∧
     tn ≤ (match stage with | .InterChunkState => 128 | _ => 256) ∧
     tk % wgmmaK dtype = 0) ∧
-  (family ≠ .BlackwellTcgen05Tmem → family ≠ .HopperWgmmaTma →
+  (family ≠ .Tcgen05 → family ≠ .Wgmma →
     (dtype = .Bf16 ∨ dtype = .F16) ∧ RowsFit stage tm 16 ∧
     tn ≤ 128 ∧ tk % mmaSyncK dtype = 0)
 
 /-- Exact dtype-aware family-specific chunked tile legality enforced by
 `validate_chunked_recurrence_tiles`. -/
-def ChunkedFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily)
+def ChunkedFamilyTilesOk (family : codegen.legalize.ProductPath)
     (stage : codegen.recurrence.RecurrenceStage) (decay : codegen.recurrence.DecayKind)
     (dtype : codegen.ir.MmaDType) (c dk vb : Nat) : Prop :=
   let tm := match stage with | .IntraChunkSolve => c | .InterChunkState => dk | .ChunkOutput => c
@@ -451,15 +451,15 @@ def ChunkedFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily)
 /-- The threads of a stage's CTA (`chunked_threads`), of a chunk's state of `dk` key rows: a consumer warpgroup per 64
 of them beside a producer warpgroup on Hopper, a warp per 16 under `mma.sync`; every other stage's, two warpgroups on
 Hopper and four warps under `mma.sync`; one warpgroup on Blackwell's tensor memory. -/
-def chunkedThreads (family : codegen.legalize.NvidiaIsaFamily) (stage : codegen.recurrence.RecurrenceStage)
+def chunkedThreads (family : codegen.legalize.ProductPath) (stage : codegen.recurrence.RecurrenceStage)
     (dk : Nat) : Nat :=
   match family with
-  | .HopperWgmmaTma => match stage with | .InterChunkState => (dk / 64 + 1) * 128 | _ => 256
-  | .BlackwellTcgen05Tmem => 128
-  | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => match stage with | .InterChunkState => dk / 16 * 32 | _ => 128
+  | .Wgmma => match stage with | .InterChunkState => (dk / 64 + 1) * 128 | _ => 256
+  | .Tcgen05 => 128
+  | (.MmaSync false) | (.MmaSync true) => match stage with | .InterChunkState => dk / 16 * 32 | _ => 128
 
 /-- A legal tile's CTA is whole warps, one at least. -/
-theorem chunkedThreads_warps {family : codegen.legalize.NvidiaIsaFamily}
+theorem chunkedThreads_warps {family : codegen.legalize.ProductPath}
     {stage : codegen.recurrence.RecurrenceStage} {decay : codegen.recurrence.DecayKind}
     {dtype : codegen.ir.MmaDType} {c dk vb : Nat} (h : ChunkedFamilyTilesOk family stage decay dtype c dk vb) :
     32 ≤ chunkedThreads family stage dk ∧ chunkedThreads family stage dk % 32 = 0 := by
@@ -943,7 +943,7 @@ private theorem tma_outer_box_dim_spec (outer_rows : Std.U32) :
 /-- `tma_row_swizzle_ok` never panics and returns `true` only when `TmaRowSwizzleOk` holds. -/
 @[step]
 private theorem tma_row_swizzle_ok_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (inner_elems : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.recurrence.plan.tma_row_swizzle_ok family dtype inner_elems swizzle ⦃ b =>
       b = true → TmaRowSwizzleOk family dtype inner_elems.val swizzle ⦄ := by
@@ -1007,14 +1007,14 @@ private theorem tma_row_swizzle_ok_spec
 
 @[step]
 private theorem derive_chunked_swizzle_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (key_dim : Std.U32) :
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType) (key_dim : Std.U32) :
     codegen.recurrence.plan.derive_chunked_swizzle family dtype key_dim ⦃ _ => True ⦄ := by
   unfold codegen.recurrence.plan.derive_chunked_swizzle
   step as ⟨swz, _⟩
 
 @[step]
 private theorem derive_chunked_v_swizzle_spec
-    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (family : codegen.legalize.ProductPath) (dtype : codegen.ir.MmaDType)
     (value_block : Std.U32) (k_swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.recurrence.plan.derive_chunked_v_swizzle family dtype value_block k_swizzle ⦃ _ => True ⦄ := by
   unfold codegen.recurrence.plan.derive_chunked_v_swizzle
@@ -1172,7 +1172,7 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
   unfold codegen.recurrence.plan.family_tiles
   cases hfam : cfg.family
   -- `mma.sync`: bf16 or f16, key rows in warps' m16 products for a chunk's state, `tn ≤ 128`.
-  case AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+  case warp | bulk =>
     apply rec_spec_bind_prod2 hdt_bf16
     rintro md b ⟨hmd, hb⟩
     dsimp only at hmd hb
@@ -1195,7 +1195,7 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
             (fun _ _ => ⟨hbf, hb1 rfl, htn_max, htk_mod⟩)⟩
   -- Hopper: an intra-chunk solve in any dtype `wgmma` takes, every other stage in bf16 or f16; key rows in consumer
   -- warpgroups' m64 products for a chunk's state; `tn ≤ 128` there, else 256.
-  case HopperWgmmaTma =>
+  case group =>
     have hst_b :
         (match cfg.stage with
          | .IntraChunkSolve => ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
@@ -1232,7 +1232,7 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
           match r with
           | .Err _ => True
           | .Ok t => t = (tm, tn, tk) ∧
-              FamilyTileOk .HopperWgmmaTma cfg.stage cfg.dtype tm.val tn.val tk.val ⦄ := by
+              FamilyTileOk .Wgmma cfg.stage cfg.dtype tm.val tn.val tk.val ⦄ := by
       intro wk hwk hdt
       cases hst : cfg.stage <;>
         first
@@ -1276,12 +1276,12 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
       exact htail wk hwk_eq (fun h => absurd hi h)
   -- Blackwell's tensor memory: block-scaled fp4 only for an intra-chunk solve of 128 rows, tf32 only for an
   -- intra-chunk solve; key rows 64 or 128, `tn ≤ 256` (`rec_bw_tile_spec`).
-  case BlackwellTcgen05Tmem =>
+  case tensor =>
     have hfin : ∀ t : U32 × U32 × U32,
         (t = (tm, tn, tk) ∧ (tm.val = 64 ∨ tm.val = 128) ∧ 1 ≤ tn.val ∧ tn.val ≤ 256 ∧ tn.val % 8 = 0 ∧
           tk.val > 0 ∧ tk.val % tcgen05K cfg.dtype = 0) →
         (isFp4DType cfg.dtype = true → cfg.stage = .IntraChunkSolve ∧ tm.val = 128) →
-        t = (tm, tn, tk) ∧ FamilyTileOk .BlackwellTcgen05Tmem cfg.stage cfg.dtype tm.val tn.val tk.val := by
+        t = (tm, tn, tk) ∧ FamilyTileOk .Tcgen05 cfg.stage cfg.dtype tm.val tn.val tk.val := by
       rintro t ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ hfp4
       exact ⟨rfl, htn1, htn8, htk_pos, (fun _ => ⟨hfp4, htm, htn_max, htk_mod⟩), (fun h => by cases h),
         (fun h _ => absurd rfl h)⟩
@@ -1629,7 +1629,7 @@ theorem derive_chunked_smem_layout_spec (cfg : codegen.recurrence.plan.ChunkedRe
   rfl
 
 /-- A stage's threads read its tile's key rows only for a chunk's state, whose are `dk`. -/
-theorem chunkedThreads_tile {family : codegen.legalize.NvidiaIsaFamily}
+theorem chunkedThreads_tile {family : codegen.legalize.ProductPath}
     {stage : codegen.recurrence.RecurrenceStage} {tm c dk : Nat}
     (h : tm = match stage with | .IntraChunkSolve => c | .InterChunkState => dk | .ChunkOutput => c) :
     chunkedThreads family stage tm = chunkedThreads family stage dk := by
@@ -1637,7 +1637,7 @@ theorem chunkedThreads_tile {family : codegen.legalize.NvidiaIsaFamily}
 
 /-- `chunked_threads`: the threads it derives are `chunkedThreads`. -/
 @[step]
-private theorem chunked_threads_spec (family : codegen.legalize.NvidiaIsaFamily)
+private theorem chunked_threads_spec (family : codegen.legalize.ProductPath)
     (stage : codegen.recurrence.RecurrenceStage) (tm : Std.U32) :
     codegen.recurrence.plan.chunked_threads family stage tm ⦃ o =>
       ∀ t, o = some t → t.val = chunkedThreads family stage tm.val ⦄ := by
@@ -1670,7 +1670,7 @@ theorem derive_chunked_recurrence_resources_spec
           cfg.value_block.val cfg.stages.val ≤ res.smem_bytes.val ∧
         32 ≤ res.threads_per_block.val ∧ res.threads_per_block.val % 32 = 0 ∧
         res.tmem_columns.val ≤ 512 ∧
-        (cfg.family = .BlackwellTcgen05Tmem →
+        (cfg.family = .Tcgen05 →
           ¬ (cfg.stage = .IntraChunkSolve ∧ cfg.decay = .PerKeyDim) →
           32 ≤ res.tmem_columns.val ∧
           chunkedTmemMin cfg.stage cfg.dtype cfg.chunk_size.val cfg.value_block.val ≤
@@ -1785,17 +1785,17 @@ theorem derive_chunked_recurrence_resources_spec
         intro direct_pkd_gram hdpkd_iff
         have hbw_b :
             (match cfg.family with
-             | .AmpereAdaMmaSync => ok false
-             | .HopperWgmmaTma => ok false
-             | .BlackwellTcgen05Tmem => ok true
-             | .BlackwellConsumerMmaTma => ok false) ⦃ h =>
-              h = true ↔ cfg.family = .BlackwellTcgen05Tmem ⦄ := by
+             | (.MmaSync false) => ok false
+             | .Wgmma => ok false
+             | .Tcgen05 => ok true
+             | (.MmaSync true) => ok false) ⦃ h =>
+              h = true ↔ cfg.family = .Tcgen05 ⦄ := by
           cases cfg.family <;> simp
         apply WP.spec_bind hbw_b
         intro is_blackwell_dc hbw_iff
         cases is_blackwell_dc
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          have hnbw : cfg.family ≠ .BlackwellTcgen05Tmem := fun h => absurd (hbw_iff.mpr h) (by decide)
+          have hnbw : cfg.family ≠ .Tcgen05 := fun h => absurd (hbw_iff.mpr h) (by decide)
           exact ⟨hst1, hst8, htiles, le_of_eq hrsm.1.symm, hthr.1, hthr.2, by decide, fun h => absurd h hnbw⟩
         · simp only [↓reduceIte]
           cases direct_pkd_gram
@@ -1859,7 +1859,7 @@ def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧
   res.tmem_columns.val ≤ 512 ∧
-  (facts.family = .BlackwellTcgen05Tmem →
+  (facts.family = .Tcgen05 →
     ¬ (stage = .IntraChunkSolve ∧ decay = .PerKeyDim) →
     32 ≤ res.tmem_columns.val ∧
     chunkedTmemMin stage dtype c.val vb.val ≤ res.tmem_columns.val)
@@ -2187,7 +2187,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
       (if p.stages.val ≤ 1 then 0 else
         residentStageBytes facts req.dtype req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val striped) ∧
     p.smem_bytes.val % 1024 = 0 ∧
-    (facts.family = .BlackwellTcgen05Tmem →
+    (facts.family = .Tcgen05 →
       32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin false req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkBwdWyKey →
     ChunkBwdDTypeOk req.dtype req.decay ∧
@@ -2199,7 +2199,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     p.smem_bytes.val = residentBytes facts true req.dtype req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val striped +
       (if p.stages.val ≤ 1 then 0 else 2 * alignUp1024 (p.chunk_size.val * req.key_dim.val * chunkElemBytes req.dtype)) ∧
     p.smem_bytes.val % 128 = 0 ∧
-    (facts.family = .BlackwellTcgen05Tmem →
+    (facts.family = .Tcgen05 →
       32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin true req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkIntra →
     p.key_dim = req.key_dim ∧
@@ -2212,7 +2212,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     ChunkedFamilyTilesOk facts.family .IntraChunkSolve req.decay req.dtype
       p.chunk_size.val req.key_dim.val p.value_block.val ∧
     chunkedSmemBytesMin .IntraChunkSolve req.decay req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
-    (facts.family = .BlackwellTcgen05Tmem → req.decay ≠ .PerKeyDim →
+    (facts.family = .Tcgen05 → req.decay ≠ .PerKeyDim →
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .IntraChunkSolve req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkState →
     p.key_dim = req.key_dim ∧
@@ -2225,7 +2225,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     ChunkedFamilyTilesOk facts.family .InterChunkState req.decay req.dtype
       p.chunk_size.val req.key_dim.val p.value_block.val ∧
     chunkedSmemBytesMin .InterChunkState req.decay req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
-    (facts.family = .BlackwellTcgen05Tmem →
+    (facts.family = .Tcgen05 →
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .InterChunkState req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkOutput →
     p.key_dim = req.key_dim ∧
@@ -2238,7 +2238,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     ChunkedFamilyTilesOk facts.family .ChunkOutput req.decay req.dtype
       p.chunk_size.val req.key_dim.val p.value_block.val ∧
     chunkedSmemBytesMin .ChunkOutput req.decay req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
-    (facts.family = .BlackwellTcgen05Tmem →
+    (facts.family = .Tcgen05 →
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .ChunkOutput req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val))
 
 @[step]
@@ -3274,7 +3274,7 @@ theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
 private theorem wy_copies_ahead_spec (facts : codegen.legalize.NvidiaTargetFacts)
     (vb dv elem_bytes : Std.U32) :
     codegen.recurrence.plan.wy_copies_ahead facts vb dv elem_bytes ⦃ b =>
-      b = ((match facts.family with | .HopperWgmmaTma => false | _ => true) &&
+      b = ((match facts.family with | .Wgmma => false | _ => true) &&
         (vb.val == dv.val) && (elem_bytes.val == 2)) ⦄ := by
   unfold codegen.recurrence.plan.wy_copies_ahead
   cases facts.family <;>
@@ -3328,10 +3328,10 @@ private theorem resident_backward_tiles_mode_spec
   intro overlay hoverlay
   subst overlay
   have hfam : (match facts.family with
-      | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-      | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-      | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-      | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)) ⦃ q =>
+      | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), false)
+      | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, false)
+      | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)
+      | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), false)) ⦃ q =>
         q.1 = facts.family ∧ q.2 = usesTmem facts ⦄ := by
     unfold usesTmem
     cases facts.family <;> simp [WP.spec_ok]
@@ -3343,16 +3343,16 @@ private theorem resident_backward_tiles_mode_spec
   rw [hfeq, hnif]
   subst uses_tmem
   have hb_fam : (match facts.family with
-      | .AmpereAdaMmaSync => ok false
-      | .HopperWgmmaTma => ok true
-      | .BlackwellTcgen05Tmem => ok false
-      | .BlackwellConsumerMmaTma => ok false : Result Bool) ⦃ b =>
-      b = (match facts.family with | .HopperWgmmaTma => true | _ => false) ⦄ := by
+      | (.MmaSync false) => ok false
+      | .Wgmma => ok true
+      | .Tcgen05 => ok false
+      | (.MmaSync true) => ok false : Result Bool) ⦃ b =>
+      b = (match facts.family with | .Wgmma => true | _ => false) ⦄ := by
     cases facts.family <;> simp [WP.spec_ok]
   apply WP.spec_bind hb_fam
   intro b hb
   subst b
-  have halign : (if (match facts.family with | .HopperWgmmaTma => true | _ => false)
+  have halign : (if (match facts.family with | .Wgmma => true | _ => false)
       then ok (decide (elem_bytes = 2#u32)) else ok false : Result Bool) ⦃ a =>
       a = wyAlign1024 facts req.dtype ⦄ := by
     unfold wyAlign1024
@@ -3547,7 +3547,7 @@ private theorem try_chunk_bwd_vb_spec
           (if stages.val ≤ 1 then 0 else chunkBwdExtraStageBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val striped) ∧
         t.2.1.val % 128 = 0 ∧ (is_wy_key = false → t.2.1.val % 1024 = 0) ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
-        (facts.family = .BlackwellTcgen05Tmem →
+        (facts.family = .Tcgen05 →
           32 ≤ t.2.2.val ∧
           chunkBwdTmemMin is_wy_key req.decay chunk_size.val t.1.val ≤ t.2.2.val) ⦄ := by
   unfold codegen.recurrence.plan.try_chunk_bwd_vb
@@ -3686,7 +3686,7 @@ private theorem pick_chunk_bwd_vb_spec
           (if (1#u32 : U32).val ≤ 1 then 0 else chunkBwdExtraStageBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val striped) ∧
         t.2.1.val % 128 = 0 ∧ (is_wy_key = false → t.2.1.val % 1024 = 0) ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
-        (facts.family = .BlackwellTcgen05Tmem →
+        (facts.family = .Tcgen05 →
           32 ≤ t.2.2.val ∧
           chunkBwdTmemMin is_wy_key req.decay chunk_size.val t.1.val ≤ t.2.2.val) ⦄ := by
   unfold codegen.recurrence.plan.pick_chunk_bwd_vb
@@ -3729,7 +3729,7 @@ private theorem pick_chunk_bwd_stages_spec
         t.2.2.1.val % 128 = 0 ∧ (is_wy_key = false → t.2.2.1.val % 1024 = 0) ∧
         t.2.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.2.val ≤ 512 ∧
-        (facts.family = .BlackwellTcgen05Tmem →
+        (facts.family = .Tcgen05 →
           32 ≤ t.2.2.2.val ∧
           chunkBwdTmemMin is_wy_key req.decay chunk_size.val t.2.1.val ≤ t.2.2.2.val) ⦄ := by
   unfold codegen.recurrence.plan.pick_chunk_bwd_stages

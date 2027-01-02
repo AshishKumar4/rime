@@ -51,7 +51,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
-    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
+    IsaLegalityError, IsaRequest, LegalizedIsaPlan, ProductPath, NvidiaTargetFacts,
     isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
@@ -458,7 +458,7 @@ impl AttentionCodegenSpec {
     /// `build_blackwell_tcgen05_attn_kernel`, and `cost.rs` ranking.
     pub(super) fn blackwell_fwd_input(
         &self,
-        family: NvidiaIsaFamily,
+        family: ProductPath,
         cta_div: u32,
         threads_per_block: u32,
         facts: NvidiaTargetFacts,
@@ -496,7 +496,7 @@ impl AttentionCodegenSpec {
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
     pub(super) fn owns_probabilities(&self) -> bool {
         owns_probability_tile(
-            NvidiaIsaFamily::BlackwellTcgen05Tmem,
+            ProductPath::Tcgen05,
             self.block_kv,
             self.head_cols(),
             self.value_cols(),
@@ -514,7 +514,7 @@ impl AttentionCodegenSpec {
     /// The consumer warpgroups of a Hopper forward whose CTA takes every part of its values
     /// (`plan::hopper_value_warpgroups`): for each 64 rows, the first part's, which scores them, and one for each other part.
     pub(super) fn value_warpgroups(&self) -> Option<u32> {
-        let hopper = matches!(self.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)));
+        let hopper = matches!(self.tile_family(), Ok((ProductPath::Wgmma, _)));
         let forward = self.direction == AttentionDirection::Forward;
         hopper_value_warpgroups(hopper && forward, self.values_share_keys(), self.dtype, self.block_q, self.block_kv, self.value_cols())
     }
@@ -549,9 +549,9 @@ impl AttentionCodegenSpec {
         self.values_share_keys_for(family, cta_div)
     }
 
-    pub(super) fn values_share_keys_for(&self, family: NvidiaIsaFamily, cta_div: u32) -> bool {
+    pub(super) fn values_share_keys_for(&self, family: ProductPath, cta_div: u32) -> bool {
         let forward = self.direction == AttentionDirection::Forward;
-        let pv_k = if forward && family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
+        let pv_k = if forward && family == ProductPath::Tcgen05 {
             align_up(self.block_kv, self.dtype.tcgen05_k())
         } else {
             self.block_kv
@@ -585,7 +585,7 @@ impl AttentionCodegenSpec {
 
     /// Number of 16-row Q fragments per warp (`Some(2)` for `128x128 D64` / `128x64 D128` 4-warp,
     /// `Some(1)` for `128x64 D256` 8-warp / `64x64 D256` 4-warp) for Ampere/Ada single-stage split K-then-V forward.
-    pub(crate) fn mma_sync_split_kv_frags(&self, family: NvidiaIsaFamily) -> Option<u32> {
+    pub(crate) fn mma_sync_split_kv_frags(&self, family: ProductPath) -> Option<u32> {
         if self.direction != AttentionDirection::Forward
             || self.values_share_keys()
             || !mma_sync_fwd_surface_ok(&self.surface)
@@ -613,7 +613,7 @@ impl AttentionCodegenSpec {
     /// Whether an Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) `128`-row single-stage forward runs the
     /// FA2 4-warp (`2` 16-row fragments/warp) split K-then-V async schedule (`49 KiB` at `128x128 D64`,
     /// `65 KiB` at `128x64 D128`).
-    pub(crate) fn uses_mma_sync_2frag_split_kv(&self, family: NvidiaIsaFamily) -> bool {
+    pub(crate) fn uses_mma_sync_2frag_split_kv(&self, family: ProductPath) -> bool {
         self.mma_sync_split_kv_frags(family) == Some(2)
     }
 
@@ -687,9 +687,9 @@ impl AttentionCodegenSpec {
     /// `plan::derive_prefill_resources` (single source of truth shared with `derive_attention_plan`).
     /// The tile's family and the CTAs that share it, where its extents are ones the family takes
     /// (`plan::validate_prefill_tiles`): checked before anything walks the tiles.
-    pub(super) fn tile_family(&self) -> Result<(NvidiaIsaFamily, u32), IsaLegalityError> {
+    pub(super) fn tile_family(&self) -> Result<(ProductPath, u32), IsaLegalityError> {
         let family = products_family(isa_family_for(self.target_sm)?, self.dtype);
-        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let is_blackwell_dc = family.uses_tmem();
         let is_bwd = self.backward();
         if is_bwd && self.uses_cta_group_2 && !(is_blackwell_dc && self.supports_blackwell_pair_bwd()) {
             return Err(IsaLegalityError::CtaGroup2UnsupportedOnTarget);
@@ -742,7 +742,7 @@ impl AttentionCodegenSpec {
         facts: NvidiaTargetFacts,
     ) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
         let (family, cta_div) = self.tile_family()?;
-        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let is_blackwell_dc = family.uses_tmem();
         let is_bwd = self.backward();
         let local_q = self.block_q / cta_div;
         let local_dv = self.pv_cols(cta_div) / cta_div;
@@ -755,7 +755,7 @@ impl AttentionCodegenSpec {
                 0
             }
         };
-        let hopper_hdr_extra = if is_bwd && matches!(family, NvidiaIsaFamily::HopperWgmmaTma) {
+        let hopper_hdr_extra = if is_bwd && family.warpgroup() {
             let wide = plan::wide_heads(self.dtype, self.head_cols(), self.value_cols());
             let threads = 128 * (1 + plan::hopper_bwd_consumers(self.walks_keys(), wide, self.block_q, self.block_kv));
             bwd_hdr_extra(threads)
@@ -862,7 +862,7 @@ impl AttentionCodegenSpec {
                 }
             }
         } else if is_bwd
-            && matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+            && family.warpgroup()
             && let Some(h256_smem) = bwd::hopper_fa3_d256_smem_for(self, facts.max_smem_bytes)
         {
             res.smem_bytes = h256_smem;
@@ -921,7 +921,7 @@ impl AttentionCodegenSpec {
             }
         } else {
             if !is_bwd
-                && matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+                && matches!(family, ProductPath::MmaSync(_))
                 && self.block_q == 128
                 && self.stages == 1
                 && !self.uses_mma_sync_2frag_split_kv(family)
@@ -1000,10 +1000,10 @@ pub const fn products_facts(facts: NvidiaTargetFacts, dtype: MmaDType) -> Nvidia
 /// loaded by TMA, where the target's own are `wgmma` or `tcgen05`. `P · V` reads the values MN-major, which `wgmma` takes
 /// in TF32 not at all and `tcgen05` only swizzled 128 bytes in atoms of 32 (PTX ISA 9.7.18.10, CUTLASS's `MmaTF32Op`), a
 /// layout no tensor map XLA encodes gives.
-pub const fn products_family(native: NvidiaIsaFamily, dtype: MmaDType) -> NvidiaIsaFamily {
+pub const fn products_family(native: ProductPath, dtype: MmaDType) -> ProductPath {
     match (native, dtype) {
-        (NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Tf32) => {
-            NvidiaIsaFamily::BlackwellConsumerMmaTma
+        (ProductPath::Wgmma | ProductPath::Tcgen05, MmaDType::Tf32) => {
+            ProductPath::MmaSync(true)
         }
         (family, _) => family,
     }
@@ -1088,7 +1088,7 @@ impl SingleVisit {
     ) -> Option<Self> {
         if !single { return None; }
         let (dq, live) = if walks_keys {
-            let packed = plan::dq_packs_ds_in_tmem(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, kv, d);
+            let packed = plan::dq_packs_ds_in_tmem(ProductPath::Tcgen05, dtype, kv, d);
             let start = if packed { kv * dtype.element_bits() / 32 } else { 0 };
             (start, (2 * kv).max(start + d))
         } else if key_grads && kv <= d {
@@ -1105,7 +1105,7 @@ impl SingleVisit {
 /// within the single-CTA SMEM budget via `q_bytes <= v_stride`).
 #[allow(clippy::too_many_arguments)]
 pub fn persistent_blackwell_decode_tile_fits(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     cta_div: u32,
     dtype: MmaDType,
     page_size: u32,
@@ -1122,7 +1122,7 @@ pub fn persistent_blackwell_decode_tile_fits(
     let pv_k = align_up(block_kv, dtype.tcgen05_k());
     let q_bytes = align_up(dtype.checked_tile_bytes(block_q * head_cols).unwrap_or(u32::MAX), 1024);
     let v_stride = align_up(dtype.checked_tile_bytes(pv_k * value_cols).unwrap_or(0), 1024);
-    family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+    family == ProductPath::Tcgen05
         && cta_div == 1
         && !values_in_key
         && kv_splits == 1
@@ -1159,7 +1159,7 @@ pub fn supports_persistent_blackwell_decode_surface(surface: &AttentionSurface) 
 /// `2×Q + stages×K + (stages-1)×V` ring fitting within the single-CTA planned SMEM budget (`q_bytes <= v_stride`).
 #[allow(clippy::too_many_arguments)]
 pub fn supports_persistent_blackwell_decode_cfg(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     cta_div: u32,
     dtype: MmaDType,
     surface: &AttentionSurface,
@@ -1243,7 +1243,7 @@ pub fn plan_attention_with_facts(
     let packed = spec.packed_heads.max(1);
     let gqa_packs = spec.gqa_ratio.is_multiple_of(packed) && spec.block_q >= packed;
     let bwd_packed_ok = !forward
-        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && facts.family.uses_tmem()
         && packed == spec.gqa_ratio
         && spec.block_q.is_multiple_of(packed)
         && bwd::two_passes(&surface)
@@ -1255,7 +1255,7 @@ pub fn plan_attention_with_facts(
         && surface.dropout.is_none()
         && !surface.fill
         && !surface.split_grads
-        && surface.gqa_splits <= 1
+        && (surface.gqa_splits <= 1 || spec.supports_blackwell_paired_keys64())
         && !spec.varying_key_ids()
         && (!spec.uses_cta_group_2 || spec.supports_blackwell_paired_keys64());
     if surface.spans.is_some_and(|spans| spans.runs == 0)
@@ -1378,7 +1378,7 @@ pub fn plan_attention_with_facts(
     }
     if normalized_spec.backward()
         && normalized_spec.cluster_ctas > 1
-        && !(matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && normalized_spec.supports_blackwell_pair_bwd())
+        && !(facts.family.uses_tmem() && normalized_spec.supports_blackwell_pair_bwd())
     {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
@@ -1462,7 +1462,7 @@ pub fn plan_attention_with_facts(
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
-    let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let pv_k = if plan.family.uses_tmem()
         && matches!(normalized_spec.direction, AttentionDirection::Forward)
     {
         align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
@@ -1541,11 +1541,12 @@ pub fn emit_attention_ptx_with_facts(
     let mut kernel = if let Some(pt) = planned.tiled_exec.as_ref() {
 
         let surface = projection::Surface::new(&planned.normalized_spec, pt);
-        let iface = surface.launch(&planned);
+        let iface = surface.launch(&planned).map_err(|e| EmitError::Internal(e.to_string()))?;
         crate::codegen::cute::schedule::lower_tiled_schedule(
             &pt.program,
             crate::codegen::cute::schedule::NvidiaLowerTarget {
                 sm: spec.target_sm,
+                device: None,
                 interface: Some(iface),
             },
         )
@@ -1553,19 +1554,19 @@ pub fn emit_attention_ptx_with_facts(
         .kernel
     } else {
         match (spec.direction, plan.family) {
-            (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+            (AttentionDirection::Forward, ProductPath::Tcgen05) => {
                 build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)
             }
-            (AttentionDirection::Forward, NvidiaIsaFamily::HopperWgmmaTma) => {
+            (AttentionDirection::Forward, ProductPath::Wgmma) => {
                 build_hopper_wgmma_attn_kernel(spec, threads_per_block)
             }
-            (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
+            (AttentionDirection::Forward, ProductPath::MmaSync(true)) => {
                 build_mma_sync_attn_kernel(spec, threads_per_block, true)
             }
-            (AttentionDirection::Forward, NvidiaIsaFamily::AmpereAdaMmaSync) => {
+            (AttentionDirection::Forward, ProductPath::MmaSync(false)) => {
                 build_mma_sync_attn_kernel(spec, threads_per_block, false)
             }
-            (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+            (AttentionDirection::BackwardDkvDq, ProductPath::Tcgen05) => {
                 bwd::build_blackwell_tcgen05_attn_bwd_kernel(
                     spec,
                     tmem_columns,
@@ -1573,20 +1574,20 @@ pub fn emit_attention_ptx_with_facts(
                     planned.isa_plan.max_smem_bytes,
                 )
             }
-            (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+            (AttentionDirection::BackwardDq, ProductPath::Tcgen05) => {
                 bwd::build_blackwell_general_dq_kernel(
                     spec,
                     tmem_columns,
                     threads_per_block,
                 )
             }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::HopperWgmmaTma) => {
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::Wgmma) => {
                 bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
             }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::MmaSync(true)) => {
                 bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
             }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::MmaSync(false)) => {
                 bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
             }
         }
@@ -1595,7 +1596,7 @@ pub fn emit_attention_ptx_with_facts(
     let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
     kernel.body.samples = planned.samples;
     let banded_backward = planned.tiled_exec.is_some()
-        || matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        || matches!(plan.family, ProductPath::Wgmma | ProductPath::Tcgen05);
     kernel.body.samples.tile_order = match spec.direction {
         AttentionDirection::Forward => Some(forward_order(spec)),
         AttentionDirection::BackwardDq if bwd::causal_tile_view(spec)
@@ -2109,7 +2110,7 @@ fn build_attention_formal_abi(
     let mut tma_expectations = Vec::new();
     if uses_tma {
         let cta_div = plan.cta_group_size;
-        let blackwell = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let blackwell = plan.family.uses_tmem();
         // A forward's box of values is its part's (`value_parts`), a pair's half of it.
         let (local_q, local_kv, local_dv) = if forward && blackwell {
             (spec.block_q / cta_div, spec.block_kv / cta_div, spec.pv_cols(cta_div) / cta_div)
@@ -2121,7 +2122,7 @@ fn build_attention_formal_abi(
         let v_swz = effective_local_swizzle(spec.dtype, local_dv, spec.swizzle);
         // A box spans the tile's columns: those past the head lie past the tensor, which fills them with zeros.
         let qk_swz = if forward { spec.swizzle } else { effective_local_swizzle(spec.dtype, spec.head_cols(), spec.swizzle) };
-        let hopper_kv_split = matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma)
+        let hopper_kv_split = plan.family.warpgroup()
             && !forward
             && !spec.walks_keys()
             && spec.block_q == 64
@@ -2247,7 +2248,7 @@ fn build_attention_formal_abi(
             [1, 1, 1],
         )
     } else {
-        let ctas = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        let ctas = if plan.family.uses_tmem()
             && (spec.splits_key_gradients() || spec.uses_cta_group_2)
         {
             2
@@ -4422,7 +4423,7 @@ fn key_tile_page_prefetch(
         if pages.size > rows { KeyPagePrefetch::CarrySinglePage } else { KeyPagePrefetch::SinglePage }
     } else {
         let sm100_ur_limit = |tail_extra: u32| -> u32 {
-            if !matches!(spec.target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            if !spec.target_sm.supports_tcgen05() {
                 return u32::MAX;
             }
             // Blackwell provides 63 uniform registers (`UR0..UR62`) per warp. Each hoisted page keeps one
@@ -5109,7 +5110,7 @@ pub(crate) fn mma_sync_fwd_surface_ok(surface: &AttentionSurface) -> bool {
 /// single-stage split K-then-V forward kernel, shared between `AttentionCodegenSpec` and `cost.rs`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) const fn mma_sync_fwd_split_kv_frags(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     block_q: u32,
     block_kv: u32,
@@ -5124,7 +5125,7 @@ pub(crate) const fn mma_sync_fwd_split_kv_frags(
     kv_splits: u32,
     value_parts: u32,
 ) -> Option<u32> {
-    if !(matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
+    if !(matches!(family, ProductPath::MmaSync(false))
         && matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
         && stages == 1
         && cluster_ctas == 1
@@ -5168,7 +5169,7 @@ pub fn supports_fwd_sparse_meta_surface(surface: &AttentionSurface) -> bool {
 /// `230,400 B <= 232,448 B`) so `Q_{t+1}` prefetches behind compute and `dO_{t+1}` overlaps `dQ_t` drain.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn blackwell_bwd_asym_q_ring(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     walks_keys: bool,
     uses_cta_group_2: bool,
     dtype: MmaDType,
@@ -5188,7 +5189,7 @@ pub(crate) fn blackwell_bwd_asym_q_ring(
     base_smem: u32,
     max_smem_bytes: u32,
 ) -> Option<u32> {
-    if family != NvidiaIsaFamily::BlackwellTcgen05Tmem
+    if family != ProductPath::Tcgen05
         || walks_keys
         || uses_cta_group_2
         || stages != 1
@@ -5222,7 +5223,7 @@ pub(crate) fn blackwell_bwd_asym_q_ring(
 /// full `dP`/softmax overlap with zero occupancy loss.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn blackwell_bwd_wide_tmem(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     walks_keys: bool,
     uses_cta_group_2: bool,
     block_kv: u32,
@@ -5237,7 +5238,7 @@ pub(crate) fn blackwell_bwd_wide_tmem(
     smem_bytes: u32,
     max_smem_bytes: u32,
 ) -> u32 {
-    if family != NvidiaIsaFamily::BlackwellTcgen05Tmem
+    if family != ProductPath::Tcgen05
         || walks_keys
         || uses_cta_group_2
         || !key_grads
@@ -5262,7 +5263,7 @@ fn can_causal_fwd_grid_remap(spec: &AttentionCodegenSpec) -> bool {
         && (spec.cluster_ctas == 1 || spec.uses_cta_group_2)
         && !spec.swaps_decode_grid()
         && !spec.persistent_decode()
-        && !(matches!(spec.target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89)
+        && !(!spec.target_sm.supports_tma()
             && spec.surface.rounds.is_some())
 }
 
@@ -5375,7 +5376,7 @@ fn emit_tma_fwd_sources_and_heads(body: &mut Vec<String>, spec: &AttentionCodege
 /// persistent decode ring), shared across `to_isa_request_with_facts`, codegen, and `cost.rs`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlackwellFwdLayoutInput {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub dtype: MmaDType,
     pub block_q: u32,
     pub block_kv: u32,
@@ -5419,7 +5420,7 @@ fn split_kv_3k2v_for_input(input: BlackwellFwdLayoutInput) -> bool {
         && input.block_kv == 128
         && input.head_cols == 128
         && value_part(false, input.value_cols) == 128;
-    input.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+    input.family == ProductPath::Tcgen05
         && (d256_ok || d128_2wg_ok)
         && !input.persistent
         && !input.gathers
@@ -5434,7 +5435,7 @@ fn split_kv_3k2v_for_input(input: BlackwellFwdLayoutInput) -> bool {
 /// Derives the selected Blackwell forward SMEM/thread variant from `input` (returns `None` when the standard
 /// unified ring in `plan.rs` applies without `split_kv_3k2v` or `fwd_sparse_meta`).
 pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<BlackwellFwdChoice> {
-    if input.family != NvidiaIsaFamily::BlackwellTcgen05Tmem {
+    if input.family != ProductPath::Tcgen05 {
         return None;
     }
     let max_smem = input.facts.max_smem_bytes;
@@ -5496,7 +5497,7 @@ pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<Bla
 impl BlackwellFwdSmem {
     fn of(
         spec: &AttentionCodegenSpec,
-        family: NvidiaIsaFamily,
+        family: ProductPath,
         cta_group: u32,
         threads_per_block: u32,
         facts: NvidiaTargetFacts,
@@ -6015,13 +6016,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         crate::codegen::cute::emit_tcgen05_commit(body, cta_group_u8, None, bar, pair.then_some("%rh_mcast"));
     };
     // Waits on the barrier at register `bar` for `parity`; barriers that another CTA arrives on are waited at cluster scope.
-    let wait = |body: &mut Vec<String>, bar: &str, parity: &str, tag: &str, remote: bool| {
-        let scope = if remote && pair {
-            rime_schedule::ir::Scope::Cluster
-        } else {
-            rime_schedule::ir::Scope::Cta
-        };
-        crate::codegen::cute::schedule::builder::emit_mbar_wait(body, &format!("L_WAIT_{tag}"), "%p_done", bar, parity, scope);
+    use crate::codegen::inst::{immediate, register};
+    let wait = |body: &mut Vec<String>, bar: &str, parity, tag: &str, remote: bool| {
+        crate::codegen::cute::schedule::builder::emit_mbar_wait(
+            body, &format!("L_WAIT_{tag}"), "%p_done", bar, parity, remote && pair,
+        );
     };
     // Arrives on the leader's barrier at register `bar` (a CTA of its own is its own leader).
     // On 2-CTA pairs, use the directional restricted proxy release + `.relaxed.cluster` arrive so
@@ -6386,7 +6385,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mad.lo.u32 %r_bar, %r_qk_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {kv_full_off};"),
         ]);
-        wait(body, "%r_bar", "%r_qk_phase", tag, true);
+        wait(body, "%r_bar", register("%r_qk_phase"), tag, true);
         if gathers {
             // The gathered rows came through the generic proxy; the products read them through the async one.
             body.push("fence.proxy.async.shared::cta;".into());
@@ -6440,7 +6439,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("mad.lo.u32 %r_q_addr, %r_qs, {q_bytes}, %r_smem32;"),
             format!("add.u32 %r_q_addr, %r_q_addr, {q_off};"),
         ]);
-        wait(&mut body, "%r_bar", "%r_q_phase", "MMA_Q", true);
+        wait(&mut body, "%r_bar", register("%r_q_phase"), "MMA_Q", true);
         body.extend([
             "setp.ne.u32 %p_pv_acc, %r_tid, %r_tid;".into(),
             "setp.ne.u32 %p_q_sent, %r_tid, %r_tid;".into(),
@@ -6494,7 +6493,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
         }
         body.push("mov.u32 %r_bar, %r_smem32;".into());
-        wait(&mut body, "%r_bar", "0", "MMA_Q", true);
+        wait(&mut body, "%r_bar", immediate(0), "MMA_Q", true);
         if prologue {
             // The queries are here in both CTAs of a pair: each one's softmax takes its prologue, then the products start.
             if pair {
@@ -6507,7 +6506,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 ]);
             }
             body.push(format!("add.u32 %r_bar, %r_smem32, {q_ready_off};"));
-            wait(&mut body, "%r_bar", "0", "MMA_QP", true);
+            wait(&mut body, "%r_bar", immediate(0), "MMA_QP", true);
             if pair {
                 body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
             }
@@ -6705,7 +6704,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mad.lo.u32 %r_bar, %r_b, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {};", first_p_off + 8 * g * lookahead),
         ]);
-        wait(&mut body, "%r_bar", "%r_round", &format!("MMA_P{g}"), true);
+        wait(&mut body, "%r_bar", register("%r_round"), &format!("MMA_P{g}"), true);
         if pair {
             body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
         }
@@ -6717,7 +6716,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
                 format!("add.u32 %r_bar, %r_bar, {v_full_off};"),
             ]);
-            wait(&mut body, "%r_bar", "%r_v_phase", "MMA_V", true);
+            wait(&mut body, "%r_bar", register("%r_v_phase"), "MMA_V", true);
         }
         if persistent {
             // Wait for the previous persistent batch item's softmax TMEM `O` read before overwriting `O` on tile 0.
@@ -6726,7 +6725,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "@!%p_has_o bra L_MMA_O_FIRST;".into(),
                 format!("add.u32 %r_bar, %r_smem32, {o_empty_off};"),
             ]);
-            wait(&mut body, "%r_bar", "%r_o_empty_phase", "MMA_O_EMPTY", false);
+            wait(&mut body, "%r_bar", register("%r_o_empty_phase"), "MMA_O_EMPTY", false);
             body.extend([
                 "tcgen05.fence::after_thread_sync;".into(),
                 "xor.b32 %r_o_empty_phase, %r_o_empty_phase, 1;".into(),
@@ -6789,7 +6788,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "mad.lo.u32 %r_bar, %r_b, 8, %r_smem32;".into(),
                 format!("add.u32 %r_bar, %r_bar, {};", p_full_off + 8 * g * lookahead),
             ]);
-            wait(&mut body, "%r_bar", "%r_round", &format!("MMA_P1_{g}"), true);
+            wait(&mut body, "%r_bar", register("%r_round"), &format!("MMA_P1_{g}"), true);
             if pair {
                 body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
             }
@@ -6904,7 +6903,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("@!%p_has_o bra {role_exit};"),
             format!("add.u32 %r_bar, %r_smem32, {o_empty_off};"),
         ]);
-        wait(&mut body, "%r_bar", "%r_o_empty_phase", "MMA_O_EXIT", false);
+        wait(&mut body, "%r_bar", register("%r_o_empty_phase"), "MMA_O_EXIT", false);
         body.push(format!("bra {role_exit};"));
     }
 
@@ -6933,7 +6932,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {empty_off};"),
                 "xor.b32 %r_parity, %r_phase, 1;".into(),
             ]);
-            wait(body, "%r_bar", "%r_parity", &format!("LD_{tag}_DR"), false);
+            wait(body, "%r_bar", register("%r_parity"), &format!("LD_{tag}_DR"), false);
             body.push("sub.u32 %r_drain, %r_drain, 1;".into());
             emit_ring_advance(body, ring_stages, &format!("LD_{tag}_DR"));
             body.push(format!("bra L_LD_{tag}_DRAIN;"));
@@ -6982,7 +6981,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {empty_off};"),
                 "xor.b32 %r_parity, %r_phase, 1;".into(),
             ]);
-            wait(body, "%r_bar", "%r_parity", &format!("LD_{tag}_EMPTY"), false);
+            wait(body, "%r_bar", register("%r_parity"), &format!("LD_{tag}_EMPTY"), false);
             body.extend([
                 format!("L_LOAD_{tag}_ISSUE:"),
                 format!("mad.lo.u32 {addr_reg}, %r_stage, {stride}, %r_smem32;"),
@@ -7056,7 +7055,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("add.u32 %r_bar, %r_bar, {q_empty_off};"),
             "xor.b32 %r_parity, %r_phase, 1;".into(),
         ]);
-        wait(&mut body, "%r_bar", "%r_parity", "LD_Q_EMPTY", false);
+        wait(&mut body, "%r_bar", register("%r_parity"), "LD_Q_EMPTY", false);
         body.extend([
             "L_LOAD_Q_ISSUE:".into(),
             format!("mad.lo.u32 %r_q_addr, %r_stage, {q_bytes}, %r_smem32;"),
@@ -7214,7 +7213,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
                 "xor.b32 %r_parity, %r_phase, 1;".into(),
             ]);
-            wait(&mut body, "%r_bar", "%r_parity", "LOAD_K_EMPTY", true);
+            wait(&mut body, "%r_bar", register("%r_parity"), "LOAD_K_EMPTY", true);
             body.push("L_LOAD_K_ISSUE:".into());
         }
         if skip_bits {
@@ -7244,7 +7243,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {v_empty_off};"),
                 "xor.b32 %r_parity, %r_v_phase, 1;".into(),
             ]);
-            wait(&mut body, "%r_bar", "%r_parity", "LOAD_V_EMPTY", true);
+            wait(&mut body, "%r_bar", register("%r_parity"), "LOAD_V_EMPTY", true);
             body.push("L_LOAD_V_ISSUE:".into());
         }
         if fwd_sparse_meta {
@@ -7297,7 +7296,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
             "xor.b32 %r_parity, %r_phase, 1;".into(),
         ]);
-        wait(&mut body, "%r_bar", "%r_parity", "LOAD_EMPTY", true);
+        wait(&mut body, "%r_bar", register("%r_parity"), "LOAD_EMPTY", true);
         // The products read the stage through the async proxy; the lanes' copies write it through the generic one.
         if gathers {
             body.push("fence.proxy.async.shared::cta;".into());
@@ -7427,7 +7426,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
                 "xor.b32 %r_parity, %r_phase, 1;".into(),
             ]);
-            wait(&mut body, "%r_bar", "%r_parity", "LOAD_SENT_EMPTY", true);
+            wait(&mut body, "%r_bar", register("%r_parity"), "LOAD_SENT_EMPTY", true);
             body.push("L_LOAD_SENT_WR:".into());
         }
         body.extend([
@@ -7537,9 +7536,9 @@ fn build_blackwell_tcgen05_attn_kernel(
         // The rows' prologue once the queries have landed, then each warp hands its rows to the products.
         if pair {
             body.push(format!("add.u32 %r_pl_tile, %r_smem32, {q_landed_off};"));
-            wait(&mut body, "%r_pl_tile", "0", "SM_QL", true);
+            wait(&mut body, "%r_pl_tile", immediate(0), "SM_QL", true);
         } else {
-            wait(&mut body, "%r_smem32", "0", "SM_Q", false);
+            wait(&mut body, "%r_smem32", immediate(0), "SM_Q", false);
         }
         body.extend([
             "sub.u32 %r_pl_base, %r_q_cta_base, %r_q_row_base;".into(),
@@ -7677,7 +7676,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     body.push("L_SM_LOOP:".into());
     if skip_bits {
         body.push("mad.lo.u32 %r_bar, %r_b, 8, %r_sbar;".into());
-        wait(&mut body, "%r_bar", "%r_round", "SM_S", true);
+        wait(&mut body, "%r_bar", register("%r_round"), "SM_S", true);
         body.extend([
             format!("mad.lo.u32 %r_bt_t, %r_g, {lookahead}, %r_b;"),
             "shl.b32 %r_bt_t, %r_bt_t, 2;".into(),
@@ -7691,7 +7690,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "mad.lo.u32 %r_bar, %r_sm_stage, 8, %r_smem32;".into(),
                 format!("add.u32 %r_bar, %r_bar, {meta_full_off};"),
             ]);
-            wait(&mut body, "%r_bar", "%r_sm_phase", "SM_META", false);
+            wait(&mut body, "%r_bar", register("%r_sm_phase"), "SM_META", false);
         } else if in_regs {
             surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
             surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
@@ -7713,7 +7712,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
             surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
         }
-        wait(&mut body, "%r_bar", "%r_round", "SM_S", true);
+        wait(&mut body, "%r_bar", register("%r_round"), "SM_S", true);
     }
     if skip_dead_warps {
         body.push("@!%p_warp_active bra L_SM_WAIT_O;".into());
@@ -8044,7 +8043,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "shr.u32 %r_opar, %r_step_a, 1;".into(),
             "and.b32 %r_opar, %r_opar, 1;".into(),
         ]);
-        wait(body, "%r_bar", "%r_opar", tag, true);
+        wait(body, "%r_bar", register("%r_opar"), tag, true);
     };
     let carried = surface::starts_with_values(spec);
     let p_bank = if fast_f32x2_p {
@@ -9077,7 +9076,7 @@ use crate::codegen::cute::schedule::builder::emit_pdl_barrier_exit as emit_pdl_e
 /// [`plan::hopper_fwd_consumer_regs_fit`] budget that governs Hopper forward admissibility.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_fwd_overlapped(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     dtype: MmaDType,
     block_kv: u32,
     value_cols: u32,
@@ -9085,7 +9084,7 @@ pub(crate) fn hopper_fwd_overlapped(
     values_ring: bool,
     consumer_wgs: u32,
 ) -> bool {
-    if family != NvidiaIsaFamily::HopperWgmmaTma || !(stages >= 3 || (values_ring && stages >= 2)) {
+    if family != ProductPath::Wgmma || !(stages >= 3 || (values_ring && stages >= 2)) {
         return false;
     }
     plan::hopper_fwd_consumer_regs_fit(
@@ -9125,9 +9124,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // stage), then 8 bytes a warp for the spans' reach, then the stages' keys where the walk skips the tiles its bits
     // leave empty.
     let (local_dv, staged) = (if shares { 0 } else { part }, spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim));
-    let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged, spec.stages);
+    let values_ring = hopper_values_ring(ProductPath::Wgmma, local_dv, staged, spec.stages);
     let values_bars = spec.stages * 16;
-    let slots_off = 8 + spec.stages * ring_barrier_bytes(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged, spec.stages);
+    let slots_off = 8 + spec.stages * ring_barrier_bytes(ProductPath::Wgmma, local_dv, staged, spec.stages);
     let consumers = spec.block_q / 64;
     let value_wgs = spec.value_warpgroups();
     let consumer_wgs = value_wgs.unwrap_or(consumers);
@@ -9140,7 +9139,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let o_groups = o_regs / 4;
     let p_regs = hopper_probability_words(spec.dtype, spec.block_kv);
     let overlapped = hopper_fwd_overlapped(
-        NvidiaIsaFamily::HopperWgmmaTma,
+        ProductPath::Wgmma,
         spec.dtype,
         spec.block_kv,
         spec.value_cols(),
@@ -10148,7 +10147,7 @@ fn build_mma_sync_attn_kernel(
     uses_tma: bool,
 ) -> PtxKernel {
     if !uses_tma
-        && let Some(m_frags) = spec.mma_sync_split_kv_frags(NvidiaIsaFamily::AmpereAdaMmaSync)
+        && let Some(m_frags) = spec.mma_sync_split_kv_frags(ProductPath::MmaSync(false))
         && threads_per_block == (spec.block_q / (16 * m_frags)) * 32
     {
         return build_mma_sync_split_kv_fwd_kernel(spec, threads_per_block, m_frags);
@@ -16052,7 +16051,7 @@ pub(crate) mod tests {
                     AttentionSurface { narrow_output: true, ..surf7 },
                 )
             };
-            assert_eq!(sp_f128.mma_sync_split_kv_frags(NvidiaIsaFamily::AmpereAdaMmaSync), Some(1));
+            assert_eq!(sp_f128.mma_sync_split_kv_frags(ProductPath::MmaSync(false)), Some(1));
             let kf128 = emit_attention_ptx(&sp_f128).unwrap();
             assert_eq!(kf128.threads_per_block, 128);
             let res_f128 = run_ptx_grid_3d(
@@ -19085,7 +19084,7 @@ pub(crate) mod tests {
             };
             let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
             let prod_regs = hopper_setmaxnreg_budgets(h_em.threads_per_block / 128, 1).0;
-            let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 64, 0, 2);
+            let values_ring = hopper_values_ring(ProductPath::Wgmma, 64, 0, 2);
             let KeyPagePrefetch::MultiPage { prefetched: max_bank } = key_tile_page_prefetch(
                 &h_stream,
                 256,
@@ -19167,11 +19166,12 @@ pub(crate) mod tests {
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
                 let pt = planned.tiled_exec.as_ref().expect("pair bwd lowers through lower_tiled_schedule");
                 let surface = projection::Surface::new(&planned.normalized_spec, pt);
-                let iface = surface.launch(&planned);
+                let iface = surface.launch(&planned).unwrap();
                 let mut mutated = crate::codegen::cute::schedule::lower_tiled_schedule(
                     &pt.program,
                     crate::codegen::cute::schedule::NvidiaLowerTarget {
                         sm: planned.normalized_spec.target_sm,
+                        device: None,
                         interface: Some(iface),
                     },
                 )
@@ -19339,7 +19339,7 @@ pub(crate) mod tests {
             let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             let smem_cfg = BlackwellFwdSmem::of(
                 &fwd_spec,
-                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                ProductPath::Tcgen05,
                 1,
                 emitted.threads_per_block,
                 sm103,
@@ -19588,11 +19588,12 @@ pub(crate) mod tests {
 
             let lower_prog = |prog: &rime_schedule::tile_graph::TiledProgram| {
                 let surface = projection::Surface::new(&planned.normalized_spec, pt);
-                let iface = surface.launch(&planned);
+                let iface = surface.launch(&planned).unwrap();
                 crate::codegen::cute::schedule::lower_tiled_schedule(
                     prog,
                     crate::codegen::cute::schedule::NvidiaLowerTarget {
                         sm: planned.normalized_spec.target_sm,
+                        device: None,
                         interface: Some(iface),
                     },
                 )
@@ -19678,7 +19679,7 @@ mod kani_proofs {
         blackwell_dc: bool,
     ) {
         let (target_sm, dtype, swizzle, facts) = kani_any_nvidia_target_and_facts();
-        kani::assume(matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) == blackwell_dc);
+        kani::assume(facts.family.uses_tmem() == blackwell_dc);
         let mask = match kani::any::<u8>() % 3 {
             0 => AttentionMask::Full,
             1 => AttentionMask::Causal,
@@ -19726,13 +19727,13 @@ mod kani_proofs {
             if matches!(direction, AttentionDirection::BackwardDkvDq) {
                 assert!(
                     !spec.uses_cta_group_2
-                        || (matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                        || (plan.family.uses_tmem()
                             && spec.supports_blackwell_pair_bwd())
                 );
-                if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) {
+                if plan.family.warpgroup() {
                     assert!(spec.head_dim <= 256);
                     assert!(spec.block_kv == 64 || spec.block_kv == 128);
-                } else if !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+                } else if !plan.family.uses_tmem() {
                     assert!(spec.head_dim <= 256);
                     assert!(
                         spec.block_kv == spec.block_q || (spec.block_q == 64 && spec.block_kv == 128),
@@ -19740,7 +19741,7 @@ mod kani_proofs {
                     );
                 }
             }
-            if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+            if plan.family.uses_tmem() {
                 assert!(!spec.dtype.is_block_scaled_fp4());
                 assert!(tmem >= 32 && tmem.is_power_of_two());
             } else {
@@ -19749,7 +19750,7 @@ mod kani_proofs {
                 assert!(
                     matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
                         || spec.dtype == MmaDType::Tf32
-                            && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+                            && matches!(plan.family, ProductPath::MmaSync(_))
                 );
             }
         } else if target_sm == TargetSm::Sm100a

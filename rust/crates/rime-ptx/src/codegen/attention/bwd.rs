@@ -38,7 +38,7 @@ pub(crate) fn blackwell_ws_dq_cfg(
     most_tiles: impl FnOnce() -> u32,
     max_smem_bytes: u32,
 ) -> Option<(u32, u32)> {
-    if !matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if !cfg.family.uses_tmem()
         || !cfg.walks_keys
         || most_tiles() < 3
         || cfg.delta
@@ -165,7 +165,7 @@ fn hopper_fa3_common_surface_ok(spec: &AttentionCodegenSpec) -> bool {
     let Ok((family, _)) = spec.tile_family() else {
         return false;
     };
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    family.warpgroup()
         && !spec.walks_keys()
         && spec.head_dim == spec.head_cols()
         && spec.value_dim == spec.value_cols()
@@ -231,7 +231,7 @@ use crate::codegen::attention::{
 };
 use crate::codegen::cute;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::ProductPath;
 use crate::codegen::ir::{
     MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc,
@@ -451,7 +451,7 @@ pub fn caller_two_passes(surface: &AttentionSurface) -> bool {
 /// Whether Hopper query-walking backward splits `block_kv == 128` across two independent 64-key consumer
 /// warpgroups at `block_q == 64` (shared by `bwd_d_parts`, `build_hopper_wgmma_attn_bwd_kernel`, and `cost.rs`).
 pub(crate) const fn hopper_bwd_kv_split(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     walks_keys: bool,
     dtype: MmaDType,
     block_q: u32,
@@ -459,7 +459,7 @@ pub(crate) const fn hopper_bwd_kv_split(
     head_cols: u32,
     value_cols: u32,
 ) -> bool {
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    family.warpgroup()
         && !walks_keys
         && !wide_heads(dtype, head_cols, value_cols)
         && block_q == 64
@@ -470,12 +470,12 @@ pub(crate) const fn hopper_bwd_kv_split(
 /// `single_pass_query_rope_supported` / `supports_gqa_splits` admission and Hopper/`mma.sync` backward codegen.
 fn bwd_d_parts(
     spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     threads_per_block: u32,
 ) -> (WarpGrid, u32, Vec<(u32, u32)>) {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Wgmma => {
             let wide = wide_heads(spec.dtype, head_cols, value_cols);
             let keys_walk = spec.walks_keys();
             let kv_split =
@@ -573,7 +573,12 @@ pub(crate) fn supports_gqa_splits_surface(spec: &AttentionCodegenSpec) -> bool {
         && !spec.surface.delta
         && !spec.surface.deterministic
         && !spec.surface.bias_grads
-        && spec.gqa_ratio.is_multiple_of(splits)
+        && if spec.packed_heads > 1 {
+            spec.supports_blackwell_paired_keys64()
+                && splits <= u32::from(u16::MAX) / spec.kv_heads().max(1)
+        } else {
+            spec.gqa_ratio.is_multiple_of(splits)
+        }
 }
 
 /// Shared KV-row warp grid and `dK` column partition (`(kv_2frag, kv_grid, dk_parts)`) for `mma.sync` backward,
@@ -613,7 +618,7 @@ fn mma_sync_bwd_kv_grid(
 /// before atomic `dK` reduction rather than post-store global rotation, which would race across split CTAs).
 pub(crate) fn supports_gqa_splits_geometry(
     spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     threads_per_block: u32,
     uses_tma: bool,
 ) -> bool {
@@ -624,16 +629,16 @@ pub(crate) fn supports_gqa_splits_geometry(
         return true;
     }
     if let Some(back) = spec.surface.rope_pullback.filter(|b| b.key)
-        && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !family.uses_tmem()
     {
         let d_parts = match family {
-            NvidiaIsaFamily::HopperWgmmaTma => bwd_d_parts(spec, family, threads_per_block).2,
+            ProductPath::Wgmma => bwd_d_parts(spec, family, threads_per_block).2,
             _ => {
                 let (q_grid, _, _) = bwd_d_parts(spec, family, threads_per_block);
                 mma_sync_bwd_kv_grid(spec, uses_tma, threads_per_block, q_grid).2
             }
         };
-        let two_walk = matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        let two_walk = family.warpgroup()
             && hopper_bwd_two_walk_wide(
                 spec.dtype,
                 false,
@@ -728,15 +733,15 @@ pub(crate) fn hopper_bwd_two_walk_wide(
 /// letting CM02 (`R10`) fall back to two-pass `separate_dq` only for cross-part half-split cases.
 pub(crate) fn single_pass_query_rope_supported(
     spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     threads_per_block: u32,
 ) -> bool {
     let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) else {
         return true;
     };
     match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => true,
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Tcgen05 => true,
+        ProductPath::Wgmma => {
             if hopper_reduces_dq_spec(spec) {
                 return true;
             }
@@ -754,7 +759,7 @@ pub(crate) fn single_pass_query_rope_supported(
             }
             rope_fits_in_regs(spec, rope, &chunks)
         }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+        ProductPath::MmaSync(_) => {
             let (_, _, d_parts) = bwd_d_parts(spec, family, threads_per_block);
             rope_fits_in_regs(spec, rope, &d_parts)
         }
@@ -883,7 +888,7 @@ pub(crate) fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) 
 /// (`Tcgen05KeysFirst` 1-CTA 4-WG and `Tcgen05PairedKeys64` 2-CTA 3-WG), shared between `bwd.rs` and `cost.rs`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlackwellBwdCfg {
-    pub family: NvidiaIsaFamily,
+    pub family: ProductPath,
     pub walks_keys: bool,
     pub uses_cta_group_2: bool,
     pub dtype: MmaDType,
@@ -912,7 +917,7 @@ pub(crate) struct BlackwellBwdCfg {
 }
 
 const fn blackwell_bwd_kf_common(c: BlackwellBwdCfg) -> bool {
-    matches!(c.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    c.family.uses_tmem()
         && !c.walks_keys
         && matches!(c.dtype, MmaDType::Bf16)
         && matches!(c.swizzle, SwizzleMode::B128)
@@ -973,7 +978,7 @@ pub(crate) fn blackwell_bwd_paired_keys64_sparse_bits_surface(surface: &super::A
 }
 
 impl BlackwellBwdCfg {
-    pub(crate) fn from_spec(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily) -> Self {
+    pub(crate) fn from_spec(spec: &AttentionCodegenSpec, family: ProductPath) -> Self {
         let multi_tile = super::mask_may_walk_multiple_tiles(
             spec.walks_keys(),
             spec.walk_mask(),
@@ -1174,9 +1179,9 @@ pub(crate) fn blackwell_pair_bwd_ws_3wg(spec: &AttentionCodegenSpec) -> bool {
 
 pub(crate) fn hopper_reduces_dq_spec(spec: &AttentionCodegenSpec) -> bool {
     walk_adds_dq(spec)
-        && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)))
+        && matches!(spec.tile_family(), Ok((ProductPath::Wgmma, _)))
         && hopper_reduces_dq(
-            NvidiaIsaFamily::HopperWgmmaTma,
+            ProductPath::Wgmma,
             spec.dtype,
             spec.block_q,
             spec.head_cols(),
@@ -1729,6 +1734,27 @@ pub(crate) fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpe
         format!("div.u32 %r_q_tiles, %r_q_tiles, {tokens};"),
         format!("mul.lo.u32 %r_tiles, %r_q_tiles, {};", spec.bwd_gqa_group()),
     ]);
+    // A packed tile already owns all query heads. Split only complete
+    // physical query tiles, after clipping to this key's visible range.
+    // Workload tails may give a plane zero iterations. Both peers must
+    // still execute the sparse ring's sentinel and release sequence.
+    let parts = spec.bwd_gqa_splits();
+    if spec.packed_heads > 1 && parts > 1 {
+        use crate::codegen::inst::{EmitPtx, PtxStmt, ScalarOp as S, immediate as n, register as r};
+        let parts = u64::from(parts);
+        body.emit_all([
+            PtxStmt::scalar(S::RemU32, "%r_part", [r("%r_dkv_head"), n(parts)]),
+            PtxStmt::scalar(S::DivU32, "%r_step_a", [r("%r_q_tiles"), n(parts)]),
+            PtxStmt::scalar(S::RemU32, "%r_step_b", [r("%r_q_tiles"), n(parts)]),
+            PtxStmt::scalar(S::MinU32, "%r_q", [r("%r_part"), r("%r_step_b")]),
+            PtxStmt::scalar(S::MadLoU32, "%r_q", [r("%r_part"), r("%r_step_a"), r("%r_q")]),
+            PtxStmt::scalar(S::MadLoU32, "%r_q0", [r("%r_q"), n(u64::from(tokens)), r("%r_q0")]),
+            PtxStmt::scalar(S::SetpLtU32, "%p_m2", [r("%r_part"), r("%r_step_b")]),
+            PtxStmt::scalar(S::SelpU32, "%r_tiles", [n(1), n(0), r("%p_m2")]),
+            PtxStmt::scalar(S::AddU32, "%r_tiles", [r("%r_step_a"), r("%r_tiles")]),
+            PtxStmt::scalar(S::MovU32, "%r_q_tiles", [r("%r_tiles")]),
+        ]);
+    }
     if tile_walk_order(spec) == TileWalkOrder::CyclicFull {
         // Precompute `%r_bid_kv_blk % max(%r_q_tiles, 1)` once in the prologue so hot Q-tile
         // cyclic wrapping uses 3-instruction `emit_mod_once` instead of a runtime `rem.u32`.
@@ -1750,7 +1776,7 @@ pub(crate) fn bwd_skips_bits(spec: &AttentionCodegenSpec) -> bool {
     {
         return false;
     }
-    !(spec.surface.dropout.is_some() && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _))))
+    !(spec.surface.dropout.is_some() && matches!(spec.tile_family(), Ok((ProductPath::Wgmma, _))))
 }
 
 pub(crate) const BWD_Q_CHUNK: u32 = 32;
@@ -1770,14 +1796,14 @@ pub(crate) struct BwdSkipSmem {
 }
 
 /// Exact backward SMEM header reservation (`k_off` / `held_off`) shared by `to_isa_request` and all backward emitters.
-pub(crate) fn bwd_header_bytes(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily, threads: u32) -> u32 {
+pub(crate) fn bwd_header_bytes(spec: &AttentionCodegenSpec, family: ProductPath, threads: u32) -> u32 {
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => hopper_bwd_header_bytes(spec, threads),
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Wgmma => hopper_bwd_header_bytes(spec, threads),
+        ProductPath::Tcgen05 => {
             let slots_off = bwd_blackwell_slots_off(spec);
             BwdSkipSmem::of(spec, slots_off, threads).k_off
         }
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductPath::MmaSync(_) => {
             BwdSkipSmem::of(spec, 64u32.saturating_add(8u32.saturating_mul(spec.stages)), threads).k_off
         }
     }
@@ -1786,7 +1812,7 @@ pub(crate) fn bwd_header_bytes(spec: &AttentionCodegenSpec, family: NvidiaIsaFam
 /// Whether 1-CTA Blackwell `BackwardDq` uses asymmetric `2×K + 1×V` staging (`dq_asym_staged`).
 pub(crate) fn is_dq_asym_staged(spec: &AttentionCodegenSpec) -> bool {
     dq_asym_staged(
-        NvidiaIsaFamily::BlackwellTcgen05Tmem,
+        ProductPath::Tcgen05,
         true,
         true,
         spec.dtype,
@@ -1802,7 +1828,7 @@ pub(crate) fn is_dq_asym_staged(spec: &AttentionCodegenSpec) -> bool {
 /// Whether 1-CTA Blackwell `BackwardDkvDq` uses the `128×64` split-CTA BF16/FP8 pipeline (`split_bf16_128_bwd`).
 fn is_split_bf16_128_bwd(spec: &AttentionCodegenSpec) -> bool {
     split_bf16_128_bwd(
-        NvidiaIsaFamily::BlackwellTcgen05Tmem,
+        ProductPath::Tcgen05,
         true,
         false,
         spec.dtype,
@@ -1849,7 +1875,7 @@ impl BwdSkipSmem {
         let after_key_ids = key_ids_off.saturating_add(if needs_key_ids { 4u32.saturating_mul(spec.block_kv) } else { 0 });
         let needs_columns = !spec.walks_keys()
             && surface::bias_sums_columns(spec)
-            && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::BlackwellTcgen05Tmem, _)));
+            && matches!(spec.tile_family(), Ok((ProductPath::Tcgen05, _)));
         let columns_off = align_up(after_key_ids, 4);
         let end = columns_off.saturating_add(if needs_columns { 4u32.saturating_mul(spec.block_kv) } else { 0 });
         Self {
@@ -3496,7 +3522,7 @@ fn emit_bwd_col_tok_and_key_id(
 /// Whether a Blackwell backward kernel uses the unified 64-bit tile visibility mask `(%r_vm0, %r_vm1)`
 /// (eliminating per-element causal/bounds/span/doc checks and global `key_ids` loads inside softmax).
 pub(crate) fn bwd_uses_fast_vis(spec: &AttentionCodegenSpec) -> bool {
-    matches!(spec.tile_family(), Ok((NvidiaIsaFamily::BlackwellTcgen05Tmem, _)))
+    matches!(spec.tile_family(), Ok((ProductPath::Tcgen05, _)))
         && spec.block_kv == 64
         && !spec.surface.fill
         && !spec.surface.spans.is_some_and(|s| s.runs > 1)
@@ -3775,7 +3801,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
         spec.bwd_gqa_group(),
     );
     let asym_q_ring = super::blackwell_bwd_asym_q_ring(
-        NvidiaIsaFamily::BlackwellTcgen05Tmem,
+        ProductPath::Tcgen05,
         spec.walks_keys(),
         spec.uses_cta_group_2,
         spec.dtype,
@@ -5599,7 +5625,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     let skip_smem = BwdSkipSmem::of(spec, slots_off, threads);
     let (held_off, q_off) = (skip_smem.k_off, skip_smem.k_off + held_a + held_b);
     let ds_off = q_off + spec.stages * (ring_a + ring_b);
-    let ds_tmem = dq_packs_ds_in_tmem(NvidiaIsaFamily::BlackwellTcgen05Tmem, spec.dtype, spec.block_kv, head_cols);
+    let ds_tmem = dq_packs_ds_in_tmem(ProductPath::Tcgen05, spec.dtype, spec.block_kv, head_cols);
     let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
     let x16_chunks = spec.block_kv / 16;
     let (s_tmem_off, ds_tmem_off, dq_tmem_off) = match spec.single_visit() {
@@ -8555,7 +8581,7 @@ fn hopper_bwd_col_split_dq_overlap(
 /// for `dK`/`dV`, `walks_keys` `dQ`, and [`hopper_bwd_col_split_dq_overlap`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_bwd_emitted_grad_widths(
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     walks_keys: bool,
     dtype: MmaDType,
     swizzle: SwizzleMode,
@@ -8564,7 +8590,7 @@ pub(crate) fn hopper_bwd_emitted_grad_widths(
     head_cols: u32,
     value_cols: u32,
 ) -> (u32, u32, u32) {
-    if family != NvidiaIsaFamily::HopperWgmmaTma || !wide_heads(dtype, head_cols, value_cols) {
+    if family != ProductPath::Wgmma || !wide_heads(dtype, head_cols, value_cols) {
         return (head_cols, value_cols, head_cols);
     }
     let elem = dtype.checked_tile_bytes(1).unwrap_or(2);
@@ -9018,7 +9044,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     let keys_walk = spec.walks_keys();
     let q_split = spec.block_q == 128;
     let kv_split = hopper_bwd_kv_split(
-        NvidiaIsaFamily::HopperWgmmaTma,
+        ProductPath::Wgmma,
         keys_walk,
         spec.dtype,
         spec.block_q,
@@ -9103,7 +9129,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     let span = tma_atom_bytes(MmaDType::Tf32, dq_swizzle, head_cols);
     let adds_dq = walk_adds_dq(spec);
     let dq_want = hopper_dq_buf_bytes(
-        NvidiaIsaFamily::HopperWgmmaTma,
+        ProductPath::Wgmma,
         spec.dtype,
         keys_walk,
         adds_dq,
@@ -9121,7 +9147,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     let ord_grid = WarpGrid::of(spec.block_q, consumer_threads);
     // In `kv_split`, each consumer WG operates independently on its 64 keys (`cols = 1`); in `col_split`, 2 WGs split
     // head columns (`cols = 2`), sharing `bwd_d_parts` with admission checks.
-    let (wg_grid, _, d_parts) = bwd_d_parts(spec, NvidiaIsaFamily::HopperWgmmaTma, threads);
+    let (wg_grid, _, d_parts) = bwd_d_parts(spec, ProductPath::Wgmma, threads);
     let atom = |swizzle: SwizzleMode, width: u32| {
         tma_atom_bytes(spec.dtype, swizzle, width) / spec.dtype.checked_tile_bytes(1).unwrap_or(2)
     };
@@ -12101,7 +12127,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
     // for `dV`, `dK`, and `dK`/`dV` global writes). On non-TMA 16-bit `block_kv = 128`, use FA2's `4x2` 2-frag
     // KV ownership (two 16-row KV fragments per warp sharing each `Q`/`dO` `ldmatrix.x4.trans`, cutting `Q`/`dO`
     // SMEM reads 2x and matching `q_grid = 4x2` on `64x128` with zero extra warp-grid registers).
-    let (base_grid, _, dq_parts) = bwd_d_parts(spec, NvidiaIsaFamily::AmpereAdaMmaSync, threads_per_block);
+    let (base_grid, _, dq_parts) = bwd_d_parts(spec, ProductPath::MmaSync(false), threads_per_block);
     let (kv_2frag, kv_grid, dk_parts) = mma_sync_bwd_kv_grid(spec, uses_tma, threads_per_block, base_grid);
     // FA2-layout 2-fragment Q-stationary warp grid (`2x4` on `64x128`, `4x2` on `128x128`) + uniform 2-group
     // split-prologue ring (`K+Q0` / `V+dO0`): shares each K/V `ldmatrix.x4` across two 16-row Q fragments
@@ -14199,7 +14225,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
 
 pub(crate) fn build_attention_delta_kernel(
     spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     params: Vec<PtxParam>,
     tmem: u32,
     threads: u32,
@@ -14219,12 +14245,12 @@ pub(crate) fn build_attention_delta_kernel(
     let half_tile = align_up(spec.dtype.checked_tile_bytes(bq * cols).unwrap_or(0), 1024);
     let do_bytes = if tiled { 2 * half_tile } else { align_up(grad.checked_tile_bytes(bq * cols).unwrap_or(0), 1024) };
     let (do_off, o_off) = (1024u32, 1024 + do_bytes);
-    let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let blackwell = family.uses_tmem();
     let dp_family = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0, a_off: 0, a_lo_off: 0, b_off: 0, dst_off: 0 },
-        NvidiaIsaFamily::HopperWgmmaTma => DpFamily::Wgmma,
-        NvidiaIsaFamily::BlackwellConsumerMmaTma => DpFamily::MmaSync { uses_tma: true, staged: false, double_b: true },
-        NvidiaIsaFamily::AmpereAdaMmaSync => DpFamily::MmaSync { uses_tma: false, staged: false, double_b: true },
+        ProductPath::Tcgen05 => DpFamily::Tcgen05 { bar_off: 0, a_off: 0, a_lo_off: 0, b_off: 0, dst_off: 0 },
+        ProductPath::Wgmma => DpFamily::Wgmma,
+        ProductPath::MmaSync(true) => DpFamily::MmaSync { uses_tma: true, staged: false, double_b: true },
+        ProductPath::MmaSync(false) => DpFamily::MmaSync { uses_tma: false, staged: false, double_b: true },
     };
     // `dO` and `O` as the backward's loaders land them, which its product reads: atoms where TMA lands them, plain rows where
     // copies do.

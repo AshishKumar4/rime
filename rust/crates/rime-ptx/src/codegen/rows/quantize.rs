@@ -12,7 +12,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up, checked_align_up,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     RowAbiTables, RowHookRole, RowHookSite, check_param_budget, declare_sides, emit_load_side_ptrs,
@@ -980,7 +980,7 @@ fn plan_block_quantize_single_inner(
     );
     plan_row_kernel(
         spec.target_sm, legalize_dt, min_cta, spec.uses_pdl, facts, (params, formal_abi),
-        super::primitives::RowDomain::Rows { operand: extent, axis: if spec.transpose { rime_schedule::tile_graph::GridAxis::Y } else { rime_schedule::tile_graph::GridAxis::X } },
+        super::primitives::RowDomain::Rows { operand: extent, axis: if spec.transpose && !opts.per_row_46_mae { rime_schedule::tile_graph::GridAxis::Y } else { rime_schedule::tile_graph::GridAxis::X } },
     )
 }
 
@@ -4300,29 +4300,20 @@ pub(crate) fn gather_row_launch_config(
     let is_dot = matches!(spec.kind, GatherRowKind::GatherDot);
     let routes = spec.routes;
     let vlen = 16 / spec.io_dtype.element_bytes();
-    let target_threads = if !is_dot && routes <= 16 {
-        facts.resident_threads
-    } else {
-        (facts.resident_threads / 2).min(1024)
-    };
+    let target_threads = if is_dot { facts.resident_threads / 2 } else { facts.resident_threads };
     let by_threads = (target_threads / plan.threads_per_block).max(1);
 
     // Derive register-hoisted & direct-global-table eligibility from hardware register budgets:
     // CTA-uniform table/weight loads keep route pointers in uniform registers on Hopper/Blackwell,
     // and in-place word-by-word unpacking avoids keeping a full `v_vec[8]` live beside `acc_vec`.
-    let eff_resident = plan
-        .threads_per_block
-        .saturating_mul(by_threads.min(8))
-        .max(facts.resident_threads / 4)
-        .max(1);
-    let hoist_reg_budget = (facts.block_registers / eff_resident)
-        .min(facts.thread_registers)
-        & !7;
     let hoist_base_regs = 24 + vlen + 2 * u32::from(!is_dot && spec.has_initial);
     let hoist_per_route_regs = 2 + u32::from(is_dot || spec.has_weights);
-    let hoist_fits = routes <= 16
-        && hoist_base_regs.saturating_add(routes.saturating_mul(hoist_per_route_regs))
-            <= hoist_reg_budget.max(64);
+    let route_cost = hoist_per_route_regs + u32::from(is_dot);
+    let hoist_live = hoist_base_regs.saturating_add(routes.saturating_mul(route_cost));
+    let alloc = facts.block_registers / plan.threads_per_block;
+    let resident = plan.threads_per_block.max(facts.resident_threads / 2);
+    let hoist_reg_budget = (facts.block_registers / resident).min(facts.thread_registers).min(alloc) & !7;
+    let hoist_fits = hoist_live <= hoist_reg_budget;
     let fused_dot = is_dot
         && hoist_fits
         && plan.warps_per_block.saturating_mul(routes).saturating_mul(4)
@@ -4361,9 +4352,9 @@ pub(crate) fn gather_row_launch_config(
             && plan.threads_per_block >= 256
             && matches!(
                 facts.family,
-                NvidiaIsaFamily::HopperWgmmaTma
-                    | NvidiaIsaFamily::BlackwellTcgen05Tmem
-                    | NvidiaIsaFamily::BlackwellConsumerMmaTma
+                ProductPath::Wgmma
+                    | ProductPath::Tcgen05
+                    | ProductPath::MmaSync(true)
             )
         {
             routes.saturating_mul(2)
@@ -4386,16 +4377,10 @@ pub(crate) fn gather_row_launch_config(
     let by_regs = (facts.block_registers
         / plan.threads_per_block.saturating_mul(reg_stride).max(1))
         .max(1);
-    let by_smem = facts
-        .max_smem_bytes
-        .checked_div(smem_bytes)
-        .map_or(by_threads, |v| v.max(1));
-    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).clamp(1, 8);
-    let max_grid = facts
-        .multiprocessors
-        .saturating_mul(min_cta_per_sm)
-        .saturating_mul(4)
-        .clamp(256, 65_535);
+    let by_smem = facts.smem_per_sm.checked_div(smem_bytes + facts.reserved_smem_per_cta)
+        .unwrap_or(facts.resident_blocks);
+    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).min(facts.resident_blocks).max(1);
+    let max_grid = facts.multiprocessors.saturating_mul(min_cta_per_sm).saturating_mul(4);
 
     GatherLaunchConfig {
         hoisted_routes,

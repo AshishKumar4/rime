@@ -1233,6 +1233,8 @@ pub enum RowDomain {
     Fixed,
     /// The argument determining the row count and its grid axis.
     Rows { operand: usize, axis: rime_schedule::tile_graph::GridAxis },
+    /// A grid-stride loop over rows, with one accumulator per result partition.
+    Partitions { operand: usize, rows_arg: u8, result: u8 },
 }
 
 /// Builds a [`PlannedRowKernel`] from a validated launch geometry and its lockstep PTX params
@@ -1250,12 +1252,24 @@ pub fn plan_row_kernel(
     let [threads_per_block, 1, 1] = formal_abi.required_block else {
         return Err(RowSpecError::InvalidChainConfig);
     };
-    match domain {
-        RowDomain::Fixed if formal_abi.grid_rules.iter().any(|dim| !matches!(dim, GridDimRule::Fixed(_))) =>
-            return Err(RowSpecError::InvalidChainConfig),
-        RowDomain::Rows { operand, .. } if formal_abi.param_roles.get(operand) != Some(&FormalParamRole::ScalarU32) =>
-            return Err(RowSpecError::InvalidChainConfig),
-        _ => {}
+    let binds = |operand: usize, arg, dim| {
+        formal_abi.param_roles.get(operand) == Some(&FormalParamRole::ScalarU32)
+            && formal_abi.scalar_rules.get(operand) == Some(&ScalarParamRule::EqArgDim { arg, dim })
+    };
+    let valid = match domain {
+        RowDomain::Fixed => formal_abi.grid_rules.iter().all(|dim| matches!(dim, GridDimRule::Fixed(_))),
+        RowDomain::Rows { operand, axis } => match formal_abi.grid_rules[axis.index()] {
+            GridDimRule::EqArgDim { arg, dim }
+            | GridDimRule::CeilDivArgDim { arg, dim, .. }
+            | GridDimRule::CeilDivArgDimClamped { arg, dim, .. } => binds(operand, arg, dim),
+            GridDimRule::EqRetDim { .. } | GridDimRule::Fixed(_) => false,
+        },
+        RowDomain::Partitions { operand, rows_arg, result } => {
+            binds(operand, rows_arg, 0) && formal_abi.grid_rules[0] == GridDimRule::EqRetDim { ret: result, dim: 0 }
+        }
+    };
+    if !valid {
+        return Err(RowSpecError::InvalidChainConfig);
     }
     let isa_plan = legalize_row_request(
         target_sm,
@@ -1324,8 +1338,10 @@ pub fn finalize_planned_row_kernel_turning(
         (Some(planned.min_cta_per_sm), None), extern_shared_sym,
         reg_decls, body.into(),
     );
-    if let RowDomain::Rows { operand, axis } = planned.domain {
-        kernel.body.samples.extent_operand = Some((operand, axis));
-    }
+    kernel.body.samples.extent_operand = match planned.domain {
+        RowDomain::Fixed => None,
+        RowDomain::Rows { operand, axis } => Some((operand, axis)),
+        RowDomain::Partitions { operand, .. } => Some((operand, rime_schedule::tile_graph::GridAxis::X)),
+    };
     certify_kernel_turning(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi, turns)
 }

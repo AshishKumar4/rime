@@ -53,7 +53,7 @@ use crate::codegen::ir::{
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::tma::{
     BufferDType, TmaDataType, emit_elected_tma_issue, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset,
     tma_physical_inner_elems,
@@ -116,7 +116,7 @@ impl HopperTmaEpilogue {
 pub(crate) fn hopper_epilogue_tma_box_expanded(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     slack_smem: u32,
 ) -> (u32, u32, u32) {
     let uses_tma = plan.uses_tma || plan.b_uses_tma;
@@ -146,9 +146,9 @@ pub(crate) fn hopper_epilogue_tma_box_expanded(
 pub(crate) fn hopper_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
 ) -> Option<HopperTmaEpilogue> {
-    if !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+    if !exec_family.warpgroup() {
         return None;
     }
     let base_offset = plan
@@ -196,7 +196,7 @@ pub(crate) fn hopper_smem_epilogue(
 fn hopper_tma_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     launch: Launch,
 ) -> Option<HopperTmaEpilogue> {
     if launch != Launch::Whole {
@@ -214,7 +214,7 @@ fn hopper_tma_epilogue(
 pub(crate) fn blackwell_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     has_elem_ops: bool,
     scratch: bool,
     inline_stores: bool,
@@ -231,7 +231,7 @@ pub(crate) fn blackwell_smem_epilogue(
 fn blackwell_tma_epilogue(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     hooks: Hooks<'_>,
     launch: Launch,
 ) -> Option<BlackwellTmaEpilogue> {
@@ -250,7 +250,7 @@ fn blackwell_tma_epilogue_inner(
     has_elem_ops: bool,
     inline_stores: bool,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
 ) -> Option<BlackwellTmaEpilogue> {
     if !super::plan::blackwell_dense_tma_epilogue_allowed(
         req,
@@ -485,7 +485,7 @@ pub(crate) fn emit_hopper_smem_store_subtile(
 const fn uses_dense_split_k(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
-    _exec_family: NvidiaIsaFamily,
+    _exec_family: ProductPath,
 ) -> bool {
     plan.splits > 1
         && matches!(req.output_dtype, GemmOutputDType::F32)
@@ -686,7 +686,7 @@ pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bo
 pub(crate) fn plain_parted_bs_admitted(
     b_parts: u8,
     req: GemmPlanRequest,
-    ef: NvidiaIsaFamily,
+    ef: ProductPath,
     plan: GemmLaunchPlan,
 ) -> bool {
     let is_block_scaled_in = matches!(
@@ -696,7 +696,7 @@ pub(crate) fn plain_parted_bs_admitted(
     if !(is_block_scaled_in && b_parts == 2) {
         return true;
     }
-    matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    ef.uses_tmem()
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && plan.b_uses_tma
         && req.n.is_multiple_of(2)
@@ -738,7 +738,7 @@ pub(crate) fn dense_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> 
     let (box_m, _) = derive_gemm_box_mn(*plan, req.epilogue);
     let one_tile = matches!(
         plan.family,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+        ProductPath::Wgmma | ProductPath::Tcgen05
     ) && req.kind == GemmKernelKind::Dense
         && plan.cluster_ctas == 1
         && plan.uses_tma
@@ -1027,7 +1027,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
 fn build_stage4_gemm_abi_and_params(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     b_kn_swz: Option<SwizzleMode>,
     hooks: Hooks<'_>,
     (launch, residual2): (Launch, bool),
@@ -1496,9 +1496,9 @@ fn build_stage4_blackwell_tcgen05(
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
 ) -> PtxKernel {
-    let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let dense_split_k = uses_dense_split_k(spec.req, plan, ProductPath::Tcgen05);
     let bw_tma_ep = if params.iter().any(|p| p.name == "tmap_out") {
-        blackwell_tma_epilogue(spec, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem, hooks, Launch::Whole)
+        blackwell_tma_epilogue(spec, plan, ProductPath::Tcgen05, hooks, Launch::Whole)
     } else {
         None
     };
@@ -1619,13 +1619,13 @@ fn build_stage4_hopper_wgmma(
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
     let legacy_params = mode == HopperDenseMode::Legacy;
-    let dense_split_k = uses_dense_split_k(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
+    let dense_split_k = uses_dense_split_k(req, plan, ProductPath::Wgmma);
     let ordered_planes = mode == HopperDenseMode::OrderedPlanes && dense_split_k;
     let splits = plan.splits.max(1);
     let tma_ep = if legacy_params || !params.iter().any(|p| p.name == "tmap_out") {
         None
     } else {
-        hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole)
+        hopper_tma_epilogue(req, plan, ProductPath::Wgmma, Launch::Whole)
     };
     let sums_smem_ep = if dense_split_k
         && tma_ep.is_none()
@@ -1637,7 +1637,7 @@ fn build_stage4_hopper_wgmma(
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && !spec.epilogue_scales.has_input_scales()
     {
-        hopper_smem_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma)
+        hopper_smem_epilogue(req, plan, ProductPath::Wgmma)
     } else {
         None
     };
@@ -4229,7 +4229,7 @@ fn dense_tile(
     }
     let wide = super::plan::is_blackwell_wide_n_2subtile(req, plan);
     let (distribution, rows, columns, peers) = match plan.exec_family() {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem if plan.uses_cta_group_2 && matches!(plan.cluster_ctas, 2 | 4)
+        ProductPath::Tcgen05 if plan.uses_cta_group_2 && matches!(plan.cluster_ctas, 2 | 4)
             && !super::plan::is_blackwell_dense_swapped_ab(req, plan)
             && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
             && (wide || (matches!(plan.tile_m, 128 | 256) && matches!(plan.tile_n, 128 | 192 | 256))) =>
@@ -4238,7 +4238,7 @@ fn dense_tile(
             (Distribution::SplitColumns { local_rows, group: 2, available_columns: facts.max_tmem_columns },
                 local_rows, plan.tile_n / 2, plan.blackwell_a_mcast_peers())
         }
-        NvidiaIsaFamily::HopperWgmmaTma if !plan.pingpong && plan.warpgroups == 2
+        ProductPath::Wgmma if !plan.pingpong && plan.warpgroups == 2
             && plan.tile_m == 128 * plan.cluster_ctas && matches!(plan.cluster_ctas, 1 | 2)
             && matches!(plan.tile_n, 128 | 192 | 256) && req.m >= plan.tile_m
             && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) =>
@@ -4337,9 +4337,9 @@ fn plan_dense(
         hooks.sums_on(ef, plan, spec.req)?;
         if matches!(
             ef,
-            NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
+            ProductPath::MmaSync(_)
         ) && spec.req.dtype.is_block_scaled_fp4()
-            && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+            && matches!(plan.family, ProductPath::MmaSync(false))
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
@@ -4381,7 +4381,7 @@ fn plan_dense(
             let ua = if !plan.uses_tma
                 && matches!(
                     exec_family,
-                    NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+                    ProductPath::MmaSync(_)
                 )
                 && !mma_sync_smem_v4_ep_n_aligned(true, spec.req)
             {
@@ -4560,10 +4560,10 @@ fn emit_dense(
         );
     }
     let mut kernel = match planned.exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductPath::Tcgen05 => {
             build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, ordered_planes, kernel_name, params, hooks)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductPath::Wgmma => {
             let mode = if ordered_planes {
                 HopperDenseMode::OrderedPlanes
             } else {
@@ -4571,7 +4571,7 @@ fn emit_dense(
             };
             build_stage4_hopper_wgmma(spec, plan, b_kn_swz, mode, kernel_name, params, hooks)
         }
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductPath::MmaSync(_) => {
             build_stage4_mma_sync(spec, Some(facts), plan, false, ordered_planes, kernel_name, params, hooks)
         }
     };
@@ -4610,7 +4610,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
     let a_bytes = spec.dtype.checked_tile_bytes((spec.tile_m / cta_div) * spec.tile_k).unwrap_or(0);
     let b_bytes = spec.dtype.checked_tile_bytes((spec.tile_n / cta_div) * spec.tile_k).unwrap_or(0);
     let stage_stride_bytes = crate::codegen::ir::checked_align_up(a_bytes + b_bytes, 1024).unwrap_or(0);
-    let warpgroups = if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) {
+    let warpgroups = if plan.family.warpgroup() {
         (spec.tile_m / 64).max(1)
     } else {
         1
@@ -4689,13 +4689,13 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
         ]
     };
     match plan.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_ws_tcgen05_dense_kernel(
+        ProductPath::Tcgen05 => build_ws_tcgen05_dense_kernel(
             stage4, launch_plan, None, false, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
-        NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
+        ProductPath::Wgmma => build_stage4_hopper_wgmma(
             stage4, launch_plan, None, HopperDenseMode::Legacy, spec.symbol.clone(), params, Hooks::default(),
         ),
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductPath::MmaSync(_) => {
             build_stage4_mma_sync(
                 stage4, None, launch_plan, true, false, spec.symbol.clone(), params, Hooks::default(),
             )
@@ -5039,7 +5039,7 @@ fn plan_stage4_gemm_residual2_inner(
         || spec.b_parts != 1
         || hooks.a.is_some()
         || hooks.b.is_some()
-        || facts.family != NvidiaIsaFamily::BlackwellTcgen05Tmem
+        || facts.family != ProductPath::Tcgen05
         || req.requested_splits > 1
     {
         return Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily));
@@ -5055,7 +5055,7 @@ fn plan_stage4_gemm_residual2_inner(
     }
     validate_gemm_epilogue_and_scales(req, facts)?;
 
-    let family = NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let family = ProductPath::Tcgen05;
     let candidates: &[(u32, bool, u32, u32, u32)] = &[
         (4, true, 256, 256, 256),
         (4, true, 256, 128, 256),

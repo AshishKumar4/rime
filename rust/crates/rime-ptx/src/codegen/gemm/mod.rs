@@ -203,8 +203,8 @@ impl GemmCodegenSpec {
             .and_then(|v| v.checked_add(trailer_bytes))
             .ok_or(IsaLegalityError::ArithmeticOverflow)?;
 
-        let is_blackwell_dc = matches!(self.target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
-        let is_hopper = matches!(self.target_sm, TargetSm::Sm90a);
+        let is_blackwell_dc = self.target_sm.supports_tcgen05();
+        let is_hopper = self.target_sm.supports_wgmma();
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
             check_tma_swizzle_row(self.target_sm, self.dtype, self.tile_k, self.swizzle)?;
@@ -333,7 +333,7 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitErro
     .map_err(EmitError::<GemmPlanError>::Internal)?;
     let mut generated =
         certify_kernel(Emitter::Gemm, facts, plan, tmem_columns, kernel, formal_abi)?;
-    generated.prefers_mma_throughput = spec.target_sm == TargetSm::Sm80
+    generated.prefers_mma_throughput = !facts.supports_tma && !facts.supports_fp8 && facts.resident_threads >= 2 * facts.max_threads_per_block
         && spec.dtype == MmaDType::Bf16
         && spec.tile_m == 64
         && spec.tile_n == 64
@@ -471,7 +471,7 @@ mod tests {
     use crate::codegen::ir::{
         KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
     };
-    use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+    use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
     use crate::codegen::reduction::ReductionIoDType;
 
     /// Dew's NvFp4 weights as they lie (OCP's natural order: a word's eight E2M1 codes, code `i` at bits `4i`,
@@ -4337,7 +4337,7 @@ mod tests {
         // cores read it only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1).
         assert_eq!(
             crate::codegen::attention::plan::validate_prefill_tiles(
-                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                ProductPath::Tcgen05,
                 false,
                 MmaDType::Tf32,
                 128,
@@ -4355,7 +4355,7 @@ mod tests {
         ] {
             let res = crate::codegen::recurrence::plan::validate_chunked_recurrence_tiles(
                 crate::codegen::recurrence::plan::ChunkedRecurrenceConfig {
-                    family: NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                    family: ProductPath::Tcgen05,
                     stage,
                     dtype: MmaDType::Tf32,
                     decay: crate::codegen::recurrence::DecayKind::PerHead,
@@ -7009,7 +7009,7 @@ mod tests {
         //     them, in Dense, GroupedGmm and LinearCe and with `uses_clc=true`. `tile_n=192` has a swizzle
         //     (`B64`), and TMA loads it.
         assert_eq!(
-            derive_gemm_swizzle_for_tile(NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Bf16, 64, 48, 64),
+            derive_gemm_swizzle_for_tile(ProductPath::Tcgen05, MmaDType::Bf16, 64, 48, 64),
             SwizzleMode::None
         );
         {
@@ -12176,7 +12176,7 @@ mod tests {
             },
             sm90_wo_facts,
         ).unwrap();
-        assert_eq!(sm90_wo_plan.exec_family, NvidiaIsaFamily::AmpereAdaMmaSync);
+        assert_eq!(sm90_wo_plan.exec_family, ProductPath::MmaSync(false));
         let sm103_n32_plan = super::grouped::plan_grouped_gmm_with_facts(
             GroupedGemmSpec {
                 target_sm: TargetSm::Sm103a,
@@ -12190,7 +12190,7 @@ mod tests {
             },
             b300_facts,
         ).unwrap();
-        assert_eq!(sm103_n32_plan.exec_family, NvidiaIsaFamily::AmpereAdaMmaSync);
+        assert_eq!(sm103_n32_plan.exec_family, ProductPath::MmaSync(false));
         // Narrow-slack (10 KiB) 1-CTA F32 dense GEMM with `has_b_column_scales` (`128x160x128 st3`)
         // must keep the 16-col (64 B) drain chunk so hardware 2D TMA store stays enabled.
         let narrow_tma_plan = plan_stage4_gemm_with_facts(
@@ -23755,7 +23755,7 @@ mod tests {
 mod kani_proofs {
     use super::*;
     use crate::codegen::legalize::{
-        NvidiaIsaFamily, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
+        ProductPath, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
     };
 
     #[kani::proof]
@@ -23786,7 +23786,7 @@ mod kani_proofs {
             assert!(smem <= plan.max_smem_bytes);
             assert!(tmem <= plan.max_tmem_columns);
             assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
-            if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+            if plan.family.uses_tmem() {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
                 let mut covered = 0;
                 for (offset, width) in crate::codegen::cute::schedule::tcgen_n_atoms(spec.tile_n) {
@@ -23812,7 +23812,7 @@ mod kani_proofs {
                 assert_eq!(tmem, 0);
                 if matches!(
                     plan.family,
-                    NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+                    ProductPath::MmaSync(_)
                 ) {
                     assert!((spec.tile_m as u64) * (spec.tile_n as u64) <= 192 * 128);
                 }

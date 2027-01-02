@@ -7,20 +7,22 @@
 //! rows `r % 32 + 32 q` (q = 0..4) at bytes `4 q + b % 4`. Tiles lie row-major, `ceil(blocks / 4)` of them to a band
 //! of 128 rows.
 
+use rime_schedule::tile_graph::ScaleLayout;
+
 /// Rows a tile holds.
-pub const ROWS: u32 = 128;
+pub const ROWS: u32 = ScaleLayout::ROWS;
 /// Blocks of each row a tile holds.
-pub const BLOCKS: u32 = 4;
+pub const BLOCKS: u32 = ScaleLayout::BLOCKS;
 /// Lines a tile's rows fold onto, `ROWS / LINES` rows to a line.
-pub const LINES: u32 = 32;
+pub const LINES: u32 = ScaleLayout::LINES;
 /// Bytes a line holds: a scale byte for each block of each of its rows.
-pub const LINE_BYTES: u32 = ROWS / LINES * BLOCKS;
+pub const LINE_BYTES: u32 = ScaleLayout::LINE_BYTES;
 /// Permutation from `[row_tiles, rows / lines, lines, block_tiles, blocks]` to `[row_tiles, block_tiles, lines, rows / lines, blocks]`.
 pub const TILE_PERMUTATION: [u32; 5] = [0, 3, 2, 1, 4];
 
 /// The tiled shape of `rows` rows of `blocks` scales each: tiles down, tiles across, lines, bytes a line.
 pub const fn shape(rows: u64, blocks: u64) -> [u64; 4] {
-    [rows.div_ceil(ROWS as u64), blocks.div_ceil(BLOCKS as u64), LINES as u64, LINE_BYTES as u64]
+    ScaleLayout::tiled_shape(rows, blocks)
 }
 
 /// The byte at which row `row`'s scale of block `block` lies, of rows of `blocks` blocks.

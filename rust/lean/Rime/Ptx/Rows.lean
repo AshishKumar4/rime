@@ -1,5 +1,6 @@
 import RimePtx.Funs
 import Rime.Ptx.Ir
+import Rime.Ptx.Legalize
 
 /-!
 # Stage 4 `rows` family hardware planners and spec validators (`rime_ptx::codegen::rows::plan`)
@@ -801,7 +802,7 @@ private theorem sinkhorn_work_spec
 @[step]
 private theorem sinkhorn_ckpt_budget_loop_spec
     (iters base_smem per_ckpt_smem : Std.U32)
-    (ts : rime_ptx.rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
+    (ts : rime_ptx.rime_facts.TargetSm) (nif : codegen.legalize.ProductPath)
     (i i1 i2 i3 i4 i5 max_ctas i6 i7 i8 i9 i10 : Std.U32)
     (b b1 b2 b3 b4 b5 b6 : Bool)
     (o : Option codegen.legalize.RingTiming) (max_ctas1 : Std.U32)

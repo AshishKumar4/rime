@@ -10,24 +10,25 @@ use rime_schedule::tile_graph::{GridAxis, GridRemap, PersistentGrid};
 use crate::codegen::abi::{
     DimConstraint, FormalKernelAbi, FormalParamRole, ScalarParamRule, dtype_bit,
 };
-use crate::codegen::inst::{Guard, Operand, PtxBody, PtxInst, PtxStmt, Space, parse_ptx_body};
+use crate::codegen::inst::{Addr, Axis, Operand, PtxInst, PtxStmt, ScalarOp as S, Space, SpecialReg, EmitPtx, immediate as n, register as r};
+use crate::codegen::inst::{Guard, PtxBody};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::tma::BufferDType;
 use super::{LoweredSchedule, ScheduleLowerError, builder};
 
-fn load_extent(body: &mut Vec<String>, source: WorkSource) -> Result<(), ScheduleLowerError> {
-    body.extend([
-        "ld.param.u64 %rd_work_header, [p_dyn_hdr];".into(),
-        "cvta.to.global.u64 %rd_work_header, %rd_work_header;".into(),
-        format!("ld.global.u32 %r_work_flags, [%rd_work_header + {OFF_FLAGS}];"),
-        format!("and.b32 %r_work_tmp, %r_work_flags, {DYN_FLAG_ACTIVE};"),
-        "setp.eq.u32 %p_work_idle, %r_work_tmp, 0;".into(),
-        "@%p_work_idle bra L_WORK_IDLE;".into(),
-        format!("and.b32 %r_work_tmp, %r_work_flags, {DYN_FLAG_EARLY_EXIT_ENABLED};"),
-        "setp.ne.u32 %p_work_idle, %r_work_tmp, 0;".into(),
-        format!("@%p_work_idle ld.global.u32 %r_work_tmp, [%rd_work_header + {OFF_EARLY_EXIT_FLAG}];"),
-        "setp.ne.u32 %p_work_idle, %r_work_tmp, 0;".into(),
-        "@%p_work_idle bra L_WORK_IDLE;".into(),
+fn load_extent(body: &mut impl EmitPtx, source: WorkSource) -> Result<(), ScheduleLowerError> {
+    body.emit_all([
+        PtxStmt::instruction(PtxInst::Load { space: Space::Param, ty: PtxType::U64, dst: vec!["%rd_work_header".into()], addr: Addr { base: Operand::Symbol("p_dyn_hdr".into()), offset: 0 } }),
+        PtxStmt::scalar(S::CvtaGlobalU64, "%rd_work_header", [r("%rd_work_header")]),
+        PtxStmt::instruction(PtxInst::Load { space: Space::Global, ty: PtxType::U32, dst: vec!["%r_work_flags".into()], addr: Addr { base: r("%rd_work_header"), offset: OFF_FLAGS as i64 } }),
+        PtxStmt::scalar(S::AndB32, "%r_work_tmp", [r("%r_work_flags"), n(DYN_FLAG_ACTIVE as u64)]),
+        PtxStmt::scalar(S::SetpEqU32, "%p_work_idle", [r("%r_work_tmp"), n(0)]),
+        PtxStmt::guarded("%p_work_idle", false, PtxInst::Bra { target: "L_WORK_IDLE".into() }),
+        PtxStmt::scalar(S::AndB32, "%r_work_tmp", [r("%r_work_flags"), n(DYN_FLAG_EARLY_EXIT_ENABLED as u64)]),
+        PtxStmt::scalar(S::SetpNeU32, "%p_work_idle", [r("%r_work_tmp"), n(0)]),
+        PtxStmt::guarded("%p_work_idle", false, PtxInst::Load { space: Space::Global, ty: PtxType::U32, dst: vec!["%r_work_tmp".into()], addr: Addr { base: r("%rd_work_header"), offset: OFF_EARLY_EXIT_FLAG as i64 } }),
+        PtxStmt::scalar(S::SetpNeU32, "%p_work_idle", [r("%r_work_tmp"), n(0)]),
+        PtxStmt::guarded("%p_work_idle", false, PtxInst::Bra { target: "L_WORK_IDLE".into() }),
     ]);
     if let WorkSource::Header(word) = source {
         if !word.is_valid() {
@@ -35,23 +36,23 @@ fn load_extent(body: &mut Vec<String>, source: WorkSource) -> Result<(), Schedul
                 "invalid work header word at byte {}", word.tile_limit_offset
             )));
         }
-        body.push(format!("ld.global.u32 %r_work_size, [%rd_work_header + {}];", word.tile_limit_offset));
+        body.emit(PtxStmt::instruction(PtxInst::Load { space: Space::Global, ty: PtxType::U32, dst: vec!["%r_work_size".into()], addr: Addr { base: r("%rd_work_header"), offset: word.tile_limit_offset as i64 } }));
     } else if let Some((pointer, capacity, slot, pitch)) = source.table() {
-        body.push(format!("ld.global.u32 %r_work_tmp, [%rd_work_header + {capacity}];"));
+        body.emit(PtxStmt::instruction(PtxInst::Load { space: Space::Global, ty: PtxType::U32, dst: vec!["%r_work_tmp".into()], addr: Addr { base: r("%rd_work_header"), offset: capacity as i64 } }));
         if matches!(source, WorkSource::RowReads(_)) {
-            body.extend([
-                format!("ld.global.u32 %r_work_size, [%rd_work_header + {OFF_KV_ACTIVE_SLOTS}];"),
-                "min.u32 %r_work_tmp, %r_work_tmp, %r_work_size;".into(),
+            body.emit_all([
+                PtxStmt::instruction(PtxInst::Load { space: Space::Global, ty: PtxType::U32, dst: vec!["%r_work_size".into()], addr: Addr { base: r("%rd_work_header"), offset: OFF_KV_ACTIVE_SLOTS as i64 } }),
+                PtxStmt::scalar(S::MinU32, "%r_work_tmp", [r("%r_work_tmp"), r("%r_work_size")]),
             ]);
         }
-        body.extend([
-            format!("setp.le.u32 %p_work_idle, %r_work_tmp, {slot};"),
-            "@%p_work_idle bra L_WORK_IDLE;".into(),
-            format!("ld.global.u64 %rd_work_header, [%rd_work_header + {pointer}];"),
-            "setp.eq.u64 %p_work_idle, %rd_work_header, 0;".into(),
-            "@%p_work_idle bra L_WORK_IDLE;".into(),
-            format!("add.u64 %rd_work_header, %rd_work_header, {};", u64::from(slot) * u64::from(pitch)),
-            "ld.global.u32 %r_work_size, [%rd_work_header];".into(),
+        body.emit_all([
+            PtxStmt::scalar(S::SetpLeU32, "%p_work_idle", [r("%r_work_tmp"), n(slot as u64)]),
+            PtxStmt::guarded("%p_work_idle", false, PtxInst::Bra { target: "L_WORK_IDLE".into() }),
+            PtxStmt::instruction(PtxInst::Load { space: Space::Global, ty: PtxType::U64, dst: vec!["%rd_work_header".into()], addr: Addr { base: r("%rd_work_header"), offset: pointer as i64 } }),
+            PtxStmt::scalar(S::SetpEqU64, "%p_work_idle", [r("%rd_work_header"), n(0)]),
+            PtxStmt::guarded("%p_work_idle", false, PtxInst::Bra { target: "L_WORK_IDLE".into() }),
+            PtxStmt::scalar(S::AddU64, "%rd_work_header", [r("%rd_work_header"), n(u64::from(slot) * u64::from(pitch))]),
+            PtxStmt::instruction(PtxInst::Load { space: Space::Global, ty: PtxType::U32, dst: vec!["%r_work_size".into()], addr: Addr { base: r("%rd_work_header"), offset: 0 } }),
         ]);
     }
     Ok(())
@@ -69,11 +70,18 @@ pub(super) enum Projection {
     Persistent(PersistentGrid, u32),
 }
 
+/// Persistent layouts iterate a two-dimensional rectangle of clusters.
+/// Only an incomplete cluster needs a separate per-peer publication bound.
+pub(super) fn published_tiles(launch: WorkLaunch, cluster: [u32; 3], group: u32) -> Option<u32> {
+    let width = cluster[launch.axis.index()];
+    (launch.axis != GridAxis::Z && width > group).then(|| width / group)
+}
+
 impl Projection {
     fn peer_stores(self, launch: WorkLaunch, cluster: [u32; 3]) -> bool {
         match self {
             Self::Ordered(_) => false,
-            Self::Persistent(_, group) => cluster[launch.axis.index()] > group,
+            Self::Persistent(_, group) => published_tiles(launch, cluster, group).is_some(),
             Self::Grid(_, remap, _) if remap != GridRemap::Identity && launch.axis != GridAxis::Z =>
                 cluster[0] > 1 || cluster[1] > 1,
             _ => cluster[launch.axis.index()] > 1,
@@ -84,52 +92,52 @@ impl Projection {
 /// Take the minimum *logical* coordinate of the cluster. Every peer
 /// evaluates the same set, so early exit never strands a barrier wait.
 fn project_grid(
-    body: &mut Vec<String>, grid: [u32; 3], remap: GridRemap, cluster: [u32; 3], axis: GridAxis,
+    body: &mut impl EmitPtx, grid: [u32; 3], remap: GridRemap, cluster: [u32; 3], axis: GridAxis,
 ) {
     let logical = if axis == GridAxis::X { "%r_bx" } else { "%r_by" };
     for x in 0..cluster[0] {
         for y in 0..cluster[1] {
-            for (dst, coord, size, rank) in [("%r_bx", "x", cluster[0], x), ("%r_by", "y", cluster[1], y)] {
-                body.push(format!("mov.u32 {dst}, %ctaid.{coord};"));
+            for (dst, coord, size, rank) in [("%r_bx", Axis::X, cluster[0], x), ("%r_by", Axis::Y, cluster[1], y)] {
+                body.emit(PtxStmt::scalar(S::MovU32, dst, [Operand::Special(SpecialReg::Ctaid(coord))]));
                 if size > 1 {
-                    body.push(format!("div.u32 {dst}, {dst}, {size};"));
-                    body.push(format!("mad.lo.u32 {dst}, {dst}, {size}, {rank};"));
+                    body.emit(PtxStmt::scalar(S::DivU32, dst, [r(dst), n(size as u64)]));
+                    body.emit(PtxStmt::scalar(S::MadLoU32, dst, [r(dst), n(size as u64), n(rank as u64)]));
                 }
             }
             super::emit_grid_remap(body, grid, remap);
             if x == 0 && y == 0 {
-                body.push(format!("mov.u32 %r_work_worker, {logical};"));
+                body.emit(PtxStmt::scalar(S::MovU32, "%r_work_worker", [r(logical)]));
             } else {
-                body.push(format!("min.u32 %r_work_worker, %r_work_worker, {logical};"));
+                body.emit(PtxStmt::scalar(S::MinU32, "%r_work_worker", [r("%r_work_worker"), r(logical)]));
             }
         }
     }
     if cluster[0] > 1 || cluster[1] > 1 {
         super::emit_grid_remap_prologue(body, grid, remap);
-        body.push(format!("setp.lt.u32 %p_work_store, {logical}, %r_work_limit;"));
+        body.emit(PtxStmt::scalar(S::SetpLtU32, "%p_work_store", [r(logical), r("%r_work_limit")]));
     }
 }
 
 /// A persistent ordinal ranges over the current rectangle, including
 /// every column of every active row, independent of resident workers.
-pub(super) fn project_persistent(body: &mut Vec<String>, layout: PersistentGrid) {
+pub(super) fn project_persistent(body: &mut impl EmitPtx, layout: PersistentGrid) {
     let group = layout.group_x.min(layout.tiles[0]);
     if group > 1 && group < layout.tiles[0] {
-        body.extend([
-            format!("mul.lo.u32 %r_k, %r_work_n, {group};"),
-            "div.u32 %r_off, %r_tmp, %r_k;".into(),
-            "rem.u32 %r_idx, %r_tmp, %r_k;".into(),
-            format!("mul.lo.u32 %r_off, %r_off, {group};"),
-            "sub.u32 %r_k, %r_work_m, %r_off;".into(),
-            format!("min.u32 %r_k, %r_k, {group};"),
-            "div.u32 %r_by, %r_idx, %r_k;".into(),
-            "rem.u32 %r_bx, %r_idx, %r_k;".into(),
-            "add.u32 %r_bx, %r_bx, %r_off;".into(),
+        body.emit_all([
+            PtxStmt::scalar(S::MulLoU32, "%r_k", [r("%r_work_n"), n(group as u64)]),
+            PtxStmt::scalar(S::DivU32, "%r_off", [r("%r_tmp"), r("%r_k")]),
+            PtxStmt::scalar(S::RemU32, "%r_idx", [r("%r_tmp"), r("%r_k")]),
+            PtxStmt::scalar(S::MulLoU32, "%r_off", [r("%r_off"), n(group as u64)]),
+            PtxStmt::scalar(S::SubU32, "%r_k", [r("%r_work_m"), r("%r_off")]),
+            PtxStmt::scalar(S::MinU32, "%r_k", [r("%r_k"), n(group as u64)]),
+            PtxStmt::scalar(S::DivU32, "%r_by", [r("%r_idx"), r("%r_k")]),
+            PtxStmt::scalar(S::RemU32, "%r_bx", [r("%r_idx"), r("%r_k")]),
+            PtxStmt::scalar(S::AddU32, "%r_bx", [r("%r_bx"), r("%r_off")]),
         ]);
     } else {
-        body.extend([
-            "div.u32 %r_by, %r_tmp, %r_work_m;".into(),
-            "rem.u32 %r_bx, %r_tmp, %r_work_m;".into(),
+        body.emit_all([
+            PtxStmt::scalar(S::DivU32, "%r_by", [r("%r_tmp"), r("%r_work_m")]),
+            PtxStmt::scalar(S::RemU32, "%r_bx", [r("%r_tmp"), r("%r_work_m")]),
         ]);
     }
 }
@@ -138,24 +146,22 @@ fn gate(
     launch: WorkLaunch, cluster: [u32; 3], projection: Projection,
     producer: bool,
 ) -> Result<Vec<PtxStmt>, ScheduleLowerError> {
-    let mut body = Vec::new();
+    let mut body = Vec::<PtxStmt>::new();
     load_extent(&mut body, launch.source)?;
-    let axis = match launch.axis {
-        GridAxis::X => "x", GridAxis::Y => "y", GridAxis::Z => "z",
-    };
+    let axis = Axis::ALL[launch.axis.index()];
     let width = cluster[launch.axis.index()];
     let units = launch.units_per_tile.get();
-    body.extend([
-        "setp.eq.u32 %p_work_idle, %r_work_size, 0;".into(),
-        "@%p_work_idle bra L_WORK_IDLE;".into(),
+    body.emit_all([
+        PtxStmt::scalar(S::SetpEqU32, "%p_work_idle", [r("%r_work_size"), n(0)]),
+        PtxStmt::guarded("%p_work_idle", false, PtxInst::Bra { target: "L_WORK_IDLE".into() }),
     ]);
     if units == 1 {
-        body.push("mov.u32 %r_work_limit, %r_work_size;".into());
+        body.emit(PtxStmt::scalar(S::MovU32, "%r_work_limit", [r("%r_work_size")]));
     } else {
-        body.extend([
-            "sub.u32 %r_work_tmp, %r_work_size, 1;".into(),
-            format!("div.u32 %r_work_tmp, %r_work_tmp, {units};"),
-            "add.u32 %r_work_limit, %r_work_tmp, 1;".into(),
+        body.emit_all([
+            PtxStmt::scalar(S::SubU32, "%r_work_tmp", [r("%r_work_size"), n(1)]),
+            PtxStmt::scalar(S::DivU32, "%r_work_tmp", [r("%r_work_tmp"), n(units as u64)]),
+            PtxStmt::scalar(S::AddU32, "%r_work_limit", [r("%r_work_tmp"), n(1)]),
         ]);
     }
     // A logical result tile belongs to a cooperating CTA group.
@@ -163,58 +169,57 @@ fn gate(
     // which cluster executes them. Express the active bound in CTAs
     // before deriving the worker rectangle or guarding peer stores.
     if let Projection::Grid(grid, _, group) = projection {
-        body.push(format!("min.u32 %r_work_limit, %r_work_limit, {};", grid[launch.axis.index()] / group));
+        body.emit(PtxStmt::scalar(S::MinU32, "%r_work_limit", [r("%r_work_limit"), n(u64::from(grid[launch.axis.index()] / group))]));
         if group > 1 {
-            body.push(format!("mul.lo.u32 %r_work_limit, %r_work_limit, {group};"));
+            body.emit(PtxStmt::scalar(S::MulLoU32, "%r_work_limit", [r("%r_work_limit"), n(group as u64)]));
         }
     }
     match projection {
         Projection::Ordered(order) => order.ordinal(&mut body, launch.axis),
         Projection::Persistent(layout, group) => {
-            let [m, n] = layout.tiles;
-            body.push(format!("mov.u32 %r_work_m, {m};"));
-            body.push(format!("mov.u32 %r_work_n, {n};"));
+            let [m, columns] = layout.tiles;
+            body.emit(PtxStmt::scalar(S::MovU32, "%r_work_m", [n(m as u64)]));
+            body.emit(PtxStmt::scalar(S::MovU32, "%r_work_n", [n(columns as u64)]));
             if launch.axis != GridAxis::Z {
                 let dim = if launch.axis == GridAxis::X { "%r_work_m" } else { "%r_work_n" };
-                let tiles_per_cluster = width / group;
-                if tiles_per_cluster > 1 {
+                if let Some(tiles_per_cluster) = published_tiles(launch, cluster, group) {
                     let capacity = layout.tiles[launch.axis.index()] * tiles_per_cluster;
-                    body.push(format!("min.u32 %r_work_limit, %r_work_limit, {capacity};"));
-                    body.push(format!("mul.lo.u32 %r_work_publish, %r_work_limit, {group};"));
-                    body.push("sub.u32 %r_work_tmp, %r_work_limit, 1;".into());
-                    body.push(format!("div.u32 %r_work_tmp, %r_work_tmp, {tiles_per_cluster};"));
-                    body.push("add.u32 %r_work_limit, %r_work_tmp, 1;".into());
+                    body.emit(PtxStmt::scalar(S::MinU32, "%r_work_limit", [r("%r_work_limit"), n(capacity as u64)]));
+                    body.emit(PtxStmt::scalar(S::MulLoU32, "%r_work_publish", [r("%r_work_limit"), n(group as u64)]));
+                    body.emit(PtxStmt::scalar(S::SubU32, "%r_work_tmp", [r("%r_work_limit"), n(1)]));
+                    body.emit(PtxStmt::scalar(S::DivU32, "%r_work_tmp", [r("%r_work_tmp"), n(tiles_per_cluster as u64)]));
+                    body.emit(PtxStmt::scalar(S::AddU32, "%r_work_limit", [r("%r_work_tmp"), n(1)]));
                 }
-                body.push(format!("min.u32 {dim}, {dim}, %r_work_limit;"));
+                body.emit(PtxStmt::scalar(S::MinU32, dim, [r(dim), r("%r_work_limit")]));
             }
-            body.push("mul.lo.u32 %r_work_limit, %r_work_m, %r_work_n;".into());
-            body.push("mov.u32 %r_work_worker, %ctaid.x;".into());
+            body.emit(PtxStmt::scalar(S::MulLoU32, "%r_work_limit", [r("%r_work_m"), r("%r_work_n")]));
+            body.emit(PtxStmt::scalar(S::MovU32, "%r_work_worker", [Operand::Special(SpecialReg::Ctaid(Axis::X))]));
             if cluster[0] > 1 {
-                body.push(format!("div.u32 %r_work_worker, %r_work_worker, {};", cluster[0]));
+                body.emit(PtxStmt::scalar(S::DivU32, "%r_work_worker", [r("%r_work_worker"), n((cluster[0]) as u64)]));
             }
         }
         Projection::Grid(grid, remap, _) if remap != GridRemap::Identity && launch.axis != GridAxis::Z => {
             project_grid(&mut body, grid, remap, cluster, launch.axis);
         }
         _ => {
-            body.push(format!("mov.u32 %r_work_worker, %ctaid.{axis};"));
+            body.emit(PtxStmt::scalar(S::MovU32, "%r_work_worker", [Operand::Special(SpecialReg::Ctaid(axis))]));
             if width > 1 {
-                body.push("setp.lt.u32 %p_work_store, %r_work_worker, %r_work_limit;".into());
-                body.push(format!("div.u32 %r_work_worker, %r_work_worker, {width};"));
-                body.push(format!("mul.lo.u32 %r_work_worker, %r_work_worker, {width};"));
+                body.emit(PtxStmt::scalar(S::SetpLtU32, "%p_work_store", [r("%r_work_worker"), r("%r_work_limit")]));
+                body.emit(PtxStmt::scalar(S::DivU32, "%r_work_worker", [r("%r_work_worker"), n(width as u64)]));
+                body.emit(PtxStmt::scalar(S::MulLoU32, "%r_work_worker", [r("%r_work_worker"), n(width as u64)]));
             }
         }
     }
-    body.extend([
-        "setp.lt.u32 %p_work_idle, %r_work_worker, %r_work_limit;".into(),
-        "@%p_work_idle bra L_WORK_ACTIVE;".into(),
-        "L_WORK_IDLE:".into(),
+    body.emit_all([
+        PtxStmt::scalar(S::SetpLtU32, "%p_work_idle", [r("%r_work_worker"), r("%r_work_limit")]),
+        PtxStmt::guarded("%p_work_idle", false, PtxInst::Bra { target: "L_WORK_ACTIVE".into() }),
+        PtxStmt::Label("L_WORK_IDLE".into()),
     ]);
     if producer {
-        body.push("griddepcontrol.launch_dependents;".into());
+        body.emit(PtxStmt::instruction(PtxInst::LaunchDependents));
     }
-    body.extend(["ret;".into(), "L_WORK_ACTIVE:".into()]);
-    parse_ptx_body(&body).map_err(ScheduleLowerError::Emit)
+    body.emit_all([PtxStmt::instruction(PtxInst::Ret), PtxStmt::Label("L_WORK_ACTIVE".into())]);
+    Ok(body)
 }
 
 /// Bind a new trailing argument without shifting tensor map indices,
@@ -280,15 +285,13 @@ pub(super) fn bind(
             // Stores alone are conditional. Every peer still executes
             // the same producer, collective and release instructions.
             let pred = if let Some(old) = guard {
-                let mut ops = Vec::new();
                 let old_pred = if old.negated {
-                    ops.push(format!("not.pred %p_work_write, {};", old.pred));
+                    stmts.push(PtxStmt::scalar(S::NotPred, "%p_work_write", [Operand::Reg(old.pred.clone())]));
                     "%p_work_write"
                 } else {
                     old.pred.as_str()
                 };
-                ops.push(format!("and.pred %p_work_write, %p_work_store, {old_pred};"));
-                stmts.extend(parse_ptx_body(&ops).map_err(ScheduleLowerError::Emit)?);
+                stmts.push(PtxStmt::scalar(S::AndPred, "%p_work_write", [r("%p_work_store"), r(old_pred)]));
                 "%p_work_write"
             } else {
                 "%p_work_store"
@@ -301,9 +304,10 @@ pub(super) fn bind(
             && let PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, ty: PtxType::U32, dst, addr }, .. } = stmt
             && matches!(&addr.base, Operand::Symbol(symbol) if symbol == name)
         {
-            stmts.extend(parse_ptx_body(&[format!(
-                "min.u32 {}, {}, %r_work_size;", dst[0], dst[0]
-            )]).map_err(ScheduleLowerError::Emit)?);
+            let [reg] = dst.as_slice() else {
+                return Err(ScheduleLowerError::Emit("row extent must be loaded as one scalar".into()));
+            };
+            stmts.push(PtxStmt::scalar(S::MinU32, reg.as_str(), [Operand::Reg(reg.clone()), r("%r_work_size")]));
         }
     }
     entry.extend(stmts);

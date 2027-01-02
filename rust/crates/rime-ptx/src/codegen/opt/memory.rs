@@ -71,11 +71,16 @@ fn full_barrier(s: &Op) -> bool {
     s.guard.is_none() && matches!(s.inst, Inst::BarSync { id: 0, threads: None, aligned: true })
 }
 
+/// Exactly the decision proved against the cut trace in Rime.Ptx.Opt.
+pub(crate) const fn retain_cut(busy: bool, last: bool, enters_loop: bool) -> bool {
+    busy || (last && enters_loop)
+}
+
 /// Retain the first cut following each communicating region. At an interior
 /// block boundary the incoming and outgoing regions are both treated as
 /// communicating. This also covers divergent exits and loop-carried edges.
 pub(super) fn idle_barriers(code: &mut Function) {
-    if code.has_rings || code.blocks.iter().flat_map(|b| &b.ops).any(|s| {
+    if code.blocks.iter().flat_map(|b| &b.ops).any(|s| {
         matches!(s.inst, Inst::BarSync { id: 0, .. }) && !full_barrier(s)
     }) {
         return;
@@ -86,13 +91,14 @@ pub(super) fn idle_barriers(code: &mut Function) {
     let headers: Vec<_> = code.blocks.iter().enumerate()
         .map(|(i, b)| b.pred.iter().any(|&p| p >= i)).collect();
     for (i, block) in code.blocks.iter_mut().enumerate() {
+        if block.locked { continue; }
         let mut cuts = block.ops.iter().filter(|s| full_barrier(s)).count();
         let enters_loop = block.succ.iter().any(|&next| next > i && headers[next]);
         let mut busy = i != 0 || !block.pred.is_empty();
         block.ops.retain(|s| {
             if full_barrier(s) {
                 cuts -= 1;
-                std::mem::take(&mut busy) || (cuts == 0 && enters_loop)
+                retain_cut(std::mem::take(&mut busy), cuts == 0, enters_loop)
             } else {
                 busy |= !s.pure() && !matches!(s.inst, Inst::Load { space: Space::Param, .. });
                 true

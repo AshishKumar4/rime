@@ -5,8 +5,7 @@ import Rime.Schedule.Pipeline
 # All-NVIDIA ISA legality (`rime_ptx::codegen::legalize`)
 
 Unbounded Lean 4 proofs over the Aeneas-extracted certifying legalizer:
-- `isa_family_for`: never panics; rejects non-arch-accelerated SM90+/SM100+/SM103+/SM120+ targets
-  (never silently promotes `sm_90` to `sm_90a`) and rejects SM75 / TPU targets as `NotCudaTarget`.
+- `isa_family_for` preserves generic PTX targets and selects accelerated products only for explicit code targets.
 - `dtype_supported_on`: never panics; exact hardware tensor-core dtype legality matrix.
 - `legalize_nvidia_request_with_facts`: never panics; every accepted `LegalizedIsaPlan` certifies
   the facts' family, one the arch-accelerated target runs (`RunsOn`), positive stages, warp-aligned thread count within budget,
@@ -18,39 +17,55 @@ open Aeneas Aeneas.Std Result rime_ptx
 
 namespace Rime.Ptx
 
-/-- `isa_family_for` never panics; generic `sm_90`/`sm_100`/`sm_103`/`sm_110`/`sm_120`/`sm_121`
-never silently promote to arch-accelerated targets, and non-CUDA targets are rejected. -/
+/-- Split by the instruction issued and, for warp products, by the
+transport used to deliver their operands. -/
+@[cases_eliminator]
+def productCases {motive : codegen.legalize.ProductPath → Sort u}
+    (path : codegen.legalize.ProductPath)
+    (warp : motive ((.MmaSync false))) (group : motive .Wgmma)
+    (tensor : motive .Tcgen05) (bulk : motive ((.MmaSync true))) : motive path :=
+  match path with
+  | (.MmaSync false) => warp
+  | .Wgmma => group
+  | .Tcgen05 => tensor
+  | (.MmaSync true) => bulk
+
+/-- Generic PTX keeps its warp instruction set on every compatible device.
+The accelerated paths require their own explicit code targets. -/
 @[step]
 theorem isa_family_for_spec (sm : rime_ptx.rime_facts.TargetSm) :
     codegen.legalize.isa_family_for sm ⦃ r =>
       match sm with
-      | .Sm80 | .Sm86 | .Sm87 | .Sm89 => r = .Ok .AmpereAdaMmaSync
-      | .Sm90a => r = .Ok .HopperWgmmaTma
-      | .Sm100a | .Sm103a => r = .Ok .BlackwellTcgen05Tmem
-      | .Sm120a | .Sm121a => r = .Ok .BlackwellConsumerMmaTma
-      | .Sm90 | .Sm100 | .Sm103 | .Sm110 | .Sm110a | .Sm120 | .Sm121 =>
-        r = .Err .RequiresArchAcceleratedTarget
+      | .Sm80 | .Sm86 | .Sm87 | .Sm89 => r = .Ok ((.MmaSync false))
+      | .Sm90a => r = .Ok .Wgmma
+      | .Sm100a | .Sm103a | .Sm110a => r = .Ok .Tcgen05
+      | .Sm90 | .Sm100 | .Sm103 | .Sm110 | .Sm120 | .Sm121 | .Sm120a | .Sm121a => r = .Ok ((.MmaSync true))
       | .Sm75 | .TpuV2 | .TpuV3 | .TpuV4 | .TpuV5e | .TpuV5p | .TpuV6e | .Tpu7x =>
         r = .Err .NotCudaTarget ⦄ := by
-  cases sm <;> simp [codegen.legalize.isa_family_for]
+  cases sm <;> simp [codegen.legalize.isa_family_for, rime_facts.TargetSm.supports_mma_sync,
+    rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
+    rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.compute_capability, WP.spec_ok]
 
-/-- `dtype_supported_on` never panics and enforces exact NVIDIA hardware tensor-core support
-(FP4 only on Blackwell `sm_100a`/`sm_103a`/`sm_120a`/`sm_121a`; FP8 only on Ada `sm_89`+;
-16-bit/TF32 only on valid CUDA SM80+ targets with explicit `'a'` where required). -/
 @[step]
 theorem dtype_supported_on_spec (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
     codegen.legalize.dtype_supported_on sm dt ⦃ b =>
       (b = true → ∃ fam, codegen.legalize.isa_family_for sm = ok (.Ok fam)) ∧
       ((dt = .NvFp4 ∨ dt = .MxFp4) →
-        (b = true ↔ sm = .Sm100a ∨ sm = .Sm103a ∨ sm = .Sm120a ∨ sm = .Sm121a)) ∧
+        (b = true ↔ sm = .Sm100a ∨ sm = .Sm103a ∨ sm = .Sm110a ∨ sm = .Sm120a ∨ sm = .Sm121a)) ∧
       ((dt = .F8E4M3 ∨ dt = .F8E5M2) →
-        (b = true ↔ sm = .Sm89 ∨ sm = .Sm90a ∨ sm = .Sm100a ∨ sm = .Sm103a ∨ sm = .Sm120a ∨ sm = .Sm121a)) ⦄ := by
-  cases dt <;> cases sm <;> simp [codegen.legalize.dtype_supported_on, codegen.legalize.isa_family_for]
+        (b = true ↔ sm = .Sm89 ∨ sm = .Sm90 ∨ sm = .Sm90a ∨ sm = .Sm100 ∨ sm = .Sm100a ∨
+          sm = .Sm103 ∨ sm = .Sm103a ∨ sm = .Sm110 ∨ sm = .Sm110a ∨ sm = .Sm120 ∨ sm = .Sm120a ∨
+          sm = .Sm121 ∨ sm = .Sm121a)) ⦄ := by
+  cases dt <;> cases sm <;> simp [codegen.legalize.dtype_supported_on, codegen.legalize.isa_family_for,
+    rime_facts.TargetSm.supports_mma_sync, rime_facts.TargetSm.supports_fp8,
+    rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
+    rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
+    rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.compute_capability, WP.spec_ok]
 
 @[step]
 private theorem threads_invalid_spec
     (req : codegen.legalize.IsaRequest)
-    (fam : codegen.legalize.NvidiaIsaFamily)
+    (fam : codegen.legalize.ProductPath)
     (max_threads : U32) :
     codegen.legalize.threads_invalid req fam max_threads ⦃ b =>
       b = false →
@@ -79,7 +94,7 @@ private theorem threads_invalid_spec
 @[step]
 private theorem tmem_required_missing_spec
     (req : codegen.legalize.IsaRequest)
-    (fam : codegen.legalize.NvidiaIsaFamily) :
+    (fam : codegen.legalize.ProductPath) :
     codegen.legalize.tmem_required_missing req fam ⦃ _ => True ⦄ := by
   unfold codegen.legalize.tmem_required_missing
   cases req.uses_mma
@@ -115,10 +130,10 @@ private theorem tmem_alignment_invalid_spec (cols : U32) :
 
 @[step]
 private theorem supports_tma_for_spec
-    (fam : codegen.legalize.NvidiaIsaFamily)
+    (fam : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.legalize.supports_tma_for fam facts ⦃ b =>
-      b = true ↔ facts.supports_tma = true ∧ fam ≠ .AmpereAdaMmaSync ⦄ := by
+      b = true ↔ facts.supports_tma = true ∧ fam ≠ (.MmaSync false) ⦄ := by
   unfold codegen.legalize.supports_tma_for
   cases facts.supports_tma <;> cases fam <;> simp [WP.spec_ok]
 
@@ -145,15 +160,15 @@ theorem blackwell_wide_n_tile_valid_spec
 @[step]
 private theorem mma_tiles_invalid_spec
     (req : codegen.legalize.IsaRequest)
-    (fam : codegen.legalize.NvidiaIsaFamily)
+    (fam : codegen.legalize.ProductPath)
     (am an ak : U32) :
     codegen.legalize.mma_tiles_invalid req fam am an ak ⦃ b =>
       b = false →
         req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0 ∧
-        (fam = .BlackwellTcgen05Tmem →
+        (fam = .Tcgen05 →
           req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧
           req.tile_n.val ≤ (if req.uses_cta_group_2 && req.tile_m == 256#u32 then 512 else 256)) ∧
-        (fam = .HopperWgmmaTma → req.tile_n.val ≤ 256) ⦄ := by
+        (fam = .Wgmma → req.tile_n.val ≤ 256) ⦄ := by
   unfold codegen.legalize.mma_tiles_invalid
   split
   · simp [WP.spec_ok]
@@ -239,7 +254,7 @@ stages, warp-aligned thread count in hardware budget, dtype support, SMEM fit, a
 @[step]
 theorem legalize_threads_and_mem_spec
     (req : codegen.legalize.IsaRequest)
-    (fam : codegen.legalize.NvidiaIsaFamily)
+    (fam : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.legalize.legalize_threads_and_mem req fam facts ⦃ r =>
       match r with
@@ -252,19 +267,19 @@ theorem legalize_threads_and_mem_spec
         (req.uses_mma = true → codegen.legalize.dtype_supported_on req.target_sm req.mma_dtype = ok true) ∧
         max_smem = facts.max_smem_bytes ∧
         req.smem_bytes.val ≤ max_smem.val ∧
-        max_tmem = (match fam with | .BlackwellTcgen05Tmem => facts.max_tmem_columns | _ => 0#u32) ∧
+        max_tmem = (match fam with | .Tcgen05 => facts.max_tmem_columns | _ => 0#u32) ∧
         req.tmem_columns.val ≤ max_tmem.val ∧
         (req.tmem_columns.val > 0 →
-          fam = .BlackwellTcgen05Tmem ∧ 32 ≤ req.tmem_columns.val ∧
+          fam = .Tcgen05 ∧ 32 ≤ req.tmem_columns.val ∧
           (req.tmem_columns.val &&& (req.tmem_columns.val - 1)) = 0) ⦄ := by
   unfold codegen.legalize.legalize_threads_and_mem
   have hmax_tmem_spec :
       (match fam with
-        | .AmpereAdaMmaSync => ok 0#u32
-        | .HopperWgmmaTma => ok 0#u32
-        | .BlackwellTcgen05Tmem => ok facts.max_tmem_columns
-        | .BlackwellConsumerMmaTma => ok 0#u32) ⦃ max_tmem =>
-        max_tmem = (match fam with | .BlackwellTcgen05Tmem => facts.max_tmem_columns | _ => 0#u32) ⦄ := by
+        | (.MmaSync false) => ok 0#u32
+        | .Wgmma => ok 0#u32
+        | .Tcgen05 => ok facts.max_tmem_columns
+        | (.MmaSync true) => ok 0#u32) ⦃ max_tmem =>
+        max_tmem = (match fam with | .Tcgen05 => facts.max_tmem_columns | _ => 0#u32) ⦄ := by
     cases fam <;> simp [WP.spec_ok]
   apply WP.spec_bind hmax_tmem_spec
   intro max_tmem hmt_eq
@@ -310,13 +325,13 @@ theorem legalize_threads_and_mem_spec
               mt = max_tmem ∧
               req.tmem_columns.val ≤ mt.val ∧
               (req.tmem_columns.val > 0 →
-                fam = .BlackwellTcgen05Tmem ∧ 32 ≤ req.tmem_columns.val ∧
+                fam = .Tcgen05 ∧ 32 ≤ req.tmem_columns.val ∧
                 (req.tmem_columns.val &&& (req.tmem_columns.val - 1)) = 0) ⦄ := by
         intro P hP
         split
         · simp only [WP.spec_ok]
         · rename_i hsmem
-          have hfin : (req.tmem_columns.val > 0 → fam = .BlackwellTcgen05Tmem) →
+          have hfin : (req.tmem_columns.val > 0 → fam = .Tcgen05) →
               (do
                 let b2 ← codegen.legalize.tmem_required_missing req fam
                 if b2 = true then ok (core.result.Result.Err (codegen.legalize.IsaLegalityError.TmemAlignmentInvalid 0#u32))
@@ -337,7 +352,7 @@ theorem legalize_threads_and_mem_spec
                   mt = max_tmem ∧
                   req.tmem_columns.val ≤ mt.val ∧
                   (req.tmem_columns.val > 0 →
-                    fam = .BlackwellTcgen05Tmem ∧ 32 ≤ req.tmem_columns.val ∧
+                    fam = .Tcgen05 ∧ 32 ≤ req.tmem_columns.val ∧
                     (req.tmem_columns.val &&& (req.tmem_columns.val - 1)) = 0) ⦄ := by
             intro hfam_tmem
             step as ⟨bm⟩
@@ -394,47 +409,47 @@ PDL, CLC, cluster limits, and 2-CTA Blackwell requirements. -/
 @[step]
 theorem legalize_features_and_cluster_spec
     (req : codegen.legalize.IsaRequest)
-    (fam : codegen.legalize.NvidiaIsaFamily)
+    (fam : codegen.legalize.ProductPath)
     (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.legalize.legalize_features_and_cluster req fam facts ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok () =>
-        (req.uses_tma = true → facts.supports_tma = true ∧ fam ≠ .AmpereAdaMmaSync) ∧
-        (req.uses_pdl = true → facts.supports_pdl = true ∧ fam ≠ .AmpereAdaMmaSync) ∧
-        (req.uses_clc = true → facts.supports_clc = true ∧ fam = .BlackwellTcgen05Tmem) ∧
+        (req.uses_tma = true → facts.supports_tma = true ∧ fam ≠ (.MmaSync false)) ∧
+        (req.uses_pdl = true → facts.supports_pdl = true ∧ fam ≠ (.MmaSync false)) ∧
+        (req.uses_clc = true → facts.supports_clc = true ∧ fam = .Tcgen05) ∧
         req.cluster_ctas.val > 0 ∧
         (req.uses_cta_group_2 = true →
-          fam = .BlackwellTcgen05Tmem ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
+          fam = .Tcgen05 ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
   unfold codegen.legalize.legalize_features_and_cluster
   step as ⟨stma, hstma⟩
   have hpdl_spec : (if facts.supports_pdl = true then do
       let b ← match fam with
-        | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-        | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok true
+        | (.MmaSync false) => ok false | .Wgmma => ok true
+        | .Tcgen05 => ok true | (.MmaSync true) => ok true
       ok (fam, b)
     else ok (fam, false)) ⦃ p =>
-      p.1 = fam ∧ (p.2 = true ↔ facts.supports_pdl = true ∧ fam ≠ .AmpereAdaMmaSync) ⦄ := by
+      p.1 = fam ∧ (p.2 = true ↔ facts.supports_pdl = true ∧ fam ≠ (.MmaSync false)) ⦄ := by
     cases facts.supports_pdl <;> cases fam <;> simp [WP.spec_ok]
   apply WP.spec_bind hpdl_spec
   rintro ⟨fam1, spdl⟩ ⟨hfam1, hspdl⟩
   subst hfam1
   have hclc_spec : (if facts.supports_clc = true then do
       let b ← match fam1 with
-        | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-        | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
+        | (.MmaSync false) => ok false | .Wgmma => ok false
+        | .Tcgen05 => ok true | (.MmaSync true) => ok false
       ok (fam1, b)
     else ok (fam1, false)) ⦃ p =>
-      p.1 = fam1 ∧ (p.2 = true ↔ facts.supports_clc = true ∧ fam1 = .BlackwellTcgen05Tmem) ⦄ := by
+      p.1 = fam1 ∧ (p.2 = true ↔ facts.supports_clc = true ∧ fam1 = .Tcgen05) ⦄ := by
     cases facts.supports_clc <;> cases fam1 <;> simp [WP.spec_ok]
   apply WP.spec_bind hclc_spec
   rintro ⟨fam2, sclc⟩ ⟨hfam2, hsclc⟩
   subst hfam2
   have hcl_spec : (match fam2 with
-      | .AmpereAdaMmaSync => ok (1#u32, 1#u32)
-      | .HopperWgmmaTma => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
-      | .BlackwellTcgen05Tmem => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
-      | .BlackwellConsumerMmaTma => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)) ⦃ _ => True ⦄ := by
+      | (.MmaSync false) => ok (1#u32, 1#u32)
+      | .Wgmma => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
+      | .Tcgen05 => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
+      | (.MmaSync true) => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)) ⦃ _ => True ⦄ := by
     cases fam2 <;> simp [WP.spec_ok]
   apply WP.spec_bind hcl_spec
   rintro ⟨pc, hw⟩ _
@@ -442,10 +457,10 @@ theorem legalize_features_and_cluster_spec
   let cta2_body : Result (core.result.Result Unit codegen.legalize.IsaLegalityError) :=
     if req.uses_cta_group_2 = true then do
       let b ← match fam2 with
-        | .AmpereAdaMmaSync => ok false
-        | .HopperWgmmaTma => ok false
-        | .BlackwellTcgen05Tmem => ok true
-        | .BlackwellConsumerMmaTma => ok false
+        | (.MmaSync false) => ok false
+        | .Wgmma => ok false
+        | .Tcgen05 => ok true
+        | (.MmaSync true) => ok false
       if b = true then
         if req.uses_cta_group_2 = true then
           if req.cluster_ctas < 2#u32 then ok (core.result.Result.Err codegen.legalize.IsaLegalityError.CtaGroup2RequiresEvenCluster)
@@ -478,7 +493,7 @@ theorem legalize_features_and_cluster_spec
         | .Ok () =>
           req.cluster_ctas.val > 0 ∧
           (req.uses_cta_group_2 = true →
-            fam2 = .BlackwellTcgen05Tmem ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
+            fam2 = .Tcgen05 ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
     dsimp only [cluster_body]
     by_cases hcz : req.cluster_ctas = 0#u32
     · simp only [hcz, ↓reduceIte, WP.spec_ok]
@@ -490,14 +505,14 @@ theorem legalize_features_and_cluster_spec
         | .Ok () =>
           req.cluster_ctas.val > 0 ∧
           (req.uses_cta_group_2 = true →
-            fam2 = .BlackwellTcgen05Tmem ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
+            fam2 = .Tcgen05 ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
       dsimp only [cta2_body]
       split
       · rename_i h2
         have hfam_b : (match fam2 with
-            | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-            | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false) ⦃ b =>
-              b = true → fam2 = .BlackwellTcgen05Tmem ⦄ := by
+            | (.MmaSync false) => ok false | .Wgmma => ok false
+            | .Tcgen05 => ok true | (.MmaSync true) => ok false) ⦃ b =>
+              b = true → fam2 = .Tcgen05 ⦄ := by
           cases fam2 <;> simp [WP.spec_ok]
         apply WP.spec_bind hfam_b
         intro b hb
@@ -530,10 +545,10 @@ theorem legalize_features_and_cluster_spec
         match r with
         | .Err _ => True
         | .Ok () =>
-          (req.uses_clc = true → facts.supports_clc = true ∧ fam2 = .BlackwellTcgen05Tmem) ∧
+          (req.uses_clc = true → facts.supports_clc = true ∧ fam2 = .Tcgen05) ∧
           req.cluster_ctas.val > 0 ∧
           (req.uses_cta_group_2 = true →
-            fam2 = .BlackwellTcgen05Tmem ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
+            fam2 = .Tcgen05 ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
     split
     · cases hsc : sclc
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -563,11 +578,11 @@ theorem legalize_features_and_cluster_spec
         match r with
         | .Err _ => True
         | .Ok () =>
-          (req.uses_pdl = true → facts.supports_pdl = true ∧ fam2 ≠ .AmpereAdaMmaSync) ∧
-          (req.uses_clc = true → facts.supports_clc = true ∧ fam2 = .BlackwellTcgen05Tmem) ∧
+          (req.uses_pdl = true → facts.supports_pdl = true ∧ fam2 ≠ (.MmaSync false)) ∧
+          (req.uses_clc = true → facts.supports_clc = true ∧ fam2 = .Tcgen05) ∧
           req.cluster_ctas.val > 0 ∧
           (req.uses_cta_group_2 = true →
-            fam2 = .BlackwellTcgen05Tmem ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
+            fam2 = .Tcgen05 ∧ 2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ⦄ := by
     split
     · cases hsp : spdl
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -603,17 +618,17 @@ nonzero hardware-aligned `(tile_m, tile_n, tile_k)` within Hopper/Blackwell hard
 @[step]
 theorem legalize_mma_tiles_spec
     (req : codegen.legalize.IsaRequest)
-    (fam : codegen.legalize.NvidiaIsaFamily) :
+    (fam : codegen.legalize.ProductPath) :
     codegen.legalize.legalize_mma_tiles req fam ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok () =>
         req.uses_mma = true →
           req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0 ∧
-          (fam = .BlackwellTcgen05Tmem →
+          (fam = .Tcgen05 →
             req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧
             req.tile_n.val ≤ (if req.uses_cta_group_2 && req.tile_m == 256#u32 then 512 else 256)) ∧
-          (fam = .HopperWgmmaTma → req.tile_n.val ≤ 256) ⦄ := by
+          (fam = .Wgmma → req.tile_n.val ≤ 256) ⦄ := by
   unfold codegen.legalize.legalize_mma_tiles
   cases hmma : req.uses_mma
   · simp [WP.spec_ok]
@@ -628,10 +643,10 @@ theorem legalize_mma_tiles_spec
           | core.result.Result.Err _ => True
           | core.result.Result.Ok () =>
             req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0 ∧
-            (fam = .BlackwellTcgen05Tmem →
+            (fam = .Tcgen05 →
               req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧
               req.tile_n.val ≤ (if req.uses_cta_group_2 && req.tile_m == 256#u32 then 512 else 256)) ∧
-            (fam = .HopperWgmmaTma → req.tile_n.val ≤ 256) ⦄ := by
+            (fam = .Wgmma → req.tile_n.val ≤ 256) ⦄ := by
       intro am an ak
       step as ⟨b, hb⟩
       cases b
@@ -639,9 +654,9 @@ theorem legalize_mma_tiles_spec
         exact hb rfl
       · simp [WP.spec_ok]
     have h_align_pair : (match fam with
-        | .AmpereAdaMmaSync => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)
-        | .HopperWgmmaTma => do let i ← codegen.ir.MmaDType.wgmma_k req.mma_dtype; ok (64#u32, 8#u32, i)
-        | .BlackwellTcgen05Tmem => do
+        | (.MmaSync false) => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)
+        | .Wgmma => do let i ← codegen.ir.MmaDType.wgmma_k req.mma_dtype; ok (64#u32, 8#u32, i)
+        | .Tcgen05 => do
             let k_unit ← codegen.ir.MmaDType.tcgen05_k req.mma_dtype
             if req.uses_cta_group_2 = true then do
               let b ← codegen.ir.MmaDType.is_block_scaled_fp4 req.mma_dtype
@@ -655,7 +670,7 @@ theorem legalize_mma_tiles_spec
               let b ← codegen.ir.MmaDType.is_block_scaled_fp4 req.mma_dtype
               let i ← if b = true then ok 128#u32 else ok 64#u32
               ok (i, 8#u32, k_unit)
-        | .BlackwellConsumerMmaTma => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)) ⦃ _ => True ⦄ := by
+        | (.MmaSync true) => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)) ⦃ _ => True ⦄ := by
       cases fam <;> cases req.mma_dtype <;> cases req.uses_cta_group_2 <;>
         simp [codegen.ir.MmaDType.mma_sync_k, codegen.ir.MmaDType.wgmma_k,
           codegen.ir.MmaDType.tcgen05_k, codegen.ir.MmaDType.is_block_scaled_fp4, WP.spec_ok]
@@ -673,12 +688,12 @@ private theorem min_ptx_isa_spec (sm : rime_ptx.rime_facts.TargetSm) :
 
 /-- The families whose products a target of the `native` family runs (`family_runs_on`): its own, `mma.sync` with
 `cp.async` everywhere, and with TMA from Hopper on. -/
-def RunsOn (family native : codegen.legalize.NvidiaIsaFamily) : Prop :=
-  family = native ∨ family = .AmpereAdaMmaSync ∨ (family = .BlackwellConsumerMmaTma ∧ native ≠ .AmpereAdaMmaSync)
+def RunsOn (family native : codegen.legalize.ProductPath) : Prop :=
+  family = native ∨ family = (.MmaSync false) ∨ (family = (.MmaSync true) ∧ native ≠ (.MmaSync false))
 
 /-- `family_on` never panics and keeps its family where the target runs it. -/
 @[step]
-private theorem family_on_spec (family native : codegen.legalize.NvidiaIsaFamily) :
+private theorem family_on_spec (family native : codegen.legalize.ProductPath) :
     codegen.legalize.family_on family native ⦃ r =>
       match r with
       | .Err _ => True
@@ -704,11 +719,11 @@ theorem legalize_nvidia_request_with_facts_sound
         req.threads_per_block.val % 32 = 0 ∧
         req.smem_bytes.val ≤ plan.max_smem_bytes.val ∧
         req.tmem_columns.val ≤ plan.max_tmem_columns.val ∧
-        (req.uses_tma = true → facts.supports_tma = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
-        (req.uses_pdl = true → facts.supports_pdl = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
-        (req.uses_clc = true → facts.supports_clc = true ∧ plan.family = .BlackwellTcgen05Tmem) ∧
+        (req.uses_tma = true → facts.supports_tma = true ∧ plan.family ≠ (.MmaSync false)) ∧
+        (req.uses_pdl = true → facts.supports_pdl = true ∧ plan.family ≠ (.MmaSync false)) ∧
+        (req.uses_clc = true → facts.supports_clc = true ∧ plan.family = .Tcgen05) ∧
         (req.uses_cta_group_2 = true →
-          plan.cta_group_size = 2#u32 ∧ plan.family = .BlackwellTcgen05Tmem ∧
+          plan.cta_group_size = 2#u32 ∧ plan.family = .Tcgen05 ∧
           2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ∧
         (req.uses_mma = true →
           codegen.legalize.dtype_supported_on req.target_sm req.mma_dtype = ok true ∧
@@ -722,7 +737,9 @@ theorem legalize_nvidia_request_with_facts_sound
   | Ok native =>
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     have hnative : codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) := by
-      cases hsm : req.target_sm <;> simp only [hsm, codegen.legalize.isa_family_for] at hr ⊢ <;>
+      cases hsm : req.target_sm <;> simp [hsm, codegen.legalize.isa_family_for, rime_facts.TargetSm.supports_mma_sync,
+        rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
+        rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.compute_capability] at hr ⊢ <;>
         first | (cases hr; rfl) | cases hr
     step as ⟨rf, hrf⟩
     cases rf with
@@ -767,10 +784,10 @@ theorem legalize_nvidia_request_with_facts_sound
                     else ok (a, b)
                   let warp_group_threads ←
                     match fam with
-                    | .AmpereAdaMmaSync => ok 32#u32
-                    | .HopperWgmmaTma => ok 128#u32
-                    | .BlackwellTcgen05Tmem => ok 32#u32
-                    | .BlackwellConsumerMmaTma => ok 32#u32
+                    | (.MmaSync false) => ok 32#u32
+                    | .Wgmma => ok 128#u32
+                    | .Tcgen05 => ok 32#u32
+                    | (.MmaSync true) => ok 32#u32
                   if req.uses_cta_group_2 = true then
                     ok (core.result.Result.Ok (E := codegen.legalize.IsaLegalityError)
                       (codegen.legalize.LegalizedIsaPlan.mk fam (i4, i5) max_smem max_tmem
@@ -790,11 +807,11 @@ theorem legalize_nvidia_request_with_facts_sound
                   req.threads_per_block.val % 32 = 0 ∧
                   req.smem_bytes.val ≤ plan.max_smem_bytes.val ∧
                   req.tmem_columns.val ≤ plan.max_tmem_columns.val ∧
-                  (req.uses_tma = true → facts.supports_tma = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
-                  (req.uses_pdl = true → facts.supports_pdl = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
-                  (req.uses_clc = true → facts.supports_clc = true ∧ plan.family = .BlackwellTcgen05Tmem) ∧
+                  (req.uses_tma = true → facts.supports_tma = true ∧ plan.family ≠ (.MmaSync false)) ∧
+                  (req.uses_pdl = true → facts.supports_pdl = true ∧ plan.family ≠ (.MmaSync false)) ∧
+                  (req.uses_clc = true → facts.supports_clc = true ∧ plan.family = .Tcgen05) ∧
                   (req.uses_cta_group_2 = true →
-                    plan.cta_group_size = 2#u32 ∧ plan.family = .BlackwellTcgen05Tmem ∧
+                    plan.cta_group_size = 2#u32 ∧ plan.family = .Tcgen05 ∧
                     2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ∧
                   (req.uses_mma = true →
                     codegen.legalize.dtype_supported_on req.target_sm req.mma_dtype = ok true ∧
@@ -808,10 +825,10 @@ theorem legalize_nvidia_request_with_facts_sound
               apply WP.spec_bind hptx
               rintro ⟨i4, i5⟩ _
               have hwg : (match fam with
-                  | .AmpereAdaMmaSync => ok 32#u32
-                  | .HopperWgmmaTma => ok 128#u32
-                  | .BlackwellTcgen05Tmem => ok 32#u32
-                  | .BlackwellConsumerMmaTma => ok 32#u32) ⦃ _ => True ⦄ := by
+                  | (.MmaSync false) => ok 32#u32
+                  | .Wgmma => ok 128#u32
+                  | .Tcgen05 => ok 32#u32
+                  | (.MmaSync true) => ok 32#u32) ⦃ _ => True ⦄ := by
                 cases fam <;> simp [WP.spec_ok]
               apply WP.spec_bind hwg
               intro wg _
@@ -827,21 +844,11 @@ theorem legalize_nvidia_request_with_facts_sound
                 exact ⟨hfam.1, hfam.2, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
                   hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun h => absurd h hcta,
                   fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
-            have hfeat :
-                (match req.target_sm with
-                 | .Sm75 => ok (7#u32, 8#u32) | .Sm80 => ok (7#u32, 8#u32)
-                 | .Sm86 => ok (7#u32, 8#u32) | .Sm87 => ok (7#u32, 8#u32)
-                 | .Sm89 => ok (8#u32, 1#u32) | .Sm90 => ok (7#u32, 8#u32)
-                 | .Sm90a => ok (8#u32, 6#u32) | .Sm100 => ok (7#u32, 8#u32)
-                 | .Sm100a => ok (8#u32, 7#u32) | .Sm103 => ok (7#u32, 8#u32)
-                 | .Sm103a => ok (8#u32, 8#u32) | .Sm110 => ok (7#u32, 8#u32)
-                 | .Sm110a => ok (7#u32, 8#u32) | .Sm120 => ok (7#u32, 8#u32)
-                 | .Sm120a => ok (8#u32, 7#u32) | .Sm121 => ok (7#u32, 8#u32)
-                 | .Sm121a => ok (8#u32, 8#u32) | .TpuV2 => ok (7#u32, 8#u32)
-                 | .TpuV3 => ok (7#u32, 8#u32) | .TpuV4 => ok (7#u32, 8#u32)
-                 | .TpuV5e => ok (7#u32, 8#u32) | .TpuV5p => ok (7#u32, 8#u32)
-                 | .TpuV6e => ok (7#u32, 8#u32) | .Tpu7x => ok (7#u32, 8#u32)) ⦃ _ => True ⦄ := by
-              cases req.target_sm <;> simp [WP.spec_ok]
+            have hfeat : rime_ptx.rime_facts.TargetSm.emission_floor req.target_sm ⦃ _ => True ⦄ := by
+              cases req.target_sm <;> simp [rime_facts.TargetSm.emission_floor,
+                rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
+                rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.supports_fp8,
+                rime_facts.TargetSm.compute_capability, WP.spec_ok]
             apply WP.spec_bind hfeat
             rintro ⟨a, b⟩ _
             exact htail a b

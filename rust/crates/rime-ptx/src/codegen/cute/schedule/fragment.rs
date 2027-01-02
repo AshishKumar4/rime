@@ -1,8 +1,8 @@
 //! Tensor-coordinate projection and physical fragment operations.
 
 use rime_cute::CopyAtom;
-use rime_schedule::ir::{BufferId, MemorySpace, RoleKind, Scope, TensorView};
-use rime_schedule::tile_graph::{FragmentMap, LoopDomain, LoopWalkOrder, TileMask};
+use rime_schedule::ir::{BufferId, MemorySpace, RoleKind, TensorView};
+use rime_schedule::tile_graph::{FragmentMap, LoopDomain, TileMask};
 
 use super::builder as tb;
 use super::tma_ring::{
@@ -14,23 +14,7 @@ use crate::codegen::cute;
 use crate::codegen::ir::{MmaDType, PtxRegDecl};
 use crate::codegen::tma::{TmaCopy, emit_elected_tma_issue, emit_tma_tile_atoms_rolled};
 
-/// The launch surface supplies external index arithmetic, masks and nonlinear
-/// boundary values. Fragment placement, issue, ordering and completion are
-/// determined by the schedule, independently of the launch ABI.
-pub(crate) trait Coordinates {
-    fn origin(&self, body: &mut Vec<String>, order: LoopWalkOrder);
-    fn batch_origin(&self, body: &mut Vec<String>);
-    fn mask_addresses(&self, body: &mut Vec<String>);
-    fn row_mask(&self, body: &mut Vec<String>, scratch: u32, op: usize);
-    fn column_predicate(&self, body: &mut Vec<String>, col: u32, reg: &str) -> &'static str;
-    fn interleave(&self, body: &mut Vec<String>, row: &str, op: usize);
-    fn store(&self, body: &mut Vec<String>, dst: BufferId, src: FragmentSource, op: usize) -> Option<usize>;
-    fn grid(&self, body: &mut Vec<String>, threads: u32, scratch: u32, group: u8, issuer: u32);
-    fn lanes(&self, body: &mut Vec<String>, layout: LaneLayout, first: u32, peer: Option<u32>, sparse: bool);
-    fn registers(&self, regs: &mut Vec<PtxRegDecl>, layouts: &[LaneLayout], sparse: bool);
-}
-
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FragmentSource {
     Shared { barrier: usize, threads: u32 },
     Tensor { column: u32, group: u8, depth: Option<usize> },
@@ -47,22 +31,99 @@ pub(crate) enum LaneLayout {
     Interleaved,
 }
 
-pub(crate) struct Domain<'a> {
-    pub coordinates: &'a dyn Coordinates,
-    pub mask: TileMask,
-    pub tile_rows: u32,
-    pub packed: u32,
-    pub group: u32,
-    pub walk_columns: bool,
-    pub max_tiles: u32,
-    pub uses_pdl: bool,
-    pub accurate: bool,
-    pub output_only: bool,
-    pub softcap: bool,
-    pub exact_softcap: bool,
-    pub residual: bool,
-    pub fast_mask: bool,
-    pub sparse_mask: bool,
+/// Concrete operands of schedule effects, fixed by placement before
+/// producing the instruction stream. A drain can release a panel after
+/// the last read and before its independent stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Site {
+    Grid,
+    Lanes { role: u32, layout: LaneLayout },
+    Origin,
+    BatchOrigin,
+    MaskAddress,
+    RowMask(usize),
+    Column { op: usize, column: u32 },
+    Interleave(usize),
+    Store { op: usize, view: BufferId, source: FragmentSource },
+}
+
+#[derive(Default)]
+pub(crate) struct Effects {
+    pub registers: Vec<PtxRegDecl>,
+    blocks: std::collections::BTreeMap<Site, (Vec<crate::codegen::inst::PtxStmt>, Option<usize>)>,
+}
+
+impl Effects {
+    pub(crate) fn bind(
+        &mut self, site: Site, lines: Vec<String>, release: Option<usize>,
+    ) -> Result<(), ScheduleLowerError> {
+        use crate::codegen::inst::parse_ptx_body;
+        let (before, after) = lines.split_at_checked(release.unwrap_or(lines.len()))
+            .ok_or_else(|| ScheduleLowerError::Emit(format!("release outside {site:?}")))?;
+        let mut ops = parse_ptx_body(before).map_err(ScheduleLowerError::Emit)?;
+        let release = release.map(|_| ops.len());
+        ops.extend(parse_ptx_body(after).map_err(ScheduleLowerError::Emit)?);
+        if self.blocks.insert(site, (ops, release)).is_some() {
+            return Err(ScheduleLowerError::Emit(format!("repeated binding for {site:?}")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(&self, body: &mut Vec<String>, site: Site) -> Result<Option<usize>, ScheduleLowerError> {
+        let (ops, release) = self.blocks.get(&site)
+            .ok_or_else(|| ScheduleLowerError::Emit(format!("missing binding for {site:?}")))?;
+        let start = body.len();
+        body.extend(ops.iter().map(ToString::to_string));
+        Ok(release.map(|i| start + i))
+    }
+}
+
+pub(crate) fn lane_layout(
+    program: &rime_schedule::tile_graph::TiledProgram,
+    op: usize,
+    views: &std::collections::BTreeMap<BufferId, &TensorView>,
+    inside_loop: bool,
+) -> Option<LaneLayout> {
+    use rime_schedule::ir::ScheduleOp;
+    use rime_schedule::tile_graph::{ReduceKind, TileOpAttachment};
+    match (program.op_attachment(op), &program.schedule.ops[op]) {
+        (Some(TileOpAttachment::Reduce(kind @ (ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. }))),
+            ScheduleOp::Reduce { src, axis, .. }) => Some(if *axis == 1 {
+                LaneLayout::Row
+            } else if kind.probability_store().is_some_and(|s| s.tmem.is_none()) {
+                LaneLayout::PairedColumns
+            } else if views[src].space == MemorySpace::Reg {
+                LaneLayout::RegisterPairs { split: views[src].shape[0] == 64 }
+            } else {
+                LaneLayout::Columns
+            }),
+        (Some(TileOpAttachment::FragmentCopy { map, .. }), ScheduleOp::AsyncCopy { src, dst, .. }) =>
+            match (views[src].space, views[dst].space, map) {
+                (MemorySpace::Gmem, _, FragmentMap::InterleaveRows { .. }) => Some(LaneLayout::Interleaved),
+                (MemorySpace::Tmem, MemorySpace::Gmem, _) if program.schedule.cta_group == 2 && inside_loop =>
+                    Some(LaneLayout::PairedRows),
+                _ => None,
+            },
+        _ => None,
+    }
+}
+
+pub(super) struct Projected<'a> {
+    pub tile: rime_schedule::tile_graph::TileProjection,
+    pub effects: &'a Effects,
+}
+
+impl std::ops::Deref for Projected<'_> {
+    type Target = rime_schedule::tile_graph::TileProjection;
+    fn deref(&self) -> &Self::Target { &self.tile }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Placement {
+    pub smem_bytes: u32,
+    pub smem: std::collections::BTreeMap<BufferId, u32>,
+    pub tmem: std::collections::BTreeMap<usize, u32>,
+    pub issuer: u32,
 }
 
 fn emit_window(
@@ -213,9 +274,9 @@ fn emit_rslot_bar_addr(body: &mut Vec<String>, bar_off: u32) {
     ]);
 }
 
-pub(super) fn emit_rslot_bar_wait(body: &mut Vec<String>, bar_off: u32, label: &str, scope: Scope) {
+fn emit_rslot_bar_wait(body: &mut Vec<String>, bar_off: u32, label: &str) {
     emit_rslot_bar_addr(body, bar_off);
-    tb::emit_mbar_wait(body, label, "%p_wait", "%r_bar", "%r_rpar", scope);
+    tb::emit_mbar_wait(body, label, "%p_wait", "%r_bar", crate::codegen::inst::register("%r_rpar"), false);
 }
 
 fn emit_rslot_bar_arrive(body: &mut Vec<String>, bar_off: u32, done_lbl: &str) {
@@ -270,7 +331,7 @@ fn emit_wait_act_empty(
         format!("@%p_rskip bra {skip_lbl};"),
     ]);
     emit_ring_cursor(body, depth, 0, aux.stages, 0, 1);
-    emit_rslot_bar_wait(body, aux.act_empty_off, wait_lbl, Scope::Cta);
+    emit_rslot_bar_wait(body, aux.act_empty_off, wait_lbl);
     body.push(format!("{skip_lbl}:"));
 }
 
@@ -283,7 +344,7 @@ fn emit_wait_act_full_kidx(
     kidx_reg: &str,
 ) {
     emit_ring_cursor(body, depth, u32::from(offset_one), aux.stages, 0, 0);
-    emit_rslot_bar_wait(body, aux.act_full_off, wait_lbl, Scope::Cta);
+    emit_rslot_bar_wait(body, aux.act_full_off, wait_lbl);
     emit_rslot_u32_addr(body);
     body.push(format!("ld.shared.u32 {kidx_reg}, [%r_step_a + {}];", aux.stage_kidx_off));
 }
@@ -348,7 +409,7 @@ impl SparseIndexRing {
     }
 }
 
-pub(crate) fn emit_tile_bit_test(body: &mut Vec<String>, spec: &Domain<'_>, kv_reg: &str) {
+fn emit_tile_bit_test(body: &mut Vec<String>, spec: &Projected<'_>, kv_reg: &str) {
     let tokens = spec.tile_rows / spec.packed;
     body.extend([
         "mov.u32 %r_bt_any, 0;".into(),
@@ -396,7 +457,7 @@ pub(crate) fn emit_tile_bit_test(body: &mut Vec<String>, spec: &Domain<'_>, kv_r
     ]);
 }
 
-fn scan_batch(spec: &Domain<'_>) -> u32 {
+fn scan_batch(spec: &Projected<'_>) -> u32 {
     let tile_tokens = spec.tile_rows / spec.packed;
     if spec.group == 1 && tile_tokens < 32 && 32u32.is_multiple_of(tile_tokens) {
         32 / tile_tokens
@@ -407,16 +468,14 @@ fn scan_batch(spec: &Domain<'_>) -> u32 {
 
 fn emit_sparse_scan_start(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
-    dom: LoopDomain,
+    spec: &Projected<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
     depth: u32,
-) {
+) -> Result<(), ScheduleLowerError> {
     let tile_tokens = aux.tile_tokens;
     let batch = scan_batch(spec);
     let q_iters = if batch > 1 { 1 } else { tile_tokens.div_ceil(32) };
-    let walk_order = dom.walk_order;
     let emit_scan_bits_lane = |body: &mut Vec<String>, qi: u32| {
         body.extend([
             "mul.wide.u32 %rd_sf, %r_q_tok, 4;".into(),
@@ -492,7 +551,7 @@ fn emit_sparse_scan_start(
         "setp.ge.u32 %p_done, %r_kidx, %r_tiles;".into(),
         format!("@%p_done bra L_LPE_{loop_id};"),
     ]);
-    spec.coordinates.mask_addresses(body);
+    spec.effects.apply(body, Site::MaskAddress)?;
     body.push(format!("L_SPARSE_FSCAN_{loop_id}:"));
     if batch > 1 {
         body.extend([
@@ -511,7 +570,7 @@ fn emit_sparse_scan_start(
         emit_scan_bits_lane(body, 0);
         body.push(format!("L_SPARSE_SCSK_{loop_id}_0:"));
     } else {
-        spec.coordinates.origin(body, walk_order);
+        spec.effects.apply(body, Site::Origin)?;
         body.push("mov.u32 %r_bt_any, 0;".into());
         for qi in 0..q_iters {
             let off_q = qi * 32;
@@ -546,7 +605,7 @@ fn emit_sparse_scan_start(
     ]);
     if batch > 1 {
         let sub_mask = (1u32 << tile_tokens) - 1;
-        spec.coordinates.batch_origin(body);
+        spec.effects.apply(body, Site::BatchOrigin)?;
         body.extend([
             "mov.u32 %r_bt_lo, 0;".into(),
             format!("L_SPARSE_SUB_{loop_id}:"),
@@ -558,11 +617,12 @@ fn emit_sparse_scan_start(
     if spec.max_tiles > aux.stages {
         emit_wait_act_empty(body, aux, depth as u8, &format!("L_SPARSE_AE_GO_{loop_id}"), &format!("L_SPARSE_AE_W_{loop_id}"));
     }
+    Ok(())
 }
 
-pub(crate) fn emit_sparse_publish(
+pub(super) fn emit_sparse_publish(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     aux: SparseIndexRing,
     op_idx: usize,
     depth: u8,
@@ -605,7 +665,7 @@ pub(crate) fn emit_sparse_publish(
 
 fn emit_sparse_scan_end(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
     depth: u32,
@@ -667,20 +727,18 @@ pub(crate) fn emit_sparse_mma_probe(
     emit_rslot_bar_arrive(body, aux.act_empty_off, &format!("L_SPARSE_MAE_{tag}"));
 }
 
-pub(crate) fn emit_loop_start(
+pub(super) fn emit_loop_start(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     dom: LoopDomain,
     (role_kind, role_threads, is_sparse_scanner): (RoleKind, u32, bool),
     sparse_aux: Option<SparseIndexRing>,
     (loop_id, depth): (usize, u32),
-) {
-    let walk_order = dom.walk_order;
+) -> Result<(), ScheduleLowerError> {
     if dom.ping_pong_wgs && dom.sparse.is_some() {
-        let aux = sparse_aux.expect("ping_pong_wgs + sparse_bits requires SparseIndexRing");
+        let aux = sparse_aux.ok_or_else(|| ScheduleLowerError::Emit("missing sparse index ring".into()))?;
         if is_sparse_scanner {
-            emit_sparse_scan_start(body, spec, dom, aux, loop_id, depth);
-            return;
+            return emit_sparse_scan_start(body, spec, aux, loop_id, depth);
         }
         let is_comp = role_kind == RoleKind::Consumer && role_threads == 256;
         body.extend([
@@ -735,9 +793,9 @@ pub(crate) fn emit_loop_start(
             emit_rslot_bar_arrive(body, aux.act_empty_off, &format!("L_SPARSE_CAE_{loop_id}"));
         } else {
             emit_rslot_bar_arrive(body, aux.act_empty_off, &format!("L_SPARSE_PAE_{loop_id}"));
-            spec.coordinates.origin(body, walk_order);
+            spec.effects.apply(body, Site::Origin)?;
         }
-        return;
+        return Ok(());
     }
     body.push(if dom.ping_pong_wgs && role_kind == RoleKind::Consumer && role_threads == 256 {
         format!("cvt.u64.u32 %rd_lp{depth}, %r_turn;")
@@ -758,7 +816,7 @@ pub(crate) fn emit_loop_start(
         } else {
             body.push(format!("L_LP_{loop_id}:"));
         }
-        return;
+        return Ok(());
     }
     body.extend([
         format!("L_LP_{loop_id}:"),
@@ -769,22 +827,23 @@ pub(crate) fn emit_loop_start(
     if spec.walk_columns {
         body.push(format!("mad.lo.u32 %r_kv_base, %r_kidx, {}, %r_q0;", dom.tile_step));
     } else {
-        spec.coordinates.origin(body, walk_order);
+        spec.effects.apply(body, Site::Origin)?;
     }
+    Ok(())
 }
 
-pub(crate) fn emit_loop_end(
+pub(super) fn emit_loop_end(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     dom: LoopDomain,
     (role_kind, role_threads, is_sparse_scanner): (RoleKind, u32, bool),
     sparse_aux: Option<SparseIndexRing>,
     (loop_id, depth): (usize, u32),
     sparse_prod_sentinel: Option<(u32, u32, u32, u32)>,
-) {
+) -> Result<(), ScheduleLowerError> {
     if dom.ping_pong_wgs && dom.sparse.is_some() && is_sparse_scanner {
-        emit_sparse_scan_end(body, spec, sparse_aux.expect("SparseIndexRing"), loop_id, depth);
-        return;
+        emit_sparse_scan_end(body, spec, sparse_aux.ok_or_else(|| ScheduleLowerError::Emit("missing sparse index ring".into()))?, loop_id, depth);
+        return Ok(());
     }
     let step = if dom.ping_pong_wgs && role_kind == RoleKind::Consumer && role_threads == 256 { 2 } else { 1 };
     body.push(format!("add.u64 %rd_lp{depth}, %rd_lp{depth}, {step};"));
@@ -802,7 +861,7 @@ pub(crate) fn emit_loop_end(
         if spec.max_tiles >= stages {
             body.extend([format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {stages};"), format!("@%p_rskip bra {l_sent_go};")]);
             emit_ring_cursor(body, depth as u8, 0, stages, 0, 1);
-            emit_rslot_bar_wait(body, k_empty_off, &format!("L_SENT_W_{loop_id}"), Scope::Cta);
+            emit_rslot_bar_wait(body, k_empty_off, &format!("L_SENT_W_{loop_id}"));
             body.push(format!("{l_sent_go}:"));
         }
         emit_ring_cursor(body, depth as u8, 0, stages, 0, 0);
@@ -815,6 +874,7 @@ pub(crate) fn emit_loop_end(
             format!("{l_sent_done}:"),
         ]);
     }
+    Ok(())
 }
 
 pub(crate) fn emit_index_publish(body: &mut Vec<String>, depth: u8, stages: u32, aux_off: u32) {
@@ -1215,14 +1275,16 @@ pub(super) fn emit_transpose(
 
 pub(super) fn emit_copy(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     (map, op_idx, role_ctx, sub_wg): (FragmentMap, usize, RoleCtx, Option<u8>),
     (src_v, dst_v, cta_group): (&TensorView, &TensorView, u8),
     (src_smem_off, dst_smem_off, dst_ring): (Option<u32>, Option<u32>, Option<RingBinding>),
     (tmem_slice, loop_depth_for_acc): (Option<&TmemSlice>, Option<usize>),
 ) -> Result<Option<usize>, ScheduleLowerError> {
     use MemorySpace::{Gmem, Smem, Reg, Tmem};
-    let head_cols = *src_v.shape.last().expect("fragment has an axis") as u32;
+    let head_cols = u32::try_from(*src_v.shape.last()
+        .ok_or_else(|| ScheduleLowerError::Emit("missing fragment axis".into()))?)
+        .map_err(|_| ScheduleLowerError::Emit("fragment axis exceeds PTX address width".into()))?;
     let req_tmem = |msg: &str| tmem_slice.map(|s| s.start).ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
     let req_off = |off: Option<u32>, msg: &str| off.ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
     match (src_v.space, dst_v.space, map) {
@@ -1268,17 +1330,14 @@ pub(super) fn emit_copy(
             let src_off = req_off(src_smem_off, "fragment requires SMEM src offset")?;
             body.push(format!("add.u32 %r_go_stage, %r_smem, {src_off};"));
             let source = FragmentSource::Shared { barrier: role_ctx.idx + 1, threads: role_ctx.span.threads };
-            return Ok(spec.coordinates.store(body, dst_v.id, source, op_idx));
+            return spec.effects.apply(body, Site::Store { op: op_idx, view: dst_v.id, source });
         }
         (Gmem, Smem, FragmentMap::InterleaveRows { offset: q_row_offset }) => {
             emit_ring_or_static_smem_addr(body, "%r_st_addr", dst_smem_off.unwrap_or(0), dst_ring);
-            let q_reg = if q_row_offset == 0 {
-                "%r_q"
-            } else {
+            if q_row_offset != 0 {
                 body.push(format!("add.u32 %r_q_half, %r_q, {q_row_offset};"));
-                "%r_q_half"
-            };
-            spec.coordinates.interleave(body, q_reg, op_idx);
+            }
+            spec.effects.apply(body, Site::Interleave(op_idx))?;
         }
         (Gmem, Smem, FragmentMap::Negate { normalize_infinity }) => {
             let base_reg = format!("%rd_input{}", src_v.id);
@@ -1315,7 +1374,8 @@ pub(super) fn emit_copy(
         }
         (Tmem, Gmem, _) => {
             let column = req_tmem("missing global drain source")?;
-            return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc }, op_idx));
+            let source = FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc };
+            return spec.effects.apply(body, Site::Store { op: op_idx, view: dst_v.id, source });
         }
         (Reg, Smem, FragmentMap::Identity) => {
             let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;
@@ -1330,7 +1390,9 @@ pub(super) fn emit_copy(
             tb::emit_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, width, 0),
                 (128, crate::codegen::ir::SwizzleMode::B128), (false, false));
         }
-        (Reg, Gmem, _) => return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Registers(src_v.id), op_idx)),
+        (Reg, Gmem, _) => return spec.effects.apply(body, Site::Store {
+            op: op_idx, view: dst_v.id, source: FragmentSource::Registers(src_v.id),
+        }),
         _ => return Err(ScheduleLowerError::Emit(format!("invalid fragment transfer {map:?}"))),
     }
     Ok(None)

@@ -9,7 +9,7 @@ use rime_schedule::ir::{
 use rime_schedule::physical_layout::{SmemRegion, SmemSlabMember, TmemColumnLayout, TmemSlicePlacement};
 use rime_schedule::tile_graph::{
     FragmentMap, FragmentTurn, LogNormalizer, LoopDomain, LoopWalkOrder, ProbabilityInput,
-    ProbabilityStore, ReduceKind, SparseTraversal,
+    ProbabilityStore, PullbackOutput, ReduceKind, SparseTraversal,
 };
 
 use crate::codegen::attention::bwd::{
@@ -25,7 +25,7 @@ pub(super) type PlannedTiledSchedule = crate::codegen::cute::schedule::builder::
 use crate::codegen::cute::schedule::fragment::SparseIndexRing;
 use crate::codegen::cute::schedule::{BoundGmemView, ScheduleLowerError, TensorWindow};
 use crate::codegen::ir::align_up;
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 
 const fn contig(base: u32, cols: u32) -> TmemSlicePlacement {
     TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: TmemColumnLayout::Contiguous }
@@ -92,42 +92,32 @@ fn wait_cycled_all(b: &mut TiledScheduleBuilder, entries: &[(BarrierId, RoleId, 
     }
 }
 
-fn hopper_fa3_exec_roles(b: &mut TiledScheduleBuilder) -> [RoleId; 5] {
-    b.roles([
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Producer, 32, Some(32)),
-        (RoleKind::Consumer, 256, Some(232)),
-    ])
-}
-
 /// Plans an executable [`PlannedTiledSchedule`] lowered directly through `cute::schedule::lower_tiled_schedule`.
 pub(super) fn plan_tiled_exec_program(
     spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
+    family: ProductPath,
     facts: NvidiaTargetFacts,
 ) -> Result<Option<PlannedTiledSchedule>, ScheduleLowerError> {
     match (spec.direction, family) {
-        (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            blackwell_ws_dq_for(spec, facts.max_smem_bytes).map(|size| build_blackwell_ws_dq_tiled(spec, size, facts.max_smem_bytes))
+        (AttentionDirection::BackwardDq, ProductPath::Tcgen05) => {
+            blackwell_ws_dq_for(spec, facts.max_smem_bytes).map(|size| build_blackwell_ws_dq_tiled(spec, size, facts))
         }
-        (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+        (AttentionDirection::BackwardDkvDq, ProductPath::Tcgen05) => {
             if blackwell_bwd_paired_keys64_for(spec, facts.max_smem_bytes).is_some() {
-                Some(build_blackwell_pk64_bwd_tiled(spec))
+                Some(build_blackwell_pk64_bwd_tiled(spec, facts))
             } else if let Some(sizes) = blackwell_pair_64q_sizes(spec, facts.max_smem_bytes) {
-                Some(build_blackwell_pair_64q_bwd_tiled(spec, sizes))
+                Some(build_blackwell_pair_64q_bwd_tiled(spec, sizes, facts))
             } else if blackwell_bwd_keys_first_for(spec, facts.max_smem_bytes).is_some() {
-                Some(build_blackwell_128x128_bwd_tiled(spec))
+                Some(build_blackwell_128x128_bwd_tiled(spec, facts))
             } else {
                 None
             }
         }
-        (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::HopperWgmmaTma) => {
+        (AttentionDirection::BackwardDkvDq, ProductPath::Wgmma) => {
             if let Some(eff_stages) = hopper_fa3_bwd_for(spec, facts.max_smem_bytes) {
-                Some(build_hopper_fa3_bwd_tiled(spec, eff_stages))
+                Some(build_hopper_fa3_bwd_tiled(spec, eff_stages, facts))
             } else if hopper_fa3_d256_smem_for(spec, facts.max_smem_bytes).is_some() {
-                Some(build_hopper_fa3_d256_bwd_tiled(spec))
+                Some(build_hopper_fa3_d256_bwd_tiled(spec, facts))
             } else {
                 None
             }
@@ -136,8 +126,8 @@ pub(super) fn plan_tiled_exec_program(
     }.transpose()
 }
 
-/// Blackwell 1-CTA 4-WG (`512t`, `160/160/112/80`) `128Q × 128K` backward (`D ∈ {64, 128}`).
-pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
+/// Blackwell 1-CTA 4-WG `128Q × 128K` backward (`D ∈ {64, 128}`).
+pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec, facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let head_cols = spec.head_cols();
     let d = u64::from(head_cols);
     let (tile_bytes, ds_bytes, dq_half_bytes) = (128 * d * 2, 128 * 128 * 2, 64 * d * 4);
@@ -163,9 +153,9 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     let (t_s, t_dp) = (b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]), b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]));
 
     let [r_comp, r_wg2, r_ld, r_mma, r_tdq, r_st] = b.roles([
-        (RoleKind::Consumer, 256, Some(160)), (RoleKind::Consumer, 128, Some(112)),
-        (RoleKind::Producer, 32, Some(80)), (RoleKind::Consumer, 32, Some(80)),
-        (RoleKind::Producer, 32, Some(80)), (RoleKind::Producer, 32, Some(80)),
+        (RoleKind::Consumer, 256, None), (RoleKind::Consumer, 128, None),
+        (RoleKind::Producer, 32, None), (RoleKind::Consumer, 32, None),
+        (RoleKind::Producer, 32, None), (RoleKind::Producer, 32, None),
     ]);
     let [
         b_kv_full, b_kv_empty, b_q_full, b_q_empty, b_do_full, b_do_empty,
@@ -192,7 +182,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(r_q, Cycling(0), &[(q_g, q_s, None)]);
     b.fill(r_do, Cycling(0), &[(do_g, do_s, None)]);
     let mut lse_copies = vec![(lse_g, lse_s, Some(FragmentMap::Negate { normalize_infinity: true }))];
@@ -229,7 +219,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         b.consume(r_d, Cycling(0));
         b.reduce(t_dp, t_ds, 0, r_comp, ReduceKind::SoftmaxPullback {
             probability: ProbabilityInput::Saved(t_p),
-            d_view: d_s, dst_tmem_slice: Some(gapped_128(128)),
+            output: PullbackOutput::gradient(d_s), dst_tmem_slice: Some(gapped_128(128)),
         });
         b.release(r_d, Cycling(0));
         b.bar_arrive_cycled(b_d_empty, r_comp, Scope::Cta, 0, 0);
@@ -240,10 +230,10 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         b.consume(r_d, Cycling(0));
         b.reduce(t_s, t_ds, 0, r_comp, ReduceKind::SoftmaxPullback {
             probability: ProbabilityInput::Recompute {
-                gradient: t_dp, stats: LogNormalizer { value: lse_s, residual: lse_tail_s },
+                scores: None, gradient: t_dp, stats: LogNormalizer { value: lse_s, residual: lse_tail_s },
                 save: Some(ProbabilityStore { view: t_p, tmem: Some(gapped_128(0)), peer: None, turn: FragmentTurn::Fixed(0) }),
             },
-            d_view: d_s, dst_tmem_slice: Some(gapped_128(128)),
+            output: PullbackOutput::gradient(d_s), dst_tmem_slice: Some(gapped_128(128)),
         });
         b.release(r_lse, Cycling(0));
         b.bar_arrive_cycled(b_lse_empty, r_comp, Scope::Cta, 0, 0);
@@ -314,6 +304,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         lse_tail_g,
     );
     let overlay_off = 5 * tile_bytes;
+    b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
         ("bwd_128x128_layout", spec.target_sm, Some(1)),
         Some(aux_s),
@@ -332,10 +323,12 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
 }
 
 /// Blackwell 1-CTA 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) warp-specialized `BackwardDq` (`D ∈ {64, 128, 256}`).
-pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_smem, tmem_columns): (u32, u32), max_smem_bytes: u32) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
+pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_smem, tmem_columns): (u32, u32), facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let head_cols = spec.head_cols();
-    let two_cta_ws = total_smem.saturating_mul(2) <= max_smem_bytes && tmem_columns.saturating_mul(2) <= 512;
-    let (prod_regs, cons_regs, minnctapersm) = if two_cta_ws { (40u32, 208u32, Some(2u32)) } else { (48u32, 256u32, Some(1u32)) };
+    let two_cta_ws = total_smem <= facts.max_smem_bytes / 2
+        && tmem_columns <= facts.max_tmem_columns / 2
+        && facts.resident_threads >= 2 * 256 && facts.resident_blocks >= 2;
+    let residency = if two_cta_ws { 2 } else { 1 };
     let d = u64::from(head_cols);
     let (q_bytes, k_bytes, dq_ep_bytes) = (128 * d * 2, 64 * d * 2, 128 * d * 4);
     let skip_bits = spec.surface.spans.is_some_and(|s| s.bits);
@@ -360,8 +353,8 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
     );
 
     let [r_wg0, r_ld, r_mma, _r_idle] = b.roles([
-        (RoleKind::Consumer, 128, Some(cons_regs)), (RoleKind::Producer, 32, Some(prod_regs)),
-        (RoleKind::Consumer, 32, Some(prod_regs)), (RoleKind::Producer, 64, Some(prod_regs)),
+        (RoleKind::Consumer, 128, None), (RoleKind::Producer, 32, None),
+        (RoleKind::Consumer, 32, None), (RoleKind::Producer, 64, None),
     ]);
     let [
         b_q_held_full, b_q_held_empty, b_do_held_full, b_do_held_empty, b_do_tmem_ready,
@@ -393,7 +386,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
     b.consume(r_q_held, Fixed(0));
     b.bar_wait(b_do_tmem_ready, r_mma, Scope::Cta);
 
-    b.loop_start_domain(r_wg0, 2, LoopDomain { walk_order: LoopWalkOrder::Forward, tile_step: 64, runtime_bounded: true, sparse: skip_bits.then_some(SparseTraversal { ring: r_k, completion: Some([b_s_full, b_dp_full]) }), ping_pong_wgs: false });
+    b.loop_start_domain(r_wg0, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: LoopWalkOrder::Forward, tile_step: 64, runtime_bounded: true, sparse: skip_bits.then_some(SparseTraversal { ring: r_k, completion: Some([b_s_full, b_dp_full]) }), ping_pong_wgs: false });
     b.fill(r_k, Cycling(0), &[(k_g, k_s, None)]);
     b.fill(r_v, Cycling(0), &[(v_g, v_s, None)]);
 
@@ -410,10 +403,10 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
     b.bar_wait(b_dp_full, r_wg0, Scope::Cta);
     b.reduce(t_s, t_ds, 1, r_wg0, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Recompute {
-            gradient: t_dp, stats: LogNormalizer { value: lse_g, residual: lse_tail_g },
+            scores: None, gradient: t_dp, stats: LogNormalizer { value: lse_g, residual: lse_tail_g },
             save: None,
         },
-        d_view: d_row_g, dst_tmem_slice: Some(contig(s_base, 32)),
+        output: PullbackOutput::gradient(d_row_g), dst_tmem_slice: Some(contig(s_base, 32)),
     });
     b.bar_arrive(b_ds_full, r_wg0, Scope::Cta, 0);
 
@@ -444,8 +437,9 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
         ],
         lse_tail_g,
     );
+    b.balance_warpgroups(facts, residency)?;
     b.finish_tiled_schedule(
-        ("bwd_ws_dq_overlay", spec.target_sm, minnctapersm),
+        ("bwd_ws_dq_overlay", spec.target_sm, Some(residency)),
         Some(aux_s),
         view_bindings,
         super::projection::Outputs { value: None, query: Some(dq_g) },
@@ -461,7 +455,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
 }
 
 /// Blackwell 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) 5-MMA single-pass `128K × 64Q`-turn backward.
-pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz: Pair64qTileSizes) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
+pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz: Pair64qTileSizes, facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let (d, dv, hd, hdv) = (u64::from(head_cols), u64::from(value_cols), u64::from(sz.half_d), u64::from(sz.half_dv));
     let stats_bytes = u64::from(KF_STATS_STAGE_BYTES);
@@ -500,9 +494,9 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
     .map(|(s, a)| b.tmem(ScalarDType::F32, s.to_vec(), &a));
 
     let [r_comp, r_dq, r_ld_row, r_mma, r_ld_col, r_st] = b.roles([
-        (RoleKind::Consumer, 128, Some(232)), (RoleKind::Consumer, 128, Some(96)),
-        (RoleKind::Producer, 32, Some(40)), (RoleKind::Consumer, 32, Some(40)),
-        (RoleKind::Producer, 32, Some(40)), (RoleKind::Producer, 32, Some(40)),
+        (RoleKind::Consumer, 128, None), (RoleKind::Consumer, 128, None),
+        (RoleKind::Producer, 32, None), (RoleKind::Consumer, 32, None),
+        (RoleKind::Producer, 32, None), (RoleKind::Producer, 32, None),
     ]);
     let [
         b_kv_full, b_kv_empty, b_qr0_full, b_qr0_empty, b_qr1_full, b_qr1_empty,
@@ -544,7 +538,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (k_dq_g, k_dq_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     for (r_qr, q_rg, q_rs, do_rg, do_rs) in [
         (r_qr0, q_row0_g, q_row0_s, do_row0_g, do_row0_s),
         (r_qr1, q_row1_g, q_row1_s, do_row1_g, do_row1_s),
@@ -579,12 +573,12 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
         }
         b.reduce(score, ds, 0, r_comp, ReduceKind::SoftmaxPullback {
             probability: ProbabilityInput::Recompute {
-                gradient: grad, stats: LogNormalizer { value: st, residual: None },
+                scores: None, gradient: grad, stats: LogNormalizer { value: st, residual: None },
                 save: Some(ProbabilityStore {
                     view: prob, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(turn as u8),
                 }),
             },
-            d_view: st, dst_tmem_slice: None,
+            output: PullbackOutput::gradient(st), dst_tmem_slice: None,
         });
         if turn != 0 {
             b.proxy_fence_scope(r_comp, Scope::Cluster);
@@ -722,6 +716,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
         (SmemRegion::View(ds_t1_s), t1_off + 8_192, 8_192),
         (SmemRegion::View(ds_dq_s), dq_off, 16_384),
     ]));
+    b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
         ("bwd_pair_64q_layout", spec.target_sm, Some(1)),
         Some(aux_s),
@@ -733,7 +728,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
 }
 
 /// Blackwell 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) two-pass `dK+dV` `Tcgen05PairedKeys64`.
-pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
+pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec, facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let (pk_sparse_bits, tile_tokens) = (spec.pk64_sparse_bits(), spec.tile_tokens());
     let (head_cols, value_cols, pk_stages) = (spec.head_cols(), spec.value_cols(), spec.stages);
     let (half_d, half_dv) = (head_cols / 2, value_cols / 2);
@@ -771,8 +766,8 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Res
         .map(|(s, a)| b.tmem(ScalarDType::F32, s.to_vec(), &a));
 
     let [r_comp, r_ld_row, r_mma, r_ld_col, r_st] = b.roles([
-        (RoleKind::Consumer, 256, Some(232)), (RoleKind::Producer, 32, Some(40)),
-        (RoleKind::Consumer, 32, Some(40)), (RoleKind::Producer, 32, Some(40)), (RoleKind::Producer, 32, Some(40)),
+        (RoleKind::Consumer, 256, None), (RoleKind::Producer, 32, None),
+        (RoleKind::Consumer, 32, None), (RoleKind::Producer, 32, None), (RoleKind::Producer, 32, None),
     ]);
     let [
         b_kv_full, b_kv_empty, b_qr_full, b_qr_empty, b_qc_full, b_qc_empty,
@@ -792,7 +787,7 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Res
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { walk_order: kf_loop_mode(spec).0, tile_step: tile_tokens, runtime_bounded: true, sparse: pk_sparse_bits.then_some(SparseTraversal { ring: r_qr, completion: None }), ping_pong_wgs: true });
+    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: tile_tokens, runtime_bounded: true, sparse: pk_sparse_bits.then_some(SparseTraversal { ring: r_qr, completion: None }), ping_pong_wgs: true });
     b.fill(r_qr, Cycling(0), &[(q_row_g, q_row_s, None), (do_row_g, do_row_s, None)]);
     b.fill(r_qc, Cycling(0), &[(q_col_g, q_col_s, None), (do_col_g, do_col_s, None)]);
     b.fill(r_stats, Cycling(0), &[(stats_g, st_s, Some(FragmentMap::InterleaveRows { offset: 0 }))]);
@@ -808,10 +803,10 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Res
     b.bar_wait(b_s_full, r_comp, Scope::Cluster);
     b.reduce(t_s0, ds_t_s, 0, r_comp, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Recompute {
-            gradient: t_dp0, stats: LogNormalizer { value: st_s, residual: None },
+            scores: None, gradient: t_dp0, stats: LogNormalizer { value: st_s, residual: None },
             save: Some(ProbabilityStore { view: p_t_s, tmem: None, peer: None, turn: FragmentTurn::Alternating }),
         },
-        d_view: st_s, dst_tmem_slice: None,
+        output: PullbackOutput::gradient(st_s), dst_tmem_slice: None,
     });
     b.bar_arrive(b_p_full, r_comp, Scope::Cluster, 0);
     b.release(r_stats, Cycling(0));
@@ -832,11 +827,11 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Res
     b.release(r_kv_held, Fixed(0));
     b.tcgen_commit(b_dk_done, r_mma, Scope::Cluster, 0);
     b.bar_wait(b_dk_done, r_comp, Scope::Cluster);
-    b.sub_wg_last(0);
+    b.sub_wg_last(0)?;
     b.fragment_copy((t_dk, dk_g), r_comp, FragmentMap::Identity, Some(contig(0, half_d)));
-    b.sub_wg_last(0);
+    b.sub_wg_last(0)?;
     b.fragment_copy((t_dv, dv_g), r_comp, FragmentMap::Identity, Some(contig(dv_off, half_dv)));
-    b.sub_wg_last(0);
+    b.sub_wg_last(0)?;
     b.cluster_peer_release(r_comp);
     b.tmem_dealloc(r_comp, tmem_cols);
 
@@ -857,6 +852,7 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Res
     let kv_bytes = k_bytes + v_bytes;
     let qr_off = kv_bytes + 32_768;
     let ring_bytes = u64::from(pk_stages) * half_stage_bytes;
+    b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
         ("bwd_pk64_layout", spec.target_sm, Some(1)),
         Some(aux_s),
@@ -898,7 +894,11 @@ fn init_hopper_fa3_common(
     let (lse_g, d_row_g, lse_tail_g, lse_s, d_s, lse_tail_s) = bwd_stats_views(b, bq, spec.keeps_tail());
     let [k_s, v_s, q_s, do_s] = bwd_b128_smem_4(b, shapes);
     let aux_s = b.smem(ScalarDType::U32, vec![aux_bytes / 4], &["aux"]);
-    let [r_ld, r_tdq, r_st, _r_idle, r_comp] = hopper_fa3_exec_roles(b);
+    let [r_ld, r_tdq, r_st, _r_idle, r_comp] = b.roles([
+        (RoleKind::Producer, 32, None), (RoleKind::Producer, 32, None),
+        (RoleKind::Producer, 32, None), (RoleKind::Producer, 32, None),
+        (RoleKind::Consumer, 256, None),
+    ]);
     let [b_kv_full, b_kv_empty, b_q_full, b_q_empty, b_st_full, b_st_empty] = b.bars([
         (Scope::Cta, 1, true), (Scope::Cta, 1, false), (Scope::Cta, 1, true), (Scope::Cta, 1, false),
         (Scope::Cta, 1, false), (Scope::Cta, 1, false),
@@ -923,7 +923,7 @@ fn emit_hopper_fa3_loop_prologue(
     b.init_all_bars(c.r_comp);
     b.fill(c.r_kv_held, Fixed(0), &[(c.k_g, c.k_s, None), (c.v_g, c.v_s, None)]);
     b.consume(c.r_kv_held, Fixed(0));
-    b.loop_start_domain(c.r_comp, 2, LoopDomain { walk_order: kf_loop_mode(spec).0, tile_step: block_q, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(c.r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: block_q, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(c.r_q, Cycling(0), &[(c.q_g, c.q_s, None), (c.do_g, c.do_s, None)]);
     let mut st_copies = vec![
         (c.lse_g, c.lse_s, Some(FragmentMap::Negate { normalize_infinity: true })),
@@ -951,8 +951,8 @@ fn hopper_fa3_base_bindings(spec: &AttentionCodegenSpec, c: &HopperFa3Common) ->
     )
 }
 
-/// Hopper FA3 (`sm_90a`, `D ∈ {64, 128}`, `128K × block_q`, `384t`, `32/232`) backward.
-pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages: u32) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
+/// Hopper FA3 (`sm_90a`, `D ∈ {64, 128}`, `128K × block_q`, `384t`) backward.
+pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages: u32, facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let (head_cols, block_q) = (spec.head_cols(), spec.block_q);
     let (d, bq) = (u64::from(head_cols), u64::from(block_q));
     let (kv_tile_bytes, q_tile_bytes, ds_bytes, dq_bytes) = (128 * d * 2, bq * d * 2, bq * 128 * 2, bq * d * 4);
@@ -987,7 +987,7 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
     b.product_accum((reg_p, c.do_s, reg_dv), (128, head_cols, block_q), c.r_comp, (false, false, true, true));
     b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Saved(reg_p),
-        d_view: c.d_s, dst_tmem_slice: None,
+        output: PullbackOutput::gradient(c.d_s), dst_tmem_slice: None,
     });
     b.stage(r_ds, Cycling(0), &[(reg_ds, ds_s, Some(FragmentMap::Transpose))]);
     b.proxy_fence(c.r_comp);
@@ -1023,6 +1023,7 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
     view_bindings.insert(dq_g, BoundGmemView { param_name: "tmap_dq", window: Some(window(spec, true)) });
     let q_off = 2 * kv_tile_bytes;
     let ds_off = q_off + u64::from(eff_stages) * 2 * q_tile_bytes;
+    b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
         ("hopper_fa3_bwd_layout", spec.target_sm, Some(1)),
         Some(c.aux_s),
@@ -1039,7 +1040,7 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
 }
 
 /// Hopper (`sm_90a`, `D = 256`, `64Q × 64K`, `stages = 2`, `384t`) WG1-`dV` / WG2-`dK` backward.
-pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
+pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec, facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let adds_dq = bwd::walk_adds_dq(spec);
     let mut b = TiledScheduleBuilder::new(spec.symbol.clone(), KernelFamily::Attention, LaunchVariant::Backward, 384, 1, 1);
     let c = init_hopper_fa3_common(&mut b, spec, (64, 64, 256, 2));
@@ -1076,7 +1077,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Re
     });
     b.fragment_copy((reg_p, p_s), c.r_comp, FragmentMap::Transpose, None);
     b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
-        probability: ProbabilityInput::Saved(reg_p), d_view: c.d_s, dst_tmem_slice: None,
+        probability: ProbabilityInput::Saved(reg_p), output: PullbackOutput::gradient(c.d_s), dst_tmem_slice: None,
     });
     b.fragment_copy((reg_ds, ds_s), c.r_comp, FragmentMap::Transpose, None);
     b.proxy_fence(c.r_comp);
@@ -1097,14 +1098,14 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Re
         ] {
             if let Some(prev) = wait_prev {
                 b.bar_wait(prev, c.r_comp, Scope::Cta);
-                b.sub_wg_last(wg);
+                b.sub_wg_last(wg)?;
             }
             b.fragment_copy((reg_dq, dq_s), c.r_comp, FragmentMap::Identity, None);
-            b.sub_wg_last(wg);
+            b.sub_wg_last(wg)?;
             b.proxy_fence(c.r_comp);
-            b.sub_wg_last(wg);
+            b.sub_wg_last(wg)?;
             b.bar_arrive(b_full, c.r_comp, Scope::Cta, 0);
-            b.sub_wg_last(wg);
+            b.sub_wg_last(wg)?;
             b.bar_wait(b_full, c.r_tdq, Scope::Cta);
             b.tma_reduce_deferred(dq_s, dq_hg, 32_768, c.r_tdq);
             b.tma_bulk_wait(c.r_tdq, 0);
@@ -1143,6 +1144,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Re
     if let Some((_, _, dq_s, _)) = dq_views {
         members.extend(slab_members(&[(SmemRegion::View(dq_s), overlay_off, 32_768)]));
     }
+    b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
         ("hopper_fa3_d256_overlay", spec.target_sm, Some(1)),
         Some(c.aux_s),

@@ -17,7 +17,7 @@ use rime_schedule::tile_graph::{
     TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
 };
 
-use super::{BoundGmemView, plan_tiled_schedule_smem};
+use super::{BoundGmemView, place_tiled_program};
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
     FormalScratchSpec, GridDimRule, ScalarParamRule, FormalTmaExpectation,
@@ -340,17 +340,19 @@ pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, sync
     body.push("ret;".into());
 }
 
-/// Emits a spinning `mbarrier.try_wait.parity.acquire.{cta,cluster}` loop via `cute::sync`.
 pub(crate) fn emit_mbar_wait(
-    body: &mut Vec<String>,
-    label: &str,
-    wait_pred: &str,
-    bar_reg: &str,
-    parity: &str,
-    scope: Scope,
+    body: &mut impl crate::codegen::inst::EmitPtx, label: &str, wait_pred: &str, bar_reg: &str,
+    parity: crate::codegen::inst::Operand, cluster: bool,
 ) {
-    cute::emit_mbar_try_wait_spin(body, label, wait_pred, bar_reg, parity, scope)
-        .expect("CTA/Cluster mbarrier wait");
+    use crate::codegen::inst::{Addr, PtxInst, PtxStmt, Scope as BarrierScope, register};
+    body.emit_all([
+        PtxStmt::Label(label.into()),
+        PtxStmt::instruction(PtxInst::MbarTryWait {
+            pred: wait_pred.into(), addr: Addr { base: register(bar_reg), offset: 0 }, parity,
+            scope: if cluster { BarrierScope::Cluster } else { BarrierScope::Cta },
+        }),
+        PtxStmt::guarded(wait_pred, true, PtxInst::Bra { target: label.into() }),
+    ]);
 }
 
 /// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
@@ -541,6 +543,7 @@ pub(crate) struct PlannedTiledSchedule<const N: usize, B> {
     pub(crate) bindings: B,
     pub(crate) tma_boxes: [Option<u32>; N],
     pub(crate) smem_bytes: u32,
+    pub(crate) placement: super::fragment::Placement,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -887,10 +890,12 @@ impl TiledScheduleBuilder {
     }
 
     /// Restricts the most recently pushed schedule op to warpgroup `wg` inside a multi-WG role.
-    pub(crate) fn sub_wg_last(&mut self, wg: u8) {
-        let idx = self.ops.len().checked_sub(1).expect("sub_wg_last requires a prior op");
+    pub(crate) fn sub_wg_last(&mut self, wg: u8) -> Result<(), super::ScheduleLowerError> {
+        let idx = self.ops.len().checked_sub(1)
+            .ok_or_else(|| super::ScheduleLowerError::Emit("missing warpgroup operation".into()))?;
         let prev = self.atts.remove(&idx).map(Box::new);
         self.atts.insert(idx, TileOpAttachment::SubWg { wg, inner: prev });
+        Ok(())
     }
 
     pub(crate) fn proxy_fence(&mut self, role: RoleId) {
@@ -899,6 +904,71 @@ impl TiledScheduleBuilder {
 
     pub(crate) fn proxy_fence_scope(&mut self, role: RoleId, scope: Scope) {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope, role });
+    }
+
+    /// Subroles of a warpgroup share the same register allocation. Budget a
+    /// register pair per address and distribute the remainder in hardware
+    /// quanta according to the resident size of each group's fragments.
+    pub(crate) fn balance_warpgroups(
+        &mut self, facts: crate::codegen::legalize::NvidiaTargetFacts, residency: u32,
+    ) -> Result<(), super::ScheduleLowerError> {
+        use rime_facts::catalog::SETMAXNREG;
+        let threads = self.block[0];
+        let entry = SETMAXNREG.below(i64::from((facts.block_registers / residency / threads)
+            .min(facts.thread_registers))) as u32;
+        let ceiling = SETMAXNREG.below(i64::from(facts.thread_registers)) as u32;
+        let quantum = SETMAXNREG.step as u32;
+        let mut groups = BTreeMap::<u32, (u32, u32, u64)>::new();
+        let mut offset = 0;
+        for role in &self.roles {
+            let (width, base, demand) = groups.entry(offset / 128).or_default();
+            *width += role.threads;
+            offset += role.threads;
+            let mut addresses = std::collections::BTreeSet::new();
+            let per_thread = |id: BufferId| self.views[id as usize].elements().div_ceil(u64::from(role.threads));
+            for (i, op) in self.ops.iter().enumerate().filter(|(_, op)| op.role() == role.id) {
+                match op {
+                    ScheduleOp::AsyncCopy { src, dst, .. } => {
+                        addresses.extend([*src, *dst]);
+                        if role.threads >= 128 {
+                            *demand = (*demand).max(per_thread(*src));
+                        }
+                    }
+                    ScheduleOp::Reduce { src, .. } => {
+                        let mut elements = per_thread(*src);
+                        if let Some(TileOpAttachment::Reduce(kind)) = self.atts.get(&i).and_then(TileOpAttachment::unwrap_wrappers)
+                            && let Some(id) = kind.probability_operand()
+                        {
+                            elements += per_thread(id);
+                        }
+                        *demand = (*demand).max(elements);
+                    }
+                    _ => {}
+                }
+            }
+            let pointers = (2 * addresses.len() as u32).div_ceil(quantum) * quantum;
+            *base = (*base).max(SETMAXNREG.lowest as u32 + pointers);
+        }
+        let mut left = entry * threads;
+        for &(width, base, _) in groups.values() {
+            left = left.checked_sub(width * base).filter(|_| base <= ceiling).ok_or_else(||
+                super::ScheduleLowerError::Emit("warpgroup addressing exceeds the resident register file".into()))?;
+        }
+        // Every iteration consumes one unit. Once a role reaches its
+        // per-thread ceiling the next fragment can use the remaining file.
+        while let Some((width, target, _)) = groups.values_mut()
+            .filter(|g| g.2 > 0 && g.1 < ceiling && g.0 * quantum <= left)
+            .min_by_key(|g| u64::from(g.1) * u64::from(threads) / g.2)
+        {
+            *target += quantum;
+            left -= *width * quantum;
+        }
+        let mut offset = 0;
+        for role in &mut self.roles {
+            role.reg_target = Some(groups[&(offset / 128)].1);
+            offset += role.threads;
+        }
+        Ok(())
     }
 
     /// Builds an executable [`PlannedTiledSchedule`] whose shared memory and descriptor box heights
@@ -937,7 +1007,7 @@ impl TiledScheduleBuilder {
                 compact_tail_packing: true,
             }),
         };
-        let smem_bytes = plan_tiled_schedule_smem(&program, target_sm)?;
+        let placement = place_tiled_program(&program, target_sm)?;
         let view_rows = |vid: Option<BufferId>| -> Option<u32> {
             let id = vid?;
             let v = program.schedule.views.iter().find(|v| v.id == id)?;
@@ -951,7 +1021,8 @@ impl TiledScheduleBuilder {
             minnctapersm,
             tma_boxes,
             bindings,
-            smem_bytes,
+            smem_bytes: placement.smem_bytes,
+            placement,
         })
     }
 }

@@ -76,6 +76,7 @@ pub fn optimize_kernel(
     placement::sink(&mut code);
     coalesce::allocate(&mut code);
     code.lower(&mut kernel);
+    crate::codegen::sync_check::check_rings(kernel.body.stmts()?, kernel.body.rings())?;
     Ok(kernel)
 }
 

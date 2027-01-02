@@ -13,6 +13,7 @@
 use std::fmt::{self, Display};
 
 use crate::codegen::ir::PtxType;
+use crate::codegen::semantics::{self, BF16, E2M1, E4M3, E5M2, F16, F32, F64, Format, Rounding};
 
 /// A virtual register by its full PTX name (`%r_stage`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -896,11 +897,258 @@ impl<R: Display> Display for Guard<R> {
     }
 }
 
+/// Two numbers of a narrower type side by side, the first of them in the higher bits.
+const fn pair(to: Format, saturates: bool, high: u64, low: u64) -> u64 {
+    let high = semantics::convert(F32, to, Rounding::Nearest, saturates, high);
+    let low = semantics::convert(F32, to, Rounding::Nearest, saturates, low);
+    semantics::joined(to.width(), high, low)
+}
+
+/// `op` on known operands, by [`semantics`]. `None` where a target only comes near to the result.
+#[inline(always)]
+pub(crate) fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
+    use crate::codegen::typing::Compare;
+    use Rounding::{Down, Nearest, Up, Zero};
+    use semantics as sem;
+    let [a, b, c] = s;
+    // Of a register of 64 bits, those that one of 32 has.
+    let (x, y, z) = (sem::low(32, a), sem::low(32, b), sem::low(32, c));
+    Some(match op {
+        ScalarOp::MovU64 | ScalarOp::MovB64 | ScalarOp::CvtaParamU64 | ScalarOp::CvtaGlobalU64 => a,
+        ScalarOp::MovB32 | ScalarOp::MovF32 | ScalarOp::MovS32 | ScalarOp::MovU32 => x,
+        ScalarOp::CvtS32U32 | ScalarOp::CvtU32S32 | ScalarOp::CvtU32U64 | ScalarOp::CvtU64U32 => x,
+        ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::CvtU16U32 | ScalarOp::CvtU32U16 => sem::low(16, a),
+        ScalarOp::CvtS64S32 => sem::extended(32, a),
+        ScalarOp::MovPred => sem::low(1, a),
+        ScalarOp::SelpF32 | ScalarOp::SelpU32 | ScalarOp::SelpB32 => sem::select(c != 0, x, y),
+        ScalarOp::SelpU16 => sem::low(16, sem::select(c != 0, a, b)),
+        ScalarOp::SelpB64 => sem::select(c != 0, a, b),
+
+        ScalarOp::AndPred | ScalarOp::AndB64 => a & b,
+        ScalarOp::OrPred | ScalarOp::OrB64 => a | b,
+        ScalarOp::XorPred | ScalarOp::XorB64 => a ^ b,
+        ScalarOp::NotPred => sem::not(1, a),
+        ScalarOp::AndB32 => x & y,
+        ScalarOp::OrB32 => x | y,
+        ScalarOp::XorB32 => x ^ y,
+        ScalarOp::NotB32 => sem::not(32, a),
+        ScalarOp::NotB64 => sem::not(64, a),
+        ScalarOp::ShlB32 => sem::shl(32, a, b),
+        ScalarOp::ShlB64 => sem::shl(64, a, b),
+        ScalarOp::ShrU32 => sem::shr(false, 32, a, b),
+        ScalarOp::ShrU64 => sem::shr(false, 64, a, b),
+        ScalarOp::ShrS32 => sem::shr(true, 32, a, b),
+        ScalarOp::ShrS64 => sem::shr(true, 64, a, b),
+        ScalarOp::ShfRB32 => sem::funnel(a, b, c),
+        ScalarOp::PrmtB32 => sem::prmt(a, b, c),
+        ScalarOp::ClzB32 => sem::clz(32, a),
+        ScalarOp::ClzB64 => sem::clz(64, a),
+        ScalarOp::PopcB32 => sem::popc(32, a),
+        ScalarOp::PopcB64 => sem::popc(64, a),
+
+        ScalarOp::AddU32 => sem::int_add(32, a, b),
+        ScalarOp::AddU64 => sem::int_add(64, a, b),
+        ScalarOp::SubU32 => sem::int_sub(32, a, b),
+        ScalarOp::SubU64 => sem::int_sub(64, a, b),
+        ScalarOp::NegS32 => sem::int_neg(32, a),
+        ScalarOp::NegS64 => sem::int_neg(64, a),
+        ScalarOp::AbsS32 => sem::int_abs(32, a),
+        ScalarOp::AbsS64 => sem::int_abs(64, a),
+        ScalarOp::MulLoU32 => sem::mul_lo(32, a, b),
+        ScalarOp::MulLoU64 => sem::mul_lo(64, a, b),
+        ScalarOp::MulHiU64 => sem::mul_hi(64, a, b),
+        ScalarOp::MulWideU32 => sem::mul_wide(a, b),
+        ScalarOp::MadWideU32 => sem::mul_wide(a, b).wrapping_add(c),
+        ScalarOp::MadLoU32 => sem::mad_lo(32, a, b, c),
+        ScalarOp::MadLoU64 => sem::mad_lo(64, a, b, c),
+        ScalarOp::DivU32 => sem::int_div(false, 32, a, b),
+        ScalarOp::DivU64 => sem::int_div(false, 64, a, b),
+        ScalarOp::DivS32 => sem::int_div(true, 32, a, b),
+        ScalarOp::DivS64 => sem::int_div(true, 64, a, b),
+        ScalarOp::RemU32 => sem::int_rem(false, 32, a, b),
+        ScalarOp::RemU64 => sem::int_rem(false, 64, a, b),
+        ScalarOp::RemS32 => sem::int_rem(true, 32, a, b),
+        ScalarOp::RemS64 => sem::int_rem(true, 64, a, b),
+        ScalarOp::MaxU32 => sem::int_min_max(false, true, 32, a, b),
+        ScalarOp::MaxU64 => sem::int_min_max(false, true, 64, a, b),
+        ScalarOp::MaxS32 => sem::int_min_max(true, true, 32, a, b),
+        ScalarOp::MaxS64 => sem::int_min_max(true, true, 64, a, b),
+        ScalarOp::MinU32 => sem::int_min_max(false, false, 32, a, b),
+        ScalarOp::MinU64 => sem::int_min_max(false, false, 64, a, b),
+        ScalarOp::MinS32 => sem::int_min_max(true, false, 32, a, b),
+        ScalarOp::MinS64 => sem::int_min_max(true, false, 64, a, b),
+        ScalarOp::SetpEqS32 | ScalarOp::SetpEqU32 | ScalarOp::SetpEqU64
+        | ScalarOp::SetpNeU32 | ScalarOp::SetpNeU64 | ScalarOp::SetpLtU32
+        | ScalarOp::SetpLtU64 | ScalarOp::SetpLtS32 | ScalarOp::SetpLtS64
+        | ScalarOp::SetpLeU32 | ScalarOp::SetpLeU64 | ScalarOp::SetpLeS32
+        | ScalarOp::SetpLeS64 | ScalarOp::SetpGtU32 | ScalarOp::SetpGtU64
+        | ScalarOp::SetpGtS32 | ScalarOp::SetpGtS64 | ScalarOp::SetpGeU32
+        | ScalarOp::SetpGeU64 | ScalarOp::SetpGeS32 | ScalarOp::SetpGeS64
+        | ScalarOp::SetpEqF32 | ScalarOp::SetpEqF64 | ScalarOp::SetpNeF32
+        | ScalarOp::SetpNeuF32 | ScalarOp::SetpNeuF64 | ScalarOp::SetpLtF32
+        | ScalarOp::SetpLtF64 | ScalarOp::SetpLeF32 | ScalarOp::SetpLeF64
+        | ScalarOp::SetpGtF32 | ScalarOp::SetpGtF64 | ScalarOp::SetpGeF32
+        | ScalarOp::SetpGeF64 | ScalarOp::SetpNanF32 => {
+            let ty = op.typing();
+            if let Some((by, input)) = ty.int_order() {
+                sem::holds(by, input.integer(a), input.integer(b)) as u64
+            } else {
+                let (format, a, b) = if ty.inputs.first()?.bits == 32 { (F32, x, y) } else { (F64, a, b) };
+                (match ty.compare? {
+                    Compare::Ordered(by) => sem::compare(format, by, false, a, b),
+                    Compare::Unordered(by) => sem::compare(format, by, true, a, b),
+                    Compare::Numbers => !format.is_nan(a) && !format.is_nan(b),
+                    Compare::NotNumbers => format.is_nan(a) || format.is_nan(b),
+                }) as u64
+            }
+        }
+
+        ScalarOp::AbsF32 => sem::abs(F32, x),
+        ScalarOp::AbsF64 => sem::abs(F64, a),
+        ScalarOp::NegF32 => sem::neg(F32, x),
+        ScalarOp::NegF64 => sem::neg(F64, a),
+        ScalarOp::AddF32 | ScalarOp::AddRnF32 => sem::add(F32, Nearest, x, y),
+        ScalarOp::AddF32x2 => {
+            let high = sem::add(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32));
+            let low = sem::add(F32, Nearest, x, y);
+            sem::joined(32, high, low)
+        }
+        ScalarOp::AddF64 => sem::add(F64, Nearest, a, b),
+        ScalarOp::SubF32 | ScalarOp::SubRnF32 => sem::sub(F32, Nearest, x, y),
+        ScalarOp::SubF64 => sem::sub(F64, Nearest, a, b),
+        ScalarOp::MulF32 | ScalarOp::MulRnF32 => sem::mul(F32, Nearest, x, y),
+        ScalarOp::MulRnF32x2 => {
+            let high = sem::mul(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32));
+            let low = sem::mul(F32, Nearest, x, y);
+            sem::joined(32, high, low)
+        }
+        ScalarOp::MulF64 => sem::mul(F64, Nearest, a, b),
+        ScalarOp::FmaF32 => sem::fma(F32, Nearest, x, y, z),
+        ScalarOp::FmaF32x2 => {
+            let high = sem::fma(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32), sem::low(32, c >> 32));
+            let low = sem::fma(F32, Nearest, x, y, z);
+            sem::joined(32, high, low)
+        }
+        // Each half its own BF16 `a * b + c`, rounded once; PTX keeps a subnormal operand as it is.
+        ScalarOp::FmaBf16x2 => {
+            let high = sem::fma(BF16, Nearest, sem::low(16, x >> 16), sem::low(16, y >> 16), sem::low(16, z >> 16));
+            let low = sem::fma(BF16, Nearest, sem::low(16, x), sem::low(16, y), sem::low(16, z));
+            sem::joined(16, high, low)
+        }
+        ScalarOp::FmaF64 => sem::fma(F64, Nearest, a, b, c),
+        ScalarOp::DivF32 => sem::div(F32, Nearest, x, y),
+        ScalarOp::DivF64 => sem::div(F64, Nearest, a, b),
+        ScalarOp::SqrtApproxF32 | ScalarOp::SqrtF32 => sem::sqrt(F32, Nearest, x),
+        ScalarOp::SqrtF64 => sem::sqrt(F64, Nearest, a),
+        ScalarOp::MaxF32 => sem::min_max(F32, true, false, x, y),
+        ScalarOp::MinF32 => sem::min_max(F32, false, false, x, y),
+        ScalarOp::MaxNanF32 => sem::min_max(F32, true, true, x, y),
+        ScalarOp::MinNanF32 => sem::min_max(F32, false, true, x, y),
+        ScalarOp::RoundF32 => sem::whole(F32, Nearest, x),
+        ScalarOp::RoundF64 => sem::whole(F64, Nearest, a),
+        ScalarOp::FloorF32 => sem::whole(F32, Down, x),
+        ScalarOp::FloorF64 => sem::whole(F64, Down, a),
+        ScalarOp::CeilF32 => sem::whole(F32, Up, x),
+        ScalarOp::CeilF64 => sem::whole(F64, Up, a),
+        ScalarOp::TruncF32 => sem::whole(F32, Zero, x),
+        ScalarOp::TruncF64 => sem::whole(F64, Zero, a),
+
+        ScalarOp::CvtF64F32 => sem::convert(F32, F64, Nearest, false, x),
+        ScalarOp::CvtF32F64 => sem::convert(F64, F32, Nearest, false, a),
+        ScalarOp::CutF32F64 => sem::convert(F64, F32, Zero, false, a),
+        ScalarOp::CvtF32U32 => sem::int_to_float(F32, Nearest, false, 32, a),
+        ScalarOp::CvtF32S32 => sem::int_to_float(F32, Nearest, true, 32, a),
+        ScalarOp::CvtF32U64 => sem::int_to_float(F32, Nearest, false, 64, a),
+        ScalarOp::CvtF32S64 => sem::int_to_float(F32, Nearest, true, 64, a),
+        ScalarOp::CutF32U32 => sem::int_to_float(F32, Zero, false, 32, a),
+        ScalarOp::CutF32S32 => sem::int_to_float(F32, Zero, true, 32, a),
+        ScalarOp::CutF32U64 => sem::int_to_float(F32, Zero, false, 64, a),
+        ScalarOp::CutF32S64 => sem::int_to_float(F32, Zero, true, 64, a),
+        ScalarOp::CvtF64U32 => sem::int_to_float(F64, Nearest, false, 32, a),
+        ScalarOp::CvtF64S32 => sem::int_to_float(F64, Nearest, true, 32, a),
+        ScalarOp::CvtF64U64 => sem::int_to_float(F64, Nearest, false, 64, a),
+        ScalarOp::CvtF64S64 => sem::int_to_float(F64, Nearest, true, 64, a),
+        ScalarOp::CvtU32F32 => sem::float_to_int(F32, Zero, false, 32, x),
+        ScalarOp::CvtS32F32 => sem::float_to_int(F32, Zero, true, 32, x),
+        ScalarOp::CvtU64F32 => sem::float_to_int(F32, Zero, false, 64, x),
+        ScalarOp::CvtS64F32 => sem::float_to_int(F32, Zero, true, 64, x),
+        ScalarOp::CvtU32F64 => sem::float_to_int(F64, Zero, false, 32, a),
+        ScalarOp::CvtS32F64 => sem::float_to_int(F64, Zero, true, 32, a),
+        ScalarOp::CvtU64F64 => sem::float_to_int(F64, Zero, false, 64, a),
+        ScalarOp::CvtS64F64 => sem::float_to_int(F64, Zero, true, 64, a),
+
+        ScalarOp::CvtF32Bf16 => sem::convert(BF16, F32, Nearest, false, sem::low(16, a)),
+        ScalarOp::CvtF32F16 => sem::convert(F16, F32, Nearest, false, sem::low(16, a)),
+        ScalarOp::CvtBf16F32 => sem::convert(F32, BF16, Nearest, false, x),
+        ScalarOp::CvtF16F32 => sem::convert(F32, F16, Nearest, false, x),
+        ScalarOp::CvtBf16x2F32 => pair(BF16, false, x, y),
+        ScalarOp::CvtF16x2F32 => pair(F16, false, x, y),
+        ScalarOp::CvtE4m3x2F32 => pair(E4M3, true, x, y),
+        ScalarOp::CvtE5m2x2F32 => pair(E5M2, true, x, y),
+        ScalarOp::CvtE2m1x2F32 => pair(E2M1, true, x, y),
+        ScalarOp::CvtF16x2E2m1x2 | ScalarOp::CvtF16x2E4m3x2 | ScalarOp::CvtF16x2E5m2x2 => {
+            let from = match op {
+                ScalarOp::CvtF16x2E2m1x2 => E2M1,
+                ScalarOp::CvtF16x2E4m3x2 => E4M3,
+                _ => E5M2,
+            };
+            let convert = |bits| sem::convert(from, F16, Nearest, false, sem::low(from.width(), bits));
+            sem::joined(16, convert(a >> from.width()), convert(a))
+        }
+
+        ScalarOp::DivApproxF32
+        | ScalarOp::DivFullF32
+        | ScalarOp::Ex2F32
+        | ScalarOp::Ex2FtzF32
+        | ScalarOp::Lg2F32
+        | ScalarOp::Lg2FtzF32
+        | ScalarOp::RcpF32
+        | ScalarOp::RcpFtzF32
+        | ScalarOp::RsqrtF32
+        | ScalarOp::RsqrtFtzF32
+        | ScalarOp::TanhF32 => return None,
+    })
+}
+
 /// One line of a kernel body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtxStmt<R = Reg> {
     Label(String),
     Op { guard: Option<Guard<R>>, inst: PtxInst<R> },
+}
+
+pub(crate) fn register(name: &str) -> Operand { Operand::Reg(name.into()) }
+pub(crate) fn immediate(value: u64) -> Operand { Operand::Imm(Imm::Dec(value)) }
+
+/// The coordinate and copy builders write typed instructions. Kernels
+/// retaining a textual prologue use the same printer as the module.
+pub(crate) trait EmitPtx {
+    fn emit(&mut self, op: PtxStmt);
+    fn emit_all<const N: usize>(&mut self, ops: [PtxStmt; N]) {
+        for op in ops { self.emit(op); }
+    }
+}
+
+impl EmitPtx for Vec<PtxStmt> {
+    fn emit(&mut self, op: PtxStmt) { self.push(op); }
+}
+
+impl EmitPtx for Vec<String> {
+    fn emit(&mut self, op: PtxStmt) { self.push(op.to_string()); }
+}
+
+impl PtxStmt {
+    pub fn instruction(inst: PtxInst) -> Self {
+        Self::Op { inst, guard: None }
+    }
+
+    pub fn scalar<const N: usize>(op: ScalarOp, dst: &str, srcs: [Operand; N]) -> Self {
+        Self::instruction(PtxInst::Scalar { op, dst: dst.into(), srcs: Vec::from(srcs) })
+    }
+
+    pub fn guarded(pred: &str, negated: bool, inst: PtxInst) -> Self {
+        Self::Op { guard: Some(Guard { pred: pred.into(), negated }), inst }
+    }
 }
 
 impl<R: Display> Display for PtxStmt<R> {

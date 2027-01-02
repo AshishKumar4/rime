@@ -71,7 +71,7 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc_abs, encode_tcgen05_smem_desc_b128_atom32b, swizzle_lbo_sbo,
     swizzle_mn_major_b128_atom32b_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::sync_check::{
     AUX_STAGERS, CONSUMERS, Consumed, OwnedArrival, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
 };
@@ -87,7 +87,7 @@ pub(crate) fn blackwell_dense_a_zero_bytes_per_cta(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
 ) -> u32 {
-    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if !matches!(plan.exec_family(), ProductPath::Tcgen05)
         || !req.kind.is_dense()
         || !plan.uses_tma
     {
@@ -119,13 +119,13 @@ pub enum PipelineMode {
 /// Derives the unified pipeline mode for a Stage 4 GEMM kernel.
 pub const fn derive_pipeline_mode(
     _req: GemmPlanRequest,
-    exec_family: NvidiaIsaFamily,
+    exec_family: ProductPath,
     _uses_tma: bool,
 ) -> PipelineMode {
     match exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => PipelineMode::WarpSpecializedTcgen05,
-        NvidiaIsaFamily::HopperWgmmaTma => PipelineMode::WarpSpecializedHopper,
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductPath::Tcgen05 => PipelineMode::WarpSpecializedTcgen05,
+        ProductPath::Wgmma => PipelineMode::WarpSpecializedHopper,
+        ProductPath::MmaSync(_) => {
             PipelineMode::PipelinedMmaSync
         }
     }
@@ -1555,7 +1555,7 @@ fn blackwell_gmm_ep128_dims(
     has_elem_ops: bool,
 ) -> Option<(u32, u32)> {
     let exec_family = plan.exec_family();
-    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if !exec_family.uses_tmem()
         || !matches!(req.kind, GemmKernelKind::GroupedGmm)
         || !matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
         || !matches!(req.epilogue, GemmEpilogue::Plain)
@@ -3486,7 +3486,7 @@ pub(crate) const fn blackwell_epilogue_narrow(
     plan: GemmLaunchPlan,
 ) -> bool {
     let exec_family = plan.exec_family();
-    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if !exec_family.uses_tmem()
         || req.epilogue.is_gated_packed()
         || req.scale_mode.is_per_step()
         || super::plan::is_blackwell_dense_swapped_ab(req, plan)
@@ -4829,7 +4829,7 @@ fn emit_ring_rejoin_dealloc(
 /// least three ring stages. The emitter and cost model share this rule.
 pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool) -> bool {
     use super::plan::GemmKernelKind;
-    matches!(target, TargetSm::Sm103a)
+    target.supports_k96()
         && matches!(req.dtype, MmaDType::NvFp4)
         && matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)

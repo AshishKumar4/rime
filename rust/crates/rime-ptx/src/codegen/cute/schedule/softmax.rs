@@ -1,7 +1,7 @@
 //! Masked softmax reconstruction and pullback over register and tensor-memory fragments.
 
 use super::fragment::{
-    Domain, IndexSlots,
+    Projected, Site,
     emit_ring_or_static_smem_addr, emit_softcap_from_z_f32,
     emit_tmem_ld_issue_at, emit_tmem_row_at, emit_warp_all_visible,
 };
@@ -11,7 +11,7 @@ use crate::codegen::cute;
 use rime_schedule::ir::{BufferId, ScalarDType, TensorView};
 use rime_schedule::tile_graph::{FragmentTurn, ProbabilityInput, ProbabilityStore, ReduceKind, TileMask};
 
-fn emit_softcap_z(body: &mut Vec<String>, spec: &Domain<'_>, sr: &str, z: &str) {
+fn emit_softcap_z(body: &mut Vec<String>, spec: &Projected<'_>, sr: &str, z: &str) {
     let div = if spec.exact_softcap { "div.rn.f32" } else { "div.approx.f32" };
     body.push(format!("{div} {z}, {sr}, %f_cap;"));
 }
@@ -79,7 +79,7 @@ fn emit_load_stats_v4_f32(body: &mut Vec<String>, pfx: &str, addr: &str, c8: u32
 /// for deferred SMEM-free wait (`on_before_first_store`) and per-chunk SMEM/cluster stores (`on_store`).
 fn emit_paired_chunks(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     ex2: &str,
     tag: &str,
     mut on_before_first_store: impl FnMut(&mut Vec<String>),
@@ -120,7 +120,7 @@ fn emit_paired_chunks(
     }
 }
 
-fn emit_column_mask(body: &mut Vec<String>, spec: &Domain<'_>, base: &str, width: u32) {
+fn emit_column_mask(body: &mut Vec<String>, spec: &Projected<'_>, base: &str, width: u32) {
     let low = if spec.mask == TileMask::Full { "mov" } else { "max" };
     let key = if spec.mask == TileMask::Full { "" } else { ", %r_kv_tok" };
     body.extend([
@@ -187,7 +187,7 @@ fn emit_column_mask(body: &mut Vec<String>, spec: &Domain<'_>, base: &str, width
 
 /// Preloads 8 columns of negated `LSE` (and negated `lse_tail` when `spec.residual`) as packed
 /// `.b64` `f32x2` pairs outside `@!%p_vm` branching so SMEM loads overlap TMEM waits and BF16 packing.
-fn emit_column_stats_preload(body: &mut Vec<String>, spec: &Domain<'_>, col8: u32) {
+fn emit_column_stats_preload(body: &mut Vec<String>, spec: &Projected<'_>, col8: u32) {
     if spec.softcap {
         return;
     }
@@ -238,7 +238,7 @@ fn emit_masked_gradient_pair(body: &mut Vec<String>, p: u32, c0: u32) {
 /// Apply visibility and singleton-gradient masking to an eight-column panel.
 fn emit_column_mask_8col(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     q_base_reg: &str,
     reg_off: u32,
     col8: u32,
@@ -261,7 +261,7 @@ fn emit_column_mask_8col(
 /// When no scalar softcap derivative is needed, pack each pair into one f32x2 operation.
 fn emit_column_8col_alu(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     ex2: &str,
     q_base_reg: &str,
     reg_off: u32,
@@ -373,7 +373,7 @@ fn emit_column_8col_alu(
     }
 }
 
-fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Domain<'_>) {
+fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Projected<'_>) {
     body.extend([
         "add.u32 %r_step_a, %r_kv_wg_base, 63;".into(),
         "setp.lt.u32 %p_whole, %r_step_a, %r_seq_kv;".into(),
@@ -434,7 +434,7 @@ type PairedStores = (u32, u32, Option<u32>);
 
 pub(super) fn emit_softmax_gradient(
     body: &mut Vec<String>,
-    spec: &Domain<'_>,
+    spec: &Projected<'_>,
     (kind, op_idx, src_v, dst_v): (ReduceKind, usize, &TensorView, &TensorView),
     (p_view_info, reg_width): (Option<(BufferId, ScalarDType)>, Option<u32>),
     [s_slice, aux_slice, dst_slice, saved_slice]: [Option<&TmemSlice>; 4],
@@ -443,7 +443,7 @@ pub(super) fn emit_softmax_gradient(
         StatAddress,
         StatAddress,
     ),
-    (pair_smem_dsts, mut publish_waits, sparse_bits, aux_off): (
+    (pair_smem_dsts, mut publish_waits, sparse_bits, _aux_off): (
         Option<PairedStores>, Vec<String>, bool, u32,
     ),
 ) -> Result<(), ScheduleLowerError> {
@@ -470,12 +470,11 @@ pub(super) fn emit_softmax_gradient(
                 req_sl(aux_slice, "pullback requires TMEM dp_view slice")?,
                 req_sl(dst_slice, "pullback requires TMEM dst slice")?,
             );
-            let aux = IndexSlots::at(aux_off);
             let fast_vis = spec.fast_mask;
             let dq_unmasked = fast_vis && !spec.sparse_mask;
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, false);
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, false);
-            spec.coordinates.row_mask(body, aux.slots_off, op_idx);
+            spec.effects.apply(body, Site::RowMask(op_idx))?;
             if dq_unmasked {
                 emit_warp_all_visible(body);
             }
@@ -498,12 +497,11 @@ pub(super) fn emit_softmax_gradient(
                         body.push(format!("@%p_vm bra L_TDQ_NM_{op_idx}_{half}_{g8};"));
                     }
                     for i in 0..8u32 {
-                        let (col, s) = (c8 + i, format!("%f_s{}", r0 + i));
+                        let col = c8 + i;
                         if !fast_vis {
                             body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
                         }
-                        let stands = spec.coordinates.column_predicate(body, col, &s);
-                        body.push(format!("selp.f32 {s}, {s}, 0f00000000, {stands};"));
+                        spec.effects.apply(body, Site::Column { op: op_idx, column: col })?;
                     }
                     if dq_unmasked {
                         body.push(format!("L_TDQ_NM_{op_idx}_{half}_{g8}:"));

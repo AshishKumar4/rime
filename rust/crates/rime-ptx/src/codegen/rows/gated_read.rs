@@ -26,7 +26,7 @@ use crate::codegen::hooks::{
     Axis, Binary, Builder, Coordinate, Dtype, Extent, HookError, Index, Node, Program, Unary, Value,
 };
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
@@ -54,7 +54,7 @@ use crate::codegen::rows::row_map::{
 pub(crate) fn gated_read_target_regs(spec: GatedReadSpec, facts: NvidiaTargetFacts) -> u32 {
     if spec.backward
         && spec.has_other
-        && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && matches!(facts.family, ProductPath::MmaSync(false))
     {
         80
     } else {

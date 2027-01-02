@@ -396,7 +396,8 @@ pub struct AttentionSurface {
     /// (`<= 65535`) when `batch > 65535`, while keeping natural `[q_blks, batch, z]` whenever `batch <= 65535`.
     pub batch_on_x: bool,
     /// Backward (`!walks_keys`, `!deterministic`, `!bias_grads`): split `gqa_ratio` query heads across this many
-    /// CTAs (`0` or `1` = unsplit; `> 1` must divide `gqa_ratio`), each CTA writing its partial `dK`/`dV` once at
+    /// CTAs. Packed heads partition the clipped query-tile range instead.
+    /// Each CTA writes its partial `dK`/`dV` once at
     /// epilogue via atomic adds into pre-zeroed `dK`/`dV` outputs (`zeroed_ret_indices`).
     pub gqa_splits: u32,
     /// Forward (`Bf16`/`F16`, non-partial): write `O` directly in the queries' 16-bit dtype instead of FP32,

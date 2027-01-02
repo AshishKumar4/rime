@@ -199,8 +199,7 @@ pub struct ViewTileMap {
 }
 
 /// Optional logit softcap, causal/window bounds, ragged query bounds, segment IDs (with doc-0
-/// exclusion), and per-batch `q_start` offset shared by `OnlineSoftmax`, `SoftmaxBwdAccumD`, and
-/// `SoftmaxBwdGrad`.
+/// exclusion), and per-batch `q_start` offset shared by `OnlineSoftmax` and `SoftmaxPullback`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct AttentionScoreConfig {
     /// Optional logit softcap (`> 0.0` finite; `0` = disabled): `cap * tanh(scale * QK^T / cap)`
@@ -269,6 +268,7 @@ pub enum ProbabilityInput {
     Recompute {
         gradient: BufferId,
         stats: LogNormalizer,
+        scores: Option<ScoreTransform>,
         save: Option<ProbabilityStore>,
     },
 }
@@ -289,38 +289,12 @@ pub enum ReduceKind {
         kv_bounds_from: Option<(BufferId, usize)>,
         score_cfg: AttentionScoreConfig,
     },
-    SoftmaxBwdAccumD {
-        dp_view: BufferId,
-        lse_view: BufferId,
-        mask_view: Option<BufferId>,
-        bias_view: Option<BufferId>,
-        vis_view: Option<BufferId>,
-        scale_bits: u32,
-        kv_bounds_from: Option<(BufferId, usize)>,
-        score_cfg: AttentionScoreConfig,
-        lse_log2: bool,
-    },
-    SoftmaxBwdGrad {
-        dp_view: BufferId,
-        lse_view: BufferId,
-        d_view: BufferId,
-        p_view: BufferId,
-        mask_view: Option<BufferId>,
-        bias_view: Option<BufferId>,
-        vis_view: Option<BufferId>,
-        d_out_view: Option<BufferId>,
-        dbias_view: Option<BufferId>,
-        scale_bits: u32,
-        kv_bounds_from: Option<(BufferId, usize)>,
-        score_cfg: AttentionScoreConfig,
-        lse_log2: bool,
-    },
     /// Base-2 normalization and its pullback. The reduction axis identifies the
     /// varying dimension of the logits, the other dimension indexes statistics.
     Normalize { stats: LogNormalizer, dst_tmem_slice: Option<TmemSlicePlacement> },
     SoftmaxPullback {
         probability: ProbabilityInput,
-        d_view: BufferId,
+        output: PullbackOutput,
         dst_tmem_slice: Option<TmemSlicePlacement>,
     },
     /// Post-KV-loop FlashAttention forward finalization anchored on
@@ -332,7 +306,7 @@ pub enum ReduceKind {
     FlashSoftmaxFinalize {
         max_view: BufferId,
         sum_view: BufferId,
-        lse_view: BufferId,
+        stats: LogNormalizer,
         sinks_view: Option<BufferId>,
         q_bounds_from: Option<(BufferId, usize)>,
         lse_log2: bool,
@@ -343,7 +317,7 @@ pub enum ReduceKind {
     /// (so 1 key + 1 sink never fires the singleton shortcut) and emits `dSinks = -P_sink * D`
     /// (strictly `0.0` on empty/doc-0/OOB-q rows and non-finite sinks; reduced across live `q` into
     /// `[1]` for per-head sinks or stored per-row `[M]` for per-query sinks).
-    FlashSoftmaxSinkBwd {
+    SinkPullback {
         lse_view: BufferId,
         vis_view: BufferId,
         sinks_view: Option<BufferId>,
@@ -453,19 +427,49 @@ pub enum ReduceKind {
     },
 }
 
-/// Shared inputs of the two backward softmax passes.
-#[derive(Debug, Clone, Copy)]
-pub struct SoftmaxBackward {
-    pub dp_view: BufferId,
-    pub lse_view: BufferId,
+/// A score tile can be transformed before normalization. Visibility is
+/// produced with the row dot product and consumed by the gradient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScoreTransform {
     pub mask_view: Option<BufferId>,
     pub bias_view: Option<BufferId>,
     pub vis_view: Option<BufferId>,
-    pub dbias_view: Option<BufferId>,
     pub scale_bits: u32,
     pub kv_bounds_from: Option<(BufferId, usize)>,
     pub score_cfg: AttentionScoreConfig,
     pub lse_log2: bool,
+}
+
+/// The row statistic D = sum(P * dP), or P * (dP - D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PullbackOutput {
+    Dot,
+    Gradient {
+        d_view: BufferId,
+        d_out_view: Option<BufferId>,
+        dbias_view: Option<BufferId>,
+    },
+}
+
+impl PullbackOutput {
+    pub fn gradient(d_view: BufferId) -> Self {
+        Self::Gradient { d_view, d_out_view: None, dbias_view: None }
+    }
+}
+
+impl ScoreTransform {
+    pub fn pullback(
+        self, gradient: BufferId, lse: BufferId, output: PullbackOutput, save: Option<BufferId>,
+    ) -> ReduceKind {
+        ReduceKind::SoftmaxPullback {
+            probability: ProbabilityInput::Recompute {
+                gradient, stats: LogNormalizer { value: lse, residual: self.score_cfg.lse_tail_view },
+                scores: Some(self),
+                save: save.map(|view| ProbabilityStore { view, tmem: None, peer: None, turn: FragmentTurn::Fixed(0) }),
+            },
+            output, dst_tmem_slice: None,
+        }
+    }
 }
 
 impl ReduceKind {
@@ -492,20 +496,18 @@ impl ReduceKind {
         }
     }
 
-    pub fn softmax_backward(self) -> Option<SoftmaxBackward> {
-        match self {
-            Self::SoftmaxBwdAccumD {
-                dp_view, lse_view, mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
-            } => Some(SoftmaxBackward {
-                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view: None, scale_bits, kv_bounds_from, score_cfg, lse_log2,
-            }),
-            Self::SoftmaxBwdGrad {
-                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2, ..
-            } => Some(SoftmaxBackward {
-                dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
-            }),
-            _ => None,
-        }
+    pub fn pullback_writes(self) -> impl Iterator<Item = BufferId> {
+        let store = self.probability_store();
+        let extra = match self {
+            Self::SoftmaxPullback {
+                output: PullbackOutput::Dot,
+                probability: ProbabilityInput::Recompute { scores: Some(scores), .. }, ..
+            } => [scores.vis_view, None],
+            Self::SoftmaxPullback { output: PullbackOutput::Gradient { d_out_view, dbias_view, .. }, .. } =>
+                [d_out_view, dbias_view],
+            _ => [None, None],
+        };
+        [store.map(|s| s.view), store.and_then(|s| s.peer)].into_iter().chain(extra).flatten()
     }
 
     pub fn visit_auxiliary_views<E>(
@@ -527,39 +529,6 @@ impl ReduceKind {
                 }
                 visit(p_view, false)?;
             }
-            Self::SoftmaxBwdAccumD { dp_view, lse_view, mask_view, bias_view, vis_view, score_cfg, .. } => {
-                for id in [dp_view, lse_view]
-                    .into_iter()
-                    .chain(mask_view)
-                    .chain(bias_view)
-                    .chain(score_cfg.auxiliary_views())
-                {
-                    read(id)?;
-                }
-                if let Some(id) = vis_view {
-                    visit(id, false)?;
-                }
-            }
-            Self::SoftmaxBwdGrad {
-                dp_view, lse_view, d_view, p_view, mask_view, bias_view, vis_view, d_out_view, dbias_view, score_cfg, ..
-            } => {
-                for id in [dp_view, lse_view, d_view]
-                    .into_iter()
-                    .chain(mask_view)
-                    .chain(bias_view)
-                    .chain(vis_view)
-                    .chain(score_cfg.auxiliary_views())
-                {
-                    read(id)?;
-                }
-                visit(p_view, false)?;
-                if let Some(id) = d_out_view {
-                    visit(id, false)?;
-                }
-                if let Some(id) = dbias_view {
-                    visit(id, false)?;
-                }
-            }
             Self::Normalize { .. } | Self::SoftmaxPullback { .. } => {
                 if let Some(view) = self.probability_operand() {
                     read(view)?;
@@ -568,19 +537,34 @@ impl ReduceKind {
                     read(stats.value)?;
                     if let Some(tail) = stats.residual { read(tail)?; }
                 }
-                if let Self::SoftmaxPullback { d_view, .. } = self { read(d_view)?; }
-                if let Some(store) = self.probability_store() {
-                    visit(store.view, false)?;
-                    if let Some(peer) = store.peer { visit(peer, false)?; }
+                if let Self::SoftmaxPullback { probability, output, .. } = self {
+                    if let PullbackOutput::Gradient { d_view, .. } = output {
+                        read(d_view)?;
+                    }
+                    if let ProbabilityInput::Recompute { scores: Some(scores), .. } = probability {
+                        let cfg = scores.score_cfg;
+                        for id in [scores.mask_view, scores.bias_view, cfg.q_seg_view, cfg.kv_seg_view, cfg.q_start_view]
+                            .into_iter().flatten()
+                        {
+                            read(id)?;
+                        }
+                        if output != PullbackOutput::Dot && let Some(id) = scores.vis_view {
+                            read(id)?;
+                        }
+                    }
+                    for id in self.pullback_writes() {
+                        visit(id, false)?;
+                    }
                 }
             }
-            Self::FlashSoftmaxFinalize { max_view, sum_view, lse_view, sinks_view, .. } => {
+            Self::FlashSoftmaxFinalize { max_view, sum_view, stats, sinks_view, .. } => {
                 for id in [max_view, sum_view].into_iter().chain(sinks_view) {
                     read(id)?;
                 }
-                visit(lse_view, false)?;
+                visit(stats.value, false)?;
+                if let Some(id) = stats.residual { visit(id, false)?; }
             }
-            Self::FlashSoftmaxSinkBwd { lse_view, vis_view, sinks_view, dsinks_view, .. } => {
+            Self::SinkPullback { lse_view, vis_view, sinks_view, dsinks_view, .. } => {
                 for id in [lse_view, vis_view].into_iter().chain(sinks_view) {
                     read(id)?;
                 }
@@ -791,11 +775,32 @@ pub enum LoopWalkOrder {
     ReverseCausal,
 }
 
+/// Coordinates and score rules belong to the iteration schedule. The
+/// launch ABI supplies tensor addresses and scalar bindings only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TileProjection {
+    pub mask: TileMask,
+    pub tile_rows: u32,
+    pub packed: u32,
+    pub group: u32,
+    pub walk_columns: bool,
+    pub max_tiles: u32,
+    pub uses_pdl: bool,
+    pub accurate: bool,
+    pub output_only: bool,
+    pub softcap: bool,
+    pub exact_softcap: bool,
+    pub residual: bool,
+    pub fast_mask: bool,
+    pub sparse_mask: bool,
+}
+
 /// Runtime-parametric loop iteration domain attached to `ScheduleOp::LoopStart`.
 /// Separates accepted iteration `ordinal` (ring slot, parity, first-accum predicate) from
 /// physical token `origin` (masking, RoPE, stats, TMA coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LoopDomain {
+    pub projection: TileProjection,
     pub walk_order: LoopWalkOrder,
     pub tile_step: u32,
     /// True when trip count and origins derive from runtime sequence/mask bounds.
@@ -832,6 +837,25 @@ pub enum FragmentMap {
 pub struct SparseTraversal {
     pub ring: crate::ir::RingId,
     pub completion: Option<[crate::ir::BarrierId; 2]>,
+}
+
+/// Physical scale order selected by the consumer of a block-scaled tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScaleLayout {
+    Linear,
+    Tile128x4,
+}
+
+impl ScaleLayout {
+    pub const ROWS: u32 = 128;
+    pub const BLOCKS: u32 = 4;
+    pub const LINES: u32 = 32;
+    pub const LINE_BYTES: u32 = Self::ROWS / Self::LINES * Self::BLOCKS;
+
+    pub const fn tiled_shape(rows: u64, blocks: u64) -> [u64; 4] {
+        [rows.div_ceil(Self::ROWS as u64), blocks.div_ceil(Self::BLOCKS as u64),
+         Self::LINES as u64, Self::LINE_BYTES as u64]
+    }
 }
 
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
@@ -896,6 +920,11 @@ pub enum TileOpAttachment {
     /// writes exact zero; otherwise preserves `data[r, c]`. Used to sanitize doc-0 padding rows
     /// in staged buffers before contractions so `NaN` payloads cannot poison live rows via `0 * NaN`.
     ZeroMaskedRows,
+    /// [slot, column] values and one I32 destination per slot. The
+    /// token result has independent capacity and is initialized to zero.
+    IndexedAdd { divisor: u32 },
+    /// One scale per contiguous row block and one E4M3 byte per value.
+    BlockQuantize { scales: BufferId, block: u32, layout: ScaleLayout },
     /// Override binary operator (`Add`/`Sub`/`Mul`) on `ScheduleOp::Elementwise`.
     ElementwiseOp(ElementwiseBinOp),
     /// Dynamic ragged grouped MoE GEMM (`GMM` / `TGMM`) lowered over contiguous packed token
@@ -1188,6 +1217,11 @@ impl TiledProgram {
             }
             ScheduleOp::Product { acc, .. } => write(acc, mode),
             ScheduleOp::Elementwise { output, .. } => match attachment {
+                Some(TileOpAttachment::IndexedAdd { .. }) => write(output, DrainMode::ReduceAdd),
+                Some(TileOpAttachment::BlockQuantize { scales, .. }) => {
+                    write(output, mode);
+                    write(*scales, mode);
+                }
                 Some(TileOpAttachment::RowProgram { outputs, .. })
                 | Some(TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                     for &(oid, _) in outputs {
@@ -1213,22 +1247,16 @@ impl TiledProgram {
                         ReduceKind::OnlineSoftmax { p_view, sum_view, acc_view, .. } => {
                             [p_view, sum_view].into_iter().chain(acc_view).for_each(aux);
                         }
-                        ReduceKind::SoftmaxBwdAccumD { vis_view, .. } => vis_view.into_iter().for_each(aux),
-                        ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, dbias_view, .. } => {
-                            std::iter::once(p_view).chain(d_out_view).chain(dbias_view).for_each(aux);
+                        ReduceKind::FlashSoftmaxFinalize { stats, .. } => {
+                            aux(stats.value);
+                            stats.residual.into_iter().for_each(aux);
                         }
-                        ReduceKind::FlashSoftmaxFinalize { lse_view, .. } => aux(lse_view),
-                        ReduceKind::FlashSoftmaxSinkBwd { dsinks_view, .. } => dsinks_view.into_iter().for_each(aux),
+                        ReduceKind::SinkPullback { dsinks_view, .. } => dsinks_view.into_iter().for_each(aux),
                         ReduceKind::RmsNorm { inv_view, .. }
                         | ReduceKind::GatedRmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
                         ReduceKind::RmsNormBwd { dw_view, .. } => dw_view.into_iter().for_each(aux),
                         ReduceKind::PerKeyIntraGrad { dk_view, .. } => aux(dk_view),
-                        ReduceKind::SoftmaxPullback { .. } => {
-                            if let Some(store) = kind.probability_store() {
-                                aux(store.view);
-                                store.peer.into_iter().for_each(aux);
-                            }
-                        }
+                        ReduceKind::SoftmaxPullback { .. } => kind.pullback_writes().for_each(aux),
                         ReduceKind::Sum
                         | ReduceKind::Max
                         | ReduceKind::Normalize { .. }
@@ -1661,6 +1689,51 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
     validate_tiled_program_with_access_plan(prog, None)
 }
 
+pub(crate) fn validate_row_transfer(
+    att: &TileOpAttachment, op: &ScheduleOp, views: &[TensorView],
+) -> Result<(), &'static str> {
+    let ScheduleOp::Elementwise { inputs, output, .. } = op else { return Err("expected an elementwise transfer") };
+    let view = |id| views.iter().find(|v| v.id == id).ok_or("unknown transfer view");
+    let src = view(*inputs.first().ok_or("missing transfer input")?)?;
+    let dst = view(*output)?;
+    let [rows, cols] = src.shape[..] else { return Err("row transfer expects a matrix") };
+    if !matches!(src.dtype, ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F32)
+        || !dst.is_output || dst.space != MemorySpace::Gmem
+    {
+        return Err("row transfer requires floating values and a global destination");
+    }
+    match att {
+        TileOpAttachment::IndexedAdd { divisor } => {
+            if *divisor == 0 { return Err("route IDs need a positive divisor"); }
+            let [_, index] = inputs[..] else { return Err("indexed reduction expects values and token IDs") };
+            let ids = view(index)?;
+            if ids.dtype != ScalarDType::I32 || ids.shape != [rows] || dst.dtype != ScalarDType::F32
+                || !matches!(dst.shape.as_slice(), [_, n] if *n == cols)
+            {
+                return Err("expected I32[slots] indices and F32[tokens, columns] result");
+            }
+        }
+        TileOpAttachment::BlockQuantize { scales, block, layout } => {
+            let scale = view(*scales)?;
+            if *block == 0 || inputs.len() != 1 || dst.dtype != ScalarDType::F8E4M3 || dst.shape != src.shape
+                || !scale.is_output || scale.space != MemorySpace::Gmem
+            {
+                return Err("quantization needs a nonempty block, matching E4M3 result and scale output");
+            }
+            let blocks = cols.div_ceil(u64::from(*block));
+            let valid = match layout {
+                ScaleLayout::Linear => scale.shape == [rows, blocks]
+                    && matches!(scale.dtype, ScalarDType::F32 | ScalarDType::I8),
+                ScaleLayout::Tile128x4 => scale.shape == ScaleLayout::tiled_shape(rows, blocks)
+                    && scale.dtype == ScalarDType::I8,
+            };
+            if !valid { return Err("block scale storage does not match the consumer layout"); }
+        }
+        _ => return Err("expected a row transfer"),
+    }
+    Ok(())
+}
+
 /// Shared structural validator for [`TileOpAttachment::ZeroMaskedRows`] used by both
 /// `ir.rs::verify_op_contracts` and `tile_graph.rs::validate_tiled_program_with_access_plan`.
 pub(crate) fn validate_zero_masked_rows_views(
@@ -1939,11 +2012,23 @@ pub fn validate_tiled_program_with_access_plan(
                             });
                         }
                     }
-                } else if let Some(SoftmaxBackward {
-                    dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, ..
-                }) = kind.softmax_backward() {
-                    let is_grad = matches!(kind, ReduceKind::SoftmaxBwdGrad { .. });
-                    let tag = if is_grad { "SoftmaxBwdGrad" } else { "SoftmaxBwdAccumD" };
+                } else if let ReduceKind::SoftmaxPullback {
+                    probability: ProbabilityInput::Recompute {
+                        gradient: dp_view, stats, save,
+                        scores: Some(ScoreTransform {
+                            mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, ..
+                        }),
+                    }, output, dst_tmem_slice,
+                } = *kind {
+                    let tag = "SoftmaxPullback";
+                    if stats.residual != score_cfg.lse_tail_view || dst_tmem_slice.is_some()
+                        || save.is_some_and(|s| s.tmem.is_some() || s.peer.is_some() || s.turn != FragmentTurn::Fixed(0))
+                        || (output == PullbackOutput::Dot) == save.is_some()
+                    {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx, detail: "inconsistent score statistics or probability destination".into(),
+                        });
+                    }
                     if axis != 1 || !f32::from_bits(scale_bits).is_finite() {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -1980,10 +2065,11 @@ pub fn validate_tiled_program_with_access_plan(
                         Ok(())
                     };
                     check_shape(dp_view, &[m, n], "dp_view")?;
-                    check_shape(lse_view, &[m], "lse_view")?;
-                    if let ReduceKind::SoftmaxBwdGrad { d_view, p_view, d_out_view, .. } = *kind {
+                    check_shape(stats.value, &[m], "lse_view")?;
+                    if let PullbackOutput::Gradient { d_view, d_out_view, dbias_view } = output {
                         check_shape(d_view, &[m], "d_view")?;
-                        check_shape(p_view, &[m, n], "p_view")?;
+                        if let Some(store) = save { check_shape(store.view, &[m, n], "p_view")?; }
+                        if let Some(id) = dbias_view { check_shape(id, &[m, n], "dbias_view")?; }
                         check_shape(dst, &[m, n], "dst")?;
                         if let Some(dov) = d_out_view {
                             check_shape(dov, &[m], "d_out_view")?;
@@ -1999,9 +2085,6 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                     if let Some(vv) = vis_view {
                         check_shape(vv, &[m], "vis_view")?;
-                    }
-                    if let Some(dbv) = dbias_view {
-                        check_shape(dbv, &[m, n], "dbias_view")?;
                     }
                     if let Some((kv_vid, kv_axis)) = kv_bounds_from {
                         let Some(kv_v) = sched.views.iter().find(|v| v.id == kv_vid) else {
@@ -2051,7 +2134,13 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                     let stats = kind.normalizer();
                     let (lse, tail) = (stats.map(|s| s.value), stats.and_then(|s| s.residual));
-                    let delta = if let ReduceKind::SoftmaxPullback { d_view, .. } = *kind { Some(d_view) } else { None };
+                    let delta = match *kind {
+                        ReduceKind::SoftmaxPullback { output: PullbackOutput::Gradient {
+                            d_view, dbias_view: None, d_out_view: None,
+                        }, .. } => Some(d_view),
+                        ReduceKind::Normalize { .. } => None,
+                        _ => return Err(bad("fragment needs a row dot input and a single gradient output".into())),
+                    };
                     let packed = lse == delta && tail.is_none();
                     for id in [lse, delta, tail].into_iter().flatten() {
                         let v = view(id)?;
@@ -2062,7 +2151,7 @@ pub fn validate_tiled_program_with_access_plan(
                 } else if let ReduceKind::FlashSoftmaxFinalize {
                     max_view,
                     sum_view,
-                    lse_view,
+                    stats,
                     sinks_view,
                     q_bounds_from,
                     ..
@@ -2087,7 +2176,9 @@ pub fn validate_tiled_program_with_access_plan(
                         });
                     }
                     let m = sv.shape[0];
-                    for (vid, label) in [(max_view, "max_view"), (sum_view, "sum_view"), (lse_view, "lse_view")] {
+                    for (vid, label) in [(max_view, "max_view"), (sum_view, "sum_view"), (stats.value, "lse_view")]
+                        .into_iter().chain(stats.residual.map(|id| (id, "lse_tail")))
+                    {
                         let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
@@ -2118,7 +2209,7 @@ pub fn validate_tiled_program_with_access_plan(
                     if let Some((qv, qa)) = q_bounds_from {
                         validate_gmem_bound_axis(sched, *op_idx, qv, qa, m, "FlashSoftmaxFinalize q_bounds_from")?;
                     }
-                } else if let ReduceKind::FlashSoftmaxSinkBwd {
+                } else if let ReduceKind::SinkPullback {
                     lse_view,
                     vis_view,
                     sinks_view,
@@ -2130,13 +2221,13 @@ pub fn validate_tiled_program_with_access_plan(
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: format!("FlashSoftmaxSinkBwd unknown src {src}"),
+                            detail: format!("SinkPullback unknown src {src}"),
                         });
                     };
                     let Some(dv) = sched.views.iter().find(|v| v.id == dst) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: format!("FlashSoftmaxSinkBwd unknown dst {dst}"),
+                            detail: format!("SinkPullback unknown dst {dst}"),
                         });
                     };
                     if axis != 0 || sv.shape.len() != 1 || dv.shape != sv.shape
@@ -2144,7 +2235,7 @@ pub fn validate_tiled_program_with_access_plan(
                     {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: "FlashSoftmaxSinkBwd requires axis == 0 and matching F32 [M] src/dst".into(),
+                            detail: "SinkPullback requires axis == 0 and matching F32 [M] src/dst".into(),
                         });
                     }
                     let m = sv.shape[0];
@@ -2152,13 +2243,13 @@ pub fn validate_tiled_program_with_access_plan(
                         let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("FlashSoftmaxSinkBwd unknown {label} {vid}"),
+                                detail: format!("SinkPullback unknown {label} {vid}"),
                             });
                         };
                         if v.shape != [m] || v.dtype != ScalarDType::F32 {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("FlashSoftmaxSinkBwd {label} {vid} must be F32 [{m}]"),
+                                detail: format!("SinkPullback {label} {vid} must be F32 [{m}]"),
                             });
                         }
                     }
@@ -2166,13 +2257,13 @@ pub fn validate_tiled_program_with_access_plan(
                         let Some(v) = sched.views.iter().find(|v| v.id == sk) else {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("FlashSoftmaxSinkBwd unknown sinks_view {sk}"),
+                                detail: format!("SinkPullback unknown sinks_view {sk}"),
                             });
                         };
                         if (v.shape != [1] && v.shape != [m]) || v.dtype != ScalarDType::F32 {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("FlashSoftmaxSinkBwd sinks_view {sk} must be F32 [1] or [{m}]"),
+                                detail: format!("SinkPullback sinks_view {sk} must be F32 [1] or [{m}]"),
                             });
                         }
                         Some(v.shape.clone())
@@ -2183,24 +2274,24 @@ pub fn validate_tiled_program_with_access_plan(
                         let Some(want) = sink_shape.as_deref() else {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: "FlashSoftmaxSinkBwd dsinks_view requires sinks_view".into(),
+                                detail: "SinkPullback dsinks_view requires sinks_view".into(),
                             });
                         };
                         let Some(v) = sched.views.iter().find(|v| v.id == dsk) else {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("FlashSoftmaxSinkBwd unknown dsinks_view {dsk}"),
+                                detail: format!("SinkPullback unknown dsinks_view {dsk}"),
                             });
                         };
                         if v.shape != want || v.dtype != ScalarDType::F32 {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: format!("FlashSoftmaxSinkBwd dsinks_view {dsk} must be F32 {want:?}"),
+                                detail: format!("SinkPullback dsinks_view {dsk} must be F32 {want:?}"),
                             });
                         }
                     }
                     if let Some((qv, qa)) = q_bounds_from {
-                        validate_gmem_bound_axis(sched, *op_idx, qv, qa, m, "FlashSoftmaxSinkBwd q_bounds_from")?;
+                        validate_gmem_bound_axis(sched, *op_idx, qv, qa, m, "SinkPullback q_bounds_from")?;
                     }
                 } else if let ReduceKind::RmsNorm {
                     weight_view,
@@ -3042,6 +3133,21 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
             }
+            TileOpAttachment::IndexedAdd { .. } | TileOpAttachment::BlockQuantize { .. } => {
+                validate_row_transfer(att, op, &sched.views).map_err(|detail| TiledProgramError::InvalidAttachment {
+                    op_idx: *op_idx, detail: detail.into(),
+                })?;
+                if matches!(att, TileOpAttachment::IndexedAdd { .. })
+                    && let ScheduleOp::Elementwise { output, .. } = op
+                {
+                    reduce_add_outputs.insert(*output);
+                    if prog.tile_maps.iter().any(|m| m.view_id == *output && m.mappings.iter().any(|d| d.axis == 0)) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx, detail: "indexed destination rows must cover the token domain".into(),
+                        });
+                    }
+                }
+            }
             TileOpAttachment::ZeroMaskedRows => {
                 let ScheduleOp::Elementwise { inputs, output, .. } = op else {
                     return Err(TiledProgramError::InvalidAttachment {
@@ -3447,6 +3553,14 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: "LoopDomain attachment requires ScheduleOp::LoopStart with tile_step > 0".into(),
                     });
                 }
+                let coords = dom.projection;
+                if coords.group == 0 || coords.packed == 0 || coords.tile_rows == 0
+                    || !coords.tile_rows.is_multiple_of(coords.packed)
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx, detail: "packed coordinates must partition the row tile".into(),
+                    });
+                }
                 if let Some(sparse) = dom.sparse
                     && (!sched.rings.iter().any(|r| r.id == sparse.ring)
                         || dom.ping_pong_wgs == sparse.completion.is_some()
@@ -3651,8 +3765,9 @@ pub fn validate_tiled_program_with_access_plan(
                         reads.push(*dst);
                     }
                     if let ReduceKind::OnlineSoftmax { kv_bounds_from, score_cfg, .. }
-                        | ReduceKind::SoftmaxBwdAccumD { kv_bounds_from, score_cfg, .. }
-                        | ReduceKind::SoftmaxBwdGrad { kv_bounds_from, score_cfg, .. } = kind
+                        | ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Recompute {
+                            scores: Some(ScoreTransform { kv_bounds_from, score_cfg, .. }), ..
+                        }, .. } = kind
                     {
                         if let Some((id, _)) = *kv_bounds_from {
                             refs.push(id);
@@ -3662,7 +3777,7 @@ pub fn validate_tiled_program_with_access_plan(
                         }
                     }
                     if let ReduceKind::FlashSoftmaxFinalize { q_bounds_from: Some((id, _)), .. }
-                        | ReduceKind::FlashSoftmaxSinkBwd { q_bounds_from: Some((id, _)), .. } = *kind
+                        | ReduceKind::SinkPullback { q_bounds_from: Some((id, _)), .. } = *kind
                     {
                         refs.push(id);
                     }
@@ -3677,6 +3792,7 @@ pub fn validate_tiled_program_with_access_plan(
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
                 match prog.op_attachment(op_idx) {
+                    Some(TileOpAttachment::BlockQuantize { scales, .. }) => refs.push(*scales),
                     Some(TileOpAttachment::RowProgram { outputs, .. })
                     | Some(TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                         for &(oid, _) in outputs {
@@ -3884,6 +4000,8 @@ pub fn validate_tiled_program_with_access_plan(
                     TileOpAttachment::PredicatedOob
                         | TileOpAttachment::TmaTransfer { .. }
                         | TileOpAttachment::Hook { .. }
+                        | TileOpAttachment::BlockQuantize { .. }
+                        | TileOpAttachment::IndexedAdd { .. }
                 )
             );
         let mut mark = |vid: BufferId, is_write: bool| {
@@ -3904,11 +4022,11 @@ pub fn validate_tiled_program_with_access_plan(
                 mark(*src, false);
                 mark(*dst, true);
             }
-            ScheduleOp::Elementwise { inputs, output, .. } => {
+            ScheduleOp::Elementwise { inputs, .. } => {
                 for &i in inputs {
                     mark(i, false);
                 }
-                mark(*output, true);
+                prog.visit_writes(op_idx, |id, _| mark(id, true));
             }
             ScheduleOp::GenericStore { dst, .. } => mark(*dst, true),
             ScheduleOp::Reduce { src, dst, .. } => {
@@ -5051,9 +5169,7 @@ pub fn build_tiled_flash_attention_bwd_program(
     ops.push(ScheduleOp::Reduce { src: s_s, dst: d_tile_s, axis: 1, role: 0 });
     op_attachments.insert(
         acc_d_idx,
-        TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD {
-            dp_view: dp_s,
-            lse_view: lse_s,
+        TileOpAttachment::Reduce(ScoreTransform {
             mask_view: mask_s,
             bias_view: bias_s,
             vis_view: Some(vis_tile_s),
@@ -5061,7 +5177,7 @@ pub fn build_tiled_flash_attention_bwd_program(
             kv_bounds_from: Some((k_g, 0)),
             score_cfg: AttentionScoreConfig::default(),
             lse_log2: false,
-        }),
+        }.pullback(dp_s, lse_s, PullbackOutput::Dot, None)),
     );
     ops.push(ScheduleOp::ScanStep { state: d_acc_s, input: d_tile_s, output: d_out_s, role: 0 });
     ops.push(ScheduleOp::ScanStep { state: vis_acc_s, input: vis_tile_s, output: vis_out_s, role: 0 });
@@ -5073,21 +5189,15 @@ pub fn build_tiled_flash_attention_bwd_program(
     ops.push(ScheduleOp::Reduce { src: s_s, dst: ds_s, axis: 1, role: 0 });
     op_attachments.insert(
         grad_idx,
-        TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
-            dp_view: dp_s,
-            lse_view: lse_s,
-            d_view: d_acc_s,
-            p_view: p_s,
+        TileOpAttachment::Reduce(ScoreTransform {
             mask_view: mask_s,
             bias_view: bias_s,
             vis_view: Some(vis_acc_s),
-            d_out_view: Some(d_tile_s),
-            dbias_view: None,
             scale_bits,
             kv_bounds_from: Some((k_g, 0)),
             score_cfg: AttentionScoreConfig::default(),
             lse_log2: false,
-        }),
+        }.pullback(dp_s, lse_s, PullbackOutput::Gradient { d_view: d_acc_s, d_out_view: Some(d_tile_s), dbias_view: None }, Some(p_s))),
     );
     ops.push(ScheduleOp::ScanStep { state: d_final_acc_s, input: d_tile_s, output: d_final_out_s, role: 0 });
     ops.push(ScheduleOp::Product { lhs: ds_s, rhs: k_s, acc: dq_tile_s, m: tile_q, n: d32, k: tile_kv, cta_group: 1, role: 0 });
@@ -5250,7 +5360,7 @@ pub fn build_tiled_flash_attention_program(
 
 /// Builds a device-agnostic FlashAttention-2 forward loop [`TiledProgram`] with optional explicit
 /// boolean `mask` (`> 0` visible; NO finite `-0.7 * f32max` floor added to logits) and additive
-/// `bias` (natural-log units matching backward `SoftmaxBwd*`, exact all the way down to
+/// `bias` (natural-log units matching backward `SoftmaxPullback`, exact all the way down to
 /// `-f32::MAX` while excluding `-inf` scores), handling all-masked tiles without NaN on BOTH
 /// NVIDIA PTX (`Smem`) and Google Cloud TPU Mosaic MLIR (`Vmem`).
 ///
@@ -6011,7 +6121,7 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
         TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxFinalize {
             max_view: m_s,
             sum_view: l_s,
-            lse_view: lse_s,
+            stats: LogNormalizer { value: lse_s, residual: None },
             sinks_view: aux.sinks_s,
             q_bounds_from: Some((q_g, 2)),
             lse_log2: cfg.lse_log2,
@@ -6147,9 +6257,7 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
     emit_kv_scores(&mut ops, &mut op_attachments);
     op_attachments.insert(
         ops.len(),
-        TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD {
-            dp_view: dp_s,
-            lse_view: lse_s,
+        TileOpAttachment::Reduce(ScoreTransform {
             mask_view: aux.mask_s,
             bias_view: aux.bias_s,
             vis_view: Some(vis_tile_s),
@@ -6157,7 +6265,7 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
             kv_bounds_from: Some((k_g, 2)),
             score_cfg,
             lse_log2: cfg.lse_log2,
-        }),
+        }.pullback(dp_s, lse_s, PullbackOutput::Dot, None)),
     );
     ops.push(ScheduleOp::Reduce { src: s_s, dst: d_tile_s, axis: 1, role: 0 });
     ops.push(ScheduleOp::ScanStep { state: d_acc_s, input: d_tile_s, output: d_out_s, role: 0 });
@@ -6168,7 +6276,7 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
     let pass2_vis_view = if let Some(vt_s) = vis_total_s {
         op_attachments.insert(
             ops.len(),
-            TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxSinkBwd {
+            TileOpAttachment::Reduce(ReduceKind::SinkPullback {
                 lse_view: lse_s,
                 vis_view: vis_acc_s,
                 sinks_view: aux.sinks_s,
@@ -6193,21 +6301,15 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
     emit_kv_scores(&mut ops, &mut op_attachments);
     op_attachments.insert(
         ops.len(),
-        TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
-            dp_view: dp_s,
-            lse_view: lse_s,
-            d_view: d_acc_s,
-            p_view: p_s,
+        TileOpAttachment::Reduce(ScoreTransform {
             mask_view: aux.mask_s,
             bias_view: aux.bias_s,
             vis_view: Some(pass2_vis_view),
-            d_out_view: None,
-            dbias_view: dbias_s,
             scale_bits: cfg.scale_bits,
             kv_bounds_from: Some((k_g, 2)),
             score_cfg,
             lse_log2: cfg.lse_log2,
-        }),
+        }.pullback(dp_s, lse_s, PullbackOutput::Gradient { d_view: d_acc_s, d_out_view: None, dbias_view: dbias_s }, Some(p_s))),
     );
     ops.push(ScheduleOp::Reduce { src: s_s, dst: ds_s, axis: 1, role: 0 });
     if let (Some(dbs), Some(dbg)) = (dbias_s, dbias_g) {
@@ -7402,16 +7504,10 @@ mod provenance {
                                 sum.set_strong(ProvLoc::Base(p_view), BTreeSet::new(), BTreeSet::new(), gself(p_view));
                                 sum.set_strong(ProvLoc::Base(sum_view), BTreeSet::new(), BTreeSet::new(), gself(sum_view));
                             }
-                            ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } => {
-                                rt.active_cons.remove(&vv);
-                                sum.set_strong(ProvLoc::Base(vv), BTreeSet::new(), BTreeSet::new(), gself(vv));
-                            }
-                            ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, .. } => {
-                                rt.active_cons.remove(&p_view);
-                                sum.set_strong(ProvLoc::Base(p_view), BTreeSet::new(), BTreeSet::new(), gself(p_view));
-                                if let Some(dov) = d_out_view {
-                                    rt.active_cons.remove(&dov);
-                                    sum.set_strong(ProvLoc::Base(dov), BTreeSet::new(), BTreeSet::new(), gself(dov));
+                            ReduceKind::SoftmaxPullback { .. } => {
+                                for id in kind.pullback_writes() {
+                                    rt.active_cons.remove(&id);
+                                    sum.set_strong(ProvLoc::Base(id), BTreeSet::new(), BTreeSet::new(), gself(id));
                                 }
                             }
                             ReduceKind::RmsNorm { inv_view: Some(iv), .. }
@@ -8887,10 +8983,10 @@ mod tests {
             }
             atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::SoftmaxPullback {
                 probability: ProbabilityInput::Recompute {
-                    gradient: 5, stats: LogNormalizer { value: 2, residual: None },
+                    scores: None, gradient: 5, stats: LogNormalizer { value: 2, residual: None },
                     save: Some(ProbabilityStore { view: 7, tmem: Some(slice(probability_base, 64)), peer: None, turn: FragmentTurn::Fixed(0) }),
                 },
-                d_view: 2, dst_tmem_slice: Some(TmemSlicePlacement {
+                output: PullbackOutput::gradient(2), dst_tmem_slice: Some(TmemSlicePlacement {
                     layout: TmemColumnLayout::GappedHalfK { half_cols: 32, stride: 64 }, ..slice(128, 64)
                 }),
             }));
