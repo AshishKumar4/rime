@@ -5493,7 +5493,7 @@ fn build_ws_tcgen05_kernel(
                 body.emit(Line::Label(format!("L_{role}_GRP")));
                 body.emit(Line::scalar(Alu::SetpGeU32, "%p_gdone", [vreg_op("%r_g"), vreg_op("%r_G")]));
                 body.emit(Line::guarded("%p_gdone", false, Typed::Bra { target: done_lbl.to_string() }));
-                super::epilogue::emit_clamped_group_bounds(&mut body, "%r_g");
+                super::epilogue::emit_clamped_group_bounds(body, "%r_g");
                 body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op("%r_gstart"), vreg_op("%r_gend")]));
                 body.emit(Line::guarded("%p_empty", false, Typed::Bra { target: format!("L_{role}_GNEXT") }));
                 body.emit(Line::scalar(Alu::SubU32, "%r_glen", [vreg_op("%r_gend"), vreg_op("%r_gstart")]));
