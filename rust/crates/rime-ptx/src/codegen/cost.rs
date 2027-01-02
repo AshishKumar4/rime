@@ -5588,7 +5588,7 @@ fn select_tile<T: Copy, E>(
 }
 
 type DenseGemmCacheKey = (
-    u64,
+    (u64, Option<u64>),
     GemmPlanRequest,
     Option<(GemmPlanRequest, bool)>,
     NvidiaTargetFacts,
@@ -6883,8 +6883,9 @@ pub(crate) fn cheapest_gemm_launch(
         return Ok((asked, plan, swz));
     }
 
+    let context = (PlanningContext::cache_id(), PlanningContext::variant());
     let cache_key: DenseGemmCacheKey =
-        (PlanningContext::cache_id(), req, finish, *facts, b_layout, reads, read_hooks.cache_key(), drain);
+        (context, req, finish, *facts, b_layout, reads, read_hooks.cache_key(), drain);
     let ranked = dense_gemm_rank_cache().get_or_try_insert_with(cache_key, || {
         rank_dense_gemm_tiles(req, facts, b_layout, (reads, read_hooks), drain, finish)
     })?;

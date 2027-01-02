@@ -6106,14 +6106,17 @@ mod tests {
         use rime_facts::{online_cal::NodeSiliconProfile, quote::PlanningContext};
         let scope = PlanningContext::new(NodeSiliconProfile::catalog("b300").unwrap(), None);
         let previous = PlanningContext::cache_id();
-        let par = scope.run(|| {
+        let variant = PlanningContext::variant();
+        let par = scope.run(|| PlanningContext::with_variant(Some(7), || {
             let id = PlanningContext::cache_id();
             assert_ne!(previous, id);
             rewrite_graphs_parallel(&graphs, facts, &options, |i, _| {
                 assert_eq!(PlanningContext::cache_id(), id);
+                assert_eq!(PlanningContext::variant(), Some(7));
                 i % 2 == 0
             })
-        });
+        }));
+        assert_eq!(PlanningContext::variant(), variant);
         assert_eq!(PlanningContext::cache_id(), previous);
         assert_eq!(par.len(), seq.len());
         for (i, (p, s)) in par.iter().zip(&seq).enumerate() {
