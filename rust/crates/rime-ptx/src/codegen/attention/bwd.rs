@@ -1,5 +1,6 @@
 //! Backward attention plans, mask projection, and gradient transforms.
 
+use crate::codegen::cute::mma::{MmaSyncScale, emit_fragment_product};
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::cute::schedule::builder::block_kernel;
@@ -10313,16 +10314,15 @@ fn emit_mma_sync_gemm_on(
         let b = if bank == 0 { ["%r_b0", "%r_b1", "%r_b2", "%r_b3"] } else { ["%r_b4", "%r_b5", "%r_b6", "%r_b7"] };
         cute::emit_ldmatrix(body, ld_b4, &b, "%r_ld_b");
     };
-    let emit_mma_x2 = |body: &mut Vec<String>, a_regs: &str, p: u32, cur_b: usize| {
+    let emit_mma_x2 = |body: &mut Vec<String>, a_regs: [&str; 4], p: u32, cur_b: usize| {
         let (lo_b, hi_b) = if cur_b == 0 {
-            ("{%r_b0, %r_b1}", "{%r_b2, %r_b3}")
+            (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
         } else {
-            ("{%r_b4, %r_b5}", "{%r_b6, %r_b7}")
+            (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
         };
         for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
             let r0 = (p * 2 + sub) * 4;
-            let acc_quad = format!("{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}", r0 + 1, r0 + 2, r0 + 3);
-            body.push(dtype.mma_sync_instruction(&acc_quad, a_regs, b_regs, &acc_quad, "%r_zero", "%r_zero"));
+            emit_fragment_product(body, dtype, (acc_prefix, r0), a_regs, b_regs, MmaSyncScale::None);
         }
     };
     // K-step pipelined `A[ks+1]` + `B[ks+1, 0]` double-buffering across `k_steps` (eliminates cold
@@ -10340,9 +10340,9 @@ fn emit_mma_sync_gemm_on(
                 emit_a_x4(body, ks, 0);
             }
             let a_regs = if cur_a == 0 {
-                "{%r_a0, %r_a1, %r_a2, %r_a3}"
+                ["%r_a0", "%r_a1", "%r_a2", "%r_a3"]
             } else {
-                "{%r_a4, %r_a5, %r_a6, %r_a7}"
+                ["%r_a4", "%r_a5", "%r_a6", "%r_a7"]
             };
             for p in 0..n_pairs {
                 let cur_b = ((ks * n_pairs + p) as usize) & 1;
@@ -10400,7 +10400,7 @@ fn emit_mma_sync_gemm_on(
             let n_pairs = n_groups / 2;
             for p in 0..n_pairs {
                 emit_b_x4(body, ks, p, 0);
-                emit_mma_x2(body, "{%r_a0, %r_a1, %r_a2, %r_a3}", p, 0);
+                emit_mma_x2(body, ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], p, 0);
                 if p == 3 && n_pairs >= 8 {
                     body.emit(Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
                 }
@@ -10453,32 +10453,22 @@ fn emit_mma_sync_gemm_on(
             }
             let r0 = ng * 4;
             let [d0, d1, d2, d3] = [0, 1, 2, 3].map(|o| format!("{acc_prefix}{}", r0 + o));
-            let acc_quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
             if split {
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, dtype, [&d0, &d1, &d2, &d3]);
             } else if halved != Halved::Neither {
                 // The halved operand's `lo` first, then its `hi` onto it.
                 let (a_lo, b_lo) = match halved {
-                    Halved::A => ("{%r_ga0, %r_ga1, %r_ga2, %r_ga3}", "{%r_b0, %r_b1}"),
-                    _ => ("{%r_a0, %r_a1, %r_a2, %r_a3}", "{%r_gb0, %r_gb1}"),
+                    Halved::A => (["%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3"], ["%r_b0", "%r_b1"]),
+                    _ => (["%r_a0", "%r_a1", "%r_a2", "%r_a3"], ["%r_gb0", "%r_gb1"]),
                 };
-                body.extend([
-                    dtype.mma_sync_instruction(&acc_quad, a_lo, b_lo, &acc_quad, "%r_zero", "%r_zero"),
-                    dtype.mma_sync_instruction(&acc_quad, "{%r_a0, %r_a1, %r_a2, %r_a3}", "{%r_b0, %r_b1}", &acc_quad, "%r_zero", "%r_zero"),
-                ]);
+                emit_fragment_product(body, dtype, (acc_prefix, r0), a_lo, b_lo, MmaSyncScale::None);
+                emit_fragment_product(body, dtype, (acc_prefix, r0), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], ["%r_b0", "%r_b1"], MmaSyncScale::None);
             } else {
                 if tf32 && !staged.1 {
                     crate::codegen::cute::mma::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
                 }
-                body.push(dtype.mma_sync_instruction(
-                    &acc_quad,
-                    "{%r_a0, %r_a1, %r_a2, %r_a3}",
-                    "{%r_b0, %r_b1}",
-                    &acc_quad,
-                    "%r_zero",
-                    "%r_zero",
-                ));
+                emit_fragment_product(body, dtype, (acc_prefix, r0), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], ["%r_b0", "%r_b1"], MmaSyncScale::None);
             }
         }
     }
@@ -10510,19 +10500,17 @@ fn emit_mma_sync_2frag_loop(
         for p in 0..n_pairs {
             let cur = ((ks * n_pairs + p) as usize) & 1;
             let (lo_b, hi_b) = if cur == 0 {
-                ("{%r_b0, %r_b1}", "{%r_b2, %r_b3}")
+                (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
             } else {
-                ("{%r_b4, %r_b5}", "{%r_b6, %r_b7}")
+                (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
             };
             if p + 1 < n_pairs {
                 emit_b(body, ks, p + 1, cur ^ 1);
                 for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                     let r0 = (p * 2 + sub) * 4;
                     let r1 = half_regs + r0;
-                    let q0 = format!("{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}", r0 + 1, r0 + 2, r0 + 3);
-                    let q1 = format!("{{{acc_prefix}{r1}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}", r1 + 1, r1 + 2, r1 + 3);
-                    body.push(dtype.mma_sync_instruction(&q0, "{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &q0, "%r_zero", "%r_zero"));
-                    body.push(dtype.mma_sync_instruction(&q1, "{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &q1, "%r_zero", "%r_zero"));
+                    emit_fragment_product(body, dtype, (acc_prefix, r0), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], b_regs, MmaSyncScale::None);
+                    emit_fragment_product(body, dtype, (acc_prefix, r1), ["%r_a4", "%r_a5", "%r_a6", "%r_a7"], b_regs, MmaSyncScale::None);
                 }
             } else {
                 if ks + 1 < k_steps {
@@ -10530,16 +10518,14 @@ fn emit_mma_sync_2frag_loop(
                 }
                 for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                     let r0 = (p * 2 + sub) * 4;
-                    let q0 = format!("{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}", r0 + 1, r0 + 2, r0 + 3);
-                    body.push(dtype.mma_sync_instruction(&q0, "{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &q0, "%r_zero", "%r_zero"));
+                    emit_fragment_product(body, dtype, (acc_prefix, r0), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], b_regs, MmaSyncScale::None);
                 }
                 if ks + 1 < k_steps {
                     emit_a(body, ks + 1, 0);
                 }
                 for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                     let r1 = half_regs + (p * 2 + sub) * 4;
-                    let q1 = format!("{{{acc_prefix}{r1}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}", r1 + 1, r1 + 2, r1 + 3);
-                    body.push(dtype.mma_sync_instruction(&q1, "{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &q1, "%r_zero", "%r_zero"));
+                    emit_fragment_product(body, dtype, (acc_prefix, r1), ["%r_a4", "%r_a5", "%r_a6", "%r_a7"], b_regs, MmaSyncScale::None);
                 }
                 if ks + 1 < k_steps {
                     emit_a(body, ks + 1, 1);

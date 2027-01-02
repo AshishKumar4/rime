@@ -256,34 +256,6 @@ impl MmaDType {
         }
     }
 
-    /// Emits a PTX-valid `mma.sync.aligned.m16n8k*` instruction for this dtype across
-    /// Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) and Blackwell Consumer (`sm_120a`), using the exact
-    /// block-scaled `kind::mxf4nvf4`/`kind::mxf4` forms for `m16n8k64` FP4 (verified against
-    /// `nvgpu-lean` `mma120.ptx`).
-    pub fn mma_sync_instruction(
-        self,
-        d: &str,
-        a: &str,
-        b: &str,
-        c: &str,
-        scale_a: &str,
-        scale_b: &str,
-    ) -> String {
-        match self {
-            Self::NvFp4 => format!(
-                "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 {d}, {a}, {b}, {c}, {scale_a}, {{0, 0}}, {scale_b}, {{0, 0}};"
-            ),
-            Self::MxFp4 => format!(
-                "mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 {d}, {a}, {b}, {c}, {scale_a}, {{0, 0}}, {scale_b}, {{0, 0}};"
-            ),
-            _ => {
-                let mk = self.mma_sync_k();
-                let dt = self.ptx_elem();
-                format!("mma.sync.aligned.m16n8k{mk}.row.col.f32.{dt}.{dt}.f32 {d}, {a}, {b}, {c};")
-            }
-        }
-    }
-
     /// Valid PTX `wgmma.mma_async` instruction K-extent for this operand dtype.
     pub const fn wgmma_k(self) -> u32 {
         match self {
@@ -1545,12 +1517,27 @@ mod tests {
             encode_tcgen05_idesc_scaled(MmaDType::NvFp4, 128, 64, false, false),
             0x0810_0480
         );
-        assert!(MmaDType::NvFp4
-            .mma_sync_instruction("{d}", "{a}", "{b}", "{c}", "%sa", "%sb")
-            .contains("kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3"));
-        assert!(MmaDType::MxFp4
-            .mma_sync_instruction("{d}", "{a}", "{b}", "{c}", "%sa", "%sb")
-            .contains("kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0"));
+    }
+
+    #[test]
+    fn fp4_atom_preserves_fragments_and_both_scale_operands() {
+        use crate::codegen::cute::{MmaSyncScale, emit_mma_sync_atom};
+        use crate::codegen::inst::{Elem, MmaSyncKind, immediate, register};
+        let (a, b) = (["%a0", "%a1", "%a2", "%a3"], ["%b0", "%b1"]);
+        let c = ["%c0", "%c1", "%c2", "%c3"];
+        let d = ["%d0", "%d1", "%d2", "%d3"];
+        for (dtype, kind) in [(MmaDType::NvFp4, MmaSyncKind::Mxf4Nvf4), (MmaDType::MxFp4, MmaSyncKind::Mxf4)] {
+            let mut body = Vec::<PtxStmt>::new();
+            emit_mma_sync_atom(&mut body, dtype, &d, &a, &b, &c, MmaSyncScale::BlockScaled { sfa: "%sa", sfb: "%sb" });
+            let scales = ["%sa", "%sb"].map(|reg| (register(reg), vec![immediate(0), immediate(0)]));
+            let expected = PtxStmt::instruction(PtxInst::MmaSync {
+                k: 64, kind: Some(kind), a_elem: Elem::E2m1, b_elem: Elem::E2m1,
+                d: d.map(Reg::from).into(), a: a.map(Reg::from).into(), b: b.map(Reg::from).into(),
+                c: c.map(Reg::from).into(), scales: Some(Box::new(scales)),
+            });
+            assert_eq!(body, [expected]);
+            assert_eq!(crate::codegen::inst::parse_ptx_body(&[body[0].to_string()]).unwrap(), body);
+        }
     }
 
     #[test]

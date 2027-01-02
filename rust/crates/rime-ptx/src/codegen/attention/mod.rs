@@ -10,6 +10,7 @@ pub(crate) mod programs;
 mod projection;
 pub(crate) mod surface;
 
+use crate::codegen::cute::mma::{MmaSyncScale, emit_fragment_product, emit_mma_sync_atom};
 use crate::codegen::inst::{PtxStmt as Line, immediate as imm, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as literal, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 pub use bwd::{caller_two_passes, two_passes};
@@ -3687,22 +3688,22 @@ pub(crate) const SPLIT_PRODUCT_TERMS: &[(Tf32SplitPart, Tf32SplitPart)] = &[
 /// `%f_split_lo0..3` chains across unrolled `g`/`step` iterations (`0 B` spill).
 pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, acc: [&str; 4]) {
     let a_regs = |part: Tf32SplitPart| match part {
-        Tf32SplitPart::Hi => "{%r_sah0, %r_sah1, %r_sah2, %r_sah3}",
-        Tf32SplitPart::Mid => "{%r_sam0, %r_sam1, %r_sam2, %r_sam3}",
-        Tf32SplitPart::Lo => "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}",
+        Tf32SplitPart::Hi => ["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3"],
+        Tf32SplitPart::Mid => ["%r_sam0", "%r_sam1", "%r_sam2", "%r_sam3"],
+        Tf32SplitPart::Lo => ["%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3"],
     };
     let b_regs = |part: Tf32SplitPart| match part {
-        Tf32SplitPart::Hi => "{%r_sbh0, %r_sbh1}",
-        Tf32SplitPart::Mid => "{%r_sbm0, %r_sbm1}",
-        Tf32SplitPart::Lo => "{%r_sbl0, %r_sbl1}",
+        Tf32SplitPart::Hi => ["%r_sbh0", "%r_sbh1"],
+        Tf32SplitPart::Mid => ["%r_sbm0", "%r_sbm1"],
+        Tf32SplitPart::Lo => ["%r_sbl0", "%r_sbl1"],
     };
-    let lo = "{%f_split_lo0, %f_split_lo1, %f_split_lo2, %f_split_lo3}";
+    let lo = ["%f_split_lo0", "%f_split_lo1", "%f_split_lo2", "%f_split_lo3"];
     body.emit(Line::scalar(Alu::MovF32, "%f_split_lo0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::MovF32, "%f_split_lo1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::MovF32, "%f_split_lo2", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::MovF32, "%f_split_lo3", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     for &(ap, bp) in SPLIT_PRODUCT_TERMS {
-        body.push(dtype.mma_sync_instruction(lo, a_regs(ap), b_regs(bp), lo, "%r_zero", "%r_zero"));
+        emit_mma_sync_atom(body, dtype, &lo, &a_regs(ap), &b_regs(bp), &lo, MmaSyncScale::None);
     }
     for (i, dst) in acc.iter().enumerate() {
         body.emit(Line::scalar(Alu::AddF32, dst, [vreg_op(dst), vreg_op(&format!("%f_split_lo{i}"))]));
@@ -3839,7 +3840,7 @@ fn emit_two_row_o_epilogue_regs(
                 "%rd_bh_off",
                 col_spec,
                 &[format!("{o_prefix}{r_even}"), format!("{o_prefix}{r_odd}")],
-                "",
+                None,
             );
         }
         body.emit(Line::Label(lbl.to_string()));
@@ -3880,13 +3881,12 @@ fn emit_two_row_initial(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_g
             let (even, odd) = (g * 4 + first, g * 4 + first + 1);
             let guard = if spec.value_dim != spec.value_cols() {
                 body.emit(Line::scalar(Alu::AddU32, "%r_col_cur", [vreg_op("%r_col_base"), literal((g * 8) as u64)]));
-                emit_value_columns_bound(body, spec, (Some("%r_col_cur"), 0), "@%p_in_q ")
+                emit_value_columns_bound(body, spec, (Some("%r_col_cur"), 0), Some("%p_in_q"))
             } else {
-                "@%p_in_q ".into()
+                Some("%p_in_q")
             };
-            let byte_off = g * 32;
-            let addr = if byte_off == 0 { "[%rd_bh_off]".to_string() } else { format!("[%rd_bh_off + {byte_off}]") };
-            body.push(format!("{guard}ld.global.v2.f32 {{%f_o{even}, %f_o{odd}}}, {addr};"));
+            let pair = [format!("%f_o{even}"), format!("%f_o{odd}")];
+            body.emit(Line::predicated(guard, Typed::read(ins::Space::Global, PtxTy::F32, ("%rd_bh_off", g * 32), &pair)));
             if let Some(alpha) = &alpha {
                 body.emit(Line::scalar(Alu::MulF32, &format!("%f_o{even}"), [vreg_op(&format!("%f_o{even}")), vreg_op(alpha)]));
                 body.emit(Line::scalar(Alu::MulF32, &format!("%f_o{odd}"), [vreg_op(&format!("%f_o{odd}")), vreg_op(alpha)]));
@@ -3996,29 +3996,26 @@ pub(crate) fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCo
 /// (`%rd_ou_row`), then gated (`surface::emit_gate_values`). A value head narrower than its tile (`value_cols`) has no
 /// columns past it: the columns of one call lie on one side of its end (of 8 columns each, as its width is), a call
 /// known to lie past it stores nothing, and one whose columns a register holds stores under their bound.
-fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &str, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
+fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &str, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: Option<&str>) {
     if value_columns_past(spec, (col_reg, col)) {
         return;
     }
     // The last part of an overlapping value head leaves the columns the part before writes (`value_parts_overlap`): a
     // call's columns lie in one group of 16, which the parts' first columns are multiples of.
-    let kept;
     let pred = if spec.value_parts_overlap() {
-        body.push(format!("add.u32 %r_vkeep_at, %r_vpart_col, {};", col_reg.unwrap_or("0")));
+        body.emit(Line::scalar(Alu::AddU32, "%r_vkeep_at", [vreg_op("%r_vpart_col"), col_reg.map_or(imm(0), vreg_op)]));
         if col > 0 {
             body.emit(Line::scalar(Alu::AddU32, "%r_vkeep_at", [vreg_op("%r_vkeep_at"), imm(col as u64)]));
         }
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_vkeep", [vreg_op("%r_vkeep_at"), vreg_op("%r_vpart_keep")]));
-        if let Some(guard) = pred.trim().strip_prefix('@') {
+        if let Some(guard) = pred {
             body.emit(Line::scalar(Alu::AndPred, "%p_vkeep", [vreg_op("%p_vkeep"), vreg_op(guard)]));
         }
-        kept = "@%p_vkeep ".to_string();
-        kept.as_str()
+        Some("%p_vkeep")
     } else {
         pred
     };
-    let bounded = emit_value_columns_bound(body, spec, (col_reg, col), pred);
-    let pred = bounded.as_str();
+    let pred = emit_value_columns_bound(body, spec, (col_reg, col), pred);
     let elem = if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 };
     let store = |body: &mut Vec<String>, row: &str| {
         let addr = match col_reg {
@@ -4030,28 +4027,22 @@ fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: 
             None => row.to_string(),
         };
         let first = if col_reg.is_some() { 0 } else { col * elem };
-        let at = |bytes: u32| if bytes == 0 { format!("[{addr}]") } else { format!("[{addr} + {bytes}]") };
-        let put = |body: &mut Vec<String>, ty: &str, words: &[String]| {
+        let put = |body: &mut Vec<String>, ty: PtxTy, words: &[String]| {
             for (k, chunk) in words.chunks(4).enumerate() {
-                let place = at(first + (k as u32) * 16);
-                body.push(match chunk.len() {
-                    4 => format!("{pred}st.global.v4.{ty} {place}, {{{}}};", chunk.join(", ")),
-                    2 => format!("{pred}st.global.v2.{ty} {place}, {{{}}};", chunk.join(", ")),
-                    _ => format!("{pred}st.global.{ty} {place}, {};", chunk[0]),
-                });
+                let place = (addr.as_str(), first + k as u32 * 16);
+                body.emit(Line::predicated(pred, Typed::write(ins::Space::Global, ty, place, chunk)));
             }
         };
-        // An output in fp32 (of a `tf32` call's queries' type) stores as the accumulators hold it.
         if !spec.narrow_output() || spec.dtype == MmaDType::Tf32 {
-            put(body, "f32", regs);
+            put(body, PtxTy::F32, regs);
             return;
         }
-        let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+        let cvt = Alu::pack_16x2(spec.dtype == MmaDType::Bf16);
         let words: Vec<String> = (0..regs.len() / 2).map(|i| format!("%r_o_pk{i}")).collect();
-        for (word, pair) in words.iter().zip(regs.chunks(2)) {
-            body.push(format!("{cvt} {word}, {}, {};", pair[1], pair[0]));
+        for (word, [lo, hi]) in words.iter().zip(regs.as_chunks::<2>().0) {
+            body.emit(Line::scalar(cvt, word, [vreg_op(hi), vreg_op(lo)]));
         }
-        put(body, "b32", &words);
+        put(body, PtxTy::B32, &words);
     };
     if let Some(gate) = spec.surface.gate.filter(|_| !spec.writes_partials()) {
         if gate.keeps_ungated {
@@ -4072,10 +4063,10 @@ fn value_columns_past(spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>
 /// immediate `col`), under `pred` (`""` none), the columns of one access on one side of the head's end (8 of them each, as
 /// a head's width is): `pred`, beside the columns' bound in `%p_ocol` where the head is narrower than its tile
 /// (`value_cols`) and where they are is known only as the kernel runs (a register's, or past a part's first column).
-fn emit_value_columns_bound(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), pred: &str) -> String {
+fn emit_value_columns_bound<'a>(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), pred: Option<&'a str>) -> Option<&'a str> {
     let parted = spec.value_parts() > 1;
     if spec.value_dim == spec.value_cols() || col_reg.is_none() && !parted {
-        return pred.to_string();
+        return pred;
     }
     // The columns' first of the head: past the part's first (`%r_vpart_col`) where the head is in parts.
     let first = match col_reg {
@@ -4086,12 +4077,12 @@ fn emit_value_columns_bound(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
         Some(reg) => reg,
         None => "%r_vpart_col",
     };
-    body.push(format!("add.u32 %r_ocol_at, {first}, {col};"));
+    body.emit(Line::scalar(Alu::AddU32, "%r_ocol_at", [vreg_op(first), imm(col.into())]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_ocol", [vreg_op("%r_ocol_at"), imm(spec.value_dim as u64)]));
-    if let Some(guard) = pred.trim().strip_prefix('@') {
+    if let Some(guard) = pred {
         body.emit(Line::scalar(Alu::AndPred, "%p_ocol", [vreg_op("%p_ocol"), vreg_op(guard)]));
     }
-    "@%p_ocol ".into()
+    Some("%p_ocol")
 }
 
 /// Emits `%r_v_part_off`, where a forward reads its part of the values (`value_parts`) from the keys' tile
@@ -7075,8 +7066,8 @@ fn build_blackwell_tcgen05_attn_kernel(
                 let col = chunk * 16 + i;
                 body.emit(Line::scalar(Alu::MovF32, &format!("%f_o{i}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 if !value_columns_past(spec, (None, col)) {
-                    let guard = emit_value_columns_bound(&mut body, spec, (None, col), "@%p_in_q ");
-                    body.push(format!("{guard}ld.global.f32 %f_o{i}, [%rd_out + {}];", col * 4));
+                    let guard = emit_value_columns_bound(&mut body, spec, (None, col), Some("%p_in_q"));
+                    body.emit(Line::predicated(guard, Typed::read(ins::Space::Global, PtxTy::F32, ("%rd_out", col * 4), &[format!("%f_o{i}")])));
                 }
                 if let Some(alpha) = &alpha {
                     body.emit(Line::scalar(Alu::MulF32, &format!("%f_o{i}"), [vreg_op(&format!("%f_o{i}")), vreg_op(alpha)]));
@@ -7719,11 +7710,11 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%rd_out",
                     (None, chunk * 16 + half * 8),
                     &regs[8 * half as usize..8 * (half as usize + 1)],
-                    "@%p_in_q ",
+                    Some("%p_in_q"),
                 );
             }
         } else {
-            emit_output_values(body, spec, "%rd_out", (None, chunk * 16), regs, "@%p_in_q ");
+            emit_output_values(body, spec, "%rd_out", (None, chunk * 16), regs, Some("%p_in_q"));
         }
     };
     // Stage FP32 `O` in two `value_dim/2` halves through dead `Q` SMEM (`q_off`, zero extra SMEM)
@@ -9653,19 +9644,6 @@ fn build_mma_sync_attn_kernel(
             body.emit(Line::Label(format!("L_CP_V_DONE_{suffix}")));
         }
     };
-    let mma_op_b = |a_regs: &str, b_regs: &str, d0: &str, d1: &str, d2: &str, d3: &str, c0: &str, c1: &str, c2: &str, c3: &str| {
-        spec.dtype.mma_sync_instruction(
-            &format!("{{{d0}, {d1}, {d2}, {d3}}}"),
-            a_regs,
-            b_regs,
-            &format!("{{{c0}, {c1}, {c2}, {c3}}}"),
-            "%r_sfa",
-            "%r_sfb",
-        )
-    };
-    let mma_op = |a_regs: &str, d0: &str, d1: &str, d2: &str, d3: &str, c0: &str, c1: &str, c2: &str, c3: &str| {
-        mma_op_b(a_regs, "{%r_b0, %r_b1}", d0, d1, d2, d3, c0, c1, c2, c3)
-    };
     // Bit-exact `ldmatrix` lane offsets:
     // - `Q` (`m8n8.x4`): row = `warp*16 + (lane & 15)`, col_bytes = `(lane & 16)`
     // - `K` (`m8n8.x2`): row = `n_tile*8 + (lane & 7)`, col_bytes = `(lane & 8) << 1`
@@ -9838,9 +9816,9 @@ fn build_mma_sync_attn_kernel(
                             emit_k_x4(body, p + 1, cur ^ 1);
                         }
                         let (lo_b, hi_b) = if cur == 0 {
-                            ("{%r_b0, %r_b1}", "{%r_b2, %r_b3}")
+                            (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
                         } else {
-                            ("{%r_b4, %r_b5}", "{%r_b6, %r_b7}")
+                            (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
                         };
                         for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                             let g = p * 2 + sub;
@@ -9848,7 +9826,7 @@ fn build_mma_sync_attn_kernel(
                             let s1 = format!("%f_s{}", g * 4 + 1);
                             let s2 = format!("%f_s{}", g * 4 + 2);
                             let s3 = format!("%f_s{}", g * 4 + 3);
-                            body.push(mma_op_b("{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &s0, &s1, &s2, &s3, &s0, &s1, &s2, &s3));
+                            emit_mma_sync_atom(body, spec.dtype, &[&s0, &s1, &s2, &s3], &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], &b_regs, &[&s0, &s1, &s2, &s3], MmaSyncScale::None);
                         }
                     }
                 } else {
@@ -9861,7 +9839,7 @@ fn build_mma_sync_attn_kernel(
                             &["%r_b0", "%r_b1"],
                             "%r_ld_b",
                         );
-                        body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", &s0, &s1, &s2, &s3, &s0, &s1, &s2, &s3));
+                        emit_mma_sync_atom(body, spec.dtype, &[&s0, &s1, &s2, &s3], &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], &["%r_b0", "%r_b1"], &[&s0, &s1, &s2, &s3], MmaSyncScale::None);
                     }
                 }
             }
@@ -9932,20 +9910,12 @@ fn build_mma_sync_attn_kernel(
         } else {
             for step in 0..pv_steps {
                 let v_row_base = step * mk;
-                let (p_regs_arg, p): (String, Vec<String>) = if spec.dtype == MmaDType::Tf32 {
+                let p_base = if spec.dtype == MmaDType::Tf32 {
                     emit_two_row_tf32_p_step(body, spec, step);
-                    (
-                        "{%r_p0, %r_p1, %r_p2, %r_p3}".into(),
-                        vec!["%r_p0".into(), "%r_p1".into(), "%r_p2".into(), "%r_p3".into()],
-                    )
-                } else {
-                    let p_base = step * 4;
-                    (
-                        format!("{{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}", p_base, p_base + 1, p_base + 2, p_base + 3),
-                        (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect(),
-                    )
-                };
-                let p: Vec<&str> = p.iter().map(String::as_str).collect();
+                    0
+                } else { step * 4 };
+                let words: [String; 4] = std::array::from_fn(|i| format!("%r_p{}", p_base + i as u32));
+                let p = words.each_ref().map(String::as_str);
                 if spec.dtype == MmaDType::Tf32 {
                     crate::codegen::cute::mma::emit_tf32_nearest(body, &p);
                 }
@@ -9998,9 +9968,9 @@ fn build_mma_sync_attn_kernel(
                             emit_v_x4(body, p + 1, cur ^ 1);
                         }
                         let (lo_b, hi_b) = if cur == 0 {
-                            ("{%r_b0, %r_b1}", "{%r_b2, %r_b3}")
+                            (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
                         } else {
-                            ("{%r_b4, %r_b5}", "{%r_b6, %r_b7}")
+                            (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
                         };
                         for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                             let n_tile = p * 2 + sub;
@@ -10008,7 +9978,7 @@ fn build_mma_sync_attn_kernel(
                             let d1 = format!("%f_o{}", n_tile * 4 + 1);
                             let d2 = format!("%f_o{}", n_tile * 4 + 2);
                             let d3 = format!("%f_o{}", n_tile * 4 + 3);
-                            body.push(mma_op_b(&p_regs_arg, b_regs, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
+                            emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p, &b_regs, &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
                         }
                     }
                 } else {
@@ -10059,7 +10029,7 @@ fn build_mma_sync_attn_kernel(
                                 "%r_ld_b",
                             );
                         }
-                        body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
+                        emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p, &["%r_b0", "%r_b1"], &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
                     }
                 }
             }
@@ -10444,17 +10414,6 @@ fn build_mma_sync_split_kv_fwd_kernel(
     let growth = softmax_rescale_growth(spec);
     let ex2 = Alu::ex2(spec.surface.accurate);
     let pack_op = Alu::pack_16x2(spec.dtype != MmaDType::F16);
-    let mma_op = |a_regs: &str, b_regs: &str, d0: &str, d1: &str, d2: &str, d3: &str| {
-        spec.dtype.mma_sync_instruction(
-            &format!("{{{d0}, {d1}, {d2}, {d3}}}"),
-            a_regs,
-            b_regs,
-            &format!("{{{d0}, {d1}, {d2}, {d3}}}"),
-            "%r_sfa",
-            "%r_sfb",
-        )
-    };
-
     let mut body: Vec<String> = Vec::with_capacity(512);
     let local_q_init = format!("mad.lo.u32 %r_local_q, %r_warp, {warp_q_rows}, %r_group;");
     let causal_remap = emit_two_row_fwd_prologue(
@@ -10577,17 +10536,17 @@ fn build_mma_sync_split_kv_fwd_kernel(
             for p in 0..s_pairs {
                 let cur = ((ks * s_pairs + p) as usize) & 1;
                 let (lo_b, hi_b) = if cur == 0 {
-                    ("{%r_b0, %r_b1}", "{%r_b2, %r_b3}")
+                    (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
                 } else {
-                    ("{%r_b4, %r_b5}", "{%r_b6, %r_b7}")
+                    (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
                 };
                 if p + 1 < s_pairs {
                     emit_k_x4(&mut body, ks, p + 1, cur ^ 1);
                     for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                         let r = (p * 2 + sub) * 4;
-                        body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &format!("%f_s{r}"), &format!("%f_s{}", r + 1), &format!("%f_s{}", r + 2), &format!("%f_s{}", r + 3)));
+                        emit_fragment_product(&mut body, spec.dtype, ("%f_s", r), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], b_regs, MmaSyncScale::None);
                         if two_frag {
-                            body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                            emit_fragment_product(&mut body, spec.dtype, ("%f_t", r), ["%r_a4", "%r_a5", "%r_a6", "%r_a7"], b_regs, MmaSyncScale::None);
                         }
                     }
                 } else {
@@ -10596,7 +10555,7 @@ fn build_mma_sync_split_kv_fwd_kernel(
                     }
                     for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                         let r = (p * 2 + sub) * 4;
-                        body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &format!("%f_s{r}"), &format!("%f_s{}", r + 1), &format!("%f_s{}", r + 2), &format!("%f_s{}", r + 3)));
+                        emit_fragment_product(&mut body, spec.dtype, ("%f_s", r), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], b_regs, MmaSyncScale::None);
                     }
                     if ks + 1 < qk_steps {
                         emit_q_a(&mut body, ks + 1, 0);
@@ -10604,7 +10563,7 @@ fn build_mma_sync_split_kv_fwd_kernel(
                     if two_frag {
                         for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                             let r = (p * 2 + sub) * 4;
-                            body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                            emit_fragment_product(&mut body, spec.dtype, ("%f_t", r), ["%r_a4", "%r_a5", "%r_a6", "%r_a7"], b_regs, MmaSyncScale::None);
                         }
                         if ks + 1 < qk_steps {
                             emit_q_a(&mut body, ks + 1, 1);
@@ -10621,11 +10580,11 @@ fn build_mma_sync_split_kv_fwd_kernel(
             }
             for p in 0..s_pairs {
                 emit_k_x4(&mut body, ks, p, 0);
-                for (sub, b_regs) in [(0u32, "{%r_b0, %r_b1}"), (1u32, "{%r_b2, %r_b3}")] {
+                for (sub, b_regs) in [(0u32, ["%r_b0", "%r_b1"]), (1u32, ["%r_b2", "%r_b3"])] {
                     let r = (p * 2 + sub) * 4;
-                    body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &format!("%f_s{r}"), &format!("%f_s{}", r + 1), &format!("%f_s{}", r + 2), &format!("%f_s{}", r + 3)));
+                    emit_fragment_product(&mut body, spec.dtype, ("%f_s", r), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], b_regs, MmaSyncScale::None);
                     if two_frag {
-                        body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                        emit_fragment_product(&mut body, spec.dtype, ("%f_t", r), ["%r_a4", "%r_a5", "%r_a6", "%r_a7"], b_regs, MmaSyncScale::None);
                     }
                 }
             }
@@ -10848,8 +10807,8 @@ fn build_mma_sync_split_kv_fwd_kernel(
     for step in 0..pv_steps {
         let v_row_base = step * mk;
         let p_base = step * 4;
-        let p0_regs = format!("{{%r_p{p_base}, %r_p{}, %r_p{}, %r_p{}}}", p_base + 1, p_base + 2, p_base + 3);
-        let p1_regs = format!("{{%r_q{p_base}, %r_q{}, %r_q{}, %r_q{}}}", p_base + 1, p_base + 2, p_base + 3);
+        let p0_regs: [String; 4] = std::array::from_fn(|i| format!("%r_p{}", p_base + i as u32));
+        let p1_regs: [String; 4] = std::array::from_fn(|i| format!("%r_q{}", p_base + i as u32));
         if v_row_base == 0 {
             body.emit(Line::scalar(Alu::MovU32, "%r_v_row", [vreg_op("%r_lm_arow")]));
         } else {
@@ -10868,16 +10827,16 @@ fn build_mma_sync_split_kv_fwd_kernel(
                 emit_v_x4(&mut body, p + 1, cur ^ 1);
             }
             let (lo_b, hi_b) = if cur == 0 {
-                ("{%r_b0, %r_b1}", "{%r_b2, %r_b3}")
+                (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
             } else {
-                ("{%r_b4, %r_b5}", "{%r_b6, %r_b7}")
+                (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
             };
             for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                 let nt = p * 2 + sub;
                 let r = nt * 4;
-                body.push(mma_op(&p0_regs, b_regs, &format!("%f_o{r}"), &format!("%f_o{}", r + 1), &format!("%f_o{}", r + 2), &format!("%f_o{}", r + 3)));
+                emit_fragment_product(&mut body, spec.dtype, ("%f_o", r), p0_regs.each_ref().map(String::as_str), b_regs, MmaSyncScale::None);
                 if two_frag {
-                    body.push(mma_op(&p1_regs, b_regs, &format!("%f_u{r}"), &format!("%f_u{}", r + 1), &format!("%f_u{}", r + 2), &format!("%f_u{}", r + 3)));
+                    emit_fragment_product(&mut body, spec.dtype, ("%f_u", r), p1_regs.each_ref().map(String::as_str), b_regs, MmaSyncScale::None);
                 }
             }
         }
