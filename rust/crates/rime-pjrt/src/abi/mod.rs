@@ -1072,6 +1072,11 @@ fn give_layout(text: String) -> *mut PJRT_Layouts_MemoryLayout {
     Box::into_raw(Box::new(text)).cast()
 }
 
+/// Clients and offline topologies use the same row-major default.
+fn default_layout(rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
+    give_layout(crate::options::BoundaryLayout::default().text(rank))
+}
+
 impl ExecutableHandle {
     fn new(executable: Arc<Executable>) -> Result<Self, Error> {
         let compiled = executable.compiled();
@@ -3026,11 +3031,11 @@ functions! {
     }
 
     fn layout_of_client(args: PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args) {
-        (*args).layout = give_layout(crate::options::BoundaryLayout::default().text((*args).num_dims));
+        (*args).layout = default_layout((*args).num_dims);
     }
 
     fn layout_of_topology(args: PJRT_Layouts_PJRT_Topology_GetDefaultLayout_Args) {
-        (*args).layout = give_layout(crate::options::BoundaryLayout::default().text((*args).num_dims));
+        (*args).layout = default_layout((*args).num_dims);
     }
 
     fn layout_of_buffer(args: PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args) {
