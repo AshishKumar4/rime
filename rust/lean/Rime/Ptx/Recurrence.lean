@@ -456,7 +456,7 @@ def chunkedThreads (family : codegen.legalize.ProductPath) (stage : codegen.recu
   match family with
   | .Wgmma => match stage with | .InterChunkState => (dk / 64 + 1) * 128 | _ => 256
   | .Tcgen05 => 128
-  | (.MmaSync false) | (.MmaSync true) => match stage with | .InterChunkState => dk / 16 * 32 | _ => 128
+  | .MmaSync _ => match stage with | .InterChunkState => dk / 16 * 32 | _ => 128
 
 /-- A legal tile's CTA is whole warps, one at least. -/
 theorem chunkedThreads_warps {family : codegen.legalize.ProductPath}
@@ -1785,10 +1785,9 @@ theorem derive_chunked_recurrence_resources_spec
         intro direct_pkd_gram hdpkd_iff
         have hbw_b :
             (match cfg.family with
-             | (.MmaSync false) => ok false
+             | .MmaSync _ => ok false
              | .Wgmma => ok false
-             | .Tcgen05 => ok true
-             | (.MmaSync true) => ok false) ⦃ h =>
+             | .Tcgen05 => ok true) ⦃ h =>
               h = true ↔ cfg.family = .Tcgen05 ⦄ := by
           cases cfg.family <;> simp
         apply WP.spec_bind hbw_b
@@ -3328,10 +3327,9 @@ private theorem resident_backward_tiles_mode_spec
   intro overlay hoverlay
   subst overlay
   have hfam : (match facts.family with
-      | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), false)
+      | .MmaSync _ => ok (facts.family, false)
       | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, false)
-      | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)
-      | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), false)) ⦃ q =>
+      | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)) ⦃ q =>
         q.1 = facts.family ∧ q.2 = usesTmem facts ⦄ := by
     unfold usesTmem
     cases facts.family <;> simp [WP.spec_ok]
@@ -3343,10 +3341,9 @@ private theorem resident_backward_tiles_mode_spec
   rw [hfeq, hnif]
   subst uses_tmem
   have hb_fam : (match facts.family with
-      | (.MmaSync false) => ok false
+      | .MmaSync _ => ok false
       | .Wgmma => ok true
-      | .Tcgen05 => ok false
-      | (.MmaSync true) => ok false : Result Bool) ⦃ b =>
+      | .Tcgen05 => ok false : Result Bool) ⦃ b =>
       b = (match facts.family with | .Wgmma => true | _ => false) ⦄ := by
     cases facts.family <;> simp [WP.spec_ok]
   apply WP.spec_bind hb_fam

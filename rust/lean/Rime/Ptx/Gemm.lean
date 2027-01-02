@@ -2384,8 +2384,8 @@ private theorem derive_gemm_tile_k_spec
        else if has_step_scales = true then ok (md, gsm, family, 128#u32)
        else if is_fp4 = true then do
          let b1 ← match family with
-           | (.MmaSync false) => ok false | .Wgmma => ok false
-           | .Tcgen05 => ok true | (.MmaSync true) => ok false
+           | .MmaSync _ => ok false | .Wgmma => ok false
+           | .Tcgen05 => ok true
          let (nif, i) ←
            if b1 = true then do
              let b2 ← match gkk with
@@ -2396,20 +2396,20 @@ private theorem derive_gemm_tile_k_spec
                if red_k ≥ 256#u32 then ok (family, 256#u32)
                else do
                  let b3 ← match family with
-                   | (.MmaSync false) => ok false | .Wgmma => ok false
-                   | .Tcgen05 => ok true | (.MmaSync true) => ok false
+                   | .MmaSync _ => ok false | .Wgmma => ok false
+                   | .Tcgen05 => ok true
                  let i1 ← if b3 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
                  ok (family, i1)
              else do
                let b3 ← match family with
-                 | (.MmaSync false) => ok false | .Wgmma => ok false
-                 | .Tcgen05 => ok true | (.MmaSync true) => ok false
+                 | .MmaSync _ => ok false | .Wgmma => ok false
+                 | .Tcgen05 => ok true
                let i1 ← if b3 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
                ok (family, i1)
            else do
              let b2 ← match family with
-               | (.MmaSync false) => ok false | .Wgmma => ok false
-               | .Tcgen05 => ok true | (.MmaSync true) => ok false
+               | .MmaSync _ => ok false | .Wgmma => ok false
+               | .Tcgen05 => ok true
              let i1 ← if b2 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
              ok (family, i1)
          ok (md, gsm, nif, i)
@@ -2438,8 +2438,8 @@ private theorem derive_gemm_tile_k_spec
          let (md2, nif, i) ←
            if b1 = true then do
              let b2 ← match family with
-               | (.MmaSync false) => ok false | .Wgmma => ok true
-               | .Tcgen05 => ok true | (.MmaSync true) => ok false
+               | .MmaSync _ => ok false | .Wgmma => ok true
+               | .Tcgen05 => ok true
              if b2 = true then do
                let b3 ← match md with
                  | .Bf16 => ok true | .F16 => ok true | .Tf32 => ok false
@@ -2456,8 +2456,8 @@ private theorem derive_gemm_tile_k_spec
                      | .LinearCe => ok false | .LinearCeMerge => ok false
                    if b4 = true then do
                      let b5 ← match family with
-                       | (.MmaSync false) => ok false | .Wgmma => ok true
-                       | .Tcgen05 => ok true | (.MmaSync true) => ok false
+                       | .MmaSync _ => ok false | .Wgmma => ok true
+                       | .Tcgen05 => ok true
                      let i2 ← if b5 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
                      ok (family, i2)
                    else do
@@ -2472,8 +2472,8 @@ private theorem derive_gemm_tile_k_spec
                let (nif1, i1) ←
                  if b3 = true then do
                    let b4 ← match family with
-                     | (.MmaSync false) => ok false | .Wgmma => ok true
-                     | .Tcgen05 => ok true | (.MmaSync true) => ok false
+                     | .MmaSync _ => ok false | .Wgmma => ok true
+                     | .Tcgen05 => ok true
                    let i2 ← if b4 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
                    ok (family, i2)
                  else do
@@ -2488,8 +2488,8 @@ private theorem derive_gemm_tile_k_spec
              let (nif1, i1) ←
                if b2 = true then do
                  let b3 ← match family with
-                   | (.MmaSync false) => ok false | .Wgmma => ok true
-                   | .Tcgen05 => ok true | (.MmaSync true) => ok false
+                   | .MmaSync _ => ok false | .Wgmma => ok true
+                   | .Tcgen05 => ok true
                  let i2 ← if b3 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
                  ok (family, i2)
                else do
@@ -2609,20 +2609,18 @@ private theorem derive_gemm_tile_k_spec
     have hku :
         (do
           let k_unit ← match family1 with
-            | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+            | .MmaSync _ => codegen.ir.MmaDType.mma_sync_k md1
             | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
             | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
-            | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
           let bm ← core.num.U32.is_multiple_of tile_k k_unit
           if bm = true then ok (core.result.Result.Ok tile_k)
           else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)) ⦃ r =>
           match r with | .Err _ => True | .Ok tk => tk.val ≥ 1 ⦄ := by
       have hk1 :
           (match family1 with
-           | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+           | .MmaSync _ => codegen.ir.MmaDType.mma_sync_k md1
            | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
-           | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
-           | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1) ⦃ ku => ku.val ≥ 8 ⦄ := by
+           | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1) ⦃ ku => ku.val ≥ 8 ⦄ := by
         cases family1 <;> cases md1 <;>
           simp [codegen.ir.MmaDType.mma_sync_k, codegen.ir.MmaDType.wgmma_k, codegen.ir.MmaDType.tcgen05_k]
       apply WP.spec_bind hk1
@@ -2635,14 +2633,13 @@ private theorem derive_gemm_tile_k_spec
     have htail :
         (do
           let b0 ← match family1 with
-            | (.MmaSync false) => ok false | .Wgmma => ok false
-            | .Tcgen05 => ok true | (.MmaSync true) => ok false
+            | .MmaSync _ => ok false | .Wgmma => ok false
+            | .Tcgen05 => ok true
           if b0 = true then do
             let k_unit ← match family1 with
-              | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+              | .MmaSync _ => codegen.ir.MmaDType.mma_sync_k md1
               | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
               | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
-              | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
             let b1 ← core.num.U32.is_multiple_of tile_k k_unit
             if b1 = true then ok (core.result.Result.Ok tile_k)
             else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -2656,10 +2653,9 @@ private theorem derive_gemm_tile_k_spec
                 ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
                 let k_unit ← match family1 with
-                  | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+                  | .MmaSync _ => codegen.ir.MmaDType.mma_sync_k md1
                   | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
                   | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
-                  | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
                 let b2 ← core.num.U32.is_multiple_of tile_k k_unit
                 if b2 = true then ok (core.result.Result.Ok tile_k)
                 else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -2673,27 +2669,25 @@ private theorem derive_gemm_tile_k_spec
                   ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else do
                   let k_unit ← match family1 with
-                    | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+                    | .MmaSync _ => codegen.ir.MmaDType.mma_sync_k md1
                     | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
                     | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
-                    | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
                   let b3 ← core.num.U32.is_multiple_of tile_k k_unit
                   if b3 = true then ok (core.result.Result.Ok tile_k)
                   else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
                 let k_unit ← match family1 with
-                  | (.MmaSync false) => codegen.ir.MmaDType.mma_sync_k md1
+                  | .MmaSync _ => codegen.ir.MmaDType.mma_sync_k md1
                   | .Wgmma => codegen.ir.MmaDType.wgmma_k md1
                   | .Tcgen05 => codegen.ir.MmaDType.tcgen05_k md1
-                  | (.MmaSync true) => codegen.ir.MmaDType.mma_sync_k md1
                 let b3 ← core.num.U32.is_multiple_of tile_k k_unit
                 if b3 = true then ok (core.result.Result.Ok tile_k)
                 else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)) ⦃ r =>
           match r with | .Err _ => True | .Ok tk => tk.val ≥ 1 ⦄ := by
       have hb0 :
           (match family1 with
-           | (.MmaSync false) => ok false | .Wgmma => ok false
-           | .Tcgen05 => ok true | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
+           | .MmaSync _ => ok false | .Wgmma => ok false
+           | .Tcgen05 => ok true) ⦃ _ => True ⦄ := by
         cases family1 <;> simp only [WP.spec_ok]
       apply WP.spec_bind hb0
       intro b0 _
@@ -4399,8 +4393,8 @@ private theorem mma_sync_warpgroups_spec
   · simp only [↓reduceIte]
     have hb1 :
         (match exec_family with
-         | (.MmaSync false) => ok true | .Wgmma => ok false
-         | .Tcgen05 => ok false | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
+         | .MmaSync bulk => if bulk then ok false else ok true | .Wgmma => ok false
+         | .Tcgen05 => ok false) ⦃ _ => True ⦄ := by
       cases exec_family <;> simp only [WP.spec_ok]
     apply WP.spec_bind hb1; intro b1 _
     cases b1
@@ -4516,8 +4510,8 @@ private theorem derive_mma_sync_tile_spec
   have hdwg :
       (if b1_dense = true then do
          let b2 ← match exec_family with
-           | (.MmaSync false) => ok true | .Wgmma => ok false
-           | .Tcgen05 => ok false | (.MmaSync true) => ok false
+           | .MmaSync bulk => if bulk then ok false else ok true | .Wgmma => ok false
+           | .Tcgen05 => ok false
          let b3 ← if b2 = true then if has_step_scales = true then ok false else ok (¬ is_fp4) else ok false
          ok (exec_family, b3)
        else ok (exec_family, false)) ⦃ _ => True ⦄ := by
@@ -4533,8 +4527,8 @@ private theorem derive_mma_sync_tile_spec
        else if dense_ampere_wg2 = true then do let ma1 ← 128#u64 * 256#u64; ok (exec_family1, ma1)
        else do
          let b2 ← match exec_family1 with
-           | (.MmaSync false) => ok false | .Wgmma => ok false
-           | .Tcgen05 => ok false | (.MmaSync true) => ok true
+           | .MmaSync bulk => if bulk then ok true else ok false | .Wgmma => ok false
+           | .Tcgen05 => ok false
          let i ← if b2 = true then 192#u64 * 128#u64 else 128#u64 * 128#u64
          ok (exec_family1, i)) ⦃ _ => True ⦄ := by
     cases has_step_scales
@@ -4555,8 +4549,8 @@ private theorem derive_mma_sync_tile_spec
           else if wg ≥ 2#u32 then 128#u64 * 256#u64
           else do
             let b4 ← match exec_family2 with
-              | (.MmaSync false) => ok false | .Wgmma => ok false
-              | .Tcgen05 => ok false | (.MmaSync true) => ok true
+              | .MmaSync bulk => if bulk then ok true else ok false | .Wgmma => ok false
+              | .Tcgen05 => ok false
             if b4 = true then 192#u64 * 128#u64 else 128#u64 * 128#u64
         let i2 ← core.num.U64.saturating_mul (UScalar.cast .U64 tm) (UScalar.cast .U64 tn)
         if i2 > wg_area then ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -4574,8 +4568,8 @@ private theorem derive_mma_sync_tile_spec
          else if wg ≥ 2#u32 then 128#u64 * 256#u64
          else do
            let b4 ← match exec_family2 with
-             | (.MmaSync false) => ok false | .Wgmma => ok false
-             | .Tcgen05 => ok false | (.MmaSync true) => ok true
+             | .MmaSync bulk => if bulk then ok true else ok false | .Wgmma => ok false
+             | .Tcgen05 => ok false
            if b4 = true then 192#u64 * 128#u64 else 128#u64 * 128#u64) ⦃ _ => True ⦄ := by
       cases has_step_scales
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -4760,10 +4754,10 @@ private theorem derive_gemm_family_tile_cluster_spec
   dsimp only at hgkk
   have hdispatch :
       (match exec_family with
-       | (.MmaSync false) =>
+       | .MmaSync _ =>
          if requested_cluster > 1#u32 then
            ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } (.MmaSync false) facts
+         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } exec_family facts
        | .Wgmma => do
          let r ← codegen.gemm.plan.derive_hopper_tile { req with kind := gkk } facts
          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
@@ -4779,11 +4773,7 @@ private theorem derive_gemm_family_tile_cluster_spec
            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
              (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32 × Bool)
              (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
-       | .Tcgen05 => codegen.gemm.plan.derive_blackwell_dc_tile_cluster { req with kind := gkk } facts requested_cluster
-       | (.MmaSync true) =>
-         if requested_cluster > 1#u32 then
-           ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-         else codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } (.MmaSync true) facts) ⦃ r =>
+       | .Tcgen05 => codegen.gemm.plan.derive_blackwell_dc_tile_cluster { req with kind := gkk } facts requested_cluster) ⦃ r =>
         match r with
         | .Err _ => True
         | .Ok res =>
@@ -4978,7 +4968,7 @@ private theorem check_gemm_block_quant_tile_spec
     intro blk _
     have hseg :
         (match family with
-         | (.MmaSync false) => do
+         | .MmaSync _ => do
              let (_, wn) ← codegen.gemm.plan.mma_sync_warp_grid tile_m tile_n warpgroups
              let warp_n ← tile_n / wn
              if is_swiglu = true then warp_n / 2#u32 else ok warp_n
@@ -4987,11 +4977,7 @@ private theorem check_gemm_block_quant_tile_spec
            if is_swiglu = true then do let i ← tile_n / cta_group; i / 2#u32
            else do
              let b3 ← codegen.gemm.plan.blackwell_is_layout_b .Tcgen05 tile_m cta_group
-             if b3 = true then tile_n / 2#u32 else ok tile_n
-         | (.MmaSync true) => do
-             let (_, wn) ← codegen.gemm.plan.mma_sync_warp_grid tile_m tile_n warpgroups
-             let warp_n ← tile_n / wn
-             if is_swiglu = true then warp_n / 2#u32 else ok warp_n) ⦃ _ => True ⦄ := by
+             if b3 = true then tile_n / 2#u32 else ok tile_n) ⦃ _ => True ⦄ := by
       cases family
       · apply WP.spec_bind (mma_sync_warp_grid_spec tile_m tile_n warpgroups)
         rintro ⟨_, wn⟩ ⟨_, hwn_ge⟩
@@ -6397,10 +6383,9 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       step as ⟨g_b, _⟩
       have hb2 :
           (match f with
-           | (.MmaSync false) => ok false
+           | .MmaSync _ => ok false
            | .Wgmma => ok false
-           | .Tcgen05 => ok true
-           | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
+           | .Tcgen05 => ok true) ⦃ _ => True ⦄ := by
         cases f <;> simp only [WP.spec_ok]
       apply WP.spec_bind hb2
       intro b2 _

@@ -76,14 +76,14 @@ def prefillPvK (family : codegen.legalize.ProductPath) (is_bwd : Bool)
 multiply a stage take a cache of codes (`staged` bytes a key) into the tiles right before (`mma.sync`). -/
 def keyTileSets (family : codegen.legalize.ProductPath) (stages staged : Nat) : Nat :=
   match family with
-  | (.MmaSync false) | (.MmaSync true) => if 0 < staged then 1 else stages
+  | .MmaSync _ => if 0 < staged then 1 else stages
   | _ => stages
 
 /-- The staging areas of a cache of codes a forward keeps (`code_areas`): a stage each where the threads that multiply a
 stage take it into the tiles, two for a loader of its own, whose stages alternate between them. -/
 def codeAreas (family : codegen.legalize.ProductPath) (stages : Nat) : Nat :=
   match family with
-  | (.MmaSync false) | (.MmaSync true) => stages
+  | .MmaSync _ => stages
   | _ => 2
 
 /-- The parts a forward's value head splits into (`value_parts`), each a CTA's: the fewest of at most 256 columns; a
@@ -3756,10 +3756,9 @@ private theorem derive_prefill_resources_spec
         have hlkv_eq : local_kv.val = cfg.block_kv.val := by rw [hlkv, hdiv_val, Nat.div_one]
         have hfam :
             (match cfg.family with
-             | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), false)
+             | .MmaSync _ => ok (cfg.family, false)
              | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, false)
-             | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)
-             | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), false)) ⦃ q =>
+             | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)) ⦃ q =>
               q.1 = cfg.family ∧ (q.2 = true ↔ cfg.family = .Tcgen05) ⦄ := by
           cases cfg.family <;> simp [WP.spec_ok]
         apply WP.spec_bind hfam
@@ -3767,8 +3766,8 @@ private theorem derive_prefill_resources_spec
         dsimp at hnif hbw_iff ⊢
         have hhop :
             (match nif with
-             | (.MmaSync false) => ok false | .Wgmma => ok true
-             | .Tcgen05 => ok false | (.MmaSync true) => ok false) ⦃ _ => True ⦄ := by
+             | .MmaSync _ => ok false | .Wgmma => ok true
+             | .Tcgen05 => ok false) ⦃ _ => True ⦄ := by
           cases nif <;> simp only [WP.spec_ok]
         apply WP.spec_bind hhop
         intro is_hopper _
@@ -4736,10 +4735,9 @@ private theorem pick_prefill_kv_spec
       simp only [↓reduceIte]
       have hfam :
           (match facts.family with
-           | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), block_q)
+           | .MmaSync _ => ok (facts.family, block_q)
            | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, 128#u32)
-           | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, 128#u32)
-           | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), block_q)) ⦃ q =>
+           | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, 128#u32)) ⦃ q =>
             q.1 = facts.family ⦄ := by
         cases facts.family <;> simp [WP.spec_ok]
       apply attn_spec_bind_prod2 hfam
@@ -5521,10 +5519,9 @@ private theorem pick_prefill_spec
     · simp only [↓reduceIte]
       have hfam :
           (match facts.family with
-           | (.MmaSync false) => ok ((codegen.legalize.ProductPath.MmaSync false), false)
+           | .MmaSync _ => ok (facts.family, false)
            | .Wgmma => ok (codegen.legalize.ProductPath.Wgmma, false)
-           | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)
-           | (.MmaSync true) => ok ((codegen.legalize.ProductPath.MmaSync true), false)) ⦃ q =>
+           | .Tcgen05 => ok (codegen.legalize.ProductPath.Tcgen05, true)) ⦃ q =>
             q.1 = facts.family ⦄ := by
         cases facts.family <;> simp [WP.spec_ok]
       apply attn_spec_bind_prod2 hfam
