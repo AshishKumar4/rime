@@ -1859,7 +1859,6 @@ fn ws_indexer_flags(spec: IndexerScoresSpec, lay: IndexerLayout, prod_threads: u
 
 /// Shared K-resident / streaming-D stage-wait + MMA + empty-release loop for warp-specialized
 /// Blackwell `tcgen05` and Hopper `wgmma` indexer kernels.
-#[allow(clippy::too_many_arguments)]
 fn emit_ws_indexer_mma_loop(
     body: &mut Vec<String>,
     lay: IndexerLayout,

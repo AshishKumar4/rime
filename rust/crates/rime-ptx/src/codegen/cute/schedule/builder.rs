@@ -353,37 +353,6 @@ pub(crate) fn emit_mbar_wait(
         .expect("CTA/Cluster mbarrier wait");
 }
 
-/// Emits 8× B128-swizzled `v4.{f32,b32}` loads or stores for one 128-byte SMEM row (`32` 32-bit regs).
-pub(crate) fn emit_b128_smem_v4_row_io(
-    body: &mut Vec<String>,
-    (base_reg, swz_reg, tmp_swz_reg, addr_reg): (&str, &str, &str, &str),
-    atom_off: u32,
-    (reg_prefix, reg_start): (&str, u32),
-    (ty, is_load): (&str, bool),
-) {
-    for v in 0..8u32 {
-        let off = v * 16;
-        if off == 0 {
-            body.push(format!("add.u32 {addr_reg}, {base_reg}, {swz_reg};"));
-        } else {
-            body.extend([
-                format!("xor.b32 {tmp_swz_reg}, {swz_reg}, {off};"),
-                format!("add.u32 {addr_reg}, {base_reg}, {tmp_swz_reg};"),
-            ]);
-        }
-        let addr = if atom_off == 0 { addr_reg.to_string() } else { format!("{addr_reg} + {atom_off}") };
-        let regs = (reg_start + v * 4..reg_start + v * 4 + 4)
-            .map(|r| format!("{reg_prefix}{r}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if is_load {
-            body.push(format!("ld.shared.v4.{ty} {{{regs}}}, [{addr}];"));
-        } else {
-            body.push(format!("st.shared.v4.{ty} [{addr}], {{{regs}}};"));
-        }
-    }
-}
-
 /// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
 /// wide `STTM.x32` (`%r_p0..31`) for 64 BF16/F16 probabilities starting at score column `col_base`.
 pub(crate) fn emit_tmem_probabilities_f32x2(

@@ -730,6 +730,18 @@ impl TmemSliceBinding {
         }
     }
 
+    /// A streaming pair packs each workgroup's own input half in place.
+    /// A different placement must not overwrite the next chunk or the
+    /// other workgroup's still-live input.
+    fn preserves_packed_input(self, input: Self) -> bool {
+        if !self.overlaps_physical(input) {
+            return true;
+        }
+        let half = self.cols / 2;
+        half > 0 && self.cols * 2 == input.cols
+            && (0..self.cols).all(|c| self.physical_col(c) == input.physical_col(c + (c / half) * half))
+    }
+
     /// Returns true if `self` and `other` share any physical TMEM column in the same allocation.
     pub fn overlaps_physical(self, other: Self) -> bool {
         if self.alloc_id != other.alloc_id {
@@ -760,6 +772,8 @@ pub struct ScheduleAccessPlan {
     pub tmem_lhs_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
     /// A pullback's saved probabilities or gradient alongside its primary input.
     pub tmem_aux_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+    /// Secondary output published beside the primary reduction result.
+    pub tmem_aux_write_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
     /// Authoritative publication site (`op_idx` of either an early `BarrierWait` or
     /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
     /// `(barrier_id, slot, arrival_count, producer_role)`.
@@ -775,6 +789,28 @@ pub struct ScheduleAccessPlan {
     /// Total checked physical SMEM extent (slabs + non-slab views + non-slab rings) when
     /// `PhysicalSmemLayout` is present.
     pub physical_smem_bytes: Option<u64>,
+}
+
+impl ScheduleAccessPlan {
+    /// Every physical slice touched by an operation and whether it is
+    /// written. Both completion verification and implicit waits use this
+    /// projection, including outputs hidden in reduction attachments.
+    pub fn tmem_accesses(
+        &self, index: usize, op: &ScheduleOp,
+        views: &std::collections::BTreeMap<BufferId, &TensorView>,
+    ) -> impl Iterator<Item = (TmemSliceBinding, bool)> {
+        let writes = match op {
+            ScheduleOp::Product { .. } | ScheduleOp::Reduce { .. } => true,
+            ScheduleOp::AsyncCopy { dst, .. } => views[dst].space == MemorySpace::Tmem,
+            _ => false,
+        };
+        [
+            (self.tmem_lhs_bindings.get(&index).copied(), false),
+            (self.tmem_aux_bindings.get(&index).copied(), false),
+            (self.tmem_bindings.get(&index).copied(), writes),
+            (self.tmem_aux_write_bindings.get(&index).copied(), true),
+        ].into_iter().filter_map(|(slice, write)| slice.map(|s| (s, write)))
+    }
 }
 
 #[derive(Default)]
@@ -2424,6 +2460,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             "Reduce saved probability",
                         )?;
                         hb.check_tmem_write(pb, p_view, role, epoch)?;
+                        plan.tmem_aux_write_bindings.insert(op_idx, pb);
                         commit_tmem_write(
                             &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
                             &mut live_tmem_allocs, pb, p_view,
@@ -2455,6 +2492,16 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             matches!(dv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
                             "Reduce TMEM dst",
                         )?;
+                        if let Some(&p) = plan.tmem_aux_write_bindings.get(&op_idx) {
+                            let inputs = [plan.tmem_lhs_bindings.get(&op_idx), plan.tmem_aux_bindings.get(&op_idx)];
+                            if p.overlaps_physical(b) || inputs.into_iter().flatten().any(|&input| {
+                                !p.preserves_packed_input(input) || !b.preserves_packed_input(input)
+                            }) {
+                                return Err(ScheduleContractError::TmemLifetimeError {
+                                    detail: format!("reduction {op_idx} clobbers a live tensor memory slice"),
+                                });
+                            }
+                        }
                         hb.check_tmem_write(b, *dst, role, epoch)?;
                         commit_tmem_write(
                             &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,

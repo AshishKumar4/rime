@@ -105,7 +105,6 @@ impl Coordinates for Surface<'_> {
             LaneLayout::PairedRows => emit_pair_dq_role_setup(body, spec),
             LaneLayout::Columns => emit_128_comp_role_setup(body, spec),
             LaneLayout::RegisterPairs { split } => emit_hopper_fa3_role_setup(body, spec, first, split),
-            LaneLayout::SharedPanel => emit_128_dsdq_role_setup(body),
             LaneLayout::Interleaved => {
                 tb::emit_load_global_ptr(body, "%rd_lse_base", "ptr_lse");
                 if spec.keeps_tail() {
@@ -416,16 +415,6 @@ fn emit_128_comp_role_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec)
     emit_output_only_setup(body, spec);
 }
 
-fn emit_128_dsdq_role_setup(body: &mut Vec<String>) {
-    body.extend([
-        "and.b32 %r_sm_tid, %r_tid, 127;".into(),
-        "and.b32 %r_wq, %r_warp, 3;".into(),
-        "shl.b32 %r_tmem_row, %r_wq, 21;".into(),
-        "and.b32 %r_row_swz, %r_sm_tid, 7;".into(),
-        "shl.b32 %r_row_swz, %r_row_swz, 4;".into(),
-    ]);
-}
-
 fn emit_hopper_fa3_role_setup(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -456,21 +445,6 @@ fn emit_hopper_fa3_role_setup(
         },
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
         format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
-        // `stmatrix.m8n8.x4.trans` B128 lane offset `%r_stm_base` for `[block_q, 64_k]`.
-        "shr.u32 %r_stm_q, %r_lane, 4;".into(),
-        "shl.b32 %r_stm_q, %r_stm_q, 3;".into(),
-        "and.b32 %r_step_a, %r_lane, 7;".into(),
-        "or.b32 %r_stm_q, %r_stm_q, %r_step_a;".into(),
-        "shr.u32 %r_stm_k, %r_lane, 3;".into(),
-        "and.b32 %r_stm_k, %r_stm_k, 1;".into(),
-        "shl.b32 %r_stm_k, %r_stm_k, 4;".into(),
-        "shl.b32 %r_step_a, %r_h_wrow, 5;".into(),
-        "or.b32 %r_stm_k, %r_stm_k, %r_step_a;".into(),
-        "and.b32 %r_step_a, %r_stm_q, 7;".into(),
-        "shl.b32 %r_step_a, %r_step_a, 4;".into(),
-        "xor.b32 %r_stm_k, %r_stm_k, %r_step_a;".into(),
-        "shl.b32 %r_stm_base, %r_stm_q, 7;".into(),
-        "add.u32 %r_stm_base, %r_stm_base, %r_stm_k;".into(),
         "shl.b32 %r_q_col_off, %r_col_lane, 3;".into(),
     ]);
     if split_columns {
@@ -594,8 +568,7 @@ fn append_attention_registers(
         u32s.extend([
             "%r_wg_idx", "%r_h_wrow", "%r_group", "%r_col_lane", "%r_kv_wg_base", "%r_local_k",
             "%r_local_q", "%r_kv_tok0", "%r_kv_tok1", "%r_ds_addr", "%r_dq_addr", "%r_lse_addr",
-            "%r_lt_addr", "%r_d_addr", "%r_dq_col_off", "%r_tma_col", "%r_stm_q",
-            "%r_stm_k", "%r_stm_base", "%r_q_col_off", "%r_dq_line0", "%r_dq_l0", "%r_dq_y",
+            "%r_lt_addr", "%r_d_addr", "%r_dq_col_off", "%r_tma_col", "%r_q_col_off", "%r_dq_line0", "%r_dq_l0", "%r_dq_y",
             "%r_dq_at", "%r_col_base", "%r_row_cur", "%r_col_cur",
         ]);
         reg_decls.extend([

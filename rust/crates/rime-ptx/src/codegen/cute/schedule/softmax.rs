@@ -3,7 +3,7 @@
 use super::fragment::{
     Domain, IndexSlots,
     emit_ring_or_static_smem_addr, emit_softcap_from_z_f32,
-    emit_tmem_ld_issue_at, emit_tmem_row_at, emit_tmem_st_at, emit_tmem_st_p32, emit_warp_all_visible,
+    emit_tmem_ld_issue_at, emit_tmem_row_at, emit_warp_all_visible,
 };
 use super::tma_ring::RingBinding;
 use super::{ScheduleLowerError, TmemSlice};
@@ -397,6 +397,38 @@ fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Domain<'_>) {
     }
 }
 
+/// Two workgroups each pack 64 values into 32 words. The second
+/// group's logical words need not immediately follow the first.
+fn emit_packed_store(
+    body: &mut Vec<String>, slice: &TmemSlice, (src, row): (u32, &str), start: u32, values: &[&str],
+) {
+    let lo = slice.physical_col(start);
+    let hi = slice.physical_col(start + 32);
+    let last = values.len() as u32 - 1;
+    if slice.physical_col(start + last) != lo + last || slice.physical_col(start + 32 + last) != hi + last {
+        let (a, b) = values.split_at(values.len() / 2);
+        emit_packed_store(body, slice, (src, row), start, a);
+        emit_packed_store(body, slice, (src, row), start + a.len() as u32, b);
+        return;
+    }
+    let dst = if lo == src + start && hi == lo + 64 {
+        if start == 0 {
+            row
+        } else {
+            body.push(format!("add.u32 %r_tmem_col, {row}, {start};"));
+            "%r_tmem_col"
+        }
+    } else {
+        body.extend([
+            format!("selp.u32 %r_tmem_col, {hi}, {lo}, %p_is_wg1;"),
+            "add.u32 %r_tmem_col, %r_tmem_col, %r_tmem_row;".into(),
+            "add.u32 %r_tmem_col, %r_tmem_col, %r_tmem;".into(),
+        ]);
+        "%r_tmem_col"
+    };
+    cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, dst, values);
+}
+
 type StatAddress = Option<(u32, Option<RingBinding>)>;
 type PairedStores = (u32, u32, Option<u32>);
 
@@ -405,7 +437,7 @@ pub(super) fn emit_softmax_gradient(
     spec: &Domain<'_>,
     (kind, op_idx, src_v, dst_v): (ReduceKind, usize, &TensorView, &TensorView),
     (p_view_info, reg_width): (Option<(BufferId, ScalarDType)>, Option<u32>),
-    (s_slice, aux_slice, dst_slice): (Option<&TmemSlice>, Option<&TmemSlice>, Option<&TmemSlice>),
+    [s_slice, aux_slice, dst_slice, saved_slice]: [Option<&TmemSlice>; 4],
     (lse_ring, lse_tail_ring, d_ring): (
         StatAddress,
         StatAddress,
@@ -492,7 +524,14 @@ pub(super) fn emit_softmax_gradient(
                     }
                 }
             }
-            emit_tmem_st_p32(body, s_col, ds_col, "%r_tmem_s_row", false, &r_p32_ref);
+            let row = if s_col == ds_col {
+                "%r_tmem_s_row"
+            } else {
+                emit_tmem_row_at(body, "%r_tmem_col", ds_col, false);
+                "%r_tmem_col"
+            };
+            cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, row, &r_p32_ref);
+            cute::emit_tcgen05_wait_st(body);
         }
         ReduceKind::Normalize { .. } if s_slice.is_none() => {
             let block_q = reg_width.ok_or_else(|| ScheduleLowerError::Emit("missing score register bank".into()))?;
@@ -624,10 +663,8 @@ pub(super) fn emit_softmax_gradient(
             emit_pack_bf16_quads(body, block_q, &dp_bank, &dst_bank);
         }
         ReduceKind::Normalize { .. } => {
-            let (s_col, dst_col) = (
-                req_sl(s_slice, "normalization requires TMEM src slice")?,
-                req_sl(dst_slice, "normalization requires TMEM dst slice")?,
-            );
+            let s_col = req_sl(s_slice, "normalization requires TMEM src slice")?;
+            let dst = dst_slice.ok_or_else(|| ScheduleLowerError::Emit("missing normalization output".into()))?;
             body.push("add.u32 %r_q_tok, %r_q, %r_wg_q_off;".into());
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
             emit_column_mask(body, spec, "%r_q_tok", 64);
@@ -666,13 +703,12 @@ pub(super) fn emit_softmax_gradient(
                     }
                 }
             }
-            emit_tmem_st_p32(body, s_col, dst_col, "%r_tmem_s_row", true, &r_p32_ref);
+            emit_packed_store(body, dst, (s_col, "%r_tmem_s_row"), 0, &r_p32_ref);
+            cute::emit_tcgen05_wait_st(body);
         }
         ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Saved(_), .. } => {
-            let (dp_col, dst_col) = (
-                req_sl(s_slice, "pullback requires TMEM dp slice")?,
-                req_sl(dst_slice, "pullback requires TMEM dst slice")?,
-            );
+            let dp_col = req_sl(s_slice, "pullback requires TMEM dp slice")?;
+            let dst = dst_slice.ok_or_else(|| ScheduleLowerError::Emit("missing pullback output".into()))?;
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
             emit_stats_wg_addr(body, "%r_d_addr", d_ring);
             // One dP vector matches one eight-column statistics panel.
@@ -720,7 +756,8 @@ pub(super) fn emit_softmax_gradient(
                     body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", c8 / 2 + p));
                 }
             }
-            emit_tmem_st_p32(body, dp_col, dst_col, "%r_tmem_dp_row", true, &r_p32_ref);
+            emit_packed_store(body, dst, (dp_col, "%r_tmem_dp_row"), 0, &r_p32_ref);
+            cute::emit_tcgen05_wait_st(body);
         }
         ReduceKind::SoftmaxPullback {
             probability: ProbabilityInput::Recompute { save: Some(ProbabilityStore { tmem: None, turn, .. }), .. },
@@ -737,11 +774,11 @@ pub(super) fn emit_softmax_gradient(
                 body.extend([
                     "add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem;".into(),
                     "mad.lo.u32 %r_tmem_s_row, %r_turn, 64, %r_tmem_s_row;".into(),
+                    format!("add.u32 %r_tmem_dp_row, %r_tmem_s_row, {dp_col};"),
                     format!("add.u32 %r_tmem_s_row, %r_tmem_s_row, {s_col};"),
-                    format!("add.u32 %r_tmem_dp_row, %r_tmem_s_row, {};", dp_col - s_col),
                     "mad.lo.u32 %r_p_st_base, %r_turn, 16384, %r_smem;".into(),
+                    format!("add.u32 %r_ds_st_base, %r_p_st_base, {ds_off};"),
                     format!("add.u32 %r_p_st_base, %r_p_st_base, {p_off};"),
-                    format!("add.u32 %r_ds_st_base, %r_p_st_base, {};", ds_off - p_off),
                 ]);
             } else {
                 emit_tmem_row_at(body, "%r_tmem_s_row", s_col, false);
@@ -791,6 +828,9 @@ pub(super) fn emit_softmax_gradient(
                 req_sl(s_slice, "pullback requires TMEM s slice")?,
                 req_sl(aux_slice, "pullback requires TMEM dp slice")?,
             );
+            let (Some(saved), Some(gradient)) = (saved_slice, dst_slice) else {
+                return Err(ScheduleLowerError::Emit("pullback requires both TMEM destinations".into()));
+            };
             body.push("add.u32 %r_q_tok, %r_q, %r_wg_q_off;".into());
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
@@ -847,9 +887,12 @@ pub(super) fn emit_softmax_gradient(
                         ]);
                     }
                 }
-                emit_tmem_st_at(body, "%r_tmem_s_row", ch * 8, 8, "%r_p");
-                body.push(format!("add.u32 %r_tmem_col, %r_tmem_dp_row, {};", ch * 8));
-                cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", &r_p32_ref[8..16]);
+                for (slice, src, reg, values) in [
+                    (saved, s_col, "%r_tmem_s_row", &r_p32_ref[..8]),
+                    (gradient, dp_col, "%r_tmem_dp_row", &r_p32_ref[8..16]),
+                ] {
+                    emit_packed_store(body, slice, (src, reg), ch * 8, values);
+                }
             }
             cute::emit_tcgen05_wait_st(body);
         }

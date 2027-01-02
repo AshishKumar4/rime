@@ -6,6 +6,31 @@
 //! `FormalKernelAbi`, emits pointer loads once at kernel entry, invokes the one `hooks::emit::emit`
 //! seam, and stores results via shared `hooks::emit::emit_store`.
 
+/// One 128-bit packed input per lane. A non-power-of-two partition
+/// uses the contiguous vector loop and its scalar tail instead.
+pub(crate) const fn warp_row_elements(columns: u32) -> Option<u32> {
+    let elems = columns / 32;
+    if columns.is_multiple_of(32) && elems.is_power_of_two() && elems <= 16 / 2 {
+        Some(elems)
+    } else {
+        None
+    }
+}
+
+pub(crate) const fn warp_partial_bytes(warps: u32, columns: u32, partials: u32) -> u64 {
+    warps as u64 * columns as u64 * partials as u64 * 4
+}
+
+pub(crate) const fn persistent_reduce_scratch(
+    warps: u32, warp_per_row: bool, reduces: bool, stage_bytes: u32,
+) -> u32 {
+    if !warp_per_row && ((warps > 1 && reduces) || stage_bytes > 0) {
+        (warps * 8).next_multiple_of(128)
+    } else {
+        0
+    }
+}
+
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };

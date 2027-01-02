@@ -298,7 +298,7 @@ pub(crate) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
 /// cancellation-free `4 * e / (1 + e)^2` (`e = exp2(-2 * log2(e) * |z|) ∈ [0, 1]`).
 ///
 /// Fast default (`exact = false`) uses hardware `tanh.approx.f32` + `rcp.approx.ftz.f32` (zero
-/// `div.rn.f32`); exact mode (`accurate = true` or FP32 `precision="highest"` / FP32 decode) uses a
+/// `div.rn.f32`); exact mode (`accurate = true` or FP32 `precision="highest"`) uses a
 /// branchless hybrid IEEE `tanhf`: degree-11 odd Taylor polynomial on `|z| < 0.375` (`< 0.25 ULP`,
 /// eliminating `1 - e` cancellation where typical logits live) and `(1 - e) / (1 + e)` with
 /// `div.rn.f32` for `|z| >= 0.375`. Reuses existing scratch registers (`%f_tmp`, `%f_sc_e`,
@@ -16735,33 +16735,8 @@ pub(crate) mod tests {
             AttentionPlanError::SmemBudgetExceeded
         );
 
-        // Default-mode 16-bit softcap (`accurate=false`) keeps fast `tanh.approx.f32` (zero `div.rn.f32`),
-        // while FP32 decode and FP32 `precision="highest"` prefill use exact hybrid `tanhf` (no `tanh.approx.f32`),
-        // and prefill backward softcap uses the shared `4*e/(1+e)^2` derivative (no `1 - tanh^2`).
-        let fast_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest { accurate: false, softcap: true, ..dec_req },
-            kv_head_major_pages: false,
-            has_spans: false,
-        })
-        .unwrap();
-        assert!(
-            fast_dec.ptx_text.contains("tanh.approx.f32") && !fast_dec.ptx_text.contains("div.rn.f32"),
-            "fast default BF16 decode must keep tanh.approx.f32 and avoid div.rn.f32"
-        );
-        let f32_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
-            target_sm: TargetSm::Sm80,
-            io_dtype: ReductionIoDType::F32,
-            req: AttentionPlanRequest { dtype: MmaDType::Tf32, accurate: false, softcap: true, uses_pdl: false, ..dec_req },
-            kv_head_major_pages: false,
-            has_spans: false,
-        })
-        .unwrap();
-        assert!(
-            !f32_dec.ptx_text.contains("tanh.approx.f32") && f32_dec.ptx_text.contains("div.rn.f32"),
-            "FP32 decode softcap must use exact hybrid tanhf (no tanh.approx.f32)"
-        );
+        // The split and merged decode paths are exercised against
+        // the f64 reference in both math modes below.
         let f32_high_fwd = emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "rime_fwd_f32_highest_softcap".into(),
             target_sm: TargetSm::Sm80,
@@ -17606,6 +17581,12 @@ pub(crate) mod tests {
     /// softcap, learned attention sinks, asymmetric MLA `Dqk=16, Dv=8`, and empty-row zero-NaN)
     #[test]
     fn behavioral_witness_flash_decode_paged_split_merge_vs_f64() {
+        for accurate in [false, true] {
+            check_paged_split_merge(accurate);
+        }
+    }
+
+    fn check_paged_split_merge(accurate: bool) {
         use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::machine::launch::{
             ParamVal, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes,
@@ -17613,7 +17594,7 @@ pub(crate) mod tests {
 
         let log2e = std::f64::consts::LOG2_E;
 
-        // 1. FlashDecoding Split-KV + Merge (F32 accurate, GQA 2:1, Sq=2 exercising nonzero ctaid.z,
+        // 1. FlashDecoding Split-KV + Merge (F32, GQA 2:1, Sq=2 exercising nonzero ctaid.z,
         // paged KV page_size=4, MLA 16/8).
         let batch = 2usize;
         let sq = 2usize;
@@ -17642,7 +17623,7 @@ pub(crate) mod tests {
             page_size: page_size as u32,
             mask: AttentionMask::SlidingWindow { window_size: 6 },
             softcap: true,
-            accurate: true,
+            accurate,
             requested_block_kv: 4,
             requested_splits: splits as u32,
             ..base_plan_req()

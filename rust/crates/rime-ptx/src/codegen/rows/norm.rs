@@ -1,6 +1,7 @@
 //! Unified Stage 4 Row Normalization emitter (Forward & Backward, `sm_80` through `sm_120a`),
 //! lowered directly through `TiledProgram` (`RowReduceProgram` / `RowPersistentReduce`).
 
+use super::hooked::{persistent_reduce_scratch, warp_partial_bytes, warp_row_elements};
 use rime_schedule::ir::{LaunchVariant, ScalarDType};
 use rime_schedule::tile_graph::{
     RowInputAxis, RowOutputKind, RowPersistentReduceConfig, RowReduceMode,
@@ -301,11 +302,8 @@ pub const fn derive_row_norm_bwd_plan(
     let elems_opt = if !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
         && !opts.has_epilogue_hook
         && cot_vec_ok
-        && spec.row_width_hint > 0
-        && spec.row_width_hint.is_multiple_of(32)
     {
-        let e = spec.row_width_hint / 32;
-        if matches!(e, 1 | 2 | 4 | 8) { Some(e) } else { None }
+        warp_row_elements(spec.row_width_hint)
     } else {
         None
     };
@@ -327,10 +325,7 @@ pub const fn derive_row_norm_bwd_plan(
         Ok(p) => p,
         Err(e) => return Err(e),
     };
-    let need_smem = (partial_rows as u64)
-        * (launch.warps_per_block as u64)
-        * (spec.row_width_hint as u64)
-        * 4;
+    let need_smem = warp_partial_bytes(launch.warps_per_block, spec.row_width_hint, partial_rows);
     let wpr_multi_elems = if wpr_multi_candidate && (launch.stage_smem_bytes as u64) >= need_smem {
         elems_opt
     } else {
@@ -1587,7 +1582,7 @@ fn build_row_norm_bwd_tiled_program(
 
     let warps = bwd_plan.warps_per_block;
     let stage_smem_bytes = if wpr_multi_elems > 0 {
-        partial_rows * warps * spec.row_width_hint * 4
+        warp_partial_bytes(warps, spec.row_width_hint, partial_rows) as u32
     } else if bwd.warp_per_row && warps == 1 {
         0
     } else if partial_rows > 0 {
@@ -1595,13 +1590,9 @@ fn build_row_norm_bwd_tiled_program(
     } else {
         0
     };
-    let reduce_scratch_bytes = if wpr_multi_elems > 0 || (bwd.warp_per_row && warps == 1) {
-        0
-    } else if (warps > 1 && (num_row_reds > 0 || has_inject)) || stage_smem_bytes > 0 {
-        (warps * 8).next_multiple_of(128)
-    } else {
-        0
-    };
+    let reduce_scratch_bytes = persistent_reduce_scratch(
+        warps, bwd.warp_per_row, num_row_reds > 0 || has_inject, stage_smem_bytes,
+    );
     let smem_bytes = reduce_scratch_bytes + stage_smem_bytes;
 
     build_tiled_row_persistent_reduce_program(RowPersistentReduceConfig {

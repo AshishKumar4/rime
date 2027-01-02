@@ -2547,9 +2547,11 @@ struct DecodedRowPersistentReduce {
     stage_smem_bytes: u32,
     total_smem_bytes: u32,
     warp_per_row: bool,
-    single_reg_eligible: bool,
+    single_reg: bool,
     single_reg_col_align: u32,
-    wpr_multi_elems: u8,
+    vector_pass2: bool,
+    vector_budget: usize,
+    vlen: u32,
     row_width_hint: u32,
     accurate: bool,
     uses_pdl: bool,
@@ -2680,21 +2682,71 @@ fn decode_row_persistent_reduce_program(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let warps = threads / 32;
-    if *wpr_multi_elems > 0
-        && (!matches!(*wpr_multi_elems, 1 | 2 | 4 | 8)
-            || warps <= 1
-            || num_partials == 0
-            || *row_width_hint != 32 * u32::from(*wpr_multi_elems))
-    {
-        return Err(RowSpecError::InvalidChainConfig);
-    }
-    let reduce_scratch_bytes = if *wpr_multi_elems > 0 || (*warp_per_row && warps == 1) {
-        0
-    } else if warps > 1 && (*num_row_reds > 0 || total_rowsums > 0) || *stage_smem_bytes > 0 {
-        (warps * 8).next_multiple_of(128)
-    } else {
-        0
+    use crate::codegen::rows::hooked::{persistent_reduce_scratch, warp_partial_bytes, warp_row_elements};
+    let mut pack_slots_count = 0usize;
+    let mut all_row_outs_io = true;
+    let mut min_col_bytes = 4u32;
+    let mut note_prog_bytes = |p: &Program| {
+        for s in p.sides() {
+            if matches!(s.index.col, Axis::Block(1) | Axis::Part { .. } | Axis::Parts(_))
+                && matches!(s.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
+            {
+                min_col_bytes = min_col_bytes.min(s.dtype.bytes());
+            }
+        }
     };
+    if let Some(p1) = &pass1_prog {
+        note_prog_bytes(p1);
+    }
+    note_prog_bytes(&pass2_prog);
+    for &out in &outputs {
+        match out {
+            PersistentOutDesc::Row(d) => {
+                pack_slots_count += 1;
+                if let Some(io) = hook_out_io_dtype(d) {
+                    min_col_bytes = min_col_bytes.min(io.element_bytes());
+                } else {
+                    all_row_outs_io = false;
+                }
+            }
+            PersistentOutDesc::Parted { parts, dtype } => {
+                pack_slots_count += usize::from(parts);
+                if let Some(io) = hook_out_io_dtype(dtype) {
+                    min_col_bytes = min_col_bytes.min(io.element_bytes());
+                } else {
+                    all_row_outs_io = false;
+                }
+            }
+            PersistentOutDesc::RowSums { .. }
+            | PersistentOutDesc::RowSumScalar(_)
+            | PersistentOutDesc::ColPartial { .. } => {}
+        }
+    }
+    let available = vector_register_budget(threads, facts, pack_slots_count, total_rowsums);
+    let single_reg = *single_reg_eligible && sr_pass2_prog.is_some() && all_row_outs_io;
+    let lane_pack = warp_row_elements(*row_width_hint);
+    let multi = *wpr_multi_elems != 0;
+    if multi {
+        if !*warp_per_row || !single_reg || warps == 1 || num_partials == 0
+            || lane_pack != Some(u32::from(*wpr_multi_elems))
+        {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        if u64::from(*stage_smem_bytes) < warp_partial_bytes(warps, *row_width_hint, num_partials as u32) {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+    }
+    let warp_per_row = multi || (*warp_per_row && warps == 1 && single_reg && lane_pack.is_some());
+    let vlen = if let Some(width) = lane_pack.filter(|_| warp_per_row) {
+        width
+    } else if available == 0 {
+        1
+    } else {
+        16 / min_col_bytes.max(2)
+    };
+    let reduce_scratch_bytes = persistent_reduce_scratch(
+        warps, warp_per_row, *num_row_reds > 0 || total_rowsums > 0, *stage_smem_bytes,
+    );
     let total_smem_bytes = reduce_scratch_bytes
         .checked_add(*stage_smem_bytes)
         .ok_or(RowSpecError::SmemBudgetInsufficient)?;
@@ -2730,10 +2782,12 @@ fn decode_row_persistent_reduce_program(
         reduce_scratch_bytes,
         stage_smem_bytes: *stage_smem_bytes,
         total_smem_bytes,
-        warp_per_row: *warp_per_row,
-        single_reg_eligible: *single_reg_eligible,
-        single_reg_col_align: (*single_reg_col_align).max(1),
-        wpr_multi_elems: *wpr_multi_elems,
+        warp_per_row,
+        single_reg,
+        single_reg_col_align: (*single_reg_col_align).max(vlen),
+        vector_pass2: vlen > 1 && all_row_outs_io,
+        vector_budget: available,
+        vlen,
         row_width_hint: *row_width_hint,
         accurate: *accurate,
         uses_pdl: *uses_pdl,
@@ -2834,68 +2888,16 @@ fn emit_verified_row_persistent_reduce_kernel(
     let planned = plan_decoded_row_persistent_reduce(&dec, facts)?;
     let threads = dec.threads;
     let warps = dec.warps;
-    let wpr_multi = dec.wpr_multi_elems > 0;
-    let wpr_1warp = dec.warp_per_row && warps == 1 && dec.single_reg_eligible;
-    let warp_reduce_only = wpr_multi || (dec.warp_per_row && warps == 1) || warps == 1;
+    let wpr_multi = dec.warp_per_row && warps > 1;
+    let warp_reduce_only = wpr_multi || warps == 1;
     let row_stride = if wpr_multi { 32 } else { threads };
     let lane_reg = if wpr_multi { "%r_lane" } else { "%r_tid" };
-
-    let mut pack_slots_count = 0usize;
-    let mut all_row_outs_io = true;
-    let mut has_parted_gt1 = false;
-    let mut min_col_bytes = 4u32;
-    let mut note_prog_bytes = |p: &Program| {
-        for s in p.sides() {
-            if matches!(s.index.col, Axis::Block(1) | Axis::Part { .. } | Axis::Parts(_))
-                && matches!(s.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
-            {
-                min_col_bytes = min_col_bytes.min(s.dtype.bytes());
-            }
-        }
-    };
-    if let Some(p1) = &dec.pass1_prog {
-        note_prog_bytes(p1);
-    }
-    note_prog_bytes(&dec.pass2_prog);
-    for &out in &dec.outputs {
-        match out {
-            PersistentOutDesc::Row(d) => {
-                pack_slots_count += 1;
-                if let Some(io) = hook_out_io_dtype(d) {
-                    min_col_bytes = min_col_bytes.min(io.element_bytes());
-                } else {
-                    all_row_outs_io = false;
-                }
-            }
-            PersistentOutDesc::Parted { parts, dtype } => {
-                pack_slots_count += usize::from(parts);
-                if parts > 1 {
-                    has_parted_gt1 = true;
-                }
-                if let Some(io) = hook_out_io_dtype(dtype) {
-                    min_col_bytes = min_col_bytes.min(io.element_bytes());
-                } else {
-                    all_row_outs_io = false;
-                }
-            }
-            PersistentOutDesc::RowSums { .. }
-            | PersistentOutDesc::RowSumScalar(_)
-            | PersistentOutDesc::ColPartial { .. } => {}
-        }
-    }
-    let available = vector_register_budget(threads, facts, pack_slots_count, dec.total_rowsums);
-    let vlen = if wpr_multi {
-        u32::from(dec.wpr_multi_elems)
-    } else if wpr_1warp && dec.row_width_hint > 0 && dec.row_width_hint.is_multiple_of(32) {
-        (dec.row_width_hint / 32).clamp(1, 8)
-    } else if available == 0 {
-        1
-    } else {
-        16 / min_col_bytes.max(2)
-    };
+    let vlen = dec.vlen;
+    let available = dec.vector_budget;
+    let has_parted_gt1 = dec.outputs.iter().any(|o| matches!(o, PersistentOutDesc::Parted { parts, .. } if *parts > 1));
     let can_vec_p1 = vlen > 1;
-    let can_vec_p2 = vlen > 1 && all_row_outs_io;
-    let use_single_reg = (wpr_multi || dec.single_reg_eligible) && dec.sr_pass2_prog.is_some() && all_row_outs_io;
+    let can_vec_p2 = dec.vector_pass2;
+    let use_single_reg = dec.single_reg;
     let uses_smem = dec.total_smem_bytes > 0;
     let stage_off = dec.reduce_scratch_bytes;
     let stage_cap = dec.stage_smem_bytes;
@@ -3185,7 +3187,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             }
         }
         body.push("and.b64 %rd_al, %rd_al, 15; setp.eq.u64 %p_single, %rd_al, 0;".into());
-        if wpr_multi || wpr_1warp {
+        if dec.warp_per_row {
             let fast_cols = dec.row_width_hint;
             body.push(format!(
                 "setp.eq.u32 %p_done, %r_cols, {fast_cols}; and.pred %p_single, %p_single, %p_done;"
@@ -3195,16 +3197,10 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.push(format!(
                 "setp.le.u64 %p_done, %rd_cols, {max_single}; and.pred %p_single, %p_single, %p_done;"
             ));
-            let align_mask = dec.single_reg_col_align.max(vlen) - 1;
+            let align_mask = dec.single_reg_col_align - 1;
             body.push(format!(
                 "and.b32 %r_tmp, %r_cols, {align_mask}; setp.eq.u32 %p_done, %r_tmp, 0; and.pred %p_single, %p_single, %p_done;"
             ));
-            if has_parted_gt1 {
-                body.push(format!(
-                    "and.b32 %r_tmp, %r_cols, {}; setp.eq.u32 %p_done, %r_tmp, 0; and.pred %p_single, %p_single, %p_done;",
-                    vlen - 1
-                ));
-            }
         }
         body.push("@!%p_single bra L_init_general;".into());
         body.push(format!("mul.wide.u32 %rd_sr_c, {lane_reg}, {vlen};"));
@@ -4000,7 +3996,7 @@ fn emit_verified_row_persistent_reduce_kernel(
     .map(String::from)
     .collect();
     f32s.extend((0..saved.len()).map(|i| format!("%f_saved{i}")));
-    if dec.num_partials > 0 && vlen > 1 {
+    if dec.num_partials > 0 && (wpr_multi || can_vec_p2) {
         for e in 0..vlen {
             f32s.push(format!("%f_cpt{e}"));
         }
@@ -4088,6 +4084,48 @@ mod tests {
     use crate::codegen::cute::schedule::NvidiaPtxLowerer;
     use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
     use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, run_ptx_grid};
+
+    #[test]
+    fn persistent_partials_check_warp_storage_and_walk_irregular_packs() {
+        use rime_schedule::tile_graph::{
+            RowInputAxis, RowPersistentReduceConfig, build_tiled_row_persistent_reduce_program,
+        };
+        use crate::codegen::machine::launch::{f32_bytes, read_f32s};
+        let mut b = Builder::new(4);
+        let x = b.side(Dtype::F32, Index::ELEMENT).unwrap();
+        b.output(x, Dtype::F32).unwrap();
+        let copy = b.finish().unwrap().canonical();
+        let plan = |cols, threads, elems, bytes| {
+            let tiled = build_tiled_row_persistent_reduce_program(RowPersistentReduceConfig {
+                name: "column_partials".into(), variant: LaunchVariant::Backward,
+                block_threads: threads, min_cta_per_sm: 1, row_width_hint: cols,
+                accurate: false, uses_pdl: false, num_row_reds: 0, carried_count: 0,
+                pass1_program: String::new(), pass1_side_indices: vec![],
+                pass2_program: copy.clone(), pass2_side_indices: vec![0],
+                single_reg_pass2_program: copy.clone(), single_reg_pass2_side_indices: vec![0],
+                inputs: vec![(ScalarDType::F32, RowInputAxis::Elem2D)],
+                outputs: vec![(ScalarDType::F32, RowOutputKind::ColPartial { period: 1 })],
+                stage_smem_bytes: bytes, smem_bytes: bytes, warp_per_row: true,
+                single_reg_eligible: true, single_reg_col_align: 1, wpr_multi_elems: elems,
+            }).unwrap();
+            NvidiaPtxLowerer.lower_tiled(&tiled, &TargetSm::Sm103a)
+        };
+        assert!(plan(64, 64, 2, 128).is_err());
+        for (cols, threads, elems, bytes) in [(96, 32, 0, 0), (32, 64, 1, 256), (64, 64, 2, 512)] {
+            let kernel = plan(cols, threads, elems, bytes).unwrap();
+            let p = &kernel.kernel.params;
+            let input: Vec<_> = (0..3 * cols).map(|i| i as f32).collect();
+            let run = run_ptx_grid(
+                &kernel.ptx_text, [1, 1], threads, kernel.smem_bytes,
+                &[(p[0].name.as_str(), ParamVal::Buf(0)), (p[1].name.as_str(), ParamVal::Buf(1)),
+                  (p[2].name.as_str(), ParamVal::U32(3)), (p[3].name.as_str(), ParamVal::U32(cols))],
+                vec![f32_bytes(&input), vec![0; cols as usize * 4]],
+            );
+            for (c, value) in read_f32s(&run.buffers[1]).into_iter().enumerate() {
+                assert_eq!(value, (3 * (cols + c as u32)) as f32);
+            }
+        }
+    }
 
     #[test]
     fn lower_tiled_row_program_vectorizes_packed_parts_end_to_end() {

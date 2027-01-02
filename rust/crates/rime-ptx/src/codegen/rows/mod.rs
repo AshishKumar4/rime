@@ -7468,11 +7468,13 @@ mod tests {
         //    (`omit_dx=true`) and 2-out (`omit_dx=false`), aligned fast vs unaligned scalar + `f64` oracle.
         #[derive(Clone, Copy)]
         enum HookBwdCase {
+            WprScalarRms,
             WprGatedRms,
             WprBiasedLn,
             SingleRegRms,
         }
         for (case, two_out) in [
+            (HookBwdCase::WprScalarRms, false),
             (HookBwdCase::WprGatedRms, false),
             (HookBwdCase::WprGatedRms, true),
             (HookBwdCase::WprBiasedLn, false),
@@ -7483,7 +7485,8 @@ mod tests {
             let is_wpr_multi = !matches!(case, HookBwdCase::SingleRegRms);
             let is_ln = matches!(case, HookBwdCase::WprBiasedLn);
             let is_gated = matches!(case, HookBwdCase::WprGatedRms);
-            let cols = if is_wpr_multi { 128usize } else { 256usize };
+            let scalar = matches!(case, HookBwdCase::WprScalarRms);
+            let cols = if scalar { 32usize } else if is_wpr_multi { 128 } else { 256 };
             let rows = if is_wpr_multi { 13usize } else { 7usize };
             let period = if is_wpr_multi { 2usize } else { 1usize };
             let ctas = 2u32;
@@ -7492,7 +7495,7 @@ mod tests {
                 has_bias: is_ln,
                 gate_form: if is_gated { GateForm::GateAfter } else { GateForm::None },
                 weight_period: period as u32,
-                threads_per_block: if is_wpr_multi { 128 } else { 64 },
+                threads_per_block: if is_wpr_multi && !scalar { 128 } else { 64 },
                 row_width_hint: if is_wpr_multi { cols as u32 } else { 0 },
                 ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
             };
@@ -7504,7 +7507,7 @@ mod tests {
                 ..Default::default()
             };
             let bplan = derive_row_norm_bwd_plan(spec, ops.price_opts(), facts).unwrap();
-            assert_eq!(bplan.wpr_multi_elems, is_wpr_multi.then_some(4));
+            assert_eq!(bplan.wpr_multi_elems, is_wpr_multi.then_some(cols as u32 / 32));
             assert!(bplan.single_reg_at_cols(spec, cols as u32));
             let k = emit_row_norm_bwd_ptx_with_operands(spec, ops, facts).unwrap();
 

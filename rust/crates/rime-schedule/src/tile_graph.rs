@@ -9187,6 +9187,82 @@ mod tests {
     }
 
     #[test]
+    fn pullback_waits_for_secondary_tensor_reads_and_writes() {
+        use crate::ir::{ScheduleContractError, validate_schedule_op_contracts_with_attachments_and_layout};
+        use MemorySpace::{Smem, Tmem};
+        use ScalarDType::{Bf16, F32};
+        let verify = |pending_gradient, wait_first, probability_base| {
+            let tile = |id, dtype, space| TensorView::row_major(id, dtype, vec![128, 128], &["m", "n"], space, false);
+            let views = vec![
+                tile(0, Bf16, Smem), tile(1, F32, Smem),
+                TensorView::row_major(2, F32, vec![128], &["m"], Smem, false),
+                tile(3, Bf16, Tmem), tile(4, F32, Tmem), tile(5, F32, Tmem),
+                tile(6, F32, Tmem), tile(7, Bf16, Tmem), tile(8, Bf16, Tmem),
+            ];
+            let slice = |physical_base, logical_columns| TmemSlicePlacement {
+                alloc_id: 0, physical_base, logical_columns, layout: TmemColumnLayout::Contiguous,
+            };
+            let mut ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 },
+            ];
+            for dst in 0..3 {
+                ops.push(ScheduleOp::GenericStore { dst, space: Smem, role: 0 });
+            }
+            let mut atts = BTreeMap::new();
+            for (src, dst, base, cols) in [(0, 3, 0, 64), (1, 4, 128, 128), (1, 5, 256, 128)] {
+                if pending_gradient && dst == 5 {
+                    continue;
+                }
+                atts.insert(ops.len(), TileOpAttachment::TmemSliceSpec {
+                    src: None, dst: Some(slice(base, cols)), product_flags: None,
+                });
+                ops.push(ScheduleOp::AsyncCopy {
+                    src, dst, ring: None, slot: 0, bytes: views[dst as usize].bytes(), role: 0, multicast_mask: 0,
+                });
+            }
+            let (acc, base) = if pending_gradient { (5, 256) } else { (6, 384) };
+            atts.insert(ops.len(), TileOpAttachment::TmemSliceSpec {
+                src: Some(slice(0, 64)), dst: Some(slice(base, 128)), product_flags: Some((false, false, false, true)),
+            });
+            ops.push(ScheduleOp::Product { lhs: 3, rhs: 0, acc, m: 128, n: 128, k: 128, cta_group: 1, role: 0 });
+            atts.insert(ops.len(), TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
+            ops.push(ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+            let wait = ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 };
+            if wait_first {
+                ops.push(wait.clone());
+            }
+            atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::SoftmaxPullback {
+                probability: ProbabilityInput::Recompute {
+                    gradient: 5, stats: LogNormalizer { value: 2, residual: None },
+                    save: Some(ProbabilityStore { view: 7, tmem: Some(slice(probability_base, 64)), peer: None, turn: FragmentTurn::Fixed(0) }),
+                },
+                d_view: 2, dst_tmem_slice: Some(TmemSlicePlacement {
+                    layout: TmemColumnLayout::GappedHalfK { half_cols: 32, stride: 64 }, ..slice(128, 64)
+                }),
+            }));
+            ops.push(ScheduleOp::Reduce { src: 4, dst: 8, axis: 0, role: 0 });
+            if !wait_first {
+                ops.push(wait);
+            }
+            ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 });
+            let mut schedule = KernelSchedule::uniform_single_role(
+                "pullback_completion", KernelFamily::Gemm, LaunchVariant::Backward, [1; 3], 128, views, ops,
+            );
+            schedule.barriers.push(BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
+            validate_schedule_op_contracts_with_attachments_and_layout(&schedule, &atts, None, None)
+        };
+        for (pending_gradient, probability_base) in [(true, 64), (false, 0)] {
+            verify(pending_gradient, true, probability_base).unwrap();
+            assert!(matches!(verify(pending_gradient, false, probability_base),
+                Err(ScheduleContractError::TmemLifetimeError { .. })));
+        }
+        // Disjoint storage is available even before the TS reader retires.
+        verify(false, false, 64).unwrap();
+        assert!(matches!(verify(true, true, 288), Err(ScheduleContractError::TmemLifetimeError { .. })));
+    }
+
+    #[test]
     fn physical_layout_sub_wg_retirement_loop_end_tmem_and_reuse_wait_validation() {
         use crate::ir::{RingSpec, validate_schedule_op_contracts_with_attachments_and_layout};
         use crate::physical_layout::{

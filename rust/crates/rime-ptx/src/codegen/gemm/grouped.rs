@@ -1423,10 +1423,7 @@ fn build_gmm_hopper(
                 if is_gated {
                     emit_fragment_gated_prepass(
                         body,
-                        req,
-                        spec.epilogue_scales,
-                        spec.round_pre_act,
-                        hooked.is_none(),
+                        (req, spec.epilogue_scales, spec.round_pre_act, hooked.is_none()),
                         (0, eff_groups),
                         "%r_gc0",
                         b_col_ptr,
@@ -1483,8 +1480,8 @@ fn build_gmm_hopper(
                     } else if needs_elem_ep {
                         for g in g_start..g_start + ep_groups {
                             emit_fragment_elem_quad(
-                                body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_gated, true),
-                                (g * 4, eff_groups * 4, g * 8),
+                                body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                                (g * 4, eff_groups * 4, g * 8, true),
                                 (s0, s1, "%r_gc0", "%r_ldo", "%r_M_out", "%r_ldo", Some("%r_g")),
                                 (bias_ptr, res_ptr, phase_a_acc, b_col_ptr), &format!("L_HGV_{g}_"),
                                 super::epilogue::keep_fragment_value,
@@ -1511,8 +1508,8 @@ fn build_gmm_hopper(
                 let col_lim = if is_gated { "%r_ldo" } else { "%r_N" };
                 for g in 0..eff_groups {
                     emit_fragment_elem_quad(
-                        body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_gated, false),
-                        (g * 4, eff_groups * 4, g * 8),
+                        body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                        (g * 4, eff_groups * 4, g * 8, false),
                         (s0, s1, "%r_gc0", col_lim, "%r_M_out", "%r_ldo", Some("%r_g")),
                         (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_HGE_{g}_"),
                         |body, out, _, _, sreg, _| {
@@ -2196,8 +2193,8 @@ fn build_gmm_mma_sync(
                 let s1 = emit_scattered_row(body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
                 for ni in 0..eff_atoms {
                     emit_fragment_elem_quad(
-                        body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_gated, false),
-                        ((mi * n_atoms + ni) * 4, eff_atoms * 4, ni * 8),
+                        body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                        ((mi * n_atoms + ni) * 4, eff_atoms * 4, ni * 8, false),
                         (s0, s1, "%r_cbase", col_lim, "%r_M_out", "%r_ldo", Some("%r_g")),
                         (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_GM_{mi}_{ni}_"),
                         |body, out, _, _, sreg, _| {
@@ -5247,8 +5244,8 @@ fn build_tgmm_hopper(
                 } else if needs_elem_ep {
                     for g in g_start..g_start + ep_groups {
                         emit_fragment_elem_quad(
-                            body, (req, spec.epilogue_scales, false, hooked.as_ref()), (false, false),
-                            (g * 4, 0, g * 8),
+                            body, (req, spec.epilogue_scales, false, hooked.as_ref()),
+                            (g * 4, 0, g * 8, false),
                             ("%r_gr0", "%r_gr1", "%r_cbase", "%r_K", "%r_N", "%r_K", Some("%r_g")),
                             (None, None, scalar_acc.then_some("%rd_acc_g"), b_col_ptr), &format!("L_HTE_{g}_"),
                             super::epilogue::keep_fragment_value,
@@ -5278,8 +5275,8 @@ fn build_tgmm_hopper(
         } else {
             for g in 0..n_groups {
                 emit_fragment_elem_quad(
-                    body, (req, spec.epilogue_scales, false, hooked.as_ref()), (false, false),
-                    (g * 4, 0, g * 8),
+                    body, (req, spec.epilogue_scales, false, hooked.as_ref()),
+                    (g * 4, 0, g * 8, false),
                     ("%r_gr0", "%r_gr1", "%r_cbase", "%r_K", "%r_N", "%r_K", Some("%r_g")),
                     (None, None, None, b_col_ptr), &format!("L_HTE_{g}_"),
                     |body, out, _, rreg, _, tag| {
@@ -5659,8 +5656,8 @@ fn build_tgmm_mma_sync(
             ]);
             for ni in 0..n_atoms {
                 emit_fragment_elem_quad(
-                    &mut body, (req, spec.epilogue_scales, false, hooked.as_ref()), (false, false),
-                    ((mi * n_atoms + ni) * 4, 0, ni * 8),
+                    &mut body, (req, spec.epilogue_scales, false, hooked.as_ref()),
+                    ((mi * n_atoms + ni) * 4, 0, ni * 8, false),
                     ("%r_gr0", "%r_gr1", "%r_cbase", "%r_K", "%r_N", "%r_K", Some("%r_g")),
                     (None, None, None, b_col_ptr), &format!("L_TE_{mi}_{ni}_"),
                     |body, out, _, rreg, _, tag| {

@@ -1169,11 +1169,7 @@ fn build_mhc_collapsed_bwd_tiled_program(
     } else {
         0
     };
-    let eff_reduce = if warps > 1 || stage_smem_bytes > 0 {
-        (warps * 8).next_multiple_of(128)
-    } else {
-        0
-    };
+    let eff_reduce = super::hooked::persistent_reduce_scratch(warps, false, true, stage_smem_bytes);
     let smem_bytes = eff_reduce + stage_smem_bytes;
     let name = mhc_collapsed_kernel_name(spec, opts, hooks, plan.threads_per_block);
 

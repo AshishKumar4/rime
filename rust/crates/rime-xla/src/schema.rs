@@ -2578,7 +2578,7 @@ mod tests {
             vec![td(Dtype::F32, &[4, 128])],
         );
         // 5. Direct and split decode with `bias="band"` match `xla_composite_schema()` across both
-        // vector (`RXA4`) and tensor-core (`RXF4`) decode planners (Row 21721).
+        // vector and tensor-core decode planners.
         check_admitted(
             COMPOSITE_ATTENTION_DECODE_DIRECT,
             vec![
@@ -2625,7 +2625,7 @@ mod tests {
             ],
             vec![td(Dtype::F32, &[16, 1, 4, 64]), td(Dtype::F32, &[16, 1, 4])],
         );
-        // Multi-query direct decode (`seq_q > 1`) with `bias="band"` routes to `decode_on_forward` (`RXF4`).
+        // Multi-query direct decode (`seq_q > 1`) with `bias="band"` routes to `decode_on_forward`.
         check_admitted(
             COMPOSITE_ATTENTION_DECODE_DIRECT,
             vec![

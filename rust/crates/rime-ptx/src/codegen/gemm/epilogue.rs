@@ -5327,13 +5327,9 @@ pub(crate) fn build_gemm_split_finish_kernel(
 /// Shared gated `[gate | up]` fragment pre-pass for Hopper WGMMA (`m_idx = 0, stride = 0`) and
 /// `mma.sync` (`m_idx = mi, stride = mi * n_atoms`), scaling both halves and running `emit_gated_pair_f32`
 /// in place when unhooked.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fragment_gated_prepass(
     body: &mut Vec<String>,
-    req: GemmPlanRequest,
-    scales: GemmEpilogueScales,
-    round_pre_act: bool,
-    unhooked: bool,
+    (req, scales, round_pre_act, unhooked): (GemmPlanRequest, GemmEpilogueScales, bool, bool),
     (base_group, eff_groups): (u32, u32),
     cbase_reg: &str,
     b_col_ptr: Option<&str>,
@@ -5372,12 +5368,10 @@ pub(crate) fn keep_fragment_value(body: &mut Vec<String>, out: &str, reg: &str, 
 /// Table 139 and `mma.sync` `m16n8` (Dense, GMM, and TGMM). Calls `finish_elem(body, &out, reg,
 /// rreg, sreg, &tag)` inside each valid element guard (`mov.f32 reg, out` for SMEM/TMA staging or
 /// global store/reduce for direct drains).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fragment_elem_quad<F>(
     body: &mut Vec<String>,
     (req, scales, round_pre_act, hooked): (GemmPlanRequest, GemmEpilogueScales, bool, Option<&Hooked<'_>>),
-    (is_gated, gated_prepass_done): (bool, bool),
-    (br, up_delta, g_col_base): (u32, u32, u32),
+    (br, up_delta, g_col_base, gated_prepass_done): (u32, u32, u32, bool),
     (s0, s1, cbase_reg, col_lim_reg, rows_reg, cols_reg, group_reg): (
         &str,
         &str,
@@ -5398,6 +5392,7 @@ pub(crate) fn emit_fragment_elem_quad<F>(
 ) where
     F: FnMut(&mut Vec<String>, &str, &str, &str, &str, &str),
 {
+    let is_gated = req.epilogue.is_gated_packed();
     for (rreg, sreg, rok, reg_i, coff, sub) in [
         ("%r_gr0", s0, "%p_r0_ok", br, g_col_base, 0u32),
         ("%r_gr0", s0, "%p_r0_ok", br + 1, g_col_base + 1, 1),
@@ -5444,14 +5439,9 @@ pub(crate) fn emit_fragment_elem_quad<F>(
 }
 
 /// Shared quadlane MXFP8 / NVFP4 block-quantize fragment epilogue for Hopper WGMMA and `mma.sync`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fragment_block_quant_epilogue(
     body: &mut Vec<String>,
-    req: GemmPlanRequest,
-    scales: GemmEpilogueScales,
-    round_pre_act: bool,
-    hooked: Option<&Hooked<'_>>,
-    is_swiglu: bool,
+    (req, scales, round_pre_act, hooked): (GemmPlanRequest, GemmEpilogueScales, bool, Option<&Hooked<'_>>),
     (base_group, eff_groups): (u32, u32),
     cbase_tile_reg: &str,
     (bias_ptr, res_ptr, b_col_ptr, out_tscale): (
@@ -5462,6 +5452,7 @@ pub(crate) fn emit_fragment_block_quant_epilogue(
     ),
     tag_prefix: &str,
 ) {
+    let is_swiglu = req.epilogue.is_gated_packed();
     let group_span = if matches!(req.output_dtype, GemmOutputDType::NvFp4) { 2u32 } else { 4u32 };
     let col_span = group_span * 8;
     let n_blks = eff_groups / group_span;

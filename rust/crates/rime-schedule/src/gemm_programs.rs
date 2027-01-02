@@ -632,7 +632,11 @@ impl MatrixProduct {
                 });
             }
         }
-        let output_z = z(if ordered { gz } else { ba });
+        let output_z = if ordered && splits > 1 {
+            Some((u64::from(gz), Grid(GridAxis::Z)))
+        } else {
+            z(ba)
+        };
         let axes = [m_axis, ("n", n, tn, Grid(col))];
         let dst = v.matrix(self.out_dtype, output_z, axes, true);
         let drain = if symmetric {
@@ -1136,6 +1140,20 @@ mod tests {
         }.build(MatrixLayout::Symmetric { batch: Some(2), a_km: false, accumulate: true })
         .expect("matrix product");
         verify_all(&syrk_bw, TargetSm::Sm103a);
+
+        for batch in [None, Some((3, 1))] {
+            let ordered = MatrixProduct {
+                name: "ordered_partials".into(), dims: [128, 64, 256], tile: [128, 64, 64],
+                dtype: ScalarDType::Bf16, out_dtype: ScalarDType::F32, grid_remap: GridRemap::Identity,
+                pipeline: ProductPipeline::Scan { threads: 128, space: MemorySpace::Smem },
+            }.build(MatrixLayout::Rectangular {
+                batch, a_km: false, b_kn: true, splits: 2, ordered_partials: true,
+                epilogue_hook: None, hook_sides: vec![],
+            }).unwrap();
+            verify_all(&ordered, TargetSm::Sm103a);
+            let out = ordered.tile_maps.iter().find(|v| v.view_id == 2).unwrap();
+            assert_eq!(out.global_shape, vec![u64::from(ordered.schedule.grid[2]), 128, 64]);
+        }
 
         // 2. Chained / QKV shared-X multi-output GEMM with independent widths + bias
         let chained = MatrixProduct {

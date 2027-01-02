@@ -1079,6 +1079,7 @@ struct TmemPlan {
     slices: BTreeMap<usize, TmemSlice>,
     lhs_slices: BTreeMap<usize, TmemSlice>,
     aux_slices: BTreeMap<usize, TmemSlice>,
+    saved_slices: BTreeMap<usize, TmemSlice>,
 }
 
 pub(super) struct TmemSlice {
@@ -1109,6 +1110,7 @@ impl TmemPlan {
         let mut slices = BTreeMap::new();
         let mut lhs_slices = BTreeMap::new();
         let mut aux_slices = BTreeMap::new();
+        let mut saved_slices = BTreeMap::new();
         let build_slice = |live: &BTreeMap<u32, Vec<u32>>, binding: rime_schedule::ir::TmemSliceBinding| {
             let alloc_cols = &live[&binding.alloc_id];
             let cols: Vec<u32> = (0..binding.cols)
@@ -1142,17 +1144,18 @@ impl TmemPlan {
                 }
                 _ => {}
             }
-            if let Some(&binding) = access.tmem_bindings.get(&idx) {
-                slices.insert(idx, build_slice(&live, binding));
-            }
-            if let Some(&binding) = access.tmem_lhs_bindings.get(&idx) {
-                lhs_slices.insert(idx, build_slice(&live, binding));
-            }
-            if let Some(&binding) = access.tmem_aux_bindings.get(&idx) {
-                aux_slices.insert(idx, build_slice(&live, binding));
+            for (bindings, planned) in [
+                (&access.tmem_bindings, &mut slices),
+                (&access.tmem_lhs_bindings, &mut lhs_slices),
+                (&access.tmem_aux_bindings, &mut aux_slices),
+                (&access.tmem_aux_write_bindings, &mut saved_slices),
+            ] {
+                if let Some(&binding) = bindings.get(&idx) {
+                    planned.insert(idx, build_slice(&live, binding));
+                }
             }
         }
-        Ok(Self { columns, group: schedule.cta_group, slices, lhs_slices, aux_slices })
+        Ok(Self { columns, group: schedule.cta_group, slices, lhs_slices, aux_slices, saved_slices })
     }
 }
 
@@ -4589,18 +4592,10 @@ fn lower_tiled_schedule_impl(
         };
         let input_aliases = |v: BufferId| input_views.iter().any(|&iv| hz.aliases(iv, v));
         // Physical TMEM column conflict check across different BufferIds sharing one TmemAlloc.
-        if let Some(&op_tb) = access_plan.tmem_bindings.get(&op_idx) {
-            let is_tmem_write = matches!(op, ScheduleOp::Product { .. })
-                || matches!(op, ScheduleOp::AsyncCopy { dst, .. } if view_by_id.get(dst).is_some_and(|v| v.space == MemorySpace::Tmem));
-            if acc_tmem.is_some_and(|b| b.overlaps_physical(op_tb))
-                || (is_tmem_write && lhs_tmem.is_some_and(|b| b.overlaps_physical(op_tb)))
-            {
-                return true;
-            }
-        }
-        if let Some(&op_lb) = access_plan.tmem_lhs_bindings.get(&op_idx)
-            && acc_tmem.is_some_and(|b| b.overlaps_physical(op_lb))
-        {
+        if access_plan.tmem_accesses(op_idx, op, &view_by_id).any(|(slice, writes)| {
+            acc_tmem.is_some_and(|b| b.overlaps_physical(slice))
+                || (writes && lhs_tmem.is_some_and(|b| b.overlaps_physical(slice)))
+        }) {
             return true;
         }
         match op {
@@ -5102,7 +5097,6 @@ fn lower_tiled_schedule_impl(
                         }
                         (Some(TileOpAttachment::FragmentCopy { map, .. }), ScheduleOp::AsyncCopy { src, dst, .. }) => {
                             match (view_by_id[src].space, view_by_id[dst].space, map) {
-                                (MemorySpace::Tmem, MemorySpace::Smem, FragmentMap::Identity | FragmentMap::SplitRows { .. }) => LaneLayout::SharedPanel,
                                 (MemorySpace::Gmem, _, FragmentMap::InterleaveRows { .. }) => LaneLayout::Interleaved,
                                 (MemorySpace::Gmem, _, FragmentMap::Negate { .. }) => {
                                     if vector_inputs.insert((rid, *src)) {
@@ -6596,12 +6590,14 @@ fn lower_tiled_schedule_impl(
                 }
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, multicast_mask, .. } => {
-                if let Some(&TileOpAttachment::FragmentCopy { map, .. }) = op_att {
-                    let Some(coords) = domain else {
-                        return Err(ScheduleLowerError::UnsupportedFeature(
-                            "fragment transfer without coordinate bindings".into(),
-                        ));
-                    };
+                use rime_schedule::tile_graph::FragmentMap;
+                let (sv, dv) = (view_by_id[src], view_by_id[dst]);
+                let tensor_panel = matches!((sv.space, dv.space),
+                    (MemorySpace::Tmem, MemorySpace::Smem) | (MemorySpace::Smem, MemorySpace::Tmem));
+                // Plain static stores already use the schedule's mapped copy path.
+                if let Some(&TileOpAttachment::FragmentCopy { map, .. }) = op_att
+                    && (domain.is_some() || tensor_panel || map != FragmentMap::Identity)
+                {
                     copy_exec_kinds.insert(op_idx, CopyExecKind::VectorizedTmem);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     let smem_reads = filter_mutable_views(&view_storage, std::slice::from_ref(src));
@@ -6649,14 +6645,36 @@ fn lower_tiled_schedule_impl(
                         }
                     });
                     let tmem_sl = tmem.slices.get(&op_idx);
-                    let drained = fragment::emit_copy(
-                        &mut body,
-                        coords,
-                        (map, op_idx, role_ctx, op_sub_wg),
-                        (view_by_id[src], view_by_id[dst], schedule.cta_group),
-                        (src_smem_off, dst_smem_off, dst_ring, panel1_smem_off),
-                        (tmem_sl, runtime.is_some().then_some(0)),
-                    )?;
+                    let drained = if tensor_panel && matches!(map, FragmentMap::Identity | FragmentMap::SplitRows { .. }) {
+                        let stage = sv.space == MemorySpace::Smem;
+                        let (view, base, binding) = if stage {
+                            (sv, src_smem_off, consumer_ring_view_off.get(src).copied())
+                        } else {
+                            (dv, dst_smem_off, dst_ring)
+                        };
+                        let span = op_sub_wg.map_or(span, |wg| {
+                            let start = span.start + u32::from(wg) * 128;
+                            RoleSpan { start, end: start + 128, threads: 128 }
+                        });
+                        fragment::emit_tensor_panel(
+                            &mut body, view, &tmem.slices[&op_idx],
+                            (base.expect("shared panel"), panel1_smem_off, binding),
+                            span, stage, &mut max_tmem_st_regs,
+                        )?;
+                        None
+                    } else if map == FragmentMap::Transpose {
+                        fragment::emit_transpose(&mut body, sv, (dst_smem_off.expect("transpose panel"), dst_ring), role_ctx, op_sub_wg);
+                        None
+                    } else {
+                        let coords = domain.ok_or_else(|| ScheduleLowerError::Emit(
+                            "external fragment mapping requires launch coordinates".into(),
+                        ))?;
+                        fragment::emit_copy(
+                            &mut body, coords, (map, op_idx, role_ctx, op_sub_wg),
+                            (sv, dv, schedule.cta_group), (src_smem_off, dst_smem_off, dst_ring),
+                            (tmem_sl, runtime.is_some().then_some(0)),
+                        )?
+                    };
                     if active_loops.is_empty() && !guarded {
                         // A subgroup owns the loads and stores, but its whole
                         // role must rendezvous for the final release in between.
@@ -8508,7 +8526,7 @@ fn lower_tiled_schedule_impl(
                         coords,
                         (red_kind, op_idx, src_v, dst_v),
                         (p_view_info, reg_width),
-                        (tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx)),
+                        [tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx), tmem.saved_slices.get(&op_idx)],
                         (lse_ring, lse_tail_ring, d_ring),
                         (pair_smem_dsts, publish_waits, ping_pong_sparse_dom.is_some(), aux_smem_off.unwrap_or(0)),
                     )?;
@@ -18013,6 +18031,67 @@ mod tests {
                 lower_tiled_schedule_with(&program(1), target, launch),
                 Err(ScheduleLowerError::UnsupportedFeature(_))
             ));
+        }
+    }
+
+    #[test]
+    fn static_tensor_panels_honor_gaps_and_reversed_shared_placement() {
+        use rime_schedule::physical_layout::{
+            PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout, TmemSlicePlacement,
+        };
+        use rime_schedule::tile_graph::{FragmentMap, GridRemap};
+        use MemorySpace::{Gmem, Smem, Tmem};
+        let matrix = |id, rows, space, output| {
+            TensorView::row_major(id, ScalarDType::F32, vec![rows, 64], &["m", "n"], space, output)
+        };
+        let views = vec![
+            matrix(0, 128, Gmem, false), matrix(1, 128, Smem, false), matrix(2, 128, Tmem, false),
+            matrix(3, 64, Smem, false), matrix(4, 64, Smem, false),
+            matrix(5, 64, Gmem, true), matrix(6, 64, Gmem, true),
+        ];
+        let copy = |src, dst| ScheduleOp::AsyncCopy {
+            src, dst, ring: None, slot: 0, bytes: views[dst as usize].bytes(), role: 0, multicast_mask: 0,
+        };
+        let ops = vec![
+            ScheduleOp::TmemAlloc { alloc_id: 0, columns: 128, cta_group: 1, role: 0 },
+            copy(0, 1), copy(1, 2), copy(2, 3), copy(3, 5), copy(4, 6),
+            ScheduleOp::TmemDealloc { alloc_id: 0, columns: 128, cta_group: 1, role: 0 },
+        ];
+        let transfer = |map| TileOpAttachment::FragmentCopy {
+            map, tmem_slice: Some(TmemSlicePlacement {
+                alloc_id: 0, physical_base: 8, logical_columns: 64,
+                layout: TmemColumnLayout::GappedHalfK { half_cols: 16, stride: 32 },
+            }),
+        };
+        let p = TiledProgram {
+            schedule: KernelSchedule::uniform_single_role(
+                "tensor_panels", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, views, ops,
+            ),
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![],
+            op_attachments: BTreeMap::from([
+                (2, transfer(FragmentMap::Identity)), (3, transfer(FragmentMap::SplitRows { second: 4 })),
+            ]),
+            physical_layout: Some(PhysicalSmemLayout {
+                slabs: vec![SmemOverlaySlab {
+                    name: "panels".into(), align_bytes: 128,
+                    members: vec![
+                        SmemSlabMember { region: SmemRegion::View(4), byte_offset: 0, extent: 16384 },
+                        SmemSlabMember { region: SmemRegion::View(3), byte_offset: 16384, extent: 16384 },
+                    ],
+                }],
+                compact_tail_packing: false,
+            }),
+        };
+        let low = lower_tiled_schedule(&p, TargetSm::Sm103a).unwrap();
+        let input: Vec<_> = (0..128 * 64).map(|i| i as f32).collect();
+        let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+            low.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128, low.smem_bytes,
+            &buffer_params(["p_arg_0", "p_ret_0", "p_ret_1"]),
+            vec![to_f32_bytes(&input), vec![0; 16384], vec![0; 16384]],
+        ).unwrap();
+        for (part, expected) in input.chunks_exact(64 * 64).enumerate() {
+            assert_eq!(read_f32s(&run.buffers[part + 1]), expected);
         }
     }
 

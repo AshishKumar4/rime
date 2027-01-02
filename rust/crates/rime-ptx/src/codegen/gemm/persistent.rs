@@ -2160,10 +2160,7 @@ fn build_stage4_hopper_wgmma(
     if is_swiglu {
         emit_fragment_gated_prepass(
             &mut body,
-            req,
-            spec.epilogue_scales,
-            spec.round_pre_act,
-            hooked.is_none(),
+            (req, spec.epilogue_scales, spec.round_pre_act, hooked.is_none()),
             (0, eff_groups),
             "%r_gc0",
             b_col_ptr,
@@ -2199,11 +2196,7 @@ fn build_stage4_hopper_wgmma(
     if matches!(req.output_dtype, GemmOutputDType::MxFp8) {
         emit_fragment_block_quant_epilogue(
             &mut body,
-            req,
-            spec.epilogue_scales,
-            spec.round_pre_act,
-            hooked.as_ref(),
-            is_swiglu,
+            (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
             (0, eff_groups),
             "%r_gc_tile",
             (bias_ptr, res_ptr, b_col_ptr, None),
@@ -2233,8 +2226,8 @@ fn build_stage4_hopper_wgmma(
                     let g_start = s * ep_groups;
                     for g in g_start..g_start + ep_groups {
                         emit_fragment_elem_quad(
-                            &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_swiglu, true),
-                            (g * 4, eff_groups * 4, g * 8),
+                            &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                            (g * 4, eff_groups * 4, g * 8, true),
                             ("%r_gr0", "%r_gr1", "%r_gc0", "%r_ldo", "%r_M", "%r_ldo", None),
                             (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_HTE_{g}_"),
                             super::epilogue::keep_fragment_value,
@@ -2346,8 +2339,8 @@ fn build_stage4_hopper_wgmma(
     } else {
         for g in 0..eff_groups {
             emit_fragment_elem_quad(
-                &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_swiglu, true),
-                (g * 4, eff_groups * 4, g * 8),
+                &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                (g * 4, eff_groups * 4, g * 8, true),
                 ("%r_gr0", "%r_gr1", "%r_gc0", "%r_ldo", "%r_M", "%r_ldo", None),
                 (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_HE_{g}_"),
                 |body, out, _, row_reg, _, _| {
@@ -3784,10 +3777,7 @@ fn build_stage4_mma_sync(
         if is_swiglu {
             emit_fragment_gated_prepass(
                 &mut body,
-                req,
-                spec.epilogue_scales,
-                spec.round_pre_act,
-                hooked.is_none(),
+                (req, spec.epilogue_scales, spec.round_pre_act, hooked.is_none()),
                 (mi * n_atoms, eff_atoms),
                 "%r_cbase",
                 b_col_ptr,
@@ -3797,11 +3787,7 @@ fn build_stage4_mma_sync(
         if req.output_dtype.is_block_quant() {
             emit_fragment_block_quant_epilogue(
                 &mut body,
-                req,
-                spec.epilogue_scales,
-                spec.round_pre_act,
-                hooked.as_ref(),
-                is_swiglu,
+                (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
                 (mi * n_atoms, eff_atoms),
                 "%r_cbase_tile",
                 (bias_ptr, res_ptr, b_col_ptr, out_tscale),
@@ -3909,8 +3895,8 @@ fn build_stage4_mma_sync(
         }
         for ni in 0..eff_atoms {
             emit_fragment_elem_quad(
-                &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_swiglu, true),
-                ((mi * n_atoms + ni) * 4, eff_atoms * 4, ni * 8),
+                &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                ((mi * n_atoms + ni) * 4, eff_atoms * 4, ni * 8, true),
                 ("%r_gr0", "%r_gr1", "%r_cbase", "%r_ldo", "%r_M", "%r_ldo", None),
                 (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_ME_{mi}_{ni}_"),
                 |body, out, _, rreg, _, _| {

@@ -44,7 +44,6 @@ pub(crate) enum LaneLayout {
     PairedColumns,
     PairedRows,
     RegisterPairs { split: bool },
-    SharedPanel,
     Interleaved,
 }
 
@@ -257,23 +256,6 @@ pub(crate) fn emit_tmem_row_at(body: &mut Vec<String>, dst: &str, col: u32, add_
     if add_wg_off {
         body.push(format!("add.u32 {dst}, {dst}, %r_wg_q_off;"));
     }
-}
-
-pub(super) fn emit_tmem_st_p32(
-    body: &mut Vec<String>,
-    src_col: u32,
-    dst_col: u32,
-    src_row: &str,
-    add_wg_off: bool,
-    p32_ref: &[&str],
-) {
-    if dst_col != src_col {
-        emit_tmem_row_at(body, "%r_tmem_col", dst_col, add_wg_off);
-        cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", p32_ref);
-    } else {
-        cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, src_row, p32_ref);
-    }
-    cute::emit_tcgen05_wait_st(body);
 }
 
 fn emit_wait_act_empty(
@@ -920,13 +902,11 @@ pub(crate) fn emit_tmem_st_at(body: &mut Vec<String>, tmem_row: &str, col_base: 
 /// final wait (before the final 1–2 chunks' stores) so TMEM release satisfies `ReleaseBeforeStore`.
 /// When `acc_pred` is `Some(acc)` and `!acc`, skips all TMEM loads, converges before `drained` so
 /// barriers/dealloc stay uniform, then runs `emit_zero` after `drained`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tmem_double_buf_drain_chunks<C>(
     body: &mut Vec<String>,
     chunks: &[C],
     banks: [(&str, u32); 2],
-    acc_pred: Option<&str>,
-    tag: &str,
+    (acc_pred, tag): (Option<&str>, &str),
     mut issue_chunk: impl FnMut(&mut Vec<String>, &C, (&str, u32)),
     mut emit_chunk: impl FnMut(&mut Vec<String>, &C, (&str, u32), u32),
     mut emit_zero: impl FnMut(&mut Vec<String>, &str),
@@ -977,14 +957,12 @@ pub(crate) fn emit_tmem_double_buf_drain_chunks<C>(
     Some(drained)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tmem_double_buf_drain(
     body: &mut Vec<String>,
     tmem_row: &str,
     (from, to, max_step): (u32, u32, u32),
     banks: [(&str, u32); 2],
-    acc_pred: Option<&str>,
-    tag: &str,
+    (acc_pred, tag): (Option<&str>, &str),
     mut emit_chunk: impl FnMut(&mut Vec<String>, u32, u32, (&str, u32), u32),
     emit_zero: impl FnMut(&mut Vec<String>, &str),
 ) -> Option<usize> {
@@ -1008,8 +986,7 @@ pub(crate) fn emit_tmem_double_buf_drain(
         body,
         &chunks,
         banks,
-        acc_pred,
-        tag,
+        (acc_pred, tag),
         |b, &(col, step), bank| emit_tmem_ld_issue_at(b, tmem_row, col, step, bank),
         |b, &(col, step), bank, i| emit_chunk(b, col, step, bank, i),
         emit_zero,
@@ -1026,7 +1003,7 @@ pub(crate) fn emit_warp_all_visible(body: &mut Vec<String>) {
 }
 
 /// Normalizes absent LSE (`-inf`, from a fully masked row or all-`-inf` additive bias) once at load to `+inf` so
-/// `s - lse` yields `-inf` (`ex2 = 0`) rather than `(-inf) - (-inf) = NaN` (P0-1).
+/// `s - lse` yields `-inf` (`ex2 = 0`) rather than `(-inf) - (-inf) = NaN`.
 pub(crate) fn emit_normalize_lse(body: &mut Vec<String>, lse_reg: &str, pred: &str) {
     body.extend([
         format!("setp.eq.f32 {pred}, {lse_reg}, 0fFF800000;"),
@@ -1107,14 +1084,136 @@ pub(crate) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &s
     ]);
 }
 
+/// Move one tensor row per lane. SMEM panel pitch follows the view's
+/// swizzle span. Each TMEM instruction stops at the next physical gap.
+pub(super) fn emit_tensor_panel(
+    body: &mut Vec<String>, view: &TensorView, slice: &TmemSlice,
+    (offset, second, ring): (u32, Option<u32>, Option<RingBinding>),
+    span: super::RoleSpan, stage: bool, registers: &mut u32,
+) -> Result<(), ScheduleLowerError> {
+    let [rows, _] = view.shape[..] else {
+        return Err(ScheduleLowerError::Emit("tensor panels require a matrix".into()));
+    };
+    let rows = rows as u32;
+    let row_bytes = (view.bytes() / u64::from(rows)) as u32;
+    let span_bytes = view.swizzle.bytes();
+    let pitch = if span_bytes == 0 { row_bytes } else { span_bytes };
+    if rows * (1 + u32::from(second.is_some())) != span.threads || span.threads != 128
+        || !row_bytes.is_multiple_of(pitch) || !pitch.is_multiple_of(4)
+    {
+        return Err(ScheduleLowerError::Emit("tensor panel shape does not cover one warpgroup".into()));
+    }
+    super::emit_role_local_tid(body, span, "%r_i");
+    slice.emit_base(body, span);
+    if let Some(other) = second {
+        body.extend([
+            "fence.proxy.async.shared::cta;".into(),
+            format!("setp.ge.u32 %p_tchk, %r_i, {rows};"),
+            format!("selp.u32 %r_saddr, {other}, {offset}, %p_tchk;"),
+            "add.u32 %r_saddr, %r_saddr, %r_smem;".into(),
+            format!("@%p_tchk sub.u32 %r_i, %r_i, {rows};"),
+        ]);
+    } else {
+        emit_ring_or_static_smem_addr(body, "%r_saddr", offset, ring);
+    }
+    body.push(format!("mad.lo.u32 %r_saddr, %r_i, {pitch}, %r_saddr;"));
+    body.push("shr.u32 %r_col, %r_saddr, 3;".into());
+    body.push(format!("and.b32 %r_col, %r_col, {};", view.swizzle.tma_xor_mask()));
+    let op = if stage { "ld" } else { "st" };
+    let mut word = 0;
+    while word < row_bytes / 4 {
+        let pos = word * 4;
+        let atom = pos / pitch;
+        let in_atom = pos % pitch;
+        let physical = slice.physical_col(word);
+        let mut count = 1;
+        while count < 32 && (count * 8 <= pitch - in_atom)
+            && slice.physical_col(word + count * 2 - 1) == physical + count * 2 - 1
+        {
+            count *= 2;
+        }
+        *registers = (*registers).max(count);
+        let regs: Vec<_> = (0..count).map(|i| format!("%b_tst{i}")).collect();
+        let values: Vec<_> = regs.iter().map(String::as_str).collect();
+        body.push(format!("add.u32 %r_idx, %r_off, {};", physical - slice.start));
+        if !stage {
+            cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &values, "%r_idx");
+            cute::emit_tcgen05_wait_ld(body);
+        }
+        let vector = count.min(4).min(1 << pitch.trailing_zeros().saturating_sub(2));
+        for i in (0..count).step_by(vector as usize) {
+            let off = in_atom + i * 4;
+            body.extend([
+                format!("xor.b32 %r_tmp, %r_col, {off};"),
+                "add.u32 %r_tmp, %r_saddr, %r_tmp;".into(),
+            ]);
+            let at = if atom == 0 { "[%r_tmp]".into() } else { format!("[%r_tmp + {}]", atom * pitch * rows) };
+            let (ty, data) = if vector == 1 {
+                ("b32".into(), regs[i as usize].clone())
+            } else {
+                (format!("v{vector}.b32"), format!("{{{}}}", values[i as usize..(i+vector) as usize].join(", ")))
+            };
+            let (dst, src) = if stage { (data, at) } else { (at, data) };
+            body.push(format!("{op}.shared.{ty} {dst}, {src};"));
+        }
+        if stage {
+            cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_idx", &values);
+            cute::emit_tcgen05_wait_st(body);
+        }
+        word += count;
+    }
+    Ok(())
+}
+
+/// The four m8n8 matrices issued by a warp transpose into two
+/// eight-row strips. Compute their lane address from the role's local
+/// warp and the SMEM destination's shape.
+pub(super) fn emit_transpose(
+    body: &mut Vec<String>, src: &TensorView, (offset, ring): (u32, Option<RingBinding>),
+    role: RoleCtx, sub_wg: Option<u8>,
+) {
+    let groups = if sub_wg.is_some() { 1 } else { role.span.threads / 128 };
+    let columns = if src.shape[0] == 64 { groups } else { 1 };
+    let width = src.shape[1] as u32 / columns;
+    let bank = format!("%r_rv{}_", src.id);
+    if src.dtype == rime_schedule::ir::ScalarDType::F32 {
+        super::softmax::emit_pack_bf16_quads(body, width, &format!("%f_rv{}_", src.id), &bank);
+    }
+    emit_ring_or_static_smem_addr(body, "%r_saddr", offset, ring);
+    super::emit_role_local_tid(body, role.span, "%r_i");
+    if groups > 1 {
+        body.extend([
+            "shr.u32 %r_tmp, %r_i, 7;".into(),
+            format!("mad.lo.u32 %r_saddr, %r_tmp, {}, %r_saddr;", width * 128),
+        ]);
+    }
+    body.extend([
+        "and.b32 %r_tmp, %r_i, 7;".into(),
+        "and.b32 %r_row, %r_i, 16;".into(),
+        "shr.u32 %r_row, %r_row, 1;".into(),
+        "or.b32 %r_row, %r_row, %r_tmp;".into(),
+        "shl.b32 %r_tmp, %r_tmp, 4;".into(),
+        "and.b32 %r_col, %r_i, 8;".into(),
+        "shl.b32 %r_col, %r_col, 1;".into(),
+        "and.b32 %r_off, %r_i, 96;".into(),
+        "or.b32 %r_col, %r_col, %r_off;".into(),
+        "xor.b32 %r_col, %r_col, %r_tmp;".into(),
+        "mad.lo.u32 %r_off, %r_row, 128, %r_col;".into(),
+        "add.u32 %r_off, %r_saddr, %r_off;".into(),
+    ]);
+    for strip in 0..width / 16 {
+        let regs: [String; 4] = std::array::from_fn(|k| format!("{bank}{}", strip * 4 + k as u32));
+        body.push(format!("add.u32 %r_tmp, %r_off, {};", strip * 16 * 128));
+        cute::emit_stmatrix(body, CopyAtom::StMatrix { matrices: 4, transpose: true }, "%r_tmp", &[&regs[0], &regs[1], &regs[2], &regs[3]]);
+    }
+}
+
 pub(super) fn emit_copy(
     body: &mut Vec<String>,
     spec: &Domain<'_>,
     (map, op_idx, role_ctx, sub_wg): (FragmentMap, usize, RoleCtx, Option<u8>),
     (src_v, dst_v, cta_group): (&TensorView, &TensorView, u8),
-    (src_smem_off, dst_smem_off, dst_ring, panel1_smem_off): (
-        Option<u32>, Option<u32>, Option<RingBinding>, Option<u32>,
-    ),
+    (src_smem_off, dst_smem_off, dst_ring): (Option<u32>, Option<u32>, Option<RingBinding>),
     (tmem_slice, loop_depth_for_acc): (Option<&TmemSlice>, Option<usize>),
 ) -> Result<Option<usize>, ScheduleLowerError> {
     use MemorySpace::{Gmem, Smem, Reg, Tmem};
@@ -1122,28 +1221,6 @@ pub(super) fn emit_copy(
     let req_tmem = |msg: &str| tmem_slice.map(|s| s.start).ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
     let req_off = |off: Option<u32>, msg: &str| off.ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
     match (src_v.space, dst_v.space, map) {
-        (Smem, Tmem, _) => {
-            let src_off = req_off(src_smem_off, "fragment requires SMEM src offset")?;
-            let dst_col = req_tmem("fragment requires TMEM dst slice")?;
-            let r_p32: Vec<String> = (0..32u32).map(|i| format!("%r_p{i}")).collect();
-            let r_p32_ref: Vec<&str> = r_p32.iter().map(String::as_str).collect();
-            body.extend([
-                "mad.lo.u32 %r_do_addr, %r_local_q, 128, %r_smem;".into(),
-                format!("add.u32 %r_do_addr, %r_do_addr, {src_off};"),
-                "and.b32 %r_swz, %r_local_q, 7;".into(),
-                "shl.b32 %r_swz, %r_swz, 4;".into(),
-            ]);
-            emit_tmem_row_at(body, "%r_tmem_do_row", dst_col, false);
-            for atom in 0..(head_cols / 64) {
-                if atom > 0 {
-                    cute::emit_tcgen05_wait_st(body);
-                }
-                tb::emit_b128_smem_v4_row_io(body, ("%r_do_addr", "%r_swz", "%r_step_a", "%r_p_off"), atom * 16_384, ("%r_p", 0), ("b32", true));
-                body.push(format!("add.u32 %r_tmem_col, %r_tmem_do_row, {};", atom * 32));
-                cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", &r_p32_ref);
-            }
-            cute::emit_tcgen05_wait_st(body);
-        }
         (Tmem, Smem, FragmentMap::RowXor) => {
             let src_col = req_tmem("fragment requires TMEM src slice")?;
             let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;
@@ -1160,7 +1237,7 @@ pub(super) fn emit_copy(
                 "shl.b32 %r_swz, %r_swz, 4;".into(),
             ]);
             let _ = emit_tmem_double_buf_drain(
-                body, "%r_tmem_dq_row", (0, head_cols, 32), [("%f_s", 0), ("%f_dp", 0)], Some("%p_acc_dq"), &format!("TDQ_EP_{op_idx}"),
+                body, "%r_tmem_dq_row", (0, head_cols, 32), [("%f_s", 0), ("%f_dp", 0)], (Some("%p_acc_dq"), &format!("TDQ_EP_{op_idx}")),
                 |b, col_base, step, (bank, off), _| {
                     for c in (0..step).step_by(4) {
                         b.extend([
@@ -1231,75 +1308,9 @@ pub(super) fn emit_copy(
                 body.push(format!("st.shared.f32 [%r_st_addr + {}], %f_st_v{chunk};", chunk * 128));
             }
         }
-        (Tmem, Smem, FragmentMap::Identity) => {
-            let src_col = req_tmem("fragment requires TMEM src slice")?;
-            let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;
-            let r_p32: Vec<String> = (0..32u32).map(|i| format!("%r_p{i}")).collect();
-            let r_p32_ref: Vec<&str> = r_p32.iter().map(String::as_str).collect();
-            emit_tmem_row_at(body, "%r_tmem_dp_row", src_col, false);
-            body.extend(["mad.lo.u32 %r_ds_addr, %r_sm_tid, 128, %r_smem;".into(), format!("add.u32 %r_ds_addr, %r_ds_addr, {dst_off};")]);
-            for (tmem_off, smem_off) in [(0u32, 0u32), (64, 16_384)] {
-                let row_r = if tmem_off == 0 {
-                    "%r_tmem_dp_row"
-                } else {
-                    body.push(format!("add.u32 %r_tmem_col, %r_tmem_dp_row, {tmem_off};"));
-                    "%r_tmem_col"
-                };
-                cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &r_p32_ref, row_r);
-                cute::emit_tcgen05_wait_ld(body);
-                tb::emit_b128_smem_v4_row_io(body, ("%r_ds_addr", "%r_row_swz", "%r_swz", "%r_p_off"), smem_off, ("%r_p", 0), ("b32", false));
-            }
-        }
-        (Tmem, Smem, FragmentMap::SplitRows { .. }) => {
-            let src_col = req_tmem("fragment requires TMEM src slice")?;
-            let p0_off = req_off(dst_smem_off, "fragment requires SMEM panel0 dst offset")?;
-            let p1_off = req_off(panel1_smem_off, "fragment requires SMEM panel1 dst offset")?;
-            body.push("fence.proxy.async.shared::cta;".into());
-            emit_tmem_row_at(body, "%r_tmem_dp_row", src_col, false);
-            body.extend([
-                "and.b32 %r_step_a, %r_sm_tid, 63;".into(),
-                "shr.u32 %r_step_b, %r_sm_tid, 6;".into(),
-                format!("mad.lo.u32 %r_dq_addr, %r_step_b, {}, %r_smem;", p1_off.saturating_sub(p0_off)),
-                format!("add.u32 %r_dq_addr, %r_dq_addr, {p0_off};"),
-                "mad.lo.u32 %r_dq_addr, %r_step_a, 128, %r_dq_addr;".into(),
-            ]);
-            // One 128-byte swizzle atom is both a load and a complete
-            // row box. Its registers retire before the next box loads.
-            for col in (0..head_cols).step_by(32) {
-                emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", col, 32, ("%f_s", 0));
-                cute::emit_tcgen05_wait_ld(body);
-                tb::emit_b128_smem_v4_row_io(
-                    body, ("%r_dq_addr", "%r_row_swz", "%r_swz", "%r_p_off"),
-                    col * 64 * 4, ("%f_s", 0), ("f32", false),
-                );
-            }
-        }
         (Tmem, Gmem, _) => {
             let column = req_tmem("missing global drain source")?;
             return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc }, op_idx));
-        }
-        (Reg, Smem, FragmentMap::Transpose) => {
-            let groups = if sub_wg.is_some() { 1 } else { role_ctx.span.threads / 128 };
-            let columns = if src_v.shape[0] == 64 { groups } else { 1 };
-            let block_q = spec.tile_rows / columns;
-            let src_bank = format!("%r_rv{}_", src_v.id);
-            if src_v.dtype == rime_schedule::ir::ScalarDType::F32 {
-                super::softmax::emit_pack_bf16_quads(body, block_q, &format!("%f_rv{}_", src_v.id), &src_bank);
-            }
-            emit_ring_or_static_smem_addr(body, "%r_ds_addr", dst_smem_off.unwrap_or(0), dst_ring);
-            if role_ctx.span.threads == 256 && sub_wg.is_none() {
-                body.push(format!("mad.lo.u32 %r_ds_addr, %r_wg_idx, {}, %r_ds_addr;", block_q * 128));
-            }
-            for qb in 0..(block_q / 16) {
-                let d0 = qb * 4;
-                let regs: [String; 4] = std::array::from_fn(|k| format!("{src_bank}{}", d0 + k as u32));
-                if qb == 0 {
-                    body.push("add.u32 %r_p_off, %r_ds_addr, %r_stm_base;".into());
-                } else {
-                    body.extend([format!("add.u32 %r_p_off, %r_stm_base, {};", qb * 2048), "add.u32 %r_p_off, %r_ds_addr, %r_p_off;".into()]);
-                }
-                cute::emit_stmatrix(body, CopyAtom::StMatrix { matrices: 4, transpose: true }, "%r_p_off", &[&regs[0], &regs[1], &regs[2], &regs[3]]);
-            }
         }
         (Reg, Smem, FragmentMap::Identity) => {
             let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;

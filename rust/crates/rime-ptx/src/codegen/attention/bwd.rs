@@ -2921,8 +2921,7 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
             tmem_row,
             (from, to, drain_step),
             drain_banks,
-            acc_pred,
-            &range_tag,
+            (acc_pred, &range_tag),
             |body, col_base, step, (bank, off), _| {
                 let cid = *chunk;
                 *chunk += 1;
@@ -3005,8 +3004,7 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
                 body,
                 &rope_chunks,
                 drain_banks,
-                acc_pred,
-                &format!("BW_{what}_ROPE"),
+                (acc_pred, &format!("BW_{what}_ROPE")),
                 |body, &(off, w), (bank, bank_off)| {
                     if half == 4 {
                         emit_tmem_ld_issue_at(body, tmem_row, first, 8, (bank, bank_off));
@@ -5997,7 +5995,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     ]);
     let drained = emit_tmem_double_buf_drain(
         &mut body, "%r_tmem_dq_row", (0, head_cols, 32),
-        [("%f_s", 0), ("%f_dp", 0)], Some("%p_acc_dq"), "DQ_EP",
+        [("%f_s", 0), ("%f_dp", 0)], (Some("%p_acc_dq"), "DQ_EP"),
         |body, col_base, step, (bank, off), chunk| {
             if f16_ds {
                 emit_f16_ds_scale_slice(body, bank, off, step, "%f_ds_scale", &format!("BWDQ_OUT_{chunk}"));
@@ -6088,8 +6086,7 @@ pub(crate) fn emit_pair_tmem_grad_out(
         tmem_row,
         (0, half_w, max_step),
         [("%f_s", 0), ("%f_dp", 0)],
-        acc_pred,
-        &format!("P2_{what}"),
+        (acc_pred, &format!("P2_{what}")),
         |body, col_base, step, (bank, off), _| {
             for c in (0..step).step_by(4) {
                 body.push(format!(
