@@ -2,7 +2,8 @@
 //! multi-stage ring cursor lowering (`TileOpAttachment::TmaTransfer` & `TileOpAttachment::RingCycle`)
 //! for the unified `cute::schedule` pipeline.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
+use crate::codegen::ir::PtxType as PtxTy;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rime_schedule::ir::{
@@ -977,55 +978,55 @@ pub(super) fn emit_ring_cursor(body: &mut Vec<String>, spec: RingCursorSpec) {
         && !stages.is_power_of_two()
     {
         if offset == 0 {
-            body.emit(Line::scalar(Alu::MovU32, "%r_rslot", [reg(&format!("%r_rs{ci}"))]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_rslot", [vreg_op(&format!("%r_rs{ci}"))]));
             let flip = (phase_xor ^ (sub_lap & 1)) & 1;
             if flip != 0 {
-                body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, {flip};"));
+                body.emit(Line::scalar(Alu::XorB32, "%r_rpar", [vreg_op(&format!("%r_rp{ci}")), imm(flip as u64)]));
             } else {
-                body.emit(Line::scalar(Alu::MovU32, "%r_rpar", [reg(&format!("%r_rp{ci}"))]));
+                body.emit(Line::scalar(Alu::MovU32, "%r_rpar", [vreg_op(&format!("%r_rp{ci}"))]));
             }
             return;
         }
         if offset == 1 && sub_lap == 1 {
-            body.emit(Line::scalar(Alu::AddU32, "%r_rslot", [reg(&format!("%r_rs{ci}")), imm(1)]));
-            body.emit(Line::scalar(Alu::SetpEqU32, "%p_rskip", [reg("%r_rslot"), imm(stages as u64)]));
-            body.emit(Line::scalar(Alu::SelpU32, "%r_rslot", [imm(0), reg("%r_rslot"), reg("%p_rskip")]));
-            body.emit(Line::scalar(Alu::XorB32, "%r_rpar", [reg(&format!("%r_rp{ci}")), imm(1)]));
-            body.emit(Line::scalar(Alu::SelpU32, "%r_rpar", [reg(&format!("%r_rp{ci}")), reg("%r_rpar"), reg("%p_rskip")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_rslot", [vreg_op(&format!("%r_rs{ci}")), imm(1)]));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%p_rskip", [vreg_op("%r_rslot"), imm(stages as u64)]));
+            body.emit(Line::scalar(Alu::SelpU32, "%r_rslot", [imm(0), vreg_op("%r_rslot"), vreg_op("%p_rskip")]));
+            body.emit(Line::scalar(Alu::XorB32, "%r_rpar", [vreg_op(&format!("%r_rp{ci}")), imm(1)]));
+            body.emit(Line::scalar(Alu::SelpU32, "%r_rpar", [vreg_op(&format!("%r_rp{ci}")), vreg_op("%r_rpar"), vreg_op("%p_rskip")]));
             if phase_xor != 0 {
-                body.push(format!("xor.b32 %r_rpar, %r_rpar, {phase_xor};"));
+                body.emit(Line::scalar(Alu::XorB32, "%r_rpar", [vreg_op("%r_rpar"), imm(phase_xor as u64)]));
             }
             return;
         }
     }
     // Use dedicated `%r_rcur` / `%r_rpar` scratch so callers passing `%r_tmp` (e.g. `c_last` in
     // `ChunkDecay`) into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
-    body.emit(Line::scalar(Alu::CvtU32U64, "%r_rcur", [reg(&format!("%rd_lp{loop_depth}"))]));
+    body.emit(Line::scalar(Alu::CvtU32U64, "%r_rcur", [vreg_op(&format!("%rd_lp{loop_depth}"))]));
     if outer_k_tiles > 0 {
-        body.emit(Line::scalar(Alu::CvtU32U64, "%r_rpar", [reg("%rd_lp0")]));
-        body.push(format!("mad.lo.u32 %r_rcur, %r_rpar, {outer_k_tiles}, %r_rcur;"));
+        body.emit(Line::scalar(Alu::CvtU32U64, "%r_rpar", [vreg_op("%rd_lp0")]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_rcur", [vreg_op("%r_rpar"), imm(outer_k_tiles as u64), vreg_op("%r_rcur")]));
     }
     if offset != 0 {
-        body.push(format!("add.u32 %r_rcur, %r_rcur, {offset};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_rcur", [vreg_op("%r_rcur"), imm(offset as u64)]));
     }
     if stages == 1 {
         body.emit(Line::scalar(Alu::MovU32, "%r_rslot", [imm(0)]));
-        body.emit(Line::scalar(Alu::MovU32, "%r_rpar", [reg("%r_rcur")]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_rpar", [vreg_op("%r_rcur")]));
     } else if stages.is_power_of_two() {
         let shift = stages.trailing_zeros();
-        body.emit(Line::scalar(Alu::AndB32, "%r_rslot", [reg("%r_rcur"), imm((stages - 1) as u64)]));
-        body.push(format!("shr.u32 %r_rpar, %r_rcur, {shift};"));
+        body.emit(Line::scalar(Alu::AndB32, "%r_rslot", [vreg_op("%r_rcur"), imm((stages - 1) as u64)]));
+        body.emit(Line::scalar(Alu::ShrU32, "%r_rpar", [vreg_op("%r_rcur"), imm(shift as u64)]));
     } else {
-        body.emit(Line::scalar(Alu::RemU32, "%r_rslot", [reg("%r_rcur"), imm(stages as u64)]));
-        body.emit(Line::scalar(Alu::DivU32, "%r_rpar", [reg("%r_rcur"), imm(stages as u64)]));
+        body.emit(Line::scalar(Alu::RemU32, "%r_rslot", [vreg_op("%r_rcur"), imm(stages as u64)]));
+        body.emit(Line::scalar(Alu::DivU32, "%r_rpar", [vreg_op("%r_rcur"), imm(stages as u64)]));
     }
     if sub_lap != 0 {
-        body.push(format!("sub.u32 %r_rpar, %r_rpar, {sub_lap};"));
+        body.emit(Line::scalar(Alu::SubU32, "%r_rpar", [vreg_op("%r_rpar"), imm(sub_lap as u64)]));
     }
     if phase_xor != 0 {
-        body.push(format!("xor.b32 %r_rpar, %r_rpar, {phase_xor};"));
+        body.emit(Line::scalar(Alu::XorB32, "%r_rpar", [vreg_op("%r_rpar"), imm(phase_xor as u64)]));
     }
-    body.emit(Line::scalar(Alu::AndB32, "%r_rpar", [reg("%r_rpar"), imm(1)]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_rpar", [vreg_op("%r_rpar"), imm(1)]));
 }
 
 /// Computes dynamic ring SMEM offset `dst_reg = slot * bps` (or `%r_rslot * bps`) for a `RingBinding`.
@@ -1036,7 +1037,7 @@ pub(super) fn emit_ring_stage_offset(
 ) {
     if let Some((depth, stages, bps, outer_k, tracked)) = binding.dyn_cycle {
         emit_ring_cursor(body, RingCursorSpec::simple(depth, binding.slot, stages, outer_k, tracked));
-        body.push(format!("mul.lo.u32 {dst_reg}, %r_rslot, {bps};"));
+        body.emit(Line::scalar(Alu::MulLoU32, dst_reg, [vreg_op("%r_rslot"), imm(bps as u64)]));
     } else {
         body.emit(Line::scalar(Alu::MovU32, dst_reg, [imm(0)]));
     }
@@ -1065,7 +1066,7 @@ fn emit_tma_axis_coord(
                     GridAxis::Y => "%r_by",
                     GridAxis::Z => "%r_bz",
                 };
-                body.push(format!("mad.lo.u32 {dst_u32}, {breg}, {step}, {dst_u32};"));
+                body.emit(Line::scalar(Alu::MadLoU32, dst_u32, [vreg_op(&breg), imm(step as u64), vreg_op(dst_u32)]));
             }
             TileIndexSource::GridDiv { axis: ga, div } => {
                 let breg = match ga {
@@ -1073,8 +1074,8 @@ fn emit_tma_axis_coord(
                     GridAxis::Y => "%r_by",
                     GridAxis::Z => "%r_bz",
                 };
-                body.push(format!("div.u32 %r_tmp, {breg}, {div};"));
-                body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+                body.emit(Line::scalar(Alu::DivU32, "%r_tmp", [vreg_op(&breg), imm(div as u64)]));
+                body.emit(Line::scalar(Alu::MadLoU32, dst_u32, [vreg_op("%r_tmp"), imm(step as u64), vreg_op(dst_u32)]));
             }
             TileIndexSource::GridMod { axis: ga, modulus } => {
                 let breg = match ga {
@@ -1083,20 +1084,20 @@ fn emit_tma_axis_coord(
                     GridAxis::Z => "%r_bz",
                 };
                 if modulus.is_power_of_two() {
-                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [reg(&breg), imm((modulus - 1) as u64)]));
+                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op(&breg), imm((modulus - 1) as u64)]));
                 } else {
-                    body.push(format!("rem.u32 %r_tmp, {breg}, {modulus};"));
+                    body.emit(Line::scalar(Alu::RemU32, "%r_tmp", [vreg_op(&breg), imm(modulus as u64)]));
                 }
-                body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+                body.emit(Line::scalar(Alu::MadLoU32, dst_u32, [vreg_op("%r_tmp"), imm(step as u64), vreg_op(dst_u32)]));
             }
             TileIndexSource::Const => {
                 if step != 0 {
-                    body.push(format!("add.u32 {dst_u32}, {dst_u32}, {step};"));
+                    body.emit(Line::scalar(Alu::AddU32, dst_u32, [vreg_op(dst_u32), imm(step as u64)]));
                 }
             }
             TileIndexSource::Loop(depth) => {
-                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [reg(&format!("%rd_lp{depth}"))]));
-                body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op(&format!("%rd_lp{depth}"))]));
+                body.emit(Line::scalar(Alu::MadLoU32, dst_u32, [vreg_op("%r_tmp"), imm(step as u64), vreg_op(dst_u32)]));
             }
             TileIndexSource::LoopReverse(depth) => {
                 let trips = active_loop_trips.get(depth as usize).copied().ok_or_else(|| {
@@ -1105,9 +1106,9 @@ fn emit_tma_axis_coord(
                 let last = u32::try_from(trips.saturating_sub(1)).map_err(|_| {
                     ScheduleLowerError::UnsupportedFeature("LoopReverse trip exceeds u32".into())
                 })?;
-                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [reg(&format!("%rd_lp{depth}"))]));
-                body.push(format!("sub.u32 %r_tmp, {last}, %r_tmp;"));
-                body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op(&format!("%rd_lp{depth}"))]));
+                body.emit(Line::scalar(Alu::SubU32, "%r_tmp", [imm(last as u64), vreg_op("%r_tmp")]));
+                body.emit(Line::scalar(Alu::MadLoU32, dst_u32, [vreg_op("%r_tmp"), imm(step as u64), vreg_op(dst_u32)]));
             }
         }
     }
@@ -1125,7 +1126,7 @@ fn emit_tma_elected(
     issue: impl FnOnce(&mut Vec<String>),
 ) {
     if role_ctx.span.threads < 32 {
-        body.push(format!("setp.eq.u32 {pred}, %r_tid, {};", role_ctx.span.start));
+        body.emit(Line::scalar(Alu::SetpEqU32, pred, [vreg_op("%r_tid"), imm(role_ctx.span.start as u64)]));
         body.emit(Line::guarded(pred, true, Typed::Bra { target: done_label.to_string() }));
         issue(body);
         body.emit(Line::Label(done_label.to_string()));
@@ -1134,10 +1135,10 @@ fn emit_tma_elected(
         let tid_reg = if single_warp {
             "%r_tid"
         } else if role_ctx.span.start != 0 {
-            body.push(format!("sub.u32 %r_i, %r_tid, {};", role_ctx.span.start));
+            body.emit(Line::scalar(Alu::SubU32, "%r_i", [vreg_op("%r_tid"), imm(role_ctx.span.start as u64)]));
             "%r_i"
         } else {
-            body.emit(Line::scalar(Alu::MovU32, "%r_i", [reg("%r_tid")]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_i", [vreg_op("%r_tid")]));
             "%r_i"
         };
         emit_elected_region(body, pred, done_label, single_warp, tid_reg, issue);
@@ -1226,18 +1227,18 @@ pub(super) fn emit_tma_expect_tx_arrive(
     emit_role_guard_enter(body, role_ctx, guarded, &skip);
     if let Some(depth) = dyn_depth {
         emit_ring_cursor(body, RingCursorSpec::simple(depth, static_slot, stages, outer_k_tiles, tracked_cursor));
-        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
-        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [reg("%r_bar"), reg("%r_smem")]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_bar", [vreg_op("%r_rslot"), imm(8), imm(bar_base_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_bar"), vreg_op("%r_smem")]));
     } else {
-        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [reg("%r_smem"), imm((bar_base_off + static_slot * 8) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_smem"), imm((bar_base_off + static_slot * 8) as u64)]));
     }
     let total_tx = if paired { tx_bytes * 2 } else { tx_bytes };
     let mut arrive_err: Option<String> = None;
     let mut do_arrive = |b: &mut Vec<String>| {
         let res = if paired {
-            emit_mbar_arrive(b, "%r_bar", Scope::Cta, Some(&total_tx.to_string()), Some("%p_leader"))
+            emit_mbar_arrive(b, "%r_bar", Scope::Cta, Some(imm(total_tx.into())), Some("%p_leader"))
         } else {
-            emit_mbar_arrive(b, "%r_bar", scope, Some(&total_tx.to_string()), None)
+            emit_mbar_arrive(b, "%r_bar", scope, Some(imm(total_tx.into())), None)
         };
         if let Err(e) = res {
             arrive_err = Some(e);
@@ -1259,7 +1260,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
 
 /// Both partners credit the same full barrier on the pair leader.
 pub(super) fn direct_completion_to_leader(body: &mut Vec<String>) {
-    body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+    body.emit(Line::guarded("%p_leader", true, Typed::MapaCluster { dst: "%r_bar".into(), addr: vreg_op("%r_bar"), cta: vreg_op("%r_clrank"), bits64: false }));
 }
 
 /// Emits converged single-lane elected `cp.async.bulk.tensor.{2d,3d,4d}` load targeting a ring stage.
@@ -1287,13 +1288,13 @@ pub(super) fn emit_tma_ring_load(
 ) -> Result<(), ScheduleLowerError> {
     if let Some(depth) = dyn_depth {
         emit_ring_cursor(body, RingCursorSpec::simple(depth, static_slot, stages, outer_k_tiles, tracked_cursor));
-        body.push(format!("mad.lo.u32 %r_tma_dst, %r_rslot, {bps}, {};", ring_base + view_base_in_stage));
-        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [reg("%r_tma_dst"), reg("%r_smem")]));
-        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
-        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [reg("%r_bar"), reg("%r_smem")]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [vreg_op("%r_rslot"), imm(bps as u64), imm((ring_base + view_base_in_stage) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_tma_dst"), vreg_op("%r_smem")]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_bar", [vreg_op("%r_rslot"), imm(8), imm(bar_base_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_bar"), vreg_op("%r_smem")]));
     } else {
-        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [reg("%r_smem"), imm((ring_base + static_slot * bps + view_base_in_stage) as u64)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [reg("%r_smem"), imm((bar_base_off + static_slot * 8) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm((ring_base + static_slot * bps + view_base_in_stage) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_smem"), imm((bar_base_off + static_slot * 8) as u64)]));
     }
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
     let done = format!("L_TMA_LD_DONE_{op_idx}");
@@ -1301,12 +1302,12 @@ pub(super) fn emit_tma_ring_load(
     let cluster = if paired && vp.paired_a_mcast {
         // Peer-sliced 4-CTA `2×2` `cta_group::2` A-multicast: each N-pair (`npeer = rank >> 1`)
         // loads its disjoint `outer_rows` half of A and multicasts to `0x5 << (rank & 1)`.
-        body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [reg("%r_crank"), imm(1)]));
-        body.push(format!("mad.lo.u32 %r_tmac1, %r_tmp, {}, %r_tmac1;", vp.outer_rows));
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [reg("%r_tmp"), imm((vp.outer_rows * vp.atom_bytes) as u64), reg("%r_tma_dst")]));
+        body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_crank"), imm(1)]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tmac1", [vreg_op("%r_tmp"), imm(vp.outer_rows as u64), vreg_op("%r_tmac1")]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [vreg_op("%r_tmp"), imm((vp.outer_rows * vp.atom_bytes) as u64), vreg_op("%r_tma_dst")]));
         body.emit(Line::scalar(Alu::MovU32, "%r_tmp", [imm(5)]));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [reg("%r_tmp"), reg("%r_cpeer")]));
-        body.emit(Line::scalar(Alu::CvtU16U32, "%rh_tmamc", [reg("%r_tmp")]));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [vreg_op("%r_tmp"), vreg_op("%r_cpeer")]));
+        body.emit(Line::scalar(Alu::CvtU16U32, "%rh_tmamc", [vreg_op("%r_tmp")]));
         TmaClusterMode::Paired2CtaMulticast("%rh_tmamc")
     } else if paired {
         TmaClusterMode::Paired2Cta
@@ -1316,21 +1317,18 @@ pub(super) fn emit_tma_ring_load(
                 let half_atoms = vp.num_atoms / 2;
                 let atom_stride = vp.outer_rows * vp.atom_bytes;
                 body.emit(Line::scalar(Alu::MovU32, "%r_tmp", [ins::Operand::Special(ins::SpecialReg::ClusterCtaRank)]));
-                body.emit(Line::scalar(Alu::MadLoU32, "%r_tmac0", [reg("%r_tmp"), imm((half_atoms * vp.atom_elems) as u64), reg("%r_tmac0")]));
-                body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [reg("%r_tmp"), imm((half_atoms * atom_stride) as u64), reg("%r_tma_dst")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_tmac0", [vreg_op("%r_tmp"), imm((half_atoms * vp.atom_elems) as u64), vreg_op("%r_tmac0")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [vreg_op("%r_tmp"), imm((half_atoms * atom_stride) as u64), vreg_op("%r_tma_dst")]));
             }
             PeerSliceMcast::SplitOuterRows => {
                 let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
                 body.emit(Line::scalar(Alu::MovU32, "%r_tmp", [ins::Operand::Special(ins::SpecialReg::ClusterCtaRank)]));
-                body.push(format!(
-                    "mad.lo.u32 {row_reg}, %r_tmp, {}, {row_reg};",
-                    vp.outer_rows
-                ));
-                body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [reg("%r_tmp"), imm((vp.outer_rows * vp.atom_bytes) as u64), reg("%r_tma_dst")]));
+                body.emit(Line::scalar(Alu::MadLoU32, &row_reg, [vreg_op("%r_tmp"), imm(vp.outer_rows as u64), vreg_op(&row_reg)]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [vreg_op("%r_tmp"), imm((vp.outer_rows * vp.atom_bytes) as u64), vreg_op("%r_tma_dst")]));
             }
             PeerSliceMcast::None => {}
         }
-        body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));
+        body.emit(Line::scalar(Alu::MovU16, "%rh_tmamc", [imm(multicast_mask as u64)]));
         TmaClusterMode::Multicast("%rh_tmamc")
     } else {
         TmaClusterMode::Local
@@ -1341,7 +1339,7 @@ pub(super) fn emit_tma_ring_load(
         // Elect strictly ONE CTA per multicast recipient set so `complete_tx` is never duplicated.
         let issuer_rank = multicast_mask.trailing_zeros();
         body.emit(Line::scalar(Alu::MovU32, "%r_tmp", [ins::Operand::Special(ins::SpecialReg::ClusterCtaRank)]));
-        body.push(format!("setp.ne.u32 %p_tma, %r_tmp, {issuer_rank};"));
+        body.emit(Line::scalar(Alu::SetpNeU32, "%p_tma", [vreg_op("%r_tmp"), imm(issuer_rank as u64)]));
         body.emit(Line::guarded("%p_tma", false, Typed::Bra { target: lbl.to_string() }));
     }
     let do_load = |b: &mut Vec<String>| {
@@ -1387,11 +1385,11 @@ pub(super) fn emit_tma_store(
     {
         emit_ring_stage_offset(body, rb, "%r_rstage");
         if rb.static_off != 0 {
-            body.push(format!("add.u32 %r_rstage, %r_rstage, {};", rb.static_off));
+            body.emit(Line::scalar(Alu::AddU32, "%r_rstage", [vreg_op("%r_rstage"), imm(rb.static_off as u64)]));
         }
-        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [reg("%r_smem"), reg("%r_rstage")]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), vreg_op("%r_rstage")]));
     } else {
-        body.push(format!("add.u32 %r_tma_dst, %r_smem, {smem_base_off};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm(smem_base_off as u64)]));
     }
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
     let done = format!("L_TMA_ST_DONE_{op_idx}");
@@ -1528,14 +1526,14 @@ pub(super) fn emit_tmem_tma_store(
         return Ok((None, false));
     }
     emit_role_local_tid(body, role_ctx.span, "%r_i");
-    body.emit(Line::scalar(Alu::ShrU32, "%r_row", [reg("%r_i"), imm(5)]));
-    body.emit(Line::scalar(Alu::ShlB32, "%r_off", [reg("%r_row"), imm(21)]));
-    body.emit(Line::scalar(Alu::OrB32, "%r_off", [reg("%r_off"), reg("%r_tmem")]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_i"), imm(5)]));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_off", [vreg_op("%r_row"), imm(21)]));
+    body.emit(Line::scalar(Alu::OrB32, "%r_off", [vreg_op("%r_off"), vreg_op("%r_tmem")]));
     if let Some(tr) = tmem_turn_reg {
-        body.push(format!("add.u32 %r_off, %r_off, {tr};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_off", [vreg_op("%r_off"), vreg_op(&tr)]));
     }
     if slice.start != 0 {
-        body.push(format!("add.u32 %r_off, %r_off, {};", slice.start));
+        body.emit(Line::scalar(Alu::AddU32, "%r_off", [vreg_op("%r_off"), imm(slice.start as u64)]));
     }
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
 
@@ -1563,38 +1561,28 @@ pub(super) fn emit_tmem_tma_store(
 
     let emit_smem_pack = |body: &mut Vec<String>, row_reg: &str| -> Result<(), ScheduleLowerError> {
         for g in 0..vecs {
-            body.push(format!("mad.lo.u32 %r_saddr, {row_reg}, {}, {};", vp.atom_bytes, g * 16));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op(row_reg), imm(vp.atom_bytes as u64), imm((g * 16) as u64)]));
             emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
-            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [reg("%r_saddr"), reg("%r_tma_dst")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_tma_dst")]));
             match dst_dtype {
                 ScalarDType::Bf16 | ScalarDType::F16 => {
                     let cvt = if dst_dtype == ScalarDType::Bf16 {
-                        "cvt.rn.bf16x2.f32"
+                        Alu::CvtBf16x2F32
                     } else {
-                        "cvt.rn.f16x2.f32"
+                        Alu::CvtF16x2F32
                     };
                     let base = (g * 8) as usize;
                     for p in 0..4usize {
-                        body.push(format!(
-                            "{cvt} %b_tmast{p}, {}, {};",
-                            reg_refs[base + 2 * p + 1],
-                            reg_refs[base + 2 * p]
-                        ));
+                        body.emit(Line::scalar(cvt, &format!("%b_tmast{p}"), [vreg_op(&reg_refs[base + 2 * p + 1]), vreg_op(&reg_refs[base + 2 * p])]));
                     }
-                    body.push(
-                        "st.shared.v4.b32 [%r_saddr], {%b_tmast0, %b_tmast1, %b_tmast2, %b_tmast3};"
-                            .into(),
-                    );
+                    body.emit(Line::instruction(Typed::Store {
+                        space: ins::Space::Shared, ty: PtxType::B32, addr: "%r_saddr".into(),
+                        src: ["%b_tmast0", "%b_tmast1", "%b_tmast2", "%b_tmast3"].map(vreg_op).to_vec(),
+                    }));
                 }
                 ScalarDType::F32 => {
                     let base = (g * 4) as usize;
-                    body.push(format!(
-                        "st.shared.v4.f32 [%r_saddr], {{{}, {}, {}, {}}};",
-                        reg_refs[base],
-                        reg_refs[base + 1],
-                        reg_refs[base + 2],
-                        reg_refs[base + 3]
-                    ));
+                    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&reg_refs[base]), vreg_op(&reg_refs[base + 1]), vreg_op(&reg_refs[base + 2]), vreg_op(&reg_refs[base + 3])], addr: ins::Addr::from("%r_saddr") }));
                 }
                 other => {
                     return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -1657,7 +1645,7 @@ pub(super) fn emit_tmem_tma_store(
         if tmem_col == 0 {
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_off");
         } else {
-            body.push(format!("add.u32 %r_idx, %r_off, {tmem_col};"));
+            body.emit(Line::scalar(Alu::AddU32, "%r_idx", [vreg_op("%r_off"), imm(tmem_col as u64)]));
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_idx");
         }
         emit_tcgen05_wait_ld(body);
@@ -1676,29 +1664,29 @@ pub(super) fn emit_tmem_tma_store(
                 emit_role_sync(body, role_ctx)?;
             }
             let (lo_dst, hi_dst) = if dynamic_slot_wrap {
-                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [reg("%rd_lp0")]));
-                body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {total_issues}, {};", (ai as u32) * 2));
-                body.push(format!("rem.u32 %r_lrem, %r_tmp, {buf_cnt};"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_lcoord", [reg("%r_lrem"), imm(1)]));
-                body.push(format!("setp.eq.u32 %p_done, %r_lcoord, {buf_cnt};"));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_lcoord", [imm(0), reg("%r_lcoord"), reg("%p_done")]));
-                body.push(format!("mad.lo.u32 %r_lrem, %r_lrem, {chunk_bytes}, {stage_off};"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_lrem", [reg("%r_smem"), reg("%r_lrem")]));
-                body.push(format!("mad.lo.u32 %r_lcoord, %r_lcoord, {chunk_bytes}, {stage_off};"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_lcoord", [reg("%r_smem"), reg("%r_lcoord")]));
-                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [reg("%r_i"), imm(64)]));
-                body.emit(Line::scalar(Alu::SubU32, "%r_row", [reg("%r_i"), imm(64)]));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_row", [reg("%r_row"), reg("%r_i"), reg("%p_done")]));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_tma_dst", [reg("%r_lcoord"), reg("%r_lrem"), reg("%p_done")]));
+                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op("%rd_lp0")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_tmp", [vreg_op("%r_tmp"), imm(total_issues as u64), imm(((ai as u32) * 2) as u64)]));
+                body.emit(Line::scalar(Alu::RemU32, "%r_lrem", [vreg_op("%r_tmp"), imm(buf_cnt as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lcoord", [vreg_op("%r_lrem"), imm(1)]));
+                body.emit(Line::scalar(Alu::SetpEqU32, "%p_done", [vreg_op("%r_lcoord"), imm(buf_cnt as u64)]));
+                body.emit(Line::scalar(Alu::SelpU32, "%r_lcoord", [imm(0), vreg_op("%r_lcoord"), vreg_op("%p_done")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_lrem", [vreg_op("%r_lrem"), imm(chunk_bytes as u64), imm(stage_off as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lrem", [vreg_op("%r_smem"), vreg_op("%r_lrem")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_lcoord", [vreg_op("%r_lcoord"), imm(chunk_bytes as u64), imm(stage_off as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lcoord", [vreg_op("%r_smem"), vreg_op("%r_lcoord")]));
+                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(64)]));
+                body.emit(Line::scalar(Alu::SubU32, "%r_row", [vreg_op("%r_i"), imm(64)]));
+                body.emit(Line::scalar(Alu::SelpU32, "%r_row", [vreg_op("%r_row"), vreg_op("%r_i"), vreg_op("%p_done")]));
+                body.emit(Line::scalar(Alu::SelpU32, "%r_tma_dst", [vreg_op("%r_lcoord"), vreg_op("%r_lrem"), vreg_op("%p_done")]));
                 (Err("%r_lrem"), Err("%r_lcoord"))
             } else {
                 let lo_off = stage_off + (((ai as u32) * 2) % buf_cnt) * chunk_bytes;
                 let hi_off = stage_off + (((ai as u32) * 2 + 1) % buf_cnt) * chunk_bytes;
-                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [reg("%r_i"), imm(64)]));
-                body.emit(Line::scalar(Alu::SubU32, "%r_row", [reg("%r_i"), imm(64)]));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_row", [reg("%r_row"), reg("%r_i"), reg("%p_done")]));
-                body.push(format!("selp.u32 %r_tma_dst, {hi_off}, {lo_off}, %p_done;"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [reg("%r_smem"), reg("%r_tma_dst")]));
+                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(64)]));
+                body.emit(Line::scalar(Alu::SubU32, "%r_row", [vreg_op("%r_i"), imm(64)]));
+                body.emit(Line::scalar(Alu::SelpU32, "%r_row", [vreg_op("%r_row"), vreg_op("%r_i"), vreg_op("%p_done")]));
+                body.emit(Line::scalar(Alu::SelpU32, "%r_tma_dst", [imm(hi_off as u64), imm(lo_off as u64), vreg_op("%p_done")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), vreg_op("%r_tma_dst")]));
                 (Ok(lo_off), Ok(hi_off))
             };
             emit_smem_pack(body, "%r_row")?;
@@ -1726,39 +1714,39 @@ pub(super) fn emit_tmem_tma_store(
             }
 
             let dst_arg = if dynamic_slot_wrap {
-                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [reg("%rd_lp0")]));
+                body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op("%rd_lp0")]));
                 if buf_cnt == 2 {
-                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [reg("%r_tmp"), imm(1)]));
+                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm(1)]));
                     if issue_idx % 2 == 1 {
-                        body.emit(Line::scalar(Alu::XorB32, "%r_tmp", [reg("%r_tmp"), imm(1)]));
+                        body.emit(Line::scalar(Alu::XorB32, "%r_tmp", [vreg_op("%r_tmp"), imm(1)]));
                     }
                 } else {
-                    body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {total_issues}, {issue_idx};"));
+                    body.emit(Line::scalar(Alu::MadLoU32, "%r_tmp", [vreg_op("%r_tmp"), imm(total_issues as u64), imm(issue_idx as u64)]));
                     if buf_cnt.is_power_of_two() {
-                        body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [reg("%r_tmp"), imm((buf_cnt - 1) as u64)]));
+                        body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm((buf_cnt - 1) as u64)]));
                     } else {
-                        body.push(format!("rem.u32 %r_tmp, %r_tmp, {buf_cnt};"));
+                        body.emit(Line::scalar(Alu::RemU32, "%r_tmp", [vreg_op("%r_tmp"), imm(buf_cnt as u64)]));
                     }
                 }
-                body.push(format!("mad.lo.u32 %r_lrem, %r_tmp, {chunk_bytes}, {stage_off};"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_lrem", [reg("%r_smem"), reg("%r_lrem")]));
-                body.emit(Line::scalar(Alu::MovU32, "%r_tma_dst", [reg("%r_lrem")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_lrem", [vreg_op("%r_tmp"), imm(chunk_bytes as u64), imm(stage_off as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lrem", [vreg_op("%r_smem"), vreg_op("%r_lrem")]));
+                body.emit(Line::scalar(Alu::MovU32, "%r_tma_dst", [vreg_op("%r_lrem")]));
                 Err("%r_lrem")
             } else {
                 let dst_off = stage_off + (issue_idx % buf_cnt) * chunk_bytes;
-                body.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm(dst_off as u64)]));
                 Ok(dst_off)
             };
             let st_skip = (row_passes == 2).then(|| format!("L_TMEM_TMA_HS_{op_idx}_{ai}_{rp}"));
             let row_reg = if let Some(ref lbl) = st_skip {
                 if rp == 0 {
-                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [reg("%r_i"), imm(64)]));
+                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(64)]));
                     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: lbl.to_string() }));
                     "%r_i"
                 } else {
-                    body.emit(Line::scalar(Alu::SetpLtU32, "%p_done", [reg("%r_i"), imm(64)]));
+                    body.emit(Line::scalar(Alu::SetpLtU32, "%p_done", [vreg_op("%r_i"), imm(64)]));
                     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: lbl.to_string() }));
-                    body.emit(Line::scalar(Alu::SubU32, "%r_row", [reg("%r_i"), imm(64)]));
+                    body.emit(Line::scalar(Alu::SubU32, "%r_row", [vreg_op("%r_i"), imm(64)]));
                     "%r_row"
                 }
             } else {
@@ -1875,17 +1863,13 @@ pub(super) fn emit_wgmma_reg_tma_store(
         // Split 256-thread cooperative role into two independent 128-thread warpgroups, each
         // owning a private `buf_cnt × 64-row` SMEM staging bank and issuing its own `[64, atom]`
         // TMA stores with WG-local barriers (`13`/`14`), eliminating cross-WG epilogue stalls.
-        body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [reg("%r_i"), imm(7)]));
-        body.emit(Line::scalar(Alu::AndB32, "%r_i", [reg("%r_i"), imm(127)]));
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_tmac1", [reg("%r_tmp"), imm(64), reg("%r_tmac1")]));
-        body.push(format!(
-            "mad.lo.u32 %r_tmarow, %r_tmp, {}, {};",
-            buf_cnt * wg_chunk_bytes,
-            stage_off
-        ));
-        body.emit(Line::scalar(Alu::AddU32, "%r_tmarow", [reg("%r_smem"), reg("%r_tmarow")]));
+        body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_i"), imm(7)]));
+        body.emit(Line::scalar(Alu::AndB32, "%r_i", [vreg_op("%r_i"), imm(127)]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tmac1", [vreg_op("%r_tmp"), imm(64), vreg_op("%r_tmac1")]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tmarow", [vreg_op("%r_tmp"), imm((buf_cnt * wg_chunk_bytes) as u64), imm(stage_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tmarow", [vreg_op("%r_smem"), vreg_op("%r_tmarow")]));
     } else {
-        body.push(format!("add.u32 %r_tmarow, %r_smem, {stage_off};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tmarow", [vreg_op("%r_smem"), imm(stage_off as u64)]));
     }
     let (mode, global_cols, global_rows) = tma_store_mode_and_bounds(
         drain_mode,
@@ -1921,27 +1905,27 @@ pub(super) fn emit_wgmma_reg_tma_store(
 
     match dst_dtype {
         ScalarDType::Bf16 | ScalarDType::F16 => {
-            body.emit(Line::scalar(Alu::ShrU32, "%r_row", [reg("%r_i"), imm(5)]));
-            body.emit(Line::scalar(Alu::AndB32, "%r_col", [reg("%r_i"), imm(31)]));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_row", [reg("%r_row"), imm(4)]));
-            body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [reg("%r_col"), imm(15)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_row", [reg("%r_row"), reg("%r_tmp")]));
-            body.push(format!("mul.lo.u32 %r_stm_base, %r_row, {};", vp.atom_bytes));
+            body.emit(Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_i"), imm(5)]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_col", [vreg_op("%r_i"), imm(31)]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_row", [vreg_op("%r_row"), imm(4)]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_col"), imm(15)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_row"), vreg_op("%r_tmp")]));
+            body.emit(Line::scalar(Alu::MulLoU32, "%r_stm_base", [vreg_op("%r_row"), imm(vp.atom_bytes as u64)]));
             if vp.atom_elems >= 16 {
-                body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [reg("%r_col"), imm(4)]));
-                body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [reg("%r_tmp"), imm(4)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_stm_base", [reg("%r_stm_base"), reg("%r_tmp")]));
+                body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_col"), imm(4)]));
+                body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [vreg_op("%r_tmp"), imm(4)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_stm_base", [vreg_op("%r_stm_base"), vreg_op("%r_tmp")]));
             }
         }
         ScalarDType::F32 => {
-            body.emit(Line::scalar(Alu::ShrU32, "%r_row", [reg("%r_i"), imm(5)]));
-            body.emit(Line::scalar(Alu::AndB32, "%r_col", [reg("%r_i"), imm(31)]));
-            body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [reg("%r_col"), imm(2)]));
-            body.emit(Line::scalar(Alu::MadLoU32, "%r_row", [reg("%r_row"), imm(16), reg("%r_tmp")]));
-            body.emit(Line::scalar(Alu::AndB32, "%r_col", [reg("%r_col"), imm(3)]));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_col", [reg("%r_col"), imm(3)]));
-            body.push(format!("mad.lo.u32 %r_stm_r0, %r_row, {}, %r_col;", vp.atom_bytes));
-            body.emit(Line::scalar(Alu::AddU32, "%r_stm_r1", [reg("%r_stm_r0"), imm((8 * vp.atom_bytes) as u64)]));
+            body.emit(Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_i"), imm(5)]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_col", [vreg_op("%r_i"), imm(31)]));
+            body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_col"), imm(2)]));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_row", [vreg_op("%r_row"), imm(16), vreg_op("%r_tmp")]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_col", [vreg_op("%r_col"), imm(3)]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_col", [vreg_op("%r_col"), imm(3)]));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_stm_r0", [vreg_op("%r_row"), imm(vp.atom_bytes as u64), vreg_op("%r_col")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_stm_r1", [vreg_op("%r_stm_r0"), imm((8 * vp.atom_bytes) as u64)]));
         }
         other => {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -1966,53 +1950,53 @@ pub(super) fn emit_wgmma_reg_tma_store(
         // issue index `(wave * num_atoms + ai) % buf_cnt` so wave `w+1` never overwrites the
         // still-in-flight final buffer from wave `w`.
         if dynamic_slot_wrap {
-            body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [reg("%rd_lp0")]));
+            body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op("%rd_lp0")]));
             if buf_cnt == 2 {
-                body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [reg("%r_tmp"), imm(1)]));
+                body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm(1)]));
                 if ai % 2 == 1 {
-                    body.emit(Line::scalar(Alu::XorB32, "%r_tmp", [reg("%r_tmp"), imm(1)]));
+                    body.emit(Line::scalar(Alu::XorB32, "%r_tmp", [vreg_op("%r_tmp"), imm(1)]));
                 }
             } else {
-                body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {}, {ai};", vp.num_atoms));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_tmp", [vreg_op("%r_tmp"), imm(vp.num_atoms as u64), imm(ai as u64)]));
                 if buf_cnt.is_power_of_two() {
-                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [reg("%r_tmp"), imm((buf_cnt - 1) as u64)]));
+                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm((buf_cnt - 1) as u64)]));
                 } else {
-                    body.push(format!("rem.u32 %r_tmp, %r_tmp, {buf_cnt};"));
+                    body.emit(Line::scalar(Alu::RemU32, "%r_tmp", [vreg_op("%r_tmp"), imm(buf_cnt as u64)]));
                 }
             }
-            body.push(format!("mad.lo.u32 %r_tma_dst, %r_tmp, {wg_chunk_bytes}, %r_tmarow;"));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [vreg_op("%r_tmp"), imm(wg_chunk_bytes as u64), vreg_op("%r_tmarow")]));
         } else {
             let dst_off_rel = (ai % buf_cnt) * wg_chunk_bytes;
             if dst_off_rel == 0 {
-                body.emit(Line::scalar(Alu::MovU32, "%r_tma_dst", [reg("%r_tmarow")]));
+                body.emit(Line::scalar(Alu::MovU32, "%r_tma_dst", [vreg_op("%r_tmarow")]));
             } else {
-                body.push(format!("add.u32 %r_tma_dst, %r_tmarow, {dst_off_rel};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_tmarow"), imm(dst_off_rel as u64)]));
             }
         }
         let g_start = ai * ep_groups;
         match dst_dtype {
             ScalarDType::Bf16 | ScalarDType::F16 => {
                 let cvt = if dst_dtype == ScalarDType::Bf16 {
-                    "cvt.rn.bf16x2.f32"
+                    Alu::CvtBf16x2F32
                 } else {
-                    "cvt.rn.f16x2.f32"
+                    Alu::CvtF16x2F32
                 };
                 if vp.atom_elems >= 16 {
                     let pairs = vp.atom_elems / 16;
                     for q in 0..pairs {
                         let br0 = (g_start + 2 * q) * 4;
                         let br1 = (g_start + 2 * q + 1) * 4;
-                        body.push(format!("{cvt} %b_tmast0, {bank}{}, {bank}{br0};", br0 + 1));
-                        body.push(format!("{cvt} %b_tmast1, {bank}{}, {bank}{};", br0 + 3, br0 + 2));
-                        body.push(format!("{cvt} %b_tmast2, {bank}{}, {bank}{br1};", br1 + 1));
-                        body.push(format!("{cvt} %b_tmast3, {bank}{}, {bank}{};", br1 + 3, br1 + 2));
+                        body.emit(Line::scalar(cvt, "%b_tmast0", [vreg_op(&format!("{bank}{}", br0 + 1)), vreg_op(&format!("{bank}{br0}"))]));
+                        body.emit(Line::scalar(cvt, "%b_tmast1", [vreg_op(&format!("{bank}{}", br0 + 3)), vreg_op(&format!("{bank}{}", br0 + 2))]));
+                        body.emit(Line::scalar(cvt, "%b_tmast2", [vreg_op(&format!("{bank}{}", br1 + 1)), vreg_op(&format!("{bank}{br1}"))]));
+                        body.emit(Line::scalar(cvt, "%b_tmast3", [vreg_op(&format!("{bank}{}", br1 + 3)), vreg_op(&format!("{bank}{}", br1 + 2))]));
                         if q == 0 {
-                            body.emit(Line::scalar(Alu::MovU32, "%r_saddr", [reg("%r_stm_base")]));
+                            body.emit(Line::scalar(Alu::MovU32, "%r_saddr", [vreg_op("%r_stm_base")]));
                         } else {
-                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [reg("%r_stm_base"), imm((q * 32) as u64)]));
+                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_stm_base"), imm((q * 32) as u64)]));
                         }
                         emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
-                        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [reg("%r_tma_dst"), reg("%r_saddr")]));
+                        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_tma_dst"), vreg_op("%r_saddr")]));
                         emit_stmatrix(
                             body,
                             CopyAtom::StMatrix { matrices: 4, transpose: false },
@@ -2022,11 +2006,11 @@ pub(super) fn emit_wgmma_reg_tma_store(
                     }
                 } else {
                     let br0 = g_start * 4;
-                    body.push(format!("{cvt} %b_tmast0, {bank}{}, {bank}{br0};", br0 + 1));
-                    body.push(format!("{cvt} %b_tmast1, {bank}{}, {bank}{};", br0 + 3, br0 + 2));
-                    body.emit(Line::scalar(Alu::MovU32, "%r_saddr", [reg("%r_stm_base")]));
+                    body.emit(Line::scalar(cvt, "%b_tmast0", [vreg_op(&format!("{bank}{}", br0 + 1)), vreg_op(&format!("{bank}{br0}"))]));
+                    body.emit(Line::scalar(cvt, "%b_tmast1", [vreg_op(&format!("{bank}{}", br0 + 3)), vreg_op(&format!("{bank}{}", br0 + 2))]));
+                    body.emit(Line::scalar(Alu::MovU32, "%r_saddr", [vreg_op("%r_stm_base")]));
                     emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
-                    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [reg("%r_tma_dst"), reg("%r_saddr")]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_tma_dst"), vreg_op("%r_saddr")]));
                     emit_stmatrix(
                         body,
                         CopyAtom::StMatrix { matrices: 2, transpose: false },
@@ -2040,13 +2024,13 @@ pub(super) fn emit_wgmma_reg_tma_store(
                     let br = (g_start + lg) * 4;
                     for (r_base, r_lo, r_hi) in [("%r_stm_r0", br, br + 1), ("%r_stm_r1", br + 2, br + 3)] {
                         if lg == 0 {
-                            body.push(format!("mov.u32 %r_saddr, {r_base};"));
+                            body.emit(Line::scalar(Alu::MovU32, "%r_saddr", [vreg_op(&r_base)]));
                         } else {
-                            body.push(format!("add.u32 %r_saddr, {r_base}, {};", lg * 32));
+                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&r_base), imm((lg * 32) as u64)]));
                         }
                         emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
-                        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [reg("%r_tma_dst"), reg("%r_saddr")]));
-                        body.push(format!("st.shared.v2.f32 [%r_saddr], {{{bank}{r_lo}, {bank}{r_hi}}};"));
+                        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_tma_dst"), vreg_op("%r_saddr")]));
+                        body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&format!("{bank}{r_lo}")), vreg_op(&format!("{bank}{r_hi}"))], addr: ins::Addr::from("%r_saddr") }));
                     }
                 }
             }
@@ -2098,7 +2082,7 @@ pub(super) fn emit_wgmma_reg_tma_exit_drain(
     let done_lbl = format!("L_REG_TMA_EXIT_{tag}");
     if role_ctx.span.threads == 256 && role_ctx.span.start.is_multiple_of(128) {
         emit_role_local_tid(body, role_ctx.span, "%r_i");
-        body.emit(Line::scalar(Alu::AndB32, "%r_i", [reg("%r_i"), imm(127)]));
+        body.emit(Line::scalar(Alu::AndB32, "%r_i", [vreg_op("%r_i"), imm(127)]));
         emit_elected_region(body, "%p_tma", &done_lbl, false, "%r_i", |b| {
             b.push("cp.async.bulk.wait_group 0;".into());
         });

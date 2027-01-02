@@ -12,7 +12,7 @@
 //! launch of their own sums over the group's parts in order (`WalkStage::Reduce`): no atomics, the same bits every
 //! run.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 use rime_cute::SmemStorage;
 
@@ -116,26 +116,26 @@ impl WalkBody<'_> {
             body.push(format!("rem.u32 %r_u, %r_blk, {parts};"));
             body.push(format!("mad.lo.u32 %r_u, %r_u, {}, %r_tid;", layout.threads));
         } else {
-            body.emit(Line::scalar(Alu::MovU32, "%r_set", [reg("%r_blk")]));
-            body.emit(Line::scalar(Alu::MovU32, "%r_u", [reg("%r_tid")]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_set", [vreg_op("%r_blk")]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_u", [vreg_op("%r_tid")]));
         }
         body.push(format!("mad.lo.u32 %r_c, %r_set, {set}, %r_u;"));
         body.push(format!("mul.lo.u32 %r_c, %r_c, {};", layout.vec));
-        body.emit(Line::scalar(Alu::SetpLtU32, "%p_live", [reg("%r_c"), reg("%r_C")]));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_live", [vreg_op("%r_c"), vreg_op("%r_C")]));
         body.push(format!("setp.lt.u32 %p_x, %r_u, {set};"));
-        body.emit(Line::scalar(Alu::AndPred, "%p_live", [reg("%p_live"), reg("%p_x")]));
+        body.emit(Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_x")]));
     }
 
     /// `%r_smem`, and `%r_share` the thread's place in a turn's staged shares; its crew `%r_sw` among the block's
     /// (`crew`) and its lane in it `%r_sl`, `%p_lead` the crew's first.
     pub(super) fn emit_group_places(&self, body: &mut Vec<String>) {
         self.emit_smem(body);
-        body.emit(Line::scalar(Alu::ShlB32, "%r_share", [reg("%r_tid"), imm(2)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_share", [reg("%r_share"), reg("%r_smem")]));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_share", [vreg_op("%r_tid"), imm(2)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_share", [vreg_op("%r_share"), vreg_op("%r_smem")]));
         let lanes = crew(segment(self.spec, self.layout));
         body.push(format!("shr.u32 %r_sw, %r_tid, {};", lanes.ilog2()));
-        body.emit(Line::scalar(Alu::AndB32, "%r_sl", [reg("%r_tid"), imm((lanes - 1) as u64)]));
-        body.emit(Line::scalar(Alu::SetpEqU32, "%p_lead", [reg("%r_sl"), imm(0)]));
+        body.emit(Line::scalar(Alu::AndB32, "%r_sl", [vreg_op("%r_tid"), imm((lanes - 1) as u64)]));
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_lead", [vreg_op("%r_sl"), imm(0)]));
     }
 
     /// Token `i`'s share of its thread's group's decay's gradient, `grads` its channels' summed, staged at the
@@ -160,33 +160,33 @@ impl WalkBody<'_> {
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
         for round in 0..pairs.div_ceil(crews) {
             // The crew's pair: token `pair / groups`'s shares of the block's segment `pair % groups`.
-            body.emit(Line::scalar(Alu::AddU32, "%r_pair", [reg("%r_sw"), imm((round * crews) as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_pair", [vreg_op("%r_sw"), imm((round * crews) as u64)]));
             body.push(format!("setp.lt.u32 %p_pair, %r_pair, {pairs};"));
             body.push(format!("div.u32 %r_i, %r_pair, {groups};"));
             body.push(format!("rem.u32 %r_q, %r_pair, {groups};"));
-            body.emit(Line::scalar(Alu::MadLoU32, "%r_x", [reg("%r_i"), imm(threads as u64), reg("%r_sl")]));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_x", [vreg_op("%r_i"), imm(threads as u64), vreg_op("%r_sl")]));
             body.push(format!("mad.lo.u32 %r_x, %r_q, {segment}, %r_x;"));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_x", [reg("%r_x"), imm(2)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_x", [reg("%r_x"), reg("%r_smem")]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_x", [vreg_op("%r_x"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_x", [vreg_op("%r_x"), vreg_op("%r_smem")]));
             body.push(format!("mov.f32 %f_gs, {ZERO};"));
             for m in 0..each {
                 // The lane's `m`th value, `sl + m lanes`, where it lies in the segment.
                 let pred = if (m + 1) * lanes > segment {
-                    body.emit(Line::scalar(Alu::AddU32, "%r_y", [reg("%r_sl"), imm((m * lanes) as u64)]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_y", [vreg_op("%r_sl"), imm((m * lanes) as u64)]));
                     body.push(format!("setp.lt.u32 %p_x, %r_y, {segment};"));
-                    body.emit(Line::scalar(Alu::AndPred, "%p_x", [reg("%p_x"), reg("%p_pair")]));
+                    body.emit(Line::scalar(Alu::AndPred, "%p_x", [vreg_op("%p_x"), vreg_op("%p_pair")]));
                     "%p_x"
                 } else {
                     "%p_pair"
                 };
                 body.push(format!("mov.f32 %f_v, {ZERO};"));
                 body.push(format!("@{pred} ld.shared.f32 %f_v, [%r_x+{}];", m * lanes * 4));
-                body.emit(Line::scalar(Alu::AddF32, "%f_gs", [reg("%f_gs"), reg("%f_v")]));
+                body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op("%f_v")]));
             }
             emit_lane_sum(body, "%f_gs", "%f_v", lanes);
-            body.emit(Line::scalar(Alu::AndPred, "%p_x", [reg("%p_lead"), reg("%p_pair")]));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_y", [reg("%r_pair"), imm(2)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_y", [reg("%r_y"), reg("%r_smem")]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_x", [vreg_op("%p_lead"), vreg_op("%p_pair")]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_y", [vreg_op("%r_pair"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_y", [vreg_op("%r_y"), vreg_op("%r_smem")]));
             body.push(format!("@%p_x st.shared.f32 [%r_y+{sums}], %f_gs;"));
         }
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -204,21 +204,21 @@ impl WalkBody<'_> {
         let (values, decays) = (turn * groups, self.spec.channels / self.spec.gate_group);
         let sums = self.smem.reduced_off;
         for r in 0..values.div_ceil(threads) {
-            body.emit(Line::scalar(Alu::AddU32, "%r_o", [reg("%r_tid"), imm((r * threads) as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_o", [vreg_op("%r_tid"), imm((r * threads) as u64)]));
             body.push(format!("setp.lt.u32 %p_o, %r_o, {values};"));
             body.push(format!("div.u32 %r_i, %r_o, {groups};"));
             body.push(format!("rem.u32 %r_q, %r_o, {groups};"));
-            body.emit(Line::scalar(Alu::AddU32, "%r_t", [reg("%r_tk"), reg("%r_i")]));
-            body.emit(Line::scalar(Alu::SetpLtU32, "%p_x", [reg("%r_t"), reg("%r_T")]));
-            body.emit(Line::scalar(Alu::AndPred, "%p_o", [reg("%p_o"), reg("%p_x")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_t", [vreg_op("%r_tk"), vreg_op("%r_i")]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_x", [vreg_op("%r_t"), vreg_op("%r_T")]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_o", [vreg_op("%p_o"), vreg_op("%p_x")]));
             body.push(format!("mad.lo.u32 %r_q, %r_set, {groups}, %r_q;"));
             body.push(format!("setp.lt.u32 %p_x, %r_q, {decays};"));
-            body.emit(Line::scalar(Alu::AndPred, "%p_o", [reg("%p_o"), reg("%p_x")]));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_x", [reg("%r_o"), imm(2)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_x", [reg("%r_x"), reg("%r_smem")]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_o", [vreg_op("%p_o"), vreg_op("%p_x")]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_x", [vreg_op("%r_o"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_x", [vreg_op("%r_x"), vreg_op("%r_smem")]));
             body.push(format!("mov.f32 %f_gs, {ZERO};"));
             body.push(format!("@%p_o ld.shared.f32 %f_gs, [%r_x+{sums}];"));
-            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_gc", [reg("%r_q")]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_gc", [vreg_op("%r_q")]));
             let bytes = self.spec.gate_dtype.element_bytes();
             emit_token_ptr(body, Part::GatesBar.register(), "%r_t", decays, "%rd_gc", bytes);
             emit_lanes_store(body, &["%f_gs".to_string()], self.spec.gate_dtype, "%p_o");
@@ -236,14 +236,14 @@ impl WalkBody<'_> {
             for (v, value) in (0u32..).zip(&values) {
                 body.push(format!("mad.lo.u32 %r_o, %r_tid, {vec}, {};", r * threads * vec + v));
                 body.push(format!("setp.lt.u32 %p_o, %r_o, {turn};"));
-                body.emit(Line::scalar(Alu::ShlB32, "%r_x", [reg("%r_o"), imm(2)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_x", [reg("%r_x"), reg("%r_smem")]));
+                body.emit(Line::scalar(Alu::ShlB32, "%r_x", [vreg_op("%r_o"), imm(2)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_x", [vreg_op("%r_x"), vreg_op("%r_smem")]));
                 body.push(format!("mov.f32 {value}, {ZERO};"));
                 body.push(format!("@%p_o ld.shared.f32 {value}, [%r_x+{sums}];"));
             }
             body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", u64::from(rows) * self.layout.row_bytes()));
             self.emit_scratch_ptr(body, Scratch::Partials, u64::from(self.layout.turns) * u64::from(rows), r, None);
-            body.emit(Line::scalar(Alu::AddU64, "%rd_sp", [reg("%rd_sp"), reg("%rd_k")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_sp", [vreg_op("%rd_sp"), vreg_op("%rd_k")]));
             emit_scratch_lanes(body, true, "%rd_sp", &values);
         }
     }
@@ -260,11 +260,11 @@ impl WalkBody<'_> {
         let row_bytes = layout.row_bytes();
         let program_bytes = u64::from(layout.turns) * u64::from(rows) * row_bytes;
         for r in 0..values.div_ceil(threads) {
-            body.emit(Line::scalar(Alu::AddU32, "%r_o", [reg("%r_tid"), imm((r * threads) as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_o", [vreg_op("%r_tid"), imm((r * threads) as u64)]));
             body.push(format!("div.u32 %r_i, %r_o, {decays};"));
             body.push(format!("rem.u32 %r_q, %r_o, {decays};"));
             // The token's value among a part's turn's: its row `%r_y` of the program's and its lane `%r_x`.
-            body.emit(Line::scalar(Alu::MinU32, "%r_x", [reg("%r_i"), imm((turn - 1) as u64)]));
+            body.emit(Line::scalar(Alu::MinU32, "%r_x", [vreg_op("%r_i"), imm((turn - 1) as u64)]));
             body.push(format!("div.u32 %r_y, %r_x, {lanes};"));
             body.push(format!("rem.u32 %r_x, %r_x, {lanes};"));
             body.push(format!("mad.lo.u32 %r_y, %r_blk, {rows}, %r_y;"));
@@ -273,30 +273,30 @@ impl WalkBody<'_> {
             body.emit(Line::Label(format!("L_G{r}")));
             // Part `%r_s`'s program `(b spans + span) blocks + q parts + s`.
             body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", layout.spans));
-            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [reg("%r_span")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [reg("%rd_el"), reg("%rd_k")]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_span")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", layout.blocks));
             body.push(format!("mad.lo.u32 %r_z, %r_q, {parts}, %r_s;"));
-            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [reg("%r_z")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [reg("%rd_el"), reg("%rd_k")]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_z")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.push(format!("mul.lo.u64 %rd_el, %rd_el, {program_bytes};"));
-            body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [reg("%r_y"), imm(row_bytes as u64)]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [reg("%rd_el"), reg("%rd_k")]));
-            body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [reg("%r_x"), imm(4)]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [reg("%rd_el"), reg("%rd_k")]));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_y"), imm(row_bytes as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_x"), imm(4)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.push(format!("add.u64 %rd_sp, {}, %rd_el;", Scratch::Partials.register()));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_sp") }));
-            body.emit(Line::scalar(Alu::AddF32, "%f_gs", [reg("%f_gs"), reg("%f_v")]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_s", [reg("%r_s"), imm(1)]));
+            body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op("%f_v")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_s", [vreg_op("%r_s"), imm(1)]));
             body.push(format!("setp.lt.u32 %p_more, %r_s, {parts};"));
             body.emit(Line::guarded("%p_more", false, Typed::Bra { target: format!("L_G{r}") }));
             // Its token `t0 + k turn + i`, where it and the value lie in the call.
             body.push(format!("mad.lo.u32 %r_t, %r_blk, {turn}, %r_t0;"));
-            body.emit(Line::scalar(Alu::AddU32, "%r_t", [reg("%r_t"), reg("%r_i")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_t", [vreg_op("%r_t"), vreg_op("%r_i")]));
             body.push(format!("setp.lt.u32 %p_o, %r_o, {values};"));
-            body.emit(Line::scalar(Alu::SetpLtU32, "%p_x", [reg("%r_t"), reg("%r_T")]));
-            body.emit(Line::scalar(Alu::AndPred, "%p_o", [reg("%p_o"), reg("%p_x")]));
-            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_gc", [reg("%r_q")]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_x", [vreg_op("%r_t"), vreg_op("%r_T")]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_o", [vreg_op("%p_o"), vreg_op("%p_x")]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_gc", [vreg_op("%r_q")]));
             emit_token_ptr(body, Part::GatesBar.register(), "%r_t", decays, "%rd_gc", spec.gate_dtype.element_bytes());
             emit_lanes_store(body, &["%f_gs".to_string()], spec.gate_dtype, "%p_o");
         }

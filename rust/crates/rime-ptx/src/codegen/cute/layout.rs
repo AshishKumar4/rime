@@ -2,6 +2,7 @@
 //! lowering, sharing `rime-cute`'s verified algebra (`ComposedLayout`, `Swizzle`, `SwizzleMode`,
 //! `encode_smem_matrix_desc`, `encode_tcgen05_smem_desc`, `encode_tcgen05_smem_desc_abs`).
 
+use crate::codegen::inst::{EmitPtx, PtxStmt as Line, ScalarOp as Alu, register as vreg_op, immediate as imm};
 pub use rime_cute::{
     ComposedLayout, FlatLayout, IntTuple, Layout, SmemMatrixDesc, SmemStorage, Swizzle,
     SwizzleMode, decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
@@ -104,17 +105,17 @@ pub fn emit_composed_addr(
         let num_atoms = flat.modes[1].shape as u32;
         let atom_stride = flat.modes[1].stride as u32;
         if num_atoms <= 1 {
-            body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col_bytes};"));
+            body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(atom_bytes.into()), vreg_op(col_bytes)]));
         } else {
             if atom_bytes.is_power_of_two() {
                 let shift = atom_bytes.trailing_zeros();
-                body.push(format!("shr.u32 {tmp_a}, {col_bytes}, {shift};"));
-                body.push(format!("and.b32 {tmp_b}, {col_bytes}, {};", atom_bytes - 1));
+                body.emit(Line::scalar(Alu::ShrU32, tmp_a, [vreg_op(col_bytes), imm(shift.into())]));
+                body.emit(Line::scalar(Alu::AndB32, tmp_b, [vreg_op(col_bytes), imm((atom_bytes - 1).into())]));
             } else {
-                body.push(format!("div.u32 {tmp_a}, {col_bytes}, {atom_bytes};"));
-                body.push(format!("rem.u32 {tmp_b}, {col_bytes}, {atom_bytes};"));
+                body.emit(Line::scalar(Alu::DivU32, tmp_a, [vreg_op(col_bytes), imm(atom_bytes.into())]));
+                body.emit(Line::scalar(Alu::RemU32, tmp_b, [vreg_op(col_bytes), imm(atom_bytes.into())]));
             }
-            body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {tmp_b};"));
+            body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(atom_bytes.into()), vreg_op(tmp_b)]));
             let swz = composed.swizzle;
             let swz_hi = u32::from(swz.base()) + u32::from(swz.shift()) + u32::from(swz.bits());
             let stride_preserves_swz = swz.bits() == 0
@@ -124,21 +125,21 @@ pub fn emit_composed_addr(
                 // identically; swizzling before adding `atom_stride` keeps `tmp_a` out of the swizzle
                 // chain and avoids register spills under tight `setmaxnreg` budgets (e.g. `sm_90a` `B32`).
                 emit_swizzle(body, dst, tmp_b, swz);
-                body.push(format!("mad.lo.u32 {dst}, {tmp_a}, {atom_stride}, {dst};"));
-                body.push(format!("add.u32 {dst}, {dst}, {base};"));
+                body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(tmp_a), imm(atom_stride.into()), vreg_op(dst)]));
+                body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op(base)]));
                 return;
             }
-            body.push(format!("mad.lo.u32 {dst}, {tmp_a}, {atom_stride}, {dst};"));
+            body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(tmp_a), imm(atom_stride.into()), vreg_op(dst)]));
         }
     } else {
         let row_bytes = flat.modes[0].shape as u32;
-        body.push(format!("mad.lo.u32 {dst}, {row}, {row_bytes}, {col_bytes};"));
+        body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(row_bytes.into()), vreg_op(col_bytes)]));
     }
     if composed.offset != 0 {
-        body.push(format!("add.u32 {dst}, {dst}, {};", composed.offset as u32));
+        body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), imm(composed.offset)]));
     }
     emit_swizzle(body, dst, tmp_a, composed.swizzle);
-    body.push(format!("add.u32 {dst}, {dst}, {base};"));
+    body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op(base)]));
 }
 
 /// Applies the 16-byte row-bank XOR permutation derived from `rime-cute`'s row swizzle in place on

@@ -11,9 +11,10 @@
 //! All loops keep the step in `%r_kidx`, its stage in `%r_stage` and the stage's address in `%r_sbase`;
 //! the kernel declares its registers through [`with_ring_registers`].
 
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::cute::sync::{
-    MemorySpace, Scope, emit_bar_sync, emit_cluster_peer_mbar_arrive, emit_elect_sync, emit_elected_region,
-    emit_mbar_arrive, emit_mbar_try_wait_spin, emit_proxy_fence, emit_ring_advance,
+    Scope, emit_bar_sync, emit_cluster_peer_mbar_arrive, emit_elect_sync, emit_elected_region,
+    emit_ring_advance,
     emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
 };
 use crate::codegen::gemm::epilogue::emit_slot_release;
@@ -100,24 +101,20 @@ pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDec
     kernels
 }
 
-fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: &str, scope: Scope) {
-    emit_mbar_try_wait_spin(body, label, "%p_wait", bar, parity, scope)
-        .expect("ring waits have CTA or cluster scope");
+fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: crate::codegen::inst::Operand, scope: Scope) {
+    crate::codegen::cute::schedule::builder::emit_mbar_wait(body, label, "%p_wait", bar, parity, scope == Scope::Cluster);
 }
 
 impl StepRing<'_> {
     pub(crate) fn emit_stage_address(&self, body: &mut Vec<String>) {
-        body.push(format!(
-            "mad.lo.u32 %r_sbase, %r_stage, {}, {};",
-            self.stage_stride, self.smem
-        ));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_sbase", [vreg_op("%r_stage"), imm(self.stage_stride.into()), vreg_op(self.smem)]));
     }
 
     fn emit_stage(&self, body: &mut Vec<String>, copies: Copies<'_>) {
         self.emit_stage_address(body);
         if let Copies::Tma { bars, bar } | Copies::TmaWithScalar { bars, bar, .. } = copies {
-            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-            body.push(format!("add.u32 {bar}, {bars}, %r_boff;"));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
+            body.emit(Line::scalar(Alu::AddU32, bar, [vreg_op(bars), vreg_op("%r_boff")]));
         }
     }
 
@@ -125,22 +122,22 @@ impl StepRing<'_> {
     fn emit_load(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, suffix: &str) {
         let done = format!("L_LOADED_{suffix}");
         let issue = |body: &mut Vec<String>| {
-            body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
-            body.push(format!("@!%p_ring_skip bra {done};"));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_ring_skip", [vreg_op("%r_ring_step"), vreg_op(self.steps)]));
+            body.emit(Line::guarded("%p_ring_skip", true, Typed::Bra { target: done.to_string() }));
             load(body, "%r_ring_step", suffix);
         };
         if matches!(copies, Copies::Tma { .. }) {
-            body.push("mov.u32 %r_ring_next, %tid.x;".into());
+            body.emit(Line::scalar(Alu::MovU32, "%r_ring_next", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
             emit_elected_region(body, "%p_ring_skip", &done, false, "%r_ring_next", issue);
         } else {
             issue(body);
-            body.push(format!("{done}:"));
+            body.emit(Line::Label(done.to_string()));
         }
         if matches!(copies, Copies::CpAsync { .. } | Copies::TmaWithScalar { async_scalar: true, .. }) {
             // Also where there was nothing to load, so that a count of groups is a count of steps.
-            body.push("cp.async.commit_group;".into());
+            body.emit(Line::instruction(Typed::CpAsyncCommit));
         }
-        body.push("add.u32 %r_ring_step, %r_ring_step, 1;".into());
+        body.emit(Line::scalar(Alu::AddU32, "%r_ring_step", [vreg_op("%r_ring_step"), imm(1)]));
     }
 
     /// Loads step `%r_ring_step` into the stage just used, where there can be one (its labels tagged `tag`).
@@ -149,30 +146,30 @@ impl StepRing<'_> {
             self.emit_load(body, copies, load, &format!("NEXT{tag}"));
         } else if matches!(copies, Copies::CpAsync { .. } | Copies::TmaWithScalar { async_scalar: true, .. }) {
             // Each step waits for all groups but the last ones, so each still adds one.
-            body.push("cp.async.commit_group;".into());
+            body.emit(Line::instruction(Typed::CpAsyncCommit));
         }
     }
 
     /// Loads the first steps, one into each stage, and moves to step 0.
     fn emit_prefill(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>) {
-        body.push("mov.u32 %r_ring_step, 0;".into());
-        body.push("L_PREFILL:".into());
-        body.push(format!("setp.ge.u32 %p_kdone, %r_ring_step, {};", self.stages));
-        body.push("@%p_kdone bra L_PREFILLED;".into());
-        body.push("mov.u32 %r_stage, %r_ring_step;".into());
+        body.emit(Line::scalar(Alu::MovU32, "%r_ring_step", [imm(0)]));
+        body.emit(Line::Label("L_PREFILL".into()));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_ring_step"), imm(self.stages.into())]));
+        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: "L_PREFILLED".into() }));
+        body.emit(Line::scalar(Alu::MovU32, "%r_stage", [vreg_op("%r_ring_step")]));
         self.emit_stage(body, copies);
         self.emit_load(body, copies, load, "PRE");
-        body.push("bra L_PREFILL;".into());
-        body.push("L_PREFILLED:".into());
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_par, 0;".into());
-        body.push("mov.u32 %r_kidx, 0;".into());
+        body.emit(Line::instruction(Typed::Bra { target: "L_PREFILL".into() }));
+        body.emit(Line::Label("L_PREFILLED".into()));
+        body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_par", [imm(0)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
     }
 
     /// Moves to the next step; the parity in `%r_par` flips as the ring wraps.
     pub(crate) fn emit_next_step(&self, body: &mut Vec<String>) {
         emit_ring_advance(body, "%r_stage", "%r_par", "%p_wrap", self.stages);
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
     }
 }
 
@@ -187,23 +184,21 @@ fn emit_settler(
     scope: Scope,
     exit: &str,
 ) {
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_sg_par, 0;".into());
-    body.push("mov.u32 %r_kidx, 0;".into());
-    body.push("L_SETTLER_STEP:".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
-    body.push(format!("@%p_kdone bra {exit};"));
+    body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_sg_par", [imm(0)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
+    body.emit(Line::Label("L_SETTLER_STEP".into()));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(ring.steps)]));
+    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: exit.to_string() }));
     ring.emit_stage_address(body);
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    let (qualifier, _) = crate::codegen::cute::sync::mbarrier_scope_qualifiers(scope)
-        .expect("ring waits have CTA or cluster scope");
-    staging.emit_await(body, "%r_sg_par", freed, qualifier);
+    body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
+    staging.emit_await(body, "%r_sg_par", freed, scope == Scope::Cluster);
     staging.emit_settle(body, "%r_sbase", "%r_sg_tid", None);
-    body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
-    emit_mbar_arrive(body, "%r_sg_bar", Scope::Cta, None, None).expect("CTA arrive");
+    body.emit(Line::scalar(Alu::AddU32, "%r_sg_bar", [vreg_op(loaded), vreg_op("%r_boff")]));
+    body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: "%r_sg_bar".into(), expect_tx: None }));
     emit_ring_advance(body, "%r_stage", "%r_sg_par", "%p_wrap", ring.stages);
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_SETTLER_STEP;".into());
+    body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
+    body.emit(Line::instruction(Typed::Bra { target: "L_SETTLER_STEP".into() }));
 }
 
 /// The barrier that says a loader may write the stage `%r_boff / 8` again: that at `freed`, or where rows are fetched
@@ -231,50 +226,50 @@ pub(crate) fn emit_split_ring(
 ) {
     let emit_stage = |body: &mut Vec<String>| {
         ring.emit_stage_address(body);
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push(format!("add.u32 %r_tma_bar, {}, %r_boff;", bars.loaded));
-        body.push(format!("add.u32 %r_mma_bar, {}, %r_boff;", bars.freed));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_bar", [vreg_op(bars.loaded), vreg_op("%r_boff")]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_mma_bar", [vreg_op(bars.freed), vreg_op("%r_boff")]));
     };
     let start = |body: &mut Vec<String>, parity: u32| {
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push(format!("mov.u32 %r_par, {parity};"));
-        body.push("mov.u32 %r_kidx, 0;".into());
+        body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_par", [imm(parity.into())]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
     };
     let scope = if bars.pair.is_some() { Scope::Cluster } else { Scope::Cta };
-    body.push("setp.eq.u32 %p_ring_mma, %r_tid, 32;".into());
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_ring_mma", [vreg_op("%r_tid"), imm(32)]));
     if staging.is_empty() {
-        body.push("setp.lt.u32 %p_ring_skip, %r_tid, 32;".into());
-        body.push("@%p_ring_skip bra L_LOADER;".into());
-        body.push("@%p_ring_mma bra L_MULTIPLIER;".into());
-        body.push("bra L_RING_JOIN;".into());
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_ring_skip", [vreg_op("%r_tid"), imm(32)]));
+        body.emit(Line::guarded("%p_ring_skip", false, Typed::Bra { target: "L_LOADER".into() }));
+        body.emit(Line::guarded("%p_ring_mma", false, Typed::Bra { target: "L_MULTIPLIER".into() }));
+        body.emit(Line::instruction(Typed::Bra { target: "L_RING_JOIN".into() }));
     } else {
-        body.push(format!("setp.lt.u32 %p_ring_skip, %r_tid, {FETCH_LANES};"));
-        body.push("@%p_ring_skip bra L_LOADER;".into());
-        body.push("@%p_ring_mma bra L_MULTIPLIER;".into());
-        body.push("setp.lt.u32 %p_ring_skip, %r_tid, 64;".into());
-        body.push("@%p_ring_skip bra L_RING_JOIN;".into());
-        body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_ring_skip", [vreg_op("%r_tid"), imm(FETCH_LANES.into())]));
+        body.emit(Line::guarded("%p_ring_skip", false, Typed::Bra { target: "L_LOADER".into() }));
+        body.emit(Line::guarded("%p_ring_mma", false, Typed::Bra { target: "L_MULTIPLIER".into() }));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_ring_skip", [vreg_op("%r_tid"), imm(64)]));
+        body.emit(Line::guarded("%p_ring_skip", false, Typed::Bra { target: "L_RING_JOIN".into() }));
+        body.emit(Line::scalar(Alu::SubU32, "%r_sg_tid", [vreg_op("%r_tid"), imm(64)]));
         emit_settler(body, ring, staging, (bars.loaded, bars.freed), scope, "L_RING_JOIN");
     }
 
-    body.push("L_LOADER:".into());
+    body.emit(Line::Label("L_LOADER".into()));
     if staging.is_empty() {
         emit_elect_sync(body, "%p_ring_skip");
-        body.push("@!%p_ring_skip bra L_RING_JOIN;".into());
+        body.emit(Line::guarded("%p_ring_skip", true, Typed::Bra { target: "L_RING_JOIN".into() }));
     }
     // The first lap waits for no product, and the second for the products of phase 0.
     start(body, 1);
-    body.push("L_LOAD_LOOP:".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
-    body.push("@%p_kdone bra L_RING_JOIN;".into());
+    body.emit(Line::Label("L_LOAD_LOOP".into()));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(ring.steps)]));
+    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: "L_RING_JOIN".into() }));
     emit_stage(body);
     if ring.refills {
-        body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
-        body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_ring_skip", [vreg_op("%r_kidx"), imm(ring.stages.into())]));
+        body.emit(Line::guarded("%p_ring_skip", false, Typed::Bra { target: "L_STAGE_FREE".into() }));
         let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
         let free_scope = if staging.waits_for_slots() { Scope::Cta } else { scope };
-        emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par", free_scope);
-        body.push("L_STAGE_FREE:".into());
+        emit_spin(body, "L_SPIN_FREE", free_bar, vreg_op("%r_par"), free_scope);
+        body.emit(Line::Label("L_STAGE_FREE".into()));
     }
     if staging.is_empty() {
         load(body, "%r_kidx", "");
@@ -282,43 +277,37 @@ pub(crate) fn emit_split_ring(
         staging.emit_fetch(body, "%r_kidx", ("0", "0"), "%r_sbase", "%r_tid");
     }
     ring.emit_next_step(body);
-    body.push("bra L_LOAD_LOOP;".into());
+    body.emit(Line::instruction(Typed::Bra { target: "L_LOAD_LOOP".into() }));
 
-    body.push("L_MULTIPLIER:".into());
+    body.emit(Line::Label("L_MULTIPLIER".into()));
     start(body, 0);
-    body.push("L_K_LOOP:".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
-    body.push("@%p_kdone bra L_RING_JOIN;".into());
+    body.emit(Line::Label("L_K_LOOP".into()));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(ring.steps)]));
+    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: "L_RING_JOIN".into() }));
     emit_stage(body);
-    emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", "%r_par", scope);
+    emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", vreg_op("%r_par"), scope);
     if let Some(pair) = bars.pair {
-        body.push(format!("@{} bra L_MULTIPLY;", pair.leads));
+        body.emit(Line::guarded(pair.leads, false, Typed::Bra { target: "L_MULTIPLY".into() }));
         emit_cluster_peer_mbar_arrive(body, "%r_tma_bar", 0, "%rd_ring_peer");
-        body.push("bra L_MULTIPLIED;".into());
-        body.push("L_MULTIPLY:".into());
+        body.emit(Line::instruction(Typed::Bra { target: "L_MULTIPLIED".into() }));
+        body.emit(Line::Label("L_MULTIPLY".into()));
     }
     product(body);
-    body.push("add.u32 %r_ring_step, %r_kidx, 1;".into());
-    body.push(format!("setp.eq.u32 %p_ring_last, %r_ring_step, {};", ring.steps));
-    body.push(format!("selp.u32 %r_ring_bar, {}, %r_mma_bar, %p_ring_last;", bars.done));
-    if let Some(pair) = bars.pair {
-        body.push(format!(
-            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_ring_bar], {};",
-            pair.both
-        ));
-        body.push("L_MULTIPLIED:".into());
-    } else {
-        body.push(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_ring_bar];"
-                .into(),
-        );
+    body.emit(Line::scalar(Alu::AddU32, "%r_ring_step", [vreg_op("%r_kidx"), imm(1)]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_ring_last", [vreg_op("%r_ring_step"), vreg_op(ring.steps)]));
+    body.emit(Line::scalar(Alu::SelpU32, "%r_ring_bar", [vreg_op(bars.done), vreg_op("%r_mma_bar"), vreg_op("%p_ring_last")]));
+    crate::codegen::cute::emit_tcgen05_commit(
+        body, if bars.pair.is_some() { 2 } else { 1 }, None, "%r_ring_bar", bars.pair.map(|pair| pair.both),
+    );
+    if bars.pair.is_some() {
+        body.emit(Line::Label("L_MULTIPLIED".into()));
     }
     ring.emit_next_step(body);
-    body.push("bra L_K_LOOP;".into());
+    body.emit(Line::instruction(Typed::Bra { target: "L_K_LOOP".into() }));
 
-    body.push("L_RING_JOIN:".into());
+    body.emit(Line::Label("L_RING_JOIN".into()));
     emit_warp_sync(body, 0xffff_ffff);
-    emit_spin(body, "L_SPIN_DONE", bars.done, "0", scope);
+    emit_spin(body, "L_SPIN_DONE", bars.done, imm(0), scope);
 }
 
 /// Emits what the producer warpgroup of a Hopper kernel that runs one tile does, walking the ring `ws` (the engine's):
@@ -334,26 +323,26 @@ pub(crate) fn emit_producer(
     load: EmitIssue<'_>,
 ) -> Vec<Ring> {
     if staging.is_empty() {
-        body.extend([
-            "setp.lt.u32 %p_wrap, %r_tid, 32;".into(),
-            "@!%p_wrap bra L_PROD_EXIT;".into(),
+        body.emit_all([
+            Line::scalar(Alu::SetpLtU32, "%p_wrap", [vreg_op("%r_tid"), imm(32)]),
+            Line::guarded("%p_wrap", true, Typed::Bra { target: "L_PROD_EXIT".into() }),
         ]);
         emit_elect_sync(body, "%p_wrap");
-        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
+        body.emit(Line::guarded("%p_wrap", true, Typed::Bra { target: "L_PROD_EXIT".into() }));
         WsRing::start(body);
         return vec![ws.produce(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), Arrival::Transactions(bytes), load)];
     }
     let raw = staging.raw_slots();
-    body.push(format!("setp.lt.u32 %p_wrap, %r_tid, {FETCH_LANES};"));
-    body.push("@%p_wrap bra L_PROD;".into());
-    body.push("setp.lt.u32 %p_wrap, %r_tid, 64;".into());
-    body.push("@%p_wrap bra L_PROD_EXIT;".into());
-    body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_wrap", [vreg_op("%r_tid"), imm(FETCH_LANES.into())]));
+    body.emit(Line::guarded("%p_wrap", false, Typed::Bra { target: "L_PROD".into() }));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_wrap", [vreg_op("%r_tid"), imm(64)]));
+    body.emit(Line::guarded("%p_wrap", false, Typed::Bra { target: "L_PROD_EXIT".into() }));
+    body.emit(Line::scalar(Alu::SubU32, "%r_sg_tid", [vreg_op("%r_tid"), imm(64)]));
     WsRing::start(body);
     let settle = ws.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_PROD_EXIT"), raw, |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
         staging.emit_moves(body, sbase, "%r_sg_tid", None);
     });
-    body.push("L_PROD:".into());
+    body.emit(Line::Label("L_PROD".into()));
     WsRing::start(body);
     let fetch = ws.fetch_staged(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), raw, Fetched::<EmitIssue<'_>>::Alone,
         |body: &mut Vec<String>, kidx: &str, sbase: &str| {
@@ -398,23 +387,23 @@ fn emit_ring_walk(
     load: EmitLoad<'_>,
     (step, store): (&Emit<'_>, &Emit<'_>),
 ) {
-    body.push(format!("L_K_LOOP{tag}:"));
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {end};"));
-    body.push(format!("@%p_kdone bra {exit};"));
+    body.emit(Line::Label(format!("L_K_LOOP{tag}")));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(end)]));
+    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: exit.to_string() }));
     ring.emit_stage(body, copies);
     match copies {
-        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", Scope::Cta),
+        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, vreg_op("%r_par"), Scope::Cta),
         Copies::TmaWithScalar { bar, async_scalar, .. } => {
-            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", Scope::Cta);
+            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, vreg_op("%r_par"), Scope::Cta);
             if async_scalar {
-                body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
+                body.emit(Line::instruction(Typed::CpAsyncWait { pending: pending_groups(ring.stages - 1) }));
             }
             emit_bar_sync(body, 0);
         }
         Copies::CpAsync { tensor_cores } => {
-            body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
+            body.emit(Line::instruction(Typed::CpAsyncWait { pending: pending_groups(ring.stages - 1) }));
             if tensor_cores {
-                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("CTA SMEM proxy fence");
+                body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
             }
             emit_bar_sync(body, 0);
         }
@@ -433,7 +422,7 @@ fn emit_ring_walk(
     ring.emit_refill(body, copies, load, tag);
     store(body);
     ring.emit_next_step(body);
-    body.push(format!("bra L_K_LOOP{tag};"));
+    body.emit(Line::instruction(Typed::Bra { target: format!("L_K_LOOP{tag}") }));
 }
 
 /// What emits a part of a kernel's body.
@@ -444,7 +433,7 @@ pub(crate) fn one_tile(
     req: crate::codegen::gemm::plan::GemmPlanRequest,
     plan: GemmLaunchPlan,
 ) -> GemmLaunchPlan {
-    let tmem_columns = if matches!(plan.family, crate::codegen::legalize::NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    let tmem_columns = if plan.family.uses_tmem() {
         let scale_cols = crate::codegen::gemm::plan::block_scale_tmem_cols(req, plan.tile_n, plan.tile_k);
         crate::codegen::gemm::plan::single_turn_tmem_cols(plan.tile_n, scale_cols)
             .unwrap_or(plan.tmem_columns)
@@ -465,8 +454,8 @@ pub(crate) fn insert_tmem_free(
 ) {
     let mut free = Vec::new();
     emit_tmem_sync_barrier(&mut free, cta_group as u8);
-    free.push(format!("@!{w0} bra L_TMEM_FREED;"));
+    free.emit(Line::guarded(w0, true, Typed::Bra { target: "L_TMEM_FREED".into() }));
     emit_tmem_dealloc(&mut free, cta_group as u8, tmem, columns, None);
-    free.push("L_TMEM_FREED:".into());
+    free.emit(Line::Label("L_TMEM_FREED".into()));
     body.splice(at..at, free);
 }

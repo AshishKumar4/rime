@@ -11,7 +11,7 @@
 //! register, and stores its words, consecutive threads consecutive queries. With documents, a CTA whose queries' ids
 //! and keys' ids share no id (by the bounds of the ids that are not 0) stores zeros without reading the selection.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
@@ -380,9 +380,9 @@ fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u
         }
     }
     body.emit_all([
-        Line::scalar(Alu::AndB32, "%r_t", [reg("%r_tid"), imm(31)]),
-        Line::scalar(Alu::SetpEqU32, "%p_lead", [reg("%r_t"), imm(0)]),
-        Line::scalar(Alu::ShrU32, "%r_t", [reg("%r_tid"), imm(5)]),
+        Line::scalar(Alu::AndB32, "%r_t", [vreg_op("%r_tid"), imm(31)]),
+        Line::scalar(Alu::SetpEqU32, "%p_lead", [vreg_op("%r_t"), imm(0)]),
+        Line::scalar(Alu::ShrU32, "%r_t", [vreg_op("%r_tid"), imm(5)]),
     ]);
     let mut chunk_off = off;
     let mut i = 0usize;
@@ -420,10 +420,10 @@ fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u
                 ));
                 if warp == 0 {
                     body.emit_all([
-                        Line::scalar(Alu::MovU32, &lo0, [reg("%r_b0")]),
-                        Line::scalar(Alu::MovU32, &hi0, [reg("%r_b1")]),
-                        Line::scalar(Alu::MovU32, &lo1, [reg("%r_b2")]),
-                        Line::scalar(Alu::MovU32, &hi1, [reg("%r_b3")]),
+                        Line::scalar(Alu::MovU32, &lo0, [vreg_op("%r_b0")]),
+                        Line::scalar(Alu::MovU32, &hi0, [vreg_op("%r_b1")]),
+                        Line::scalar(Alu::MovU32, &lo1, [vreg_op("%r_b2")]),
+                        Line::scalar(Alu::MovU32, &hi1, [vreg_op("%r_b3")]),
                     ]);
                 } else {
                     body.extend([
@@ -445,8 +445,8 @@ fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u
                 ));
                 if warp == 0 {
                     body.emit_all([
-                        Line::scalar(Alu::MovU32, &lo0, [reg("%r_b0")]),
-                        Line::scalar(Alu::MovU32, &hi0, [reg("%r_b1")]),
+                        Line::scalar(Alu::MovU32, &lo0, [vreg_op("%r_b0")]),
+                        Line::scalar(Alu::MovU32, &hi0, [vreg_op("%r_b1")]),
                     ]);
                 } else {
                     body.extend([format!("min.s32 {lo0}, {lo0}, %r_b0;"), format!("max.s32 {hi0}, {hi0}, %r_b1;")]);
@@ -583,8 +583,8 @@ pub fn emit_packed_bits_ptx_with_facts(
         body.emit_all([
             Line::scalar(Alu::MovU32, "%r_rs", [imm(0)]),
             Line::scalar(Alu::MovU32, "%r_re", [imm(0)]),
-            Line::scalar(Alu::MulLoU64, "%rd_t", [reg("%rd_rq"), imm(8)]),
-            Line::scalar(Alu::AddU64, "%rd_ptr", [reg("%rd_own"), reg("%rd_t")]),
+            Line::scalar(Alu::MulLoU64, "%rd_t", [vreg_op("%rd_rq"), imm(8)]),
+            Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_own"), vreg_op("%rd_t")]),
             Line::guarded("%p_held", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_rs".into(), "%r_re".into()], addr: ins::Addr::from("%rd_ptr") }),
         ]);
     }
@@ -592,12 +592,12 @@ pub fn emit_packed_bits_ptx_with_facts(
     if spec.documents {
         body.emit_all([
             Line::scalar(Alu::MovU32, "%r_qid", [imm(0)]),
-            Line::scalar(Alu::MulLoU64, "%rd_t", [reg("%rd_rq"), imm(4)]),
-            Line::scalar(Alu::AddU64, "%rd_ptr", [reg("%rd_qid"), reg("%rd_t")]),
+            Line::scalar(Alu::MulLoU64, "%rd_t", [vreg_op("%rd_rq"), imm(4)]),
+            Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_qid"), vreg_op("%rd_t")]),
             Line::guarded("%p_held", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_qid".into()], addr: ins::Addr::from("%rd_ptr") }),
-            Line::scalar(Alu::SetpNeU32, "%p_live", [reg("%r_qid"), imm(0)]),
-            Line::scalar(Alu::SelpB32, "%r_qlo", [reg("%r_qid"), ins::Operand::Imm(ins::Imm::Hex(0x7FFFFFFF)), reg("%p_live")]),
-            Line::scalar(Alu::SelpB32, "%r_qhi", [reg("%r_qid"), ins::Operand::Imm(ins::Imm::Hex(0x80000000)), reg("%p_live")]),
+            Line::scalar(Alu::SetpNeU32, "%p_live", [vreg_op("%r_qid"), imm(0)]),
+            Line::scalar(Alu::SelpB32, "%r_qlo", [vreg_op("%r_qid"), ins::Operand::Imm(ins::Imm::Hex(0x7FFFFFFF)), vreg_op("%p_live")]),
+            Line::scalar(Alu::SelpB32, "%r_qhi", [vreg_op("%r_qid"), ins::Operand::Imm(ins::Imm::Hex(0x80000000)), vreg_op("%p_live")]),
         ]);
         emit_cta_minmax_bounds(
             &mut body,
@@ -697,22 +697,22 @@ pub fn emit_packed_bits_ptx_with_facts(
         ]);
         if spec.own {
             body.emit_all([
-                Line::scalar(Alu::AddU32, "%r_kg", [reg("%r_key0"), reg("%r_k")]),
-                Line::scalar(Alu::SetpGeS32, "%p_t", [reg("%r_kg"), reg("%r_rs")]),
-                Line::scalar(Alu::SetpLtS32, "%p_run", [reg("%r_kg"), reg("%r_re")]),
-                Line::scalar(Alu::AndPred, "%p_run", [reg("%p_run"), reg("%p_t")]),
+                Line::scalar(Alu::AddU32, "%r_kg", [vreg_op("%r_key0"), vreg_op("%r_k")]),
+                Line::scalar(Alu::SetpGeS32, "%p_t", [vreg_op("%r_kg"), vreg_op("%r_rs")]),
+                Line::scalar(Alu::SetpLtS32, "%p_run", [vreg_op("%r_kg"), vreg_op("%r_re")]),
+                Line::scalar(Alu::AndPred, "%p_run", [vreg_op("%p_run"), vreg_op("%p_t")]),
             ]);
             if spec.documents {
-                body.emit(Line::scalar(Alu::AndPred, "%p_run", [reg("%p_run"), reg("%p_same")]));
+                body.emit(Line::scalar(Alu::AndPred, "%p_run", [vreg_op("%p_run"), vreg_op("%p_same")]));
             }
-            body.emit(Line::scalar(Alu::OrPred, "%p_seen", [reg("%p_seen"), reg("%p_run")]));
+            body.emit(Line::scalar(Alu::OrPred, "%p_seen", [vreg_op("%p_seen"), vreg_op("%p_run")]));
         }
         body.emit_all([
-            Line::scalar(Alu::SelpB32, "%r_t", [imm(1), imm(0), reg("%p_seen")]),
-            Line::scalar(Alu::ShlB32, "%r_t", [reg("%r_t"), reg("%r_bit")]),
-            Line::scalar(Alu::OrB32, "%r_acc", [reg("%r_acc"), reg("%r_t")]),
-            Line::scalar(Alu::AddU32, "%r_bit", [reg("%r_bit"), imm(1)]),
-            Line::scalar(Alu::SetpLtU32, "%p_t", [reg("%r_bit"), imm(32)]),
+            Line::scalar(Alu::SelpB32, "%r_t", [imm(1), imm(0), vreg_op("%p_seen")]),
+            Line::scalar(Alu::ShlB32, "%r_t", [vreg_op("%r_t"), vreg_op("%r_bit")]),
+            Line::scalar(Alu::OrB32, "%r_acc", [vreg_op("%r_acc"), vreg_op("%r_t")]),
+            Line::scalar(Alu::AddU32, "%r_bit", [vreg_op("%r_bit"), imm(1)]),
+            Line::scalar(Alu::SetpLtU32, "%p_t", [vreg_op("%r_bit"), imm(32)]),
             Line::guarded("%p_t", false, Typed::Bra { target: label.to_string() }),
         ]);
         emit_store(&mut body, (nth, "%r_acc"), (queries, words));
@@ -901,30 +901,30 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
     emit_bsearch(&mut body, "add.u32 %r_lo, %r_ilo, 1;", "%r_khi", "%r_ihi", "L_HIGH");
     body.extend((0..THREAD_WORDS).map(|nth| format!("mov.u32 %r_acc{nth}, 0;")));
     body.emit_all([
-        Line::scalar(Alu::MovU32, "%r_i", [reg("%r_ilo")]),
+        Line::scalar(Alu::MovU32, "%r_i", [vreg_op("%r_ilo")]),
         Line::Label("L_SLOT".into()),
-        Line::scalar(Alu::SetpGeU32, "%p_t", [reg("%r_i"), reg("%r_ihi")]),
+        Line::scalar(Alu::SetpGeU32, "%p_t", [vreg_op("%r_i"), vreg_op("%r_ihi")]),
         Line::guarded("%p_t", false, Typed::Bra { target: "L_SLOTS".into() }),
-        Line::scalar(Alu::MulWideU32, "%rd_t", [reg("%r_i"), imm(4)]),
-        Line::scalar(Alu::AddU64, "%rd_ptr", [reg("%rd_srow"), reg("%rd_t")]),
+        Line::scalar(Alu::MulWideU32, "%rd_t", [vreg_op("%r_i"), imm(4)]),
+        Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_srow"), vreg_op("%rd_t")]),
         Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_v".into()], addr: ins::Addr::from("%rd_ptr") }),
-        Line::scalar(Alu::SetpGeS32, "%p_live", [reg("%r_v"), reg("%r_klo")]),
-        Line::scalar(Alu::SetpLtS32, "%p_t", [reg("%r_v"), reg("%r_khi")]),
-        Line::scalar(Alu::AndPred, "%p_live", [reg("%p_live"), reg("%p_t")]),
+        Line::scalar(Alu::SetpGeS32, "%p_live", [vreg_op("%r_v"), vreg_op("%r_klo")]),
+        Line::scalar(Alu::SetpLtS32, "%p_t", [vreg_op("%r_v"), vreg_op("%r_khi")]),
+        Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_t")]),
         Line::scalar(Alu::MovU32, "%r_kid", [imm(0)]),
-        Line::scalar(Alu::SubU32, "%r_ka", [reg("%r_v"), reg("%r_key0")]),
-        Line::scalar(Alu::ShlB32, "%r_ka", [reg("%r_ka"), imm(2)]),
-        Line::scalar(Alu::AddU32, "%r_ka", [reg("%r_ka"), reg("%r_sm")]),
+        Line::scalar(Alu::SubU32, "%r_ka", [vreg_op("%r_v"), vreg_op("%r_key0")]),
+        Line::scalar(Alu::ShlB32, "%r_ka", [vreg_op("%r_ka"), imm(2)]),
+        Line::scalar(Alu::AddU32, "%r_ka", [vreg_op("%r_ka"), vreg_op("%r_sm")]),
         Line::guarded("%p_live", false, Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_kid".into()], addr: ins::Addr::from("%r_ka") }),
-        Line::scalar(Alu::SetpEqS32, "%p_t", [reg("%r_kid"), reg("%r_qid")]),
-        Line::scalar(Alu::AndPred, "%p_live", [reg("%p_live"), reg("%p_t")]),
-        Line::scalar(Alu::SetpNeU32, "%p_t", [reg("%r_kid"), imm(0)]),
-        Line::scalar(Alu::AndPred, "%p_live", [reg("%p_live"), reg("%p_t")]),
-        Line::scalar(Alu::SubU32, "%r_rel", [reg("%r_v"), reg("%r_klo")]),
-        Line::scalar(Alu::AndB32, "%r_bit", [reg("%r_rel"), imm(31)]),
+        Line::scalar(Alu::SetpEqS32, "%p_t", [vreg_op("%r_kid"), vreg_op("%r_qid")]),
+        Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_t")]),
+        Line::scalar(Alu::SetpNeU32, "%p_t", [vreg_op("%r_kid"), imm(0)]),
+        Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_t")]),
+        Line::scalar(Alu::SubU32, "%r_rel", [vreg_op("%r_v"), vreg_op("%r_klo")]),
+        Line::scalar(Alu::AndB32, "%r_bit", [vreg_op("%r_rel"), imm(31)]),
         Line::scalar(Alu::MovU32, "%r_one", [imm(1)]),
-        Line::scalar(Alu::ShlB32, "%r_one", [reg("%r_one"), reg("%r_bit")]),
-        Line::scalar(Alu::ShrU32, "%r_rel", [reg("%r_rel"), imm(5)]),
+        Line::scalar(Alu::ShlB32, "%r_one", [vreg_op("%r_one"), vreg_op("%r_bit")]),
+        Line::scalar(Alu::ShrU32, "%r_rel", [vreg_op("%r_rel"), imm(5)]),
     ]);
     for nth in 0..THREAD_WORDS {
         body.extend([
@@ -935,7 +935,7 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
         ]);
     }
     body.emit_all([
-        Line::scalar(Alu::AddU32, "%r_i", [reg("%r_i"), imm(1)]),
+        Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(1)]),
         Line::instruction(Typed::Bra { target: "L_SLOT".into() }),
         Line::Label("L_SLOTS".into()),
     ]);

@@ -11,6 +11,7 @@
 //!
 //! Zero `unsafe`, zero `HashMap`, zero closures, zero nested-loop `break`, `#![forbid(unsafe_code)]`.
 
+use crate::codegen::inst::{EmitPtx, PtxStmt as Line, ScalarOp as Alu, register as vreg_op, immediate as imm};
 use rime_facts::TargetSm;
 
 /// Canonical TMA descriptor types, enums, wire errors, and legality errors (owned once by `rime-cute`).
@@ -1098,10 +1099,10 @@ pub(crate) fn emit_row_bank_swizzle(
 ) {
     let (shift, mask) = row_bank_bits(row_bytes);
     if mask != 0 {
-        body.extend([
-            format!("shl.b32 {tmp}, {row_reg}, {shift};"),
-            format!("and.b32 {tmp}, {tmp}, {mask};"),
-            format!("xor.b32 {offset}, {offset}, {tmp};"),
+        body.emit_all([
+            Line::scalar(Alu::ShlB32, tmp, [vreg_op(row_reg), imm(shift.into())]),
+            Line::scalar(Alu::AndB32, tmp, [vreg_op(tmp), imm(mask.into())]),
+            Line::scalar(Alu::XorB32, offset, [vreg_op(offset), vreg_op(tmp)]),
         ]);
     }
 }
@@ -1141,10 +1142,10 @@ pub(crate) fn emit_swizzle(
     }
     let shift = swizzle.shift();
     let mask = ((1u32 << bits) - 1) << swizzle.base();
-    body.extend([
-        format!("shr.u32 {tmp}, {offset}, {shift};"),
-        format!("and.b32 {tmp}, {tmp}, {mask};"),
-        format!("xor.b32 {offset}, {offset}, {tmp};"),
+    body.emit_all([
+        Line::scalar(Alu::ShrU32, tmp, [vreg_op(offset), imm(shift.into())]),
+        Line::scalar(Alu::AndB32, tmp, [vreg_op(tmp), imm(mask.into())]),
+        Line::scalar(Alu::XorB32, offset, [vreg_op(offset), vreg_op(tmp)]),
     ]);
 }
 
@@ -1180,9 +1181,9 @@ pub(crate) fn emit_smem_ld_addr(
     } else {
         (0, byte_col)
     };
-    body.push(format!("mad.lo.u32 {dst_reg}, {row_reg}, {stride}, {col_off_reg};"));
+    body.emit(Line::scalar(Alu::MadLoU32, dst_reg, [vreg_op(row_reg), imm(stride.into()), vreg_op(col_off_reg)]));
     if in_atom_col > 0 {
-        body.push(format!("add.u32 {dst_reg}, {dst_reg}, {in_atom_col};"));
+        body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), imm(in_atom_col.into())]));
     }
     if uses_tma {
         emit_tma_swizzle(body, dst_reg, tmp_swz_reg, swizzle);
@@ -1190,9 +1191,9 @@ pub(crate) fn emit_smem_ld_addr(
         emit_swizzle(body, dst_reg, tmp_swz_reg, row_bank_swizzle(row_bytes));
     }
     if atom_blk > 0 {
-        body.push(format!("add.u32 {dst_reg}, {dst_reg}, {atom_blk};"));
+        body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), imm(atom_blk.into())]));
     }
-    body.push(format!("add.u32 {dst_reg}, {dst_reg}, {base_reg};"));
+    body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op(base_reg)]));
 }
 
 /// Physical TMA inner coordinate extent (in TMA tensor-map elements) for `logical_elems` of
@@ -1239,28 +1240,20 @@ pub enum TmaCopy<'a> {
 pub fn emit_tma_expect_tx_expr(
     body: &mut Vec<String>,
     bar_reg: &str,
-    tx_expr: &str,
+    tx: crate::codegen::inst::Operand,
     paired: bool,
 ) {
+    use crate::codegen::inst::{EmitPtx, Guard, PtxInst, PtxStmt, Scope, register, immediate};
+    body.emit(PtxStmt::Op {
+        guard: paired.then(|| Guard { pred: "%p_leader".into(), negated: false }),
+        inst: PtxInst::MbarArrive {
+            scope: Scope::Cta, relaxed: false, addr: bar_reg.into(), expect_tx: Some(tx),
+        },
+    });
     if paired {
-        crate::codegen::cute::sync::emit_mbar_arrive(
-            body,
-            bar_reg,
-            crate::codegen::cute::sync::Scope::Cta,
-            Some(tx_expr),
-            Some("%p_leader"),
-        )
-        .expect("CTA expect_tx arrive");
-        body.push(format!("@!%p_leader mapa.shared::cluster.u32 {bar_reg}, {bar_reg}, 0;"));
-    } else {
-        crate::codegen::cute::sync::emit_mbar_arrive(
-            body,
-            bar_reg,
-            crate::codegen::cute::sync::Scope::Cta,
-            Some(tx_expr),
-            None,
-        )
-        .expect("CTA expect_tx arrive");
+        body.emit(PtxStmt::guarded("%p_leader", true, PtxInst::MapaCluster {
+            dst: bar_reg.into(), addr: register(bar_reg), cta: immediate(0), bits64: false,
+        }));
     }
 }
 
@@ -1273,7 +1266,7 @@ pub fn emit_tma_expect_tx(
     paired: bool,
 ) {
     let total = if paired { tx_bytes * 2 } else { tx_bytes };
-    emit_tma_expect_tx_expr(body, bar_reg, &total.to_string(), paired);
+    emit_tma_expect_tx_expr(body, bar_reg, crate::codegen::inst::immediate(total.into()), paired);
 }
 
 /// Wraps a single-lane TMA issue batch (`mbarrier.arrive.expect_tx` + its copies, or bulk reductions + commit/wait)
@@ -1339,71 +1332,62 @@ fn emit_tma_tile_atoms_inner(
     let row_reg = match at {
         TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } | TileRows::Pages { row, .. } => row,
     };
-    let emit_outer = |body: &mut Vec<String>, dst_base: &str, base_off: u32, col_expr: &str| {
+    use crate::codegen::inst::{Operand, PtxInst};
+    let emit_outer = |body: &mut Vec<String>, dst_base: &str, base_off: u32, col: Operand| {
         for os in 0..outer_subtiles {
-            let smem_off = base_off + os * outer_tile_bytes;
-            let dst = if smem_off == 0 {
-                format!("[{dst_base}]")
+            let dst = (dst_base, base_off + os * outer_tile_bytes).into();
+            let row = if os == 0 {
+                vreg_op(row_reg)
             } else {
-                format!("[{dst_base} + {smem_off}]")
+                body.emit(Line::scalar(Alu::AddU32, "%r_tma_row", [vreg_op(row_reg), imm((os * outer_box).into())]));
+                vreg_op("%r_tma_row")
             };
-            let row_expr = if os == 0 {
-                row_reg.to_string()
-            } else {
-                body.push(format!("add.u32 %r_tma_row, {row_reg}, {};", os * outer_box));
-                "%r_tma_row".to_string()
+            let coords = match at {
+                TileRows::Heads { bh, .. } => vec![col.clone(), row, vreg_op(bh)],
+                TileRows::Tokens { head, batch, .. } => vec![col.clone(), vreg_op(head), row, vreg_op(batch)],
+                TileRows::Pages { page, head, .. } => vec![col.clone(), row, vreg_op(page), vreg_op(head)],
             };
-            let (rank, coords) = match at {
-                TileRows::Heads { bh, .. } => (3, format!("{col_expr}, {row_expr}, {bh}")),
-                TileRows::Tokens { head, batch, .. } => (4, format!("{col_expr}, {head}, {row_expr}, {batch}")),
-                TileRows::Pages { page, head, .. } => (4, format!("{col_expr}, {row_expr}, {page}, {head}")),
-            };
-            body.push(match copy {
-                TmaCopy::Load(bar) => format!(
-                    "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar}];"
-                ),
-                TmaCopy::PairedLoad(bar) => format!(
-                    "cp.async.bulk.tensor.{rank}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar}];"
-                ),
-                TmaCopy::ReduceAdd => format!(
-                    "cp.reduce.async.bulk.tensor.{rank}d.global.shared::cta.add.tile.bulk_group [{tmap_reg}, {{{coords}}}], {dst};"
-                ),
-            });
+            let map = tmap_reg.into();
+            body.emit(Line::instruction(match copy {
+                TmaCopy::Load(bar) | TmaCopy::PairedLoad(bar) => PtxInst::TmaLoad {
+                    dst, map, coords, bar: bar.into(), peers: None, gather4: false,
+                    cta_group_2: matches!(copy, TmaCopy::PairedLoad(_)),
+                },
+                TmaCopy::ReduceAdd => PtxInst::TmaReduceAdd { map, coords, src: dst },
+            }));
         }
     };
     if roll_many && num_atoms > tma_atom_registers(num_atoms) {
         let tag = body.len();
-        body.push(format!("mov.u32 %r_tma_a_dst, {dst_reg};"));
-        match col_offset {
-            None => body.push("mov.u32 %r_tma_a_col, 0;".into()),
-            Some((base, _)) => body.push(format!("mov.u32 %r_tma_a_col, {base};")),
-        }
-        body.extend([
-            format!("mov.u32 %r_tma_a_cnt, {num_atoms};"),
-            format!("L_TMA_ATOM_{tag}:"),
-            ".pragma \"nounroll\";".into(),
+        let label = format!("L_TMA_ATOM_{tag}");
+        body.emit_all([
+            Line::scalar(Alu::MovU32, "%r_tma_a_dst", [vreg_op(dst_reg)]),
+            Line::scalar(Alu::MovU32, "%r_tma_a_col", [col_offset.map_or(imm(0), |(base, _)| vreg_op(base))]),
+            Line::scalar(Alu::MovU32, "%r_tma_a_cnt", [imm(num_atoms.into())]),
+            Line::Label(label.clone()),
+            Line::instruction(PtxInst::NoUnroll),
         ]);
-        emit_outer(body, "%r_tma_a_dst", 0, "%r_tma_a_col");
-        body.extend([
-            format!("add.u32 %r_tma_a_dst, %r_tma_a_dst, {atom_tile_bytes};"),
-            format!("add.u32 %r_tma_a_col, %r_tma_a_col, {atom_elems};"),
-            "sub.u32 %r_tma_a_cnt, %r_tma_a_cnt, 1;".into(),
-            "setp.ne.u32 %p_tma_a, %r_tma_a_cnt, 0;".into(),
-            format!("@%p_tma_a bra L_TMA_ATOM_{tag};"),
+        emit_outer(body, "%r_tma_a_dst", 0, vreg_op("%r_tma_a_col"));
+        body.emit_all([
+            Line::scalar(Alu::AddU32, "%r_tma_a_dst", [vreg_op("%r_tma_a_dst"), imm(atom_tile_bytes.into())]),
+            Line::scalar(Alu::AddU32, "%r_tma_a_col", [vreg_op("%r_tma_a_col"), imm(atom_elems.into())]),
+            Line::scalar(Alu::SubU32, "%r_tma_a_cnt", [vreg_op("%r_tma_a_cnt"), imm(1)]),
+            Line::scalar(Alu::SetpNeU32, "%p_tma_a", [vreg_op("%r_tma_a_cnt"), imm(0)]),
+            Line::guarded("%p_tma_a", false, PtxInst::Bra { target: label }),
         ]);
         return;
     }
     for atom in 0..num_atoms {
         let col_off = atom * atom_elems;
-        let col_expr = match col_offset {
-            None => format!("{col_off}"),
-            Some((base, _)) if col_off == 0 => base.to_string(),
+        let col = match col_offset {
+            None => imm(col_off.into()),
+            Some((base, _)) if col_off == 0 => vreg_op(base),
             Some((base, tmp_col_reg)) => {
-                body.push(format!("add.u32 {tmp_col_reg}, {base}, {col_off};"));
-                tmp_col_reg.to_string()
+                body.emit(Line::scalar(Alu::AddU32, tmp_col_reg, [vreg_op(base), imm(col_off.into())]));
+                vreg_op(tmp_col_reg)
             }
         };
-        emit_outer(body, dst_reg, atom * atom_tile_bytes, &col_expr);
+        emit_outer(body, dst_reg, atom * atom_tile_bytes, col);
     }
 }
 

@@ -3,7 +3,7 @@
 //! key head (grouped queries read in place), a token row's address in 64 bits, and a row's chunks: its tokens in
 //! turn, or a packed row's table of them, each marking the documents that start at its rows.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::abi::{DimConstraint, FormalBufferSpec, GridDimRule, dtype_bit};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -153,16 +153,16 @@ pub(super) fn emit_slot_turn(
     neighbour: impl FnOnce(&mut Vec<String>, &[&str]),
 ) {
     let peers = &["%f_peer0", "%f_peer1", "%f_peer2", "%f_peer3"][..values.len()];
-    body.emit(Line::scalar(Alu::ShrU32, "%r_pair", [reg("%r_lr"), imm(1)]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_pair", [vreg_op("%r_lr"), imm(1)]));
     body.push(format!("setp.lt.u32 %p_turn, %r_pair, {pairs};"));
-    body.emit(Line::scalar(Alu::AndPred, "%p_turn", [reg("%p_turn"), reg("%p_in")]));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_tmp", [reg("%r_pair"), imm(8)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [reg("%rd_frame"), reg("%rd_tmp")]));
+    body.emit(Line::scalar(Alu::AndPred, "%p_turn", [vreg_op("%p_turn"), vreg_op("%p_in")]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_tmp", [vreg_op("%r_pair"), imm(8)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [vreg_op("%rd_frame"), vreg_op("%rd_tmp")]));
     body.emit(Line::guarded("%p_turn", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_cos".into(), "%f_sin".into()], addr: ins::Addr::from("%rd_tmp") }));
-    body.emit(Line::scalar(Alu::AndB32, "%r_pair", [reg("%r_lr"), imm(1)]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_pair", [vreg_op("%r_lr"), imm(1)]));
     body.push(format!("setp.eq.u32 %p_flip, %r_pair, {};", u32::from(transpose)));
-    body.emit(Line::scalar(Alu::AndPred, "%p_flip", [reg("%p_flip"), reg("%p_turn")]));
-    body.emit(Line::guarded("%p_flip", false, Typed::Scalar { op: Alu::NegF32, dst: "%f_sin".into(), srcs: vec![reg("%f_sin")] }));
+    body.emit(Line::scalar(Alu::AndPred, "%p_flip", [vreg_op("%p_flip"), vreg_op("%p_turn")]));
+    body.emit(Line::guarded("%p_flip", false, Typed::Scalar { op: Alu::NegF32, dst: "%f_sin".into(), srcs: vec![vreg_op("%f_sin")] }));
     neighbour(body, peers);
     for (value, peer) in values.iter().zip(peers) {
         body.push(format!("@%p_turn mul.f32 {value}, %f_cos, {value};"));
@@ -191,28 +191,28 @@ pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) 
 pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(fork_words(spec.slots)) * 4;
     let ChunkSlots { given, held, entries, independent, .. } = spec.slots;
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ft", [reg("%r_b")]));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ft", [vreg_op("%r_b")]));
     body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
     body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ft", [reg("%rd_ft"), reg("%rd_tmp")]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ft", [reg("%rd_ft"), reg("%rd_forks")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ft", [vreg_op("%rd_ft"), vreg_op("%rd_tmp")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ft", [vreg_op("%rd_ft"), vreg_op("%rd_forks")]));
     if spec.slots.turns > 0 {
         emit_block_address(body, "%rd_frame", ("%r_NC", chunk), (spec.req.num_heads, spec.slots.turns, 2), "%rd_turns");
     }
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fload".into()], addr: ins::Addr::from("%rd_ft") }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fstore".into()], addr: ins::Addr { base: reg("%rd_ft"), offset: 4 } }));
-    body.emit(Line::scalar(Alu::MaxS32, "%r_fload", [reg("%r_fload"), ins::Operand::Imm(ins::Imm::Neg(-1))]));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fstore".into()], addr: ins::Addr { base: vreg_op("%rd_ft"), offset: 4 } }));
+    body.emit(Line::scalar(Alu::MaxS32, "%r_fload", [vreg_op("%r_fload"), ins::Operand::Imm(ins::Imm::Neg(-1))]));
     let readable = u64::from(given) + if independent { 0 } else { u64::from(held) };
     body.push(format!("min.s32 %r_fload, %r_fload, {readable};"));
-    body.emit(Line::scalar(Alu::MaxS32, "%r_fstore", [reg("%r_fstore"), imm(0)]));
+    body.emit(Line::scalar(Alu::MaxS32, "%r_fstore", [vreg_op("%r_fstore"), imm(0)]));
     body.push(format!("min.s32 %r_fstore, %r_fstore, {held};"));
-    body.emit(Line::scalar(Alu::SetpGeS32, "%p_enter", [reg("%r_fload"), imm(0)]));
+    body.emit(Line::scalar(Alu::SetpGeS32, "%p_enter", [vreg_op("%r_fload"), imm(0)]));
     if entries > 0 {
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fentry".into()], addr: ins::Addr { base: reg("%rd_ft"), offset: 8 } }));
-        body.emit(Line::scalar(Alu::MinS32, "%r_fentry", [reg("%r_fentry"), imm((entries - 1) as u64)]));
-        body.emit(Line::scalar(Alu::SetpGeS32, "%p_entry", [reg("%r_fentry"), imm(0)]));
-        body.emit(Line::scalar(Alu::AndPred, "%p_entry", [reg("%p_entry"), reg("%p_enter")]));
-        body.emit(Line::scalar(Alu::MaxS32, "%r_fentry", [reg("%r_fentry"), imm(0)]));
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_fentry".into()], addr: ins::Addr { base: vreg_op("%rd_ft"), offset: 8 } }));
+        body.emit(Line::scalar(Alu::MinS32, "%r_fentry", [vreg_op("%r_fentry"), imm((entries - 1) as u64)]));
+        body.emit(Line::scalar(Alu::SetpGeS32, "%p_entry", [vreg_op("%r_fentry"), imm(0)]));
+        body.emit(Line::scalar(Alu::AndPred, "%p_entry", [vreg_op("%p_entry"), vreg_op("%p_enter")]));
+        body.emit(Line::scalar(Alu::MaxS32, "%r_fentry", [vreg_op("%r_fentry"), imm(0)]));
     }
 }
 
@@ -227,14 +227,14 @@ pub(super) fn emit_entry_block(
 ) {
     let rows = spec.slots.entries.to_string();
     emit_block_address(body, "%rd_entry", (&rows, "%r_fentry"), state, voff_bytes);
-    body.emit(Line::scalar(Alu::AddU64, "%rd_entry", [reg("%rd_entry"), reg("%rd_entries")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_entry", [vreg_op("%rd_entry"), vreg_op("%rd_entries")]));
 }
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the entry block at `%rd_entry` (`emit_entry_block`), its rows `value_dim`
 /// floats apart, and `%p_entered` where the chunk adds an entry and the element's row is one of the keys'.
 pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (u32, u32)) {
     body.push(format!("setp.lt.u32 %p_entered, %r_lr, {key_dim};"));
-    body.emit(Line::scalar(Alu::AndPred, "%p_entered", [reg("%p_entered"), reg("%p_entry")]));
+    body.emit(Line::scalar(Alu::AndPred, "%p_entered", [vreg_op("%p_entered"), vreg_op("%p_entry")]));
     emit_block_element(body, "%rd_entry", value_dim, 4);
 }
 
@@ -252,7 +252,7 @@ fn emit_block_address(
     body.push(format!("cvt.u64.u32 %rd_tmp, {slot};"));
     body.push(format!("add.u64 {dst}, {dst}, %rd_tmp;"));
     body.push(format!("mul.lo.u64 {dst}, {dst}, {heads};"));
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [reg("%r_h")]));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op("%r_h")]));
     body.push(format!("add.u64 {dst}, {dst}, %rd_tmp;"));
     body.push(format!("mul.lo.u64 {dst}, {dst}, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
     body.push(format!("add.u64 {dst}, {dst}, {voff_bytes};"));
@@ -304,7 +304,7 @@ pub(super) fn emit_wide_index_bytes(body: &mut Vec<String>, dst: &str, idx_reg: 
     if let Ok(s32) = u32::try_from(stride_bytes) {
         body.push(format!("mul.wide.u32 {dst}, {idx_reg}, {s32};"));
     } else {
-        body.emit(Line::scalar(Alu::CvtU64U32, dst, [reg(idx_reg)]));
+        body.emit(Line::scalar(Alu::CvtU64U32, dst, [vreg_op(idx_reg)]));
         body.push(format!("mul.lo.u64 {dst}, {dst}, {stride_bytes};"));
     }
 }
@@ -319,14 +319,14 @@ pub(super) fn emit_each_element(
     tag: &str,
     each: impl FnOnce(&mut Vec<String>),
 ) {
-    body.emit(Line::scalar(Alu::MovU32, "%r_i", [reg("%r_tid")]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_i", [vreg_op("%r_tid")]));
     body.emit(Line::Label(format!("L_EL_{tag}")));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [reg("%r_i"), imm((rows * cols) as u64)]));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm((rows * cols) as u64)]));
     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_ELE_{tag}") }));
     body.push(format!("div.u32 %r_lr, %r_i, {cols};"));
     body.push(format!("rem.u32 %r_lc, %r_i, {cols};"));
     each(body);
-    body.emit(Line::scalar(Alu::AddU32, "%r_i", [reg("%r_i"), imm(threads as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(threads as u64)]));
     body.emit(Line::instruction(Typed::Bra { target: format!("L_EL_{tag}") }));
     body.emit(Line::Label(format!("L_ELE_{tag}")));
 }
@@ -342,7 +342,7 @@ pub(super) fn emit_each_quad(
     each: impl FnOnce(&mut Vec<String>),
 ) {
     emit_each_element(body, rows, cols / 4, threads, tag, |body| {
-        body.emit(Line::scalar(Alu::ShlB32, "%r_lc", [reg("%r_lc"), imm(2)]));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_lc", [vreg_op("%r_lc"), imm(2)]));
         each(body);
     });
 }
@@ -372,7 +372,7 @@ pub(super) fn emit_slot_block(
     body.push(format!("selp.u32 %r_frows, {count}, {stored}, %p_given;"));
     emit_block_address(body, "%rd_slot", ("%r_frows", "%r_fslot"), state, voff_bytes);
     body.push(format!("selp.b64 %rd_tmp, {given}, {held}, %p_given;"));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_slot", [reg("%rd_slot"), reg("%rd_tmp")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_slot", [vreg_op("%rd_slot"), vreg_op("%rd_tmp")]));
 }
 
 /// A correction's reads of its own where `spec` reads them (`ChunkRecurrenceBwdSpec::reads`), `[B, T, Hk, Dk]` in
@@ -414,17 +414,17 @@ pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdS
     match spec.requested_chunks {
         0 => {
             // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
-            body.emit(Line::scalar(Alu::SubU32, "%r_NC", [reg("%r_T"), imm(1)]));
+            body.emit(Line::scalar(Alu::SubU32, "%r_NC", [vreg_op("%r_T"), imm(1)]));
             body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
-            body.emit(Line::scalar(Alu::AddU32, "%r_NC", [reg("%r_NC"), imm(1)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_NC", [vreg_op("%r_NC"), imm(1)]));
         }
         chunks => {
             body.push(format!("mov.u32 %r_NC, {chunks};"));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_chunks".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_chunks".into()), offset: 0 } }));
-            body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_chunks", [reg("%rd_chunks")]));
+            body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_chunks", [vreg_op("%rd_chunks")]));
             if spec.slots.forked() {
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_forks".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_forks".into()), offset: 0 } }));
-                body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_forks", [reg("%rd_forks")]));
+                body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_forks", [vreg_op("%rd_forks")]));
                 if spec.slots.turns > 0 {
                     super::chunk_bwd::emit_load_global_ptr(body, "%rd_turns", "p_turns");
                 }
@@ -436,11 +436,11 @@ pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdS
 /// `%rd_ct`, the address of chunk `chunk`'s entry of row `%r_b` in the table at `%rd_chunks`, in 64 bits.
 fn emit_table_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(TABLE_WORDS) * 4;
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ct", [reg("%r_b")]));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ct", [vreg_op("%r_b")]));
     body.push(format!("mul.lo.u64 %rd_ct, %rd_ct, {};", u64::from(spec.requested_chunks) * entry));
     body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ct", [reg("%rd_ct"), reg("%rd_tmp")]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ct", [reg("%rd_ct"), reg("%rd_chunks")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ct", [vreg_op("%rd_ct"), vreg_op("%rd_tmp")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ct", [vreg_op("%rd_ct"), vreg_op("%rd_chunks")]));
 }
 
 /// Chunk `chunk`'s span of row `%r_b`: its tokens in `valid` (a tail's fewer than `c`, none past a table's last
@@ -460,23 +460,23 @@ pub(super) fn emit_chunk_span(
         body.push(format!("mul.lo.u32 {valid}, {chunk}, {c};"));
         body.push(format!("sub.u32 {valid}, %r_T, {valid};"));
         body.push(format!("min.u32 {valid}, {valid}, {c};"));
-        body.emit(Line::scalar(Alu::MulWideU32, row, [reg("%r_b"), reg("%r_T")]));
+        body.emit(Line::scalar(Alu::MulWideU32, row, [vreg_op("%r_b"), vreg_op("%r_T")]));
         body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {c};"));
     } else {
         emit_table_entry(body, spec, chunk);
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec!["%r_cfirst".into()], addr: ins::Addr::from("%rd_ct") }));
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec![valid.into()], addr: ins::Addr { base: reg("%rd_ct"), offset: 4 } }));
-        body.emit(Line::scalar(Alu::MaxS32, "%r_cfirst", [reg("%r_cfirst"), imm(0)]));
-        body.emit(Line::scalar(Alu::MinU32, "%r_cfirst", [reg("%r_cfirst"), reg("%r_T")]));
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::S32, dst: vec![valid.into()], addr: ins::Addr { base: vreg_op("%rd_ct"), offset: 4 } }));
+        body.emit(Line::scalar(Alu::MaxS32, "%r_cfirst", [vreg_op("%r_cfirst"), imm(0)]));
+        body.emit(Line::scalar(Alu::MinU32, "%r_cfirst", [vreg_op("%r_cfirst"), vreg_op("%r_T")]));
         body.push(format!("max.s32 {valid}, {valid}, 0;"));
-        body.emit(Line::scalar(Alu::SubU32, "%r_croom", [reg("%r_T"), reg("%r_cfirst")]));
+        body.emit(Line::scalar(Alu::SubU32, "%r_croom", [vreg_op("%r_T"), vreg_op("%r_cfirst")]));
         body.push(format!("min.u32 %r_croom, %r_croom, {c};"));
         body.push(format!("min.u32 {valid}, {valid}, %r_croom;"));
         // `first` times whether the span holds a token: none's at the row's first.
         body.push(format!("min.u32 %r_croom, {valid}, 1;"));
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_cfirst", [reg("%r_cfirst"), reg("%r_croom")]));
-        body.emit(Line::scalar(Alu::MulWideU32, row, [reg("%r_b"), reg("%r_T")]));
-        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [reg("%r_cfirst")]));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_cfirst", [vreg_op("%r_cfirst"), vreg_op("%r_croom")]));
+        body.emit(Line::scalar(Alu::MulWideU32, row, [vreg_op("%r_b"), vreg_op("%r_T")]));
+        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op("%r_cfirst")]));
     }
     body.push(format!("add.u64 {row}, {row}, %rd_tmp;"));
 }
@@ -489,10 +489,10 @@ pub(super) fn emit_chunk_starts(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
         return;
     }
     emit_table_entry(body, spec, chunk);
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U64, dst: vec!["%rd_cstarts".into()], addr: ins::Addr { base: reg("%rd_ct"), offset: 8 } }));
-    body.emit(Line::scalar(Alu::AndB64, "%rd_tmp", [reg("%rd_cstarts"), imm(1)]));
-    body.emit(Line::scalar(Alu::SetpNeU64, "%p_reset", [reg("%rd_tmp"), imm(0)]));
-    body.emit(Line::scalar(Alu::AndB64, "%rd_cstarts", [reg("%rd_cstarts"), ins::Operand::Imm(ins::Imm::Hex(0xfffffffffffffffe))]));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U64, dst: vec!["%rd_cstarts".into()], addr: ins::Addr { base: vreg_op("%rd_ct"), offset: 8 } }));
+    body.emit(Line::scalar(Alu::AndB64, "%rd_tmp", [vreg_op("%rd_cstarts"), imm(1)]));
+    body.emit(Line::scalar(Alu::SetpNeU64, "%p_reset", [vreg_op("%rd_tmp"), imm(0)]));
+    body.emit(Line::scalar(Alu::AndB64, "%rd_cstarts", [vreg_op("%rd_cstarts"), ins::Operand::Imm(ins::Imm::Hex(0xfffffffffffffffe))]));
 }
 
 /// Whether `spec`'s chunks may hold documents starting past their first rows (`emit_chunk_starts`): a packed row's
@@ -504,13 +504,13 @@ pub(super) const fn documents_within(spec: ChunkRecurrenceBwdSpec) -> bool {
 /// Zeroes per-step decay entries at mid-chunk document-start rows (`r > 0`, where bit `r` of
 /// `%rd_cstarts` is set; bit 0 is always masked off so forked slot loads at row 0 keep `a_0`).
 pub(super) fn emit_zero_mid_chunk_resets(body: &mut Vec<String>, g_addr: &str) {
-    body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [reg("%r_tid"), imm(64)]));
-    body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [reg("%rd_cstarts"), reg("%r_tid")]));
-    body.emit(Line::scalar(Alu::AndB64, "%rd_sd0", [reg("%rd_sd0"), imm(1)]));
-    body.emit(Line::scalar(Alu::SetpNeU64, "%p_doc", [reg("%rd_sd0"), imm(0)]));
-    body.emit(Line::scalar(Alu::AndPred, "%p_in", [reg("%p_in"), reg("%p_doc")]));
-    body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [reg("%r_tid"), imm(2)]));
-    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [reg(g_addr), reg("%r_soff")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_tid"), imm(64)]));
+    body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [vreg_op("%rd_cstarts"), vreg_op("%r_tid")]));
+    body.emit(Line::scalar(Alu::AndB64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
+    body.emit(Line::scalar(Alu::SetpNeU64, "%p_doc", [vreg_op("%rd_sd0"), imm(0)]));
+    body.emit(Line::scalar(Alu::AndPred, "%p_in", [vreg_op("%p_in"), vreg_op("%p_doc")]));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_tid"), imm(2)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(g_addr), vreg_op("%r_soff")]));
     body.emit(Line::guarded("%p_in", false, Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))], addr: ins::Addr::from("%r_saddr") }));
 }
 
@@ -519,28 +519,28 @@ pub(super) fn emit_zero_mid_chunk_resets(body: &mut Vec<String>, g_addr: &str) {
 fn emit_starts_through(body: &mut Vec<String>, row: &str) {
     body.emit(Line::scalar(Alu::MovB64, "%rd_sd0", [imm(2)]));
     body.push(format!("shl.b64 %rd_sd0, %rd_sd0, {row};"));
-    body.emit(Line::scalar(Alu::SubU64, "%rd_sd0", [reg("%rd_sd0"), imm(1)]));
-    body.emit(Line::scalar(Alu::AndB64, "%rd_sd0", [reg("%rd_sd0"), reg("%rd_cstarts")]));
+    body.emit(Line::scalar(Alu::SubU64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
+    body.emit(Line::scalar(Alu::AndB64, "%rd_sd0", [vreg_op("%rd_sd0"), vreg_op("%rd_cstarts")]));
 }
 
 /// `pred`, whether row `row` lies in the chunk's first document, the one its entering state is: none starts at a
 /// row of `(0, row]`.
 pub(super) fn emit_first_document(body: &mut Vec<String>, pred: &str, row: &str) {
     emit_starts_through(body, row);
-    body.emit(Line::scalar(Alu::SetpEqU64, pred, [reg("%rd_sd0"), imm(0)]));
+    body.emit(Line::scalar(Alu::SetpEqU64, pred, [vreg_op("%rd_sd0"), imm(0)]));
 }
 
 /// `pred`, whether row `row` lies in the chunk's last document, the one its leaving state is: none starts past it.
 pub(super) fn emit_last_document(body: &mut Vec<String>, pred: &str, row: &str) {
     body.push(format!("shr.u64 %rd_sd0, %rd_cstarts, {row};"));
-    body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [reg("%rd_sd0"), imm(1)]));
-    body.emit(Line::scalar(Alu::SetpEqU64, pred, [reg("%rd_sd0"), imm(0)]));
+    body.emit(Line::scalar(Alu::ShrU64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
+    body.emit(Line::scalar(Alu::SetpEqU64, pred, [vreg_op("%rd_sd0"), imm(0)]));
 }
 
 /// `pred`, whether the chunk is one document throughout, its entering state reaching its leaving one: none starts
 /// past its first row.
 pub(super) fn emit_one_document_throughout(body: &mut Vec<String>, pred: &str) {
-    body.emit(Line::scalar(Alu::SetpEqU64, pred, [reg("%rd_cstarts"), imm(0)]));
+    body.emit(Line::scalar(Alu::SetpEqU64, pred, [vreg_op("%rd_cstarts"), imm(0)]));
 }
 
 /// `dst`, the first row of row `row`'s document within the chunk: the last start at a row of `(0, row]`, else zero
@@ -548,8 +548,8 @@ pub(super) fn emit_one_document_throughout(body: &mut Vec<String>, pred: &str) {
 /// xor clz` of a count at most 63. A row `j <= row` lies in its document where `j >= dst`.
 pub(super) fn emit_document_first_row(body: &mut Vec<String>, dst: &str, row: &str) {
     emit_starts_through(body, row);
-    body.emit(Line::scalar(Alu::OrB64, "%rd_sd0", [reg("%rd_sd0"), imm(1)]));
-    body.emit(Line::scalar(Alu::ClzB64, dst, [reg("%rd_sd0")]));
+    body.emit(Line::scalar(Alu::OrB64, "%rd_sd0", [vreg_op("%rd_sd0"), imm(1)]));
+    body.emit(Line::scalar(Alu::ClzB64, dst, [vreg_op("%rd_sd0")]));
     body.push(format!("xor.b32 {dst}, {dst}, 63;"));
 }
 
@@ -557,12 +557,12 @@ pub(super) fn emit_document_first_row(body: &mut Vec<String>, dst: &str, row: &s
 /// A row `j >= row` lies in its document where `j < dst`.
 pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str) {
     emit_starts_through(body, row);
-    body.emit(Line::scalar(Alu::XorB64, "%rd_sd0", [reg("%rd_sd0"), reg("%rd_cstarts")]));
+    body.emit(Line::scalar(Alu::XorB64, "%rd_sd0", [vreg_op("%rd_sd0"), vreg_op("%rd_cstarts")]));
     // The starts left's trailing zeros, the bits below their lowest, `popc((x & -x) - 1)`: none's all 64 (`CHUNK`).
-    body.emit(Line::scalar(Alu::NegS64, "%rd_sd1", [reg("%rd_sd0")]));
-    body.emit(Line::scalar(Alu::AndB64, "%rd_sd1", [reg("%rd_sd1"), reg("%rd_sd0")]));
-    body.emit(Line::scalar(Alu::SubU64, "%rd_sd1", [reg("%rd_sd1"), imm(1)]));
-    body.emit(Line::scalar(Alu::PopcB64, dst, [reg("%rd_sd1")]));
+    body.emit(Line::scalar(Alu::NegS64, "%rd_sd1", [vreg_op("%rd_sd0")]));
+    body.emit(Line::scalar(Alu::AndB64, "%rd_sd1", [vreg_op("%rd_sd1"), vreg_op("%rd_sd0")]));
+    body.emit(Line::scalar(Alu::SubU64, "%rd_sd1", [vreg_op("%rd_sd1"), imm(1)]));
+    body.emit(Line::scalar(Alu::PopcB64, dst, [vreg_op("%rd_sd1")]));
 }
 
 /// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its
@@ -573,10 +573,10 @@ pub(super) fn emit_launch_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
     emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", row);
     emit_chunk_starts(body, spec, "%r_cidx");
     if spec.requested_chunks > 0 {
-        body.emit(Line::scalar(Alu::SetpEqU32, "%p_oob", [reg("%r_valid"), imm(0)]));
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_oob", [vreg_op("%r_valid"), imm(0)]));
         body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_EXIT".into() }));
     }
-    body.emit(Line::scalar(Alu::SubU32, "%r_last", [reg("%r_valid"), imm(1)]));
+    body.emit(Line::scalar(Alu::SubU32, "%r_last", [vreg_op("%r_valid"), imm(1)]));
 }
 
 /// A walk's chunk to load (`emit_chunk_span` into `%r_valid_ld` and `row`) and its last token, `%r_last_ld`: a
@@ -584,8 +584,8 @@ pub(super) fn emit_launch_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
 /// step skips it.
 pub(super) fn emit_load_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32, chunk: &str, row: &str) {
     emit_chunk_span(body, spec, c, chunk, "%r_valid_ld", row);
-    body.emit(Line::scalar(Alu::MaxU32, "%r_last_ld", [reg("%r_valid_ld"), imm(1)]));
-    body.emit(Line::scalar(Alu::SubU32, "%r_last_ld", [reg("%r_last_ld"), imm(1)]));
+    body.emit(Line::scalar(Alu::MaxU32, "%r_last_ld", [vreg_op("%r_valid_ld"), imm(1)]));
+    body.emit(Line::scalar(Alu::SubU32, "%r_last_ld", [vreg_op("%r_last_ld"), imm(1)]));
 }
 
 /// A launch's first operand, its keys or queries `[B, T, Hk, Dk]` in the tokens' dtype (`io`): the dims and dtype
@@ -690,7 +690,7 @@ pub(super) fn emit_heads(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c
     let heads = spec.req.num_heads;
     body.push(format!("div.u32 %r_b, %r_bh, {heads};"));
     body.push(format!("rem.u32 %r_h, %r_bh, {heads};"));
-    body.emit(Line::scalar(Alu::DivU32, "%r_hk", [reg("%r_h"), imm((heads / spec.key_heads()) as u64)]));
+    body.emit(Line::scalar(Alu::DivU32, "%r_hk", [vreg_op("%r_h"), imm((heads / spec.key_heads()) as u64)]));
     for &(pointer, head, bytes) in columns {
         emit_wide_index_bytes(body, "%rd_tmp", head, bytes);
         body.push(format!("add.u64 {pointer}, {pointer}, %rd_tmp;"));
@@ -714,8 +714,8 @@ pub(super) fn emit_row_address(
     element: u32,
 ) {
     body.push(format!("cvt.u64.u32 %rd_off, {row};"));
-    body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [reg("%rd_off"), imm(row_bytes as u64)]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(row_bytes as u64)]));
     body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
     body.push(format!("mul.wide.u32 %rd_off, {col}, {element};"));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [reg("%rd_ptr"), reg("%rd_off")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_off")]));
 }

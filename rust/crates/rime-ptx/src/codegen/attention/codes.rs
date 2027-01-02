@@ -3,7 +3,7 @@
 //! would have laid them: each code times its scale in `f32`, rounded once (Dew's `KVFormat.decode`). The products, the
 //! softmax and everything past them read the tiles as ever.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as reg, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 use super::surface::{self, CodeKind, CodeScales, Codes};
 use rime_cute::ComposedLayout;
@@ -141,9 +141,9 @@ pub(super) fn emit_code_gather(
     };
     body.emit_all([
         Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_cc_scales".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_key_code_scales".into()), offset: 0 } }),
-        Line::scalar(Alu::CvtaGlobalU64, "%rd_cc_scales", [reg("%rd_cc_scales")]),
+        Line::scalar(Alu::CvtaGlobalU64, "%rd_cc_scales", [vreg_op("%rd_cc_scales")]),
         Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_cc_vscales".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_value_code_scales".into()), offset: 0 } }),
-        Line::scalar(Alu::CvtaGlobalU64, "%rd_cc_vscales", [reg("%rd_cc_vscales")]),
+        Line::scalar(Alu::CvtaGlobalU64, "%rd_cc_vscales", [vreg_op("%rd_cc_vscales")]),
     ]);
     if stage.codes.scales == CodeScales::Block32 {
         for (base_reg, align, pred) in [("%rd_cc_scales", k_align, "%p_cc_al_k"), ("%rd_cc_vscales", v_align, "%p_cc_al_v")] {
@@ -169,9 +169,9 @@ pub(super) fn emit_code_gather(
     if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
         // A page outside the pool reads nothing.
         body.emit_all([
-            Line::scalar(Alu::SetpLtU32, "%p_cc_lo", [reg("%r_kv_page"), reg("%r_pool_pages")]),
-            Line::scalar(Alu::AndPred, "%p_cc_in", [reg("%p_cc_in"), reg("%p_cc_lo")]),
-            Line::scalar(Alu::SelpU32, "%r_kv_page", [reg("%r_kv_page"), imm(0), reg("%p_cc_in")]),
+            Line::scalar(Alu::SetpLtU32, "%p_cc_lo", [vreg_op("%r_kv_page"), vreg_op("%r_pool_pages")]),
+            Line::scalar(Alu::AndPred, "%p_cc_in", [vreg_op("%p_cc_in"), vreg_op("%p_cc_lo")]),
+            Line::scalar(Alu::SelpU32, "%r_kv_page", [vreg_op("%r_kv_page"), imm(0), vreg_op("%p_cc_in")]),
         ]);
     }
     emit_scale_token_index(body, spec, "%rd_cc", "%r_cc_row");
@@ -198,7 +198,7 @@ pub(super) fn emit_code_gather(
             CodeScales::Token => body.emit_all([
                 Line::scalar(Alu::MovB32, "%r_cc_x", [imm(0)]),
                 Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_cc_x".into()], addr: ins::Addr::from("%rd_sf") }),
-                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![reg("%r_cc_x")], addr: ins::Addr::from("%r_cc_dst") }),
+                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_cc_x")], addr: ins::Addr::from("%r_cc_dst") }),
             ]),
             CodeScales::Block32 => {
                 // An exponent of 127 (`0x7F`) is scale 1: rows past the keys read as codes of 0 at scale 1.
@@ -222,8 +222,8 @@ pub(super) fn emit_code_gather(
                                 body.emit_all([
                                     Line::scalar(Alu::MovB32, "%r_cv0", [ins::Operand::Imm(ins::Imm::Hex(0x7F7F7F7F))]),
                                     Line::scalar(Alu::MovB32, "%r_cv1", [ins::Operand::Imm(ins::Imm::Hex(0x7F7F7F7F))]),
-                                    Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_cv0".into(), "%r_cv1".into()], addr: ins::Addr { base: reg("%rd_sf"), offset: off as i64 } }),
-                                    Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![reg("%r_cv0"), reg("%r_cv1")], addr: ins::Addr { base: reg("%r_cc_dst"), offset: off as i64 } }),
+                                    Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_cv0".into(), "%r_cv1".into()], addr: ins::Addr { base: vreg_op("%rd_sf"), offset: off as i64 } }),
+                                    Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_cv0"), vreg_op("%r_cv1")], addr: ins::Addr { base: vreg_op("%r_cc_dst"), offset: off as i64 } }),
                                 ]);
                             }
                         }
@@ -231,8 +231,8 @@ pub(super) fn emit_code_gather(
                             for off in (0..bytes).step_by(4) {
                                 body.emit_all([
                                     Line::scalar(Alu::MovB32, "%r_cc_x", [ins::Operand::Imm(ins::Imm::Hex(0x7F7F7F7F))]),
-                                    Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_cc_x".into()], addr: ins::Addr { base: reg("%rd_sf"), offset: off as i64 } }),
-                                    Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![reg("%r_cc_x")], addr: ins::Addr { base: reg("%r_cc_dst"), offset: off as i64 } }),
+                                    Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_cc_x".into()], addr: ins::Addr { base: vreg_op("%rd_sf"), offset: off as i64 } }),
+                                    Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_cc_x")], addr: ins::Addr { base: vreg_op("%r_cc_dst"), offset: off as i64 } }),
                                 ]);
                             }
                         }
@@ -240,8 +240,8 @@ pub(super) fn emit_code_gather(
                             for off in (0..bytes).step_by(2) {
                                 body.emit_all([
                                     Line::scalar(Alu::MovB16, "%h_cc0", [ins::Operand::Imm(ins::Imm::Hex(0x7F7F))]),
-                                    Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h_cc0".into()], addr: ins::Addr { base: reg("%rd_sf"), offset: off as i64 } }),
-                                    Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![reg("%h_cc0")], addr: ins::Addr { base: reg("%r_cc_dst"), offset: off as i64 } }),
+                                    Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h_cc0".into()], addr: ins::Addr { base: vreg_op("%rd_sf"), offset: off as i64 } }),
+                                    Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![vreg_op("%h_cc0")], addr: ins::Addr { base: vreg_op("%r_cc_dst"), offset: off as i64 } }),
                                 ]);
                             }
                         }
@@ -367,7 +367,7 @@ pub(super) fn emit_code_convert(
             "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
         ]);
         if part_codes {
-            body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [reg("%r_cc_x"), reg("%r_vpart_col")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), vreg_op("%r_vpart_col")]));
         }
         body.extend([
             "ld.shared.v4.b32 {%r_cv0, %r_cv1, %r_cv2, %r_cv3}, [%r_cc_x];".into(),
@@ -381,12 +381,12 @@ pub(super) fn emit_code_convert(
                 // The block of 32 of the 16 codes' first column, past the part's first (a multiple of 16 too).
                 if part_codes {
                     body.emit_all([
-                        Line::scalar(Alu::ShlB32, "%r_cc_tmp", [reg("%r_cc_col"), imm(4)]),
-                        Line::scalar(Alu::AddU32, "%r_cc_tmp", [reg("%r_cc_tmp"), reg("%r_vpart_col")]),
-                        Line::scalar(Alu::ShrU32, "%r_cc_tmp", [reg("%r_cc_tmp"), imm(5)]),
+                        Line::scalar(Alu::ShlB32, "%r_cc_tmp", [vreg_op("%r_cc_col"), imm(4)]),
+                        Line::scalar(Alu::AddU32, "%r_cc_tmp", [vreg_op("%r_cc_tmp"), vreg_op("%r_vpart_col")]),
+                        Line::scalar(Alu::ShrU32, "%r_cc_tmp", [vreg_op("%r_cc_tmp"), imm(5)]),
                     ]);
                 } else {
-                    body.emit(Line::scalar(Alu::ShrU32, "%r_cc_tmp", [reg("%r_cc_col"), imm(1)]));
+                    body.emit(Line::scalar(Alu::ShrU32, "%r_cc_tmp", [vreg_op("%r_cc_col"), imm(1)]));
                 }
                 body.extend([
                     "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
@@ -421,18 +421,18 @@ pub(super) fn emit_code_convert(
         }
         // The 32 bytes they take in the tile, where a gather of the queries' type would have put them.
         if can_xor16_second_half(layout) {
-            body.emit(Line::scalar(Alu::ShlB32, "%r_cc_tmp", [reg("%r_cc_col"), imm(5)]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_cc_tmp", [vreg_op("%r_cc_col"), imm(5)]));
             emit_composed_place(body, layout, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
             body.emit_all([
-                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![reg("%r_co0"), reg("%r_co1"), reg("%r_co2"), reg("%r_co3")], addr: ins::Addr::from("%r_cc_dst") }),
-                Line::scalar(Alu::XorB32, "%r_cc_dst", [reg("%r_cc_dst"), imm(16)]),
-                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![reg("%r_co4"), reg("%r_co5"), reg("%r_co6"), reg("%r_co7")], addr: ins::Addr::from("%r_cc_dst") }),
+                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_co0"), vreg_op("%r_co1"), vreg_op("%r_co2"), vreg_op("%r_co3")], addr: ins::Addr::from("%r_cc_dst") }),
+                Line::scalar(Alu::XorB32, "%r_cc_dst", [vreg_op("%r_cc_dst"), imm(16)]),
+                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_co4"), vreg_op("%r_co5"), vreg_op("%r_co6"), vreg_op("%r_co7")], addr: ins::Addr::from("%r_cc_dst") }),
             ]);
         } else {
             for half in 0..2u32 {
                 body.emit_all([
-                    Line::scalar(Alu::ShlB32, "%r_cc_tmp", [reg("%r_cc_col"), imm(5)]),
-                    Line::scalar(Alu::AddU32, "%r_cc_tmp", [reg("%r_cc_tmp"), imm((half * 16) as u64)]),
+                    Line::scalar(Alu::ShlB32, "%r_cc_tmp", [vreg_op("%r_cc_col"), imm(5)]),
+                    Line::scalar(Alu::AddU32, "%r_cc_tmp", [vreg_op("%r_cc_tmp"), imm((half * 16) as u64)]),
                 ]);
                 emit_composed_place(body, layout, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
                 let w = half * 4;

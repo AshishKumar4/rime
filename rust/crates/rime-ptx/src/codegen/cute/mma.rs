@@ -7,7 +7,7 @@
 //!   (unscaled & SM120 block-scaled `mxf8f6f4`/`mxf4`/`mxf4nvf4`), warp-tile iteration, and
 //!   fragment/ldmatrix coordinate derivation.
 
-use crate::codegen::inst::{PtxStmt as Line, ScalarOp as Alu, register as reg, immediate as imm};
+use crate::codegen::inst::{ScalarOp as Alu, register as vreg_op, immediate as imm};
 pub use rime_cute::{DerivedTile, MmaAtom, MmaAtomKind, MmaOperandType, TiledMma};
 
 pub use crate::codegen::inst::{Tcgen05Collector, Tcgen05Kind};
@@ -119,16 +119,16 @@ pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Ope
 /// The two CTAs of a pair (`cta_group` 2) tell each other of their halves inside `tcgen05.alloc`. What is told to one
 /// that does not run yet is lost, and it then waits for it for good, so every thread of the pair meets at the
 /// cluster's barrier first.
-pub fn emit_tmem_alloc(body: &mut Vec<String>, cta_group: u32, warp: &str, label: &str, slot: &str, columns: u32) {
+pub fn emit_tmem_alloc(body: &mut Vec<String>, cta_group: u32, warp: &str, label: &str, slot: impl Into<Addr>, columns: u32) {
     debug_assert!(matches!(cta_group, 1 | 2));
     if cta_group == 2 {
         super::sync::emit_cluster_barrier(body);
     }
-    body.extend([
-        format!("@!{warp} bra {label};"),
-        format!("tcgen05.alloc.cta_group::{cta_group}.sync.aligned.shared::cta.b32 [{slot}], {columns};"),
-        format!("tcgen05.relinquish_alloc_permit.cta_group::{cta_group}.sync.aligned;"),
-        format!("{label}:"),
+    body.emit_all([
+        Stmt::guarded(warp, true, Inst::Bra { target: label.into() }),
+        Stmt::instruction(Inst::Tcgen05Alloc { group: cta_group, dst: slot.into(), columns }),
+        Stmt::instruction(Inst::Tcgen05Relinquish { group: cta_group }),
+        Stmt::Label(label.into()),
     ]);
 }
 
@@ -138,23 +138,14 @@ pub fn emit_tcgen05_commit(
     body: &mut Vec<String>,
     cta_group: u8,
     pred: Option<&str>,
-    mbar_addr: &str,
+    mbar_addr: impl Into<Addr>,
     mcast_mask: Option<&str>,
 ) {
     debug_assert!(matches!(cta_group, 1 | 2));
-    let prefix = match pred {
-        Some(p) => format!("@{p} "),
-        None => String::new(),
-    };
-    if let Some(mask) = mcast_mask {
-        body.push(format!(
-            "{prefix}tcgen05.commit.cta_group::{cta_group}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [{mbar_addr}], {mask};"
-        ));
-    } else {
-        body.push(format!(
-            "{prefix}tcgen05.commit.cta_group::{cta_group}.mbarrier::arrive::one.shared::cluster.b64 [{mbar_addr}];"
-        ));
-    }
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| Guard { pred: pred.into(), negated: false }),
+        inst: Inst::Tcgen05Commit { group: cta_group.into(), bar: mbar_addr.into(), peers: mcast_mask.map(register) },
+    });
 }
 
 /// Left operand of a Hopper `wgmma.mma_async`: shared-memory matrix descriptor (SS-form) or 4
@@ -348,33 +339,37 @@ pub fn emit_mma_sync_coords(
 ) {
     let wm_reg = if let Some((wm, wn)) = dst.warp_mn {
         if warps_n <= 1 {
-            body.emit(Line::scalar(Alu::MovU32, &wm, [reg(warp_reg)]));
-            body.emit(Line::scalar(Alu::MovU32, &wn, [imm(0)]));
+            body.emit(Stmt::scalar(Alu::MovU32, wm, [vreg_op(warp_reg)]));
+            body.emit(Stmt::scalar(Alu::MovU32, wn, [imm(0)]));
         } else if warps_n.is_power_of_two() {
-            body.emit(Line::scalar(Alu::ShrU32, &wm, [reg(warp_reg), imm(warps_n.trailing_zeros() as u64)]));
-            body.emit(Line::scalar(Alu::AndB32, &wn, [reg(warp_reg), imm((warps_n - 1) as u64)]));
+            body.emit(Stmt::scalar(Alu::ShrU32, wm, [vreg_op(warp_reg), imm(warps_n.trailing_zeros().into())]));
+            body.emit(Stmt::scalar(Alu::AndB32, wn, [vreg_op(warp_reg), imm((warps_n - 1).into())]));
         } else {
-            body.push(format!("div.u32 {wm}, {warp_reg}, {warps_n};"));
-            body.push(format!("rem.u32 {wn}, {warp_reg}, {warps_n};"));
+            body.emit(Stmt::scalar(Alu::DivU32, wm, [vreg_op(warp_reg), imm(warps_n.into())]));
+            body.emit(Stmt::scalar(Alu::RemU32, wn, [vreg_op(warp_reg), imm(warps_n.into())]));
         }
         wm
     } else {
         warp_reg
     };
-    body.push(format!("shr.u32 {}, {lane_reg}, 2;", dst.grp));
-    body.push(format!("and.b32 {}, {lane_reg}, 3;", dst.clane));
-    body.push(format!("shl.b32 {}, {}, 1;", dst.c2, dst.clane));
-    body.push(format!("mad.lo.u32 {}, {wm_reg}, 16, {};", dst.row0, dst.grp));
-    body.push(format!("add.u32 {}, {}, 8;", dst.row1, dst.row0));
+    body.emit_all([
+        Stmt::scalar(Alu::ShrU32, dst.grp, [vreg_op(lane_reg), imm(2)]),
+        Stmt::scalar(Alu::AndB32, dst.clane, [vreg_op(lane_reg), imm(3)]),
+        Stmt::scalar(Alu::ShlB32, dst.c2, [vreg_op(dst.clane), imm(1)]),
+        Stmt::scalar(Alu::MadLoU32, dst.row0, [vreg_op(wm_reg), imm(16), vreg_op(dst.grp)]),
+        Stmt::scalar(Alu::AddU32, dst.row1, [vreg_op(dst.row0), imm(8)]),
+    ]);
     if let Some([arow, acol, brow, bcol, atrow, atcol]) = dst.ldmatrix {
-        body.emit(Line::scalar(Alu::AndB32, &arow, [reg(lane_reg), imm(15)]));
-        body.emit(Line::scalar(Alu::AndB32, &acol, [reg(lane_reg), imm(16)]));
-        body.emit(Line::scalar(Alu::AndB32, &brow, [reg(lane_reg), imm(7)]));
-        body.emit(Line::scalar(Alu::AndB32, &bcol, [reg(lane_reg), imm(8)]));
-        body.push(format!("shl.b32 {bcol}, {bcol}, 1;"));
-        body.emit(Line::scalar(Alu::ShrU32, &atrow, [reg(lane_reg), imm(1)]));
-        body.push(format!("and.b32 {atrow}, {atrow}, 8;"));
-        body.push(format!("or.b32 {atrow}, {atrow}, {brow};"));
-        body.push(format!("mov.u32 {atcol}, {bcol};"));
+        body.emit_all([
+            Stmt::scalar(Alu::AndB32, arow, [vreg_op(lane_reg), imm(15)]),
+            Stmt::scalar(Alu::AndB32, acol, [vreg_op(lane_reg), imm(16)]),
+            Stmt::scalar(Alu::AndB32, brow, [vreg_op(lane_reg), imm(7)]),
+            Stmt::scalar(Alu::AndB32, bcol, [vreg_op(lane_reg), imm(8)]),
+            Stmt::scalar(Alu::ShlB32, bcol, [vreg_op(bcol), imm(1)]),
+            Stmt::scalar(Alu::ShrU32, atrow, [vreg_op(lane_reg), imm(1)]),
+            Stmt::scalar(Alu::AndB32, atrow, [vreg_op(atrow), imm(8)]),
+            Stmt::scalar(Alu::OrB32, atrow, [vreg_op(atrow), vreg_op(brow)]),
+            Stmt::scalar(Alu::MovU32, atcol, [vreg_op(bcol)]),
+        ]);
     }
 }

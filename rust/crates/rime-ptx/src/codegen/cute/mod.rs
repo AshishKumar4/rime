@@ -40,7 +40,7 @@ pub use sync::{
     emit_cluster_peer_mbar_arrive_relaxed, emit_elect_sync, emit_elected_region,
     emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_arrive_cluster_restricted,
     emit_mbar_init, emit_mbar_inval, emit_mbar_try_wait_spin, emit_proxy_fence, emit_ring_advance,
-    emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync, mbarrier_scope_qualifiers,
+    emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
 };
 
 #[cfg(test)]

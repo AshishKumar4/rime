@@ -5,7 +5,6 @@
 //! families so barrier scopes, cluster peer arrivals, proxy fences, and `tcgen05` TMEM barriers
 //! are never formatted ad hoc in multiple modules.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed};
 pub use rime_schedule::ir::{MemorySpace, Scope};
 use crate::codegen::inst::{
     Addr, EmitPtx, Imm, Operand, PtxInst as Inst, PtxStmt as Stmt, ScalarOp as S,
@@ -66,25 +65,24 @@ pub fn emit_elected_region(
     emit_warp_sync(body, u32::MAX);
 }
 
-/// Maps `rime_schedule::ir::Scope` to PTX mbarrier `(scope_mod, space_mod)` qualifiers.
-/// Rejects `Scope::Device`, which has no hardware mbarrier representation.
-pub fn mbarrier_scope_qualifiers(scope: Scope) -> Result<(&'static str, &'static str), String> {
+fn barrier_scope(scope: Scope) -> Result<BarrierScope, String> {
     match scope {
-        Scope::Warp | Scope::Warpgroup | Scope::Cta => Ok(("cta", "shared::cta")),
-        Scope::Cluster => Ok(("cluster", "shared::cluster")),
+        Scope::Warp | Scope::Warpgroup | Scope::Cta => Ok(BarrierScope::Cta),
+        Scope::Cluster => Ok(BarrierScope::Cluster),
         Scope::Device => Err("mbarrier does not support Scope::Device".into()),
     }
 }
 
-/// Emits `[@pred ]mbarrier.init.shared::cta.b64 [{bar_reg}], {count_expr};`.
 pub fn emit_mbar_init(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     bar_reg: &str,
-    count_expr: &str,
-    pred: Option<&str>,
+    count: u32,
+    pred: Option<(&str, bool)>,
 ) {
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    body.push(format!("{prefix}mbarrier.init.shared::cta.b64 [{bar_reg}], {count_expr};"));
+    body.emit(Stmt::Op {
+        guard: pred.map(|(name, negated)| crate::codegen::inst::Guard { pred: name.into(), negated }),
+        inst: Inst::MbarInit { addr: bar_reg.into(), arrivals: n(count.into()) },
+    });
 }
 
 /// Emits `[@pred ]mbarrier.inval.shared::cta.b64 [{bar_reg}];`.
@@ -104,19 +102,15 @@ pub fn emit_mbar_arrive(
     body: &mut Vec<String>,
     bar_reg: &str,
     scope: Scope,
-    tx_bytes_expr: Option<&str>,
+    tx_bytes: Option<Operand>,
     pred: Option<&str>,
 ) -> Result<(), String> {
-    let (scope_mod, space_mod) = mbarrier_scope_qualifiers(scope)?;
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    match tx_bytes_expr {
-        Some(tx) => body.push(format!(
-            "{prefix}mbarrier.arrive.expect_tx.release.{scope_mod}.{space_mod}.b64 _, [{bar_reg}], {tx};"
-        )),
-        None => body.push(format!(
-            "{prefix}mbarrier.arrive.release.{scope_mod}.{space_mod}.b64 _, [{bar_reg}];"
-        )),
-    }
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }),
+        inst: Inst::MbarArrive {
+            scope: barrier_scope(scope)?, relaxed: false, addr: bar_reg.into(), expect_tx: tx_bytes,
+        },
+    });
     Ok(())
 }
 
@@ -208,12 +202,9 @@ pub fn emit_mbar_try_wait_spin(
     parity_expr: &str,
     scope: Scope,
 ) -> Result<(), String> {
-    let (scope_mod, _) = mbarrier_scope_qualifiers(scope)?;
-    body.emit(Line::Label(label.to_string()));
-    body.push(format!(
-        "mbarrier.try_wait.parity.acquire.{scope_mod}.shared::cta.b64 {wait_pred}, [{bar_reg}], {parity_expr};"
-    ));
-    body.emit(Line::guarded(wait_pred, true, Typed::Bra { target: label.to_string() }));
+    super::schedule::builder::emit_mbar_wait(
+        body, label, wait_pred, bar_reg, r(parity_expr), barrier_scope(scope)? == BarrierScope::Cluster,
+    );
     Ok(())
 }
 
@@ -253,10 +244,10 @@ pub fn emit_tmem_dealloc(
     pred: Option<&str>,
 ) {
     debug_assert!(matches!(cta_group, 1 | 2));
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    body.push(format!(
-        "{prefix}tcgen05.dealloc.cta_group::{cta_group}.sync.aligned.b32 {tmem_base_reg}, {columns};"
-    ));
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }),
+        inst: Inst::Tcgen05Dealloc { group: cta_group.into(), base: r(tmem_base_reg), columns },
+    });
 }
 
 /// Emits Blackwell `tcgen05.fence::before_thread_sync` + CTA/cluster sync +
