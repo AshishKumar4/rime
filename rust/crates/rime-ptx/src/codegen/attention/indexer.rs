@@ -32,13 +32,12 @@ use crate::codegen::cute::schedule::builder::{KernelAbiBuilder, buf_spec_slice};
 use crate::codegen::gemm::derive_gemm_swizzle;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxKernel, PtxRegDecl, PtxType, SwizzleMode,
-    align_up, checked_align_up, emit_smem_desc_step, emit_tcgen05_local_row_map, hopper_setmaxnreg_budgets,
+    align_up, checked_align_up, emit_tcgen05_local_row_map, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, ProductPath, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::{
     BufferDType, TileRows, TmaCopy, emit_tma_swizzle, emit_tma_tile_atoms_offset, tma_atom_bytes,
-    tma_atom_subtile_offset,
 };
 
 /// Paged key pool geometry for [`IndexerScoresSpec`].
@@ -1939,8 +1938,17 @@ fn build_ws_indexer_kernel(
         hopper_setmaxnreg_budgets(1 + consumers, 1)
     };
     let s_refills = is_blackwell && lay.head_iters > lay.s_slots;
-    let k_steps = lay.k_chunk / 16;
+    use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
     let desc_hi = cute::smem_desc_template(lay.swizzle, 0, false, is_blackwell);
+    let q_panel = MatrixPanel {
+        origin: (if is_blackwell { "%r_qbase" } else { "%r_step_a" }, 0), rows: lay.block_m,
+        atom_bytes: lay.atom_bytes, mn_major: false, template: desc_hi,
+        registers: ("%rd_desc_a", "%r_step_a", "%rd_tmp"),
+    };
+    let k_panel = MatrixPanel {
+        origin: ("%r_kbase", 0), rows: lay.block_k, atom_bytes: lay.atom_bytes,
+        mn_major: false, template: desc_hi, registers: ("%rd_desc_b", "%r_step_b", "%rd_tmp"),
+    };
 
     let mut body: Vec<String> = Vec::with_capacity(768);
     emit_indexer_prologue(&mut body, spec, lay, Some("%r_smem32"), "L_ZERO_OUT");
@@ -2035,23 +2043,10 @@ fn build_ws_indexer_kernel(
                     b.push("setp.ne.u32 %p_acc_d, %r_d0, 0;".into());
                     "%p_acc_d"
                 };
-                let (mut prev_q, mut prev_k) = (None, None);
-                for step in 0..k_steps {
-                    let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
-                    let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
-                    emit_smem_desc_step(b, ("%rd_desc_a", desc_hi), ("%r_qbase", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
-                    emit_smem_desc_step(b, ("%rd_desc_b", desc_hi), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
-                    prev_q = Some(q_off_s);
-                    prev_k = Some(k_off_s);
-                    cute::emit_tcgen05_mma(
-                        b, mma,
-                        cute::Tcgen05Operands {
-                            pred: None, d_tmem: "%r_mma_out", a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
-                            b_desc: "%rd_desc_b", idesc_reg: "%r_idesc", acc_pred: if step == 0 { acc_first } else { "%p_acc_one" },
-                            scale_tmem: None, kind: cute::Tcgen05Kind::F16, collector: None,
-                        },
-                    );
-                }
+                cute::mma::emit_tmem_contraction(
+                    b, (mma, cute::Tcgen05Kind::F16, lay.k_chunk), [q_panel, k_panel],
+                    ("%r_mma_out", "%r_idesc"), [acc_first, "%p_acc_one"],
+                );
             },
             |b| {
                 b.extend(["mad.lo.u32 %r_bar, %r_sb, 8, %r_smem32;".into(), format!("add.u32 %r_bar, %r_bar, {};", lay.s_full_off)]);
@@ -2195,20 +2190,10 @@ fn build_ws_indexer_kernel(
             },
             |b, zero_first| {
                 cute::emit_wgmma_fence(b);
-                let (mut prev_q, mut prev_k) = (None, None);
-                for step in 0..k_steps {
-                    let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
-                    let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
-                    if step == 0 {
-                        b.push("add.u32 %r_step_a, %r_qbase, %r_q_wg_off;".into());
-                    }
-                    emit_smem_desc_step(b, ("%rd_desc_a", desc_hi), ("%r_step_a", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
-                    emit_smem_desc_step(b, ("%rd_desc_b", desc_hi), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
-                    prev_q = Some(q_off_s);
-                    prev_k = Some(k_off_s);
-                    cute::emit_wgmma_atom(b, wg_atom, spec.dtype, cute::WgmmaA::SmemDesc("%rd_desc_a"), "%rd_desc_b", "%f_d", 0, !(zero_first && step == 0), false, false);
-                }
-                cute::emit_wgmma_commit(b);
+                b.emit(Line::scalar(Alu::AddU32, "%r_step_a", [vreg_op("%r_qbase"), vreg_op("%r_q_wg_off")]));
+                WarpgroupProduct {
+                    dtype: spec.dtype, atom: wg_atom, output: ("%f_d", 0), accumulate: !zero_first,
+                }.staged(b, lay.k_chunk, WarpgroupLeft::Shared(q_panel, None), k_panel);
                 cute::emit_wgmma_wait(b, 0);
             },
             |b| {

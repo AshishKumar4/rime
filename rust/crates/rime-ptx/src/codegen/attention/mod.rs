@@ -60,7 +60,6 @@ use crate::codegen::tma::{
     TmaCopy, TmaDataType, check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr,
     emit_tma_expect_tx, emit_tma_expect_tx_expr, emit_tma_tile_atoms_copy,
     emit_tma_tile_atoms_rolled, target_supports_tma, tma_atom_bytes, tma_atom_loop_registers,
-    tma_atom_subtile_offset,
 };
 use surface::Side;
 
@@ -263,6 +262,7 @@ pub(super) fn attention_mask_tag(mask: AttentionMask) -> String {
 }
 
 pub(super) use crate::codegen::ir::emit_smem_desc_step;
+use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
 
 /// Hoists softcap constants once per CTA before the KV loop:
 /// - `%f_cap_log2e = cap * log2(e)`
@@ -5816,11 +5816,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(v_swz, pv_k);
     let qk_desc_hi = encode_tcgen05_smem_desc(0, lbo, sbo, 0, spec.swizzle);
     let v_desc_hi = encode_tcgen05_smem_desc(0, v_lbo, v_sbo, 0, v_swz);
-    let qk_steps = (spec.head_cols() / tc_k).max(1);
     let pv_steps = (pv_k / tc_k).max(1);
     let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
     let v_atom_bytes = tma_atom_bytes(spec.dtype, v_swz, local_dv);
-    let tc_k_bytes = spec.dtype.checked_tile_bytes(tc_k).unwrap_or(16);
     let p_step_cols = tc_k / per_col;
     // Scores are worked in chunks of 16 columns; a row of up to 128 stays in registers, unless each column also reads a
     // key's scale beside its bias, whose loads would hold a row's every score at once: then a chunk at a time.
@@ -6125,32 +6123,19 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.emit(Line::scalar(Alu::MadLoU32, "%r_mma_col", [vreg_op(slot_reg), imm(spec.block_kv as u64), vreg_op("%r_tmem")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_mma_col", [vreg_op("%r_mma_col"), imm((g * span) as u64)]));
         let (q_base_reg, q_base_off) = if persistent { ("%r_q_addr", 0u32) } else { ("%r_smem32", q_off) };
-        let (mut prev_q, mut prev_k) = (None, None);
-        for step in 0..qk_steps {
-            let q_step_off =
-                q_base_off + g * rows * d_atom_bytes + tma_atom_subtile_offset(local_q, d_atom_bytes, tc_k_bytes, step);
-            let k_step_off = tma_atom_subtile_offset(local_kv, d_atom_bytes, tc_k_bytes, step);
-            let acc = if step == 0 { "%p_acc_zero" } else { "%p_acc_one" };
-            emit_smem_desc_step(body, ("%rd_desc_q", qk_desc_hi), (q_base_reg, q_step_off, prev_q), ("%r_step_a", "%rd_tmp"));
-            emit_smem_desc_step(body, ("%rd_desc_k", qk_desc_hi), ("%r_k_addr", k_step_off, prev_k), ("%r_step_b", "%rd_tmp"));
-            prev_q = Some(q_step_off);
-            prev_k = Some(k_step_off);
-            crate::codegen::cute::emit_tcgen05_mma(
-                body,
-                qk_atom,
-                crate::codegen::cute::Tcgen05Operands {
-                    pred: None,
-                    d_tmem: "%r_mma_col",
-                    a: crate::codegen::cute::Tcgen05A::SmemDesc("%rd_desc_q"),
-                    b_desc: "%rd_desc_k",
-                    idesc_reg: "%r_idesc_qk",
-                    acc_pred: acc,
-                    scale_tmem: None,
-                    kind: tc_kind,
-                    collector: None,
-                },
-            );
-        }
+        let q = MatrixPanel {
+            origin: (q_base_reg, q_base_off + g * rows * d_atom_bytes), rows: local_q,
+            atom_bytes: d_atom_bytes, mn_major: false, template: qk_desc_hi,
+            registers: ("%rd_desc_q", "%r_step_a", "%rd_tmp"),
+        };
+        let k = MatrixPanel {
+            origin: ("%r_k_addr", 0), rows: local_kv, atom_bytes: d_atom_bytes,
+            mn_major: false, template: qk_desc_hi, registers: ("%rd_desc_k", "%r_step_b", "%rd_tmp"),
+        };
+        crate::codegen::cute::mma::emit_tmem_contraction(
+            body, (qk_atom, tc_kind, spec.head_cols()), [q, k],
+            ("%r_mma_col", "%r_idesc_qk"), ["%p_acc_zero", "%p_acc_one"],
+        );
         body.emit(Line::scalar(Alu::MadLoU32, "%r_bar", [vreg_op(slot_reg), literal(8), vreg_op("%r_smem32")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_bar"), literal((s_full_off + 8 * g * lookahead) as u64)]));
         commit(body, "%r_bar");
@@ -6521,13 +6506,15 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.emit(Line::scalar(Alu::AddU32, "%r_mma_out", [vreg_op("%r_tmem"), imm((g * span + o_col) as u64)]));
         let pv_mid = pv_steps / 2;
         let emit_pv_steps = |body: &mut Vec<String>, range: std::ops::Range<u32>| {
-            let mut prev_v = None;
+            let v = MatrixPanel {
+                origin: ("%r_v_addr", 0), rows: local_kv, atom_bytes: v_atom_bytes,
+                mn_major: true, template: v_desc_hi, registers: ("%rd_desc_v", "%r_step_b", "%rd_tmp"),
+            };
+            let first = range.start;
             for step in range {
                 let acc = if step == 0 { "%p_pv_acc" } else { "%p_acc_one" };
-                let v_step_off = step * tc_k * v_atom_bytes;
                 body.emit(Line::scalar(Alu::AddU32, "%r_mma_a", [vreg_op("%r_mma_col"), literal((step * p_step_cols) as u64)]));
-                emit_smem_desc_step(body, ("%rd_desc_v", v_desc_hi), ("%r_v_addr", v_step_off, prev_v), ("%r_step_b", "%rd_tmp"));
-                prev_v = Some(v_step_off);
+                let right = v.step(body, pv_atom, step, first, 0);
                 crate::codegen::cute::emit_tcgen05_mma(
                     body,
                     pv_atom,
@@ -6535,7 +6522,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                         pred: None,
                         d_tmem: "%r_mma_out",
                         a: crate::codegen::cute::Tcgen05A::TmemAddr("%r_mma_a"),
-                        b_desc: "%rd_desc_v",
+                        b_desc: right,
                         idesc_reg: "%r_idesc_pv",
                         acc_pred: acc,
                         scale_tmem: None,
@@ -8833,7 +8820,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(v_swz, spec.block_kv);
     let desc_v_base = encode_smem_matrix_desc(0, v_lbo, v_sbo, 0, v_swz);
     let wk = spec.dtype.wgmma_k();
-    let qk_steps = (spec.head_cols() / wk).max(1);
     let pv_steps = (spec.block_kv / wk).max(1);
     let qk_atom = crate::codegen::cute::MmaAtom::wgmma(crate::codegen::cute::mma_operand_type(spec.dtype), wgmma_n, wk);
     let pv_atom = crate::codegen::cute::MmaAtom::wgmma(crate::codegen::cute::mma_operand_type(spec.dtype), o_n, wk);
@@ -9387,62 +9373,30 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.emit(Line::Label("L_H_PP_GO".into()));
     }
     crate::codegen::cute::emit_wgmma_fence(&mut body);
-    let wk_bytes = spec.dtype.checked_tile_bytes(wk).unwrap_or(16);
-    let v_wk_bytes = wk * tma_atom_bytes(spec.dtype, v_swz, part);
-    let (mut prev_q, mut prev_k) = (None, None);
-    for step in 0..qk_steps {
-        let q_step_off = tma_atom_subtile_offset(spec.block_q, d_atom_bytes, wk_bytes, step);
-        let k_step_off = tma_atom_subtile_offset(spec.block_kv, d_atom_bytes, wk_bytes, step);
-        emit_smem_desc_step(&mut body, ("%rd_dq", desc_base), ("%r_q_addr", q_step_off, prev_q), ("%r_step_a", "%rd_tmp"));
-        emit_smem_desc_step(&mut body, ("%rd_dk", desc_base), ("%r_k_addr", k_step_off, prev_k), ("%r_step_b", "%rd_tmp"));
-        prev_q = Some(q_step_off);
-        prev_k = Some(k_step_off);
-        crate::codegen::cute::emit_wgmma_atom(
-            &mut body,
-            qk_atom,
-            spec.dtype,
-            crate::codegen::cute::WgmmaA::SmemDesc("%rd_dq"),
-            "%rd_dk",
-            "%f_s",
-            0,
-            step > 0,
-            false,
-            false,
-        );
-    }
-    crate::codegen::cute::emit_wgmma_commit(&mut body);
+    WarpgroupProduct { dtype: spec.dtype, atom: qk_atom, output: ("%f_s", 0), accumulate: false }.staged(
+        &mut body, spec.head_cols(),
+        WarpgroupLeft::Shared(MatrixPanel {
+            origin: ("%r_q_addr", 0), rows: spec.block_q, atom_bytes: d_atom_bytes,
+            mn_major: false, template: desc_base, registers: ("%rd_dq", "%r_step_a", "%rd_tmp"),
+        }, None),
+        MatrixPanel {
+            origin: ("%r_k_addr", 0), rows: spec.block_kv, atom_bytes: d_atom_bytes,
+            mn_major: false, template: desc_base, registers: ("%rd_dk", "%r_step_b", "%rd_tmp"),
+        },
+    );
     // The first walk's tiles only find their rows' peaks (and no values multiply before the second's first tile).
     if rounds {
         body.emit(Line::guarded("%p_peak", false, Typed::Bra { target: "L_H_PEAKS".into() }));
     }
     // Register-resident RS-mode `PV` WGMMA with MN-major `V` (`imm-trans-b = 1`) of the values at `v`.
     let multiply_values = |body: &mut Vec<String>, v: &str| {
-        let mut prev_v = None;
-        for step in 0..pv_steps {
-            let p_base = step * 4;
-            let v_step_off = step * v_wk_bytes;
-            emit_smem_desc_step(body, ("%rd_dk", desc_v_base), (v, v_step_off, prev_v), ("%r_step_b", "%rd_tmp"));
-            prev_v = Some(v_step_off);
-            let a_regs = [
-                format!("%r_p{p_base}"),
-                format!("%r_p{}", p_base + 1),
-                format!("%r_p{}", p_base + 2),
-                format!("%r_p{}", p_base + 3),
-            ];
-            crate::codegen::cute::emit_wgmma_atom(
-                body,
-                pv_atom,
-                spec.dtype,
-                crate::codegen::cute::WgmmaA::Regs([&a_regs[0], &a_regs[1], &a_regs[2], &a_regs[3]]),
-                "%rd_dk",
-                "%f_o",
-                0,
-                true,
-                false,
-                true,
-            );
-        }
-        crate::codegen::cute::emit_wgmma_commit(body);
+        WarpgroupProduct { dtype: spec.dtype, atom: pv_atom, output: ("%f_o", 0), accumulate: true }.staged(
+            body, spec.block_kv, WarpgroupLeft::Registers("%r_p"),
+            MatrixPanel {
+                origin: (v, 0), rows: spec.block_kv, atom_bytes: tma_atom_bytes(spec.dtype, v_swz, part),
+                mn_major: true, template: desc_v_base, registers: ("%rd_dk", "%r_step_b", "%rd_tmp"),
+            },
+        );
     };
     let fwd_cached_kids = cache_fwd_key_ids.then_some("%r_kids_stage");
     let emit_softmax_with_skip = |body: &mut Vec<String>| {

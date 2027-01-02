@@ -215,6 +215,118 @@ pub fn emit_wgmma_atom(
     }));
 }
 
+/// A staged matrix as viewed by a contraction. The backing tile can be
+/// taller than the current slice or start inside a swizzle atom.
+#[derive(Clone, Copy)]
+pub(crate) struct MatrixPanel<'a> {
+    pub origin: (&'a str, u32),
+    pub rows: u32,
+    pub atom_bytes: u32,
+    pub mn_major: bool,
+    pub template: u64,
+    /// Descriptor, address scratch and scratch for the packed descriptor.
+    pub registers: (&'a str, &'a str, &'a str),
+}
+
+impl<'a> MatrixPanel<'a> {
+    pub(crate) fn step(
+        self, body: &mut impl EmitPtx, atom: MmaAtom, k: u32, first: u32, extra: u32,
+    ) -> &'a str {
+        let offset = |step| self.origin.1 + if self.mn_major {
+            step * atom.k * self.atom_bytes
+        } else {
+            let bytes = atom.k * atom.operand_type.elem_bits().bits() / 8;
+            crate::codegen::tma::tma_atom_subtile_offset(self.rows, self.atom_bytes, bytes, step)
+        };
+        let (desc, address, packed) = self.registers;
+        crate::codegen::ir::emit_smem_desc_step(
+            body, (desc, self.template),
+            (self.origin.0, offset(k) + extra, (k > first).then(|| offset(k - 1))), (address, packed),
+        );
+        desc
+    }
+}
+
+/// Issue one physical K slice per atom in a staged two-matrix product.
+pub(crate) fn emit_tmem_contraction(
+    body: &mut impl EmitPtx, (atom, kind, k): (MmaAtom, Tcgen05Kind, u32),
+    [a, b]: [MatrixPanel<'_>; 2], (d_tmem, idesc_reg): (&str, &str), [first, rest]: [&str; 2],
+) {
+    for step in 0..k / atom.k {
+        let lhs = a.step(body, atom, step, 0, 0);
+        let rhs = b.step(body, atom, step, 0, 0);
+        emit_tcgen05_mma(body, atom, Tcgen05Operands {
+            pred: None, d_tmem, a: Tcgen05A::SmemDesc(lhs), b_desc: rhs, idesc_reg,
+            acc_pred: if step == 0 { first } else { rest }, scale_tmem: None, kind, collector: None,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WarpgroupLeft<'a> {
+    Shared(MatrixPanel<'a>, Option<u32>),
+    Registers(&'a str),
+}
+
+/// Lower the register and shared-memory operand paths through the same
+/// issue sequence. The accumulator offset selects the live slice when
+/// several products use disjoint ranges of one bank.
+#[derive(Clone, Copy)]
+pub(crate) struct WarpgroupProduct<'a> {
+    pub dtype: MmaDType,
+    pub atom: MmaAtom,
+    pub output: (&'a str, u32),
+    pub accumulate: bool,
+}
+
+impl WarpgroupProduct<'_> {
+    pub(crate) fn issue(
+        self, body: &mut impl EmitPtx, step: u32, lhs: WgmmaA<'_>, rhs: &str, major: [bool; 2],
+    ) {
+        emit_wgmma_atom(
+            body, self.atom, self.dtype, lhs, rhs, self.output.0, self.output.1,
+            self.accumulate || step != 0, major[0], major[1],
+        );
+    }
+
+    pub(crate) fn issue_registers(self, body: &mut impl EmitPtx, step: u32, prefix: &str, rhs: &str, mn: bool) {
+        let regs: [String; 4] = std::array::from_fn(|i| format!("{prefix}{}", step * 4 + i as u32));
+        self.issue(body, step, WgmmaA::Regs(regs.each_ref().map(String::as_str)), rhs, [false, mn]);
+    }
+
+    /// The two halves of a split left operand share one right fragment.
+    /// Restore the first descriptor before continuing the monotone walk.
+    pub(crate) fn staged(
+        self, body: &mut impl EmitPtx, k: u32, lhs: WarpgroupLeft<'_>, rhs: MatrixPanel<'_>,
+    ) {
+        let tile = TiledMma { atom: self.atom, atom_grid: [1; 3], val_reps: [1, 1, k / self.atom.k] };
+        for fragment in rime_schedule::tile_graph::product_fragments(tile, std::num::NonZeroU32::MIN) {
+            let step = fragment.k;
+            match lhs {
+                WarpgroupLeft::Shared(a, split) => {
+                    let major = [a.mn_major, rhs.mn_major];
+                    if let Some(delta) = split {
+                        let b = rhs.step(body, self.atom, step, 0, 0);
+                        let desc = a.step(body, self.atom, step, 0, delta);
+                        self.issue(body, step, WgmmaA::SmemDesc(desc), b, major);
+                        body.emit(Stmt::scalar(Alu::SubU64, desc, [register(desc), immediate((delta >> 4).into())]));
+                        Self { accumulate: true, ..self }.issue(body, step, WgmmaA::SmemDesc(desc), b, major);
+                    } else {
+                        let desc = a.step(body, self.atom, step, 0, 0);
+                        let b = rhs.step(body, self.atom, step, 0, 0);
+                        self.issue(body, step, WgmmaA::SmemDesc(desc), b, major);
+                    }
+                }
+                WarpgroupLeft::Registers(prefix) => {
+                    let b = rhs.step(body, self.atom, step, 0, 0);
+                    self.issue_registers(body, step, prefix, b, rhs.mn_major);
+                }
+            }
+        }
+        emit_wgmma_commit(body);
+    }
+}
+
 /// Optional SM120 block-scale operands for [`emit_mma_sync_atom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmaSyncScale<'a> {
@@ -283,12 +395,12 @@ pub fn emit_mma_sync_warp_tile<'a>(
 /// overwriting a live A bank at an N-panel boundary.
 pub(crate) fn emit_fragment_pipeline<B: EmitPtx>(
     body: &mut B,
-    repetitions: [u32; 2],
+    tile: TiledMma,
     panel: std::num::NonZeroU32,
     load: impl Fn(&mut B, rime_schedule::tile_graph::FragmentStep),
     issue: impl Fn(&mut B, rime_schedule::tile_graph::FragmentStep),
 ) {
-    let mut steps = rime_schedule::tile_graph::fragment_walk(repetitions, panel).peekable();
+    let mut steps = rime_schedule::tile_graph::product_fragments(tile, panel).peekable();
     if let Some(&first) = steps.peek() {
         load(body, first);
     }

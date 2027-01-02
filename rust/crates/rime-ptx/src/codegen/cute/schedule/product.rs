@@ -15,7 +15,7 @@ use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
     Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
     emit_smem_desc_base, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
-    emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
+    emit_tcgen05_wait_ld, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
     swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
 };
@@ -2809,7 +2809,7 @@ impl Product {
             let tile = TiledMma::new(self.atom, [wm, wn, 1], [m_atoms, n_atoms, k_subtiles])
                 .ok_or_else(|| ScheduleLowerError::Emit("empty warp product".into()))?;
             crate::codegen::cute::mma::emit_fragment_pipeline(
-                body, [n_atoms, k_subtiles], std::num::NonZeroU32::new(n_atoms)
+                body, tile, std::num::NonZeroU32::new(n_atoms)
                     .ok_or_else(|| ScheduleLowerError::Emit("empty matrix panel".into()))?,
                 |body, step| emit_load_ks(body, step.k, step.a_bank as u32),
                 |body, step| {
@@ -3138,29 +3138,16 @@ impl Product {
                                 acc_off: u32,
                                 a_ex: Option<&str>| -> Result<(), ScheduleLowerError> {
             emit_wgmma_fence(body);
+            let product = crate::codegen::cute::mma::WarpgroupProduct {
+                dtype: self.dtype, atom: self.atom, output: (bank, acc_off), accumulate: self.wgmma_in_place_accum,
+            };
             if let Some(ref a_reg_bank) = self.a_reg_bank {
                 let b_offs: Vec<(u32, u32)> = (0..self.k)
                     .step_by(self.atom.k as usize)
                     .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
                     .collect();
                 emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
-                    let scale_d = i != 0 || self.wgmma_in_place_accum;
-                    let r0 = format!("{a_reg_bank}{}", i * 4);
-                    let r1 = format!("{a_reg_bank}{}", i * 4 + 1);
-                    let r2 = format!("{a_reg_bank}{}", i * 4 + 2);
-                    let r3 = format!("{a_reg_bank}{}", i * 4 + 3);
-                    emit_wgmma_atom(
-                        body,
-                        self.atom,
-                        self.dtype,
-                        WgmmaA::Regs([&r0, &r1, &r2, &r3]),
-                        b,
-                        bank,
-                        acc_off,
-                        scale_d,
-                        false,
-                        bm,
-                    );
+                    product.issue_registers(body, i, a_reg_bank, b, bm);
                 });
             } else {
                 let a_mat = self.shared_left()?;
@@ -3169,19 +3156,7 @@ impl Product {
                     .map(|k| (a_base + a_mat.offset(am, row, k), b_base + self.b.offset(bm, b_col, k)))
                     .collect();
                 emit_smem_desc_u32_step(body, smem_base_reg, a_ex, (a_desc, b_desc), &offs, |body, i, a, b| {
-                    let scale_d = i != 0 || self.wgmma_in_place_accum;
-                    emit_wgmma_atom(
-                        body,
-                        self.atom,
-                        self.dtype,
-                        WgmmaA::SmemDesc(a),
-                        b,
-                        bank,
-                        acc_off,
-                        scale_d,
-                        am,
-                        bm,
-                    );
+                    product.issue(body, i, WgmmaA::SmemDesc(a), b, [am, bm]);
                 });
             }
             emit_wgmma_commit(body);

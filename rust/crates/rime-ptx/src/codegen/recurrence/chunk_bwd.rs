@@ -11,11 +11,10 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::cute::{
-    CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TmaCopy, WgmmaA,
+    CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TmaCopy,
     emit_composed_addr, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
     emit_elected_tma_issue, emit_ldmatrix, emit_mma_sync_coords,
-    emit_row_swizzle, emit_smem_desc_monotonic_step, emit_wgmma_atom,
-    emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type, smem_desc_template,
+    emit_row_swizzle, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type, smem_desc_template,
     tile_layout,
 };
 use crate::codegen::prefetch::{
@@ -1906,33 +1905,6 @@ pub(super) fn emit_chunk_product(
         other => other.registers(),
     };
     let register = |index| format!("{prefix}{}", first + index);
-    // Swizzled TMA/WGMMA descriptors (B128/B64/B32). Step increments stay strictly positive
-    // and 16-byte aligned within the CTA's shared memory, so advancing `desc` by `delta >> 4`
-    // never carries into bits 14+ of the descriptor.
-    let descriptors = |body: &mut Vec<String>, step: u32| {
-        for (base, offset, phys_rows, pitch, mn, addr, desc) in [
-            (a_base_reg, a_slice_off, a_phys_rows, a_row_bytes, a_mn, "%r_da", "%rd_da"),
-            (b_base_reg, b_slice_off, b_phys_rows, b_row_bytes, b_mn, "%r_db", "%rd_db"),
-        ] {
-            let swz = tile_swizzle(pitch);
-            let atom = tile_atom_bytes(pitch);
-            let step_off = |s: u32| {
-                offset
-                    + if mn {
-                        s * 16 * atom
-                    } else {
-                        tma_atom_subtile_offset(phys_rows, atom, 32, s)
-                    }
-            };
-            let layout = smem_desc_template(swz, phys_rows, mn, false);
-            emit_smem_desc_monotonic_step(
-                body,
-                (desc, layout),
-                (base, step_off(step), step.checked_sub(1).map(step_off)),
-                (addr, desc),
-            );
-        }
-    };
     let emit_mma_group = |body: &mut Vec<String>, g: u32, b: [&str; 2]| {
         crate::codegen::cute::mma::emit_fragment_product(
             body, dtype, (prefix, first + g * 4), ["%r_a0", "%r_a1", "%r_a2", "%r_a3"], b, MmaSyncScale::None,
@@ -1961,26 +1933,20 @@ pub(super) fn emit_chunk_product(
     };
     match (family, dtype) {
         (ProductPath::Wgmma, MmaDType::Bf16 | MmaDType::F16) => {
-            let atom = MmaAtom::wgmma(mma_operand_type(dtype), n, 16);
-            if !follows {
-                emit_wgmma_fence(body);
-            }
-            for ks in 0..k_steps {
-                descriptors(body, ks);
-                emit_wgmma_atom(
-                    body,
-                    atom,
-                    dtype,
-                    WgmmaA::SmemDesc("%rd_da"),
-                    "%rd_db",
-                    prefix,
-                    first,
-                    accumulate || ks > 0,
-                    a_mn,
-                    b_mn,
-                );
-            }
-            emit_wgmma_commit(body);
+            use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
+            if !follows { emit_wgmma_fence(body); }
+            WarpgroupProduct {
+                dtype, atom: MmaAtom::wgmma(mma_operand_type(dtype), n, dtype.wgmma_k()),
+                output: (prefix, first), accumulate,
+            }.staged(body, k_dim, WarpgroupLeft::Shared(MatrixPanel {
+                origin: (a_base_reg, a_slice_off), rows: a_phys_rows, atom_bytes: tile_atom_bytes(a_row_bytes),
+                mn_major: a_mn, template: smem_desc_template(tile_swizzle(a_row_bytes), a_phys_rows, a_mn, false),
+                registers: ("%rd_da", "%r_da", "%rd_da"),
+            }, None), MatrixPanel {
+                origin: (b_base_reg, b_slice_off), rows: b_phys_rows, atom_bytes: tile_atom_bytes(b_row_bytes),
+                mn_major: b_mn, template: smem_desc_template(tile_swizzle(b_row_bytes), b_phys_rows, b_mn, false),
+                registers: ("%rd_db", "%r_db", "%rd_db"),
+            });
             if !continues {
                 emit_wgmma_wait(body, 0);
             }
@@ -2221,7 +2187,12 @@ pub(super) fn emit_chunk_product(
                 body.emit(Line::instruction(Typed::NoUnroll));
             }
             crate::codegen::cute::mma::emit_fragment_pipeline(
-                body, [n_groups, k_steps / rolls], const { std::num::NonZeroU32::new(2).unwrap() },
+                body,
+                rime_cute::TiledMma {
+                    atom: MmaAtom::mma_sync(mma_operand_type(dtype)), atom_grid: [CHUNK / 16, 1, 1],
+                    val_reps: [1, n_groups, k_steps / rolls],
+                },
+                const { std::num::NonZeroU32::new(2).unwrap() },
                 |body, step| {
                     let (ks, g) = (step.k, step.first_n);
                     if g == 0 {

@@ -232,6 +232,7 @@ use crate::codegen::attention::{
     lanes_of_four, rounds_tiles, splits_products, tf32_registers,
 };
 use crate::codegen::cute;
+use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::ProductPath;
 use crate::codegen::ir::{
@@ -8175,8 +8176,6 @@ fn emit_hopper_wgmma_ss_opt(
     (a_wg_stride, b_wg_stride, split_a_delta): (u32, u32, Option<u32>),
 ) {
     let wk = dtype.wgmma_k();
-    let steps = (k_dim / wk).max(1);
-    let sub_k_bytes = dtype.checked_tile_bytes(wk).unwrap_or(32);
     let ((a_desc_base, a_atom_bytes), (b_desc_base, b_atom_bytes)) =
         smem_gemm_desc_bases(dtype, (m_rows, tile_n, k_dim), (a_mn_major, b_mn_major), (a_swizzle, b_swizzle), false);
     let elem = dtype.checked_tile_bytes(1).unwrap_or(2);
@@ -8198,54 +8197,17 @@ fn emit_hopper_wgmma_ss_opt(
     if fence {
         cute::emit_wgmma_fence(body);
     }
-    let emit_atom = |body: &mut Vec<String>, scale_d: bool| {
-        cute::emit_wgmma_atom(
-            body,
-            atom,
-            dtype,
-            cute::WgmmaA::SmemDesc("%rd_desc_a"),
-            "%rd_desc_b",
-            acc_prefix,
-            0,
-            scale_d,
-            a_mn_major,
-            b_mn_major,
-        );
-    };
-    let (mut prev_a, mut prev_b) = (None, None);
-    for s in 0..steps {
-        let a_off = a_const_off
-            + if a_mn_major {
-                s * wk * a_atom_bytes
-            } else {
-                tma_atom_subtile_offset(a_pitch, a_atom_bytes, sub_k_bytes, s)
-            };
-        let b_off = b_const_off
-            + b_part
-            + if b_mn_major { s * wk * b_atom_bytes } else { tma_atom_subtile_offset(tile_n, b_atom_bytes, sub_k_bytes, s) };
-        let scale_d = accumulate || s > 0;
-        super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_src, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_b = Some(b_off);
-        if let Some(half_delta) = split_a_delta {
-            // Fused split-grad A halves (`dO_lo` at `+half_delta`, then `dO_hi` at `+0`): shares `%rd_desc_b`
-            // per K-step and emits one commit group, preventing `ptxas` CSE from hoisting 64-bit B descriptors.
-            super::emit_smem_desc_step(
-                body,
-                ("%rd_desc_a", a_desc_base),
-                (a_src, a_off + half_delta, prev_a),
-                ("%r_step_a", "%rd_tmp"),
-            );
-            emit_atom(body, scale_d);
-            body.emit(Line::scalar(Alu::SubU64, "%rd_desc_a", [vreg_op("%rd_desc_a"), imm((half_delta >> 4) as u64)]));
-            prev_a = Some(a_off);
-            emit_atom(body, true);
-        } else {
-            super::emit_smem_desc_step(body, ("%rd_desc_a", a_desc_base), (a_src, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
-            prev_a = Some(a_off);
-            emit_atom(body, scale_d);
-        }
-    }
-    cute::emit_wgmma_commit(body);
+    WarpgroupProduct { dtype, atom, output: (acc_prefix, 0), accumulate }.staged(
+        body, k_dim,
+        WarpgroupLeft::Shared(MatrixPanel {
+            origin: (a_src, a_const_off), rows: a_pitch, atom_bytes: a_atom_bytes,
+            mn_major: a_mn_major, template: a_desc_base, registers: ("%rd_desc_a", "%r_step_a", "%rd_tmp"),
+        }, split_a_delta),
+        MatrixPanel {
+            origin: (b_src, b_const_off + b_part), rows: tile_n, atom_bytes: b_atom_bytes,
+            mn_major: b_mn_major, template: b_desc_base, registers: ("%rd_desc_b", "%r_step_b", "%rd_tmp"),
+        },
+    );
 }
 
 /// Emits a Hopper SS WGMMA over `parts`: emits straight-line `%r_wcol` offset arithmetic for uniform parts
@@ -8346,40 +8308,19 @@ pub(crate) fn emit_hopper_wgmma_rs(
     accumulate: bool,
 ) {
     let wk = dtype.wgmma_k();
-    let steps = (k_dim / wk).max(1);
     let (b_lbo, b_sbo) = swizzle_mn_major_lbo_sbo(b_swizzle, k_dim);
     let b_desc_base = encode_smem_matrix_desc(0, b_lbo, b_sbo, 0, b_swizzle);
     let b_atom_bytes = tma_atom_bytes(dtype, b_swizzle, n_cols);
     let atom = cute::MmaAtom::wgmma(cute::mma_operand_type(dtype), n_cols, wk);
 
     cute::emit_wgmma_fence(body);
-    let mut prev_b = None;
-    for s in 0..steps {
-        let b_off = s * wk * b_atom_bytes;
-        let scale_d = accumulate || s > 0;
-        super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_b = Some(b_off);
-        let a_base = s * 4;
-        let a_regs = [
-            format!("{a_prefix}{a_base}"),
-            format!("{a_prefix}{}", a_base + 1),
-            format!("{a_prefix}{}", a_base + 2),
-            format!("{a_prefix}{}", a_base + 3),
-        ];
-        cute::emit_wgmma_atom(
-            body,
-            atom,
-            dtype,
-            cute::WgmmaA::Regs([&a_regs[0], &a_regs[1], &a_regs[2], &a_regs[3]]),
-            "%rd_desc_b",
-            acc_prefix,
-            0,
-            scale_d,
-            false,
-            true,
-        );
-    }
-    cute::emit_wgmma_commit(body);
+    WarpgroupProduct { dtype, atom, output: (acc_prefix, 0), accumulate }.staged(
+        body, k_dim, WarpgroupLeft::Registers(a_prefix),
+        MatrixPanel {
+            origin: (b_base_reg, 0), rows: k_dim, atom_bytes: b_atom_bytes, mn_major: true,
+            template: b_desc_base, registers: ("%rd_desc_b", "%r_step_b", "%rd_tmp"),
+        },
+    );
 }
 
 /// Packs Table-139 `[64, k_dim]` fp32 fragment `{src_prefix}0..` into RS-mode `wgmma` A-operand registers
