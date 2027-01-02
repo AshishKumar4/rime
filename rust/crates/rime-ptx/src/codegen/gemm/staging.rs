@@ -19,7 +19,7 @@ use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::cute::{self, CopyAtom};
 use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read, Role, Stored, element_type};
-use crate::codegen::hooks::emit::{Run, defect, emit_load, emit_load_in, emit_load_s8_in};
+use crate::codegen::hooks::emit::{Run, emit_load, emit_load_in, emit_load_s8_in};
 use crate::codegen::hooks::{Binary, Coordinate, Node, Program, Value};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::gemm::ring::RawSlots;
@@ -859,7 +859,7 @@ impl StagedRows<'_> {
         settle_threads: u32,
     ) {
         if self.along != Along::K {
-            defect(body, "a packed GEMM operand staged along N, its words each a run of K");
+            body.record_defect("a packed GEMM operand staged along N, its words each a run of K".into());
             return;
         }
         let placed_bytes = element_bytes(placed);
@@ -1182,7 +1182,7 @@ pub(crate) fn emit_read_lanes(
             body.emit(Line::scalar(Alu::AddU64, "%rd_sg_at", [vreg_op(base), vreg_op("%rd_sg_off")]));
             match element_type(stored) {
                 Some(dtype) => emit_load(body, dtype, "%rd_sg_at", lanes[0]),
-                None => defect(body, "a GEMM operand read through a program lies as packed elements"),
+                None => body.record_defect("a GEMM operand read through a program lies as packed elements".into()),
             }
         }
         Stored::SignedI8 => {
@@ -1842,7 +1842,7 @@ pub(crate) fn emit_read_fragment(
                         body.emit(Line::scalar(Alu::MadLoU32, "%r_sg_wi", [vreg_op("%r_sg_k0"), imm(bytes as u64), vreg_op("%r_sg_rrow")]));
                         match element_type(stored) {
                             Some(dtype) => emit_load_in(body, ins::Space::Shared, dtype, "%r_sg_wi", lanes[0]),
-                            None => defect(body, "a GEMM operand read through a program lies as packed elements"),
+                            None => body.record_defect("a GEMM operand read through a program lies as packed elements".into()),
                         }
                     }
                     Stored::SignedI8 => {
@@ -1924,7 +1924,7 @@ fn emit_widen(body: &mut ins::PtxBody, stored: StoredElem, offset: u32, dst: &st
             body.emit(Line::scalar(Alu::CvtF32F16, dst, [vreg_op("%rs_sg_h0")]));
         }
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
-            defect(body, "a GEMM operand read through a program lies as packed FP4 elements");
+            body.record_defect("a GEMM operand read through a program lies as packed FP4 elements".into());
         }
     }
 }
@@ -1977,7 +1977,7 @@ fn emit_narrow_word(body: &mut ins::PtxBody, placed: MmaDType, first: u32, out: 
             );
         }
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
-            defect(body, "a GEMM operand read through a program multiplies packed FP4 elements");
+            body.record_defect("a GEMM operand read through a program multiplies packed FP4 elements".into());
         }
     }
 }
@@ -2461,16 +2461,13 @@ impl<'a> Staging<'a> {
                 }
                 // A kernel staging an operand read through a program names where its elements lie.
                 (Settle::Rows(_), Some(_), None) => {
-                    defect(body, "a GEMM operand read through a program, staged where no coordinates are given");
+                    body.record_defect("a GEMM operand read through a program, staged where no coordinates are given".into());
                 }
                 (Settle::Transposed(place), None, _) => {
                     rows.emit_transpose(body, stage, thread, place, self.elem_bytes(), self.settle_threads);
                 }
                 // A B the tensor cores read only as K-minor, which lies N-minor and is read through a program.
-                (Settle::Transposed(_), Some(_), _) => defect(
-                    body,
-                    "a GEMM operand read through a program and transposed into its stage, which threads do not yet run",
-                ),
+                (Settle::Transposed(_), Some(_), _) => body.record_defect("a GEMM operand read through a program and transposed into its stage, which threads do not yet run".into()),
             }
         }
     }
@@ -3049,9 +3046,9 @@ mod tests {
                 .with_settle_threads(HOPPER_SETTLE_THREADS);
             let h_read = StagedRead { stored: Stored::Packed(contiguous), ..read };
             h_staging.add_k_minor("%rd_op", direct, rows, at, SwizzleMode::B128, "B", Some(h_read));
-            let mut probe_body = Vec::new();
+            let mut probe_body = ins::PtxBody::from(Vec::<Line>::new());
             h_staging.emit_moves(&mut probe_body, "%r_smem", "%r_sg_tid", Some(Coords { step: "%r_step", b_col: "%r_col", half: "%r_half" }));
-            let stmts = crate::codegen::inst::parse_ptx_body(&probe_body).expect("valid settle PTX");
+            let stmts = probe_body.stmts().unwrap();
             assert!(
                 stmts.iter().any(|s| matches!(
                     s,

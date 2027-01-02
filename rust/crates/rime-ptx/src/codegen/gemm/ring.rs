@@ -169,8 +169,8 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
 /// `%p_pref`, `%p_kdone`, `%p_wrap`. `emit_issue_stage` is given the step, the slot's base, the barrier register
 /// (`%r_pbar`, which a `cp.async` ring never sets) and its tag.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_pipelined_mma_sync_k_loop_interleaved<FWarm, FPrep, FCompute>(
-    body: &mut ins::PtxBody,
+pub(crate) fn emit_pipelined_mma_sync_k_loop_interleaved<B: ins::EmitPtx, FWarm, FPrep, FCompute>(
+    body: &mut B,
     stages: u32,
     stage_stride: u32,
     kt_reg: &str,
@@ -180,9 +180,9 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop_interleaved<FWarm, FPrep, FCompute>
     mut emit_compute_interleaved: FCompute,
 ) -> RingSkeleton
 where
-    FWarm: FnMut(&mut ins::PtxBody, &str, &str, &str),
-    FPrep: FnMut(&mut ins::PtxBody, &str, &str, &str),
-    FCompute: FnMut(&mut ins::PtxBody, &str, &str),
+    FWarm: FnMut(&mut B, &str, &str, &str),
+    FPrep: FnMut(&mut B, &str, &str, &str),
+    FCompute: FnMut(&mut B, &str, &str),
 {
     let ring = RingSkeleton {
         tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills: true, interleaved: true,
@@ -195,8 +195,8 @@ where
     ring
 }
 
-pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
-    body: &mut ins::PtxBody,
+pub(crate) fn emit_pipelined_mma_sync_k_loop<B: ins::EmitPtx, FIssue, FCompute>(
+    body: &mut B,
     stages: u32,
     stage_stride: u32,
     (kt_reg, steps): (&str, Option<u32>),
@@ -205,8 +205,8 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     mut emit_compute_stage: FCompute,
 ) -> RingSkeleton
 where
-    FIssue: FnMut(&mut ins::PtxBody, &str, &str, &str, &str),
-    FCompute: FnMut(&mut ins::PtxBody, &str, &str),
+    FIssue: FnMut(&mut B, &str, &str, &str, &str),
+    FCompute: FnMut(&mut B, &str, &str),
 {
     // A ring as deep as the launch's steps where they are known (`steps`, a depth its ABI pins): slots past them would
     // only hold the empty groups the waits count, so each wait drains more than the step it reads.
@@ -284,12 +284,12 @@ pub(crate) enum Fetched<L> {
 }
 
 /// Materialize SplitSteps once for every side of the persistent ring.
-pub(super) fn split_partition(body: &mut ins::PtxBody, tiles: &str, splits: u32) {
+pub(super) fn split_partition(body: &mut impl ins::EmitPtx, tiles: &str, splits: u32) {
     body.emit(Line::scalar(Alu::DivU32, "%r_kper", [vreg_op(tiles), imm(splits as u64)]));
     body.emit(Line::scalar(Alu::RemU32, "%r_krem", [vreg_op(tiles), imm(splits as u64)]));
 }
 
-pub(super) fn split_interval(body: &mut ins::PtxBody, count: &str) {
+pub(super) fn split_interval(body: &mut impl ins::EmitPtx, count: &str) {
     body.emit(Line::scalar(Alu::MinU32, "%r_kend", [vreg_op("%r_sp"), vreg_op("%r_krem")]));
     body.emit(Line::scalar(Alu::MadLoU32, "%r_kstart", [vreg_op("%r_sp"), vreg_op("%r_kper"), vreg_op("%r_kend")]));
     split_steps(body, "%r_sp", count);
@@ -304,7 +304,7 @@ pub(crate) fn split_steps(body: &mut impl ins::EmitPtx, index: &str, dst: &str) 
 
 impl Turns<'_> {
     /// A consumer's slot phases at the start of its tiles: every slot at phase 0.
-    pub(crate) fn start(body: &mut ins::PtxBody) {
+    pub(crate) fn start(body: &mut impl ins::EmitPtx) {
         body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
         body.emit(Line::scalar(Alu::MovU32, "%r_fpar_mask", [imm(0)]));
     }
@@ -358,7 +358,7 @@ impl<'a> WsRing<'a> {
 
 impl WsRing<'_> {
     /// The side's counters at the start of its walk: slot 0, phase 0.
-    pub(crate) fn start(body: &mut ins::PtxBody) {
+    pub(crate) fn start(body: &mut impl ins::EmitPtx) {
         body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
         body.emit(Line::scalar(Alu::MovU32, "%r_par", [imm(0)]));
     }
@@ -367,9 +367,9 @@ impl WsRing<'_> {
     /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
     /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
     /// thread 0's arrival on its empty barrier.
-    pub(crate) fn consume<F: FnMut(&mut ins::PtxBody, &str, &str)>(
+    pub(crate) fn consume<B: ins::EmitPtx, F: FnMut(&mut B, &str, &str)>(
         &self,
-        body: &mut ins::PtxBody,
+        body: &mut B,
         async_writes: bool,
         mut compute: F,
     ) -> Ring {
@@ -379,15 +379,15 @@ impl WsRing<'_> {
 
     /// Keep the current group in flight only with a free slot for the
     /// producer and another step available to overlap the wait.
-    pub(crate) fn consume_wgmma<M>(
+    pub(crate) fn consume_wgmma<B: ins::EmitPtx, M>(
         &self,
-        body: &mut ins::PtxBody,
+        body: &mut B,
         copied: bool,
         steps: Option<u32>,
         mut multiply: M,
     ) -> Ring
     where
-        M: FnMut(&mut ins::PtxBody, &str, &str),
+        M: FnMut(&mut B, &str, &str),
     {
         let in_flight = self.stages >= 3 && steps.is_none_or(|kt| kt >= 2);
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight }))
@@ -398,10 +398,10 @@ impl WsRing<'_> {
 
     /// When promotion reads this step's accumulators, wait for all
     /// contributions before running it outside the slot lifetime.
-    pub(crate) fn consume_wgmma_read<M, A>(&self, body: &mut ins::PtxBody, copied: bool, mut multiply: M, mut after: A) -> Ring
+    pub(crate) fn consume_wgmma_read<B: ins::EmitPtx, M, A>(&self, body: &mut B, copied: bool, mut multiply: M, mut after: A) -> Ring
     where
-        M: FnMut(&mut ins::PtxBody, &str, &str),
-        A: FnMut(&mut ins::PtxBody, &str),
+        M: FnMut(&mut B, &str, &str),
+        A: FnMut(&mut B, &str),
     {
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: false }))
             .emit(body, |body, item| {
@@ -410,17 +410,17 @@ impl WsRing<'_> {
             })
     }
 
-    pub(crate) fn fetch_staged<L, C>(
+    pub(crate) fn fetch_staged<B: ins::EmitPtx, L, C>(
         &self,
-        body: &mut ins::PtxBody,
+        body: &mut B,
         (role, k_loop, done): (&str, &str, &str),
         raw: RawSlots<'_>,
         mut fetched: Fetched<L>,
         mut copy: C,
     ) -> Ring
     where
-        L: FnMut(&mut ins::PtxBody, &str, &str, &str),
-        C: FnMut(&mut ins::PtxBody, &str, &str),
+        L: FnMut(&mut B, &str, &str, &str),
+        C: FnMut(&mut B, &str, &str),
     {
         let (free, beside) = match fetched {
             Fetched::Alone => (raw.moved.unwrap_or(self.empty), None),
@@ -437,15 +437,15 @@ impl WsRing<'_> {
         })
     }
 
-    pub(crate) fn settle_staged<S>(
+    pub(crate) fn settle_staged<B: ins::EmitPtx, S>(
         &self,
-        body: &mut ins::PtxBody,
+        body: &mut B,
         (role, k_loop, done): (&str, &str, &str),
         raw: RawSlots<'_>,
         mut settle: S,
     ) -> Ring
     where
-        S: FnMut(&mut ins::PtxBody, &str, &str),
+        S: FnMut(&mut B, &str, &str),
     {
         self.side(WsRole::Settle {
             role: role.into(), k_loop: k_loop.into(), done: done.into(),
@@ -478,9 +478,9 @@ impl WsRing<'_> {
     /// `Transactions` the slot's full barrier, which the loads complete, for `Copies` still its empty one), and
     /// completes the slot's full barrier as `arrival` does. `role` names its spin (`L_<role>_SPIN_E`). A producer whose
     /// tiles go to consumers in turns first selects its turn's full barriers.
-    pub(crate) fn produce<F: FnMut(&mut ins::PtxBody, &str, &str, &str)>(
+    pub(crate) fn produce<B: ins::EmitPtx, F: FnMut(&mut B, &str, &str, &str)>(
         &self,
-        body: &mut ins::PtxBody,
+        body: &mut B,
         (role, k_loop, done): (&str, &str, &str),
         arrival: Arrival,
         mut issue: F,

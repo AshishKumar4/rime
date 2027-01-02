@@ -5044,19 +5044,69 @@ mod tests {
         assert_eq!(rows_res.buffers[1], vec![0x00; 8]);
 
         // Thread-owned GEMM epilogue quantizer (Blackwell `tcgen05` path): test BOTH `-1/1024` and `1.875, 1.125`.
-        let mut tbody = vec![
-            "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
-            "ld.param.u64 %rd_bias, [p_bias]; cvta.to.global.u64 %rd_bias, %rd_bias;".into(),
-            "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-            "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
-            "ld.param.f32 %f_ts, [p_ts];".into(),
-            "mov.u32 %r_tid, %tid.x; setp.ne.u32 %p_skip, %r_tid, 0; @%p_skip bra L_DONE;".into(),
-            "mov.u32 %r_row, 0; mov.u32 %r_col0, 0; mov.u32 %r_ld, 16;".into(),
+        use crate::codegen::inst::{self as ins, PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, register as vreg_op, immediate as imm, EmitPtx as _};
+        use crate::codegen::ir::PtxType as PtxTy;
+        let probe = |bias: bool, code: Vec<Line>| {
+            let mut body = ins::PtxBody::from(Vec::<Line>::new());
+            crate::codegen::cute::schedule::builder::emit_load_global_ptrs(&mut body, &[
+                ("%rd_in", "p_in"), ("%rd_out", "p_out"), ("%rd_os", "p_os"),
+            ]);
+            if bias {
+                crate::codegen::cute::schedule::builder::emit_load_global_ptr(&mut body, "%rd_bias", "p_bias");
+            }
+            body.emit(Line::instruction(Typed::Load {
+                space: ins::Space::Param, ty: PtxTy::F32, dst: vec!["%f_ts".into()],
+                addr: ins::Addr { base: ins::Operand::Symbol("p_ts".into()), offset: 0 },
+            }));
+            for stmt in code { body.emit(stmt); }
+            body
+        };
+        let thread_input = || vec![
+            Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]),
+            Line::scalar(Alu::SetpNeU32, "%p_skip", [vreg_op("%r_tid"), imm(0)]),
+            Line::guarded("%p_skip", false, Typed::Bra { target: "L_DONE".into() }),
+            Line::scalar(Alu::MovU32, "%r_row", [imm(0)]),
+            Line::scalar(Alu::MovU32, "%r_col0", [imm(0)]),
+            Line::scalar(Alu::MovU32, "%r_ld", [imm(16)]),
         ];
+        let quad_input = || vec![
+            Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]),
+            Line::scalar(Alu::AndB32, "%r_quad", [vreg_op("%r_tid"), imm(3)]),
+            Line::scalar(Alu::ShlB32, "%r_pr", [vreg_op("%r_quad"), imm(1)]),
+            Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_tid"), imm(2)]),
+            Line::scalar(Alu::SetpEqU32, "%p_rok", [vreg_op("%r_row"), imm(0)]),
+            Line::scalar(Alu::MovU32, "%r_col0", [imm(0)]),
+            Line::scalar(Alu::MovU32, "%r_ld", [imm(16)]),
+            Line::scalar(Alu::MovF32, "%f0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+            Line::scalar(Alu::MovF32, "%f1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+            Line::scalar(Alu::MovF32, "%f2", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+            Line::scalar(Alu::MovF32, "%f3", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+            Line::guarded("%p_rok", true, Typed::Bra { target: "L_QLD_DONE".into() }),
+            Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_pr"), imm(4)]),
+            Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_in"), vreg_op("%rd_ep_off")]),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f0".into()], addr: ins::Addr::from("%rd_ep_ptr") }),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f1".into()], addr: ins::Addr { base: vreg_op("%rd_ep_ptr"), offset: 4 } }),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f2".into()], addr: ins::Addr { base: vreg_op("%rd_ep_ptr"), offset: 32 } }),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f3".into()], addr: ins::Addr { base: vreg_op("%rd_ep_ptr"), offset: 36 } }),
+            Line::Label("L_QLD_DONE".into()),
+        ];
+        let warp_input = || vec![
+            Line::scalar(Alu::MovU32, "%r_col", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]),
+            Line::scalar(Alu::MovU32, "%r_row", [imm(0)]),
+            Line::scalar(Alu::MovU32, "%r_ld", [imm(16)]),
+            Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_col"), imm(16)]),
+            Line::scalar(Alu::MovF32, "%f_qv", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+            Line::guarded("%p_in", true, Typed::Bra { target: "L_WLD".into() }),
+            Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_col"), imm(4)]),
+            Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_in"), vreg_op("%rd_ep_off")]),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_qv".into()], addr: ins::Addr::from("%rd_ep_ptr") }),
+            Line::Label("L_WLD".into()),
+        ];
+        let mut tbody = probe(true, thread_input());
         let regs16: Vec<String> = (0..16u32).map(|c| format!("%f{c}")).collect();
         for (c, reg) in regs16.iter().enumerate() {
-            tbody.push(format!("ld.global.f32 {reg}, [%rd_in + {}];", c * 4));
-            tbody.push(format!("mov.u32 %r_c1, {c};"));
+            tbody.emit(Line::instruction(Typed::read(ins::Space::Global, PtxTy::F32, ("%rd_in", c as u32 * 4), &[reg])));
+            tbody.emit(Line::scalar(Alu::MovU32, "%r_c1", [imm(c as u64)]));
             emit_epilogue_elem_f32(
                 &mut tbody,
                 reg,
@@ -5084,8 +5134,8 @@ mod tests {
             "%r_col0",
             "%r_ld",
         );
-        tbody.push("L_DONE: ret;".into());
-        let emit_quant_test = |sm: TargetSm, name: &str, extra_bias: bool, mut reg_decls: Vec<PtxRegDecl>, body: Vec<String>| {
+        tbody.emit_all([Line::Label("L_DONE".into()), Line::instruction(Typed::Ret)]);
+        let emit_quant_test = |sm: TargetSm, name: &str, extra_bias: bool, mut reg_decls: Vec<PtxRegDecl>, body: ins::PtxBody| {
             let mut params = vec![PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
             if extra_bias {
                 params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -5112,7 +5162,7 @@ mod tests {
                     directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
                     extern_shared_sym: None,
                     reg_decls,
-                    body: body.into(),
+                    body,
                 }],
             }
             .emit_text()
@@ -5150,20 +5200,7 @@ mod tests {
         assert_eq!(tres_zero.buffers[2], rows_res.buffers[1], "thread quantizer must pack 0x00 (not 0x88) on -1/1024");
 
         // Quadlane-cooperative GEMM epilogue quantizer (Hopper/SM120 `mma.sync` path) on `-1/1024`.
-        let mut qbody = vec![
-            "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
-            "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-            "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
-            "ld.param.f32 %f_ts, [p_ts];".into(),
-            "mov.u32 %r_tid, %tid.x; and.b32 %r_quad, %r_tid, 3; shl.b32 %r_pr, %r_quad, 1;".into(),
-            "shr.u32 %r_row, %r_tid, 2; setp.eq.u32 %p_rok, %r_row, 0; mov.u32 %r_col0, 0; mov.u32 %r_ld, 16;".into(),
-            "mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;".into(),
-            "@!%p_rok bra L_QLD_DONE;".into(),
-            "mul.wide.u32 %rd_ep_off, %r_pr, 4; add.u64 %rd_ep_ptr, %rd_in, %rd_ep_off;".into(),
-            "ld.global.f32 %f0, [%rd_ep_ptr]; ld.global.f32 %f1, [%rd_ep_ptr + 4];".into(),
-            "ld.global.f32 %f2, [%rd_ep_ptr + 32]; ld.global.f32 %f3, [%rd_ep_ptr + 36];".into(),
-            "L_QLD_DONE:".into(),
-        ];
+        let mut qbody = probe(false, quad_input());
         let qregs: Vec<String> = (0..4u32).map(|c| format!("%f{c}")).collect();
         emit_quadlane_block_quantize_store(
             &mut qbody,
@@ -5181,7 +5218,7 @@ mod tests {
             "%r_ld",
             "qw",
         );
-        qbody.push("ret;".into());
+        qbody.emit(Line::instruction(Typed::Ret));
         let qk = emit_quant_test(
             TargetSm::Sm120a,
             "w_gemm_quad_nvfp4",
@@ -5217,21 +5254,15 @@ mod tests {
         peak6125[0] = 6.125;
         peak6125[1] = -3.0;
         let run_thread_case = |accurate: bool| -> (Vec<u8>, Vec<u8>) {
-            let mut b = vec![
-                "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
-                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-                "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
-                "ld.param.f32 %f_ts, [p_ts]; mov.u32 %r_tid, %tid.x; setp.ne.u32 %p_skip, %r_tid, 0; @%p_skip bra L_DONE;".into(),
-                "mov.u32 %r_row, 0; mov.u32 %r_col0, 0; mov.u32 %r_ld, 16;".into(),
-            ];
+            let mut b = probe(false, thread_input());
             for c in 0..16u32 {
-                b.push(format!("ld.global.f32 %f{c}, [%rd_in + {}];", c * 4));
+                b.emit(Line::instruction(Typed::read(ins::Space::Global, PtxTy::F32, ("%rd_in", c * 4), &[format!("%f{c}")])));
             }
             emit_thread_block_quantize_store(
                 &mut b, &regs16, GemmOutputDType::NvFp4, false, accurate,
                 "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%r_col0", "%r_ld",
             );
-            b.push("L_DONE: ret;".into());
+            b.emit_all([Line::Label("L_DONE".into()), Line::instruction(Typed::Ret)]);
             let k = emit_quant_test(
                 TargetSm::Sm100a,
                 if accurate { "w_t_acc" } else { "w_t_fast" },
@@ -5252,21 +5283,12 @@ mod tests {
             (r.buffers[1].clone(), r.buffers[2].clone())
         };
         let run_quad_case = |accurate: bool| -> (Vec<u8>, Vec<u8>) {
-            let mut b = vec![
-                "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
-                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-                "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
-                "ld.param.f32 %f_ts, [p_ts]; mov.u32 %r_tid, %tid.x; and.b32 %r_quad, %r_tid, 3; shl.b32 %r_pr, %r_quad, 1;".into(),
-                "shr.u32 %r_row, %r_tid, 2; setp.eq.u32 %p_rok, %r_row, 0; mov.u32 %r_col0, 0; mov.u32 %r_ld, 16;".into(),
-                "mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;".into(),
-                "@!%p_rok bra L_QLD_DONE; mul.wide.u32 %rd_ep_off, %r_pr, 4; add.u64 %rd_ep_ptr, %rd_in, %rd_ep_off;".into(),
-                "ld.global.f32 %f0, [%rd_ep_ptr]; ld.global.f32 %f1, [%rd_ep_ptr + 4]; ld.global.f32 %f2, [%rd_ep_ptr + 32]; ld.global.f32 %f3, [%rd_ep_ptr + 36]; L_QLD_DONE:".into(),
-            ];
+            let mut b = probe(false, quad_input());
             emit_quadlane_block_quantize_store(
                 &mut b, &qregs, GemmOutputDType::NvFp4, false, accurate,
                 "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%p_rok", "%r_col0", "%r_pr", "%r_ld", "qa",
             );
-            b.push("ret;".into());
+            b.emit(Line::instruction(Typed::Ret));
             let k = emit_quant_test(
                 TargetSm::Sm120a,
                 if accurate { "w_q_acc" } else { "w_q_fast" },
@@ -5287,19 +5309,12 @@ mod tests {
             (r.buffers[1].clone(), r.buffers[2].clone())
         };
         let run_warp_case = |accurate: bool| -> (Vec<u8>, Vec<u8>) {
-            let mut b = vec![
-                "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
-                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-                "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
-                "ld.param.f32 %f_ts, [p_ts]; mov.u32 %r_col, %tid.x; mov.u32 %r_row, 0; mov.u32 %r_ld, 16;".into(),
-                "setp.lt.u32 %p_in, %r_col, 16; mov.f32 %f_qv, 0f00000000; @!%p_in bra L_WLD;".into(),
-                "mul.wide.u32 %rd_ep_off, %r_col, 4; add.u64 %rd_ep_ptr, %rd_in, %rd_ep_off; ld.global.f32 %f_qv, [%rd_ep_ptr]; L_WLD:".into(),
-            ];
+            let mut b = probe(false, warp_input());
             emit_warp_block_quantize_store(
                 &mut b, "%f_qv", GemmOutputDType::NvFp4, false, accurate,
                 ("%rd_out", "%rd_os"), Some("%f_ts"), ("%r_row", "%r_col", "%r_ld"), "%p_in",
             );
-            b.push("ret;".into());
+            b.emit(Line::instruction(Typed::Ret));
             let k = emit_quant_test(
                 TargetSm::Sm100a,
                 if accurate { "w_w_acc" } else { "w_w_fast" },

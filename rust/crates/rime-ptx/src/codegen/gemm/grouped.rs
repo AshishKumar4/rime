@@ -58,7 +58,7 @@ use crate::codegen::gemm::persistent::{
     finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
 use crate::codegen::gemm::plan::GemmReads;
-use crate::codegen::hooks::emit::{defect, emit_load_in, emit_load_s8_in};
+use crate::codegen::hooks::emit::{emit_load_in, emit_load_s8_in};
 use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -918,16 +918,7 @@ fn emit_gmm_group_tile_walk<FG, FT>(
     body.emit(Line::Label(format!("L_{prefix}G_LOOP")));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_gdone", [vreg_op("%r_g"), vreg_op("%r_G")]));
     body.emit(Line::guarded("%p_gdone", false, Typed::Bra { target: exit_lbl.into() }));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_g"), imm(4)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_off"), vreg_op("%rd_ep_off")]));
-    for (dst, offset) in [("%r_gstart", 0), ("%r_gend", 4)] {
-        body.emit(Line::instruction(Typed::read(ins::Space::Global, PtxTy::U32, ("%rd_ep_ptr", offset), &[dst])));
-    }
-    for dst in ["%r_gstart", "%r_gend"] {
-        body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op(dst), imm(1 << 31)]));
-        body.emit(Line::scalar(Alu::SelpU32, dst, [imm(0), vreg_op(dst), vreg_op("%p_empty")]));
-        body.emit(Line::scalar(Alu::MinU32, dst, [vreg_op(dst), vreg_op("%r_M_out")]));
-    }
+    super::epilogue::emit_clamped_group_bounds(body, "%r_g");
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op("%r_gstart"), vreg_op("%r_gend")]));
     body.emit(Line::guarded("%p_empty", false, Typed::Bra { target: format!("L_{prefix}G_NEXT") }));
     body.emit(Line::scalar(Alu::SubU32, "%r_glen", [vreg_op("%r_gend"), vreg_op("%r_gstart")]));
@@ -3678,7 +3669,7 @@ fn emit_tgmm_made_element(body: &mut ins::PtxBody, made_as: Dtype, made: &str) {
         Dtype::F8E5M2 => {
             crate::codegen::hooks::emit::emit_e5m2_nonsat_byte(body, made, "%r_val");
         }
-        other => defect(body, &format!("a tgmm operand's program makes {other:?}, no product's element")),
+        other => body.record_defect(format!("a tgmm operand's program makes {other:?}, no product's element")),
     }
 }
 
@@ -4524,7 +4515,7 @@ pub(crate) fn emit_tgmm_rows_past_part(body: &mut ins::PtxBody, tile_k: u32, ope
 /// `extent` (`col + (vec_cols - 1) < extent`). Because `col` is a multiple of power-of-two
 /// `vec_cols`, `col + (vec_cols - 1)` never wraps in `u32` (at most `u32::MAX`).
 pub(crate) fn emit_aligned_vec_in_bounds(
-    body: &mut ins::PtxBody,
+    body: &mut impl ins::EmitPtx,
     pred: &str,
     tmp: &str,
     col: &str,
@@ -4553,7 +4544,7 @@ fn emit_gmm_tile_and_smem_setup(body: &mut ins::PtxBody, tile_n: u32, tile_k: u3
 
 /// Ceiling division `(src - 1) / tile + 1` in `u32` for positive extents (`src >= 1`),
 /// preventing `src + tile - 1` wrap-around when `src > u32::MAX - tile + 1`.
-pub(crate) fn emit_pos_ceil_div_u32(body: &mut ins::PtxBody, dst: &str, src: &str, tile: u32) {
+pub(crate) fn emit_pos_ceil_div_u32(body: &mut impl ins::EmitPtx, dst: &str, src: &str, tile: u32) {
     if tile == 1 {
         if dst != src {
             body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op(src)]));

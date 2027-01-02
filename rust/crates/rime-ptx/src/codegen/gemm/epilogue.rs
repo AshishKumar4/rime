@@ -16,7 +16,7 @@ use crate::codegen::abi::{
 use crate::codegen::cute::{
     self, CopyAtom, MmaAtom, MmaSyncScale, Tcgen05Kind, TmaClusterMode, TmaCopyMode,
 };
-use crate::codegen::hooks::emit::{Site, defect, emit};
+use crate::codegen::hooks::emit::{Site, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
@@ -319,14 +319,8 @@ pub(crate) use crate::codegen::cute::sync::emit_slot_release;
 
 /// Orders every warp's finished tensor-memory loads and stores before any warp's later tensor-memory
 /// instructions, across both CTAs of a pair (PTX ISA §9.7.18.6.4.4).
-pub(crate) fn emit_tmem_barrier(body: &mut ins::PtxBody, cta_group: u32) {
-    body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: false }));
-    if cta_group == 2 {
-        cute::emit_cluster_barrier(body);
-    } else {
-        body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-    }
-    body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: true }));
+pub(crate) fn emit_tmem_barrier(body: &mut impl ins::EmitPtx, cta_group: u32) {
+    cute::emit_tmem_sync_barrier(body, cta_group as u8);
 }
 
 /// Read the two offsets bounding a routed group and clip both to the output.
@@ -1906,7 +1900,7 @@ pub fn emit_epilogue_load_f32(
 /// Scratch registers used: `%r_ps0..%r_ps5`, `%p_ps0`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_planar_snake_coords(
-    body: &mut ins::PtxBody,
+    body: &mut impl ins::EmitPtx,
     tile_idx: &str,
     tiles_m: &str,
     tiles_n: &str,
@@ -3037,9 +3031,9 @@ pub fn emit_epilogue_elem_f32(
     match epilogue_program(epilogue, out_dtype, bias.is_some(), residual.is_some()) {
         Ok(program) => match emit(body, &program, &site) {
             Ok(outputs) => body.emit(Line::scalar(Alu::MovF32, val_f32, [vreg_op(&outputs[0])])),
-            Err(error) => defect(body, &error.to_string()),
+            Err(error) => body.record_defect(error.to_string()),
         },
-        Err(error) => defect(body, &error.to_string()),
+        Err(error) => body.record_defect(error.to_string()),
     }
     if let Some(aptr) = acc_in_ptr {
         emit_accumulated(body, val_f32, out_dtype, aptr, row_u32, col_u32, ld_out_u32);

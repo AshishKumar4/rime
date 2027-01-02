@@ -489,7 +489,7 @@ struct Template {
 /// stages lower. Validation rebuilds this recipe from the launch plan, then
 /// checks the optimized CFG, including paths through caller-supplied stages.
 impl Template {
-    fn execute(self, body: &mut Vec<String>, mut stage: impl FnMut(&mut Vec<String>, Item)) {
+    fn execute<B: EmitPtx>(self, body: &mut B, mut stage: impl FnMut(&mut B, Item)) {
         for item in self.items {
             match item {
                 Item::Stmt(stmt) => body.emit(*stmt),
@@ -888,13 +888,13 @@ fn ws_side(side: &WsSide) -> Template {
 }
 
 impl RingSkeleton {
-    pub(crate) fn emit(&self, body: &mut Vec<String>, stage: impl FnMut(&mut Vec<String>, Item)) {
+    pub(crate) fn emit<B: EmitPtx>(&self, body: &mut B, stage: impl FnMut(&mut B, Item)) {
         pipelined(self).execute(body, stage);
     }
 }
 
 impl WsSide {
-    pub(crate) fn emit(self, body: &mut Vec<String>, stage: impl FnMut(&mut Vec<String>, Item)) -> Ring {
+    pub(crate) fn emit<B: EmitPtx>(self, body: &mut B, stage: impl FnMut(&mut B, Item)) -> Ring {
         ws_side(&self).execute(body, stage);
         Ring::WarpSpecialized(Box::new(self))
     }
