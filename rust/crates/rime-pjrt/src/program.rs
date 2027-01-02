@@ -1491,6 +1491,9 @@ impl Builder {
     fn fresh_value(&mut self, shape: Shape) -> Value {
         let rank = shape.dims.len();
         self.values.push(shape);
+        if self.val_dynamic.len() + 1 < self.values.len() {
+            self.val_dynamic.resize_with(self.values.len() - 1, Vec::new);
+        }
         self.val_dynamic.push(vec![false; rank]);
         self.values.len() - 1
     }
@@ -1961,6 +1964,9 @@ impl Builder {
             }
             self.record_roundtrip_manual(body, at, *op, &node)?;
             let mut nodes = self.composed(*op, node)?;
+            if self.val_dynamic.len() < self.values.len() {
+                self.val_dynamic.resize_with(self.values.len(), Vec::new);
+            }
             let skip_dyn = std::mem::take(&mut self.handled_dynamic);
             let mut dyn_nodes = Vec::with_capacity(nodes.len());
             for node in nodes.drain(..) {
@@ -2029,6 +2035,13 @@ impl Builder {
         let ins: Vec<Shape> = operands.iter().map(|value| self.values[*value].clone()).collect();
         let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
         let found = self.op(op, &name, &operands, &ins, &outs)?;
+        if name == "chlo.constant_like"
+            && let ([src], [res]) = (&operands[..], &results[..])
+        {
+            for (d, sz) in self.value_dyn_dims(*src) {
+                self.dim_sizes.insert((*res, d), sz);
+            }
+        }
         // A shape query folds before partitioning: it measures the logical tensor, not a
         // device's shard. Keeping a data edge here would keep that entire tensor alive.
         let operands = match &found {
@@ -5555,6 +5568,22 @@ impl Builder {
                 }
                 Ok(vec![node])
             }
+            Op::Constant(_) => {
+                let res = node.results[0];
+                let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+                if out_flags
+                    .iter()
+                    .enumerate()
+                    .all(|(d, &is_dyn)| !is_dyn || self.dim_sizes.contains_key(&(res, d)))
+                {
+                    Ok(vec![node])
+                } else {
+                    Err(Error::unimplemented(format!(
+                        "{} over bounded-dynamic dimensions",
+                        self.module.ops[op].name
+                    )))
+                }
+            }
             op if op.is_scalar_elementwise()
                 || matches!(op, Op::Place(_) | Op::Constrain(_) | Op::PropagationBarrier { .. }) =>
             {
@@ -6020,13 +6049,13 @@ impl Builder {
                 let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
                 let mut prefix = Vec::new();
                 for (d, sz) in self.value_dyn_dims(src) {
-                    let out_is_dyn = out_flags.get(d).copied().unwrap_or(false);
-                    if !out_is_dyn {
-                        continue;
-                    }
                     let out_b = res_dims[d];
                     if start[d] == 0 && stride[d] == 1 && out_b == src_dims[d] {
                         self.dim_sizes.insert((res, d), sz);
+                        continue;
+                    }
+                    let out_is_dyn = out_flags.get(d).copied().unwrap_or(false);
+                    if !out_is_dyn {
                         continue;
                     }
                     let sz_s32 = self.ensure_s32(sz, &mut prefix);
@@ -6293,8 +6322,16 @@ impl Builder {
             }
             Op::Sort { dim, body } => {
                 let (dim, orig_body) = (*dim, *body);
-                for (&inp, &res) in node.operands.iter().zip(&node.results) {
+                let mut shared_dyn: Vec<(usize, Value)> = Vec::new();
+                for &inp in &node.operands {
                     for (d, sz) in self.value_dyn_dims(inp) {
+                        if !shared_dyn.iter().any(|&(seen_d, _)| seen_d == d) {
+                            shared_dyn.push((d, sz));
+                        }
+                    }
+                }
+                for &res in &node.results {
+                    for &(d, sz) in &shared_dyn {
                         self.dim_sizes.insert((res, d), sz);
                     }
                 }
@@ -8304,6 +8341,9 @@ impl Builder {
         mut labels: Vec<u8>,
         out: &mut Vec<Node>,
     ) -> Result<(Value, Vec<u8>), Error> {
+        let mut dyn_axes: Vec<Option<Value>> = (0..self.values[val].dims.len())
+            .map(|d| self.dim_sizes.get(&(val, d)).copied())
+            .collect();
         loop {
             let Some((first, dup)) = (0..labels.len()).find_map(|i| {
                 (i + 1..labels.len()).find(|&j| labels[j] == labels[i]).map(|j| (i, j))
@@ -8315,13 +8355,32 @@ impl Builder {
             if sh.dims[dup] != extent {
                 return invalid("einsum repeated subscript dimensions disagree");
             }
+            let diag_sz = match (dyn_axes[first], dyn_axes[dup]) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(a), Some(b)) => {
+                    let a32 = self.ensure_s32(a, out);
+                    let b32 = self.ensure_s32(b, out);
+                    Some(self.emit_s32_binary(Binary::Minimum, a32, b32, out))
+                }
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
             // Gather diagonal `(first, dup)` into axis `first`, removing axis `dup`.
             let mut new_dims = sh.dims.clone();
             new_dims.remove(dup);
             let mut new_labels = labels.clone();
             new_labels.remove(dup);
+            let mut new_dyn = dyn_axes.clone();
+            new_dyn[first] = diag_sz;
+            new_dyn.remove(dup);
             if extent == 0 || sh.count() == 0 {
                 let empty = self.fresh_value(Shape { element: sh.element, dims: new_dims });
+                self.val_dynamic[empty] = new_dyn.iter().map(Option::is_some).collect();
+                for (od, opt_sz) in new_dyn.iter().enumerate() {
+                    if let Some(sz) = *opt_sz {
+                        self.dim_sizes.insert((empty, od), sz);
+                    }
+                }
                 out.push(Node {
                     op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
                     operands: Vec::new(),
@@ -8330,6 +8389,7 @@ impl Builder {
                 });
                 val = empty;
                 labels = new_labels;
+                dyn_axes = new_dyn;
                 continue;
             }
             let iota = self.fresh_value(Shape { element: Element::S64, dims: vec![extent] });
@@ -8337,6 +8397,10 @@ impl Builder {
             let col = self.fresh_value(Shape { element: Element::S64, dims: vec![extent, 1] });
             out.push(Node { op: Op::Reshape, operands: vec![iota], results: vec![col], captures: Vec::new() });
             let coords = self.fresh_value(Shape { element: Element::S64, dims: vec![extent, 2] });
+            if let Some(dsz) = diag_sz {
+                self.val_dynamic[coords][0] = true;
+                self.dim_sizes.insert((coords, 0), dsz);
+            }
             out.push(Node {
                 op: Op::Concatenate { dim: 1 },
                 operands: vec![col, col],
@@ -8355,6 +8419,7 @@ impl Builder {
                 }
             }
             let diag = self.fresh_value(Shape { element: sh.element, dims: new_dims });
+            self.val_dynamic[diag] = new_dyn.iter().map(Option::is_some).collect();
             out.push(Node {
                 op: Op::Gather(Gather { from, starts: vec![Some(first), None] }),
                 operands: vec![val, coords],
@@ -8363,6 +8428,7 @@ impl Builder {
             });
             val = diag;
             labels = new_labels;
+            dyn_axes = new_dyn;
         }
     }
 
@@ -8550,8 +8616,16 @@ impl Builder {
         if perm.is_sorted() {
             out.push(Node { op: Op::Same, operands: vec![cur_val], results: vec![res], captures: Vec::new() });
         } else {
+            let has_dyn = !self.value_dyn_dims(cur_val).is_empty()
+                || self.val_dynamic.get(res).is_some_and(|f| f.iter().any(|&b| b))
+                || node.operands.iter().any(|&v| !self.value_dyn_dims(v).is_empty());
+            let op_t = if has_dyn {
+                Op::Transpose { dims: perm }
+            } else {
+                Op::transpose(perm, &cur_dims)
+            };
             out.push(Node {
-                op: Op::transpose(perm, &cur_dims),
+                op: op_t,
                 operands: vec![cur_val],
                 results: vec![res],
                 captures: Vec::new(),

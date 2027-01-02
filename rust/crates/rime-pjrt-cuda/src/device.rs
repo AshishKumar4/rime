@@ -356,7 +356,7 @@ impl Backend for Cuda {
         Ok(Some(Held {
             in_use: ws.pool_live,
             peak: Some(ws.peak_pool),
-            limit,
+            limit: Some(limit),
             pool,
             reserved,
             peak_allocated: Some(ws.peak_total),

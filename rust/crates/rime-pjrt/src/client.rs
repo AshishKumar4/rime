@@ -1,7 +1,7 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -103,7 +103,7 @@ pub fn through_host<B: Backend + ?Sized>(
 pub struct Held {
     pub in_use: u64,
     pub peak: Option<u64>,
-    pub limit: u64,
+    pub limit: Option<u64>,
     pub pool: Option<(u64, u64)>,
     /// What is held apart from `in_use` for programs' workspaces, now and at most, where the
     /// device maps workspace outside the tensor pool.
@@ -836,7 +836,10 @@ impl Client {
 
     /// `compiled`, made of `code` under `options`, ready to run on `devices`.
     fn load(&self, compiled: Arc<Compiled>, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
-        let participating = self.cluster.as_ref().filter(|_| compiled.communicates());
+        let participating = self
+            .cluster
+            .as_ref()
+            .filter(|_| compiled.communicates() || !compiled.program.dynamic_inputs.is_empty());
         let team = Team::new(&devices, &self.backend.target().topology, participating, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
         let loaded = self.backend.load(Arc::clone(&compiled), team.clone())?;
@@ -873,7 +876,8 @@ impl Client {
         minor_to_major: Option<Vec<usize>>,
         bytes: &[u8],
     ) -> Result<Buffer, Error> {
-        Ok(Buffer::holding(&self.backend, (device, space), shape, bytes)?.with_layout(minor_to_major))
+        let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
+        Ok(Buffer::holding(&self.backend, (device, space), shape, bytes)?.with_layout(layout))
     }
 
     /// A padded bounded-dynamic tensor in `device`'s memory `space` with backing storage `shape`,
@@ -925,8 +929,9 @@ impl Client {
         shape: Shape,
         minor_to_major: Option<Vec<usize>>,
     ) -> Result<Buffer, Error> {
+        let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
         let memory = self.backend.allocate(device, space, shape.bytes())?;
-        Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))).with_layout(minor_to_major))
+        Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))).with_layout(layout))
     }
 
     /// A tensor in `device`'s memory `space` carrying a failed readiness future without allocating memory.
@@ -941,13 +946,14 @@ impl Client {
         shape: Shape,
         minor_to_major: Option<Vec<usize>>,
         error: Error,
-    ) -> Buffer {
-        Buffer::error(&self.backend, shape, (device, space), error).with_layout(minor_to_major)
+    ) -> Result<Buffer, Error> {
+        let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
+        Ok(Buffer::error(&self.backend, shape, (device, space), error).with_layout(layout))
     }
 
     /// Creates a placeholder alias buffer fulfilled asynchronously via the returned [`AliasFulfill`].
     pub fn create_alias_buffer(&self, device: i64, space: Space, shape: Shape) -> (Buffer, AliasFulfill) {
-        self.create_alias_buffer_with_layout(device, space, shape, None)
+        Buffer::alias_with_layout(&self.backend, shape, (device, space), None)
     }
 
     pub fn create_alias_buffer_with_layout(
@@ -956,14 +962,16 @@ impl Client {
         space: Space,
         shape: Shape,
         minor_to_major: Option<Vec<usize>>,
-    ) -> (Buffer, AliasFulfill) {
-        Buffer::alias_with_layout(&self.backend, shape, (device, space), minor_to_major)
+    ) -> Result<(Buffer, AliasFulfill), Error> {
+        let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
+        Ok(Buffer::alias_with_layout(&self.backend, shape, (device, space), layout))
     }
 
     /// Creates a streaming async host-to-device transfer manager for `shapes` on `(device, space)`.
     pub fn create_async_h2d_manager(&self, device: i64, space: Space, shapes: Vec<Shape>) -> AsyncH2DManager {
         let entries = shapes.into_iter().map(|shape| (shape, None)).collect();
         self.create_async_h2d_manager_with_layouts(device, space, entries)
+            .expect("canonical layouts are always valid")
     }
 
     pub fn create_async_h2d_manager_with_layouts(
@@ -971,22 +979,20 @@ impl Client {
         device: i64,
         space: Space,
         shapes: Vec<(Shape, Option<Vec<usize>>)>,
-    ) -> AsyncH2DManager {
-        let slots = shapes
-            .into_iter()
-            .map(|(shape, minor_to_major)| {
-                let (buffer, fulfill) =
-                    self.create_alias_buffer_with_layout(device, space, shape.clone(), minor_to_major.clone());
-                Mutex::new(TransferSlot {
-                    shape,
-                    minor_to_major,
-                    staging: None,
-                    buffer: Some(buffer),
-                    fulfill: Some(fulfill),
-                })
-            })
-            .collect();
-        AsyncH2DManager { backend: Arc::clone(&self.backend), device, space, slots, metadata: Mutex::default() }
+    ) -> Result<AsyncH2DManager, Error> {
+        let mut slots = Vec::with_capacity(shapes.len());
+        for (shape, minor_to_major) in shapes {
+            let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
+            let (buffer, fulfill) = Buffer::alias_with_layout(&self.backend, shape.clone(), (device, space), layout.clone());
+            slots.push(Mutex::new(TransferSlot {
+                shape,
+                minor_to_major: layout,
+                staging: None,
+                buffer: Some(buffer),
+                fulfill: Some(fulfill),
+            }));
+        }
+        Ok(AsyncH2DManager { backend: Arc::clone(&self.backend), device, space, slots, metadata: Mutex::default() })
     }
 
     /// A tensor of `shape` in `device`'s memory `space` from `address` on, by rows, which another owns: see
@@ -1009,8 +1015,9 @@ impl Client {
         address: u64,
         (release, stream): (Release, Option<u64>),
     ) -> Result<Buffer, Error> {
+        let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
         let (memory, ready) = self.backend.view((device, space), (address, shape.bytes()), release, stream)?;
-        Ok(Buffer::new(&self.backend, shape, (device, space), memory, ready).with_layout(minor_to_major))
+        Ok(Buffer::new(&self.backend, shape, (device, space), memory, ready).with_layout(layout))
     }
 }
 
@@ -2138,6 +2145,7 @@ impl Buffer {
     }
 
     pub fn bitcast_with_layout(&self, shape: Shape, minor_to_major: Option<Vec<usize>>) -> Result<Self, Error> {
+        let layout = crate::options::normalize_layout(minor_to_major.as_deref(), shape.dims.len())?;
         if shape.bytes() != self.shape.bytes() {
             return Err(Error::invalid(format!(
                 "cannot bitcast buffer of {} bytes to {:?} ({} bytes)",
@@ -2159,7 +2167,7 @@ impl Buffer {
             self.ready.clone(),
             self.host_gated,
         )
-        .with_layout(minor_to_major))
+        .with_layout(layout))
     }
 
     /// Donates this buffer into a new handle whose readiness waits on both this buffer's producer
@@ -2544,25 +2552,43 @@ impl Executable {
                 }
                 let mut agreed_global: Option<u64> = None;
                 for members in groups.values() {
-                    if members.len() as u64 != shard_count {
+                    let mut by_pos: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+                    for &(gr, shard_pos) in members {
+                        by_pos.entry(shard_pos).or_default().push(gr);
+                    }
+                    if by_pos.len() as u64 != shard_count || !(0..shard_count).all(|p| by_pos.contains_key(&p)) {
                         return Err(Error::invalid(format!(
-                            "sharded argument {} dim {} expected {shard_count} shards, found {}",
-                            di.param, di.dim, members.len()
+                            "sharded argument {} dim {} expected {shard_count} shard positions, found {}",
+                            di.param, di.dim, by_pos.len()
                         )));
                     }
-                    let global_actual: u64 = members.iter().map(|&(gr, _)| all_local_extents[gr][slot]).sum();
+                    let mut pos_extents = Vec::with_capacity(by_pos.len());
+                    for (&shard_pos, ranks_at_pos) in &by_pos {
+                        let first = all_local_extents[ranks_at_pos[0]][slot];
+                        for &gr in &ranks_at_pos[1..] {
+                            let got = all_local_extents[gr][slot];
+                            if got != first {
+                                return Err(Error::invalid(format!(
+                                    "sharded argument {} dim {} shard {shard_pos} extent disagrees across replicas ({first} vs {got})",
+                                    di.param, di.dim
+                                )));
+                            }
+                        }
+                        pos_extents.push((shard_pos, first));
+                    }
+                    let global_actual: u64 = pos_extents.iter().map(|&(_, ext)| ext).sum();
                     if global_actual > di.bound {
                         return Err(Error::invalid(format!(
                             "sharded argument {} dim {} global extent {global_actual} exceeds global bound {}",
                             di.param, di.dim, di.bound
                         )));
                     }
-                    for &(gr, shard_pos) in members {
+                    for (shard_pos, ext) in pos_extents {
                         let expected_local = global_actual.saturating_sub(shard_pos * local_bound).min(local_bound);
-                        if all_local_extents[gr][slot] != expected_local {
+                        if ext != expected_local {
                             return Err(Error::invalid(format!(
-                                "sharded argument {} dim {} shard {shard_pos} extent {} disagrees with contiguous global extent {global_actual}",
-                                di.param, di.dim, all_local_extents[gr][slot]
+                                "sharded argument {} dim {} shard {shard_pos} extent {ext} disagrees with contiguous global extent {global_actual}",
+                                di.param, di.dim
                             )));
                         }
                     }

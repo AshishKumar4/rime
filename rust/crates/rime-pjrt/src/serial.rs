@@ -170,9 +170,32 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
         let kernel = Arc::new(from.field("kernel")?);
         from.kernels.push(kernel);
     }
-    let compiled = from.field("program")?;
+    let mut compiled: Compiled = from.field("program")?;
     if from.at != bytes.len() {
         return Err(Error::invalid(format!("{} bytes follow the serialized executable", bytes.len() - from.at)));
+    }
+    if !compiled.input_layouts.is_empty() {
+        if compiled.input_layouts.len() != compiled.inputs.len() {
+            return Err(Error::invalid("serialized input_layouts length does not match inputs"));
+        }
+        for (layout, &tensor) in compiled.input_layouts.iter_mut().zip(&compiled.inputs) {
+            let rank = compiled
+                .tensors
+                .get(tensor)
+                .ok_or_else(|| Error::invalid("serialized input tensor out of range"))?
+                .shape
+                .dims
+                .len();
+            *layout = crate::options::normalize_layout(layout.as_deref(), rank)?;
+        }
+    }
+    if !compiled.output_layouts.is_empty() {
+        if compiled.output_layouts.len() != compiled.results.len() {
+            return Err(Error::invalid("serialized output_layouts length does not match results"));
+        }
+        for (layout, shape) in compiled.output_layouts.iter_mut().zip(&compiled.results) {
+            *layout = crate::options::normalize_layout(layout.as_deref(), shape.dims.len())?;
+        }
     }
     Ok((compiled, made, made_for))
 }

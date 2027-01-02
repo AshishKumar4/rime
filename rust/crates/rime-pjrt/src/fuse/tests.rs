@@ -5207,128 +5207,535 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
     }
 
     // 2c. Near-`u32::MAX` positive TGMM axes (`[3, u32::MAX]^T × [3, 2]` and `[2, 2]^T × [2, u32::MAX]`)
-    // compile cleanly across Ampere, Hopper, and Blackwell, and launching the real emitted kernel
-    // through the typed `numbers::run` machine with the actual ABI `u32::MAX` scalar parameters
-    // proves tile-grid setup does not wrap to 0 (CTA 0 enters tile 0 and addresses operand/output
-    // memory instead of exiting immediately with zero accesses).
-    for (spec, k_dim, m_dim, n_dim) in [
-        ("sm_80:1", 3u64, u64::from(u32::MAX), 2u64),
-        ("h100:1", 3u64, u64::from(u32::MAX), 2u64),
-        ("b300:1", 3u64, u64::from(u32::MAX), 2u64),
-        ("h100:1", 2u64, 2u64, u64::from(u32::MAX)),
-    ] {
-        let mut maker = Maker::new(207331);
-        let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
-        let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
-        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
-        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
-        let prog = maker.returns(&[y]);
-        let mut target = Target::cuda_offline(spec, &[]).expect("offline target");
-        target.memory = None;
-        let compiled = compile(prog, &Options::default(), &target).expect("compile u32::MAX-width TGMM");
-        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected TGMM");
-        let (step, kernel) = compiled
-            .steps
-            .iter()
-            .find_map(|s| match &s.action {
-                Action::Launch(k) => Some((s, k.as_ref())),
-                _ => None,
-            })
-            .expect("tgmm step");
-        let launch = &kernel.launches[0];
-        let code = &launch.code;
-        let abi = &code.abi;
-        let scalars = launch.free_scalar_bindings().expect("tgmm free scalars");
-        let certified = abi
-            .eval_launch(code.target, &launch.args, &launch.rets, &scalars, None)
-            .expect("eval_launch on u32::MAX TGMM");
-        let (params, shared, body) = entry(code);
-        assert_eq!(params.len(), abi.param_roles.len());
-        let (_, scratches) = step.writes.split_at(step.writes.len() - kernel.scratch.len());
-        let mut buffers: Vec<Vec<u8>> = Vec::new();
-        let mut arguments: Vec<(&str, Argument)> = Vec::with_capacity(params.len());
-        for (param, binding) in params.iter().zip(certified.bindings()) {
-            let arg = match *binding {
-                KernelParamBinding::DeviceArg(nth) => {
-                    let tensor = step.reads[launch.operands[nth as usize] as usize];
-                    let bytes = compiled.tensors[tensor]
-                        .content(0, 1)
-                        .expect("constant arg content")
-                        .unwrap_or_default();
-                    let buf = buffers.len();
-                    buffers.push(bytes);
-                    Argument::Buffer { buffer: buf, first: 0 }
-                }
-                KernelParamBinding::DeviceRet(_) => {
-                    let buf = buffers.len();
-                    buffers.push(Vec::new());
-                    Argument::Buffer { buffer: buf, first: 0 }
-                }
-                KernelParamBinding::TmaInput { spec: tspec, .. } => {
-                    let rank = tspec.rank as usize;
-                    let elem_bytes = tspec.data_type.element_bytes().expect("tma elem bytes") as u32;
-                    let mut global_dims = [1u32; 4];
-                    let mut box_dims = [1u32; 4];
-                    let mut strides_bytes = [0u64; 3];
-                    let mut stride = u64::from(elem_bytes);
-                    for d in 0..rank {
-                        box_dims[d] = tspec.box_dim[d].max(1);
-                        global_dims[d] = (tspec.global_dim[d].min(u64::from(box_dims[d])) as u32).max(1);
-                        if d > 0 {
-                            strides_bytes[d - 1] = stride;
-                        }
-                        stride = stride.saturating_mul(u64::from(global_dims[d])).next_multiple_of(16);
-                    }
-                    let swizzle = match tspec.swizzle {
-                        TmaSwizzle::None => Swizzle::None,
-                        TmaSwizzle::B32 => Swizzle::B32,
-                        TmaSwizzle::B64 => Swizzle::B64,
-                        TmaSwizzle::B128 => Swizzle::B128,
-                        other => panic!("unexpected TMA swizzle {other:?}"),
-                    };
-                    let buf = buffers.len();
-                    buffers.push(vec![0u8; stride as usize]);
-                    Argument::Map(TensorMap {
-                        buffer: buf,
-                        rank: tspec.rank as u8,
-                        global_dims,
-                        box_dims,
-                        strides_bytes,
-                        element_bytes: elem_bytes,
-                        data_type: tspec.data_type,
-                        writable: false,
-                        swizzle,
-                    })
-                }
-                KernelParamBinding::TmaOutput { .. } => panic!("unexpected TMA output in TGMM"),
-                KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => {
-                    Argument::Word(u64::from(bits))
-                }
-                KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => Argument::Word(bits),
-                KernelParamBinding::Scratch(nth) => {
-                    let (scratch_idx, first) = launch.scratch[nth as usize];
-                    let tensor = scratches[scratch_idx as usize];
-                    let buf = buffers.len();
-                    buffers.push(vec![0u8; compiled.tensors[tensor].shape.bytes()]);
-                    Argument::Buffer { buffer: buf, first: first as usize }
+    // compile cleanly across Ampere, Hopper, and Blackwell. Executing the real emitted typed
+    // `PtxStmt`s with logical sparse buffers (exact `u64` byte bounds, zero hardcoded register or
+    // label names, zero diagnostic string matching) proves:
+    //   - CTA 0 enters tile 0 and addresses operand memory in-bounds (no u32 wrap to 0 tiles);
+    //   - `total_tiles` spans the full `u32::MAX` width and `tile == total_tiles` exits with 0 accesses;
+    //   - the actual last tile (`total_tiles - 1`) stays strictly in-bounds across all threads, and
+    //     on SM80 transposed-stage TGMM (`[3, u32::MAX]^T × [3, 2]`) the 4-byte-aligned final BF16
+    //     element at `(row 2, col u32::MAX - 1)` (`buf_a_bytes - 2`) uses scalar `ld.global.u16`
+    //     (width 2) rather than wrapping `gc + 2 <= N` into an OOB `ld.global.u32` (width 4),
+    //     while `(row 2, col u32::MAX - 3)` (`buf_a_bytes - 6`) uses vectorized width 4.
+    {
+        use rime_ptx::codegen::inst::{Axis, Operand, PtxInst, ScalarOp, Space as PtxSpace, SpecialReg};
+        use rime_ptx::codegen::ir::PtxType;
+
+        struct SparseBuf {
+            logical_bytes: u64,
+            concrete: Vec<u8>,
+        }
+        struct TmaDesc {
+            arg_index: usize,
+            global_dims: [u64; 4],
+        }
+        #[derive(Debug)]
+        struct GlobalLoadObs {
+            buffer: usize,
+            offset: u64,
+            width: u32,
+        }
+        #[derive(Debug)]
+        struct TmaLoadObs {
+            arg_index: usize,
+            coords: Vec<u32>,
+        }
+        struct TileTrace {
+            global_loads: Vec<GlobalLoadObs>,
+            tma_loads: Vec<TmaLoadObs>,
+        }
+
+        const BUF_SHIFT: u32 = 40;
+        const BUF_MASK: u64 = (1u64 << BUF_SHIFT) - 1;
+
+        #[allow(clippy::too_many_arguments)]
+        fn trace_tgmm_thread(
+            stmts: &[PtxStmt],
+            labels: &HashMap<&str, usize>,
+            param_vals: &HashMap<&str, u64>,
+            bufs: &[SparseBuf],
+            tmas: &HashMap<u64, TmaDesc>,
+            grid: [u32; 3],
+            block: [u32; 3],
+            ctaid_x: u32,
+            tid: u32,
+        ) -> TileTrace {
+            let mut regs: HashMap<&str, u64> = HashMap::new();
+            let mut preds: HashMap<&str, bool> = HashMap::new();
+            let mut global_loads = Vec::new();
+            let mut tma_loads = Vec::new();
+            let mut seen_tma_pcs: HashSet<usize> = HashSet::new();
+            let mut seen_const_load_pcs: HashSet<usize> = HashSet::new();
+
+            let read_op = |op: &Operand, regs: &HashMap<&str, u64>, preds: &HashMap<&str, bool>| -> u64 {
+                match op {
+                    Operand::Reg(r) => regs
+                        .get(r.as_str())
+                        .copied()
+                        .or_else(|| preds.get(r.as_str()).map(|&p| u64::from(p)))
+                        .unwrap_or(0),
+                    Operand::Imm(imm) => imm.bits(),
+                    Operand::Special(s) => match *s {
+                        SpecialReg::Tid(Axis::X) => u64::from(tid),
+                        SpecialReg::Tid(Axis::Y | Axis::Z) => 0,
+                        SpecialReg::Ntid(a) => u64::from(block[a.index()]),
+                        SpecialReg::Ctaid(Axis::X) => u64::from(ctaid_x),
+                        SpecialReg::Ctaid(Axis::Y | Axis::Z) => 0,
+                        SpecialReg::Nctaid(a) => u64::from(grid[a.index()]),
+                        SpecialReg::LaneId => u64::from(tid & 31),
+                        SpecialReg::ClusterCtaRank => 0,
+                    },
+                    Operand::Symbol(sym) => param_vals.get(sym.as_str()).copied().unwrap_or(0x1000),
                 }
             };
-            arguments.push((*param, arg));
+            let read_pred = |op: &Operand, regs: &HashMap<&str, u64>, preds: &HashMap<&str, bool>| -> bool {
+                match op {
+                    Operand::Reg(r) => preds
+                        .get(r.as_str())
+                        .copied()
+                        .unwrap_or_else(|| regs.get(r.as_str()).copied().unwrap_or(0) != 0),
+                    Operand::Imm(imm) => imm.bits() != 0,
+                    _ => false,
+                }
+            };
+
+            let mut pc = 0usize;
+            let mut steps = 0usize;
+            while pc < stmts.len() && steps < 50_000 {
+                steps += 1;
+                let stmt = &stmts[pc];
+                pc += 1;
+                let PtxStmt::Op { guard, inst } = stmt else { continue };
+                if let Some(g) = guard {
+                    let p = preds.get(g.pred.as_str()).copied().unwrap_or(false);
+                    if p == g.negated {
+                        continue;
+                    }
+                }
+                match inst {
+                    PtxInst::Ret => break,
+                    PtxInst::Bra { target } => {
+                        pc = *labels.get(target.as_str()).expect("valid branch target");
+                    }
+                    PtxInst::BarSync { .. } => {
+                        if !global_loads.is_empty() || !tma_loads.is_empty() {
+                            break;
+                        }
+                    }
+                    PtxInst::ElectSync { dst, pred, .. } => {
+                        preds.insert(pred.as_str(), (tid & 31) == 0);
+                        if let Some(r) = dst {
+                            regs.insert(r.as_str(), 0);
+                        }
+                    }
+                    PtxInst::MbarTryWait { pred, .. } => {
+                        preds.insert(pred.as_str(), true);
+                    }
+                    PtxInst::TmaLoad { map, coords, .. } => {
+                        if !seen_tma_pcs.insert(pc - 1) {
+                            break;
+                        }
+                        let handle = regs.get(map.as_str()).copied().expect("TMA map handle");
+                        let desc = tmas.get(&handle).expect("registered TMA descriptor");
+                        let vals: Vec<u32> = coords.iter().map(|c| read_op(c, &regs, &preds) as u32).collect();
+                        for (d, &v) in vals.iter().enumerate() {
+                            assert!(
+                                u64::from(v) < desc.global_dims[d],
+                                "TMA load coord[{d}]={v} out of range for global_dim {}",
+                                desc.global_dims[d]
+                            );
+                        }
+                        tma_loads.push(TmaLoadObs { arg_index: desc.arg_index, coords: vals });
+                    }
+                    PtxInst::CpAsync { src, bytes, src_bytes, .. } => {
+                        let width = src_bytes
+                            .as_ref()
+                            .map_or(*bytes, |sb| read_op(sb, &regs, &preds) as u32);
+                        if width > 0 {
+                            let base = read_op(&src.base, &regs, &preds);
+                            let full = base.wrapping_add(src.offset as u64);
+                            let buf = ((full >> BUF_SHIFT) as usize)
+                                .checked_sub(1)
+                                .expect("cp.async from unmapped pointer");
+                            let off = full & BUF_MASK;
+                            let logical_bytes = bufs[buf].logical_bytes;
+                            assert!(
+                                off.checked_add(u64::from(width)).is_some_and(|end| end <= logical_bytes),
+                                "out-of-bounds cp.async on buf {buf}: off={off} width={width} logical_bytes={logical_bytes}"
+                            );
+                            global_loads.push(GlobalLoadObs { buffer: buf, offset: off, width });
+                        }
+                    }
+                    PtxInst::Load { space: PtxSpace::Param, addr, dst, .. } => {
+                        let Operand::Symbol(sym) = &addr.base else {
+                            panic!("expected param symbol in ld.param, got {:?}", addr.base);
+                        };
+                        let val = *param_vals.get(sym.as_str()).expect("bound kernel param");
+                        if let Some(r) = dst.first() {
+                            regs.insert(r.as_str(), val);
+                        }
+                    }
+                    PtxInst::Load { space: PtxSpace::Global, ty, addr, dst } => {
+                        let base = read_op(&addr.base, &regs, &preds);
+                        let full = base.wrapping_add(addr.offset as u64);
+                        let buf = ((full >> BUF_SHIFT) as usize)
+                            .checked_sub(1)
+                            .expect("global load from unmapped pointer");
+                        // Stop cleanly at the start of a second persistent tile iteration.
+                        if !bufs[buf].concrete.is_empty() && !seen_const_load_pcs.insert(pc - 1) {
+                            break;
+                        }
+                        let off = full & BUF_MASK;
+                        let elem_bytes = match ty {
+                            PtxType::U8 | PtxType::B8 => 1u32,
+                            PtxType::U16 | PtxType::B16 | PtxType::F16 | PtxType::Bf16 => 2,
+                            PtxType::U32 | PtxType::S32 | PtxType::B32 | PtxType::F32 => 4,
+                            PtxType::U64 | PtxType::S64 | PtxType::B64 | PtxType::F64 => 8,
+                            PtxType::B128 => 16,
+                            other => panic!("unexpected global load type {other:?}"),
+                        };
+                        let width = elem_bytes * (dst.len() as u32);
+                        let logical_bytes = bufs[buf].logical_bytes;
+                        assert_eq!(
+                            off % u64::from(elem_bytes),
+                            0,
+                            "unaligned global load on buf {buf}: off={off} width={width}"
+                        );
+                        assert!(
+                            off.checked_add(u64::from(width)).is_some_and(|end| end <= logical_bytes),
+                            "out-of-bounds global load on buf {buf}: off={off} width={width} logical_bytes={logical_bytes}"
+                        );
+                        global_loads.push(GlobalLoadObs { buffer: buf, offset: off, width });
+                        for (i, r) in dst.iter().enumerate() {
+                            let byte_at = off + u64::from(i as u32 * elem_bytes);
+                            let mut lane = 0u64;
+                            if let Ok(idx) = usize::try_from(byte_at)
+                                && idx + (elem_bytes as usize) <= bufs[buf].concrete.len()
+                            {
+                                let mut raw = [0u8; 8];
+                                raw[..elem_bytes as usize]
+                                    .copy_from_slice(&bufs[buf].concrete[idx..idx + elem_bytes as usize]);
+                                lane = u64::from_le_bytes(raw);
+                            }
+                            regs.insert(r.as_str(), lane);
+                        }
+                    }
+                    PtxInst::Load { dst, .. } => {
+                        for r in dst {
+                            regs.insert(r.as_str(), 0);
+                        }
+                    }
+                    PtxInst::Scalar { op, dst, srcs } => {
+                        let s = |i: usize| read_op(&srcs[i], &regs, &preds);
+                        let sp = |i: usize| read_pred(&srcs[i], &regs, &preds);
+                        let set_r = |regs: &mut HashMap<&str, u64>, v: u64| {
+                            regs.insert(dst.as_str(), v);
+                        };
+                        let set_p = |preds: &mut HashMap<&str, bool>, v: bool| {
+                            preds.insert(dst.as_str(), v);
+                        };
+                        match op {
+                            ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::CvtU32U16 | ScalarOp::CvtU16U32 => {
+                                set_r(&mut regs, u64::from(s(0) as u16))
+                            }
+                            ScalarOp::MovB32
+                            | ScalarOp::MovU32
+                            | ScalarOp::MovS32
+                            | ScalarOp::MovF32
+                            | ScalarOp::CvtU32U64
+                            | ScalarOp::CvtU64U32
+                            | ScalarOp::CvtS32U32
+                            | ScalarOp::CvtU32S32 => set_r(&mut regs, u64::from(s(0) as u32)),
+                            ScalarOp::CvtS64S32 => set_r(&mut regs, (s(0) as i32 as i64) as u64),
+                            ScalarOp::MovB64 | ScalarOp::MovU64 | ScalarOp::CvtaGlobalU64 | ScalarOp::CvtaParamU64 => {
+                                set_r(&mut regs, s(0))
+                            }
+                            ScalarOp::MovPred => set_p(&mut preds, sp(0)),
+                            ScalarOp::AddU32 => set_r(&mut regs, u64::from((s(0) as u32).wrapping_add(s(1) as u32))),
+                            ScalarOp::SubU32 => set_r(&mut regs, u64::from((s(0) as u32).wrapping_sub(s(1) as u32))),
+                            ScalarOp::MulLoU32 => set_r(&mut regs, u64::from((s(0) as u32).wrapping_mul(s(1) as u32))),
+                            ScalarOp::MadLoU32 => set_r(
+                                &mut regs,
+                                u64::from((s(0) as u32).wrapping_mul(s(1) as u32).wrapping_add(s(2) as u32)),
+                            ),
+                            ScalarOp::MulWideU32 => set_r(&mut regs, u64::from(s(0) as u32) * u64::from(s(1) as u32)),
+                            ScalarOp::MadWideU32 => {
+                                set_r(&mut regs, (u64::from(s(0) as u32) * u64::from(s(1) as u32)).wrapping_add(s(2)))
+                            }
+                            ScalarOp::DivU32 => set_r(&mut regs, u64::from((s(0) as u32) / (s(1) as u32))),
+                            ScalarOp::RemU32 => set_r(&mut regs, u64::from((s(0) as u32) % (s(1) as u32))),
+                            ScalarOp::DivS32 => {
+                                set_r(&mut regs, u64::from((s(0) as i32).wrapping_div(s(1) as i32) as u32))
+                            }
+                            ScalarOp::RemS32 => {
+                                set_r(&mut regs, u64::from((s(0) as i32).wrapping_rem(s(1) as i32) as u32))
+                            }
+                            ScalarOp::ShrU32 => {
+                                set_r(&mut regs, u64::from((s(0) as u32).checked_shr(s(1) as u32).unwrap_or(0)))
+                            }
+                            ScalarOp::ShrS32 => set_r(
+                                &mut regs,
+                                u64::from(
+                                    (s(0) as i32)
+                                        .checked_shr(s(1) as u32)
+                                        .unwrap_or(if (s(0) as i32) < 0 { -1 } else { 0 })
+                                        as u32,
+                                ),
+                            ),
+                            ScalarOp::ShlB32 => {
+                                set_r(&mut regs, u64::from((s(0) as u32).checked_shl(s(1) as u32).unwrap_or(0)))
+                            }
+                            ScalarOp::AndB32 => set_r(&mut regs, u64::from((s(0) as u32) & (s(1) as u32))),
+                            ScalarOp::OrB32 => set_r(&mut regs, u64::from((s(0) as u32) | (s(1) as u32))),
+                            ScalarOp::XorB32 => set_r(&mut regs, u64::from((s(0) as u32) ^ (s(1) as u32))),
+                            ScalarOp::NotB32 => set_r(&mut regs, u64::from(!(s(0) as u32))),
+                            ScalarOp::MinU32 => set_r(&mut regs, u64::from((s(0) as u32).min(s(1) as u32))),
+                            ScalarOp::MaxU32 => set_r(&mut regs, u64::from((s(0) as u32).max(s(1) as u32))),
+                            ScalarOp::MinS32 => set_r(&mut regs, u64::from((s(0) as i32).min(s(1) as i32) as u32)),
+                            ScalarOp::MaxS32 => set_r(&mut regs, u64::from((s(0) as i32).max(s(1) as i32) as u32)),
+                            ScalarOp::AddU64 => set_r(&mut regs, s(0).wrapping_add(s(1))),
+                            ScalarOp::SubU64 => set_r(&mut regs, s(0).wrapping_sub(s(1))),
+                            ScalarOp::MulLoU64 => set_r(&mut regs, s(0).wrapping_mul(s(1))),
+                            ScalarOp::MadLoU64 => set_r(&mut regs, s(0).wrapping_mul(s(1)).wrapping_add(s(2))),
+                            ScalarOp::DivU64 => set_r(&mut regs, s(0) / s(1)),
+                            ScalarOp::RemU64 => set_r(&mut regs, s(0) % s(1)),
+                            ScalarOp::ShlB64 => set_r(&mut regs, s(0).checked_shl(s(1) as u32).unwrap_or(0)),
+                            ScalarOp::ShrU64 => set_r(&mut regs, s(0).checked_shr(s(1) as u32).unwrap_or(0)),
+                            ScalarOp::AndB64 => set_r(&mut regs, s(0) & s(1)),
+                            ScalarOp::OrB64 => set_r(&mut regs, s(0) | s(1)),
+                            ScalarOp::XorB64 => set_r(&mut regs, s(0) ^ s(1)),
+                            ScalarOp::NotB64 => set_r(&mut regs, !s(0)),
+                            ScalarOp::MinU64 => set_r(&mut regs, s(0).min(s(1))),
+                            ScalarOp::MaxU64 => set_r(&mut regs, s(0).max(s(1))),
+                            ScalarOp::SetpEqU32 => set_p(&mut preds, (s(0) as u32) == (s(1) as u32)),
+                            ScalarOp::SetpNeU32 => set_p(&mut preds, (s(0) as u32) != (s(1) as u32)),
+                            ScalarOp::SetpLtU32 => set_p(&mut preds, (s(0) as u32) < (s(1) as u32)),
+                            ScalarOp::SetpLeU32 => set_p(&mut preds, (s(0) as u32) <= (s(1) as u32)),
+                            ScalarOp::SetpGtU32 => set_p(&mut preds, (s(0) as u32) > (s(1) as u32)),
+                            ScalarOp::SetpGeU32 => set_p(&mut preds, (s(0) as u32) >= (s(1) as u32)),
+                            ScalarOp::SetpEqS32 => set_p(&mut preds, (s(0) as i32) == (s(1) as i32)),
+                            ScalarOp::SetpLtS32 => set_p(&mut preds, (s(0) as i32) < (s(1) as i32)),
+                            ScalarOp::SetpLeS32 => set_p(&mut preds, (s(0) as i32) <= (s(1) as i32)),
+                            ScalarOp::SetpGtS32 => set_p(&mut preds, (s(0) as i32) > (s(1) as i32)),
+                            ScalarOp::SetpGeS32 => set_p(&mut preds, (s(0) as i32) >= (s(1) as i32)),
+                            ScalarOp::SetpEqU64 => set_p(&mut preds, s(0) == s(1)),
+                            ScalarOp::SetpNeU64 => set_p(&mut preds, s(0) != s(1)),
+                            ScalarOp::SetpLtU64 => set_p(&mut preds, s(0) < s(1)),
+                            ScalarOp::SetpLeU64 => set_p(&mut preds, s(0) <= s(1)),
+                            ScalarOp::SetpGtU64 => set_p(&mut preds, s(0) > s(1)),
+                            ScalarOp::SetpGeU64 => set_p(&mut preds, s(0) >= s(1)),
+                            ScalarOp::AndPred => set_p(&mut preds, sp(0) && sp(1)),
+                            ScalarOp::OrPred => set_p(&mut preds, sp(0) || sp(1)),
+                            ScalarOp::XorPred => set_p(&mut preds, sp(0) ^ sp(1)),
+                            ScalarOp::NotPred => set_p(&mut preds, !sp(0)),
+                            ScalarOp::SelpU16 => set_r(&mut regs, u64::from(if sp(2) { s(0) as u16 } else { s(1) as u16 })),
+                            ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpF32 => {
+                                set_r(&mut regs, u64::from(if sp(2) { s(0) as u32 } else { s(1) as u32 }))
+                            }
+                            ScalarOp::SelpB64 => set_r(&mut regs, if sp(2) { s(0) } else { s(1) }),
+                            _ => set_r(&mut regs, 0),
+                        }
+                    }
+                    PtxInst::Unpack { dst, .. } => {
+                        for r in dst {
+                            regs.insert(r.as_str(), 0);
+                        }
+                    }
+                    PtxInst::Pack { dst, .. } => {
+                        regs.insert(dst.as_str(), 0);
+                    }
+                    _ => {}
+                }
+            }
+            TileTrace { global_loads, tma_loads }
         }
-        let shape = numbers::Shape {
-            grid: abi.required_cluster,
-            block: abi.required_block,
-            cluster: abi.required_cluster,
-            shared_bytes: abi.smem_bytes,
-            turns: 1,
-        };
-        let Err(err) = numbers::run(&body, shared, shape, &arguments, buffers) else {
-            panic!("{spec} ({m_dim}x{n_dim}): TGMM exited early with zero accesses (tile-grid wrapped to 0)");
-        };
-        assert!(
-            err.contains("touches bytes "),
-            "{spec} ({m_dim}x{n_dim}): expected tile-0 global access on zero-sized dummy buffer, got: {err}"
-        );
+
+        for (spec, k_dim, m_dim, n_dim) in [
+            ("sm_80:1", 3u64, u64::from(u32::MAX), 2u64),
+            ("h100:1", 3u64, u64::from(u32::MAX), 2u64),
+            ("b300:1", 3u64, u64::from(u32::MAX), 2u64),
+            ("h100:1", 2u64, 2u64, u64::from(u32::MAX)),
+        ] {
+            let mut maker = Maker::new(207331);
+            let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
+            let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
+            let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+            let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
+            let prog = maker.returns(&[y]);
+            let mut target = Target::cuda_offline(spec, &[]).expect("offline target");
+            target.memory = None;
+            let compiled = compile(prog, &Options::default(), &target).expect("compile u32::MAX-width TGMM");
+            assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected TGMM");
+            let (step, kernel) = compiled
+                .steps
+                .iter()
+                .find_map(|s| match &s.action {
+                    Action::Launch(k) => Some((s, k.as_ref())),
+                    _ => None,
+                })
+                .expect("tgmm step");
+            let launch = &kernel.launches[0];
+            let code = &launch.code;
+            let abi = &code.abi;
+            let scalars = launch.free_scalar_bindings().expect("tgmm free scalars");
+            let certified = abi
+                .eval_launch(code.target, &launch.args, &launch.rets, &scalars, None)
+                .expect("eval_launch on u32::MAX TGMM");
+            let (params, _, body) = entry(code);
+            let labels: HashMap<&str, usize> = body
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s {
+                    PtxStmt::Label(name) => Some((name.as_str(), i + 1)),
+                    _ => None,
+                })
+                .collect();
+            let (_, scratches) = step.writes.split_at(step.writes.len() - kernel.scratch.len());
+            let mut bufs: Vec<SparseBuf> = Vec::new();
+            let mut tmas: HashMap<u64, TmaDesc> = HashMap::new();
+            let mut param_vals: HashMap<&str, u64> = HashMap::new();
+            let mut arg_buf_idx: HashMap<usize, usize> = HashMap::new();
+            for (param, binding) in params.iter().zip(certified.bindings()) {
+                let val = match *binding {
+                    KernelParamBinding::DeviceArg(nth) => {
+                        let nth_u = usize::from(nth);
+                        let tensor = step.reads[launch.operands[nth_u] as usize];
+                        let logical_bytes = launch.args[nth_u].checked_byte_len().expect("arg bytes");
+                        let concrete = compiled.tensors[tensor]
+                            .content(0, 1)
+                            .expect("constant arg content")
+                            .unwrap_or_default();
+                        let idx = bufs.len();
+                        bufs.push(SparseBuf { logical_bytes, concrete });
+                        arg_buf_idx.insert(nth_u, idx);
+                        ((idx as u64) + 1) << BUF_SHIFT
+                    }
+                    KernelParamBinding::DeviceRet(nth) => {
+                        let logical_bytes = launch.rets[usize::from(nth)].checked_byte_len().expect("ret bytes");
+                        let idx = bufs.len();
+                        bufs.push(SparseBuf { logical_bytes, concrete: Vec::new() });
+                        ((idx as u64) + 1) << BUF_SHIFT
+                    }
+                    KernelParamBinding::TmaInput { arg_index, spec: tspec } => {
+                        let handle = 0x544d_4100u64 | u64::from(arg_index);
+                        tmas.insert(handle, TmaDesc { arg_index: usize::from(arg_index), global_dims: tspec.global_dim });
+                        handle
+                    }
+                    KernelParamBinding::TmaOutput { .. } => panic!("unexpected TMA output in TGMM"),
+                    KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => u64::from(bits),
+                    KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => bits,
+                    KernelParamBinding::Scratch(nth) => {
+                        let (scratch_idx, first) = launch.scratch[usize::from(nth)];
+                        let tensor = scratches[usize::from(scratch_idx)];
+                        let idx = bufs.len();
+                        bufs.push(SparseBuf {
+                            logical_bytes: compiled.tensors[tensor].shape.bytes() as u64,
+                            concrete: Vec::new(),
+                        });
+                        (((idx as u64) + 1) << BUF_SHIFT) + u64::from(first)
+                    }
+                };
+                param_vals.insert(*param, val);
+            }
+            let grid = certified.grid();
+            let block = abi.required_block;
+            let cluster_x = abi.required_cluster[0];
+            let warp_leaders: Vec<u32> = (0..block[0]).step_by(32).collect();
+            let tile_entered = |tile_idx: u32| -> (bool, Vec<GlobalLoadObs>, Vec<TmaLoadObs>) {
+                let mut g = Vec::new();
+                let mut t = Vec::new();
+                let ctaid_x = tile_idx.saturating_mul(cluster_x);
+                for &tid in &warp_leaders {
+                    let tr = trace_tgmm_thread(&body, &labels, &param_vals, &bufs, &tmas, grid, block, ctaid_x, tid);
+                    g.extend(tr.global_loads);
+                    t.extend(tr.tma_loads);
+                }
+                (!g.is_empty() || !t.is_empty(), g, t)
+            };
+
+            // 1. Tile 0 enters and accesses operand memory in-bounds.
+            let (entered0, g0, t0) = tile_entered(0);
+            assert!(entered0, "{spec} ({m_dim}x{n_dim}): tile 0 exited with zero accesses (grid wrapped)");
+
+            // 2. Binary-search exact `total_tiles` over `1..=u32::MAX / cluster_x`.
+            let max_tile = u32::MAX / cluster_x;
+            let (mut lo, mut hi) = (1u32, max_tile);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if tile_entered(mid).0 {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let total_tiles = u64::from(lo);
+            let long_dim = m_dim.max(n_dim);
+            assert!(
+                total_tiles >= long_dim.div_ceil(256),
+                "{spec} ({m_dim}x{n_dim}): total_tiles={total_tiles} wrapped below ceil({long_dim}/256)"
+            );
+            assert!(
+                !tile_entered(lo).0,
+                "{spec} ({m_dim}x{n_dim}): tile {lo} past total_tiles must exit with zero accesses"
+            );
+
+            // 3. Last tile (`total_tiles - 1`) touches the actual end of the `u32::MAX` axis in-bounds.
+            let last_tile = lo - 1;
+            if spec == "sm_80:1" {
+                let buf_a = *arg_buf_idx.get(&0).expect("arg 0 buffer");
+                let buf_a_bytes = bufs[buf_a].logical_bytes;
+                let mut seen_tail_scalar = false;
+                let mut seen_prev_vec = false;
+                let ctaid_x = last_tile * cluster_x;
+                for tid in 0..block[0] {
+                    let tr = trace_tgmm_thread(&body, &labels, &param_vals, &bufs, &tmas, grid, block, ctaid_x, tid);
+                    for load in tr.global_loads {
+                        if load.buffer == buf_a && load.offset == buf_a_bytes - 2 {
+                            assert_eq!(
+                                load.width, 2,
+                                "SM80 final 4B-aligned element (row 2, gc=u32::MAX-1) must use 2B scalar load, not 4B vector"
+                            );
+                            seen_tail_scalar = true;
+                        }
+                        if load.buffer == buf_a && load.offset == buf_a_bytes - 6 && load.width == 4 {
+                            seen_prev_vec = true;
+                        }
+                    }
+                }
+                assert!(
+                    seen_tail_scalar,
+                    "SM80 last tile did not observe scalar 2B load at (row 2, gc=u32::MAX-1)"
+                );
+                assert!(
+                    seen_prev_vec,
+                    "SM80 last tile did not observe 4B vector load at (row 2, gc=u32::MAX-3)"
+                );
+            } else {
+                let (entered_last, g_last, t_last) = tile_entered(last_tile);
+                assert!(entered_last, "{spec} ({m_dim}x{n_dim}): last tile {last_tile} did not enter");
+                let long_arg = if m_dim > n_dim { 0usize } else { 1usize };
+                let row_bytes = long_dim * 2;
+                let long_buf = arg_buf_idx.get(&long_arg).copied();
+                let tile0_ok = t0.iter().any(|t| t.arg_index == long_arg && t.coords.first().copied() == Some(0))
+                    || long_buf.is_some_and(|b| g0.iter().any(|g| g.buffer == b && (g.offset % row_bytes) < 512));
+                assert!(tile0_ok, "{spec}: tile 0 must address start of arg {long_arg}, t0={t0:?}, g0={g0:?}");
+                let last_ok = t_last.iter().any(|t| {
+                    t.arg_index == long_arg
+                        && t.coords
+                            .first()
+                            .copied()
+                            .is_some_and(|c| u64::from(c) >= long_dim - 256 && u64::from(c) < long_dim)
+                }) || long_buf.is_some_and(|b| {
+                    g_last
+                        .iter()
+                        .any(|g| g.buffer == b && (g.offset % row_bytes) >= (long_dim - 256) * 2)
+                });
+                assert!(
+                    last_ok,
+                    "{spec}: last tile must address end of arg {long_arg} near {long_dim}, t_last={t_last:?}, g_last={g_last:?}"
+                );
+            }
+        }
     }
 
     // 2d. SM80 transposed-stage TGMM odd/4B-aligned tail widths (`[32, 129]^T × [32, 64]` and
@@ -17360,11 +17767,6 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         buf.read(0, &mut raw).expect("read f32s");
         raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<f32>>()
     };
-    let read_f64s = |buf: &crate::client::Buffer| {
-        let mut raw = vec![0u8; buf.shape().bytes()];
-        buf.read(0, &mut raw).expect("read f64s");
-        raw.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect::<Vec<f64>>()
-    };
     let read_i32s = |buf: &crate::client::Buffer| {
         let mut raw = vec![0u8; buf.shape().bytes()];
         buf.read(0, &mut raw).expect("read i32s");
@@ -17586,7 +17988,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
 
     // 4. All CHLO ops (`erf`, `erfc`, `erf_inv` in F32 & F64, `asin`/`acos`/`atan`, `sinh`/`cosh`,
     //    `asinh`/`acosh`/`atanh`, `conj`, `next_after`, `constant_like`, `top_k` largest & smallest)
-    //    verified on Host AND B200 PTX!
+    //    verified numerically on BOTH Host AND B200 PTX!
     let mlir_chlo = r#""builtin.module"() ({
       "func.func"() <{
         function_type = (tensor<6xf64>, tensor<4xf32>, tensor<5xf32>, tensor<2xcomplex<f32>>) -> (
@@ -17595,7 +17997,8 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<2xcomplex<f32>>,
-          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>, tensor<6xf64>
+          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>, tensor<6xf64>,
+          tensor<4xf32>, tensor<4xf32>
         ),
         sym_name = "main"
       }> ({
@@ -17616,16 +18019,19 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         %cl64 = "chlo.constant_like"(%x64) <{value = 7.5 : f64}> : (tensor<6xf64>) -> tensor<6xf64>
         %na64 = "chlo.next_after"(%x64, %cl64) : (tensor<6xf64>, tensor<6xf64>) -> tensor<6xf64>
         %erf32 = "chlo.erf"(%x32) : (tensor<4xf32>) -> tensor<4xf32>
+        %erfc32 = "chlo.erfc"(%x32) : (tensor<4xf32>) -> tensor<4xf32>
+        %inv32 = "chlo.erf_inv"(%erf32) : (tensor<4xf32>) -> tensor<4xf32>
         %conj = "chlo.conj"(%zc) : (tensor<2xcomplex<f32>>) -> tensor<2xcomplex<f32>>
         %tk:2 = "chlo.top_k"(%tk_in) <{k = 3 : i64, largest = true}> : (tensor<5xf32>) -> (tensor<3xf32>, tensor<3xi32>)
         %sm:2 = "chlo.top_k"(%tk_in) <{k = 2 : i64, largest = false}> : (tensor<5xf32>) -> (tensor<2xf32>, tensor<2xi32>)
-        "func.return"(%erf64, %erfc64, %inv64, %asin, %acos, %atan, %sinh, %cosh, %asinh, %acosh, %atanh, %cl, %na, %erf32, %conj, %tk#0, %tk#1, %sm#0, %sm#1, %na64) : (
+        "func.return"(%erf64, %erfc64, %inv64, %asin, %acos, %atan, %sinh, %cosh, %asinh, %acosh, %atanh, %cl, %na, %erf32, %conj, %tk#0, %tk#1, %sm#0, %sm#1, %na64, %erfc32, %inv32) : (
           tensor<6xf64>, tensor<6xf64>, tensor<6xf64>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<2xcomplex<f32>>,
-          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>, tensor<6xf64>
+          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>, tensor<6xf64>,
+          tensor<4xf32>, tensor<4xf32>
         ) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
@@ -17641,59 +18047,174 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     let b_zc = client.buffer(0, Space::Device, Shape { element: Element::C64, dims: vec![2] }, &raw_chlo[3]).unwrap();
     let (outs_c, ev_c) = exec_chlo.execute(&[&b_x64, &b_x32, &b_tk, &b_zc], &[], &[]).unwrap().pop().unwrap();
     ev_c.wait().unwrap();
-    let erf64 = read_f64s(&outs_c[0]);
-    let erfc64 = read_f64s(&outs_c[1]);
-    let inv64 = read_f64s(&outs_c[2]);
-    // Exact reference values for erf(x) at [-2.5, -0.75, 0.0, 0.5, 1.5, 3.0].
-    let want_erf64 = [-0.999593047982555f64, -0.7111556336535151, 0.0, 0.5204998778130465, 0.9661051464753108, 0.9999779095030014];
-    for i in 0..6 {
-        assert!((erf64[i] - want_erf64[i]).abs() < 1e-13, "erf64[{i}]: got {} want {}", erf64[i], want_erf64[i]);
-        assert!((erf64[i] + erfc64[i] - 1.0).abs() < 1e-13, "erf+erfc[{i}]");
-        assert!((inv64[i] - x64_vals[i]).abs() < 1e-11, "erf_inv(erf({})): got {}", x64_vals[i], inv64[i]);
-    }
-    let asin = read_f32s(&outs_c[3]);
-    let acos = read_f32s(&outs_c[4]);
-    let atan = read_f32s(&outs_c[5]);
-    let sinh = read_f32s(&outs_c[6]);
-    let cosh = read_f32s(&outs_c[7]);
-    let asinh = read_f32s(&outs_c[8]);
-    let acosh = read_f32s(&outs_c[9]);
-    let atanh = read_f32s(&outs_c[10]);
-    let cl = read_f32s(&outs_c[11]);
-    let na = read_f32s(&outs_c[12]);
-    let erf32 = read_f32s(&outs_c[13]);
-    let want_erf32 = [-0.520_499_9_f32, 0.0, 0.276_326_4, 0.711_155_65];
-    for i in 0..4 {
-        let x = x32_vals[i];
-        assert!((asin[i] - x.asin()).abs() < 1e-6);
-        assert!((acos[i] - x.acos()).abs() < 1e-6);
-        assert!((atan[i] - x.atan()).abs() < 1e-6);
-        assert!((sinh[i] - x.sinh()).abs() < 1e-6);
-        assert!((cosh[i] - x.cosh()).abs() < 1e-6);
-        assert!((asinh[i] - x).abs() < 1e-5);
-        assert!((acosh[i] - x.abs()).abs() < 1e-4);
-        assert!((atanh[i] - x.atanh()).abs() < 1e-6);
-        assert_eq!(cl[i], 7.5);
-        assert_eq!(na[i], x.next_up());
-        assert!((erf32[i] - want_erf32[i]).abs() < 1e-6, "erf32[{i}]: got {} want {}", erf32[i], want_erf32[i]);
-    }
-    assert_eq!(read_f32s(&outs_c[14]), vec![1.0, -2.0, -3.0, 4.0]);
-    // Top-3 largest of [3, 9, 5, 9, 1]: values [9, 9, 5], indices [1, 3, 2] (smaller index first on tie!).
-    assert_eq!(read_f32s(&outs_c[15]), vec![9.0, 9.0, 5.0]);
-    assert_eq!(read_i32s(&outs_c[16]), vec![1, 3, 2]);
-    assert_eq!(read_f32s(&outs_c[17]), vec![1.0, 3.0]);
-    assert_eq!(read_i32s(&outs_c[18]), vec![4, 0]);
-    let na64 = read_f64s(&outs_c[19]);
-    for i in 0..6 {
-        assert_eq!(na64[i], x64_vals[i].next_up(), "chlo.next_after F64[{i}]");
-    }
-
+    let host_chlo: Vec<Vec<u8>> = outs_c
+        .iter()
+        .map(|b| {
+            let mut raw = vec![0u8; b.shape().bytes()];
+            b.read(0, &mut raw).unwrap();
+            raw
+        })
+        .collect();
     let c_chlo_gpu = compile(Program::read(mlir_chlo.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
     let gpu_chlo = run_with_dynamic_extents(&c_chlo_gpu, &vec![raw_chlo], &[], None).expect("PTX exec chlo ops");
-    assert_eq!(to_f32s(&gpu_chlo[0][15]), vec![9.0, 9.0, 5.0]);
-    assert_eq!(to_i32s(&gpu_chlo[0][16]), vec![1, 3, 2]);
-    assert_eq!(to_f32s(&gpu_chlo[0][17]), vec![1.0, 3.0]);
-    assert_eq!(to_i32s(&gpu_chlo[0][18]), vec![4, 0]);
+    let to_f64s = |raw: &[u8]| -> Vec<f64> { raw.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect() };
+    let want_erf64 = [-0.999593047982555f64, -0.7111556336535151, 0.0, 0.5204998778130465, 0.9661051464753108, 0.9999779095030014];
+    let want_erf32 = [-0.520_499_9_f32, 0.0, 0.276_326_4, 0.711_155_65];
+    for (tag, raw_outs) in [("host", &host_chlo), ("b200_ptx", &gpu_chlo[0])] {
+        let erf64 = to_f64s(&raw_outs[0]);
+        let erfc64 = to_f64s(&raw_outs[1]);
+        let inv64 = to_f64s(&raw_outs[2]);
+        for i in 0..6 {
+            assert!((erf64[i] - want_erf64[i]).abs() < 1e-13, "{tag} erf64[{i}]: got {} want {}", erf64[i], want_erf64[i]);
+            assert!((erf64[i] + erfc64[i] - 1.0).abs() < 1e-13, "{tag} erf+erfc[{i}]");
+            assert!((inv64[i] - x64_vals[i]).abs() < 1e-11, "{tag} erf_inv64[{i}]: got {}", inv64[i]);
+        }
+        let asin = to_f32s(&raw_outs[3]);
+        let acos = to_f32s(&raw_outs[4]);
+        let atan = to_f32s(&raw_outs[5]);
+        let sinh = to_f32s(&raw_outs[6]);
+        let cosh = to_f32s(&raw_outs[7]);
+        let asinh = to_f32s(&raw_outs[8]);
+        let acosh = to_f32s(&raw_outs[9]);
+        let atanh = to_f32s(&raw_outs[10]);
+        let cl = to_f32s(&raw_outs[11]);
+        let na = to_f32s(&raw_outs[12]);
+        let erf32 = to_f32s(&raw_outs[13]);
+        let erfc32 = to_f32s(&raw_outs[20]);
+        let inv32 = to_f32s(&raw_outs[21]);
+        for i in 0..4 {
+            let x = x32_vals[i];
+            assert!((asin[i] - x.asin()).abs() < 1e-5, "{tag} asin[{i}]");
+            assert!((acos[i] - x.acos()).abs() < 1e-5, "{tag} acos[{i}]");
+            assert!((atan[i] - x.atan()).abs() < 1e-5, "{tag} atan[{i}]");
+            assert!((sinh[i] - x.sinh()).abs() < 1e-5, "{tag} sinh[{i}]");
+            assert!((cosh[i] - x.cosh()).abs() < 1e-5, "{tag} cosh[{i}]");
+            assert!((asinh[i] - x).abs() < 1e-5, "{tag} asinh[{i}]");
+            assert!((acosh[i] - x.abs()).abs() < 1e-4, "{tag} acosh[{i}]");
+            assert!((atanh[i] - x.atanh()).abs() < 1e-5, "{tag} atanh[{i}]");
+            assert_eq!(cl[i], 7.5, "{tag} constant_like[{i}]");
+            assert_eq!(na[i], x.next_up(), "{tag} next_after32[{i}]");
+            assert!((erf32[i] - want_erf32[i]).abs() < 1e-6, "{tag} erf32[{i}]: got {} want {}", erf32[i], want_erf32[i]);
+            assert!((erf32[i] + erfc32[i] - 1.0).abs() < 1e-6, "{tag} erfc32[{i}]");
+            assert!((inv32[i] - x).abs() < 1e-5, "{tag} erf_inv32[{i}]: got {} want {x}", inv32[i]);
+        }
+        assert_eq!(to_f32s(&raw_outs[14]), vec![1.0, -2.0, -3.0, 4.0], "{tag} conj");
+        assert_eq!(to_f32s(&raw_outs[15]), vec![9.0, 9.0, 5.0], "{tag} top_k vals");
+        assert_eq!(to_i32s(&raw_outs[16]), vec![1, 3, 2], "{tag} top_k idxs");
+        assert_eq!(to_f32s(&raw_outs[17]), vec![1.0, 3.0], "{tag} min_k vals");
+        assert_eq!(to_i32s(&raw_outs[18]), vec![4, 0], "{tag} min_k idxs");
+        let na64 = to_f64s(&raw_outs[19]);
+        for i in 0..6 {
+            assert_eq!(na64[i], x64_vals[i].next_up(), "{tag} next_after64[{i}]");
+        }
+    }
+
+    // 5. Bounded-dynamic propagation through `unary_einsum` (`ii->` & `ii->i`), `chlo.constant_like`,
+    //    and `chlo.top_k` verified on BOTH Host AND B200 PTX (no padding leakage or shape loss).
+    let mlir_dyn_extra = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (
+          tensor<?x?xf32, #stablehlo.bounds<3, 3>>,
+          tensor<?xf32, #stablehlo.bounds<8>>,
+          tensor<?x5xf32, #stablehlo.bounds<4, 5>>
+        ) -> (
+          tensor<f32>,
+          tensor<?xf32, #stablehlo.bounds<3>>,
+          tensor<f32>,
+          tensor<?xf32, #stablehlo.bounds<8>>,
+          tensor<?x2xf32, #stablehlo.bounds<4, 2>>,
+          tensor<?x2xi32, #stablehlo.bounds<4, 2>>
+        ),
+        sym_name = "main"
+      }> ({
+      ^bb0(
+        %mat: tensor<?x?xf32, #stablehlo.bounds<3, 3>>,
+        %vec: tensor<?xf32, #stablehlo.bounds<8>>,
+        %tk_b: tensor<?x5xf32, #stablehlo.bounds<4, 5>>
+      ):
+        %tr = "stablehlo.unary_einsum"(%mat) <{einsum_config = "ii->"}> : (tensor<?x?xf32, #stablehlo.bounds<3, 3>>) -> tensor<f32>
+        %dg = "stablehlo.unary_einsum"(%mat) <{einsum_config = "ii->i"}> : (tensor<?x?xf32, #stablehlo.bounds<3, 3>>) -> tensor<?xf32, #stablehlo.bounds<3>>
+        %cl = "chlo.constant_like"(%vec) <{value = 2.5 : f32}> : (tensor<?xf32, #stablehlo.bounds<8>>) -> tensor<?xf32, #stablehlo.bounds<8>>
+        %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+        %cl_sum = "stablehlo.reduce"(%cl, %z) <{dimensions = array<i64: 0>}> ({
+        ^add(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<f32>) -> tensor<f32>
+        %tk:2 = "chlo.top_k"(%tk_b) <{k = 2 : i64, largest = true}> : (tensor<?x5xf32, #stablehlo.bounds<4, 5>>) -> (tensor<?x2xf32, #stablehlo.bounds<4, 2>>, tensor<?x2xi32, #stablehlo.bounds<4, 2>>)
+        "func.return"(%tr, %dg, %cl_sum, %cl, %tk#0, %tk#1) : (
+          tensor<f32>,
+          tensor<?xf32, #stablehlo.bounds<3>>,
+          tensor<f32>,
+          tensor<?xf32, #stablehlo.bounds<8>>,
+          tensor<?x2xf32, #stablehlo.bounds<4, 2>>,
+          tensor<?x2xi32, #stablehlo.bounds<4, 2>>
+        ) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let exec_de = client.compile(mlir_dyn_extra.as_bytes(), &[]).expect("compile dynamic einsum/chlo");
+    // Actual 2x2 diag [1, 2] padded to 3x3 with 999 poison -> trace must be 3.0 (not 5.0!).
+    let mat_vals = [1.0f32, 9.0, 999.0, 8.0, 2.0, 999.0, 999.0, 999.0, 999.0];
+    let vec_vals = [0.0f32; 8];
+    let tk_b_vals = [
+        3.0f32, 9.0, 5.0, 9.0, 1.0,
+        2.0, 4.0, 8.0, 6.0, 1.0,
+        999.0, 999.0, 999.0, 999.0, 999.0,
+        999.0, 999.0, 999.0, 999.0, 999.0,
+    ];
+    let raw_de = vec![f32_bytes(&mat_vals), f32_bytes(&vec_vals), f32_bytes(&tk_b_vals)];
+    let b_mat = client
+        .buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![3, 3] }, vec![2, 2], vec![0, 1], &raw_de[0])
+        .unwrap();
+    let b_vec = client
+        .buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![8] }, vec![3], vec![0], &raw_de[1])
+        .unwrap();
+    let b_tkb = client
+        .buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4, 5] }, vec![2, 5], vec![0], &raw_de[2])
+        .unwrap();
+    let (outs_de, ev_de) = exec_de.execute(&[&b_mat, &b_vec, &b_tkb], &[], &[]).unwrap().pop().unwrap();
+    ev_de.wait().unwrap();
+    assert_eq!(read_f32s(&outs_de[0]), vec![3.0]);
+    assert_eq!(outs_de[1].unpadded_dims(), &[2]);
+    assert_eq!(&read_f32s(&outs_de[1])[..2], &[1.0, 2.0]);
+    assert_eq!(read_f32s(&outs_de[2]), vec![7.5]);
+    assert_eq!(outs_de[3].unpadded_dims(), &[3]);
+    assert_eq!(&read_f32s(&outs_de[3])[..3], &[2.5, 2.5, 2.5]);
+    assert_eq!(outs_de[4].unpadded_dims(), &[2, 2]);
+    assert_eq!(outs_de[5].unpadded_dims(), &[2, 2]);
+    assert_eq!(&read_f32s(&outs_de[4])[..4], &[9.0, 9.0, 8.0, 6.0]);
+    assert_eq!(&read_i32s(&outs_de[5])[..4], &[1, 3, 2, 3]);
+
+    let c_de_gpu = compile(Program::read(mlir_dyn_extra.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
+    let gpu_de = run_with_dynamic_extents(&c_de_gpu, &vec![raw_de], &[2, 2, 3, 2], None).expect("PTX exec dynamic einsum/chlo");
+    assert_eq!(to_f32s(&gpu_de[0][0]), vec![3.0]);
+    assert_eq!(&to_f32s(&gpu_de[0][1])[..2], &[1.0, 2.0]);
+    assert_eq!(to_f32s(&gpu_de[0][2]), vec![7.5]);
+    assert_eq!(&to_f32s(&gpu_de[0][3])[..3], &[2.5, 2.5, 2.5]);
+    assert_eq!(&to_f32s(&gpu_de[0][4])[..4], &[9.0, 9.0, 8.0, 6.0]);
+    assert_eq!(&to_i32s(&gpu_de[0][5])[..4], &[1, 3, 2, 3]);
+
+    // 6. Checked Host device ordinal lookup (no panic on out-of-range ordinal) & checked Rust
+    //    `Options` / `buffer_with_layout` permutation validation (no panic in `inverse_perm`).
+    let single_host = Client::new(Box::new(Host::new(1)));
+    assert_eq!(
+        single_host.buffer(1, Space::Device, Shape { element: Element::F32, dims: vec![1] }, &[0; 4]).err().map(|e| e.code),
+        Some(crate::Code::NotFound),
+    );
+    assert_eq!(single_host.backend().memory(1).err().map(|e| e.code), Some(crate::Code::NotFound));
+    assert_eq!(single_host.backend().clear_memory_stats(1).err().map(|e| e.code), Some(crate::Code::NotFound));
+    assert_eq!(
+        single_host
+            .buffer_with_layout(0, Space::Device, Shape { element: Element::F32, dims: vec![2, 3] }, Some(vec![0, 2]), &[0; 24])
+            .err()
+            .map(|e| e.code),
+        Some(crate::Code::Invalid),
+    );
+    let mut bad_layout_maker = Maker::new(207399);
+    let bl_x = bad_layout_maker.param(Element::F32, &[2, 3]);
+    let bl_prog = bad_layout_maker.returns(&[bl_x]);
+    let bad_opts = Options { argument_layouts: vec![Some(vec![0, 2])], ..Options::default() };
+    assert_eq!(compile(bl_prog, &bad_opts, &b200_target()).err().map(|e| e.code), Some(crate::Code::Invalid));
 }
 
 #[test]

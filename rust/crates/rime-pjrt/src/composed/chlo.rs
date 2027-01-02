@@ -22,54 +22,197 @@ impl Maker<'_> {
         self.like(Op::Fma, &[a, b, c])
     }
 
-    /// Computes `(erf(|x|), erfc(|x|))` for non-negative `ax` in working float type `w` (`F32` or `F64`)
-    /// using Kummer's positive-term series on `[0, split)` and Laplace's positive continued fraction
-    /// on `[split, inf)` (zero catastrophic cancellation and full machine precision on both `F32`/`F64`).
-    fn erf_erfc_pos(&mut self, ax: Value) -> (Value, Value) {
-        let Shape { element: w, dims } = self.shape(ax);
-        let is_f64 = w == Element::F64;
-        let (split, kummer_n, cf_m) = if is_f64 { (2.0, 36usize, 40usize) } else { (1.25, 22usize, 24usize) };
-        let one = self.float_splat(w, &dims, 1.0);
-        let two = self.float_splat(w, &dims, 2.0);
-        let inv_sqrt_pi = self.float_splat(w, &dims, std::f64::consts::FRAC_2_SQRT_PI * 0.5);
-        let two_over_sqrt_pi = self.float_splat(w, &dims, std::f64::consts::FRAC_2_SQRT_PI);
+    fn horner(&mut self, x: Value, coeffs: &[f64]) -> Value {
+        let Shape { element: w, dims } = self.shape(x);
+        let mut acc = self.float_splat(w, &dims, coeffs[0]);
+        for &c in &coeffs[1..] {
+            let cv = self.float_splat(w, &dims, c);
+            acc = self.fma(acc, x, cv);
+        }
+        acc
+    }
 
+    /// Eigen/XLA single-precision rational `erf(x)` (matching `rime-ptx` `hooks/emit.rs`).
+    fn erf_f32(&mut self, x: Value) -> Value {
+        const ALPHA: [f64; 7] = [
+            -2.726_142_3e-10,
+            2.770_681_4e-08,
+            -2.101_024e-06,
+            -5.692_506_4e-05,
+            -7.349_906_3e-04,
+            -2.954_6e-03,
+            -1.609_603_3e-02,
+        ];
+        const BETA: [f64; 5] = [
+            -1.456_607_2e-05,
+            -2.133_740_6e-04,
+            -1.682_827e-03,
+            -7.373_329_2e-03,
+            -1.426_474e-02,
+        ];
+        let Shape { element: w, dims } = self.shape(x);
+        let lo = self.float_splat(w, &dims, -4.0);
+        let hi = self.float_splat(w, &dims, 4.0);
+        let neg_one = self.float_splat(w, &dims, -1.0);
+        let one = self.float_splat(w, &dims, 1.0);
+        let xc = self.op(Op::Clamp, &[lo, x, hi], w, &dims);
+        let x2 = self.binary(Binary::Multiply, xc, xc);
+        let p = self.horner(x2, &ALPHA);
+        let num = self.binary(Binary::Multiply, p, xc);
+        let den = self.horner(x2, &BETA);
+        let raw = self.binary(Binary::Divide, num, den);
+        self.op(Op::Clamp, &[neg_one, raw, one], w, &dims)
+    }
+
+    /// Cephes rational `erf(|x|)` on `[0, 1]` for `F64`.
+    fn erf_f64_small(&mut self, ax: Value) -> Value {
+        const T: [f64; 5] = [
+            9.604_973_739_870_516e0,
+            9.002_601_972_038_427e1,
+            2.232_005_345_946_843e3,
+            7.003_325_141_128_051e3,
+            5.559_230_130_103_949_6e4,
+        ];
+        const U: [f64; 6] = [
+            1.0,
+            3.356_171_416_475_031e1,
+            5.213_579_497_801_527e2,
+            4.594_323_829_709_801e3,
+            2.262_900_006_138_909_4e4,
+            4.926_739_426_086_359e4,
+        ];
+        let ax2 = self.binary(Binary::Multiply, ax, ax);
+        let num = self.binary(Binary::Multiply, ax, self.horner(ax2, &T));
+        let den = self.horner(ax2, &U);
+        self.binary(Binary::Divide, num, den)
+    }
+
+    /// Cephes rational `erfc(|x|)` for `|x| >= 1.0` (`P/Q` on `[1, 8)`, `R/S` on `[8, inf)` for `F64`;
+    /// `P/Q` on `[1, 10.5]` for `F32`, with `exp(-ax^2)` underflowing cleanly past the cutoff).
+    fn erfc_pos_large(&mut self, ax: Value) -> Value {
+        const P: [f64; 9] = [
+            2.461_969_814_735_305e-10,
+            5.641_895_648_310_688e-1,
+            7.463_210_564_422_699e0,
+            4.863_719_709_856_814e1,
+            1.965_208_329_560_771e2,
+            5.264_451_949_954_774e2,
+            9.345_285_271_719_576e2,
+            1.027_551_886_895_157_1e3,
+            5.575_353_353_693_993e2,
+        ];
+        const Q: [f64; 9] = [
+            1.0,
+            1.322_819_511_547_45e1,
+            8.670_721_408_859_897e1,
+            3.549_377_788_878_199e2,
+            9.757_085_017_432_055e2,
+            1.823_909_166_879_097_4e3,
+            2.246_337_608_187_109_8e3,
+            1.656_663_091_941_613_5e3,
+            5.575_353_408_177_277e2,
+        ];
+        const R: [f64; 6] = [
+            5.641_895_835_477_551e-1,
+            1.275_366_707_599_781e0,
+            5.019_050_422_511_805e0,
+            6.160_210_979_930_536e0,
+            7.409_742_699_504_489e0,
+            2.978_866_653_721_002_4e0,
+        ];
+        const S: [f64; 7] = [
+            1.0,
+            2.260_528_632_201_172_8e0,
+            9.396_035_249_380_014e0,
+            1.204_895_398_080_966_6e1,
+            1.708_144_507_475_659e1,
+            9.608_968_090_632_859e0,
+            3.369_076_451_000_815e0,
+        ];
+        let Shape { element: w, dims } = self.shape(ax);
         let ax2 = self.binary(Binary::Multiply, ax, ax);
         let neg_ax2 = self.unary(Unary::Negate, ax2);
         let exp_neg_ax2 = self.unary(Unary::Exp, neg_ax2);
-
-        // Kummer's series: `erf(ax) = (2/sqrt(pi)) * ax * exp(-ax^2) * S(2*ax^2)`
-        // where `S(z) = 1 + (z/3)*(1 + (z/5)*(...))`.
-        let z = self.binary(Binary::Multiply, two, ax2);
-        let mut s = one;
-        for k in (1..=kummer_n).rev() {
-            let inv_denom = self.float_splat(w, &dims, 1.0 / (2 * k + 1) as f64);
-            let scale = self.binary(Binary::Multiply, z, inv_denom);
-            s = self.fma(s, scale, one);
+        let one = self.float_splat(w, &dims, 1.0);
+        if w == Element::F32 {
+            let cap = self.float_splat(w, &dims, 10.5);
+            let safe_ax = self.op(Op::Clamp, &[one, ax, cap], w, &dims);
+            let num = self.horner(safe_ax, &P);
+            let den = self.horner(safe_ax, &Q);
+            let ratio = self.binary(Binary::Divide, num, den);
+            return self.binary(Binary::Multiply, exp_neg_ax2, ratio);
         }
-        let erf_small = self.binary(Binary::Multiply, two_over_sqrt_pi, ax);
-        let erf_small = self.binary(Binary::Multiply, erf_small, exp_neg_ax2);
-        let erf_small = self.binary(Binary::Multiply, erf_small, s);
-        let erfc_small = self.binary(Binary::Subtract, one, erf_small);
+        let eight = self.float_splat(w, &dims, 8.0);
+        let cap = self.float_splat(w, &dims, 27.5);
+        let mid_ax = self.op(Op::Clamp, &[one, ax, eight], w, &dims);
+        let hi_ax = self.op(Op::Clamp, &[eight, ax, cap], w, &dims);
+        let p_mid = self.horner(mid_ax, &P);
+        let q_mid = self.horner(mid_ax, &Q);
+        let r_mid = self.binary(Binary::Divide, p_mid, q_mid);
+        let p_hi = self.horner(hi_ax, &R);
+        let q_hi = self.horner(hi_ax, &S);
+        let r_hi = self.binary(Binary::Divide, p_hi, q_hi);
+        let is_mid = self.compare(Compare::Lt, ax, eight);
+        let ratio = self.select(is_mid, r_mid, r_hi);
+        self.binary(Binary::Multiply, exp_neg_ax2, ratio)
+    }
 
-        // Laplace's continued fraction for `ax >= split`:
-        // `erfc(ax) = exp(-ax^2) / (sqrt(pi) * cf)`, `cf = ax + (1/2)/(ax + (2/2)/(ax + ...))`.
-        let split_c = self.float_splat(w, &dims, split);
-        let is_large = self.compare(Compare::Ge, ax, split_c);
-        let safe_ax = self.select(is_large, ax, split_c);
-        let mut cf = safe_ax;
-        for k in (1..=cf_m).rev() {
-            let num = self.float_splat(w, &dims, 0.5 * k as f64);
-            let ratio = self.binary(Binary::Divide, num, cf);
-            cf = self.binary(Binary::Add, safe_ax, ratio);
-        }
-        let erfc_large = self.binary(Binary::Multiply, exp_neg_ax2, inv_sqrt_pi);
-        let erfc_large = self.binary(Binary::Divide, erfc_large, cf);
-        let erf_large = self.binary(Binary::Subtract, one, erfc_large);
+    /// Computes `(erf(|x|), erfc(|x|))` for `F64` via Cephes rational approximants (1 division per branch).
+    fn erf_erfc_f64_pos(&mut self, ax: Value) -> (Value, Value) {
+        let Shape { element: w, dims } = self.shape(ax);
+        let one = self.float_splat(w, &dims, 1.0);
+        let is_small = self.compare(Compare::Lt, ax, one);
+        let small_ax = self.select(is_small, ax, one);
+        let erf_s = self.erf_f64_small(small_ax);
+        let erfc_s = self.binary(Binary::Subtract, one, erf_s);
+        let erfc_l = self.erfc_pos_large(ax);
+        let erf_l = self.binary(Binary::Subtract, one, erfc_l);
+        (self.select(is_small, erf_s, erf_l), self.select(is_small, erfc_s, erfc_l))
+    }
 
-        let erf_pos = self.select(is_large, erf_large, erf_small);
-        let erfc_pos = self.select(is_large, erfc_large, erfc_small);
-        (erf_pos, erfc_pos)
+    /// Giles (2010) piecewise Horner polynomial for `erf_inv(|y|)` on `0 <= |y| < 1` (0 divisions).
+    fn giles_erf_inv_pos(&mut self, safe_ay: Value) -> Value {
+        const CENTRAL: [f64; 9] = [
+            2.810_226_36e-08,
+            3.432_739_39e-07,
+            -3.523_387_7e-06,
+            -4.391_506_54e-06,
+            2.185_808_7e-04,
+            -1.253_725_03e-03,
+            -4.177_681_64e-03,
+            2.466_407_27e-01,
+            1.501_409_41,
+        ];
+        const TAIL: [f64; 9] = [
+            -2.002_142_57e-04,
+            1.009_505_58e-04,
+            1.349_343_22e-03,
+            -3.673_428_44e-03,
+            5.739_507_73e-03,
+            -7.622_461_3e-03,
+            9.438_870_47e-03,
+            1.001_674_06,
+            2.832_976_82,
+        ];
+        let Shape { element: w, dims } = self.shape(safe_ay);
+        let neg_ay = self.unary(Unary::Negate, safe_ay);
+        let l1 = self.unary(Unary::LogPlusOne, neg_ay);
+        let l2 = self.unary(Unary::LogPlusOne, safe_ay);
+        let sum_l = self.binary(Binary::Add, l1, l2);
+        let w_val = self.unary(Unary::Negate, sum_l);
+
+        let five = self.float_splat(w, &dims, 5.0);
+        let two_half = self.float_splat(w, &dims, 2.5);
+        let three = self.float_splat(w, &dims, 3.0);
+        let is_central = self.compare(Compare::Lt, w_val, five);
+        let wc = self.binary(Binary::Subtract, w_val, two_half);
+        let wt_in = self.binary(Binary::Maximum, w_val, five);
+        let wt_root = self.unary(Unary::Sqrt, wt_in);
+        let wt = self.binary(Binary::Subtract, wt_root, three);
+        let p_c = self.horner(wc, &CENTRAL);
+        let p_t = self.horner(wt, &TAIL);
+        let poly = self.select(is_central, p_c, p_t);
+        self.binary(Binary::Multiply, poly, safe_ay)
     }
 
     /// Lowers a unary CHLO float/complex op (`erf`, `erfc`, `erf_inv`, `asin`, `acos`, `atan`,
@@ -199,17 +342,29 @@ impl Maker<'_> {
                 self.binary(Binary::Multiply, half, diff)
             }
             "erf" => {
-                let ax = self.unary(Unary::Abs, xw);
-                let (erf_pos, _) = self.erf_erfc_pos(ax);
-                let neg_erf = self.unary(Unary::Negate, erf_pos);
-                let is_neg = self.compare(Compare::Lt, xw, zero);
-                let is_zero = self.compare(Compare::Eq, xw, zero);
-                let signed = self.select(is_neg, neg_erf, erf_pos);
-                self.select(is_zero, xw, signed)
+                if w == Element::F32 {
+                    self.erf_f32(xw)
+                } else {
+                    let ax = self.unary(Unary::Abs, xw);
+                    let (erf_pos, _) = self.erf_erfc_f64_pos(ax);
+                    let neg_erf = self.unary(Unary::Negate, erf_pos);
+                    let is_neg = self.compare(Compare::Lt, xw, zero);
+                    let is_zero = self.compare(Compare::Eq, xw, zero);
+                    let signed = self.select(is_neg, neg_erf, erf_pos);
+                    self.select(is_zero, xw, signed)
+                }
             }
             "erfc" => {
                 let ax = self.unary(Unary::Abs, xw);
-                let (_, erfc_pos) = self.erf_erfc_pos(ax);
+                let erfc_pos = if w == Element::F32 {
+                    let is_small = self.compare(Compare::Lt, ax, one);
+                    let erf_s = self.erf_f32(ax);
+                    let erfc_s = self.binary(Binary::Subtract, one, erf_s);
+                    let erfc_l = self.erfc_pos_large(ax);
+                    self.select(is_small, erfc_s, erfc_l)
+                } else {
+                    self.erf_erfc_f64_pos(ax).1
+                };
                 let is_neg = self.compare(Compare::Lt, xw, zero);
                 let refl = self.binary(Binary::Subtract, two, erfc_pos);
                 self.select(is_neg, refl, erfc_pos)
@@ -223,33 +378,14 @@ impl Maker<'_> {
                 let is_in_range = self.compare(Compare::Lt, ay, one);
                 let safe_ay = self.select(is_in_range, ay, half);
 
-                // Winitzki analytical initial guess: `a = 8*(pi - 3) / (3*pi*(4 - pi))`.
-                const PI: f64 = std::f64::consts::PI;
-                let a_val = 8.0 * (PI - 3.0) / (3.0 * PI * (4.0 - PI));
-                let inv_a = self.float_splat(w, &dims, 1.0 / a_val);
-                let two_over_pi_a = self.float_splat(w, &dims, 2.0 / (PI * a_val));
-                let neg_ay = self.unary(Unary::Negate, safe_ay);
-                let s1 = self.unary(Unary::LogPlusOne, neg_ay);
-                let s2 = self.unary(Unary::LogPlusOne, safe_ay);
-                let s = self.binary(Binary::Add, s1, s2);
-                let half_s = self.binary(Binary::Multiply, half, s);
-                let t = self.binary(Binary::Add, two_over_pi_a, half_s);
-                let t2 = self.binary(Binary::Multiply, t, t);
-                let s_over_a = self.binary(Binary::Multiply, s, inv_a);
-                let rad1 = self.binary(Binary::Subtract, t2, s_over_a);
-                let rad1 = self.binary(Binary::Maximum, rad1, zero);
-                let root1 = self.unary(Unary::Sqrt, rad1);
-                let rad2 = self.binary(Binary::Subtract, root1, t);
-                let rad2 = self.binary(Binary::Maximum, rad2, zero);
-                let mut cur = self.unary(Unary::Sqrt, rad2);
-
-                // Two cubic-convergence Halley iterations reach `< 1 ULP` across `(-1, 1)` in both F32 & F64.
-                let tail_thresh = self.float_splat(w, &dims, 0.75);
-                let is_tail = self.compare(Compare::Gt, safe_ay, tail_thresh);
-                let one_minus_ay = self.binary(Binary::Subtract, one, safe_ay);
-                let two_over_sqrt_pi = self.float_splat(w, &dims, std::f64::consts::FRAC_2_SQRT_PI);
-                for _ in 0..2 {
-                    let (erf_cur, erfc_cur) = self.erf_erfc_pos(cur);
+                let mut cur = self.giles_erf_inv_pos(safe_ay);
+                if w == Element::F64 {
+                    // One cubic-convergence Halley step lifts Giles's ~7-digit seed to full `F64` precision.
+                    let tail_thresh = self.float_splat(w, &dims, 0.75);
+                    let is_tail = self.compare(Compare::Gt, safe_ay, tail_thresh);
+                    let one_minus_ay = self.binary(Binary::Subtract, one, safe_ay);
+                    let two_over_sqrt_pi = self.float_splat(w, &dims, std::f64::consts::FRAC_2_SQRT_PI);
+                    let (erf_cur, erfc_cur) = self.erf_erfc_f64_pos(cur);
                     let diff_mid = self.binary(Binary::Subtract, erf_cur, safe_ay);
                     let diff_tail = self.binary(Binary::Subtract, one_minus_ay, erfc_cur);
                     let diff = self.select(is_tail, diff_tail, diff_mid);
@@ -368,6 +504,15 @@ impl Maker<'_> {
         let body = self.bodies.len();
         self.bodies.push(Body { args: vec![a_val, b_val, a_idx, b_idx], nodes: cmp_nodes, results: vec![before] });
 
+        if k == dims[last] {
+            self.nodes.push(Node {
+                op: Op::Sort { dim: last, body },
+                operands: vec![operand, idx],
+                results: vec![results[0], results[1]],
+                captures: Vec::new(),
+            });
+            return;
+        }
         let sorted_val = self.value(el, &dims);
         let sorted_idx = self.value(Element::S32, &dims);
         self.nodes.push(Node {
@@ -376,9 +521,19 @@ impl Maker<'_> {
             results: vec![sorted_val, sorted_idx],
             captures: Vec::new(),
         });
-        let top_val = self.slice(sorted_val, last, (0, k));
-        let top_idx = self.slice(sorted_idx, last, (0, k));
-        self.becomes(top_val, results[0]);
-        self.becomes(top_idx, results[1]);
+        let start = vec![0; dims.len()];
+        let stride = vec![1; dims.len()];
+        self.nodes.push(Node {
+            op: Op::Slice { start: start.clone(), stride: stride.clone() },
+            operands: vec![sorted_val],
+            results: vec![results[0]],
+            captures: Vec::new(),
+        });
+        self.nodes.push(Node {
+            op: Op::Slice { start, stride },
+            operands: vec![sorted_idx],
+            results: vec![results[1]],
+            captures: Vec::new(),
+        });
     }
 }

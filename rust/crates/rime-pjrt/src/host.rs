@@ -65,6 +65,13 @@ impl Host {
             stats: (0..count).map(|_| Arc::default()).collect(),
         }
     }
+
+    fn local_stats(&self, device: i64) -> Result<&Arc<HostStats>, Error> {
+        let local = self.target.topology.local(device)?;
+        self.stats
+            .get(local)
+            .ok_or_else(|| Error::not_found(format!("host has no device {device}")))
+    }
 }
 
 struct HostMemory {
@@ -187,13 +194,11 @@ impl Backend for Host {
     }
 
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
-        let local = self.target.topology.local(device)?;
-        let (in_use, peak) = self.stats[local].snapshot();
-        let limit = self.target.memory_of(device).unwrap_or(i64::MAX as u64);
+        let (in_use, peak) = self.local_stats(device)?.snapshot();
         Ok(Some(Held {
             in_use,
             peak: Some(peak),
-            limit,
+            limit: self.target.memory_of(device),
             pool: None,
             reserved: None,
             peak_allocated: Some(peak),
@@ -201,17 +206,15 @@ impl Backend for Host {
     }
 
     fn clear_memory_stats(&self, device: i64) -> Result<(), Error> {
-        let local = self.target.topology.local(device)?;
-        self.stats[local].clear_peak();
+        self.local_stats(device)?.clear_peak();
         Ok(())
     }
 
     /// The host's memory, whichever the device's is to be.
     fn allocate(&self, device: i64, _: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
-        let local = self.target.topology.local(device)?;
+        let stats = Arc::clone(self.local_stats(device)?);
         // Its devices' memory is the host's.
         let held = eval::zeroed(bytes).map_err(|_| Error::exhausted(format!("no memory for {bytes} bytes of a device's")))?;
-        let stats = Arc::clone(&self.stats[local]);
         let len = bytes as u64;
         stats.add(len);
         Ok(Arc::new(HostMemory { bytes: RwLock::new(held), len, stats }))
@@ -225,7 +228,7 @@ impl Backend for Host {
         release: Release,
         _: Option<u64>,
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
-        self.target.topology.local(device)?;
+        self.local_stats(device)?;
         let view = HostView { address, bytes, release: std::sync::Mutex::new(Some(release)) };
         Ok((Arc::new(view), Event::over(Ok(()))))
     }

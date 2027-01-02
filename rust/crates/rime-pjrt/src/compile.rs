@@ -717,11 +717,7 @@ pub(crate) fn fit(program: &Program, options: &Options) -> Result<(), Error> {
         for (i, layout) in options.argument_layouts.iter().enumerate() {
             if let Some(order) = layout {
                 let rank = program.values[main_body.args[i]].dims.len();
-                if order.len() != rank {
-                    return Err(Error::invalid(format!(
-                        "argument {i} layout {order:?} does not match rank {rank}"
-                    )));
-                }
+                crate::options::validate_minor_to_major_usize(order, rank)?;
             }
         }
     }
@@ -736,11 +732,7 @@ pub(crate) fn fit(program: &Program, options: &Options) -> Result<(), Error> {
         for (i, layout) in options.result_layouts.iter().enumerate() {
             if let Some(order) = layout {
                 let rank = program.values[main_body.results[i]].dims.len();
-                if order.len() != rank {
-                    return Err(Error::invalid(format!(
-                        "result {i} layout {order:?} does not match rank {rank}"
-                    )));
-                }
+                crate::options::validate_minor_to_major_usize(order, rank)?;
             }
         }
     }

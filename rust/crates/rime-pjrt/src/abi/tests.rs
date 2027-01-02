@@ -951,7 +951,7 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
             Ok(Some(Held {
                 in_use: 2 << 20,
                 peak: Some(10 << 20),
-                limit: 80 << 30,
+                limit: Some(80 << 30),
                 pool: Some((12 << 20, 16 << 20)),
                 reserved: Some((0, 4 << 20)),
                 peak_allocated: Some(14 << 20),
@@ -993,6 +993,8 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
         stats.device = device;
         assert_eq!(outcome(STATS_API.0.Device_MemoryStats.unwrap()(&raw mut stats)), Ok(()));
         assert_eq!(stats.bytes_in_use, 2 << 20);
+        assert!(stats.bytes_limit_is_set);
+        assert_eq!(stats.bytes_limit, 80 << 30);
         assert!(stats.peak_bytes_in_use_is_set);
         assert_eq!(stats.peak_bytes_in_use, 10 << 20);
         assert!(stats.bytes_reserved_is_set);
@@ -1005,6 +1007,17 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
         destroy.struct_size = size_of::<PJRT_Client_Destroy_Args>();
         destroy.client = create.client;
         assert_eq!(outcome(STATS_API.0.Client_Destroy.unwrap()(&raw mut destroy)), Ok(()));
+
+        // Default Host backend has no configured memory cap: `bytes_limit_is_set` must stay false.
+        let host_client = get!(Client_Create(PJRT_Client_Create_Args {})).client;
+        let host_dev = devices(host_client)[0];
+        let mut host_stats: PJRT_Device_MemoryStats_Args = std::mem::zeroed();
+        host_stats.struct_size = size_of::<PJRT_Device_MemoryStats_Args>();
+        host_stats.device = host_dev;
+        assert_eq!(outcome(API.0.Device_MemoryStats.unwrap()(&raw mut host_stats)), Ok(()));
+        assert!(!host_stats.bytes_limit_is_set);
+        assert_eq!(host_stats.bytes_limit, 0);
+        get!(Client_Destroy(PJRT_Client_Destroy_Args { client: host_client }));
     }
 }
 
@@ -4460,36 +4473,79 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     let out_buf = run(reloaded, &raw mut exec_opts, in_buf);
     let out_l = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args { buffer: out_buf })).layout;
     assert_eq!(list(unsafe { out_l.value.tiled.minor_to_major }, unsafe { out_l.value.tiled.minor_to_major_size }), &[1, 0, 2]);
-    // Reading to default row-major host layout unpermutes to exact logical `[2, 4, 6, 8, 10, 12]`.
-    assert_eq!(values(out_buf), vec![2.0, 4.0, 6.0, 8.0, 10.0, 12.0]);
-    // Reading directly into matching `{1,0,2}` host layout hits contiguous order (`[2, 8, 4, 10, 6, 12]`).
-    let out_m2m = [1i64, 0, 2];
-    let matching_host = PJRT_Buffer_MemoryLayout {
+    // Per `PJRT_Buffer_ToHostBuffer_Args`, null `host_layout` copies the source buffer's physical layout (`{1,0,2}`):
+    // `[2, 8, 4, 10, 6, 12]`.
+    assert_eq!(values(out_buf), vec![2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
+    let read_with_layout = |m2m: &[i64]| -> [f32; 6] {
+        let host_l = PJRT_Buffer_MemoryLayout {
+            struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+            extension_start: null_mut(),
+            value: PJRT_Buffer_MemoryLayout_Value {
+                tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                    struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                    extension_start: null_mut(),
+                    minor_to_major: m2m.as_ptr(),
+                    minor_to_major_size: m2m.len(),
+                    tile_dims: null_mut(),
+                    tile_dim_sizes: null_mut(),
+                    num_tiles: 0,
+                },
+            },
+            type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+        };
+        let mut out = [0.0f32; 6];
+        let rd = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+            src: out_buf,
+            host_layout: (&raw const host_l).cast_mut(),
+            dst: out.as_mut_ptr().cast(),
+            dst_size: size_of_val(&out),
+        }));
+        get!(Event_Await(PJRT_Event_Await_Args { event: rd.event }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: rd.event }));
+        out
+    };
+    // Explicit canonical row-major `{2,1,0}` host layout unpermutes to logical `[2, 4, 6, 8, 10, 12]`.
+    assert_eq!(read_with_layout(&[2, 1, 0]), [2.0, 4.0, 6.0, 8.0, 10.0, 12.0]);
+    // Explicit matching `{1,0,2}` host layout copies physical `[2, 8, 4, 10, 6, 12]`.
+    assert_eq!(read_with_layout(&[1, 0, 2]), [2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
+
+    // Dense strided device layout with a singleton axis sharing an inner stride (`f32 [2, 1, 3]`,
+    // `byte_strides = [4, 4, 8]`, order `[1, 0, 2]`) must be accepted and preserve physical order.
+    let strided_dims = [2i64, 1, 3];
+    let strided_bytes = [4i64, 4, 8];
+    let strided_dev_layout = PJRT_Buffer_MemoryLayout {
         struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
         extension_start: null_mut(),
         value: PJRT_Buffer_MemoryLayout_Value {
-            tiled: PJRT_Buffer_MemoryLayout_Tiled {
-                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+            strides: PJRT_Buffer_MemoryLayout_Strides {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
                 extension_start: null_mut(),
-                minor_to_major: out_m2m.as_ptr(),
-                minor_to_major_size: out_m2m.len(),
-                tile_dims: null_mut(),
-                tile_dim_sizes: null_mut(),
-                num_tiles: 0,
+                byte_strides: strided_bytes.as_ptr(),
+                num_byte_strides: strided_bytes.len(),
             },
         },
-        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+        type_: PJRT_Buffer_MemoryLayout_Type_Strides,
     };
-    let mut raw_out = [0.0f32; 6];
-    let rd = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
-        src: out_buf,
-        host_layout: (&raw const matching_host).cast_mut(),
-        dst: raw_out.as_mut_ptr().cast(),
-        dst_size: size_of_val(&raw_out),
+    let strided_made = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: host_in.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: strided_dims.as_ptr(),
+        num_dims: strided_dims.len(),
+        device_layout: (&raw const strided_dev_layout).cast_mut(),
+        device,
     }));
-    get!(Event_Await(PJRT_Event_Await_Args { event: rd.event }));
-    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: rd.event }));
-    assert_eq!(raw_out, [2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: strided_made.done_with_host_buffer }));
+    let strided_l = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args {
+        buffer: strided_made.buffer,
+    }))
+    .layout;
+    assert_eq!(
+        list(unsafe { strided_l.value.tiled.minor_to_major }, unsafe { strided_l.value.tiled.minor_to_major_size }),
+        &[1, 0, 2],
+    );
+    assert_eq!(values(strided_made.buffer), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: strided_made.buffer }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: out_buf }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: in_buf }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: reloaded }));

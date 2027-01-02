@@ -157,25 +157,37 @@ pub(crate) fn is_canonical_minor_to_major(minor_to_major: &[usize]) -> bool {
     minor_to_major.iter().copied().eq((0..minor_to_major.len()).rev())
 }
 
+/// Validates that `order` is a permutation of `0..rank`, returning `None` for canonical
+/// row-major (`[rank - 1, ..., 0]`) and `Some(order)` for a non-canonical dense permutation.
+pub(crate) fn validate_minor_to_major_usize(order: &[usize], rank: usize) -> Result<Option<Vec<usize>>, Error> {
+    if order.len() != rank {
+        return Err(Error::invalid(format!("{order:?} is no order of {rank} dimensions")));
+    }
+    let mut seen = vec![false; rank];
+    for &idx in order {
+        if idx >= rank || std::mem::replace(&mut seen[idx], true) {
+            return Err(Error::invalid(format!("{order:?} is no order of {rank} dimensions")));
+        }
+    }
+    Ok((!is_canonical_minor_to_major(order)).then(|| order.to_vec()))
+}
+
+/// Validates and normalizes an optional dense `minor_to_major` layout for `rank`.
+pub(crate) fn normalize_layout(layout: Option<&[usize]>, rank: usize) -> Result<Option<Vec<usize>>, Error> {
+    match layout {
+        None => Ok(None),
+        Some(order) => validate_minor_to_major_usize(order, rank),
+    }
+}
+
 /// Validates that `raw` is a permutation of `0..rank`, returning `None` for canonical row-major
 /// and `Some(minor_to_major)` for a non-canonical dense permutation.
 pub(crate) fn validate_minor_to_major(raw: &[i64], rank: usize) -> Result<Option<Vec<usize>>, Error> {
-    if raw.len() != rank {
-        return Err(Error::invalid(format!("{raw:?} is no order of {rank} dimensions")));
-    }
-    let mut seen = vec![false; rank];
-    let mut order = Vec::with_capacity(rank);
-    for &d in raw {
-        let idx = usize::try_from(d)
-            .ok()
-            .filter(|&i| i < rank)
-            .ok_or_else(|| Error::invalid(format!("{raw:?} is no order of {rank} dimensions")))?;
-        if std::mem::replace(&mut seen[idx], true) {
-            return Err(Error::invalid(format!("{raw:?} is no order of {rank} dimensions")));
-        }
-        order.push(idx);
-    }
-    Ok((!is_canonical_minor_to_major(&order)).then_some(order))
+    let order: Vec<usize> = raw
+        .iter()
+        .map(|&d| usize::try_from(d).map_err(|_| Error::invalid(format!("{raw:?} is no order of {rank} dimensions"))))
+        .collect::<Result<_, _>>()?;
+    validate_minor_to_major_usize(&order, rank)
 }
 
 /// Major-to-minor dimension order `p` (`p[i] = minor_to_major[rank - 1 - i]`).

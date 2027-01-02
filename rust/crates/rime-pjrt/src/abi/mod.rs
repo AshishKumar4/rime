@@ -1662,7 +1662,7 @@ fn dense_order_from_strides(element: Element, dims: &[u64], strides: &[i64]) -> 
     let mut expected = element.bytes() as i64;
     for _ in 0..rank {
         let next = (0..rank)
-            .find(|&d| !used[d] && strides[d] == expected && dims[d] > 1)
+            .find(|&d| !used[d] && strides[d] == expected && dims[d] <= 1)
             .or_else(|| (0..rank).find(|&d| !used[d] && strides[d] == expected));
         let Some(dim) = next else {
             return Err(Error::unimplemented("non-dense strided buffers on a device"));
@@ -1932,7 +1932,7 @@ functions! {
                 (*args).shape_num_dims,
                 layout,
             )?;
-            let buffer = client.client.error_buffer_with_layout(device, space, shape, order, error);
+            let buffer = client.client.error_buffer_with_layout(device, space, shape, order, error)?;
             (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
         }
     }
@@ -1946,7 +1946,7 @@ functions! {
             (*args).shape_num_dims,
             (*args).shape_layout,
         )?;
-        let (buffer, fulfill) = client.client.create_alias_buffer_with_layout(device, space, shape, order);
+        let (buffer, fulfill) = client.client.create_alias_buffer_with_layout(device, space, shape, order)?;
         (*args).alias_buffer = BufferHandle::give(buffer, client.place(device)?);
         (*args).fulfill_alias_buffer_cb = Box::into_raw(Box::new(fulfill)).cast();
     }
@@ -1988,7 +1988,7 @@ functions! {
             shapes.push((shape, order));
         }
         let (dev_ptr, mems) = client.place(device)?;
-        let manager = client.client.create_async_h2d_manager_with_layouts(device, space, shapes);
+        let manager = client.client.create_async_h2d_manager_with_layouts(device, space, shapes)?;
         let handle = AsyncH2DHandle { manager, device: dev_ptr, memory: mems[space as usize] };
         (*args).transfer_manager = Box::into_raw(Box::new(handle)).cast();
     }
@@ -2305,7 +2305,7 @@ functions! {
             Ok((bytes_of.map(bytes).transpose()?.unwrap_or(0), bytes_of.is_some()))
         };
         (*args).bytes_in_use = bytes(in_use)?;
-        ((*args).bytes_limit, (*args).bytes_limit_is_set) = (bytes(limit)?, true);
+        ((*args).bytes_limit, (*args).bytes_limit_is_set) = known(limit)?;
         ((*args).peak_bytes_in_use, (*args).peak_bytes_in_use_is_set) = known(peak)?;
         ((*args).pool_bytes, (*args).pool_bytes_is_set) = known(pool.map(|(now, _)| now))?;
         ((*args).peak_pool_bytes, (*args).peak_pool_bytes_is_set) = known(pool.map(|(_, most)| most))?;
@@ -2851,35 +2851,29 @@ functions! {
         let buffer = &behind::<_, BufferHandle>((*args).src)?.buffer;
         let Shape { element, dims } = buffer.shape();
         let dev_layout = buffer.minor_to_major();
-        let (size, phys_dims, strides) = if dev_layout.is_none() {
-            let (size, strides) = if (*args).host_layout.is_null() {
-                (buffer.shape().bytes(), None)
-            } else {
-                match layout_strides((*args).host_layout, *element, dims)? {
-                    LayoutStrides::CanonicalRowMajor => (buffer.shape().bytes(), None),
-                    LayoutStrides::Custom(strides) => {
-                        let size = extent(*element, dims, &strides)?;
-                        let strided_opt = (!is_row_major_contiguous(*element, dims, &strides)).then_some(strides);
-                        (size, strided_opt)
-                    }
+        // Per `PJRT_Buffer_ToHostBuffer_Args`, a null `host_layout` uses the source buffer's layout.
+        let (size, phys_dims, strides) = if (*args).host_layout.is_null() {
+            (buffer.shape().bytes(), Cow::Borrowed(dims.as_slice()), None)
+        } else if dev_layout.is_none() {
+            let (size, strides) = match layout_strides((*args).host_layout, *element, dims)? {
+                LayoutStrides::CanonicalRowMajor => (buffer.shape().bytes(), None),
+                LayoutStrides::Custom(strides) => {
+                    let size = extent(*element, dims, &strides)?;
+                    let strided_opt = (!is_row_major_contiguous(*element, dims, &strides)).then_some(strides);
+                    (size, strided_opt)
                 }
             };
             (size, Cow::Borrowed(dims.as_slice()), strides)
         } else {
             let m2m = dev_layout.expect("checked Some");
-            let (size, logical_host_strides) = if (*args).host_layout.is_null() {
-                let canon: Vec<i64> = (0..dims.len() as i64).rev().collect();
-                (buffer.shape().bytes(), Cow::Owned(dense(*element, dims, &canon)))
-            } else {
-                match layout_strides((*args).host_layout, *element, dims)? {
-                    LayoutStrides::CanonicalRowMajor => {
-                        let canon: Vec<i64> = (0..dims.len() as i64).rev().collect();
-                        (buffer.shape().bytes(), Cow::Owned(dense(*element, dims, &canon)))
-                    }
-                    LayoutStrides::Custom(strides) => {
-                        let size = extent(*element, dims, &strides)?;
-                        (size, strides)
-                    }
+            let (size, logical_host_strides) = match layout_strides((*args).host_layout, *element, dims)? {
+                LayoutStrides::CanonicalRowMajor => {
+                    let canon: Vec<i64> = (0..dims.len() as i64).rev().collect();
+                    (buffer.shape().bytes(), Cow::Owned(dense(*element, dims, &canon)))
+                }
+                LayoutStrides::Custom(strides) => {
+                    let size = extent(*element, dims, &strides)?;
+                    (size, strides)
                 }
             };
             let p = crate::options::major_to_minor(m2m);
