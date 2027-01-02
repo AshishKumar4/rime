@@ -1,5 +1,7 @@
 //! Typed launch parameters, view placement, and schedule construction.
 
+use super::ScheduleLowerError;
+use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm};
 use crate::codegen::ir::PtxType as PtxTy;
 use std::collections::BTreeMap;
@@ -366,7 +368,7 @@ pub(crate) fn emit_tmem_probabilities_f32x2(
     let cvt = if dtype == MmaDType::F16 { Alu::CvtF16x2F32 } else { Alu::CvtBf16x2F32 };
     for g8 in 0..8u32 {
         let r0 = col_base + g8 * 8;
-        super::softmax::emit_f32x2_scale_ex2_8(
+        super::rows::emit_f32x2_scale_ex2_8(
             body, "%f_s", r0, fused_scale.then_some("%rd_s_eff2"), ["%rd_tmp2"; 4], None, ex2,
         );
         for p in 0..4u32 {
@@ -541,7 +543,7 @@ pub(crate) struct PlannedTiledSchedule<const N: usize, B> {
     pub(crate) bindings: B,
     pub(crate) tma_boxes: [Option<u32>; N],
     pub(crate) smem_bytes: u32,
-    pub(crate) placement: super::fragment::Placement,
+    pub(crate) placement: Placement,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1023,4 +1025,113 @@ impl TiledScheduleBuilder {
             placement,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FragmentSource {
+    Shared { barrier: usize, threads: u32 },
+    Tensor { column: u32, group: u8, depth: Option<usize> },
+    Registers(BufferId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LaneLayout {
+    Row,
+    Columns,
+    PairedColumns,
+    PairedRows,
+    RegisterPairs { split: bool },
+    Interleaved,
+}
+
+/// Concrete operands of schedule effects, fixed by placement before
+/// producing the instruction stream. A drain can release a panel after
+/// the last read and before its independent stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Site {
+    Grid,
+    Lanes { role: u32, layout: LaneLayout },
+    Group,
+    BatchOrigin,
+    MaskAddress,
+    RowMask(usize),
+    Column { op: usize, column: u32 },
+    Interleave(usize),
+    Store { op: usize, view: BufferId, source: FragmentSource },
+}
+
+#[derive(Default)]
+pub(crate) struct Effects {
+    pub registers: Vec<PtxRegDecl>,
+    blocks: BTreeMap<Site, (Vec<crate::codegen::inst::PtxStmt>, Option<usize>)>,
+}
+
+impl Effects {
+    pub(crate) fn bind(
+        &mut self, site: Site, ops: Vec<Line>, release: Option<usize>,
+    ) -> Result<(), ScheduleLowerError> {
+        if release.is_some_and(|point| point > ops.len()) {
+            return Err(ScheduleLowerError::Emit(format!("release outside {site:?}")));
+        }
+        if self.blocks.insert(site, (ops, release)).is_some() {
+            return Err(ScheduleLowerError::Emit(format!("repeated binding for {site:?}")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(&self, body: &mut Vec<Line>, site: Site) -> Result<Option<usize>, ScheduleLowerError> {
+        let (ops, release) = self.blocks.get(&site)
+            .ok_or_else(|| ScheduleLowerError::Emit(format!("missing binding for {site:?}")))?;
+        let start = body.len();
+        body.extend_from_slice(ops);
+        Ok(release.map(|i| start + i))
+    }
+}
+
+pub(crate) fn lane_layout(
+    program: &rime_schedule::tile_graph::TiledProgram,
+    op: usize,
+    views: &BTreeMap<BufferId, &TensorView>,
+    inside_loop: bool,
+) -> Option<LaneLayout> {
+    use rime_schedule::ir::ScheduleOp;
+    use rime_schedule::tile_graph::{ReduceKind, TileOpAttachment};
+    match (program.op_attachment(op), &program.schedule.ops[op]) {
+        (Some(TileOpAttachment::Reduce(kind @ (ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. }))),
+            ScheduleOp::Reduce { src, axis, .. }) => Some(if *axis == 1 {
+                LaneLayout::Row
+            } else if kind.probability_store().is_some_and(|s| s.tmem.is_none()) {
+                LaneLayout::PairedColumns
+            } else if views[src].space == MemorySpace::Reg {
+                LaneLayout::RegisterPairs { split: views[src].shape[0] == 64 }
+            } else {
+                LaneLayout::Columns
+            }),
+        (Some(TileOpAttachment::FragmentCopy { map, .. }), ScheduleOp::AsyncCopy { src, dst, .. }) =>
+            match (views[src].space, views[dst].space, map) {
+                (MemorySpace::Gmem, _, FragmentMap::InterleaveRows { .. }) => Some(LaneLayout::Interleaved),
+                (MemorySpace::Tmem, MemorySpace::Gmem, _) if program.schedule.cta_group == 2 && inside_loop =>
+                    Some(LaneLayout::PairedRows),
+                _ => None,
+            },
+        _ => None,
+    }
+}
+
+pub(super) struct Projected<'a> {
+    pub tile: rime_schedule::tile_graph::TileProjection,
+    pub effects: &'a Effects,
+}
+
+impl std::ops::Deref for Projected<'_> {
+    type Target = rime_schedule::tile_graph::TileProjection;
+    fn deref(&self) -> &Self::Target { &self.tile }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Placement {
+    pub smem_bytes: u32,
+    pub smem: BTreeMap<BufferId, u32>,
+    pub tmem: BTreeMap<usize, u32>,
+    pub issuer: u32,
 }

@@ -2,6 +2,8 @@
 //! multi-stage ring cursor lowering (`TileOpAttachment::TmaTransfer` & `TileOpAttachment::RingCycle`)
 //! for the unified `cute::schedule` pipeline.
 
+use super::{TensorWindow, builder as tb};
+use crate::codegen::tma::{TmaCopy, emit_elected_tma_issue, emit_tma_tile_atoms_rolled};
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +120,18 @@ pub(super) struct RingBinding {
 }
 
 impl RingBinding {
+    /// Resolve both static scratch placement and a live ring through the
+    /// same address. An unplaced view cannot silently point at offset zero.
+    pub(super) fn address(self, body: &mut Vec<Line>, dst: &str) {
+        if self.dyn_cycle.is_some() {
+            emit_ring_stage_offset(body, self, "%r_rstage");
+            body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op("%r_rstage"), imm(self.static_off.into())]));
+            body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op("%r_smem")]));
+        } else {
+            body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op("%r_smem"), imm(self.static_off.into())]));
+        }
+    }
+
     pub(super) const fn static_only(static_off: u32) -> Self {
         Self { ring: 0, slot: 0, static_off, dyn_cycle: None }
     }
@@ -2118,4 +2132,159 @@ pub(super) fn ring_for_barrier(schedule: &KernelSchedule, barrier: u32) -> Optio
             None
         }
     })
+}
+
+fn emit_window(
+    body: &mut Vec<Line>,
+    (name, window, view): (&str, TensorWindow, &TmaViewPlan),
+    copy: TmaCopy<'_>,
+    dtype: MmaDType,
+    layout: rime_cute::BoxLayout,
+) {
+    use crate::codegen::tma::TileRows;
+    use rime_cute::Partition;
+    tb::emit_load_tma_map(body, "%rd_tma_tmp", name);
+    let origin = match window.rows {
+        TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } | TileRows::Pages { row, .. } => row,
+    };
+    let col = if window.partition == Some(Partition::Columns) {
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_window_col", [vreg_op("%r_rank"), imm(view.inner_elems as u64)]));
+        Some(("%r_window_col", "%r_tma_col"))
+    } else if window.offset[1] != 0 {
+        body.emit(Line::scalar(Alu::MovU32, "%r_window_col", [imm(window.offset[1] as u64)]));
+        Some(("%r_window_col", "%r_tma_col"))
+    } else {
+        None
+    };
+    for panel in 0..layout.panels {
+        let offset = window.offset[0] + panel * layout.rows;
+        let mut row = origin;
+        if offset != 0 {
+            body.emit(Line::scalar(Alu::AddU32, "%r_window_row", [vreg_op(row), imm(offset as u64)]));
+            row = "%r_window_row";
+        }
+        if window.partition == Some(Partition::Rows) {
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_window_row", [vreg_op("%r_rank"), imm(layout.rows as u64), vreg_op(row)]));
+            row = "%r_window_row";
+        }
+        let at = match window.rows {
+            TileRows::Heads { bh, .. } => TileRows::Heads { row, bh },
+            TileRows::Tokens { head, batch, .. } => TileRows::Tokens { row, head, batch },
+            TileRows::Pages { page, head, .. } => TileRows::Pages { row, page, head },
+        };
+        let dst = if panel == 0 {
+            "%r_tma_dst"
+        } else {
+            let bytes = panel * layout.pitch * view.atom_bytes;
+            body.emit(Line::scalar(Alu::AddU32, "%r_window_dst", [vreg_op("%r_tma_dst"), imm(bytes as u64)]));
+            "%r_window_dst"
+        };
+        emit_tma_tile_atoms_rolled(
+            body, (dtype, view.swizzle), (view.inner_elems, view.outer_rows, layout.rows, layout.box_rows),
+            (dst, "%rd_tma_tmp"), col, at, copy,
+        );
+    }
+}
+
+pub(super) fn box_layout(window: TensorWindow, view: &TmaViewPlan) -> Result<rime_cute::BoxLayout, ScheduleLowerError> {
+    let height = window.box_rows.unwrap_or(view.outer_rows);
+    // A packed descriptor advances in physical tokens. Its destination
+    // advances in logical rows within the same swizzle atom.
+    rime_cute::BoxLayout::project(view.outer_rows, height, window.packed, window.packed > 1)
+        .ok_or_else(|| ScheduleLowerError::Emit(format!("invalid window {window:?} for {view:?}")))
+}
+
+pub(super) fn emit_window_load(
+    body: &mut Vec<Line>,
+    role: RoleCtx,
+    op: usize,
+    binding: (&str, TensorWindow, &TmaViewPlan),
+    (base, stride, offset, bar, slot, stages, depth): (u32, u32, u32, u32, u32, u32, Option<u8>),
+) -> Result<(), ScheduleLowerError> {
+    let (_, window, view) = binding;
+    let layout = box_layout(window, view)?;
+    if let Some(depth) = depth {
+        emit_slot_cursor(body, depth, slot, stages, 0, 0);
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tma_dst", [vreg_op("%r_rslot"), imm(stride as u64), imm((base + offset) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_tma_dst"), vreg_op("%r_smem")]));
+        emit_rslot_bar_addr(body, bar);
+    } else {
+        body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm((base + slot * stride + offset) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_smem"), imm((bar + slot * 8) as u64)]));
+    }
+    let dtype = match view.data_type {
+        crate::codegen::tma::TmaDataType::BFloat16 => MmaDType::Bf16,
+        crate::codegen::tma::TmaDataType::Float16 => MmaDType::F16,
+        crate::codegen::tma::TmaDataType::Float32 => MmaDType::Tf32,
+        dt => return Err(ScheduleLowerError::UnsupportedFeature(format!("window load dtype {dt:?}"))),
+    };
+    emit_elected_tma_issue(body, "%p_tma", &format!("L_WINDOW_{op}"), role.span.threads == 32, |b| {
+        let copy = if window.partition.is_some() {
+            direct_completion_to_leader(b);
+            TmaCopy::PairedLoad("%r_bar")
+        } else {
+            TmaCopy::Load("%r_bar")
+        };
+        emit_window(b, binding, copy, dtype, layout);
+    });
+    Ok(())
+}
+
+pub(super) fn emit_window_reduce_panel(
+    body: &mut Vec<Line>,
+    role: RoleCtx,
+    op: usize,
+    binding: (&str, TensorWindow, &TmaViewPlan),
+    (src, defer): (u32, bool),
+) -> Result<(), ScheduleLowerError> {
+    let layout = box_layout(binding.1, binding.2)?;
+    body.emit(Line::scalar(Alu::AddU32, "%r_tma_dst", [vreg_op("%r_smem"), imm(src as u64)]));
+    emit_elected_tma_issue(body, "%p_tma", &format!("L_WINDOW_{op}"), role.span.threads == 32, |b| {
+        emit_window(b, binding, TmaCopy::ReduceAdd, MmaDType::Tf32, layout);
+        b.emit(Line::instruction(Typed::BulkCommit));
+        if !defer {
+            b.emit(Line::instruction(Typed::BulkWait { read: true, pending: 0 }));
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn emit_slot_cursor(
+    body: &mut Vec<Line>,
+    loop_depth: u8,
+    offset: u32,
+    stages: u32,
+    phase_xor: u32,
+    sub_lap: u32,
+) {
+    emit_ring_cursor(
+        body,
+        RingCursorSpec {
+            loop_depth,
+            offset,
+            stages,
+            phase_xor,
+            sub_lap,
+            outer_k_tiles: 0,
+            tracked_cursor: None,
+        },
+    );
+}
+
+pub(super) fn emit_rslot_bar_addr(body: &mut Vec<Line>, bar_off: u32) {
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_bar", [vreg_op("%r_rslot"), imm(8), imm(bar_off as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_bar"), vreg_op("%r_smem")]));
+}
+
+pub(super) fn emit_rslot_bar_wait(body: &mut Vec<Line>, bar_off: u32, label: &str) {
+    emit_rslot_bar_addr(body, bar_off);
+    tb::emit_mbar_wait(body, label, "%p_wait", "%r_bar", crate::codegen::inst::register("%r_rpar"), false);
+}
+
+pub(super) fn emit_rslot_bar_arrive(body: &mut Vec<Line>, bar_off: u32, done_lbl: &str) {
+    body.emit(Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
+    body.emit(Line::guarded("%p_l0", true, Typed::Bra { target: done_lbl.to_string() }));
+    emit_rslot_bar_addr(body, bar_off);
+    body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr::from("%r_bar"), expect_tx: None }));
+    body.emit(Line::Label(done_lbl.to_string()));
 }

@@ -6,6 +6,7 @@
 pub use rime_cute::{CopyAtom, CopyScope, CopySpace, TiledCopy, TmaDataType, TmaSwizzle};
 
 pub use crate::codegen::inst::Tcgen05LdShape;
+use crate::codegen::inst::{ScalarOp as Alu, immediate as imm};
 use crate::codegen::inst::{Addr, EmitPtx, PtxInst as Inst, PtxStmt as Stmt, register};
 pub use crate::codegen::ir::emit_tcgen05_local_row_map as emit_tcgen05_row_map;
 pub use crate::codegen::tma::{
@@ -334,4 +335,145 @@ pub fn emit_warp_transpose_f32_smem_off(
         Stmt::scalar(S::XorB32, tmp_a, [r(col_bytes), r(tmp_a)]),
         Stmt::scalar(S::MadLoU32, dst, [r(row), n(row_bytes.into()), r(tmp_a)]),
     ]);
+}
+
+/// A partial bank uses the largest complete power-of-two transfer.
+fn panel_width(remaining: u32, bank: u32) -> u32 {
+    1 << remaining.min(bank).min(32).ilog2()
+}
+
+pub(crate) fn emit_tmem_row_at(body: &mut impl EmitPtx, dst: &str, col: u32, add_wg_off: bool) {
+    body.emit_all([
+        Stmt::scalar(Alu::AddU32, dst, [register("%r_tmem_row"), register("%r_tmem")]),
+        Stmt::scalar(Alu::AddU32, dst, [register(dst), imm(col as u64)]),
+    ]);
+    if add_wg_off {
+        body.emit(Stmt::scalar(Alu::AddU32, dst, [register(dst), register("%r_wg_q_off")]));
+    }
+}
+
+/// Issues back-to-back `tcgen05.ld.sync.aligned.32x32b.x{32,16,8,4}.b32` loads of `count` FP32
+/// columns (multiple of 4) into `{bank}{bank_off}..{bank}{bank_off + count - 1}` without waiting.
+pub(crate) fn emit_tmem_ld_issue_at(
+    body: &mut impl EmitPtx,
+    tmem_row: &str,
+    col_base: u32,
+    count: u32,
+    (bank, bank_off): (&str, u32),
+) {
+    let mut off = 0u32;
+    while off < count {
+        let step = panel_width(count - off, 32);
+        let regs: Vec<String> = (0..step).map(|i| format!("{bank}{}", bank_off + off + i)).collect();
+        let reg_refs: Vec<&str> = regs.iter().map(String::as_str).collect();
+        body.emit(Stmt::scalar(Alu::AddU32, "%r_tmem_col", [register(tmem_row), imm((col_base + off) as u64)]));
+        emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_tmem_col");
+        off += step;
+    }
+}
+
+/// Issues one `tcgen05.st.sync.aligned.32x32b.x{count}.b32` store of `{bank}0..{count-1}` to `tmem_row + col_base`.
+pub(crate) fn emit_tmem_st_at(body: &mut impl EmitPtx, tmem_row: &str, col_base: u32, count: u32, bank: &str) {
+    let regs: Vec<String> = (0..count).map(|i| format!("{bank}{i}")).collect();
+    let reg_refs: Vec<&str> = regs.iter().map(String::as_str).collect();
+    body.emit(Stmt::scalar(Alu::AddU32, "%r_tmem_col", [register(tmem_row), imm(col_base as u64)]));
+    emit_tcgen05_st(body, Tcgen05LdShape::S32x32b, "%r_tmem_col", &reg_refs);
+}
+
+/// Generic 2-bank double-buffered TMEM drain over arbitrary chunk descriptors `chunks`:
+/// overlaps `issue_chunk(i + 1)` into `banks[(i + 1) % 2]` with `emit_chunk(i)` on `banks[i % 2]`,
+/// issues both final chunks before one `tcgen05.wait::ld`, and returns the index right after that
+/// final wait (before the final 1–2 chunks' stores) so TMEM release satisfies `ReleaseBeforeStore`.
+/// When `acc_pred` is `Some(acc)` and `!acc`, skips all TMEM loads, converges before `drained` so
+/// barriers/dealloc stay uniform, then runs `emit_zero` after `drained`.
+pub(crate) fn emit_tmem_double_buf_drain_chunks<C, B: EmitPtx>(
+    body: &mut B,
+    chunks: &[C],
+    banks: [(&str, u32); 2],
+    (acc_pred, tag): (Option<&str>, &str),
+    mut issue_chunk: impl FnMut(&mut B, &C, (&str, u32)),
+    mut emit_chunk: impl FnMut(&mut B, &C, (&str, u32), u32),
+    mut emit_zero: impl FnMut(&mut B, &str),
+) -> Option<usize> {
+    if chunks.is_empty() {
+        return None;
+    }
+    if let Some(acc) = acc_pred {
+        body.emit(Stmt::guarded(acc, true, Inst::Bra { target: format!("L_TMEM_SKIP_LD_{tag}") }));
+    }
+    let double = chunks.len() >= 2;
+    if double {
+        issue_chunk(body, &chunks[0], banks[0]);
+        for i in 0..chunks.len() - 2 {
+            emit_tcgen05_wait_ld(body);
+            issue_chunk(body, &chunks[i + 1], banks[(i + 1) % 2]);
+            emit_chunk(body, &chunks[i], banks[i % 2], i as u32);
+        }
+        let last = chunks.len() - 1;
+        issue_chunk(body, &chunks[last], banks[last % 2]);
+        emit_tcgen05_wait_ld(body);
+    } else {
+        issue_chunk(body, &chunks[0], banks[0]);
+        emit_tcgen05_wait_ld(body);
+    }
+    if acc_pred.is_some() {
+        body.emit(Stmt::Label(format!("L_TMEM_SKIP_LD_{tag}")));
+    }
+    let drained = body.position();
+    let done_lbl = format!("L_TMEM_DONE_{tag}");
+    if let Some(acc) = acc_pred {
+        body.emit(Stmt::guarded(acc, true, Inst::Bra { target: format!("L_TMEM_ZERO_{tag}") }));
+    }
+    if double {
+        let penult = chunks.len() - 2;
+        let last = chunks.len() - 1;
+        emit_chunk(body, &chunks[penult], banks[penult % 2], penult as u32);
+        emit_chunk(body, &chunks[last], banks[last % 2], last as u32);
+    } else {
+        emit_chunk(body, &chunks[0], banks[0], 0);
+    }
+    if acc_pred.is_some() {
+        body.emit(Stmt::instruction(Inst::Bra { target: done_lbl.to_string() }));
+        body.emit(Stmt::Label(format!("L_TMEM_ZERO_{tag}")));
+        emit_zero(body, &done_lbl);
+        body.emit(Stmt::Label(done_lbl.to_string()));
+    }
+    Some(drained)
+}
+
+pub(crate) fn emit_tmem_double_buf_drain<B: EmitPtx>(
+    body: &mut B,
+    tmem_row: &str,
+    (from, to, max_step): (u32, u32, u32),
+    banks: [(&str, u32); 2],
+    (acc_pred, tag): (Option<&str>, &str),
+    mut emit_chunk: impl FnMut(&mut B, u32, u32, (&str, u32), u32),
+    emit_zero: impl FnMut(&mut B, &str),
+) -> Option<usize> {
+    let mut chunks = Vec::new();
+    let mut col = from;
+    while col < to {
+        let rem = to - col;
+        let step = panel_width(rem, max_step);
+        chunks.push((col, step));
+        col += step;
+    }
+    emit_tmem_double_buf_drain_chunks(
+        body,
+        &chunks,
+        banks,
+        (acc_pred, tag),
+        |b, &(col, step), bank| emit_tmem_ld_issue_at(b, tmem_row, col, step, bank),
+        |b, &(col, step), bank, i| emit_chunk(b, col, step, bank, i),
+        emit_zero,
+    )
+}
+
+/// Two adjacent elements per word in a warpgroup register fragment.
+pub(crate) fn emit_pack_bf16_quads(body: &mut impl EmitPtx, columns: u32, src: &str, dst: &str) {
+    for p in 0..columns / 4 {
+        body.emit(Stmt::scalar(Alu::CvtBf16x2F32, &format!("{dst}{p}"), [
+            register(&format!("{src}{}", p * 2 + 1)), register(&format!("{src}{}", p * 2)),
+        ]));
+    }
 }

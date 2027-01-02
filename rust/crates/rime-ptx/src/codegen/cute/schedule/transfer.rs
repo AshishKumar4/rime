@@ -1,4 +1,12 @@
 //! Register arithmetic and data movement for scheduled tile transfers.
+use crate::codegen::inst as ins;
+use crate::codegen::inst::immediate as imm;
+use crate::codegen::cute::{self, CopyAtom, copy::{emit_tmem_double_buf_drain, emit_tmem_row_at}};
+use rime_schedule::{ir::MemorySpace, tile_graph::FragmentMap};
+use super::{
+    RoleCtx, TmemSlice, builder::{self as tb, FragmentSource, Projected, Site},
+    rows::emit_normalize_lse, order::emit_stats_row_offset,
+};
 use super::{
     BufferId, PtxType, ScalarDType, ScheduleLowerError, TensorView, TiledAddrCtx,
     ViewStorage, emit_load_elem_f32, emit_view_elem_addr, tma_ring::RingBinding,
@@ -197,4 +205,302 @@ impl Transfer<'_> {
         }, Some("%p_vld"));
         stripe(code, false)
     }
+}
+
+/// Move one tensor row per lane. SMEM panel pitch follows the view's
+/// swizzle span. Each TMEM instruction stops at the next physical gap.
+pub(super) fn emit_tensor_panel(
+    body: &mut Vec<PtxStmt>, (view, matrix): (&TensorView, Option<super::product::Matrix>), slice: &TmemSlice,
+    (offset, second, ring): (u32, Option<u32>, Option<RingBinding>),
+    span: super::RoleSpan, stage: bool, registers: &mut u32,
+) -> Result<(), ScheduleLowerError> {
+    let [rows, _] = view.shape[..] else {
+        return Err(ScheduleLowerError::Emit("tensor panels require a matrix".into()));
+    };
+    let rows = rows as u32;
+    let row_bytes = (view.bytes() / u64::from(rows)) as u32;
+    let (pitch, swizzle) = matrix.map_or((row_bytes, rime_cute::Swizzle::NONE), |m| m.panel());
+    let ring_step = ring.and_then(|b| b.dyn_cycle).map_or(0, |(_, _, bytes, _, _)| bytes);
+    let address_bits = pitch | offset | second.unwrap_or(0) | ring_step;
+    if rows * (1 + u32::from(second.is_some())) != span.threads || span.threads != 128
+        || !row_bytes.is_multiple_of(pitch) || !address_bits.is_multiple_of(4)
+    {
+        return Err(ScheduleLowerError::Emit("tensor panel shape does not cover one warpgroup".into()));
+    }
+    super::emit_role_local_tid(body, span, "%r_i");
+    slice.emit_base(body, span);
+    if let Some(other) = second {
+        body.emit_all([
+            PtxStmt::instruction(PtxInst::ProxyFence { cluster: false }),
+            PtxStmt::scalar(S::SetpGeU32, "%p_tchk", [r("%r_i"), imm(rows as u64)]),
+            PtxStmt::scalar(S::SelpU32, "%r_saddr", [imm(other as u64), imm(offset as u64), r("%p_tchk")]),
+            PtxStmt::scalar(S::AddU32, "%r_saddr", [r("%r_saddr"), r("%r_smem")]),
+            PtxStmt::guarded("%p_tchk", false, PtxInst::Scalar { op: S::SubU32, dst: "%r_i".into(), srcs: vec![r("%r_i"), imm(rows as u64)] }),
+        ]);
+    } else {
+        ring.unwrap_or_else(|| RingBinding::static_only(offset)).address(body, "%r_saddr");
+    }
+    body.emit(PtxStmt::scalar(S::MadLoU32, "%r_saddr", [r("%r_i"), imm(pitch as u64), r("%r_saddr")]));
+    let mask = ((1u32 << swizzle.bits()) - 1) << swizzle.base();
+    body.emit(PtxStmt::scalar(S::ShrU32, "%r_col", [r("%r_saddr"), imm(swizzle.shift() as u64)]));
+    body.emit(PtxStmt::scalar(S::AndB32, "%r_col", [r("%r_col"), imm(mask as u64)]));
+    let mut word = 0;
+    while word < row_bytes / 4 {
+        let pos = word * 4;
+        let atom = pos / pitch;
+        let in_atom = pos % pitch;
+        let physical = slice.physical_col(word);
+        let mut count = 1;
+        while count < 32 && (count * 8 <= pitch - in_atom)
+            && slice.physical_col(word + count * 2 - 1) == physical + count * 2 - 1
+        {
+            count *= 2;
+        }
+        *registers = (*registers).max(count);
+        let regs: Vec<_> = (0..count).map(|i| format!("%b_tst{i}")).collect();
+        let values: Vec<_> = regs.iter().map(String::as_str).collect();
+        body.emit(PtxStmt::scalar(S::AddU32, "%r_idx", [r("%r_off"), imm((physical - slice.start) as u64)]));
+        if !stage {
+            cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &values, "%r_idx");
+            cute::emit_tcgen05_wait_ld(body);
+        }
+        // A short physical run can leave the following vector at a
+        // non-vector boundary, even when both row origins are aligned.
+        let alignment = 1 << (address_bits | in_atom).trailing_zeros();
+        let vector = count.min(4).min(alignment / 4);
+        for i in (0..count).step_by(vector as usize) {
+            let off = in_atom + i * 4;
+            body.emit_all([
+                PtxStmt::scalar(S::XorB32, "%r_tmp", [r("%r_col"), imm(off as u64)]),
+                PtxStmt::scalar(S::AddU32, "%r_tmp", [r("%r_saddr"), r("%r_tmp")]),
+            ]);
+            let addr = ("%r_tmp", atom * pitch * rows).into();
+            let data = &values[i as usize..(i + vector) as usize];
+            let space = ins::Space::Shared;
+            let ty = PtxType::B32;
+            body.emit(PtxStmt::instruction(if stage {
+                PtxInst::Load { space, ty, addr, dst: data.iter().copied().map(Into::into).collect() }
+            } else {
+                PtxInst::Store { space, ty, addr, src: data.iter().copied().map(vreg_op).collect() }
+            }));
+        }
+        if stage {
+            cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_idx", &values);
+            cute::emit_tcgen05_wait_st(body);
+        }
+        word += count;
+    }
+    Ok(())
+}
+
+/// The four m8n8 matrices issued by a warp transpose into two
+/// eight-row strips. Compute their lane address from the role's local
+/// warp and the SMEM destination's shape.
+pub(super) fn emit_transpose(
+    body: &mut Vec<PtxStmt>, src: &TensorView, (offset, ring): (u32, Option<RingBinding>),
+    role: RoleCtx, sub_wg: Option<u8>,
+) {
+    let groups = if sub_wg.is_some() { 1 } else { role.span.threads / 128 };
+    let columns = if src.shape[0] == 64 { groups } else { 1 };
+    let width = src.shape[1] as u32 / columns;
+    let bank = format!("%r_rv{}_", src.id);
+    if src.dtype == rime_schedule::ir::ScalarDType::F32 {
+        cute::copy::emit_pack_bf16_quads(body, width, &format!("%f_rv{}_", src.id), &bank);
+    }
+    ring.unwrap_or_else(|| RingBinding::static_only(offset)).address(body, "%r_saddr");
+    super::emit_role_local_tid(body, role.span, "%r_i");
+    if groups > 1 {
+        body.emit_all([
+            PtxStmt::scalar(S::ShrU32, "%r_tmp", [r("%r_i"), imm(7)]),
+            PtxStmt::scalar(S::MadLoU32, "%r_saddr", [r("%r_tmp"), imm((width * 128) as u64), r("%r_saddr")]),
+        ]);
+    }
+    body.emit_all([
+        PtxStmt::scalar(S::AndB32, "%r_tmp", [r("%r_i"), imm(7)]),
+        PtxStmt::scalar(S::AndB32, "%r_row", [r("%r_i"), imm(16)]),
+        PtxStmt::scalar(S::ShrU32, "%r_row", [r("%r_row"), imm(1)]),
+        PtxStmt::scalar(S::OrB32, "%r_row", [r("%r_row"), r("%r_tmp")]),
+        PtxStmt::scalar(S::ShlB32, "%r_tmp", [r("%r_tmp"), imm(4)]),
+        PtxStmt::scalar(S::AndB32, "%r_col", [r("%r_i"), imm(8)]),
+        PtxStmt::scalar(S::ShlB32, "%r_col", [r("%r_col"), imm(1)]),
+        PtxStmt::scalar(S::AndB32, "%r_off", [r("%r_i"), imm(96)]),
+        PtxStmt::scalar(S::OrB32, "%r_col", [r("%r_col"), r("%r_off")]),
+        PtxStmt::scalar(S::XorB32, "%r_col", [r("%r_col"), r("%r_tmp")]),
+        PtxStmt::scalar(S::MadLoU32, "%r_off", [r("%r_row"), imm(128), r("%r_col")]),
+        PtxStmt::scalar(S::AddU32, "%r_off", [r("%r_saddr"), r("%r_off")]),
+    ]);
+    for strip in 0..width / 16 {
+        let regs: [String; 4] = std::array::from_fn(|k| format!("{bank}{}", strip * 4 + k as u32));
+        body.emit(PtxStmt::scalar(S::AddU32, "%r_tmp", [r("%r_off"), imm((strip * 16 * 128) as u64)]));
+        cute::emit_stmatrix(body, CopyAtom::StMatrix { matrices: 4, transpose: true }, "%r_tmp", &[&regs[0], &regs[1], &regs[2], &regs[3]]);
+    }
+}
+
+pub(super) fn emit_copy(
+    body: &mut Vec<PtxStmt>,
+    spec: &Projected<'_>,
+    (map, op_idx, role_ctx, sub_wg): (FragmentMap, usize, RoleCtx, Option<u8>),
+    (src_v, dst_v, cta_group): (&TensorView, &TensorView, u8),
+    (src_smem_off, dst_smem_off, dst_ring): (Option<u32>, Option<u32>, Option<RingBinding>),
+    (tmem_slice, loop_depth_for_acc): (Option<&TmemSlice>, Option<usize>),
+) -> Result<Option<usize>, ScheduleLowerError> {
+    use MemorySpace::{Gmem, Smem, Reg, Tmem};
+    let head_cols = u32::try_from(*src_v.shape.last()
+        .ok_or_else(|| ScheduleLowerError::Emit("missing fragment axis".into()))?)
+        .map_err(|_| ScheduleLowerError::Emit("fragment axis exceeds PTX address width".into()))?;
+    let req_tmem = |msg: &str| tmem_slice.map(|s| s.start).ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
+    let req_off = |off: Option<u32>, msg: &str| off.ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
+    match (src_v.space, dst_v.space, map) {
+        (Tmem, Smem, FragmentMap::RowXor) => {
+            let src_col = req_tmem("fragment requires TMEM src slice")?;
+            let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;
+            body.emit(match loop_depth_for_acc {
+                Some(d) => PtxStmt::scalar(S::SetpNeU64, "%p_acc_dq", [r(&format!("%rd_lp{d}")), imm(0)]),
+                None => PtxStmt::scalar(S::SetpEqU32, "%p_acc_dq", [r("%r_tid"), r("%r_tid")]),
+            });
+            body.emit(PtxStmt::instruction(PtxInst::ProxyFence { cluster: false }));
+            emit_tmem_row_at(body, "%r_tmem_dq_row", src_col, false);
+            body.emit_all([
+                PtxStmt::scalar(S::AddU32, "%r_go_stage", [r("%r_smem"), imm(dst_off as u64)]),
+                PtxStmt::scalar(S::MadLoU32, "%r_go_row0", [r("%r_local_q"), imm((4 * head_cols) as u64), r("%r_go_stage")]),
+                PtxStmt::scalar(S::AndB32, "%r_swz", [r("%r_local_q"), imm(7)]),
+                PtxStmt::scalar(S::ShlB32, "%r_swz", [r("%r_swz"), imm(4)]),
+            ]);
+            let _ = emit_tmem_double_buf_drain(
+                body, "%r_tmem_dq_row", (0, head_cols, 32), [("%f_s", 0), ("%f_dp", 0)], (Some("%p_acc_dq"), &format!("TDQ_EP_{op_idx}")),
+                |b, col_base, step, (bank, off), _| {
+                    for c in (0..step).step_by(4) {
+                        b.emit_all([
+                            PtxStmt::scalar(S::XorB32, "%r_go_t", [r("%r_swz"), imm((4 * (col_base + c)).into())]),
+                            PtxStmt::scalar(S::AddU32, "%r_go_t", [r("%r_go_row0"), r("%r_go_t")]),
+                            PtxStmt::instruction(PtxInst::Store {
+                                space: ins::Space::Shared, ty: PtxType::F32, addr: "%r_go_t".into(),
+                                src: (0..4).map(|i| ins::Operand::Reg(format!("{bank}{}", off + c + i).into())).collect(),
+                            }),
+                        ]);
+                    }
+                },
+                |b, _| {
+                    for c in 0..4 {
+                        b.emit(PtxStmt::scalar(S::MovF32, &format!("%f_s{c}"), [ins::Operand::Imm(ins::Imm::F32(0))]));
+                    }
+                    for col in (0..head_cols).step_by(4) {
+                        b.emit_all([
+                            PtxStmt::scalar(S::XorB32, "%r_go_t", [r("%r_swz"), imm((4 * col) as u64)]),
+                            PtxStmt::scalar(S::AddU32, "%r_go_t", [r("%r_go_row0"), r("%r_go_t")]),
+                            PtxStmt::instruction(PtxInst::Store { space: ins::Space::Shared, ty: PtxType::F32, src: vec![r("%f_s0"), r("%f_s1"), r("%f_s2"), r("%f_s3")], addr: ins::Addr::from("%r_go_t") }),
+                        ]);
+                    }
+                },
+            );
+        }
+        (Smem, Gmem, _) => {
+            let src_off = req_off(src_smem_off, "fragment requires SMEM src offset")?;
+            body.emit(PtxStmt::scalar(S::AddU32, "%r_go_stage", [r("%r_smem"), imm(src_off as u64)]));
+            let source = FragmentSource::Shared { barrier: role_ctx.idx + 1, threads: role_ctx.span.threads };
+            return spec.effects.apply(body, Site::Store { op: op_idx, view: dst_v.id, source });
+        }
+        (Gmem, Smem, FragmentMap::InterleaveRows { offset: q_row_offset }) => {
+            dst_ring.or_else(|| dst_smem_off.map(RingBinding::static_only))
+                .ok_or_else(|| ScheduleLowerError::Emit(format!("missing placement for view {}", dst_v.id)))?
+                .address(body, "%r_st_addr");
+            if q_row_offset != 0 {
+                body.emit(PtxStmt::scalar(S::AddU32, "%r_q_half", [r("%r_q"), imm(q_row_offset as u64)]));
+            }
+            spec.effects.apply(body, Site::Interleave(op_idx))?;
+        }
+        (Gmem, Smem, FragmentMap::Negate { normalize_infinity }) => {
+            let base_reg = format!("%rd_input{}", src_v.id);
+            let chunks = src_v.shape[0] as u32 / 32;
+            for chunk in 0..chunks {
+                body.emit(PtxStmt::scalar(S::AddU32, "%r_q_tok", [r("%r_q"), r("%r_lane")]));
+                if chunk > 0 {
+                    body.emit(PtxStmt::scalar(S::AddU32, "%r_q_tok", [r("%r_q_tok"), imm((chunk * 32) as u64)]));
+                }
+                body.emit_all([
+                    PtxStmt::scalar(S::SetpLtU32, "%p_in_q", [r("%r_q_tok"), r("%r_seq_q")]),
+                    PtxStmt::scalar(S::MovF32, &format!("%f_st_v{chunk}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+                    PtxStmt::guarded("%p_in_q", true, PtxInst::Bra { target: format!("L_ST_{op_idx}_SK_{chunk}") }),
+                ]);
+                emit_stats_row_offset(body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
+                body.emit_all([
+                    PtxStmt::scalar(S::AddU64, "%rd_ptr", [r(&base_reg), r("%rd_off")]),
+                    PtxStmt::instruction(PtxInst::Load { space: ins::Space::Global, ty: PtxType::F32, dst: vec![format!("%f_st_v{chunk}").into()], addr: ins::Addr::from("%rd_ptr") }),
+                    PtxStmt::Label(format!("L_ST_{op_idx}_SK_{chunk}")),
+                ]);
+            }
+            for chunk in 0..chunks {
+                if normalize_infinity {
+                    emit_normalize_lse(body, &format!("%f_st_v{chunk}"), "%p_m2");
+                }
+                body.emit(PtxStmt::scalar(S::NegF32, &format!("%f_st_v{chunk}"), [r(&format!("%f_st_v{chunk}"))]));
+            }
+            body.emit(PtxStmt::scalar(S::ShlB32, "%r_step_a", [r("%r_lane"), imm(2)]));
+            dst_ring.or_else(|| dst_smem_off.map(RingBinding::static_only))
+                .ok_or_else(|| ScheduleLowerError::Emit(format!("missing placement for view {}", dst_v.id)))?
+                .address(body, "%r_st_addr");
+            body.emit(PtxStmt::scalar(S::AddU32, "%r_st_addr", [r("%r_st_addr"), r("%r_step_a")]));
+            for chunk in 0..chunks {
+                body.emit(PtxStmt::instruction(PtxInst::Store { space: ins::Space::Shared, ty: PtxType::F32, src: vec![r(&format!("%f_st_v{chunk}"))], addr: ins::Addr { base: r("%r_st_addr"), offset: (chunk * 128) as i64 } }));
+            }
+        }
+        (Tmem, Gmem, _) => {
+            let column = req_tmem("missing global drain source")?;
+            let source = FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc };
+            return spec.effects.apply(body, Site::Store { op: op_idx, view: dst_v.id, source });
+        }
+        (Reg, Smem, FragmentMap::Identity) => {
+            let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;
+            let src_bank = format!("%f_rv{}_", src_v.id);
+            let (dst_rows, dst_cols) = (dst_v.shape[0] as u32, dst_v.shape[1] as u32);
+            body.emit_all([
+                PtxStmt::instruction(PtxInst::ProxyFence { cluster: false }),
+                PtxStmt::scalar(S::AddU32, "%r_dq_addr", [r("%r_smem"), imm(dst_off as u64)]),
+            ]);
+            let groups = if sub_wg.is_none() && dst_rows == 64 { role_ctx.span.threads / 128 } else { 1 };
+            let width = dst_cols / groups;
+            if groups > 1 {
+                body.emit(PtxStmt::scalar(S::MadLoU32, "%r_dq_addr", [r("%r_wg_idx"), imm((width * dst_rows * 4) as u64), r("%r_dq_addr")]));
+            }
+            tb::emit_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, width, 0),
+                (128, crate::codegen::ir::SwizzleMode::B128), (false, false));
+        }
+        (Reg, Gmem, _) => return spec.effects.apply(body, Site::Store {
+            op: op_idx, view: dst_v.id, source: FragmentSource::Registers(src_v.id),
+        }),
+        _ => return Err(ScheduleLowerError::Emit(format!("invalid fragment transfer {map:?}"))),
+    }
+    Ok(None)
+}
+
+/// Two workgroups each pack 64 values into 32 words. The second
+/// group's logical words need not immediately follow the first.
+pub(super) fn emit_packed_store(
+    body: &mut Vec<PtxStmt>, slice: &TmemSlice, (src, row): (u32, &str), start: u32, values: &[&str],
+) {
+    let lo = slice.physical_col(start);
+    let hi = slice.physical_col(start + 32);
+    let last = values.len() as u32 - 1;
+    if slice.physical_col(start + last) != lo + last || slice.physical_col(start + 32 + last) != hi + last {
+        let (a, b) = values.split_at(values.len() / 2);
+        emit_packed_store(body, slice, (src, row), start, a);
+        emit_packed_store(body, slice, (src, row), start + a.len() as u32, b);
+        return;
+    }
+    let dst = if lo == src + start && hi == lo + 64 {
+        if start == 0 {
+            row
+        } else {
+            body.emit(PtxStmt::scalar(S::AddU32, "%r_tmem_col", [r(row), imm(start as u64)]));
+            "%r_tmem_col"
+        }
+    } else {
+        body.emit_all([
+            PtxStmt::scalar(S::SelpU32, "%r_tmem_col", [imm(hi as u64), imm(lo as u64), r("%p_is_wg1")]),
+            PtxStmt::scalar(S::AddU32, "%r_tmem_col", [r("%r_tmem_col"), r("%r_tmem_row")]),
+            PtxStmt::scalar(S::AddU32, "%r_tmem_col", [r("%r_tmem_col"), r("%r_tmem")]),
+        ]);
+        "%r_tmem_col"
+    };
+    cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, dst, values);
 }

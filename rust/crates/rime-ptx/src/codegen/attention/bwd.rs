@@ -229,7 +229,7 @@ use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, composed_atom_bytes,
     composed_row_bytes, cute_tcgen05_kind, cute_tile_layout, effective_local_swizzle, emit_composed_place,
     emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
-    lanes_of_four, rounds_tiles, splits_products, tf32_registers,
+    rounds_tiles, splits_products, tf32_registers,
 };
 use crate::codegen::cute;
 use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
@@ -1104,7 +1104,7 @@ pub(crate) fn blackwell_bwd_paired_keys64_smem(
     let half_stage_bytes = q_row_bytes.checked_add(do_row_bytes)?;
     let stats_bytes = stages.checked_mul(KF_STATS_STAGE_BYTES)?;
     let aux_bytes = if sparse_bits {
-        crate::codegen::cute::schedule::fragment::SparseIndexRing::required_bytes(
+        crate::codegen::cute::schedule::order::SparseIndexRing::required_bytes(
             384, stages, tile_tokens,
         )
     } else {
@@ -2949,12 +2949,10 @@ pub(crate) fn emit_blackwell_tmem_grad_out<B: crate::codegen::inst::EmitPtx>(
     drained
 }
 
-pub(crate) use crate::codegen::cute::schedule::fragment::{
-    emit_tmem_double_buf_drain, emit_tmem_ld_issue_at, emit_tmem_st_at, emit_normalize_lse,
-};
-use crate::codegen::cute::schedule::fragment::{
-    emit_tmem_double_buf_drain_chunks, emit_warp_all_visible as emit_bwd_warp_all_vis,
-};
+pub(crate) use crate::codegen::cute::copy::{emit_tmem_double_buf_drain, emit_tmem_ld_issue_at, emit_tmem_st_at};
+pub(crate) use crate::codegen::cute::schedule::rows::emit_normalize_lse;
+use crate::codegen::cute::copy::emit_tmem_double_buf_drain_chunks;
+use crate::codegen::cute::schedule::order::emit_warp_all_visible as emit_bwd_warp_all_vis;
 
 /// Computes `(desc_base, atom_bytes)` for both `A` and `B` SMEM matrix operands via `cute::smem_desc_template`,
 /// shared across Blackwell `tcgen05` (`tcgen05 = true`) and Hopper `wgmma` (`tcgen05 = false`).
@@ -3512,7 +3510,7 @@ pub(crate) fn emit_blackwell_bwd_score_to_prob(
     } else {
         body.emit(Line::scalar(Alu::MulRnF32, sv, [vreg_op(sv), vreg_op("%f_scale")]));
         if spec.softcap {
-            super::emit_softcap_z(body, spec, sv, "%f_sc_z");
+            super::emit_softcap_z(body, super::exact_softcap(spec), sv, "%f_sc_z");
             super::emit_softcap_from_z_f32(body, "%f_sc_z", sv, "%f_cap", Some("%f_dcap"), super::exact_softcap(spec));
         }
         surface::emit_bias(body, spec, "0", "%r_kv_tok", sv);
@@ -5738,7 +5736,10 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
                 emit_f16_ds_scale_slice(body, bank, off, step, "%f_ds_scale", &format!("BWDQ_OUT_{chunk}"));
             }
             for c in (0..step).step_by(4) {
-                body.push(format!("@%p_active_q st.shared.v4.f32 [%r_go_row0 + {}], {};", 4 * (col_base + c), lanes_of_four(bank, off + c)));
+                body.emit(Line::guarded("%p_active_q", false, Typed::Store {
+                    space: ins::Space::Shared, ty: PtxTy::F32, addr: ("%r_go_row0", 4 * (col_base + c)).into(),
+                    src: (0..4).map(|i| vreg_op(&format!("{bank}{}", off + c + i))).collect(),
+                }));
             }
         },
         |body, done_lbl| {
@@ -6199,7 +6200,7 @@ pub(crate) fn emit_bwd_score_to_prob(
 ) {
     body.emit(Line::scalar(Alu::MulRnF32, &format!("%f_s{idx}"), [vreg_op(&format!("%f_s{idx}")), vreg_op("%f_scale")]));
     if spec.softcap {
-        super::emit_softcap_z(body, spec, &format!("%f_s{idx}"), "%f_sc_z");
+        super::emit_softcap_z(body, super::exact_softcap(spec), &format!("%f_s{idx}"), "%f_sc_z");
         super::emit_softcap_from_z_f32(
             body,
             "%f_sc_z",

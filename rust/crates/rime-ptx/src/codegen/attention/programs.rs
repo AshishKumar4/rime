@@ -22,7 +22,7 @@ use crate::codegen::cute::schedule::builder::{Slot::{Cycling, Fixed}, TiledSched
 use crate::codegen::tma::TileRows;
 
 pub(super) type PlannedTiledSchedule = crate::codegen::cute::schedule::builder::PlannedTiledSchedule<5, super::projection::Outputs>;
-use crate::codegen::cute::schedule::fragment::SparseIndexRing;
+use crate::codegen::cute::schedule::order::SparseIndexRing;
 use crate::codegen::cute::schedule::{BoundGmemView, ScheduleLowerError, TensorWindow};
 use crate::codegen::ir::align_up;
 use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};

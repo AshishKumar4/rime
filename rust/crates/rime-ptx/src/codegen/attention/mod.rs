@@ -302,15 +302,7 @@ pub(crate) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
 /// eliminating `1 - e` cancellation where typical logits live) and `(1 - e) / (1 + e)` with
 /// `div.rn.f32` for `|z| >= 0.375`. Reuses existing scratch registers (`%f_tmp`, `%f_sc_e`,
 /// `%f_sc_den`, `%f_t`, `%p_tmp`).
-pub(crate) use crate::codegen::cute::schedule::fragment::emit_softcap_from_z_f32;
-
-/// Emits `z = sr / cap` of score `sr` (weighed by powers of 2) and `%f_cap` (the cap times `log2(e)`) into `z`, as every
-/// prefill forward and backward evaluates it, so that a backward's capped score is its forward's bit for bit: IEEE where
-/// the call uses exact softcap (`accurate` or FP32 `precision="highest"`).
-pub(crate) fn emit_softcap_z(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr: &str, z: &str) {
-    let div = if exact_softcap(spec) { "div.rn.f32" } else { "div.approx.f32" };
-    body.push(format!("{div} {z}, {sr}, %f_cap;"));
-}
+pub(crate) use crate::codegen::cute::schedule::rows::{emit_softcap_from_z_f32, emit_softcap_z};
 
 /// Applies hoisted softcap (`%f_scale_inv_cap`, `%f_cap_log2e` prepared by `emit_softcap_prologue_f32`)
 /// to raw dot-product `score_reg`, optionally writing cancellation-free `sech^2(z)` to `dcap_reg`.
@@ -3051,12 +3043,11 @@ fn emit_forward_softcap(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr:
     if !spec.softcap {
         return;
     }
-    emit_softcap_z(body, spec, sr, "%f_sc_z");
+    emit_softcap_z(body, exact_softcap(spec), sr, "%f_sc_z");
     emit_softcap_from_z_f32(body, "%f_sc_z", sr, "%f_cap", None, exact_softcap(spec));
 }
 
 /// Registers `first..first + 4` of a bank, as one vector operand.
-pub(crate) use crate::codegen::cute::schedule::fragment::lanes_of_four;
 
 /// Emits exact `(q_tok, kv_tok)` validity predicate `%p_mask` covering `seq_q`, `seq_kv`, Causal, and SlidingWindow.
 pub(super) fn emit_score_mask_pred<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, (q_tok, q_pos): (&str, &str), kv_tok: &str) {

@@ -7,8 +7,9 @@ use crate::codegen::inst::{EmitPtx, Imm, Operand, PtxStmt, ScalarOp, register};
 use rime_schedule::tile_graph::{FragmentMap, ReduceKind, TileMask, TileOpAttachment, TileProjection};
 use crate::codegen::cute::schedule::{
     PtxLaunchInterface, ScheduleLowerError, builder as tb,
-    fragment::{Effects, Site, FragmentSource, IndexSlots, LaneLayout, emit_tmem_row_at, lane_layout},
+    builder::{Effects, Site, FragmentSource, LaneLayout, lane_layout}, order::IndexSlots,
 };
+use crate::codegen::cute::copy::emit_tmem_row_at;
 use crate::codegen::ir::{PtxRegDecl, PtxType};
 use crate::codegen::tma::tma_atom_loop_registers;
 use crate::codegen::attention::{self as attn, AttentionCodegenSpec, AttentionMask, PlannedAttentionKernel, attention_params, surface::{self, Side}};

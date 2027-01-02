@@ -3327,7 +3327,7 @@ pub(crate) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
 
 /// Emits `%rd_off`, the byte offset of the statistic (`f32`) of query `tok` of head `bh` (flattened) in `[BH, Sq]`
 /// (`[B, Hq, Sq]`), through `tmp`.
-pub(crate) use crate::codegen::cute::schedule::fragment::emit_stats_row_offset;
+pub(crate) use crate::codegen::cute::schedule::order::emit_stats_row_offset;
 
 /// Emits `dst`, the address of row `row`'s carried sum of values (the output's layout).
 pub(crate) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {

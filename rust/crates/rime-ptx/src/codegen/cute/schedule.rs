@@ -19,8 +19,6 @@ mod product;
 pub(crate) use super::mma::Packing;
 pub(crate) use product::{StagedSum, WarpgroupStage, tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
 pub(crate) mod rows;
-pub(crate) mod fragment;
-mod softmax;
 mod tma_ring;
 mod transfer;
 mod work;
@@ -180,7 +178,7 @@ pub(in crate::codegen) struct PtxLaunchInterface {
     pub(in crate::codegen) formal_abi: FormalKernelAbi,
     pub(in crate::codegen) samples: crate::codegen::inst::AuditSamples,
     pub(in crate::codegen) view_bindings: BTreeMap<BufferId, BoundGmemView>,
-    pub(in crate::codegen) effects: fragment::Effects,
+    pub(in crate::codegen) effects: builder::Effects,
     pub(in crate::codegen) smem_symbol: Option<&'static str>,
     pub(in crate::codegen) minnctapersm: Option<u32>,
     pub(in crate::codegen) aux_smem_view: Option<BufferId>,
@@ -2146,7 +2144,7 @@ fn emit_tmem_exit_splice(
 }
 
 enum LowerModeResult {
-    Placement(fragment::Placement),
+    Placement(builder::Placement),
     Full(Box<LoweredSchedule>),
 }
 
@@ -2162,7 +2160,7 @@ pub fn plan_tiled_schedule_smem(
 
 fn place_tiled_program(
     program: &TiledProgram, target: TargetSm,
-) -> Result<fragment::Placement, ScheduleLowerError> {
+) -> Result<builder::Placement, ScheduleLowerError> {
     match lower_tiled_schedule_impl(program, NvidiaLowerTarget::from(target), None, false, true)? {
         LowerModeResult::Placement(p) => Ok(p),
         LowerModeResult::Full(_) => Err(ScheduleLowerError::Emit("expected a physical layout".into())),
@@ -3540,7 +3538,7 @@ fn lower_tiled_schedule_impl(
         });
     }
     if smem_only {
-        return Ok(LowerModeResult::Placement(fragment::Placement {
+        return Ok(LowerModeResult::Placement(builder::Placement {
             smem_bytes,
             smem: view_storage.iter().filter_map(|(&id, storage)| match storage {
                 ViewStorage::Smem { offset, .. } => Some((id, *offset)),
@@ -3551,7 +3549,7 @@ fn lower_tiled_schedule_impl(
         }));
     }
 
-    let projection = runtime.zip(ext_iface.as_ref()).map(|(dom, iface)| fragment::Projected {
+    let projection = runtime.zip(ext_iface.as_ref()).map(|(dom, iface)| builder::Projected {
         tile: dom.projection, effects: &iface.effects,
     });
     let domain = projection.as_ref();
@@ -4180,7 +4178,7 @@ fn lower_tiled_schedule_impl(
         (ring.stages, ring.producer_role)
     });
     let index_ring = match (ping_pong_sparse_dom, runtime, aux_smem_off) {
-        (Some((stages, _)), Some(d), Some(off)) => Some(fragment::SparseIndexRing::at(off, total_threads, stages, d.tile_step)),
+        (Some((stages, _)), Some(d), Some(off)) => Some(order::SparseIndexRing::at(off, total_threads, stages, d.tile_step)),
         _ => None,
     };
     let mut vector_inputs = BTreeSet::new();
@@ -4850,7 +4848,7 @@ fn lower_tiled_schedule_impl(
         if let Some(rid) = seg_role {
             if seg_idx == 1 {
                 if let Some(d) = domain {
-                    d.effects.apply(&mut body, fragment::Site::Grid)?;
+                    d.effects.apply(&mut body, builder::Site::Grid)?;
                     if let (Some(ring), Some((_, scanner))) = (index_ring, ping_pong_sparse_dom) {
                         let readers = schedule.roles.iter().filter(|r| r.id != scanner && role_of(r.id).span.start != products.tcgen_issuer_tid)
                             .map(|r| if r.kind == rime_schedule::ir::RoleKind::Consumer { r.threads / 64 } else { r.threads / 32 })
@@ -4933,10 +4931,10 @@ fn lower_tiled_schedule_impl(
                             .ok_or_else(|| ScheduleLowerError::Emit(format!("missing global binding for {src}")))?;
                         builder::emit_load_global_ptr(&mut body, &format!("%rd_input{src}"), binding.param_name);
                     }
-                    if let Some(layout) = fragment::lane_layout(prog, oi, &view_by_id, inside_loop)
+                    if let Some(layout) = builder::lane_layout(prog, oi, &view_by_id, inside_loop)
                         && local_layouts.insert(layout)
                     {
-                        coords.effects.apply(&mut body, fragment::Site::Lanes { role: rid, layout })?;
+                        coords.effects.apply(&mut body, builder::Site::Lanes { role: rid, layout })?;
                     }
                 }
                 for &oi in &op_indices {
@@ -5062,7 +5060,7 @@ fn lower_tiled_schedule_impl(
                     if is_sp
                         && let Some(index) = index_ring
                     {
-                        fragment::emit_sparse_mma_probe(
+                        order::emit_sparse_mma_probe(
                             &mut body,
                             index,
                             0,
@@ -5079,7 +5077,7 @@ fn lower_tiled_schedule_impl(
                     if is_sp
                         && let Some(index) = index_ring
                     {
-                        fragment::emit_sparse_mma_probe(
+                        order::emit_sparse_mma_probe(
                             &mut body,
                             index,
                             0,
@@ -6115,14 +6113,14 @@ fn lower_tiled_schedule_impl(
                     if let Some(k_rid) = sparse_k_ring
                         && *barrier == ring_specs[&k_rid].full_barrier
                     {
-                        fragment::emit_index_handoff(
+                        order::emit_index_handoff(
                             &mut body,
                             (op_idx, loop_id, loop_depth as u8, ring_specs[&k_rid].stages),
                             aux_off,
                             (barrier_offsets[&s_bar], barrier_offsets[&dp_bar]),
                         );
                     } else if *barrier == dp_bar {
-                        fragment::emit_index_test(&mut body, loop_id, aux_off);
+                        order::emit_index_test(&mut body, loop_id, aux_off);
                     }
                 }
                 if let Some(l) = sub_wg_wait_skip {
@@ -6238,13 +6236,13 @@ fn lower_tiled_schedule_impl(
                     if sparse_k_ring == Some(*ring)
                         && let Some(aux_off) = aux_smem_off
                     {
-                        fragment::emit_index_publish(&mut body, depth, stages, aux_off);
+                        order::emit_index_publish(&mut body, depth, stages, aux_off);
                     } else if let Some((_, scan_role)) = ping_pong_sparse_dom
                         && role == scan_role
                         && let Some(index) = index_ring
                         && let Some(coords) = domain
                     {
-                        fragment::emit_sparse_publish(&mut body, coords, index, op_idx, depth);
+                        order::emit_sparse_publish(&mut body, coords, index, op_idx, depth);
                     }
                 }
                 if let Some(&tr) = tmem_rings.get(ring) {
@@ -6481,20 +6479,20 @@ fn lower_tiled_schedule_impl(
                             let start = span.start + u32::from(wg) * 128;
                             RoleSpan { start, end: start + 128, threads: 128 }
                         });
-                        fragment::emit_tensor_panel(
+                        transfer::emit_tensor_panel(
                             &mut body, (view, view_storage[&view.id].matrix()), &tmem.slices[&op_idx],
                             (base.ok_or_else(|| ScheduleLowerError::Emit("missing shared panel".into()))?, panel1_smem_off, binding),
                             span, stage, &mut max_tmem_st_regs,
                         )?;
                         None
                     } else if map == FragmentMap::Transpose {
-                        fragment::emit_transpose(&mut body, sv, (dst_smem_off.ok_or_else(|| ScheduleLowerError::Emit("missing transpose panel".into()))?, dst_ring), role_ctx, op_sub_wg);
+                        transfer::emit_transpose(&mut body, sv, (dst_smem_off.ok_or_else(|| ScheduleLowerError::Emit("missing transpose panel".into()))?, dst_ring), role_ctx, op_sub_wg);
                         None
                     } else {
                         let coords = domain.ok_or_else(|| ScheduleLowerError::Emit(
                             "external fragment mapping requires launch coordinates".into(),
                         ))?;
-                        fragment::emit_copy(
+                        transfer::emit_copy(
                             &mut body, coords, (map, op_idx, role_ctx, op_sub_wg),
                             (sv, dv, schedule.cta_group), (src_smem_off, dst_smem_off, dst_ring),
                             (tmem_sl, runtime.is_some().then_some(0)),
@@ -6657,7 +6655,7 @@ fn lower_tiled_schedule_impl(
                             let vp = &tma_plan.views[src];
                             let binding = ext_iface.as_ref().and_then(|i| i.view_bindings.get(src));
                             let effect = if let Some(binding) = binding && let Some(window) = binding.window {
-                                let layout = fragment::box_layout(window, vp)?;
+                                let layout = tma_ring::box_layout(window, vp)?;
                                 let boxes = layout.panels * (layout.rows / layout.box_rows) * vp.num_atoms;
                                 let sites = if vp.num_atoms > crate::codegen::tma::tma_atom_registers(vp.num_atoms) {
                                     boxes / vp.num_atoms
@@ -6683,7 +6681,7 @@ fn lower_tiled_schedule_impl(
                                 paired: schedule.cta_group == 2, effect,
                             }));
                             if let Some(binding) = binding && let Some(window) = binding.window {
-                                fragment::emit_window_load(
+                                tma_ring::emit_window_load(
                                     &mut body, role_ctx, op_idx, (binding.param_name, window, vp),
                                     (
                                         ring_base,
@@ -6731,7 +6729,7 @@ fn lower_tiled_schedule_impl(
                             if let Some(binding) = ext_iface.as_ref().and_then(|i| i.view_bindings.get(dst))
                                 && let Some(window) = binding.window
                             {
-                                fragment::emit_window_reduce_panel(
+                                tma_ring::emit_window_reduce_panel(
                                     &mut body, role_ctx, op_idx, (binding.param_name, window, vp),
                                     (smem_src_off, *defer_wait),
                                 )?;
@@ -8427,7 +8425,7 @@ fn lower_tiled_schedule_impl(
                     };
                     let smem_info = |vid: BufferId| {
                         let ViewStorage::Smem { offset, .. } = *view_storage.get(&vid)? else { return None };
-                        Some((offset, consumer_ring_view_off.get(&vid).copied()))
+                        Some(consumer_ring_view_off.get(&vid).copied().unwrap_or_else(|| tma_ring::RingBinding::static_only(offset)))
                     };
                     let stats = red_kind.normalizer();
                     let lse_ring = stats.and_then(|s| smem_info(s.value));
@@ -8462,7 +8460,7 @@ fn lower_tiled_schedule_impl(
                             };
                             Ok::<_, ScheduleLowerError>((offset(out.view)?, offset(*dst)?, out.peer.map(offset).transpose()?))
                         }).transpose()?;
-                    softmax::emit_softmax_gradient(
+                    rows::emit_fragment_reduction(
                         &mut body,
                         coords,
                         (red_kind, op_idx, src_v, dst_v),
@@ -10368,7 +10366,7 @@ fn lower_tiled_schedule_impl(
                     max_loop_depth = max_loop_depth.max(depth + 1);
                     let rk = role_kinds.get(&role).copied().unwrap_or(rime_schedule::ir::RoleKind::Uniform);
                     let is_scanner = ping_pong_sparse_dom.is_some_and(|(_, sr)| sr == role);
-                    fragment::emit_loop_start(
+                    order::emit_loop_start(
                         &mut body,
                         coords,
                         dom,
@@ -10463,7 +10461,7 @@ fn lower_tiled_schedule_impl(
                         } else {
                             None
                         };
-                        fragment::emit_loop_end(
+                        order::emit_loop_end(
                             &mut body,
                             coords,
                             dom,
