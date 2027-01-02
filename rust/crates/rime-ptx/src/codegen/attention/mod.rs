@@ -1537,7 +1537,7 @@ pub fn emit_attention_ptx_with_facts(
             ).map_err(|e| EmitError::Internal(e.to_string()))?.kernel
         }
         (Execution::Online(pair), ProductPath::Tcgen05) => build_blackwell_tcgen05_attn_kernel(
-            spec, pair.products, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block,
+            spec, *pair, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block,
         )?,
         (Execution::Online(pair), ProductPath::Wgmma) => build_hopper_wgmma_attn_kernel(spec, *pair, threads_per_block),
         (Execution::Online(pair), ProductPath::MmaSync(tma)) => build_mma_sync_attn_kernel(spec, *pair, threads_per_block, tma),
@@ -4828,9 +4828,6 @@ struct BlackwellFwdSmem {
     k_stride: u32,
     v_stride: u32,
     kv_stage_stride: u32,
-    q_bytes: u32,
-    k_tile_bytes: u32,
-    v_tile_bytes: u32,
     total_smem: u32,
 }
 
@@ -5193,66 +5190,27 @@ fn split_kv_3k2v_for_input(input: BlackwellFwdLayoutInput) -> bool {
 /// Derives the selected Blackwell forward SMEM/thread variant from `input` (returns `None` when the standard
 /// unified ring in `plan.rs` applies without `split_kv_3k2v` or `fwd_sparse_meta`).
 pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<BlackwellFwdChoice> {
-    if input.family != ProductPath::Tcgen05 {
-        return None;
-    }
-    let max_smem = input.facts.max_smem_bytes;
-    if input.persistent {
-        let sm = BlackwellFwdSmem::try_of_input(input, false, false)?;
-        return Some(BlackwellFwdChoice {
-            smem_bytes: sm.total_smem,
-            threads_per_block: sm.threads_per_block,
-            split_kv_3k2v: false,
-            fwd_sparse_meta: false,
-        });
-    }
-    let want_split = split_kv_3k2v_for_input(input);
-    let meta_eligible = input.cta_div == 1
-        && !input.gathers
-        && input.block_q == 128
-        && input.block_kv == 64
-        && input.sparse_meta_surface;
-    let mut selected = (false, false);
-    if want_split {
-        if meta_eligible
-            && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, true)
-            && sm.total_smem <= max_smem
-        {
-            selected = (true, true);
-        } else if !meta_eligible
-            && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, false)
-            && sm.total_smem <= max_smem
-        {
-            selected = (true, false);
-        }
-    }
-    if selected == (false, false) && meta_eligible {
-        if let Some(sm) = BlackwellFwdSmem::try_of_input(input, false, true)
-            && sm.total_smem <= max_smem
-        {
-            selected = (false, true);
-        } else if want_split
-            && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, false)
-            && sm.total_smem <= max_smem
-        {
-            selected = (true, false);
-        }
-    }
-    let (split_kv_3k2v, fwd_sparse_meta) = selected;
-    if split_kv_3k2v || fwd_sparse_meta {
-        let sm = BlackwellFwdSmem::try_of_input(input, split_kv_3k2v, fwd_sparse_meta)?;
-        Some(BlackwellFwdChoice {
-            smem_bytes: sm.total_smem,
-            threads_per_block: sm.threads_per_block,
-            split_kv_3k2v,
-            fwd_sparse_meta,
-        })
-    } else {
-        None
-    }
+    BlackwellFwdSmem::selected(input).map(|sm| BlackwellFwdChoice {
+        smem_bytes: sm.total_smem, threads_per_block: sm.threads_per_block,
+        split_kv_3k2v: sm.split_kv_3k2v, fwd_sparse_meta: sm.fwd_sparse_meta,
+    })
 }
 
 impl BlackwellFwdSmem {
+    /// Prefer independently released key/value stages carrying sparse
+    /// metadata, then metadata alone, then separate stages alone.
+    fn selected(input: BlackwellFwdLayoutInput) -> Option<Self> {
+        if !input.family.uses_tmem() { return None; }
+        if input.persistent { return Self::try_of_input(input, false, false); }
+        let split = split_kv_3k2v_for_input(input);
+        let meta = input.cta_div == 1 && !input.gathers && input.block_q == 128
+            && input.block_kv == 64 && input.sparse_meta_surface;
+        [(true, true), (false, true), (true, false)].into_iter()
+            .filter(|&(s, m)| (!s || split) && (!m || meta))
+            .filter_map(|(s, m)| Self::try_of_input(input, s, m))
+            .find(|sm| sm.total_smem <= input.facts.max_smem_bytes)
+    }
+
     fn of(
         spec: &AttentionCodegenSpec,
         family: ProductPath,
@@ -5261,10 +5219,7 @@ impl BlackwellFwdSmem {
         facts: NvidiaTargetFacts,
     ) -> Option<Self> {
         let input = spec.blackwell_fwd_input(family, cta_group, threads_per_block, facts);
-        let choice = blackwell_fwd_choice(input);
-        let split_kv_3k2v = choice.is_some_and(|c| c.split_kv_3k2v);
-        let fwd_sparse_meta = choice.is_some_and(|c| c.fwd_sparse_meta);
-        Self::try_of_input(input, split_kv_3k2v, fwd_sparse_meta)
+        Self::selected(input).or_else(|| Self::try_of_input(input, false, false))
     }
 
     fn try_of_input(input: BlackwellFwdLayoutInput, split_kv_3k2v: bool, fwd_sparse_meta: bool) -> Option<Self> {
@@ -5295,7 +5250,6 @@ impl BlackwellFwdSmem {
         let raw_q_bytes = input.dtype.checked_tile_bytes(local_q.checked_mul(input.head_cols)?)?;
         let q_bytes = align_up(raw_q_bytes, 1024);
         let k_tile_bytes = input.dtype.checked_tile_bytes(local_kv.checked_mul(input.head_cols)?)?;
-        let v_tile_bytes = if shares { 0 } else { input.dtype.checked_tile_bytes(input.block_kv.checked_mul(local_dv)?)? };
         let v_stage_bytes = if shares { 0 } else { input.dtype.checked_tile_bytes(pv_k.checked_mul(local_dv)?)? };
         let kv_stage_stride = align_up(k_tile_bytes.checked_add(v_stage_bytes)?, 1024);
         let k_stride = align_up(k_tile_bytes, 1024);
@@ -5341,20 +5295,12 @@ impl BlackwellFwdSmem {
 
         let mut sm = rime_cute::SmemStorage::new(1024).ok()?;
         let _ = sm.tile(1, header_end.max(1024), 1).ok()?;
-        let (q_off, kv_base, v_base, total_smem) = if persistent {
-            let qo = sm.tile(2, q_bytes, 1).ok()?;
-            let kb = sm.tile(k_stages, k_stride, 1).ok()?;
-            let vb = sm.tile(v_stages, v_stride, 1).ok()?;
-            (qo, kb, vb, sm.bytes())
-        } else if split_kv_3k2v {
-            let qo = sm.tile(1, q_bytes, 1).ok()?;
-            let kb = sm.tile(k_stages, k_stride, 1).ok()?;
-            let vb = sm.tile(v_stages, v_stride, 1).ok()?;
-            (qo, kb, vb, sm.bytes())
+        let q_off = sm.tile(q_stages, q_bytes, 1).ok()?;
+        let (kv_base, v_base) = if split_kv_ring {
+            (sm.tile(k_stages, k_stride, 1).ok()?, sm.tile(v_stages, v_stride, 1).ok()?)
         } else {
-            let qo = sm.tile(1, q_bytes, 1).ok()?;
-            let kb = sm.tile(k_stages, kv_stage_stride, 1).ok()?;
-            (qo, kb, kb.checked_add(k_tile_bytes)?, sm.bytes())
+            let start = sm.tile(k_stages, kv_stage_stride, 1).ok()?;
+            (start, start.checked_add(k_tile_bytes)?)
         };
         Some(Self {
             k_stages,
@@ -5393,10 +5339,7 @@ impl BlackwellFwdSmem {
             k_stride,
             v_stride,
             kv_stage_stride,
-            q_bytes,
-            k_tile_bytes,
-            v_tile_bytes,
-            total_smem,
+            total_smem: sm.bytes(),
         })
     }
 }
@@ -5585,7 +5528,9 @@ pub(crate) fn blackwell_fwd_setmaxnreg(
 /// (`cta_group::2`) splits the rows, keys and values of one tile, and the leader multiplies for both.
 fn build_blackwell_tcgen05_attn_kernel(
     spec: &AttentionCodegenSpec,
-    [scores, values]: [ProductTile; 2],
+    programs::OnlineTile {
+        products: [scores, values], q_bytes, q_tx_bytes, kv_tile_bytes: k_tile_bytes, v_tile_bytes, shares, ..
+    }: programs::OnlineTile,
     plan: &LegalizedIsaPlan,
     facts: NvidiaTargetFacts,
     smem_bytes: u32,
@@ -5600,7 +5545,6 @@ fn build_blackwell_tcgen05_attn_kernel(
     // whole swizzle atoms (`n_pv`, `pv_cols`), and which a CTA may read from its keys' tile (`values_share_keys`).
     let part = spec.value_part();
     let n_pv = values.n;
-    let shares = spec.values_share_keys();
     let local_dv = n_pv / cta_group;
     let consumers = blackwell_prefill_consumers(local_q);
     let rows = local_q / consumers;
@@ -5624,47 +5568,14 @@ fn build_blackwell_tcgen05_attn_kernel(
     let pv_atom = crate::codegen::cute::MmaAtom::tcgen05(tc_op, cta_group_u8, m_mma, n_pv, tc_k, false);
     let bits = spec.dtype.element_bits();
     let pv_k = align_up(values.k, tc_k);
-    let q_tx_bytes = spec
-        .dtype
-        .checked_tile_bytes(if spec.packed_heads > 1 { spec.valid_q_rows() } else { local_q } * spec.head_cols())
-        .unwrap_or(0);
     let persistent = spec.persistent_decode();
-    let split_kv_ring = smem_cfg.split_kv_ring;
-    let split_kv_3k2v = smem_cfg.split_kv_3k2v;
-    let fwd_sparse_meta = smem_cfg.fwd_sparse_meta;
-    let skip_bits = smem_cfg.skip_bits;
-    let k_stages = smem_cfg.k_stages;
-    let v_stages = smem_cfg.v_stages;
-    let q_stages = smem_cfg.q_stages;
-    let slots = smem_cfg.slots;
-    let q_bytes = smem_cfg.q_bytes;
-    let k_tile_bytes = smem_cfg.k_tile_bytes;
-    let v_tile_bytes = smem_cfg.v_tile_bytes;
+    let BlackwellFwdSmem {
+        split_kv_ring, split_kv_3k2v, fwd_sparse_meta, skip_bits, k_stages, v_stages, q_stages,
+        slots, kv_stage_stride, k_stride, v_stride, q_empty_off, kv_full_off, kv_empty_off, v_full_off,
+        v_empty_off, meta_full_off, s_full_off, p_full_off, p_half0_off, o_full_off, q_ready_off,
+        q_landed_off, o_empty_off, tmem_slot_off, slots_off, stage_kv_off, s_kv_off, q_off, kv_base, v_base, ..
+    } = smem_cfg;
     let kv_tx_bytes = k_tile_bytes + v_tile_bytes;
-    let kv_stage_stride = smem_cfg.kv_stage_stride;
-    let k_stride = smem_cfg.k_stride;
-    let v_stride = smem_cfg.v_stride;
-    let q_empty_off = smem_cfg.q_empty_off;
-    let kv_full_off = smem_cfg.kv_full_off;
-    let kv_empty_off = smem_cfg.kv_empty_off;
-    let v_full_off = smem_cfg.v_full_off;
-    let v_empty_off = smem_cfg.v_empty_off;
-    let meta_full_off = smem_cfg.meta_full_off;
-    let s_full_off = smem_cfg.s_full_off;
-    let p_full_off = smem_cfg.p_full_off;
-    let p_half0_off = smem_cfg.p_half0_off;
-    let o_full_off = smem_cfg.o_full_off;
-    let prologue = spec.surface.query_prologue.is_some();
-    let q_ready_off = smem_cfg.q_ready_off;
-    let q_landed_off = smem_cfg.q_landed_off;
-    let o_empty_off = smem_cfg.o_empty_off;
-    let tmem_slot_off = smem_cfg.tmem_slot_off;
-    let slots_off = smem_cfg.slots_off;
-    let stage_kv_off = smem_cfg.stage_kv_off;
-    let s_kv_off = smem_cfg.s_kv_off;
-    let q_off = smem_cfg.q_off;
-    let kv_base = smem_cfg.kv_base;
-    let v_base = smem_cfg.v_base;
     let two_cta_resident = blackwell_fwd_two_cta_resident(
         facts,
         cta_group,
@@ -5942,7 +5853,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     // warpgroups meet without it: what it leaves behind are products the softmax waits for.
     let idle_warps = if persistent { 0 } else { threads_per_block / 32 - load_warp - 2 };
     let registers = blackwell_fwd_setmaxnreg(persistent, two_cta_resident, consumers, threads_per_block);
-    let loader_regs = registers.map_or(255, |(fewer, _)| fewer);
+    let loader_regs = registers.map_or(facts.thread_registers, |(fewer, _)| fewer);
     let has_sources = spec.surface.cache.is_some_and(|cache| cache.sources);
     let page_prefetch = if persistent || (!pair && !gathers && !fwd_sparse_meta && codes.is_none()) {
         key_tile_page_prefetch(

@@ -377,8 +377,8 @@ fn decode_row_program(
     let want_smem = row_map_smem_bytes(total_rowsums, warps, facts.max_smem_bytes)?;
     check_row_scratch_view(prog, want_smem)?;
     let min_cta_per_sm = validate_row_min_cta(threads, want_smem, *min_cta_per_sm, facts)?;
-    let live_regs = ROW_CONTROL_REGISTERS + 16 + u32::try_from(total_rowsums).unwrap_or(255);
-    if live_regs > facts.thread_registers {
+    let live_regs = u64::from(ROW_CONTROL_REGISTERS + 16) + total_rowsums as u64;
+    if live_regs > u64::from(facts.thread_registers) {
         return Err(RowSpecError::InvalidChainConfig);
     }
     Ok(DecodedRowProgram {

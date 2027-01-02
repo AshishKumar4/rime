@@ -109,7 +109,7 @@ pub(super) struct OnlineTile {
 
 impl OnlineTile {
     fn project(
-        program: &rime_schedule::tile_graph::TiledProgram, valid_rows: u32, shares: bool,
+        program: &rime_schedule::tile_graph::TiledProgram, valid_rows: u32, peers: u32, shares: bool,
     ) -> Result<Self, ScheduleLowerError> {
         let products = program.online_products().next().ok_or_else(||
             ScheduleLowerError::Emit("online reduction is disconnected from its accumulator".into()))?;
@@ -117,11 +117,14 @@ impl OnlineTile {
         let bytes = |id| program.schedule.views.iter().find(|v| v.id == id)
             .and_then(|v| v.checked_bytes()).and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| ScheduleLowerError::Emit(format!("invalid staged matrix {id}")));
-        let raw_q_bytes = bytes(scores.lhs)?;
-        let q_tx_bytes = (raw_q_bytes / scores.m).checked_mul(valid_rows)
+        // The query and key streams partition rows. The weighted
+        // product partitions columns of its right operand instead.
+        let q = bytes(scores.lhs)?;
+        let raw_q_bytes = q / peers;
+        let q_tx_bytes = (q / scores.m).checked_mul(valid_rows)
             .ok_or_else(|| ScheduleLowerError::Emit("query transfer exceeds u32".into()))?;
-        let kv_tile_bytes = bytes(scores.rhs)?;
-        let v_tile_bytes = if shares { 0 } else { bytes(values.rhs)? };
+        let kv_tile_bytes = bytes(scores.rhs)? / peers;
+        let v_tile_bytes = if shares { 0 } else { bytes(values.rhs)? / peers };
         let aligned = |n: u64| {
             let bytes = n.next_multiple_of(1024);
             u32::try_from(bytes).map_err(|_| ScheduleLowerError::SmemOverflow { needed: bytes, limit: u32::MAX.into() })
@@ -174,7 +177,8 @@ pub(super) fn plan_tiled_exec_program(
             if spec.surface.accurate { program.schedule.precision = rime_schedule::ir::PrecisionMode::Accurate; }
             rime_schedule::ir::validate_schedule_op_contracts_with_attachments(&program.schedule, &program.op_attachments)
                 .map_err(ScheduleLowerError::OpContract)?;
-            return OnlineTile::project(&program, spec.valid_q_rows(), spec.values_share_keys_for(family, cta_group))
+            let rows = if spec.packed_heads > 1 { spec.valid_q_rows() } else { spec.block_q / cta_group };
+            return OnlineTile::project(&program, rows, cta_group, spec.values_share_keys_for(family, cta_group))
                 .map(Execution::Online);
         }
         (AttentionDirection::BackwardDq, ProductPath::Tcgen05) => {
