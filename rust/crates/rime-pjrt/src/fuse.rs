@@ -1794,83 +1794,13 @@ impl Fuser<'_> {
                 }
             }
         }
-        let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
-        for item in &work {
-            let Doing::Node(node) = &item.doing else {
-                continue;
-            };
-            if pass.is_tensor(node) || matches!(node.op, Op::Barrier) {
-                continue;
-            }
-            if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
-                (&node.op, &node.operands[..], &node.results[..])
-            {
-                let in_dims = &pass.shape(input).dims;
-                let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
-                let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
-                if over.iter().copied().product::<u64>() > 0 {
-                    fold_source.insert(
-                        result,
-                        ReduceSource {
-                            result,
-                            input,
-                            init,
-                            kept,
-                            dims: dims.clone(),
-                            over,
-                            input_rank: in_dims.len(),
-                            path: vec![result],
-                            extra_operands: Vec::new(),
-                        },
-                    );
-                }
-            } else if let &[result] = &node.results[..]
-                && preserves_element_index(&node.op)
-                && {
-                    let sh = pass.shape(result);
-                    is_cheap(&node.op)
-                        || is_sfu(&node.op, sh.element)
-                        || matches!(node.op, Op::Convert | Op::Bitcast)
-                }
-            {
-                let res_count = pass.shape(result).count();
-                let mut parent: Option<(Value, &ReduceSource)> = None;
-                let mut ok = true;
-                for &op_v in &node.operands {
-                    let op_count = pass.shape(op_v).count();
-                    if op_count > res_count {
-                        ok = false;
-                        break;
-                    }
-                    if let Some(s) = fold_source.get(&op_v) {
-                        if op_count != res_count
-                            || pre_needed.contains(&op_v)
-                            || use_counts.get(&op_v).copied().unwrap_or(0) != 1
-                            || parent.is_some_and(|(_, prev)| prev.result != s.result)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        parent = Some((op_v, s));
-                    }
-                }
-                if ok && let Some((parent_val, s)) = parent {
-                    let mut next = s.clone();
-                    if parent_val != next.result {
-                        next.path.push(parent_val);
-                    }
-                    for &op_v in &node.operands {
-                        if op_v != parent_val
-                            && !next.path.contains(&op_v)
-                            && !next.extra_operands.contains(&op_v)
-                        {
-                            next.extra_operands.push(op_v);
-                        }
-                    }
-                    fold_source.insert(result, next);
-                }
-            }
-        }
+        let nodes = work.iter().filter_map(|item| match &item.doing {
+            Doing::Node(node) => Some(node),
+            _ => None,
+        });
+        let fold_source = fold_sources(&pass.fuser.program.values, nodes, |v| {
+            !pre_needed.contains(&v) && use_counts.get(&v) == Some(&1)
+        });
         pass.makes.extend(makes);
         pass.fold_source = fold_source;
         pass.pre_needed = pre_needed;
@@ -1951,6 +1881,84 @@ impl Fuser<'_> {
     }
 }
 
+/// Reductions and their private elementwise epilogues. Both pricing and
+/// lowering consult this relation before hoisting work out of a broadcast.
+fn fold_sources<'a>(
+    values: &[Shape], nodes: impl Iterator<Item = &'a Node>, private: impl Fn(Value) -> bool,
+) -> HashMap<Value, ReduceSource> {
+    let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
+    for node in nodes {
+        if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
+            (&node.op, &node.operands[..], &node.results[..])
+        {
+            let in_dims = &values[input].dims;
+            let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
+            let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
+            if over.iter().copied().product::<u64>() > 0 {
+                fold_source.insert(
+                    result,
+                    ReduceSource {
+                        result,
+                        input,
+                        init,
+                        kept,
+                        dims: dims.clone(),
+                        over,
+                        input_rank: in_dims.len(),
+                        path: vec![result],
+                        extra_operands: Vec::new(),
+                    },
+                );
+            }
+        } else if let &[result] = &node.results[..]
+            && preserves_element_index(&node.op)
+            && {
+                let sh = &values[result];
+                is_cheap(&node.op)
+                    || is_sfu(&node.op, sh.element)
+                    || matches!(node.op, Op::Convert | Op::Bitcast)
+            }
+        {
+            let res_count = values[result].count();
+            let mut parent: Option<(Value, &ReduceSource)> = None;
+            let mut ok = true;
+            for &op_v in &node.operands {
+                let op_count = values[op_v].count();
+                if op_count > res_count {
+                    ok = false;
+                    break;
+                }
+                if let Some(s) = fold_source.get(&op_v) {
+                    if op_count != res_count
+                        || !private(op_v)
+                        || parent.is_some_and(|(_, prev)| prev.result != s.result)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    parent = Some((op_v, s));
+                }
+            }
+            if ok && let Some((parent_val, s)) = parent {
+                let mut next = s.clone();
+                if parent_val != next.result {
+                    next.path.push(parent_val);
+                }
+                for &op_v in &node.operands {
+                    if op_v != parent_val
+                        && !next.path.contains(&op_v)
+                        && !next.extra_operands.contains(&op_v)
+                    {
+                        next.extra_operands.push(op_v);
+                    }
+                }
+                fold_source.insert(result, next);
+            }
+        }
+    }
+    fold_source
+}
+
 /// A private region has a unique exit and a compatible reduction domain.
 /// Its node numbers are the ones consumed by the shared partition solver.
 #[derive(Clone, Debug)]
@@ -1974,8 +1982,14 @@ pub(crate) fn propose_tile_loops(
         epoch: usize,
         fold: Option<(&'a [u64], &'a [usize])>,
         joined: bool,
+        steps: usize,
     }
 
+    let mut uses = HashMap::<Value, usize>::new();
+    for &v in nodes.iter().flat_map(|n| n.operands.iter().chain(&n.captures)).chain(&frame.results) {
+        *uses.entry(v).or_default() += 1;
+    }
+    let epilogues = fold_sources(&program.values, nodes.iter(), |v| uses.get(&v) == Some(&1));
     let mut owner: HashMap<Value, Option<usize>> = frame.results.iter().map(|&v| (v, None)).collect();
     let mut regions: Vec<ProposedTileLoop> = Vec::new();
     let mut domains: Vec<Domain<'_>> = Vec::new();
@@ -2005,6 +2019,15 @@ pub(crate) fn propose_tile_loops(
             let user = owner.get(&node.results[0]).copied().flatten().filter(|&i| {
                 let domain = &domains[i];
                 if domain.epoch != epoch { return false; }
+                let result = &program.values[node.results[0]];
+                // Pass::can_join materializes an amplified transcendental
+                // unless a fold computes it once per row. Price its own
+                // region separately instead of crediting impossible reuse.
+                if is_sfu(op, result.element) && result.count() > 1 && domain.steps > result.count()
+                    && !epilogues.contains_key(&node.results[0])
+                {
+                    return false;
+                }
                 let Some((shape, axes)) = fold else { return true };
                 if let Some(previous) = domain.fold { return previous == (shape, axes); }
                 // A row fold can carry a join in the same cooperative
@@ -2020,11 +2043,12 @@ pub(crate) fn propose_tile_loops(
             });
             let id = user.unwrap_or_else(|| {
                 regions.push(ProposedTileLoop { nodes: Vec::new() });
-                domains.push(Domain { epoch, fold: None, joined: false });
+                domains.push(Domain { epoch, fold: None, joined: false, steps: 0 });
                 regions.len() - 1
             });
             if fold.is_some() { domains[id].fold = fold; }
             domains[id].joined |= node.operands.len() > 1;
+            domains[id].steps = domains[id].steps.max(program.values[node.results[0]].count());
             regions[id].nodes.push(nth);
             Some(id)
         } else {
