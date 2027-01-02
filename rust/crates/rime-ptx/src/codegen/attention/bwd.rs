@@ -326,15 +326,19 @@ pub(crate) fn causal_tile_view(spec: &AttentionCodegenSpec) -> bool {
                 && spec.surface.spans.is_some_and(|s| s.bits)))
 }
 
-pub(crate) fn emit_causal_view(body: &mut Vec<String>, spec: &AttentionCodegenSpec, peers: u32, query: bool) {
-    let dst = if query { "%r_q" } else { "%r_bid_kv_blk" };
+pub(crate) fn causal_order(spec: &AttentionCodegenSpec, peers: u32, query: bool) -> cute::schedule::order::TileOrder {
+    use cute::schedule::order::TileOrder;
     if spec.surface.spans.is_some() {
-        let plane = rime_schedule::tile_graph::GridRemap::support_plane(peers, query);
-        surface::emit_support_plane(body, plane, dst);
+        TileOrder::Plane(rime_schedule::tile_graph::GridRemap::support_plane(peers, query))
     } else {
         let band = if query { dq_causal_l2_band(spec) } else { bwd_causal_l2_band(spec, peers) };
-        surface::emit_causal_tile_outer_remap_banded(body, peers, 1, query, dst, band);
+        TileOrder::Banded { peers, copies: 1, reverse: query, band }
     }
+}
+
+pub(crate) fn emit_causal_view(body: &mut Vec<String>, spec: &AttentionCodegenSpec, peers: u32, query: bool) {
+    let (dst, seq) = if query { ("%r_q", "%r_seq_kv") } else { ("%r_bid_kv_blk", "%r_seq_q") };
+    causal_order(spec, peers, query).emit(body, dst, Some(seq));
 }
 
 /// Shared L2-bounded copy-band parameters `(max_q_rows, min_band_ctas)` for KV-stationary causal
@@ -371,7 +375,7 @@ pub(crate) fn bwd_causal_l2_band_params(
     Some((max_rows, min_band_ctas))
 }
 
-/// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
+/// Exact balanced head-band partition emitted by [`crate::codegen::cute::schedule::order::emit_causal_tile_outer_remap_banded`]
 /// for KV-stationary causal backward grids with L2-bounded `Q + dO + dQ` banding.
 pub(crate) fn bwd_causal_l2_bands(
     params: Option<(u32, u32)>,
@@ -398,7 +402,7 @@ pub(crate) fn bwd_causal_l2_band(spec: &AttentionCodegenSpec, group_x: u32) -> O
         spec.bwd_gqa_group(),
         group_x,
     )?;
-    Some(("%r_seq_q", max_rows, 1, min_band))
+    Some(("seq_q", max_rows, 1, min_band))
 }
 
 pub(crate) fn dq_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
@@ -413,7 +417,7 @@ pub(crate) fn dq_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static
         1,
         1,
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
+    Some(("seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Shared scalar U64 register declarations for TMA backward kernels (common bases + caller-specific pointers).

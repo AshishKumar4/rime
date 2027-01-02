@@ -14,6 +14,7 @@
 //!    `audit_kernel_ir`, `abi.validate_self()`, and `verify_ptx_header_matches_abi()`.
 
 pub(crate) mod builder;
+pub(crate) mod order;
 mod product;
 pub(crate) use product::{tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
 pub(crate) mod rows;
@@ -10342,6 +10343,12 @@ fn lower_tiled_schedule_impl(
                             body.push(format!("mad.lo.u32 %r_by, %r_by, {cy_unit}, %r_tmp;"));
                         }
                         body.push("mov.u32 %r_bz, 0;".into());
+                        if let Some(launch) = dynamic_work
+                            && schedule.cluster[launch.axis.index()] > work::group_width(launch.axis, schedule.cta_group)
+                        {
+                            let coord = ["%r_bx", "%r_by", "%r_bz"][launch.axis.index()];
+                            body.push(format!("setp.lt.u32 %p_work_store, {coord}, %r_work_publish;"));
+                        }
                     }
                     active_loops.push((id, depth as u32, trips, async_kind, loop_dom));
                     active_loop_trips.push(trips);
@@ -11044,8 +11051,10 @@ fn lower_tiled_schedule_impl(
         }
     };
     if let Some(launch) = dynamic_work {
+        let group = work::group_width(launch.axis, schedule.cta_group);
         let projection = persistent_loop.map_or(
-            work::Projection::Grid(schedule.grid, prog.grid_remap), work::Projection::Persistent,
+            work::Projection::Grid(schedule.grid, prog.grid_remap, group),
+            |layout| work::Projection::Persistent(layout, group),
         );
         work::bind(&mut kernel, &mut abi, launch, projection)?;
     }
@@ -17948,6 +17957,42 @@ mod tests {
             for i in 0..64 {
                 assert!((r1_got[i] - r1_in[i] * std::f32::consts::LN_2).abs() < 1e-5, "rank-1 RowScale[{i}]");
             }
+        }
+    }
+
+    #[test]
+    fn paired_publication_is_invariant_under_residency() {
+        use rime_schedule::dynamic_work::DynamicWorkHeader;
+        use rime_schedule::gemm_programs::{ClusterProduct, Distribution, build_cluster_product};
+        for workers in [None, Some(1), Some(2)] {
+            let prog = build_cluster_product(ClusterProduct {
+                name: "paired_publication".into(), dims: [512, 256, 128],
+                distribution: Distribution::SplitColumns { local_rows: 128, group: 2, available_columns: 512 },
+                tile_n: 256, tile_k: 64, stages: 2, cluster_x: 2,
+                dtype: ScalarDType::Bf16, out_dtype: ScalarDType::F32, use_tma_store: false,
+                swizzles: [rime_cute::SwizzleMode::B128; 2], b_kn: false,
+                grid_remap: GridRemap::Identity, persistent_workers: workers,
+            }).unwrap();
+            let launch = WorkLaunch::tiles(WorkSource::Stage(0)).active_only();
+            let kernel = lower_tiled_schedule_for_work(&prog, TargetSm::Sm103a, Some(launch), false).unwrap();
+            let map = |buf, rows| ParamVal::Swizzled(Box::new(ParamVal::Tma2d {
+                buf, rows, cols: 128, box_rows: 128, box_cols: 64, elem_bytes: 2,
+            }), crate::codegen::tma::TmaSwizzle::B128);
+            let mut header = DynamicWorkHeader::new();
+            header.stage_tiles_capacity = 1;
+            header.stage_tiles_table = crate::codegen::machine::buffer_address(4);
+            let p = &kernel.kernel.params;
+            let result = crate::codegen::machine::launch::try_run_ptx_stmts(
+                kernel.kernel.body.stmts().unwrap(), Some("smem_sched"), prog.schedule.grid, prog.schedule.cluster,
+                kernel.abi.required_block[0], kernel.smem_bytes,
+                &[(p[0].name.as_str(), map(0, 512)), (p[1].name.as_str(), map(1, 256)),
+                  (p[2].name.as_str(), ParamVal::Buf(2)), ("p_dyn_hdr", ParamVal::Buf(3))],
+                vec![bf16_bytes(&vec![1.0; 512 * 128]), bf16_bytes(&vec![1.0; 256 * 128]),
+                     vec![0xad; 512 * 256 * 4], header.to_le_bytes().to_vec(), 1u32.to_le_bytes().to_vec()],
+            ).unwrap();
+            let (first, last) = result.buffers[2].split_at(256 * 256 * 4);
+            assert!(read_f32s(first).iter().all(|&x| x == 128.0), "workers={workers:?}");
+            assert!(last.iter().all(|&x| x == 0xad));
         }
     }
 

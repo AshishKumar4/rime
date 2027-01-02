@@ -533,9 +533,10 @@ impl RowLaunch {
             None => GridDimRule::CeilDivArgDim { arg: rows.arg, dim: rows.dim, div, mul: 1 },
         };
         let (params, formal_abi) = abi.build_abi(self.threads, [x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)], self.smem);
-        let mut planned = plan_row_kernel(facts.target_sm, self.dtype, self.threads, self.min_cta, self.uses_pdl, facts, params, formal_abi)?;
-        planned.extent_operand = Some(extent);
-        Ok(planned)
+        plan_row_kernel(
+            facts.target_sm, self.dtype, self.threads, self.min_cta, self.uses_pdl, facts, params, formal_abi,
+            crate::codegen::rows::primitives::RowDomain::Rows { operand: extent, axis: super::GridAxis::X },
+        )
     }
 }
 

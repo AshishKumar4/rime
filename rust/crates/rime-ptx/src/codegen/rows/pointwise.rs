@@ -1439,6 +1439,7 @@ fn plan_mhc_stream_mix_inner(
         smem_bytes,
     });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.branch_dtype]);
+    let extent = formal_abi.arg_specs.len() + formal_abi.ret_specs.len();
     let planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,
@@ -1448,6 +1449,7 @@ fn plan_mhc_stream_mix_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((launch, planned))
 }
@@ -2147,6 +2149,7 @@ fn plan_sinkhorn_inner(
         grid_rules: [GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: threads, mul: 1 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
     });
+    let extent = formal_abi.arg_specs.len() + formal_abi.ret_specs.len();
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
@@ -2156,6 +2159,7 @@ fn plan_sinkhorn_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, planned))
 }
@@ -3483,6 +3487,7 @@ fn plan_mixed_sources_inner(
         }
     }
 
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
@@ -3520,6 +3525,7 @@ fn plan_mixed_sources_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, layout, planned))
 }

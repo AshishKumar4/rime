@@ -57,18 +57,24 @@ fn load_extent(body: &mut Vec<String>, source: WorkSource) -> Result<(), Schedul
     Ok(())
 }
 
+pub(super) fn group_width(axis: GridAxis, group: u8) -> u32 {
+    if axis == GridAxis::X { u32::from(group) } else { 1 }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
     Entry,
-    Grid([u32; 3], GridRemap),
-    Persistent(PersistentGrid),
+    Ordered(super::order::TileOrder),
+    Grid([u32; 3], GridRemap, u32),
+    Persistent(PersistentGrid, u32),
 }
 
 impl Projection {
     fn peer_stores(self, launch: WorkLaunch, cluster: [u32; 3]) -> bool {
         match self {
-            Self::Persistent(_) => false,
-            Self::Grid(_, remap) if remap != GridRemap::Identity && launch.axis != GridAxis::Z =>
+            Self::Ordered(_) => false,
+            Self::Persistent(_, group) => cluster[launch.axis.index()] > group,
+            Self::Grid(_, remap, _) if remap != GridRemap::Identity && launch.axis != GridAxis::Z =>
                 cluster[0] > 1 || cluster[1] > 1,
             _ => cluster[launch.axis.index()] > 1,
         }
@@ -152,13 +158,33 @@ fn gate(
             "add.u32 %r_work_limit, %r_work_tmp, 1;".into(),
         ]);
     }
+    // A logical result tile belongs to a cooperating CTA group.
+    // A cluster can carry several such tiles; residency decides only
+    // which cluster executes them. Express the active bound in CTAs
+    // before deriving the worker rectangle or guarding peer stores.
+    if let Projection::Grid(grid, _, group) = projection {
+        body.push(format!("min.u32 %r_work_limit, %r_work_limit, {};", grid[launch.axis.index()] / group));
+        if group > 1 {
+            body.push(format!("mul.lo.u32 %r_work_limit, %r_work_limit, {group};"));
+        }
+    }
     match projection {
-        Projection::Persistent(layout) => {
+        Projection::Ordered(order) => order.ordinal(&mut body, launch.axis),
+        Projection::Persistent(layout, group) => {
             let [m, n] = layout.tiles;
             body.push(format!("mov.u32 %r_work_m, {m};"));
             body.push(format!("mov.u32 %r_work_n, {n};"));
             if launch.axis != GridAxis::Z {
                 let dim = if launch.axis == GridAxis::X { "%r_work_m" } else { "%r_work_n" };
+                let tiles_per_cluster = width / group;
+                if tiles_per_cluster > 1 {
+                    let capacity = layout.tiles[launch.axis.index()] * tiles_per_cluster;
+                    body.push(format!("min.u32 %r_work_limit, %r_work_limit, {capacity};"));
+                    body.push(format!("mul.lo.u32 %r_work_publish, %r_work_limit, {group};"));
+                    body.push("sub.u32 %r_work_tmp, %r_work_limit, 1;".into());
+                    body.push(format!("div.u32 %r_work_tmp, %r_work_tmp, {tiles_per_cluster};"));
+                    body.push("add.u32 %r_work_limit, %r_work_tmp, 1;".into());
+                }
                 body.push(format!("min.u32 {dim}, {dim}, %r_work_limit;"));
             }
             body.push("mul.lo.u32 %r_work_limit, %r_work_m, %r_work_n;".into());
@@ -167,7 +193,7 @@ fn gate(
                 body.push(format!("div.u32 %r_work_worker, %r_work_worker, {};", cluster[0]));
             }
         }
-        Projection::Grid(grid, remap) if remap != GridRemap::Identity && launch.axis != GridAxis::Z => {
+        Projection::Grid(grid, remap, _) if remap != GridRemap::Identity && launch.axis != GridAxis::Z => {
             project_grid(&mut body, grid, remap, cluster, launch.axis);
         }
         _ => {
@@ -198,7 +224,7 @@ pub(super) fn bind(
     projection: Projection,
 ) -> Result<(), ScheduleLowerError> {
     let index = u8::try_from(abi.arg_specs.len()).map_err(|_| ScheduleLowerError::Emit("work header argument index overflow".into()))?;
-    let extent = kernel.body.samples.extent_operand.map(|i| {
+    let extent = kernel.body.samples.extent_operand.map(|(i, _)| {
         match (kernel.params.get(i), abi.param_roles.get(i)) {
             (Some(PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U32) }), Some(FormalParamRole::ScalarU32)) => Ok(name.clone()),
             _ => Err(ScheduleLowerError::Emit(format!("work extent #{i} must be a scalar u32"))),
@@ -223,12 +249,22 @@ pub(super) fn bind(
     kernel.reg_decls.extend([
         PtxRegDecl::named(PtxType::Pred, &["%p_work_idle", "%p_work_store", "%p_work_write"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_work_header"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_work_worker", "%r_work_flags", "%r_work_limit", "%r_work_size", "%r_work_tmp", "%r_work_m", "%r_work_n"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_work_worker", "%r_work_flags", "%r_work_limit", "%r_work_size", "%r_work_tmp", "%r_work_m", "%r_work_n", "%r_work_publish"]),
     ]);
+    let projection = kernel.body.samples.tile_order.map_or(projection, Projection::Ordered);
+    if matches!(projection, Projection::Ordered(_)) {
+        kernel.reg_decls.extend(super::order::causal_grid_remap_registers(true));
+        kernel.reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_work_extent", "%r_q_last"]));
+        super::dedup_reg_decls(&mut kernel.reg_decls);
+    }
     let old = kernel.body.stmts().map_err(ScheduleLowerError::Emit)?;
     let producer = old.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::LaunchDependents, .. }));
-    let mut stmts = gate(launch, abi.required_cluster, projection, producer)?;
-    let partial = projection.peer_stores(launch, abi.required_cluster);
+    let physical = match kernel.body.samples.extent_operand {
+        Some((_, axis)) => WorkLaunch { axis, ..launch },
+        None => launch,
+    };
+    let mut stmts = gate(physical, abi.required_cluster, projection, producer)?;
+    let partial = projection.peer_stores(physical, abi.required_cluster);
     let mut entry = Vec::new();
     for stmt in old {
         // Every incoming programmatic edge waits before the first

@@ -130,6 +130,7 @@ fn plan_top_k_mask_inner(
         ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(top_k.into()), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
@@ -158,6 +159,7 @@ fn plan_top_k_mask_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, planned))
 }
@@ -1586,6 +1588,7 @@ fn plan_chunked_prefix_scan_inner(
         }
         scalar_rules.push(ScalarParamRule::Any);
     }
+    let extent = params.len();
     let sizes = ["p_rows", "p_len", "p_channels"];
     for dim in 0..rank {
         let name = sizes[usize::from(dim)];
@@ -1624,6 +1627,7 @@ fn plan_chunked_prefix_scan_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: if channels_last { rime_schedule::tile_graph::GridAxis::Z } else { rime_schedule::tile_graph::GridAxis::X } },
     )?;
     Ok((plan, planned))
 }

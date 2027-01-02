@@ -2600,6 +2600,7 @@ mod tests {
             facts,
             vec![param("p_in"), param("p_scratch"), param("p_out")],
             abi,
+            rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
         )
         .expect("plan scratch producer kernel");
         let body = "
@@ -2660,6 +2661,7 @@ mod tests {
             facts,
             vec![param("p_scratch"), param("p_out")],
             abi,
+            rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
         )
         .expect("plan scratch consumer kernel");
         let body = "

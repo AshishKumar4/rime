@@ -889,6 +889,7 @@ fn plan_block_quantize_single_inner(
         param_roles.push(FormalParamRole::ScalarU32);
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     }
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
@@ -976,6 +977,7 @@ fn plan_block_quantize_single_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: if spec.transpose { rime_schedule::tile_graph::GridAxis::Y } else { rime_schedule::tile_graph::GridAxis::X } },
     )
 }
 
@@ -1070,6 +1072,7 @@ fn plan_block_quantize_dual_inner(
         param_roles.push(FormalParamRole::ScalarU32);
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     }
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
@@ -1105,6 +1108,7 @@ fn plan_block_quantize_dual_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )
 }
 
@@ -3306,6 +3310,7 @@ fn plan_router_inner(
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_e, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_experts".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
@@ -3339,6 +3344,7 @@ fn plan_router_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, base_total_smem, planned))
 }
@@ -4510,7 +4516,7 @@ fn plan_gather_row_inner(
         smem_bytes,
     });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.out_dtype]);
-    let mut planned = plan_row_kernel(
+    let planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,
         plan.threads_per_block,
@@ -4519,8 +4525,8 @@ fn plan_gather_row_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
-    planned.extent_operand = Some(extent);
     Ok((plan, cfg, planned))
 }
 

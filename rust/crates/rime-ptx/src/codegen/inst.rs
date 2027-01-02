@@ -2437,7 +2437,8 @@ pub(super) struct AuditSamples {
     pub work: Option<(u8, rime_schedule::dynamic_work::WorkSource)>,
     /// Position of the scalar logical extent that controls strided
     /// row or token iteration, independent of any storage argument.
-    pub extent_operand: Option<usize>,
+    pub extent_operand: Option<(usize, rime_schedule::tile_graph::GridAxis)>,
+    pub tile_order: Option<crate::codegen::cute::schedule::order::TileOrder>,
     /// Blocks containing the boundaries of a cooperative fold.
     pub fold_blocks: Vec<u32>,
     /// Distinct roles on the innermost grid axis beyond its first.

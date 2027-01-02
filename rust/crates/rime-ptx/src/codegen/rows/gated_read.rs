@@ -470,6 +470,7 @@ fn plan_gated_read_inner(
         }
     }
 
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     check_param_budget(params.len())?;
@@ -494,6 +495,7 @@ fn plan_gated_read_inner(
         facts,
         params,
         formal_abi,
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, planned))
 }

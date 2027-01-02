@@ -1152,7 +1152,7 @@ pub fn plain_row_abi(abi: PlainRowAbi) -> FormalKernelAbi {
 /// by Stage 4 `rows` plan-only admission and compile-time PTX emission.
 #[derive(Debug, Clone)]
 pub struct PlannedRowKernel {
-    pub(crate) extent_operand: Option<usize>,
+    pub(crate) domain: RowDomain,
     pub target_sm: TargetSm,
     pub isa_plan: LegalizedIsaPlan,
     pub threads_per_block: u32,
@@ -1225,6 +1225,16 @@ pub fn legalize_row_request(
     legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RowSpecError::Legalize)
 }
 
+/// Logical row ownership is part of a row launch, including when
+/// physical CTAs iterate a capacity-sized buffer in several passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowDomain {
+    /// A fixed launch with no row extent (for example a scratch copy).
+    Fixed,
+    /// The argument determining the row count and its grid axis.
+    Rows { operand: usize, axis: rime_schedule::tile_graph::GridAxis },
+}
+
 /// Builds a [`PlannedRowKernel`] from a validated launch geometry and its lockstep PTX params
 /// and [`FormalKernelAbi`], running ISA legalization against `facts` without generating PTX text
 /// or auditing.
@@ -1238,7 +1248,15 @@ pub fn plan_row_kernel(
     facts: NvidiaTargetFacts,
     params: Vec<PtxParam>,
     formal_abi: FormalKernelAbi,
+    domain: RowDomain,
 ) -> Result<PlannedRowKernel, RowSpecError> {
+    match domain {
+        RowDomain::Fixed if formal_abi.grid_rules.iter().any(|dim| !matches!(dim, GridDimRule::Fixed(_))) =>
+            return Err(RowSpecError::InvalidChainConfig),
+        RowDomain::Rows { operand, .. } if formal_abi.param_roles.get(operand) != Some(&FormalParamRole::ScalarU32) =>
+            return Err(RowSpecError::InvalidChainConfig),
+        _ => {}
+    }
     let isa_plan = legalize_row_request(
         target_sm,
         io_dtype,
@@ -1248,7 +1266,7 @@ pub fn plan_row_kernel(
         facts,
     )?;
     Ok(PlannedRowKernel {
-        extent_operand: None, target_sm,
+        domain, target_sm,
         isa_plan,
         threads_per_block,
         min_cta_per_sm,
@@ -1306,6 +1324,8 @@ pub fn finalize_planned_row_kernel_turning(
         (Some(planned.min_cta_per_sm), None), extern_shared_sym,
         reg_decls, body.into(),
     );
-    kernel.body.samples.extent_operand = planned.extent_operand;
+    if let RowDomain::Rows { operand, axis } = planned.domain {
+        kernel.body.samples.extent_operand = Some((operand, axis));
+    }
     certify_kernel_turning(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi, turns)
 }

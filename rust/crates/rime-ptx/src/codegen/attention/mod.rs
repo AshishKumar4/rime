@@ -1594,6 +1594,20 @@ pub fn emit_attention_ptx_with_facts(
 
     let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
     kernel.body.samples = planned.samples;
+    let banded_backward = planned.tiled_exec.is_some()
+        || matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    kernel.body.samples.tile_order = match spec.direction {
+        AttentionDirection::Forward => Some(forward_order(spec)),
+        AttentionDirection::BackwardDq if bwd::causal_tile_view(spec)
+            && banded_backward =>
+            Some(bwd::causal_order(spec, 1, true)),
+        AttentionDirection::BackwardDkvDq if bwd::can_causal_bwd_grid_remap(spec)
+            && banded_backward => {
+                let peers = if spec.splits_key_gradients() || spec.uses_cta_group_2 { 2 } else { 1 };
+                Some(bwd::causal_order(spec, peers, false))
+            }
+        _ => None,
+    };
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
@@ -5292,7 +5306,7 @@ pub(crate) fn fwd_causal_l2_band_params(
 
 pub(crate) use surface::CausalBandPartition;
 
-/// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
+/// Exact balanced head-band partition emitted by [`crate::codegen::cute::schedule::order::emit_causal_tile_outer_remap_banded`]
 /// for forward causal grids with half-L2 KV-head banding.
 pub(crate) fn fwd_causal_l2_bands(
     params: Option<(u32, u32)>,
@@ -5308,6 +5322,21 @@ pub(crate) fn fwd_causal_l2_bands(
     )
 }
 
+fn forward_order(spec: &AttentionCodegenSpec) -> crate::codegen::cute::schedule::order::TileOrder {
+    use crate::codegen::cute::schedule::order::TileOrder;
+    use rime_schedule::tile_graph::GridAxis;
+    let peers = if spec.uses_cta_group_2 { 2 } else { 1 };
+    let copies = fwd_packed_groups(spec);
+    if can_causal_fwd_grid_remap(spec) {
+        TileOrder::Banded { peers, copies, reverse: true, band: fwd_causal_l2_band(spec) }
+    } else {
+        TileOrder::Linear {
+            axis: if spec.swaps_decode_grid() { GridAxis::Y } else { GridAxis::X },
+            peers, copies, reverse: spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1,
+        }
+    }
+}
+
 fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
     let (max_kv_rows, cpk) = fwd_causal_l2_band_params(
         spec.target_sm,
@@ -5320,7 +5349,7 @@ fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32,
         spec.kv_splits,
         spec.part_ctas(),
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
+    Some(("seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Emits forward head coordinates from remapped `(%r_bid_q, %r_cg_y, %r_cg_z)` or raw `%ctaid.{x,y,z}`.
@@ -6010,29 +6039,13 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.push("griddepcontrol.wait;".into());
     }
     let causal_remap = can_causal_fwd_grid_remap(spec);
-    let (q_axis, q_naxis) = if spec.swaps_decode_grid() { ("%ctaid.y", "%nctaid.y") } else { ("%ctaid.x", "%nctaid.x") };
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
-    if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(
-            &mut body,
-            if pair { 2 } else { 1 },
-            fwd_packed_groups(spec),
-            true,
-            "%r_bid_q",
-            fwd_causal_l2_band(spec),
-        );
-    } else {
-        body.push(format!("mov.u32 %r_bid_q, {q_axis};"));
-        emit_causal_q_reverse(&mut body, spec, q_naxis);
-        if pair {
-            body.push("shr.u32 %r_bid_q, %r_bid_q, 1;".into());
-        }
-    }
+    forward_order(spec).emit(&mut body, "%r_bid_q", Some("%r_seq_kv"));
     if pair {
         // Two peer CTAs in a cluster share ONE `block_q` tile (`cluster_q`), so both compute
         // the same `%r_q_row_base` and bounds of keys while splitting rows of `Q`/`K` and columns of `V` by `%cluster_ctarank`.
@@ -9000,17 +9013,6 @@ fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32, word: u32) ->
     }
 }
 
-/// Reverses causal Q-tile launch order so the longest (bottom) query tiles launch first and hide wave tails.
-fn emit_causal_q_reverse(body: &mut Vec<String>, spec: &AttentionCodegenSpec, q_naxis: &str) {
-    if spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1 {
-        body.extend([
-            format!("mov.u32 %r_q_last, {q_naxis};"),
-            "sub.u32 %r_q_last, %r_q_last, 1;".into(),
-            "sub.u32 %r_bid_q, %r_q_last, %r_bid_q;".into(),
-        ]);
-    }
-}
-
 /// Shared prologue for 2-row forward kernels (Hopper WGMMA and `mma.sync`): PDL wait, CTA/lane setup,
 /// causal global longest-first remap (or per-head Q reversal), query-block origin, sequence extents,
 /// and effective softmax scale. Returns whether `(%r_cg_y, %r_cg_z)` holds remapped `(y, z)` coordinates.
@@ -9020,20 +9022,7 @@ fn emit_two_row_fwd_prologue(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     }
     let causal_remap = can_causal_fwd_grid_remap(spec);
     body.extend(["mov.u32 %r_tid, %tid.x;".into(), "ld.param.u32 %r_seq_kv, [seq_kv];".into()]);
-    if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(
-            body,
-            1,
-            fwd_packed_groups(spec),
-            true,
-            "%r_bid_q",
-            fwd_causal_l2_band(spec),
-        );
-    } else {
-        let (q_axis, q_naxis) = if spec.swaps_decode_grid() { ("%ctaid.y", "%nctaid.y") } else { ("%ctaid.x", "%nctaid.x") };
-        body.push(format!("mov.u32 %r_bid_q, {q_axis};"));
-        emit_causal_q_reverse(body, spec, q_naxis);
-    }
+    forward_order(spec).emit(body, "%r_bid_q", Some("%r_seq_kv"));
     if spec.packed_heads <= 1 {
         body.push(format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q));
     }
@@ -12867,6 +12856,43 @@ pub(crate) mod tests {
     /// (`Sm103a`, including `block_q=128` 2-consumer interleaved forward) and Hopper (`Sm90a`):
     /// unaligned span start (`19`, crossing 32-bit word boundaries), empty/all-zero query rows,
     /// empty/all-zero key tiles, GQA (`H_q=4, H_kv=2`), and multi-chunk (`>32` Q-tiles) backward.
+    #[test]
+    fn causal_replay_selects_the_logical_query_prefix_for_each_head() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, run_ptx_grid_3d};
+        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader, WorkLaunch, WorkSource};
+        let spec = AttentionCodegenSpec {
+            symbol: "causal_replay".into(), target_sm: TargetSm::Sm90a,
+            surface: AttentionSurface { heads: 2, ..Default::default() },
+            ..prefill_fixture()
+        };
+        let generated = emit_attention_ptx(&spec).unwrap();
+        let work = WorkLaunch::tiles(WorkSource::Header(DynamicWorkBinding::global_tiles())).active_only();
+        let replay = generated.clone().with_work_launch(work).unwrap();
+        let run = |g: &crate::codegen::ir::GeneratedKernel, bounded: bool| {
+            let map = |buf| ParamVal::Tma3d { buf, batches: 2, rows: 128, cols: 64, box_rows: 64, box_cols: 64, elem_bytes: 2 };
+            let mut params = vec![("tmap_q", map(0)), ("tmap_k", map(1)), ("tmap_v", map(2)),
+                ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                ("seq_q", ParamVal::U32(128)), ("seq_kv", ParamVal::U32(128)), ("scale_log2e", ParamVal::F32(0.125))];
+            if bounded { params.push(("p_dyn_hdr", ParamVal::Buf(6))); }
+            let mut header = DynamicWorkHeader::new();
+            header.num_tiles_x = 1;
+            run_ptx_grid_3d(&g.ptx_text, [2, 2, 1], g.threads_per_block, g.smem_bytes, &params,
+                vec![vec![0; 256*64*2], vec![0; 256*64*2], bf16_bytes(&vec![1.0; 256*64]),
+                     vec![0xad; 256*64*4], vec![0xad; 256*4], vec![0xad; 256*4], header.to_le_bytes().to_vec()]).buffers
+        };
+        let full = run(&generated, false);
+        let limited = run(&replay, true);
+        for (buffer, row_bytes) in [(3, 64*4), (4, 4), (5, 4)] {
+            for head in 0..2 {
+                let start = head * 128 * row_bytes;
+                let mid = start + 64 * row_bytes;
+                assert_eq!(&limited[buffer][start..mid], &full[buffer][start..mid]);
+                assert!(limited[buffer][mid..mid + 64*row_bytes].iter().all(|&x| x == 0xad));
+            }
+        }
+        assert!(full[3].iter().any(|&x| x != 0xad));
+    }
+
     #[test]
     fn packed_bitmap_views_keep_batch_heads_splits_and_peers() {
         use crate::codegen::inst::parse_ptx_body;
