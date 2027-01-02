@@ -6,6 +6,7 @@
 pub use rime_cute::{CopyAtom, CopyScope, CopySpace, TiledCopy, TmaDataType, TmaSwizzle};
 
 pub use crate::codegen::inst::Tcgen05LdShape;
+use crate::codegen::inst::{Addr, EmitPtx, PtxInst as Inst, PtxStmt as Stmt, register};
 pub use crate::codegen::ir::emit_tcgen05_local_row_map as emit_tcgen05_row_map;
 pub use crate::codegen::tma::{
     TileRows, TmaCopy, emit_elected_tma_issue, emit_tma_expect_tx, emit_tma_expect_tx_expr,
@@ -160,13 +161,13 @@ pub fn emit_cp_async(
 /// Emits `cp.async.commit_group;`.
 #[inline]
 pub fn emit_cp_async_commit(body: &mut Vec<String>) {
-    body.push("cp.async.commit_group;".into());
+    body.emit(Stmt::instruction(Inst::CpAsyncCommit));
 }
 
 /// Emits `cp.async.wait_group {pending};`.
 #[inline]
 pub fn emit_cp_async_wait(body: &mut Vec<String>, pending: u32) {
-    body.push(format!("cp.async.wait_group {pending};"));
+    body.emit(Stmt::instruction(Inst::CpAsyncWait { pending }));
 }
 
 /// Emits a vectorized (`v4.b32`/`v2.b32`/`b32`) global load lowered from [`CopyAtom::LdgVec`].
@@ -266,11 +267,10 @@ pub fn emit_tcgen05_ld(
         shape.text(),
         shape.max_rep()
     );
-    body.push(format!(
-        "tcgen05.ld.sync.aligned.{}.x{rep}.b32 {{{}}}, [{tmem_col_reg}];",
-        shape.text(),
-        dst_regs.join(", ")
-    ));
+    body.emit(Stmt::instruction(Inst::Tcgen05Ld {
+        shape, addr: Addr { base: register(tmem_col_reg), offset: 0 },
+        dst: dst_regs.iter().copied().map(Into::into).collect(),
+    }));
 }
 
 /// Emits one Blackwell `tcgen05.st.sync.aligned.{32x32b,16x256b}.x{rep}.b32` WITHOUT waiting;
@@ -290,23 +290,22 @@ pub fn emit_tcgen05_st(
         shape.text(),
         shape.max_rep()
     );
-    body.push(format!(
-        "tcgen05.st.sync.aligned.{}.x{rep}.b32 [{tmem_col_reg}], {{{}}};",
-        shape.text(),
-        src_regs.join(", ")
-    ));
+    body.emit(Stmt::instruction(Inst::Tcgen05St {
+        shape, addr: Addr { base: register(tmem_col_reg), offset: 0 },
+        src: src_regs.iter().copied().map(Into::into).collect(),
+    }));
 }
 
 /// Emits `tcgen05.wait::ld.sync.aligned;`.
 #[inline]
 pub fn emit_tcgen05_wait_ld(body: &mut Vec<String>) {
-    body.push("tcgen05.wait::ld.sync.aligned;".into());
+    body.emit(Stmt::instruction(Inst::Tcgen05Wait { store: false }));
 }
 
 /// Emits `tcgen05.wait::st.sync.aligned;`.
 #[inline]
 pub fn emit_tcgen05_wait_st(body: &mut Vec<String>) {
-    body.push("tcgen05.wait::st.sync.aligned;".into());
+    body.emit(Stmt::instruction(Inst::Tcgen05Wait { store: true }));
 }
 
 /// Emits one Blackwell `tcgen05.cp.cta_group::{1,2}.32x128b.warpx4` for 512 B block-scale panels.
@@ -317,9 +316,9 @@ pub fn emit_tcgen05_cp_32x128b(
     smem_desc_reg: &str,
 ) {
     debug_assert!(matches!(cta_group, 1 | 2));
-    body.push(format!(
-        "tcgen05.cp.cta_group::{cta_group}.32x128b.warpx4 [{tmem_col_reg}], {smem_desc_reg};"
-    ));
+    body.emit(Stmt::instruction(Inst::Tcgen05Cp {
+        group: cta_group.into(), dst: Addr { base: register(tmem_col_reg), offset: 0 }, src: smem_desc_reg.into(),
+    }));
 }
 
 /// Swizzled intra-row byte offset for a 32-row warp-local FP32 staging tile (`row_bytes % 128 == 0`,

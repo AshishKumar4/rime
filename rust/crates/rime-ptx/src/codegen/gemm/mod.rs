@@ -12524,14 +12524,56 @@ mod tests {
             bf16_bytes(&b)
         };
         let params = bind_dense_gemm_params(&kernel, m, n, k, out_n, spec.b_kn, out_eb);
+        let buffers = vec![bf16_bytes(&a), b_bytes, vec![0u8; m * out_n * out_eb]];
         let res = run_ptx_grid(
             &kernel.ptx_text,
             [plan.active_ctas, 1],
             kernel.threads_per_block,
             kernel.smem_bytes,
             &params,
-            vec![bf16_bytes(&a), b_bytes, vec![0u8; m * out_n * out_eb]],
+            buffers.clone(),
         );
+        if facts.family.warpgroup() && spec.req.requested_stages > 0 {
+            use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, ScalarOp, immediate, register};
+            use crate::codegen::ir::{PtxRegDecl, PtxType};
+            let mut producer = kernel.module.kernels[0].clone();
+            let mut ops = producer.body.stmts().unwrap().to_vec();
+            let (site, coord) = ops.iter().enumerate().find_map(|(i, s)| {
+                let PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. } = s else { return None };
+                let Operand::Reg(reg) = coords.first()? else { return None };
+                Some((i, reg.clone()))
+            }).unwrap();
+            let count = |ops: &[PtxStmt]| ops.iter().filter(|s| matches!(s,
+                PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::XorB32, .. }, .. }
+            )).count();
+            let before = count(&ops);
+            // Equal expressions on either side of a copy must be shared
+            // even in the producer. Their difference is zero at every lap.
+            if let PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. } = &mut ops[site] {
+                coords[0] = register("%column");
+            }
+            let x = Operand::Reg(coord);
+            ops.splice(site..site, [
+                PtxStmt::scalar(ScalarOp::XorB32, "%left", [x.clone(), immediate(17)]),
+                PtxStmt::scalar(ScalarOp::MovU32, "%alias", [x.clone()]),
+                PtxStmt::scalar(ScalarOp::XorB32, "%right", [register("%alias"), immediate(17)]),
+                PtxStmt::scalar(ScalarOp::SubU32, "%delta", [register("%left"), register("%right")]),
+                PtxStmt::scalar(ScalarOp::AddU32, "%column", [x, register("%delta")]),
+            ]);
+            producer.reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%left", "%alias", "%right", "%delta", "%column"]));
+            let mut body = PtxBody::from(ops).with_rings(producer.body.rings());
+            body.samples = producer.body.samples.clone();
+            producer.body = body;
+            let optimized = crate::codegen::opt::optimize_kernel(producer, facts, &kernel.formal_abi.scratch_specs).unwrap();
+            let ops = optimized.body.stmts().unwrap();
+            assert!(count(ops) < before + 2);
+            crate::codegen::sync_check::check_transactions(&optimized, &kernel.formal_abi).unwrap();
+            let rerun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                ops, optimized.extern_shared_sym.as_deref(), [plan.active_ctas, 1, 1], kernel.formal_abi.required_cluster,
+                kernel.threads_per_block, kernel.smem_bytes, &params, buffers,
+            ).unwrap();
+            assert_eq!(rerun.buffers[2], res.buffers[2]);
+        }
         for &r in sample_rows.iter().filter(|&&r| r < m) {
             for &c in sample_cols.iter().filter(|&&c| c < out_n) {
                 let dot = |col: usize| -> f32 { (0..k).map(|p| a[r * k + p] * b[col * k + p]).sum() };

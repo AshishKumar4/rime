@@ -10,6 +10,10 @@
 pub use rime_cute::{DerivedTile, MmaAtom, MmaAtomKind, MmaOperandType, TiledMma};
 
 pub use crate::codegen::inst::{Tcgen05Collector, Tcgen05Kind};
+use crate::codegen::inst::{
+    Addr, EmitPtx, Guard, MmaSyncKind, PtxInst as Inst, PtxStmt as Stmt,
+    Tcgen05A as TensorOperand, WgmmaA as WarpOperand, immediate, register,
+};
 use crate::codegen::ir::{
     MmaDType, encode_tcgen05_idesc_major, encode_tcgen05_idesc_scaled,
     encode_tcgen05_idesc_scaled_k96,
@@ -92,36 +96,20 @@ pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Ope
         ops.kind.is_block_scaled(),
         "TiledMma block_scaled flag must match Tcgen05Kind"
     );
-    let mut op = format!("tcgen05.mma.cta_group::{cta_group}.{}", ops.kind.text());
-    if let Some(col) = ops.collector {
-        assert!(
-            matches!(ops.a, Tcgen05A::SmemDesc(_)),
-            "tcgen05.mma .collector::a::* requires A in shared memory"
-        );
-        op.push('.');
-        op.push_str(col.text());
-    }
-    let prefix = match ops.pred {
-        Some(p) => format!("@{p} "),
-        None => String::new(),
+    let address = |reg| Addr { base: register(reg), offset: 0 };
+    let a = match ops.a {
+        Tcgen05A::SmemDesc(desc) => TensorOperand::Desc(desc.into()),
+        Tcgen05A::TmemAddr(tmem) => TensorOperand::Tmem(address(tmem)),
     };
-    let a_expr = match ops.a {
-        Tcgen05A::SmemDesc(desc) => desc.to_string(),
-        Tcgen05A::TmemAddr(tmem) => format!("[{tmem}]"),
-    };
-    if let Some((sfa, sfb)) = ops.scale_tmem {
-        debug_assert!(ops.kind.is_block_scaled(), "scale_tmem supplied for unscaled tcgen05.mma");
-        body.push(format!(
-            "{prefix}{op} [{}], {a_expr}, {}, {}, [{sfa}], [{sfb}], {};",
-            ops.d_tmem, ops.b_desc, ops.idesc_reg, ops.acc_pred
-        ));
-    } else {
-        debug_assert!(!ops.kind.is_block_scaled(), "block-scaled tcgen05.mma requires scale_tmem");
-        body.push(format!(
-            "{prefix}{op} [{}], {a_expr}, {}, {}, {};",
-            ops.d_tmem, ops.b_desc, ops.idesc_reg, ops.acc_pred
-        ));
-    }
+    body.emit(Stmt::Op {
+        guard: ops.pred.map(|pred| Guard { pred: pred.into(), negated: false }),
+        inst: Inst::Tcgen05Mma {
+            group: cta_group.into(), kind: ops.kind, collector: ops.collector,
+            dst: address(ops.d_tmem), a, b: ops.b_desc.into(), idesc: ops.idesc_reg.into(),
+            scales: ops.scale_tmem.map(|(x, y)| Box::new([address(x), address(y)])),
+            accumulate: register(ops.acc_pred),
+        },
+    });
 }
 
 /// Emits the allocation of a CTA's `columns` of tensor memory by the warp whose lanes hold `warp`, the first column's
@@ -186,19 +174,19 @@ pub const fn wgmma_accum_regs(atom: MmaAtom) -> u32 {
 /// Emits `wgmma.fence.sync.aligned;`.
 #[inline]
 pub fn emit_wgmma_fence(body: &mut Vec<String>) {
-    body.push("wgmma.fence.sync.aligned;".into());
+    body.emit(Stmt::instruction(Inst::WgmmaFence));
 }
 
 /// Emits `wgmma.commit_group.sync.aligned;`.
 #[inline]
 pub fn emit_wgmma_commit(body: &mut Vec<String>) {
-    body.push("wgmma.commit_group.sync.aligned;".into());
+    body.emit(Stmt::instruction(Inst::WgmmaCommit));
 }
 
 /// Emits `wgmma.wait_group.sync.aligned {pending_groups};`.
 #[inline]
 pub fn emit_wgmma_wait(body: &mut Vec<String>, pending_groups: u32) {
-    body.push(format!("wgmma.wait_group.sync.aligned {pending_groups};"));
+    body.emit(Stmt::instruction(Inst::WgmmaWait { pending: pending_groups }));
 }
 
 /// Emits one Hopper `wgmma.mma_async.sync.aligned.m64n{n}k{k}` instruction (SS or RS) into
@@ -218,27 +206,21 @@ pub fn emit_wgmma_atom(
     b_trans: bool,
 ) {
     debug_assert!(matches!(atom.kind, MmaAtomKind::Wgmma) && atom.m == 64);
-    let n_regs = wgmma_accum_regs(atom);
-    let acc_tuple = (0..n_regs)
-        .map(|i| format!("{acc_prefix}{}", acc_offset + i))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let dt = dtype.ptx_elem();
-    let sd = u8::from(scale_d);
-    let a_expr = match a {
-        WgmmaA::SmemDesc(desc) => desc.to_string(),
-        WgmmaA::Regs([r0, r1, r2, r3]) => format!("{{{r0}, {r1}, {r2}, {r3}}}"),
+    let acc = (0..wgmma_accum_regs(atom))
+        .map(|i| format!("{acc_prefix}{}", acc_offset + i).as_str().into()).collect();
+    let mut flags = vec![immediate(scale_d.into()), immediate(1), immediate(1)];
+    let a = match a {
+        WgmmaA::SmemDesc(desc) => WarpOperand::Desc(desc.into()),
+        WgmmaA::Regs(regs) => WarpOperand::Regs(regs.map(Into::into).to_vec()),
     };
-    let is_16bit = matches!(dtype, MmaDType::Bf16 | MmaDType::F16);
-    let flags = match (is_16bit, a) {
-        (true, WgmmaA::SmemDesc(_)) => format!("{sd}, 1, 1, {}, {}", u8::from(a_trans), u8::from(b_trans)),
-        (true, WgmmaA::Regs(_)) => format!("{sd}, 1, 1, {}", u8::from(b_trans)),
-        (false, _) => format!("{sd}, 1, 1"),
-    };
-    body.push(format!(
-        "wgmma.mma_async.sync.aligned.m64n{}k{}.f32.{dt}.{dt} {{{acc_tuple}}}, {a_expr}, {b_desc}, {flags};",
-        atom.n, atom.k
-    ));
+    if matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
+        if matches!(a, WarpOperand::Desc(_)) { flags.push(immediate(a_trans.into())); }
+        flags.push(immediate(b_trans.into()));
+    }
+    body.emit(Stmt::instruction(Inst::WgmmaMma {
+        n: atom.n, k: atom.k, a_elem: dtype.element(), b_elem: dtype.element(),
+        acc, a, b: b_desc.into(), flags,
+    }));
 }
 
 /// Optional SM120 block-scale operands for [`emit_mma_sync_atom`].
@@ -260,24 +242,23 @@ pub fn emit_mma_sync_atom(
     c: &[&str; 4],
     scale: MmaSyncScale<'_>,
 ) {
-    let d_list = format!("{{{}, {}, {}, {}}}", d[0], d[1], d[2], d[3]);
-    let a_list = format!("{{{}, {}, {}, {}}}", a[0], a[1], a[2], a[3]);
-    let b_list = format!("{{{}, {}}}", b[0], b[1]);
-    let c_list = format!("{{{}, {}, {}, {}}}", c[0], c[1], c[2], c[3]);
-    match (dtype, scale) {
-        (MmaDType::F8E4M3 | MmaDType::F8E5M2, MmaSyncScale::BlockScaled { sfa, sfb }) => {
-            let dt = dtype.ptx_elem();
-            body.push(format!(
-                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{dt}.{dt}.f32.ue8m0 {d_list}, {a_list}, {b_list}, {c_list}, {sfa}, {{0, 0}}, {sfb}, {{0, 0}};"
-            ));
+    let (kind, scales) = match scale {
+        MmaSyncScale::None => (None, None),
+        MmaSyncScale::BlockScaled { sfa, sfb } => {
+            let kind = match dtype {
+                MmaDType::NvFp4 => MmaSyncKind::Mxf4Nvf4,
+                MmaDType::MxFp4 => MmaSyncKind::Mxf4,
+                _ => MmaSyncKind::Mxf8f6f4,
+            };
+            let pairs = [sfa, sfb].map(|name| (register(name), vec![immediate(0), immediate(0)]));
+            (Some(kind), Some(Box::new(pairs)))
         }
-        (MmaDType::NvFp4 | MmaDType::MxFp4, MmaSyncScale::BlockScaled { sfa, sfb }) => {
-            body.push(dtype.mma_sync_instruction(&d_list, &a_list, &b_list, &c_list, sfa, sfb));
-        }
-        _ => {
-            body.push(dtype.mma_sync_instruction(&d_list, &a_list, &b_list, &c_list, "", ""));
-        }
-    }
+    };
+    body.emit(Stmt::instruction(Inst::MmaSync {
+        k: dtype.mma_sync_k(), kind, a_elem: dtype.element(), b_elem: dtype.element(),
+        d: d.map(Into::into).to_vec(), a: a.map(Into::into).to_vec(),
+        b: b.map(Into::into).to_vec(), c: c.map(Into::into).to_vec(), scales,
+    }));
 }
 
 /// Emits a warp's `(val_m, val_n)` grid of `mma.sync.aligned` atoms lowered directly from

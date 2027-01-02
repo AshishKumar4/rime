@@ -6,30 +6,35 @@
 //! are never formatted ad hoc in multiple modules.
 
 pub use rime_schedule::ir::{MemorySpace, Scope};
+use crate::codegen::inst::{
+    Addr, EmitPtx, Imm, Operand, PtxInst as Inst, PtxStmt as Stmt, ScalarOp as S,
+    Scope as BarrierScope, immediate as n, register as r,
+};
 
 /// Emits a CTA-wide named barrier `bar.sync {barrier_id};`.
 #[inline]
 pub fn emit_bar_sync(body: &mut Vec<String>, barrier_id: u32) {
-    body.push(format!("bar.sync {barrier_id};"));
+    body.emit(Stmt::instruction(Inst::BarSync { id: barrier_id, threads: None, aligned: true }));
 }
 
 /// Emits a warp convergence barrier `bar.warp.sync 0x{mask:08x};`.
 #[inline]
 pub fn emit_warp_sync(body: &mut Vec<String>, mask: u32) {
-    body.push(format!("bar.warp.sync 0x{mask:08x};"));
+    body.emit(Stmt::instruction(Inst::BarWarpSync { mask: Operand::Imm(Imm::Hex(mask.into())) }));
 }
 
 /// Emits a full cluster-wide barrier (`barrier.cluster.arrive.release.aligned` + `wait.acquire`).
 #[inline]
 pub fn emit_cluster_barrier(body: &mut Vec<String>) {
-    body.push("barrier.cluster.arrive.release.aligned;".into());
-    body.push("barrier.cluster.wait.acquire.aligned;".into());
+    body.emit_all([Stmt::instruction(Inst::ClusterArrive), Stmt::instruction(Inst::ClusterWait)]);
 }
 
 /// Emits warp leader election `elect.sync _|{pred}, 0xffffffff;`.
 #[inline]
 pub fn emit_elect_sync(body: &mut Vec<String>, pred: &str) {
-    body.push(format!("elect.sync _|{pred}, 0xffffffff;"));
+    body.emit(Stmt::instruction(Inst::ElectSync {
+        dst: None, pred: pred.into(), mask: Operand::Imm(Imm::Hex(u32::MAX.into())),
+    }));
 }
 
 /// Wraps a single-lane uniform issue block in one converged `elect.sync` region so `ptxas` never
@@ -47,16 +52,16 @@ pub fn emit_elected_region(
     issue: impl FnOnce(&mut Vec<String>),
 ) {
     if !single_warp {
-        body.push(format!("setp.lt.u32 {pred}, {tid_reg}, 32;"));
-        body.push(format!("@!{pred} bra {done_label};"));
+        body.emit(Stmt::scalar(S::SetpLtU32, pred, [r(tid_reg), n(32)]));
+        body.emit(Stmt::guarded(pred, true, Inst::Bra { target: done_label.into() }));
     }
     // Independent thread scheduling must not let a lane enter the next election
     // while the previous leader is still issuing its transactions.
     emit_warp_sync(body, u32::MAX);
     emit_elect_sync(body, pred);
-    body.push(format!("@!{pred} bra {done_label};"));
+    body.emit(Stmt::guarded(pred, true, Inst::Bra { target: done_label.into() }));
     issue(body);
-    body.push(format!("{done_label}:"));
+    body.emit(Stmt::Label(done_label.into()));
     emit_warp_sync(body, u32::MAX);
 }
 
@@ -90,7 +95,7 @@ pub fn emit_mbar_inval(body: &mut Vec<String>, bar_reg: &str, pred: Option<&str>
 /// Emits `fence.mbarrier_init.release.cluster;` publishing initialized cluster mbarriers.
 #[inline]
 pub fn emit_fence_mbarrier_init_cluster(body: &mut Vec<String>) {
-    body.push("fence.mbarrier_init.release.cluster;".into());
+    body.emit(Stmt::instruction(Inst::MbarInitFence));
 }
 
 /// Emits a scoped `mbarrier.arrive[.expect_tx].release.{cta,cluster}.shared::{cta,cluster}.b64`.
@@ -117,14 +122,19 @@ pub fn emit_mbar_arrive(
 fn emit_cluster_peer_mbar_arrive_raw(
     body: &mut Vec<String>,
     local_bar_u32: &str,
-    peer_expr: &str,
+    peer: Operand,
     peer_u64_tmp: &str,
     relaxed: bool,
 ) {
-    let ord = if relaxed { "relaxed" } else { "release" };
-    body.push(format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"));
-    body.push(format!("mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, {peer_expr};"));
-    body.push(format!("mbarrier.arrive.{ord}.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"));
+    body.emit_all([
+        Stmt::scalar(S::CvtU64U32, peer_u64_tmp, [r(local_bar_u32)]),
+        Stmt::instruction(Inst::MapaCluster {
+            dst: peer_u64_tmp.into(), addr: r(peer_u64_tmp), cta: peer, bits64: true,
+        }),
+        Stmt::instruction(Inst::MbarArrive {
+            scope: BarrierScope::Cluster, relaxed, addr: Addr { base: r(peer_u64_tmp), offset: 0 }, expect_tx: None,
+        }),
+    ]);
 }
 
 /// Remaps CTA-local mbarrier address `local_bar_u32` onto cluster peer `peer_cta_rank` via
@@ -135,7 +145,7 @@ pub fn emit_cluster_peer_mbar_arrive(
     peer_cta_rank: u32,
     peer_u64_tmp: &str,
 ) {
-    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, &peer_cta_rank.to_string(), peer_u64_tmp, false);
+    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, n(peer_cta_rank.into()), peer_u64_tmp, false);
 }
 
 /// Relaxed cluster peer mbarrier arrival for async-proxy-only readers (e.g. Hopper WGMMA
@@ -147,7 +157,7 @@ pub fn emit_cluster_peer_mbar_arrive_relaxed(
     peer_cta_rank: u32,
     peer_u64_tmp: &str,
 ) {
-    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, &peer_cta_rank.to_string(), peer_u64_tmp, true);
+    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, n(peer_cta_rank.into()), peer_u64_tmp, true);
 }
 
 /// Maps `local_bar_u32` onto the dynamic cluster CTA rank in `peer_rank_u32` and executes
@@ -158,7 +168,7 @@ pub fn emit_cluster_peer_mbar_arrive_reg(
     peer_rank_u32: &str,
     peer_u64_tmp: &str,
 ) {
-    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, peer_rank_u32, peer_u64_tmp, false);
+    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, r(peer_rank_u32), peer_u64_tmp, false);
 }
 
 /// Maps `local_bar_u32` onto the dynamic cluster CTA rank in `peer_rank_u32` and executes
@@ -169,7 +179,7 @@ pub fn emit_cluster_peer_mbar_arrive_reg_relaxed(
     peer_rank_u32: &str,
     peer_u64_tmp: &str,
 ) {
-    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, peer_rank_u32, peer_u64_tmp, true);
+    emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, r(peer_rank_u32), peer_u64_tmp, true);
 }
 
 /// PTX 8.6+ directional restricted cluster release + `.relaxed.cluster` arrival fanning out across
@@ -181,13 +191,9 @@ pub fn emit_mbar_arrive_cluster_restricted(
     peer_u64_tmp: &str,
     cluster_ctas: u32,
 ) {
-    body.push("fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;".into());
-    for dst_rank in 0..cluster_ctas.max(1) {
-        body.extend([
-            format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"),
-            format!("mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, {dst_rank};"),
-            format!("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"),
-        ]);
+    body.emit(Stmt::instruction(Inst::AsyncGenericFence { acquire: false }));
+    for dst_rank in 0..cluster_ctas {
+        emit_cluster_peer_mbar_arrive_relaxed(body, local_bar_u32, dst_rank, peer_u64_tmp);
     }
 }
 
@@ -218,11 +224,11 @@ pub fn emit_proxy_fence(
 ) -> Result<(), String> {
     match (space, scope) {
         (MemorySpace::Smem, Scope::Warp | Scope::Warpgroup | Scope::Cta) => {
-            body.push("fence.proxy.async.shared::cta;".into());
+            body.emit(Stmt::instruction(Inst::ProxyFence { cluster: false }));
             Ok(())
         }
         (MemorySpace::Smem, Scope::Cluster) => {
-            body.push("fence.proxy.async.shared::cluster;".into());
+            body.emit(Stmt::instruction(Inst::ProxyFence { cluster: true }));
             Ok(())
         }
         (MemorySpace::Gmem, Scope::Cta | Scope::Cluster | Scope::Device) => {
@@ -230,7 +236,7 @@ pub fn emit_proxy_fence(
             Ok(())
         }
         (MemorySpace::Tmem, _) => {
-            body.push("tcgen05.fence::before_thread_sync;".into());
+            body.emit(Stmt::instruction(Inst::Tcgen05Fence { after_sync: false }));
             Ok(())
         }
         other => Err(format!("unsupported PTX proxy fence for {other:?}")),
@@ -256,13 +262,13 @@ pub fn emit_tmem_dealloc(
 /// `tcgen05.fence::after_thread_sync` (PTX ISA §9.7.18.6.4.4).
 pub fn emit_tmem_sync_barrier(body: &mut Vec<String>, cta_group: u8) {
     debug_assert!(matches!(cta_group, 1 | 2));
-    body.push("tcgen05.fence::before_thread_sync;".into());
+    body.emit(Stmt::instruction(Inst::Tcgen05Fence { after_sync: false }));
     if cta_group == 2 {
         emit_cluster_barrier(body);
     } else {
         emit_bar_sync(body, 0);
     }
-    body.push("tcgen05.fence::after_thread_sync;".into());
+    body.emit(Stmt::instruction(Inst::Tcgen05Fence { after_sync: true }));
 }
 
 /// Advances a ring slot index `stage_reg` in `0..stages`, wrapping back to `0` and flipping phase
@@ -276,11 +282,13 @@ pub fn emit_ring_advance(
 ) {
     debug_assert!(stages >= 1);
     if stages == 1 {
-        body.push(format!("xor.b32 {parity_reg}, {parity_reg}, 1;"));
+        body.emit(Stmt::scalar(S::XorB32, parity_reg, [r(parity_reg), n(1)]));
         return;
     }
-    body.push(format!("add.u32 {stage_reg}, {stage_reg}, 1;"));
-    body.push(format!("setp.eq.u32 {wrap_pred}, {stage_reg}, {stages};"));
-    body.push(format!("@{wrap_pred} mov.u32 {stage_reg}, 0;"));
-    body.push(format!("@{wrap_pred} xor.b32 {parity_reg}, {parity_reg}, 1;"));
+    body.emit_all([
+        Stmt::scalar(S::AddU32, stage_reg, [r(stage_reg), n(1)]),
+        Stmt::scalar(S::SetpEqU32, wrap_pred, [r(stage_reg), n(stages.into())]),
+        Stmt::guarded(wrap_pred, false, Inst::Scalar { op: S::MovU32, dst: stage_reg.into(), srcs: vec![n(0)] }),
+        Stmt::guarded(wrap_pred, false, Inst::Scalar { op: S::XorB32, dst: parity_reg.into(), srcs: vec![r(parity_reg), n(1)] }),
+    ]);
 }

@@ -4377,9 +4377,8 @@ pub(crate) fn gather_row_launch_config(
     let by_regs = (facts.block_registers
         / plan.threads_per_block.saturating_mul(reg_stride).max(1))
         .max(1);
-    let by_smem = facts.smem_per_sm.checked_div(smem_bytes + facts.reserved_smem_per_cta)
-        .unwrap_or(facts.resident_blocks);
-    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).min(facts.resident_blocks).max(1);
+    let by_smem = facts.shared_residency(plan.threads_per_block, smem_bytes);
+    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).max(1);
     let max_grid = facts.multiprocessors.saturating_mul(min_cta_per_sm).saturating_mul(4);
 
     GatherLaunchConfig {

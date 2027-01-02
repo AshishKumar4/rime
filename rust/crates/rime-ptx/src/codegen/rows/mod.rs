@@ -617,6 +617,16 @@ mod tests {
         );
         // A routed gather's row parameter is the source address.
         // Its strided work domain is bounded by the scalar token count.
+        let (extent, axis) = gs.module.kernels[0].body.samples.extent_operand.unwrap();
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let bind = |operand, axis| super::primitives::plan_row_kernel(
+            facts.target_sm, ReductionIoDType::F32, 1, true, facts,
+            (gs.module.kernels[0].params.clone(), gs.formal_abi.clone()),
+            super::primitives::RowDomain::Rows { operand, axis },
+        );
+        assert!(bind(extent, axis).is_ok());
+        assert!(matches!(bind(extent - 1, axis), Err(RowSpecError::InvalidChainConfig)));
+        assert!(matches!(bind(extent, rime_schedule::tile_graph::GridAxis::Y), Err(RowSpecError::InvalidChainConfig)));
         let gs_work = gs.clone().with_work_launch(rime_schedule::dynamic_work::WorkLaunch::rows(
             std::num::NonZeroU32::MIN,
         ).active_only()).unwrap();
@@ -9448,6 +9458,11 @@ mod tests {
         let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, small_tight_opts, small_tight_facts).unwrap();
         assert!(tight_k.smem_bytes <= small_tight_facts.max_smem_bytes);
         audit_kernel_ir(&tight_k.module.kernels[0]).unwrap();
+        // A partition with no active work must exit before touching scratch.
+        let source = rime_schedule::dynamic_work::WorkSource::Header(
+            rime_schedule::dynamic_work::DynamicWorkBinding::global_tiles(),
+        );
+        tight_k.check_idle_launch(source);
 
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
         //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,

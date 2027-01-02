@@ -98,7 +98,7 @@ impl Transfer<'_> {
         &self, text: &mut Vec<String>, code: &mut Statements, src: BufferId, ids: BufferId, output: BufferId, divisor: u32,
     ) -> Result<(), ScheduleLowerError> {
         let dst = self.views[&output];
-        let cols = dst.shape[1] as u32;
+        let cols = u32::try_from(dst.shape[1]).map_err(|_| ScheduleLowerError::Emit("indexed row too wide".into()))?;
         let shape = self.tiled.tile_maps.get(&output).map_or(&dst.shape, |tm| &tm.global_shape);
         let strides = super::global_phys_strides_u64(shape, &dst.major_to_minor, output)?;
         self.read(text, src, "%r_i")?;
@@ -126,9 +126,7 @@ impl Transfer<'_> {
         }, Some("%p_vld"));
         Ok(())
     }
-}
 
-impl Transfer<'_> {
     /// A warp owns a scale. For one warp-width of data the original
     /// lane value stays live through the reduction. Wider blocks replay
     /// the input after the maximum is known.
@@ -137,7 +135,7 @@ impl Transfer<'_> {
         &self, text: &mut Vec<String>, code: &mut Statements, op: usize,
         src: BufferId, dst: BufferId, scales: BufferId, block: u32, layout: ScaleLayout,
     ) -> Result<(), ScheduleLowerError> {
-        let cols = self.views[&src].shape[1] as u32;
+        let cols = u32::try_from(self.views[&src].shape[1]).map_err(|_| ScheduleLowerError::Emit("scale row too wide".into()))?;
         let blocks = cols.div_ceil(block);
         let stripes = block.div_ceil(32);
         let at = text.len();

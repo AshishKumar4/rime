@@ -2975,9 +2975,7 @@ pub(super) fn derive_dq_dh_layout(
         let stage_end = if staged_s { layout.dh_f32_off } else { layout.s_off };
         let stage_span = stage_end.saturating_sub(layout.g_off);
         let persistent_bytes = layout.total_bytes.saturating_sub(stage_end);
-        let smem_cta_tier = |bytes: u32| -> u32 {
-            facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
-        };
+        let smem_cta_tier = |bytes| facts.shared_residency(THREADS, bytes);
         let base_tier = smem_cta_tier(plan.smem_bytes);
         let needed_tier = base_tier.min(blocks.div_ceil(u64::from(facts.multiprocessors)).max(1) as u32);
         if stage_span > 0
@@ -5756,22 +5754,25 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", "", state_rhs), true);
-        if async_v {
-            // The new values replace the value adjoint, which the product has read, while the next one runs.
+        if async_v || overlay_async {
+            // The dW drain retires the value adjoint. Its replacement can
+            // run beside dQ whether dO owns a stage or borrows the dK tail.
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
         }
     }
     // The output's adjoint, the state's queries' (`dQ`), then the new values, the scores' (`dS`) and the keys'.
     let (output, values) = if prefetch || overlay_async { ("%r_do_addr", "%r_sa_addr") } else { ("%r_sa_addr", "%r_sb_addr") };
-    if prefetch && !hoist_do {
+    let pending_values = async_v || overlay_async;
+    if !hoist_do && pending_values {
+        // dO and the replacement V belong to consecutive groups. Only
+        // the older group must retire before the state multiplication.
         arrived(&mut body, 1);
-        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
-    } else if overlay_async {
-        arrived(&mut body, u32::from(!req.delta_rule));
+        if prefetch {
+            body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
+        }
     } else if !prefetch {
         tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     }
-    let pending_values = async_v || (overlay_async && !req.delta_rule);
     product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", "", state_rhs), !pending_values);
     if pending_values {
         arrived(&mut body, 0);

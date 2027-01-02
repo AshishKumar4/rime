@@ -377,3 +377,42 @@ impl GeneratedKernel {
             &[("p_dyn_hdr", Argument::Buffer { buffer: 0, first: 0 })], vec![header.to_le_bytes().to_vec()]).unwrap();
     }
 }
+
+#[cfg(test)]
+#[test]
+fn replay_gates_reversed_peer_groups_and_copies_on_every_axis() {
+    use crate::codegen::numbers::{self, Argument, Shape};
+    use crate::codegen::inst::TileOrder;
+    use rime_schedule::dynamic_work::DynamicWorkHeader;
+    let mut header = DynamicWorkHeader::new();
+    header.active_rows = 2;
+    for axis in GridAxis::ALL {
+        for reverse in [false, true] {
+            let mut launch = WorkLaunch::rows(std::num::NonZeroU32::MIN).active_only();
+            launch.axis = axis;
+            let order = TileOrder::Linear { axis, reverse, peers: 2, copies: 3 };
+            let mut shape = Shape { grid: [1; 3], block: [1; 3], cluster: [1; 3], shared_bytes: 0, turns: 0 };
+            shape.grid[axis.index()] = 18;
+            shape.cluster[axis.index()] = 2;
+            let mut code = gate(launch, shape.cluster, Projection::Ordered(order), false).unwrap();
+            code.extend([
+                PtxStmt::instruction(PtxInst::Load { space: Space::Param, ty: PtxType::U64, dst: vec!["%dst".into()],
+                    addr: Addr { base: Operand::Symbol("out".into()), offset: 0 } }),
+                PtxStmt::scalar(S::MovU32, "%worker", [Operand::Special(SpecialReg::Ctaid(Axis::ALL[axis.index()]))]),
+                PtxStmt::scalar(S::MadWideU32, "%dst", [r("%worker"), n(4), r("%dst")]),
+                PtxStmt::instruction(PtxInst::Store { space: Space::Global, ty: PtxType::U32,
+                    addr: Addr { base: r("%dst"), offset: 0 }, src: vec![r("%r_work_worker")] }),
+                PtxStmt::instruction(PtxInst::Ret),
+            ]);
+            let result = numbers::run(&code, None, shape, &[
+                ("p_dyn_hdr", Argument::Buffer { buffer: 0, first: 0 }),
+                ("out", Argument::Buffer { buffer: 1, first: 0 }),
+            ], vec![header.to_le_bytes().to_vec(), vec![0xff; 18 * 4]]).unwrap();
+            for (worker, value) in result.buffers[1].chunks_exact(4).enumerate() {
+                let tile = (if reverse { 17 - worker } else { worker }) / 6;
+                let want = if tile < 2 { tile as u32 } else { u32::MAX };
+                assert_eq!(u32::from_le_bytes(value.try_into().unwrap()), want);
+            }
+        }
+    }
+}

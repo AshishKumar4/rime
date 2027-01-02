@@ -1633,9 +1633,7 @@ fn plan_chunk_fwd_h_internal(
             (*slices, std::cmp::Reverse(grid.active), grid.work, std::cmp::Reverse(*bv))
         })
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
-    let smem_cta_tier = |bytes: u32| -> u32 {
-        facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
-    };
+    let smem_cta_tier = |bytes| facts.shared_residency(THREADS, bytes);
     let blocks = heads * u64::from(dv / bv);
     let base_tier = smem_cta_tier(layout.total_bytes);
     // On TMA walks the extra groups are independent. Where the whole grid
@@ -2695,9 +2693,7 @@ fn plan_chunk_fwd_o_internal(
     let req = spec.req;
     let eb = chunk_elem_bytes(req.dtype);
     let dk_pad = align_up(req.key_dim, CHUNK);
-    let smem_cta_tier = |bytes: u32| -> u32 {
-        facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
-    };
+    let smem_cta_tier = |bytes| facts.shared_residency(THREADS, bytes);
     let find_tile = |dk_tile: u32| {
         if spec.tapes_only {
             let layout = derive_chunk_fwd_o_layout_with(
@@ -2964,6 +2960,18 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     // The exponent tile and (when keys fit resident) the score operands arrive together; when
     // `disjoint_vh`, also launch `V_new` TMA and async `H_c` `cp.async` at entry so their HBM reads
     // overlap 100% with `Q @ K^T` + `MatrixResult::Output` + `Q *= 2^g`.
+    let state_origin = |body: &mut Vec<String>, bytes: u32| {
+        use crate::codegen::inst::{EmitPtx, PtxStmt as Stmt, ScalarOp as S, immediate as n, register as r};
+        body.emit_all([
+            Stmt::scalar(S::MulWideU32, "%rd_tmp", [r("%r_bh"), r("%r_NC")]),
+            Stmt::scalar(S::CvtU64U32, "%rd_off", [r("%r_cidx")]),
+            Stmt::scalar(S::AddU64, "%rd_tmp", [r("%rd_tmp"), r("%rd_off")]),
+            Stmt::scalar(S::MulLoU64, "%rd_src", [r("%rd_tmp"), n(state_head_bytes(dk, dv, bytes))]),
+            Stmt::scalar(S::AddU64, "%rd_src", [r("%rd_src"), r("%rd_hc")]),
+            Stmt::scalar(S::MulWideU32, "%rd_tmp", [r("%r_voff"), n(bytes.into())]),
+            Stmt::scalar(S::AddU64, "%rd_src", [r("%rd_src"), r("%rd_tmp")]),
+        ]);
+    };
     let prefetch_vh = disjoint_vh && uses_tma && !spec.tapes_only;
     let async_h = disjoint_h && uses_tma && !spec.tapes_only && spec.token_tape && eb == 2 && dk == dk_pad && bv.is_multiple_of(8);
     if uses_tma {
@@ -2987,14 +2995,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             }
         });
         if async_h {
-            let h_bytes = spec.tape_dtype().element_bytes();
-            body.push("mul.wide.u32 %rd_tmp, %r_bh, %r_NC;".into());
-            body.push("cvt.u64.u32 %rd_off, %r_cidx;".into());
-            body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
-            body.push(format!("mul.lo.u64 %rd_src, %rd_tmp, {};", state_head_bytes(dk, dv, h_bytes)));
-            body.push("add.u64 %rd_src, %rd_src, %rd_hc;".into());
-            body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {h_bytes};"));
-            body.push("add.u64 %rd_src, %rd_src, %rd_tmp;".into());
+            state_origin(&mut body, spec.tape_dtype().element_bytes());
             emit_copy_rows(
                 &mut body, "%rd_src", "%r_h16_addr", dk_pad, bv * 2, bv * 2, u64::from(dv) * 2,
                 core_matrix, Tail::None, THREADS, "H_ASYNC",
@@ -3316,13 +3317,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             if async_h {
                 crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
             } else {
-                body.push("mul.wide.u32 %rd_tmp, %r_bh, %r_NC;".into());
-                body.push("cvt.u64.u32 %rd_off, %r_cidx;".into());
-                body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
-                body.push(format!("mul.lo.u64 %rd_src, %rd_tmp, {};", state_head_bytes(dk, dv, bytes)));
-                body.push("add.u64 %rd_src, %rd_src, %rd_hc;".into());
-                body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {bytes};"));
-                body.push("add.u64 %rd_src, %rd_src, %rd_tmp;".into());
+                state_origin(&mut body, bytes);
                 emit_stage_tile(
                     &mut body, Staged::state(dtype, spec.token_tape),
                     "%rd_src", "%r_h16_addr", (dk_pad, &dk.to_string()), (bv, bv),
@@ -3509,9 +3504,7 @@ fn derive_chunk_wu_bwd_layout_for(
     let (dtype, decay, key_dim, value_dim, reads) =
         (req.dtype, req.decay, req.key_dim, req.value_dim, spec.reads);
     let mut layout = derive_chunk_wu_bwd_layout(decay, key_dim, value_dim, reads)?;
-    let smem_cta_tier = |bytes: u32| -> u32 {
-        facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
-    };
+    let smem_cta_tier = |bytes| facts.shared_residency(THREADS, bytes);
     let col_bytes = 48 * CHUNK * 4;
     let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     let next_bytes = layout.total_bytes.saturating_add(col_bytes);

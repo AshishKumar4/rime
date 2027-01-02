@@ -194,16 +194,19 @@ impl MmaDType {
         }
     }
 
-    pub const fn ptx_elem(self) -> &'static str {
+    pub(crate) const fn element(self) -> crate::codegen::inst::Elem {
+        use crate::codegen::inst::Elem;
         match self {
-            Self::Bf16 => "bf16",
-            Self::F16 => "f16",
-            Self::Tf32 => "tf32",
-            Self::F8E4M3 => "e4m3",
-            Self::F8E5M2 => "e5m2",
-            Self::NvFp4 | Self::MxFp4 => "e2m1",
+            Self::Bf16 => Elem::Bf16,
+            Self::F16 => Elem::F16,
+            Self::Tf32 => Elem::Tf32,
+            Self::F8E4M3 => Elem::E4m3,
+            Self::F8E5M2 => Elem::E5m2,
+            Self::NvFp4 | Self::MxFp4 => Elem::E2m1,
         }
     }
+
+    pub const fn ptx_elem(self) -> &'static str { self.element().text() }
 
     pub const fn element_bits(self) -> u32 {
         match self {

@@ -1026,18 +1026,31 @@ fn parse_op_attachments(
                     TileOpAttachment::Product { transpose_lhs, transpose_rhs }
                 }
             }
-            "softmax_bwd_accum_d" | "softmax_bwd_grad" => {
+            "indexed_add" => TileOpAttachment::IndexedAdd { divisor: req(d, "divisor")?.extract()? },
+            "block_quantize" => {
+                let layout: String = req(d, "layout")?.extract()?;
+                let layout = match layout.as_str() {
+                    "linear" => rime_schedule::tile_graph::ScaleLayout::Linear,
+                    "tile128x4" => rime_schedule::tile_graph::ScaleLayout::Tile128x4,
+                    other => return Err(val_err(format!("unknown scale layout {other:?}"))),
+                };
+                TileOpAttachment::BlockQuantize {
+                    scales: req(d, "scales")?.extract()?, block: req(d, "block")?.extract()?, layout,
+                }
+            }
+            "softmax_pullback" => {
                 let scale: f32 = req(d, "scale")?.extract()?;
                 let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
                 let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
-                let (output, save) = if kind == "softmax_bwd_grad" {
-                    (PullbackOutput::Gradient {
+                let output: String = req(d, "output")?.extract()?;
+                let (output, save) = match output.as_str() {
+                    "gradient" => (PullbackOutput::Gradient {
                         d_view: req(d, "d_view")?.extract()?,
                         d_out_view: opt_or(d, "d_out_view", None)?,
                         dbias_view: opt_or(d, "dbias_view", None)?,
-                    }, Some(req(d, "p_view")?.extract()?))
-                } else {
-                    (PullbackOutput::Dot, None)
+                    }, Some(req(d, "p_view")?.extract()?)),
+                    "dot" => (PullbackOutput::Dot, None),
+                    other => return Err(val_err(format!("unknown pullback output {other:?}"))),
                 };
                 TileOpAttachment::Reduce(ScoreTransform {
                     mask_view: opt_or(d, "mask_view", None)?,
@@ -1045,7 +1058,9 @@ fn parse_op_attachments(
                     vis_view: opt_or(d, "vis_view", None)?,
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
-                    score_cfg: AttentionScoreConfig::default(),
+                    score_cfg: AttentionScoreConfig {
+                        lse_tail_view: opt_or(d, "lse_tail_view", None)?, ..Default::default()
+                    },
                     lse_log2: opt_or(d, "lse_log2", false)?,
                 }.pullback(req(d, "dp_view")?.extract()?, req(d, "lse_view")?.extract()?, output, save))
             }

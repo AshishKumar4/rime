@@ -325,9 +325,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec, fac
 /// Blackwell 1-CTA 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) warp-specialized `BackwardDq` (`D ∈ {64, 128, 256}`).
 pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_smem, tmem_columns): (u32, u32), facts: NvidiaTargetFacts) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let head_cols = spec.head_cols();
-    let two_cta_ws = total_smem <= facts.max_smem_bytes / 2
-        && tmem_columns <= facts.max_tmem_columns / 2
-        && facts.resident_threads >= 2 * 256 && facts.resident_blocks >= 2;
+    let two_cta_ws = facts.shared_residency(256, total_smem) >= 2 && tmem_columns <= facts.max_tmem_columns / 2;
     let residency = if two_cta_ws { 2 } else { 1 };
     let d = u64::from(head_cols);
     let (q_bytes, k_bytes, dq_ep_bytes) = (128 * d * 2, 64 * d * 2, 128 * d * 4);

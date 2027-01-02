@@ -150,6 +150,14 @@ impl NvidiaTargetFacts {
             Err(error) => Err(error),
         }
     }
+    /// Resident whole blocks limited by thread slots and the shared allocation,
+    /// including the driver reservation for each resident block.
+    pub(crate) fn shared_residency(self, threads: u32, bytes: u32) -> u32 {
+        let reserved = u64::from(bytes) + u64::from(self.reserved_smem_per_cta);
+        let by_shared = u64::from(self.smem_per_sm).checked_div(reserved).map_or(self.resident_blocks, |n| n as u32);
+        by_shared.min(self.resident_blocks).min(self.resident_threads / threads)
+    }
+
     /// Resolves `sm` from `rime-facts`' single catalog. A target the catalog does not describe
     /// completely is an error: no fact is ever filled in with a guess.
     pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {

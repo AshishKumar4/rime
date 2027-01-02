@@ -1117,12 +1117,12 @@ pub enum PtxStmt<R = Reg> {
     Op { guard: Option<Guard<R>>, inst: PtxInst<R> },
 }
 
-pub(crate) fn register(name: &str) -> Operand { Operand::Reg(name.into()) }
-pub(crate) fn immediate(value: u64) -> Operand { Operand::Imm(Imm::Dec(value)) }
+pub fn register(name: &str) -> Operand { Operand::Reg(name.into()) }
+pub fn immediate(value: u64) -> Operand { Operand::Imm(Imm::Dec(value)) }
 
 /// The coordinate and copy builders write typed instructions. Kernels
 /// retaining a textual prologue use the same printer as the module.
-pub(crate) trait EmitPtx {
+pub trait EmitPtx {
     fn emit(&mut self, op: PtxStmt);
     fn emit_all<const N: usize>(&mut self, ops: [PtxStmt; N]) {
         for op in ops { self.emit(op); }

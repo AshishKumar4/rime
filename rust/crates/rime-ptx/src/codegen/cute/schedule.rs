@@ -2824,8 +2824,14 @@ fn lower_tiled_schedule_impl(
                 for (di, &d) in global_shape.iter().enumerate() {
                     dims[di] = DimConstraint::Fixed(d);
                 }
+                let mut dtype_mask = dtype_bit(bdt);
+                if view.dtype == ScalarDType::I8 && prog.op_attachments.values().any(|a| {
+                    matches!(a.unwrap_wrappers(), Some(TileOpAttachment::BlockQuantize { scales, .. }) if *scales == view.id)
+                }) {
+                    dtype_mask |= dtype_bit(BufferDType::F8E8M0Fnu);
+                }
                 let spec_buf = FormalBufferSpec {
-                    dtype_mask: dtype_bit(bdt),
+                    dtype_mask,
                     rank: Some(view.rank() as u8),
                     dims,
                     same_dtype_as_arg: None,
@@ -2838,7 +2844,19 @@ fn lower_tiled_schedule_impl(
                     let ret_idx = u8::try_from(ret_specs.len()).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("output count exceeds 255".into())
                     })?;
-                    if tiled_report.reduce_add_outputs.contains(&view.id) {
+                    let tail_padding = prog.op_attachments.iter().any(|(&index, att)| {
+                        if let Some(TileOpAttachment::BlockQuantize {
+                            scales, layout: rime_schedule::tile_graph::ScaleLayout::Tile128x4, block,
+                        }) = att.unwrap_wrappers()
+                            && *scales == view.id
+                            && let ScheduleOp::Elementwise { inputs, .. } = &schedule.ops[index]
+                        {
+                            let shape = &view_by_id[&inputs[0]].shape;
+                            return shape[0] * shape[1].div_ceil(u64::from(*block)) != view.elements();
+                        }
+                        false
+                    });
+                    if tiled_report.reduce_add_outputs.contains(&view.id) || tail_padding {
                         zeroed_ret_indices.push(ret_idx);
                     }
                     let param_index = u8::try_from(params.len()).map_err(|_| {
@@ -9622,7 +9640,8 @@ fn lower_tiled_schedule_impl(
                     Some(TileOpAttachment::IndexedAdd { .. }) => view_by_id[&inputs[0]].elements(),
                     Some(TileOpAttachment::BlockQuantize { block, .. }) => {
                         let shape = &view_by_id[&inputs[0]].shape;
-                        shape[0] * shape[1].div_ceil(u64::from(*block)) * 32
+                        shape[0].checked_mul(shape[1].div_ceil(u64::from(*block))).and_then(|n| n.checked_mul(32))
+                            .ok_or_else(|| ScheduleLowerError::Emit("quantization work extent overflow".into()))?
                     }
                     _ => out_v.elements(),
                 };
@@ -9642,9 +9661,15 @@ fn lower_tiled_schedule_impl(
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_e = format!("L_EW_{op_idx}");
                 let l_ee = format!("L_EWE_{op_idx}");
-                body.push(format!("{l_e}:"));
-                body.push(format!("setp.ge.u32 %p_done, %r_i, {elems};"));
-                body.push(format!("@%p_done bra {l_ee};"));
+                let lane_fragment = matches!(op_att, Some(TileOpAttachment::Hook { .. }))
+                    && inputs.first().is_some_and(|id| matches!(view_storage[id], ViewStorage::Reg | ViewStorage::Tmem));
+                if !lane_fragment {
+                    body.emit_all([
+                        PtxStmt::Label(l_e.clone()),
+                        PtxStmt::scalar(S::SetpGeU32, "%p_done", [r("%r_i"), n(elems.into())]),
+                        PtxStmt::guarded("%p_done", false, crate::codegen::inst::PtxInst::Bra { target: l_ee.clone() }),
+                    ]);
+                }
                 if let Some(att @ (TileOpAttachment::IndexedAdd { .. } | TileOpAttachment::BlockQuantize { .. })) = op_att {
                     let transfer = transfer::Transfer {
                         views: &view_by_id, storage: &view_storage, rings: &consumer_ring_view_off, tiled: &tiled_ctx,
@@ -9756,8 +9781,6 @@ fn lower_tiled_schedule_impl(
                                 pv.shape
                             )));
                         }
-                        // Pop the unused scalar loop header (`L_EW_{op_idx}` + `setp`/`bra`).
-                        body.truncate(body.len() - 3);
                         let n_cols = pv.shape[1] as u32;
                         let hook_guarded = tiled_report.views_needing_tail_bounds.contains(output);
                         let rank = out_v.shape.len();
@@ -10943,12 +10966,8 @@ fn lower_tiled_schedule_impl(
     if prog.op_attachments.values().any(|a| matches!(a.unwrap_wrappers(), Some(TileOpAttachment::BlockQuantize { .. }))) {
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_peak", "%r_blocks", "%r_scaled"]));
     }
-    if body.iter().any(|s| s.contains("%b_pk")) {
-        reg_decls.push(PtxRegDecl::named(
-            PtxType::B32,
-            &["%b_pk0", "%b_pk1", "%b_pk2", "%b_pk3"],
-        ));
-    }
+    // The optimizer drops unused packet lanes from the final declaration.
+    reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_pk", 4));
     products.registers(&mut reg_decls);
     tma_plan.registers(&mut reg_decls);
     if let Some(d) = domain {

@@ -1008,7 +1008,7 @@ fn emit_verified_row_program_kernel(
                 }
                 continue;
             }
-            let dt = hook_out_io_dtype(out.dtype()).expect("vectorized row program output");
+            let dt = hook_out_io_dtype(out.dtype()).ok_or(RowSpecError::InvalidChainConfig)?;
             let eb = dt.element_bytes();
             if eb == 2 {
                 uses_coff2 = true;
@@ -1088,14 +1088,14 @@ fn emit_verified_row_program_kernel(
         for (out_idx, &out) in outputs.iter().enumerate() {
             match out {
                 RowMapOut::Row(d) => {
-                    let dt = hook_out_io_dtype(d).expect("vectorized row program output");
+                    let dt = hook_out_io_dtype(d).ok_or(RowSpecError::InvalidChainConfig)?;
                     let coff = if dt.element_bytes() == 2 { "%rd_coff2" } else { "%rd_coff4" };
                     body.push(format!("add.u64 %rd_ptr, %rd_hkor{out_idx}, {coff};"));
                     emit_vec_store_b32(&mut body, "%rd_ptr", &format!("%r_ho{cursor}_"), vlen, dt);
                     cursor += 1;
                 }
                 RowMapOut::Parted { parts, dtype } => {
-                    let dt = hook_out_io_dtype(dtype).expect("vectorized row program output");
+                    let dt = hook_out_io_dtype(dtype).ok_or(RowSpecError::InvalidChainConfig)?;
                     let eb = dt.element_bytes();
                     let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
                     body.push(format!("add.u64 %rd_ptr, %rd_hkor{out_idx}, {coff};"));
@@ -3599,7 +3599,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         evaluate
     };
     if use_single_reg {
-        let sr_p2 = dec.sr_pass2_prog.as_ref().expect("sr_pass2");
+        let sr_p2 = dec.sr_pass2_prog.as_ref().ok_or(RowSpecError::InvalidChainConfig)?;
         body.push("@!%p_single bra L_P2_GEN;".into());
         if sr_p2_held.iter().any(|&h| h) {
             let mut lanes = common_lanes.clone();

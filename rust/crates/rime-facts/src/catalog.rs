@@ -419,9 +419,9 @@ impl ProvenanceDep {
                     matches.push(Self::DensePeaksEntry(dev.clone(), dtype.to_string()));
                 }
             }
-            return match matches.len() {
-                1 => Ok(matches.pop().expect("single match")),
-                0 => Err(FactsError::InvalidJson(format!(
+            return match matches.as_slice() {
+                [dep] => Ok(dep.clone()),
+                [] => Err(FactsError::InvalidJson(format!(
                     "unresolved dense_peaks provenance field {field:?}; pass explicit provenance_deps"
                 ))),
                 _ => Err(FactsError::InvalidJson(format!(
