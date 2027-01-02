@@ -2105,7 +2105,11 @@ impl Audit<'_> {
     /// For each buffer, whether the kernel does anything with its address but read and write there.
     fn looked_at(&self) -> Vec<bool> {
         let scratch_base = self.abi.arg_specs.len() + self.abi.ret_specs.len();
-        let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len()];
+        // An indirect work table follows the formal buffers in
+        // build_launch. Its u32 entries are read directly, never moved
+        // by the alignment sweep or returned as ABI parameters.
+        let table = self.kernel.body.samples.work.is_some_and(|(_, source)| source.table().is_some());
+        let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len() + usize::from(table)];
         let buffers: Vec<(&str, usize)> = (self.kernel.params.iter().zip(&self.abi.param_roles))
             .filter_map(|(param, role)| {
                 let buffer = match *role {
@@ -2136,6 +2140,9 @@ impl Audit<'_> {
                 .iter()
                 .map(|s| s.min_align.min(128)),
         );
+        let formal = elements.len();
+        let word_align = std::mem::align_of::<u32>() as u32;
+        elements.resize(self.looks.len(), word_align);
         let mut starts = elements.clone();
         for map in &self.abi.tma_expectations {
             let buffer = match self.abi.param_roles.get(usize::from(map.param_index)) {
@@ -2179,6 +2186,9 @@ impl Audit<'_> {
             if !self.raise(&mut starts, &moved)? {
                 break;
             }
+        }
+        if starts[formal..].iter().any(|&needed| needed > word_align) {
+            return Err("work table access exceeds its u32 alignment".into());
         }
         let start = |buffer: usize| starts[buffer] as u8;
         Ok(BufferStarts {
