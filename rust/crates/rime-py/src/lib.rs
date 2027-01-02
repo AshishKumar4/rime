@@ -571,7 +571,7 @@ fn launch_record_to_py_dict<'py>(
     let ed = PyDict::new(py);
     ed.set_item("image_digest", to_hex(&record.image_digest))?;
     ed.set_item("cubin_digest", to_hex(&record.cubin_digest))?;
-    ed.set_item("assembler_digest", record.assembler().map(|digest| to_hex(digest)))?;
+    ed.set_item("assembler_digest", record.assembler().map(to_hex))?;
     ed.set_item("recipe_key", to_hex(&record.recipe_key))?;
     ed.set_item("target_sm", record.target_sm.to_string())?;
     ed.set_item("entry_symbol", &record.entry_symbol)?;

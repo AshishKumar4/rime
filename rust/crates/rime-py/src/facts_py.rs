@@ -669,8 +669,8 @@ impl PyMultiprocessor {
     }
 }
 
-#[pyclass(name = "Chain", module = "_rime", frozen)]
-#[derive(Clone, Copy)]
+#[pyclass(name = "Chain", module = "_rime", frozen, eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PyChain {
     pub inner: Chain,
 }
@@ -741,12 +741,6 @@ macro_rules! chain_fields {
                 Ok(Self { inner })
             }
 
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-                other
-                    .extract::<PyRef<'_, PyChain>>()
-                    .is_ok_and(|o| self.inner == o.inner)
-            }
-
             fn __hash__(&self) -> u64 {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 hash_chain(&mut h, &self.inner);
@@ -775,16 +769,16 @@ chain_fields!(
     reduced_stores, reduced_store_bytes, exposed, seconds,
 );
 
-#[pyclass(name = "Work", module = "_rime", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Work", module = "_rime", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyWork {
     pub inner: Work,
 }
 
 macro_rules! work_fields {
-    ([$($head:ident),+], [$($tail:ident),+ $(,)?]) => {
+    ([$($head:ident),+], [$($tail:ident),+ $(,)?], impl $work:ident { $($method:item)* }) => {
         #[pymethods]
-        impl PyWork {
+        impl $work {
             #[new]
             #[allow(clippy::too_many_arguments)]
             #[pyo3(signature = ($($head=0.0,)+ device_reads=vec![], $($tail=0.0,)+ chains=vec![], compulsory_l2_bytes=0.0))]
@@ -822,25 +816,7 @@ macro_rules! work_fields {
                 self.inner.has_lean_work()
             }
 
-            fn __add__(&self, other: &PyWork) -> PyResult<Self> {
-                Ok(Self {
-                    inner: self.inner.add_parallel(&other.inner).map_err(val_err)?,
-                })
-            }
-
-            fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-                if let Ok(w) = other.extract::<PyRef<'_, PyWork>>() {
-                    return Ok(Self {
-                        inner: w.inner.add_parallel(&self.inner).map_err(val_err)?,
-                    });
-                }
-                if let Ok(i) = other.extract::<i64>()
-                    && i == 0
-                {
-                    return Ok(self.clone());
-                }
-                Err(PyTypeError::new_err("unsupported operand type for + with Work"))
-            }
+            $($method)*
 
             fn then(&self, other: &PyWork) -> PyResult<Self> {
                 Ok(Self {
@@ -868,12 +844,6 @@ macro_rules! work_fields {
                     }
                 }
                 Ok(Self { inner: out })
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-                other
-                    .extract::<PyRef<'_, PyWork>>()
-                    .is_ok_and(|o| self.inner == o.inner)
             }
 
             fn __hash__(&self) -> u64 {
@@ -921,11 +891,32 @@ work_fields!(
         integer_operations, integer_multiply_adds, unpriced_operations, fused_multiply_adds, issue_excess,
         shuffles, global_reductions, partial_reductions, whole_reductions, pair_reductions, quad_reductions,
         bulk_reductions, control,
-    ]
+    ],
+    impl PyWork {
+        fn __add__(&self, other: &PyWork) -> PyResult<Self> {
+            Ok(Self {
+                inner: self.inner.add_parallel(&other.inner).map_err(val_err)?,
+            })
+        }
+
+        fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+            if let Ok(w) = other.extract::<PyRef<'_, PyWork>>() {
+                return Ok(Self {
+                    inner: w.inner.add_parallel(&self.inner).map_err(val_err)?,
+                });
+            }
+            if let Ok(i) = other.extract::<i64>()
+                && i == 0
+            {
+                return Ok(self.clone());
+            }
+            Err(PyTypeError::new_err("unsupported operand type for + with Work"))
+        }
+    }
 );
 
-#[pyclass(name = "Rates", module = "_rime", frozen)]
-#[derive(Clone, Copy)]
+#[pyclass(name = "Rates", module = "_rime", frozen, eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PyRates {
     pub inner: Rates,
 }
@@ -984,12 +975,6 @@ macro_rules! rate_fields {
             fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 let tuple = PyTuple::new(py, self.as_vec())?;
                 tuple.call_method0("__iter__")
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-                other
-                    .extract::<PyRef<'_, PyRates>>()
-                    .is_ok_and(|o| self.inner == o.inner)
             }
 
             fn __hash__(&self) -> u64 {

@@ -1097,11 +1097,6 @@ fn give_storage_layout(layout: Option<&Layout>, order: Option<&[usize]>, rank: u
     Box::into_raw(Box::new(text)).cast()
 }
 
-fn give_layout_from_i64(minor_to_major: &[i64]) -> *mut PJRT_Layouts_MemoryLayout {
-    let dims: Vec<String> = minor_to_major.iter().map(|dim| dim.to_string()).collect();
-    Box::into_raw(Box::new(format!("{{{}}}", dims.join(",")))).cast()
-}
-
 impl ExecutableHandle {
     fn new(executable: Arc<Executable>) -> Self {
         let compiled = executable.compiled();

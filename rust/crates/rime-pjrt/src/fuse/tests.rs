@@ -1561,8 +1561,20 @@ fn nothing_computes_with_what_is_in_the_hosts_memory() {
     let found = maker.op(0, Op::Unary(Unary::Tanh), &[away], (Element::F32, &[8, 16]));
     let program = maker.returns(&[found]);
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let refused = compile(program, &Options::default(), &on).expect_err("a refusal");
-    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    let compiled = compile(program.clone(), &Options::default(), &on).unwrap();
+    let host = compile(program, &Options::default(), &Target::default()).unwrap();
+    let inputs = vec![vec![maker.random.tensor(&compiled.tensors[compiled.inputs[0]].shape)]];
+    near(&run(&compiled, &inputs), &run(&host, &inputs), &compiled);
+    let mut arithmetic = false;
+    for step in &compiled.steps {
+        if matches!(step.action, Action::Launch(_)) {
+            arithmetic = true;
+            for &input in &step.reads {
+                assert_eq!(compiled.tensors[input].space, Space::Device);
+            }
+        }
+    }
+    assert!(arithmetic);
 }
 
 /// What nothing here computes is refused only where it would run: in the definition of a composite a kernel takes,

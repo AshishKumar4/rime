@@ -1986,8 +1986,9 @@ pub(crate) fn propose_tile_loops(
             owner.clear();
         }
         let eligible = (!matches!(op, Op::Barrier) && op.is_scalar_elementwise() || matches!(op,
-            Op::Broadcast { .. } | Op::Iota { .. } | Op::Reshape | Op::Bitcast | Op::Reduce { .. }
-        ) || matches!(op, Op::Constant(literal) if literal.splat))
+            Op::Reduce { .. } | Op::Gather(_) | Op::Pad { .. }
+        ) || is_free(op) && !matches!(op, Op::Place(_) | Op::Constant(_))
+            || matches!(op, Op::Constant(literal) if literal.splat))
             && !program.is_no_fusion(node)
             && node.results.len() == 1
             && !node.operands.iter().chain(&node.results).any(|v| hosted.contains(v))

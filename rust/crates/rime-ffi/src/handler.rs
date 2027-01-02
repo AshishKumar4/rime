@@ -1257,8 +1257,9 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
             }
             ptr::null_mut()
         }
-        XLA_FFI_STAGE_EXECUTE => {
-            EXECUTE_CALLS.fetch_add(1, Ordering::Relaxed);
+        XLA_FFI_STAGE_EXECUTE | XLA_FFI_STAGE_RECORD => {
+            let calls = if stage == XLA_FFI_STAGE_EXECUTE { &EXECUTE_CALLS } else { &RECORD_CALLS };
+            calls.fetch_add(1, Ordering::Relaxed);
             let state = match unsafe { get_site_state(&*frame) } {
                 Ok(s) => s,
                 Err(err) => return err,
@@ -1269,46 +1270,13 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                     make_error(
                         api,
                         XLA_FFI_ERR_FAILED_PRECONDITION,
-                        "kernel handle not registered in INITIALIZE before EXECUTE",
+                        "kernel handle not registered in INITIALIZE",
                     )
                 };
             }
             let owned_args = match unsafe { OwnedLaunchArgs::build(frame, state) } {
                 Ok(v) => v,
                 Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
-            };
-
-            let ext_ptr = match unsafe {
-                find_extension(
-                    frame,
-                    XLA_FFI_EXTENSION_KERNEL_REGISTRY,
-                    XLA_FFI_EXTENSION_KERNEL_REGISTRY_MAJOR,
-                    XLA_FFI_EXTENSION_KERNEL_REGISTRY_MINOR,
-                )
-            } {
-                Ok(Some(p)) => p as *const XLA_FFI_KernelRegistry_Extension,
-                Ok(None) => {
-                    return unsafe {
-                        make_error(
-                            api,
-                            XLA_FFI_ERR_UNIMPLEMENTED,
-                            "XLA_FFI_Extension_KernelRegistry v0.6 unavailable in EXECUTE",
-                        )
-                    };
-                }
-                Err(err) => return err,
-            };
-
-            let reg_api = unsafe { (*ext_ptr).api };
-            if reg_api.is_null() {
-                return unsafe {
-                    make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::api is null")
-                };
-            }
-            let Some(launch_fn) = (unsafe { (*reg_api).launch_kernel }) else {
-                return unsafe {
-                    make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::launch_kernel is null")
-                };
             };
 
             let kargs_vec = owned_args.as_kernel_args();
@@ -1316,42 +1284,56 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                 args: kargs_vec.as_ptr(),
                 num_args: kargs_vec.len() as i64,
             };
-            let params = XLA_FFI_KernelLaunchParams {
-                struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
-                extension_start: ptr::null_mut(),
-                launch_dims: state.launch_dims,
-                shared_mem_bytes: state.desc.smem_bytes,
-                args: &kargs,
-            };
-            let mut launch_args = XLA_FFI_KernelRegistry_Launch_Args {
-                struct_size: xla_struct_size!(XLA_FFI_KernelRegistry_Launch_Args, launch_params),
-                extension_start: ptr::null_mut(),
-                state: unsafe { (*ext_ptr).state },
-                kernel,
-                launch_params: &params,
-            };
-            unsafe { launch_fn(&mut launch_args) }
-        }
-        XLA_FFI_STAGE_RECORD => {
-            RECORD_CALLS.fetch_add(1, Ordering::Relaxed);
-            let state = match unsafe { get_site_state(&*frame) } {
-                Ok(s) => s,
-                Err(err) => return err,
-            };
-            let kernel = state.xla_kernel.load(Ordering::Acquire) as *const XLA_FFI_Kernel;
-            if kernel.is_null() {
-                return unsafe {
-                    make_error(
-                        api,
-                        XLA_FFI_ERR_FAILED_PRECONDITION,
-                        "kernel handle not registered before RECORD",
+            if stage == XLA_FFI_STAGE_EXECUTE {
+                let ext_ptr = match unsafe {
+                    find_extension(
+                        frame,
+                        XLA_FFI_EXTENSION_KERNEL_REGISTRY,
+                        XLA_FFI_EXTENSION_KERNEL_REGISTRY_MAJOR,
+                        XLA_FFI_EXTENSION_KERNEL_REGISTRY_MINOR,
                     )
+                } {
+                    Ok(Some(p)) => p as *const XLA_FFI_KernelRegistry_Extension,
+                    Ok(None) => {
+                        return unsafe {
+                            make_error(
+                                api,
+                                XLA_FFI_ERR_UNIMPLEMENTED,
+                                "XLA_FFI_Extension_KernelRegistry v0.6 unavailable in EXECUTE",
+                            )
+                        };
+                    }
+                    Err(err) => return err,
                 };
+    
+                let reg_api = unsafe { (*ext_ptr).api };
+                if reg_api.is_null() {
+                    return unsafe {
+                        make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::api is null")
+                    };
+                }
+                let Some(launch_fn) = (unsafe { (*reg_api).launch_kernel }) else {
+                    return unsafe {
+                        make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::launch_kernel is null")
+                    };
+                };
+    
+                let params = XLA_FFI_KernelLaunchParams {
+                    struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
+                    extension_start: ptr::null_mut(),
+                    launch_dims: state.launch_dims,
+                    shared_mem_bytes: state.desc.smem_bytes,
+                    args: &kargs,
+                };
+                let mut launch_args = XLA_FFI_KernelRegistry_Launch_Args {
+                    struct_size: xla_struct_size!(XLA_FFI_KernelRegistry_Launch_Args, launch_params),
+                    extension_start: ptr::null_mut(),
+                    state: unsafe { (*ext_ptr).state },
+                    kernel,
+                    launch_params: &params,
+                };
+                return unsafe { launch_fn(&mut launch_args) };
             }
-            let owned_args = match unsafe { OwnedLaunchArgs::build(frame, state) } {
-                Ok(v) => v,
-                Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
-            };
             let ext_ptr = match unsafe {
                 find_extension(
                     frame,
@@ -1387,12 +1369,6 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
             }
             let rctx = unsafe { (*rframe).record_ctx };
             let action = unsafe { (*rframe).action };
-
-            let kargs_vec = owned_args.as_kernel_args();
-            let kargs = XLA_FFI_KernelArgs {
-                args: kargs_vec.as_ptr(),
-                num_args: kargs_vec.len() as i64,
-            };
 
             match ffi_abi::validate_record_action(action) {
                 Ok(RecordActionKind::Create) => {

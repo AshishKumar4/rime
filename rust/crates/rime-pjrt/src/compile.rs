@@ -936,13 +936,15 @@ fn finish_with_layouts(
     let (input_layouts, output_layouts) = apply_boundary_layouts(&mut local.program, arg_layouts, res_layouts);
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
-    if target.device.is_some() { crate::spaces::stage(&mut local.program); }
     let viewable = viewable(&local.program);
     let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
         .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
     let mut winning_tile_groups = HashMap::new();
     if let (Some(device), Some(loop_target)) = (&target.device, &loops) {
         crate::apart::write_out(&mut local, &viewable)?;
+        // A one-turn loop can return to device memory. Derive residency
+        // after expansion, before introducing copies for actual consumers.
+        crate::spaces::stage(&mut local.program);
         narrow_exact_dots(&mut local.program);
         fold_batch_summed_dots(&mut local.program, deterministic);
         compact_zero_scatter_adds(&mut local.program);

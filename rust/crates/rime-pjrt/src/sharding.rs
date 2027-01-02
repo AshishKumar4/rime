@@ -160,7 +160,7 @@ impl Meshes {
         let modes = |text: &str| {
             let dims: Vec<_> = list(text)?.into_iter().map(u64::from).collect();
             let layout = FlatLayout::compact_row_major(&dims).map_err(|_| bad())?;
-            if layout.size() != Some(u64::from(self.devices)) { return Err(bad()); }
+            if layout.size().map_err(|_| bad())? != u64::from(self.devices) { return Err(bad()); }
             Ok(layout.modes)
         };
         let (shape, order) = raw.strip_prefix('[').and_then(|s| s.split_once(']')).ok_or_else(bad)?;

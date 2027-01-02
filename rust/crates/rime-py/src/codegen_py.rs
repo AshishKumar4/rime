@@ -2118,6 +2118,16 @@ fn parse_gemm_kind(s: &str) -> PyResult<GemmKernelKind> {
     GemmKernelKind::from_str_name(s).map_err(val_err)
 }
 
+fn gemm_facts(target_sm: &str, sm_count: u32, smem_per_block_optin: u32) -> PyResult<NvidiaTargetFacts> {
+    let sm = parse_target_sm(target_sm)?;
+    rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)
+}
+
+fn grouped(spec: Stage4GemmSpec) -> GroupedGemmSpec {
+    let Stage4GemmSpec { target_sm, req, b_kn, b_parts, epilogue_scales, input_tiled_scales, round_pre_act } = spec;
+    GroupedGemmSpec { target_sm, req, b_kn, b_parts, epilogue_scales, input_tiled_scales, round_pre_act }
+}
+
 fn parse_gemm_output_dtype(s: &str) -> PyResult<GemmOutputDType> {
     GemmOutputDType::from_str_name(s).map_err(val_err)
 }
@@ -2259,8 +2269,7 @@ fn codegen_plan_gemm_launch<'py>(
     smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = parse_b_layout(b_layout)?;
-    let sm = parse_target_sm(target_sm)?;
-    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
+    let facts = gemm_facts(target_sm, sm_count, smem_per_block_optin)?;
     // The parts of a split vector product are summed by a launch of their own.
     let splits = if parse_gemm_kind(kind)?.is_gemv() {
         requested_splits
@@ -2317,32 +2326,19 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
+    let spec = Stage4GemmSpec {
+        target_sm: facts.target_sm, req, b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+        input_tiled_scales, round_pre_act,
+    };
     let plan = match req.kind {
         GemmKernelKind::Dense => {
-            let spec = Stage4GemmSpec {
-                target_sm: sm,
-                req,
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales,
-                round_pre_act,
-            };
             plan_stage4_gemm_with_facts(spec, facts)
                 .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?
                 .launch_plan
                 .ok_or_else(|| val_err("dense gemm planner returned no launch plan"))?
         }
         GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
-            let spec = GroupedGemmSpec {
-                target_sm: sm,
-                req,
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales,
-                round_pre_act,
-            };
+            let spec = grouped(spec);
             let planned = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
                 plan_grouped_gmm_with_facts(spec, facts)
             } else {
@@ -2464,7 +2460,6 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     sm_count: u32,
     smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let b_kn = parse_b_layout(b_layout)?;
     let req = build_gemm_plan_request(
         "dense",
         dtype,
@@ -2488,13 +2483,9 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         requested_stages,
         splits_if_allowed(allow_split_k, requested_splits)?,
     )?;
-    let sm = parse_target_sm(target_sm)?;
-    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
+    let facts = gemm_facts(target_sm, sm_count, smem_per_block_optin)?;
     let spec = Stage4GemmSpec {
-        target_sm: sm,
-        req,
-        b_kn,
-        b_parts: 1,
+        target_sm: facts.target_sm, req, b_kn: parse_b_layout(b_layout)?, b_parts: 1,
         epilogue_scales: GemmEpilogueScales {
             has_a_tensor_scale,
             has_b_tensor_scale,
@@ -2584,10 +2575,9 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         0,
         0,
     )?;
-    let sm = parse_target_sm(target_sm)?;
-    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
-    let generated = emit_grouped_gmm_ptx_with_facts(GroupedGemmSpec {
-        target_sm: sm,
+    let facts = gemm_facts(target_sm, sm_count, smem_per_block_optin)?;
+    let generated = emit_grouped_gmm_ptx_with_facts(grouped(Stage4GemmSpec {
+        target_sm: facts.target_sm,
         req,
         b_kn,
         b_parts: 1,
@@ -2599,7 +2589,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         },
         input_tiled_scales,
         round_pre_act,
-    }, facts)
+    }), facts)
     .map_err(|err| emit_err("grouped gmm", err))?;
     kernel_to_py(py, &generated)
 }
