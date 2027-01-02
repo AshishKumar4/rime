@@ -3396,9 +3396,6 @@ impl Builder {
                             spec
                         }
                         (None, false) => {
-                            if let Some(other) = self.other_than_each(op) {
-                                return native(Op::Unknown(format!("{name} by {other}")));
-                            }
                             let Some(Op::Scatter(spec)) = self.scatter(op, into, starts, updates, None)? else {
                                 return misshapen();
                             };
