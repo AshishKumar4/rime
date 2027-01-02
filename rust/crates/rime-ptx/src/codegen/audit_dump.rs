@@ -78,10 +78,16 @@ fn swizzle(s: Swizzle) -> u32 {
     }
 }
 
-/// Each record describes all the words, including ones no CTA sampled, in constant space. The reader
-/// evaluates the same pattern at the requested element, with a full-width product for split offsets.
-fn words(Words { count, pattern }: Words) -> String {
+/// Variable length buffers stay symbolic. Emit the fixed-size work
+/// page in Device.Audit.wordsOf's literal form so replay uses the same
+/// pointer words and capacities as the protocol machine.
+fn words(input: Words) -> String {
+    let Words { count, pattern } = input;
     let fields = match pattern {
+        Pattern::WorkPage { .. } => {
+            let values = (0..count).filter_map(|i| input.get(i)).collect::<Vec<_>>();
+            return format!("{values:?}");
+        }
         Pattern::Constant(value) => format!(r#""constant","value":{value}"#),
         Pattern::Index => r#""index""#.into(),
         Pattern::Reversed => r#""reversed""#.into(),

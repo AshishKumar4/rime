@@ -1725,7 +1725,7 @@ pub(crate) enum Pattern {
 }
 
 impl Words {
-    fn get(self, i: u64) -> Option<u32> {
+    pub(super) fn get(self, i: u64) -> Option<u32> {
         (i < self.count).then(|| match self.pattern {
             Pattern::Constant(value) => value,
             Pattern::WorkPage { source, table, limit } => {
