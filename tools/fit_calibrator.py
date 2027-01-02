@@ -1,6 +1,7 @@
 """Fits the residual calibrator Rime ships to GPU receipts, and scores it on groups it was not fitted on.
 
-Label rows with the measured device time and a workload ID shared across GPUs.
+Label rows with device time, operation, phase and semantic shape shared across GPUs.
+Use each timed kernel's actual phase, including separate dQ and dKV passes.
 The five arms and the deployed selection rule use identical leave-one-workload, leave-one-SKU and leave-one-cell
 folds. Every estimate is bounded by the compulsory service time. Correlations
 exclude constant ranks. Regret uses the best measured time among the first K.
@@ -55,7 +56,7 @@ def observation(row):
     if family == "fused":
         return {"sku": sku, "family": "fused", "physics_seconds": base,
                 "observed_seconds": row["measured_us"] * 1e-6, "features": None, "base_is_rime": False,
-                "group_id": row.get("group"), "floor": base}
+                "group_id": None, "floor": base}
     launches = [{
         **launch,
         "work": rime.Work(**launch["work"]),
@@ -70,7 +71,27 @@ def observation(row):
     edges = row.get("edges", [(i - 1, i) for i in range(1, len(nodes))])
     return {"sku": sku, "family": family, "physics_seconds": base or physics,
             "observed_seconds": row["measured_us"] * 1e-6, "features": features, "base_is_rime": base is not None,
-            "group_id": row["group"], "floor": physics, "node_features": nodes, "edges": edges}
+            "group_id": None, "floor": physics, "node_features": nodes, "edges": edges}
+
+
+def workload(row):
+    """The operator and phase at this exact shape, independent of the benchmark or receipt."""
+    return row["operation"], row["phase"], json.dumps(row["shape"], sort_keys=True, separators=(",", ":"))
+
+
+def schedules(rows):
+    """Collapse repeated timings of an indistinguishable candidate before fitting or scoring."""
+    by_candidate = defaultdict(list)
+    for row in rows:
+        identity = workload(row)
+        sample = dict(row) if "node_features" in row else observation(row)
+        sample["workload"] = identity
+        sample["group_id"] = json.dumps(identity)
+        key = (sample["sku"], sample["family"], identity, sample["physics_seconds"],
+               tuple(sample["features"]), tuple(map(tuple, sample["node_features"])), tuple(map(tuple, sample["edges"])))
+        by_candidate[key].append(sample)
+    for repeats in by_candidate.values():
+        yield dict(repeats[0], observed_seconds=statistics.median(r["observed_seconds"] for r in repeats))
 
 
 def fields(obs):
@@ -154,12 +175,12 @@ def report(rows, estimates):
 def main(rows_path, out_path, graph_path=None):
     with open(rows_path, encoding="utf-8") as data:
         rows = [json.loads(line) for line in data]
-    dropped, observations = Counter(), []
+    dropped, observations, candidates = Counter(), [], []
     for row in rows:
         if "node_features" in row:
             # A retained launch graph must include the compulsory floor.
             # Feature 22 contains total L2 demand, which may be larger.
-            observations.append(row)
+            candidates.append(row)
         elif not row.get("measured_us") or row.get("absolute") is False:
             dropped["non-absolute timing"] += 1
         elif row["family"] == "fused" and analytic(row) is None:
@@ -168,9 +189,13 @@ def main(rows_path, out_path, graph_path=None):
             dropped["no launches"] += 1
         elif drifted(row):
             dropped["different configuration"] += 1
-        else:
+        elif row["family"] == "fused":
             observations.append(observation(row))
-    native = [obs for obs in observations if obs["family"] != "fused"]
+        else:
+            candidates.append(row)
+    native = list(schedules(candidates))
+    observations.extend(native)
+    dropped["repeat measurements pooled"] = len(candidates) - len(native)
     print(json.dumps(dict(kept=len(observations), compared=len(native), dropped=dropped)))
     examples = [fields(obs) for obs in native]
     graphs = [
@@ -181,7 +206,7 @@ def main(rows_path, out_path, graph_path=None):
     workers = len(os.sched_getaffinity(0))
     for split in ("group", "sku", "cell"):
         estimates = rime.ResidualCalibrator.compare_schedules(
-            examples, graphs, [row["floor"] for row in native], split, workers,
+            examples, graphs, [row["floor"] for row in native], [row["workload"] for row in native], split, workers,
             gbdt_ranking_weight=1.0, **OPTIONS,
         )
         print(json.dumps({split: report(native, estimates)}, allow_nan=False))

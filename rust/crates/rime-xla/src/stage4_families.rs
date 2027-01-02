@@ -19,7 +19,7 @@ use rime_ptx::codegen::attention::{
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
     AttentionCostSurface, attention_analytic_seconds_with_grid, attention_plan_seconds_with_surface,
-    cheapest_attention_request_with_surface_admit, cheapest_decode_attention_plan, persistent_decode_batch_ctas,
+    AttentionPrices, persistent_decode_batch_ctas,
 };
 #[cfg(test)]
 use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
@@ -1767,6 +1767,7 @@ plan_codec!(Stage4FamilyPlan(out, cur, target_sm) {
 });
 
 fn build_family_plan(
+    prices: &AttentionPrices,
     req: &RegionPlanRequest,
     target_sm: TargetSm,
 ) -> Result<Result<(Stage4FamilyPlan, Option<f64>), String>, XlaError> {
@@ -2071,7 +2072,10 @@ fn build_family_plan(
                         split_cands
                     };
                     let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, surface| {
-                        attention_plan_seconds_with_surface(r, p, grid_z, surface, &facts)
+                        match prices.posterior(r, p, grid_z, surface) {
+                            Some(seconds) => Ok(Some(seconds)),
+                            None => attention_plan_seconds_with_surface(r, p, grid_z, surface, &facts),
+                        }
                     };
                     let bw_family = products_facts(facts, dtype).family;
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool, packed_cand: u32| {
@@ -2113,7 +2117,7 @@ fn build_family_plan(
                         };
                         if split_cands.len() == 1 {
                             let cost_surface = cost_surface_of(&pass_surface, 1);
-                            return cheapest_attention_request_with_surface_admit(
+                            return prices.prefill(
                                 pass_req,
                                 grid_z,
                                 cost_surface,
@@ -2130,7 +2134,7 @@ fn build_family_plan(
                                 ..pass_surface
                             };
                             let cost_surface = cost_surface_of(&cand_surface, s);
-                            match cheapest_attention_request_with_surface_admit(
+                            match prices.prefill(
                                 pass_req,
                                 grid_z,
                                 cost_surface,
@@ -2522,16 +2526,12 @@ fn build_family_plan(
                                     let win_cost_surface = AttentionCostSurface::from_surface(&surface, dtype, 1)
                                         .with_packed_heads(win_pk);
                                     let pair_cost_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
-                                    let mut best_secs = attention_analytic_seconds_with_grid(
-                                        &req_1cta,
-                                        &winner,
-                                        grid_z,
-                                        win_cost_surface,
-                                        &facts,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(f64::INFINITY);
+                                    let mut best_secs = match prices.posterior(&req_1cta, &winner, grid_z, win_cost_surface) {
+                                        Some(price) => price,
+                                        None => unwrap_attention_quote(attention_analytic_seconds_with_grid(
+                                            &req_1cta, &winner, grid_z, win_cost_surface, &facts,
+                                        ))?.unwrap_or(f64::INFINITY),
+                                    };
                                     let tile_head = checked_tile_cols(dtype, head_dim).unwrap_or(head_dim);
                                     let pair_swizzle = req_swizzle.unwrap_or_else(|| {
                                         derive_gemm_swizzle(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, tile_head)
@@ -3025,18 +3025,18 @@ fn decode_on_forward(
         persistent_decode: persistent_surface,
         ..AttentionCostSurface::from_surface(&surface, plan_req.dtype, 1)
     };
-    let plan = match cheapest_decode_attention_plan(plan_req, cost_surface, &facts) {
+    let prices = AttentionPrices::default();
+    let plan = match prices.decode(plan_req, cost_surface, &facts) {
         Ok(plan) if plan.uses_tensor_core => plan,
         Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
         Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
     };
-    let quoted_seconds = unwrap_attention_quote(attention_analytic_seconds_with_grid(
-        &plan_req,
-        &plan,
-        (1, 1),
-        cost_surface,
-        &facts,
-    ))?;
+    let quoted_seconds = match prices.posterior(&plan_req, &plan, (1, 1), cost_surface) {
+        Some(seconds) => Some(seconds),
+        None => unwrap_attention_quote(attention_analytic_seconds_with_grid(
+            &plan_req, &plan, (1, 1), cost_surface, &facts,
+        ))?,
+    };
     let p_ctas = persistent_decode_batch_ctas(&plan_req, &plan, persistent_surface, &facts);
     if p_ctas > 0 {
         surface.batch_on_x = false;
@@ -3388,6 +3388,7 @@ fn unwrap_attention_quote(res: Result<Option<f64>, AttentionPlanError>) -> Resul
 }
 
 fn quote_prefill_attention_pass_seconds(
+    prices: &AttentionPrices,
     spec: &AttentionCodegenSpec,
     launch_plan: &AttentionLaunchPlan,
     operands: &[TensorDesc],
@@ -3455,6 +3456,9 @@ fn quote_prefill_attention_pass_seconds(
     );
     let cost_surface = AttentionCostSurface::from_surface(&spec.surface, spec.dtype, spec.bwd_gqa_splits())
         .with_packed_heads(spec.packed_heads);
+    if let Some(seconds) = prices.posterior(&req, launch_plan, grid_z, cost_surface) {
+        return Ok(Some(seconds));
+    }
     let res = if spec.direction == AttentionDirection::Forward && spec.uses_cta_group_2 {
         attention_analytic_seconds_with_grid(&req, launch_plan, grid_z, cost_surface, &facts)
     } else {
@@ -3482,7 +3486,8 @@ fn plan_stage4_family_composite_inner(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let (plan, quoted_seconds) = match build_family_plan(req, target_sm)? {
+    let prices = AttentionPrices::default();
+    let (plan, quoted_seconds) = match build_family_plan(&prices, req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -3597,7 +3602,7 @@ fn plan_stage4_family_composite_inner(
             let pass_sec = match quoted_seconds.filter(|_| planned.len() == 1) {
                 Some(secs) => Some(secs),
                 None => quote_prefill_attention_pass_seconds(
-                    pass_spec,
+                    &prices, pass_spec,
                     &kernel.to_launch_plan(),
                     &req.operands,
                     facts,
@@ -3638,7 +3643,7 @@ fn plan_stage4_family_composite_inner(
             (Some(launch), Some(spec)) => {
                 let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
                     .map_err(|reason| emission_failure(plan.composite_name(), EmitError::Plan(reason)))?;
-                quote_prefill_attention_pass_seconds(&spec, launch, &req.operands, facts)?
+                quote_prefill_attention_pass_seconds(&prices, &spec, launch, &req.operands, facts)?
             }
             _ => None,
         },
@@ -6752,6 +6757,62 @@ mod tests {
             })
             .expect("narrow BF16 delta must compile cleanly");
             assert_eq!(compiled_delta.launches.len(), 1);
+        }
+    }
+
+    #[test]
+    fn bshd_passes_keep_their_oracle_prices_through_split_selection() {
+        use rime_facts::{online_cal::{NodeSiliconProfile, OracleTiming}, quote::PlanningContext};
+        use std::sync::{Arc, Mutex};
+        let (b, s, hq, hkv, d) = (1, 2048, 16, 4, 128);
+        let q = tensor(Dtype::Bf16, &[b, s, hq, d], false);
+        let k = tensor(Dtype::Bf16, &[b, s, hkv, d], false);
+        let stat = tensor(Dtype::F32, &[b, hq, s], false);
+        let dq = tensor(Dtype::F32, &[b, s, hq, d], false);
+        let dk = tensor(Dtype::F32, &[b, s, hkv, d], false);
+        let req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(), composite_version: 1, target: target(9, 0, true, 232_448, 6),
+            operands: vec![q.clone(), k.clone(), k, q, stat.clone(), stat.clone(), stat, dq.clone()],
+            results: vec![dq, dk.clone(), dk],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(hq as i64)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(1.0 / (d as f64).sqrt())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let calls = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let trial = |winner| {
+            let seen = calls.clone();
+            let scope = PlanningContext::new(NodeSiliconProfile::catalog("h100").unwrap(), Some((
+                std::num::NonZeroUsize::new(2).unwrap(),
+                Arc::new(move |choices| Ok(choices.iter().map(|choice| {
+                    assert_eq!(choice.dimensions, [1, 2048, 2048, 16, 4, 128, 128, 1, 16, 4]);
+                    let [_, _, _, _, _, packed, split, pass, _] = choice.tile[..] else { panic!("missing pass geometry") };
+                    assert_eq!(packed, 1);
+                    seen.lock().unwrap().insert((pass, split));
+                    Some(OracleTiming {
+                        cycles: if pass == 3 && split == winner { 1_980_000 } else { 198_000_000 },
+                        sim_clock_mhz: 1980.0, log_sigma: 0.001,
+                    })
+                }).collect())),
+            )));
+            let planned = scope.run(|| crate::plan::plan_region_standalone_with_output_dims(&req)).unwrap();
+            let price = planned.plan_seconds().unwrap().unwrap();
+            let PlanOutcome::Accepted(plan) = planned.outcome else { panic!("attention must be admitted") };
+            let Stage4FamilyPlan::Attention { surface, .. } = Stage4FamilyPlan::decode(&plan.backend_config).unwrap()
+                else { panic!("expected attention") };
+            assert!(!surface.separate_dq);
+            assert_eq!(surface.gqa_splits.max(1), winner);
+            assert!((0.0009..0.0011).contains(&price), "{price}");
+        };
+        trial(1);
+        trial(2);
+        let seen = calls.lock().unwrap();
+        for phase in [1, 2, 3] {
+            assert!(seen.contains(&(phase, 1)), "{seen:?}");
         }
     }
 

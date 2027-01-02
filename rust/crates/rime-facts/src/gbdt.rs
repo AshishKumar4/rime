@@ -454,7 +454,7 @@ pub(crate) fn launch_features_at<T: LaunchFeatureView>(
         // A device with no L2 spec imposes no separate L2 constraint
         // until the first measurement supplies it (as in work::memory_rates).
         let l2_time = |bytes, name| match rates.l2_per_s {
-            None if profile.is_some() => check_nonneg(bytes, name).map(|_| 0.0),
+            None => check_nonneg(bytes, name).map(|_| 0.0),
             rate => demand_time(bytes, rate, name),
         };
         let t_l2 = l2_time(w.l2_bytes, "l2_bytes")?;
@@ -513,15 +513,23 @@ pub(crate) fn launch_features_at<T: LaunchFeatureView>(
         let service = |l2: f64| (sm_service * sm_scale).max(t_dram).max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
         let compulsory = l2_time(w.compulsory_l2(), "compulsory L2 bytes")?;
+        // Measured unhidden latency on the producer/consumer path is
+        // already expressed in seconds. Model estimates of overlapped
+        // work stay in the analytic price, outside the compulsory bound.
+        let dependency = w.chains.iter().map(|chain| {
+            // Inline decode issues on the same warps as mma.sync. A separate
+            // producer can overlap its work with other stages.
+            chain.exposed + if chain.mma_products > 0.0 { chain.seconds } else { 0.0 }
+        }).fold(0.0, f64::max);
         floor += match profile {
-            None => service(compulsory),
+            None => service(compulsory).max(dependency + rates.kernel_gap_s),
             Some(p) => {
                 // Re-evaluate the bottleneck. Scaling a single catalog maximum
                 // by an average hides crossover from compute to memory.
                 let sm = (t_shared.max(t_mufu).max(t_issue) / p.clock_scale())
                     .max(t_tensor_total / p.tensor_scale());
-                (sm * sm_scale).max(t_dram / p.dram_scale()).max(compulsory / p.l2_scale())
-                    * tail + p.launch_gap_seconds()
+                let service = (sm * sm_scale).max(t_dram / p.dram_scale()).max(compulsory / p.l2_scale()) * tail;
+                service.max(dependency / p.clock_scale()) + p.launch_gap_seconds()
             }
         };
 

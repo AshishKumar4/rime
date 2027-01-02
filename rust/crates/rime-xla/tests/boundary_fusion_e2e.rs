@@ -1431,7 +1431,12 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         match plan_region(&request).unwrap() {
             PlanOutcome::Reference(_) => assert!(!actual.replacements.iter().any(|r|
                 r.composite_name == rep.composite_name && r.replaced_nodes == rep.replaced_nodes)),
-            PlanOutcome::Accepted(_) => assert_eq!(actual.replacements.len(), 1),
+            PlanOutcome::Accepted(_) => {
+                let [chosen] = &actual.replacements[..] else { panic!("expected the admitted product") };
+                assert_eq!(chosen.replaced_nodes, rep.replaced_nodes);
+                assert_eq!(replacement_request(target, chosen).unwrap(), request);
+                return Ok(actual);
+            }
             PlanOutcome::Declined(reason) => panic!("legal batched product declined: {reason}"),
         }
         Ok::<_, rime_xla::XlaError>(plan)

@@ -617,14 +617,17 @@ pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
 }
 
 #[cfg(not(miri))]
-static COMPILE_CACHE: LazyLock<Cache<[u8; 32], Arc<CompiledKernel>, ()>> =
+type CompileCache = Cache<(u64, [u8; 32]), Arc<CompiledKernel>, ()>;
+
+#[cfg(not(miri))]
+static COMPILE_CACHE: LazyLock<CompileCache> =
     LazyLock::new(|| Cache::with_capacity(1024));
 
 fn compile_kernel_cached(req: &CompileKernelRequest) -> Result<Arc<CompiledKernel>, XlaError> {
     #[cfg(not(miri))]
     {
         let digest = rime_canon::framing::blake3_domain(b"rime.xla.compile_req.v1", &req.encode()?);
-        COMPILE_CACHE.get_or_try_build(digest, || {
+        COMPILE_CACHE.get_or_try_build((rime_facts::quote::PlanningContext::cache_id(), digest), || {
             compile_kernel_with_abi_uncached(req).map(Arc::new)
         })
     }

@@ -2,7 +2,7 @@
 //! physics bound of the same launches (`#![forbid(unsafe_code)]`).
 //!
 //! The calibrated runtime combines a pairwise tree ensemble and a bounded
-//! listwise graph residual trained on 2,584 GPU observations in 25 device and
+//! listwise graph residual trained on 1,278 pooled GPU observations in 25 device and
 //! family cells. Each launch is one graph node. Held-out decisions and live
 //! selection use the same compulsory service floor.
 
@@ -70,10 +70,17 @@ impl PlanningContext {
     /// another thread. Like the tile, this is a launch constraint, not a
     /// prediction or a copy of a node profile.
     pub fn replay_cluster<R>(chosen: Option<std::num::NonZeroU32>, run: impl FnOnce() -> R) -> R {
-        if chosen.is_none() {
-            return run();
-        }
+        // Emission replays the serialized plan, even when an offline
+        // request has no explicit cluster. Never consult the caller's oracle.
         Self(None, chosen).run(run)
+    }
+
+    /// Only fresh admission may consult the active calibration.
+    pub fn admission(chosen: Option<std::num::NonZeroU32>) -> Self {
+        match chosen {
+            Some(cluster) => Self(None, Some(cluster)),
+            None => Self::current(),
+        }
     }
 
     pub fn cluster() -> Option<u32> {
@@ -111,7 +118,7 @@ impl PlanningContext {
 
     /// Time the first admitted alternatives and rank their posteriors on
     /// the same node clock. Clear the scope while an export re-enters Rime.
-    pub fn select(&self, candidates: &[Finalist]) -> Result<usize, BoundsError> {
+    pub fn select(&self, candidates: &[Finalist]) -> Result<(usize, f64), BoundsError> {
         let state = self.0.as_ref().ok_or_else(|| invalid("missing live planning scope"))?;
         let (_, time) = state.oracle.as_ref().ok_or_else(|| invalid("missing finalist oracle"))?;
         let timings = Self::default().run(|| time(candidates))?;
@@ -136,7 +143,7 @@ impl PlanningContext {
                 winner = index;
             }
         }
-        Ok(winner)
+        Ok((winner, fastest))
     }
 }
 
@@ -155,6 +162,12 @@ pub fn shipped() -> &'static ResidualCalibrator {
 
 /// The SKU the catalog prices `sm` as, which the calibration and the physics bound name.
 pub fn sku_of(sm: TargetSm) -> Option<&'static str> {
+    default_sku(sm.catalog_generation()?)
+}
+
+/// A live price may use a more specific part than the offline identity.
+/// Catalog lookup, legality, wire identities and fingerprints stay canonical.
+pub fn pricing_sku(sm: TargetSm) -> Option<&'static str> {
     let generation = sm.catalog_generation()?;
     if let Some(device) = PlanningContext::current().profile()
         && let Some(entry) = sku_entries().iter().find(|e| {
@@ -340,16 +353,14 @@ struct Forecast {
 
 fn forecast<T: LaunchFeatureView>(
     sku: &str, family: &str, launches: &[T], analytic: f64, profile: Option<&NodeSiliconProfile>,
-) -> Result<Option<Forecast>, BoundsError> {
+) -> Result<Forecast, BoundsError> {
     let rates = if let Some(profile) = profile {
         if !profile.sku().eq_ignore_ascii_case(sku) {
             return Err(invalid("device and silicon profile do not match"));
         }
         profile.rates
-    } else if let Some(facts) = pinned_facts_for(sku) {
-        SkuFeatureRates::cached_or_compute(facts)?
     } else {
-        return Ok(None);
+        SkuFeatureRates::for_sku(sku)?.1
     };
     let (floor, features) = launch_features_at(&rates, sku, launches, Some(analytic), None, profile)?;
     let fit = shipped();
@@ -365,7 +376,7 @@ fn forecast<T: LaunchFeatureView>(
     let prior = ResidualEstimate::from_lognormal(
         analytic, seconds.ln() - 0.5 * tree.log_sigma * tree.log_sigma, tree.log_sigma,
     )?;
-    Ok(Some(Forecast { prior, floor, features }))
+    Ok(Forecast { prior, floor, features })
 }
 
 fn score<T: LaunchFeatureView>(
@@ -373,9 +384,7 @@ fn score<T: LaunchFeatureView>(
 ) -> Result<f64, BoundsError> {
     let context = PlanningContext::current();
     let profile = explicit.or_else(|| context.profile().filter(|p| p.sku().eq_ignore_ascii_case(sku)));
-    let Some(estimate) = forecast(sku, family, launches, analytic, profile)? else {
-        return Ok(analytic);
-    };
+    let estimate = forecast(sku, family, launches, analytic, profile)?;
     let prior = match profile {
         Some(p) => p.adjust_estimate(&estimate.prior, Some(&estimate.features), launches.len() as u64)?,
         None => estimate.prior,
@@ -404,8 +413,7 @@ pub fn finalist(
     dimensions: Vec<u32>, tile: Vec<u32>,
 ) -> Result<Finalist, BoundsError> {
     let context = PlanningContext::current();
-    let estimate = forecast(sku, family, launches, analytic, context.profile())?
-        .ok_or_else(|| invalid("no throughput model for this finalist"))?;
+    let estimate = forecast(sku, family, launches, analytic, context.profile())?;
     Ok(Finalist {
         family, dimensions, tile, auxiliary: 0.0, launch_count: launches.len() as u64,
         prior: estimate.prior, features: estimate.features, floor: estimate.floor,
@@ -756,12 +764,39 @@ mod tests {
                 let price = if calibrated { (tree.mu_seconds * graph_time).sqrt() } else { graph_time };
                 let ranked = rank_key(sku, family, launches, analytic).unwrap();
                 assert!((ranked / price.max(floor) - 1.0).abs() < 1e-12);
-                let estimate = forecast(sku, family, launches, analytic, None).unwrap().unwrap();
+                let estimate = forecast(sku, family, launches, analytic, None).unwrap();
                 assert_eq!(estimate.prior.log_sigma, tree.log_sigma);
             }
         }
         assert_eq!(graph_model().to_bytes(), include_bytes!("../data/schedule_ranker.bin").as_slice());
         assert_eq!(shipped().to_bytes(), include_bytes!("../data/residual_calibrator.bin").as_slice());
+    }
+
+    #[test]
+    fn live_sku_does_not_change_the_canonical_part() {
+        let sm = TargetSm::Sm90a;
+        let part = sku_of(sm);
+        let profile = NodeSiliconProfile::catalog("gh200").unwrap();
+        PlanningContext::new(profile, None).run(|| {
+            assert_eq!(sku_of(sm), part);
+            assert_eq!(pricing_sku(sm), Some("gh200"));
+        });
+    }
+
+    #[test]
+    fn catalog_parts_use_the_graph_without_a_live_profile() {
+        let batch = [LaunchFeatureInput {
+            work: Work { device_bytes: 1e6, flops: 1e9, kernels: 1.0, ..Work::default() },
+            programs: 256, resident: 2, warps: 4.0, live_regs: 48.0,
+            shared_bytes_cta: 16384, wave_slots: None,
+        }];
+        for sku in ["l4", "a10"] {
+            let profile = NodeSiliconProfile::catalog(sku).unwrap();
+            let predict = || quote(sku, "gemm", &batch, 1e-3).unwrap();
+            let reference = PlanningContext::new(profile, None).run(predict);
+            assert!((reference / 1e-3 - 1.0).abs() > 1e-6);
+            assert!((predict() / reference - 1.0).abs() < 1e-12);
+        }
     }
 
     #[test]

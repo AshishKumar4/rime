@@ -257,7 +257,7 @@ impl ProductSurface {
         native: bool,
     ) -> Result<f64, XlaError> {
         use rime_facts::gbdt::LaunchFeatureInput;
-        use rime_facts::quote::{quote, sku_of};
+        use rime_facts::quote::{quote, pricing_sku};
         use rime_facts::work::{Work, launch_seconds};
         use rime_ptx::codegen::gemm::plan::gemm_row_stride_tma_aligned;
         let target = cost::priced_target(facts).map_err(|e| XlaError::Wire(format!("product rates: {e:?}")))?;
@@ -305,16 +305,21 @@ impl ProductSurface {
             ..Work::default()
         };
         let warps = f64::from(plan.threads_per_block) / 32.0;
+        let registers = rime_ptx::codegen::gemm::specialized::product_ring_registers(&plan, facts)
+            .unwrap_or_else(|| cost::staged_product_registers(&plan, false));
+        let live_regs = f64::from(registers) / f64::from(plan.threads_per_block);
         let slots = (facts.smem_per_sm / (plan.smem_bytes + facts.reserved_smem_per_cta))
+            .min(facts.block_registers / registers)
+            .min(facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(facts.resident_blocks))
             .min(facts.resident_threads / plan.threads_per_block)
             .min(facts.resident_blocks)
             .max(1);
         let analytic = launch_seconds(&work, programs as i64, &target, i64::from(slots), warps, None);
-        let sku = sku_of(facts.target_sm).ok_or_else(|| XlaError::Wire("missing product target".into()))?;
+        let sku = pricing_sku(facts.target_sm).ok_or_else(|| XlaError::Wire("missing product target".into()))?;
         let context = PlanningContext::current();
         let profile = context.profile().filter(|p| p.sku() == sku);
         let launch = LaunchFeatureInput {
-            work, programs: programs as u64, resident: slots.into(), warps, live_regs: 0.0,
+            work, programs: programs as u64, resident: slots.into(), warps, live_regs,
             shared_bytes_cta: plan.smem_bytes.into(), wave_slots: None,
         };
         let mut price = if native {
@@ -346,7 +351,7 @@ impl ProductSurface {
         let target = cost::priced_target(facts).map_err(|e| XlaError::Wire(format!("copy rates: {e:?}")))?;
         let rate = target.rates(true).device.ok_or_else(|| XlaError::Wire("missing copy rate".into()))?;
         let profile = rime_facts::quote::PlanningContext::current();
-        let scale = profile.profile().filter(|p| rime_facts::quote::sku_of(facts.target_sm) == Some(p.sku()))
+        let scale = profile.profile().filter(|p| rime_facts::quote::pricing_sku(facts.target_sm) == Some(p.sku()))
             .map_or(1.0, |p| p.dram_scale());
         Ok(cost::extra_kernel_launch_seconds(*facts) + rate.per(bytes) / scale)
     }
@@ -398,12 +403,13 @@ impl ProductSurface {
             }
             if separate_epilogue {
                 let n_out = if self.epilogue.is_gated_packed() { self.n / 2 } else { self.n };
-                let out_bytes = hooks.epilogue.as_ref().map_or(f64::from(self.output.element_bytes()), |program| {
-                    program.outputs().iter().map(|out| f64::from(out.dtype.bytes())).sum()
-                });
+                let row_bytes = hooks.epilogue.as_ref().map_or(
+                    f64::from(n_out) * f64::from(self.output.element_bytes()),
+                    |program| program.outputs().iter().map(|out| cost::hook_output_row_bytes(out, n_out)).sum(),
+                );
                 let rows = elements(self.m, self.batch);
                 extra += transform(self.m, n_out, self.batch, hooks.epilogue.as_ref(),
-                    4.0 * rows * f64::from(self.n), rows * f64::from(n_out) * out_bytes)?;
+                    4.0 * rows * f64::from(self.n), rows * row_bytes)?;
             }
             let output_dtype = if separate_epilogue { GemmOutputDType::F32 } else { self.output };
             let surface = Self { k: depth, output: output_dtype, ..self };
@@ -1117,7 +1123,7 @@ impl Stage4GemmPlan {
     }
 
     pub(crate) fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
-        PlanningContext::replay_cluster(self.selected_cluster, || {
+        PlanningContext::admission(self.selected_cluster).run(|| {
             let (spec, facts) = self.single_launch()?;
             let res = match spec {
                 Stage4GemmKernelSpec::Dense(s, hooks) => {
@@ -1143,7 +1149,7 @@ impl Stage4GemmPlan {
     /// A dense or hooked TGMM split pair (`plan_stage4_gemm_pair` / `plan_grouped_tgmm_pair`): none for another kind,
     /// or a product planned whole.
     pub(crate) fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
-        PlanningContext::replay_cluster(self.selected_cluster, || {
+        PlanningContext::admission(self.selected_cluster).run(|| {
             match self.to_spec_and_facts()? {
                 (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
                     plan_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
@@ -1191,7 +1197,7 @@ impl Stage4GemmPlan {
         })
     }
 
-    fn encode_admitted(&self, kernel: &PlannedGemmKernel) -> Result<Vec<u8>, XlaError> {
+    fn encode_admitted(&self, kernel: &PlannedGemmKernel, mode: cost::PairMode) -> Result<Vec<u8>, XlaError> {
         if PlanningContext::cache_id() == 0
             || !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
         {
@@ -1199,6 +1205,11 @@ impl Stage4GemmPlan {
         }
         let launch = kernel.launch_plan.ok_or_else(|| XlaError::Wire("missing admitted GEMM tile".into()))?;
         let mut selected = self.clone();
+        // Pinning a split count bypasses automatic competition at replay.
+        // Ordered partial planes use the existing deterministic dense ABI.
+        if self.req.kind == GemmKernelKind::Dense && mode == cost::PairMode::Ordered {
+            selected.deterministic = true;
+        }
         selected.req.requested_tile_m = launch.tile_m;
         selected.req.requested_tile_n = launch.tile_n;
         selected.req.requested_tile_k = launch.tile_k;
@@ -2782,7 +2793,7 @@ fn plan_gemm_launches(
             output_aliases,
             scratch,
             &plans,
-            plan.encode_admitted(&pair.sums)?,
+            plan.encode_admitted(&pair.sums, pair.pair_mode())?,
             b"rime.xla.plan.stage4_gemm.v1",
             plan.composite_name(),
             results_optional,
@@ -2805,7 +2816,7 @@ fn plan_gemm_launches(
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
-    let backend_config = plan.encode_admitted(&planned)?;
+    let backend_config = plan.encode_admitted(&planned, cost::PairMode::Whole)?;
     let finalized = finalize_stage4_plan_abi(
         req,
         target_sm,
@@ -3624,6 +3635,61 @@ mod tests {
         assert!(matches!(plan_region(&req).unwrap(), PlanOutcome::Reference(_)));
         req.attrs.push(("explicit".into(), AttrValue::Bool(true)));
         assert_eq!(plan_region(&req).unwrap(), standalone.outcome);
+    }
+
+    #[test]
+    fn active_pricing_preserves_ordered_partial_planes() {
+        use rime_facts::online_cal::NodeSiliconProfile;
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        let profile = PlanningContext::new(NodeSiliconProfile::catalog("b300").unwrap(), None);
+        let operands = [vec![64, 32768], vec![2048, 32768], vec![64, 2048]];
+        let req = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: operands.iter().map(|dims| tensor(Dtype::Bf16, dims, false)).collect(),
+            results: vec![tensor(Dtype::Bf16, &operands[2], false)],
+            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: true,
+        };
+        let planned = profile.run(|| crate::plan::plan_region_standalone_with_output_dims(&req)).unwrap();
+        let PlanOutcome::Accepted(plan) = planned.outcome else { panic!("expected a native split product") };
+        let splits = planned.splits.unwrap();
+        assert!(splits > 1);
+        assert_eq!(plan.scratch_buffers[0].size_bytes, u64::from(splits) * 64 * 2048 * 4);
+        let compiled = crate::compile::compile_kernel(&CompileKernelRequest {
+            target: b300,
+            backend_config: plan.backend_config,
+            operands: operands.iter().map(|dims| tensor(Dtype::Bf16, dims, true)).collect(),
+            results: vec![tensor(Dtype::Bf16, &operands[2], true)],
+            output_aliases: plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        }).unwrap();
+        assert_eq!(compiled.scratch_buffers, plan.scratch_buffers);
+        assert_eq!(compiled.launches.len(), 2);
+        assert!(compiled.launches.iter().all(|l| l.zeroed_scratch_regions.is_empty()));
+    }
+
+    #[test]
+    fn compiling_an_offline_product_never_asks_the_callers_oracle() {
+        use rime_facts::online_cal::NodeSiliconProfile;
+        let mut req = dense_residual_request(target(9, 0, true, 232_448, 132, 6), 3840, 4096, 4096);
+        req.attrs.push(("requested_splits".into(), AttrValue::I64(1)));
+        let PlanOutcome::Accepted(plan) = crate::plan::plan_region_standalone(&req).unwrap() else {
+            panic!("expected a product");
+        };
+        let finalize = |ts: Vec<TensorDesc>| ts.into_iter().map(|t| tensor(t.dtype, &t.dims, true)).collect();
+        let request = CompileKernelRequest {
+            target: req.target, backend_config: plan.backend_config, operands: finalize(req.operands),
+            results: finalize(req.results), output_aliases: plan.output_aliases, ptxas_path: None, scratch_dir: None,
+        };
+        let scoped = PlanningContext::new(NodeSiliconProfile::catalog("h100").unwrap(), Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(|_| panic!("an offline plan must emit its original product")),
+        )));
+        let compiled = scoped.run(|| crate::compile::compile_kernel(&request)).unwrap();
+        assert_eq!(compiled, crate::compile::compile_kernel(&request).unwrap());
     }
 
     #[test]

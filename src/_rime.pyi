@@ -805,6 +805,7 @@ class ResidualCalibrator:
         observations: Iterable[_ResidualObservation],
         graphs: Iterable[ScheduleGraphDict],
         floors: Sequence[float],
+        workloads: Sequence[tuple[str, str, str]],
         holdout: Literal["group", "sku", "cell"],
         workers: int,
         **options: float,

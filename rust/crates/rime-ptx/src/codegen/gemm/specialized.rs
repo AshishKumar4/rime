@@ -144,6 +144,27 @@ fn lower_specialized_tiled(
     Ok((planned, lowered))
 }
 
+fn ring_consumers(use_tmem: bool, tile_m: u32, copies: u32) -> (u32, u32) {
+    let groups = if use_tmem { 1 } else { tile_m.div_ceil(64) };
+    (groups * 128, hopper_setmaxnreg_budgets((1 + groups) * copies, copies).1)
+}
+
+/// Register allocation per block of a lowered product. The final SMEM
+/// footprint includes every stage, descriptor and output reservation.
+pub fn product_ring_registers(plan: &GemmLaunchPlan, facts: &NvidiaTargetFacts) -> Option<u32> {
+    if !plan.uses_tma || !matches!(plan.exec_family(),
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+    {
+        return None;
+    }
+    let tmem = plan.exec_family() == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let two = tmem && plan.tmem_columns <= facts.max_tmem_columns / 2
+        && plan.smem_bytes + facts.reserved_smem_per_cta <= facts.smem_per_sm / 2;
+    let (threads, regs) = ring_consumers(tmem, plan.tile_m, 1 + u32::from(two));
+    let producer = rime_schedule::gemm_programs::product_producer_registers(threads, regs);
+    Some(128 * producer + threads * regs)
+}
+
 /// Reserve one producer warpgroup and price all consumer groups in the
 /// same register pool. Reducing the ring for occupancy only pays when
 /// the launch actually has another tile to overlap on an SM.
@@ -157,7 +178,6 @@ fn product_ring(
     swizzles: [SwizzleMode; 2],
 ) -> ProductPipeline {
     let use_tmem = plan.exec_family() == NvidiaIsaFamily::BlackwellTcgen05Tmem;
-    let groups = if use_tmem { 1 } else { plan.tile_m.div_ceil(64) };
     let half = u64::from(facts.smem_per_sm / 2).saturating_sub(u64::from(facts.reserved_smem_per_cta));
     let output = if use_tma_store { 128 * 128 } else { 0 };
     let room = half.saturating_sub(output + 256);
@@ -172,9 +192,9 @@ fn product_ring(
             copies = 2;
         }
     }
+    let (consumer_threads, consumer_regs) = ring_consumers(use_tmem, plan.tile_m, copies);
     ProductPipeline::Ring {
-        stages: depth, use_tmem, consumer_threads: groups * 128,
-        consumer_regs: hopper_setmaxnreg_budgets((1 + groups) * copies, copies).1,
+        stages: depth, use_tmem, consumer_threads, consumer_regs,
         use_tma_store, swizzles,
     }
 }

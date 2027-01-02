@@ -213,10 +213,61 @@ pub fn cross_validate(
 
 /// One fully joined timing. The measured label is never used to construct a feature.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ScheduleObservation {
     pub timing: ResidualObservation,
     pub graph: ScheduleGraph,
     pub floor: f64,
+}
+
+impl ScheduleObservation {
+    /// Identify what was measured independently of the receipt or the
+    /// implementation. The shape includes the contract (dtype, mask, etc.).
+    /// A training case can supply several distinct phases of one operation.
+    pub fn new(
+        mut timing: ResidualObservation,
+        graph: ScheduleGraph,
+        floor: f64,
+        (operation, phase, shape): (String, String, String),
+    ) -> Result<Self, BoundsError> {
+        if operation.is_empty() || phase.is_empty() || shape.is_empty() {
+            return Err(invalid("a schedule needs an operation, phase and shape"));
+        }
+        // Device belongs to the ranking group, but the holdout must cover
+        // this same operation on every device. Frame the fields separately.
+        timing.group_id = Some([&timing.family, &operation, &phase, &shape].map(|s| {
+            format!("{}:{s}", s.len())
+        }).concat());
+        Ok(Self { timing, graph, floor })
+    }
+}
+
+/// Distinct labels for an identical executable must never place the same
+/// example in both train and test. Unite their workload folds transitively
+/// without making different operations compete for rank.
+fn workload_folds(observations: &[ResidualObservation]) -> Result<(Vec<usize>, usize), BoundsError> {
+    let (mut groups, count) = folds_of(observations, None)?;
+    let mut parents: Vec<_> = (0..count).collect();
+    let root = |mut i: usize, parents: &[usize]| {
+        while parents[i] != i {
+            i = parents[i];
+        }
+        i
+    };
+    let mut signatures = BTreeMap::new();
+    for (obs, &group) in observations.iter().zip(&groups) {
+        let Some(features) = obs.features.as_ref() else { continue };
+        let key = (&obs.sku, &obs.family, features.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        let other = *signatures.entry(key).or_insert(group);
+        let (a, b) = (root(group, &parents), root(other, &parents));
+        parents[a.max(b)] = a.min(b);
+    }
+    let mut assigned = BTreeMap::new();
+    for group in &mut groups {
+        let next = assigned.len();
+        *group = *assigned.entry(root(*group, &parents)).or_insert(next);
+    }
+    Ok((groups, assigned.len()))
 }
 
 /// Fits the same comparison for each held-out group, device and device/family cell.
@@ -297,7 +348,7 @@ pub fn compare_schedules(
 ) -> Result<Vec<[f64; 6]>, BoundsError> {
     let observations: Vec<_> = rows.iter().map(|r| r.timing.clone()).collect();
     let (fold_of, folds) = match holdout {
-        HoldOut::Group => folds_of(&observations, None)?,
+        HoldOut::Group => workload_folds(&observations)?,
         HoldOut::Sku | HoldOut::Cell => {
             let mut ids = BTreeMap::new();
             let assigned = observations.iter().map(|obs| {
@@ -376,16 +427,18 @@ mod tests {
                 for x in [1.0, 2.0] {
                     let mut features = vec![0.0; crate::gbdt::RESIDUAL_FEATURE_COUNT];
                     features[0] = x;
+                    features[1] = f64::from(group == "two");
                     features[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
-                    data.push(ScheduleObservation {
-                        timing: ResidualObservation {
+                    data.push(ScheduleObservation::new(
+                        ResidualObservation {
                             sku: sku.into(), family: "gemm".into(), group_id: Some(group.into()),
                             physics_seconds: 1.0, observed_seconds: x,
                             features: Some(features.clone()), base_is_rime: true,
                         },
-                        floor: 1.25,
-                        graph: ScheduleGraph { node_features: vec![vec![x]], global_features: features, edges: vec![] },
-                    });
+                        ScheduleGraph { node_features: vec![vec![x]], global_features: features, edges: vec![] },
+                        1.25,
+                        ("product".into(), "forward".into(), group.into()),
+                    ).unwrap());
                 }
             }
         }
@@ -404,6 +457,30 @@ mod tests {
             assert!(first.iter().flatten().all(|&price| price >= 1.25));
             assert_ne!(first[7], second[7]);
         }
+    }
+
+    #[test]
+    fn receipt_paths_do_not_define_competition_or_leak_an_identical_schedule() {
+        let row = |receipt: &str, phase: &str, shape: &str, feature: f64| {
+            let mut timing = observation("b300", Some(receipt), 1.0);
+            let mut features = vec![0.0; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+            features[0] = feature;
+            timing.features = Some(features);
+            ScheduleObservation::new(
+                timing, ScheduleGraph { node_features: vec![], edges: vec![], global_features: vec![feature] },
+                1.0, ("attention".into(), phase.into(), shape.into()),
+            ).unwrap().timing
+        };
+        let data = [
+            row("runs/a", "forward", "d64", 1.0),
+            row("runs/b", "forward", "d64", 2.0),
+            row("runs/b", "dQ", "d64", 3.0),
+            row("runs/b", "dKV", "d64", 4.0),
+            row("different description", "forward", "equivalent", 2.0),
+        ];
+        assert_eq!(data[0].group_id, data[1].group_id);
+        assert_ne!(data[2].group_id, data[3].group_id);
+        assert_eq!(workload_folds(&data).unwrap(), (vec![0, 0, 1, 2, 0], 3));
     }
 
     #[test]

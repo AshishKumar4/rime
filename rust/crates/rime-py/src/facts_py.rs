@@ -1953,11 +1953,12 @@ impl PyResidualCalibrator {
     /// devices or device/family cells. Graphs contain the same observations
     /// as the tabular features, with their launch dependency edges.
     #[staticmethod]
-    #[pyo3(signature = (observations, graphs, floors, holdout, workers, **options))]
+    #[pyo3(signature = (observations, graphs, floors, workloads, holdout, workers, **options))]
     fn compare_schedules(
         observations: &Bound<'_, PyAny>,
         graphs: &Bound<'_, PyAny>,
         floors: Vec<f64>,
+        workloads: Vec<(String, String, String)>,
         holdout: &str,
         workers: usize,
         options: Option<&Bound<'_, PyDict>>,
@@ -1973,11 +1974,12 @@ impl PyResidualCalibrator {
         let timings = parse_residual_observations(observations)?;
         let graphs = graphs.try_iter()?.map(|item| crate::online_cal_py::parse_graph(&item?))
             .collect::<PyResult<Vec<_>>>()?;
-        if timings.len() != graphs.len() || timings.len() != floors.len() {
+        if timings.len() != graphs.len() || timings.len() != floors.len() || timings.len() != workloads.len() {
             return Err(val_err("every observation requires its launch graph and physics floor"));
         }
-        let data: Vec<_> = timings.into_iter().zip(graphs).zip(floors)
-            .map(|((timing, graph), floor)| ScheduleObservation { timing, graph, floor }).collect();
+        let data: Vec<_> = timings.into_iter().zip(graphs).zip(floors).zip(workloads)
+            .map(|(((timing, graph), floor), workload)| ScheduleObservation::new(timing, graph, floor, workload))
+            .collect::<Result<_, _>>().map_err(val_err)?;
         let cfg = fit_config(options)?;
         observations.py().allow_threads(move || {
             held_out::compare_schedules(&data, split, &cfg, &held_out::graph_config(), count)
