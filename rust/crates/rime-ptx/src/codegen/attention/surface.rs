@@ -1096,7 +1096,7 @@ pub(crate) use crate::codegen::cute::schedule::order::{
     causal_grid_remap_registers, emit_divide, emit_div_rem_const,
 };
 
-pub(crate) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_forward_heads(body: &mut Vec<Line>, spec: &AttentionCodegenSpec) {
     let (q_axis, b_axis) = if spec.swaps_decode_grid() {
         ("%ctaid.y", "%ctaid.x")
     } else {
@@ -1106,7 +1106,7 @@ pub(crate) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
 }
 
 pub(crate) fn emit_forward_heads_on(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     q_axis: &str,
     b_axis: &str,
@@ -1118,7 +1118,7 @@ pub(crate) fn emit_forward_heads_on(
     // 64 rows of queries past the loader's (`value_warpgroups`), the first part's warpgroups first.
     let parts = spec.part_ctas();
     let packed = spec.packed_heads > 1;
-    let part_of = |body: &mut Vec<String>| {
+    let part_of = |body: &mut Vec<Line>| {
         body.emit(Line::scalar(Alu::MulLoU32, "%r_vpart_col", [vreg_op("%r_vpart"), imm((spec.value_part()) as u64)]));
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_vpart0", [vreg_op("%r_vpart"), imm(0)]));
         if spec.value_parts_overlap() {
@@ -1133,7 +1133,7 @@ pub(crate) fn emit_forward_heads_on(
         part_of(body);
     }
     // The part, and the split, of what the third axis holds past the heads, `%r_zrest`.
-    let split_and_part = |body: &mut Vec<String>| {
+    let split_and_part = |body: &mut Vec<Line>| {
         body.emit(Line::scalar(Alu::RemU32, "%r_vpart", [vreg_op("%r_zrest"), imm(parts as u64)]));
         part_of(body);
         if splits > 1 {
@@ -1340,7 +1340,7 @@ pub(crate) fn emit_query_heads_on<B: crate::codegen::inst::EmitPtx>(
 
 /// Zeroes the sums of a separable bias's gradient over a thread's two rows (`%f_grow0`, `%f_grow1`), which a walk of the
 /// keys adds every tile's part into (`bwd::emit_query_grads_out`).
-pub(crate) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_bias_rows_zero(body: &mut Vec<Line>, spec: &AttentionCodegenSpec) {
     if bias_sums_rows(spec) {
         body.emit(Line::scalar(Alu::MovF32, "%f_grow0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         body.emit(Line::scalar(Alu::MovF32, "%f_grow1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
@@ -1481,7 +1481,7 @@ pub(crate) fn emit_consumer_surface_setup<B: crate::codegen::inst::EmitPtx>(body
 /// Emits batch-invariant cache setup ONCE before a persistent decode CTA's batch loop: loads
 /// `%rd_kv_lens_base`, `%r_kv_reach` (full cache capacity), and (when paged/sourced) `%rd_pages_base`,
 /// `%r_table_cols`, `%r_table_last`, `%r_pool_pages`, or `%rd_sources_base` / `%r_pool_rows`.
-pub(crate) fn emit_persistent_cache_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_persistent_cache_setup(body: &mut Vec<Line>, spec: &AttentionCodegenSpec) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_kv_lens_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_kv_lens".into()), offset: 0 } }));
     body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_kv_lens_base", [vreg_op("%rd_kv_lens_base")]));
     if let Some(cache) = spec.surface.cache {
@@ -1505,7 +1505,7 @@ pub(crate) fn emit_persistent_cache_setup(body: &mut Vec<String>, spec: &Attenti
 }
 
 /// Emits predicated global loads of `kv_lens[batch]` (and optional `sources[batch]`) under `%p_pf_batch`.
-fn emit_persistent_batch_load_prefetched(body: &mut Vec<String>, batch_reg: &str, sources: bool) {
+fn emit_persistent_batch_load_prefetched(body: &mut Vec<Line>, batch_reg: &str, sources: bool) {
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op(batch_reg), imm(4)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_kv_lens_base"), vreg_op("%rd_sf")]));
     body.emit(Line::guarded("%p_pf_batch", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_pf_len".into()], addr: ins::Addr::from("%rd_sf_ptr") }));
@@ -1518,7 +1518,7 @@ fn emit_persistent_batch_load_prefetched(body: &mut Vec<String>, batch_reg: &str
 /// Prefetches the initial batch item's `kv_lens` (and optional `sources` for key-table loaders) into
 /// `(%r_pf_len, %r_pf_src)` before entering a persistent decode role's batch loop.
 pub(crate) fn emit_persistent_batch_prefetch_init(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     needs_key_tables: bool,
 ) {
@@ -1535,7 +1535,7 @@ pub(crate) fn emit_persistent_batch_prefetch_init(
 /// into `%r_seq_kv`, `%r_q_shift` (plus `%rd_pages` / `%r_kv_batch` when `needs_key_tables`), and immediately
 /// prefetches `%r_batch + %r_batch_stride` so next-item global loads hide behind the current item's tile loop.
 pub(crate) fn emit_persistent_batch_consume_and_prefetch(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     needs_key_tables: bool,
 ) {
@@ -1607,7 +1607,7 @@ pub(crate) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
 }
 
 /// Splits key index `kv` into logical page index `page_dst` and within-page offset `%r_kv_in`.
-fn emit_page_divmod(body: &mut Vec<String>, size: u32, kv: &str, page_dst: &str) {
+fn emit_page_divmod(body: &mut Vec<Line>, size: u32, kv: &str, page_dst: &str) {
     if size.is_power_of_two() {
         body.emit(Line::scalar(Alu::ShrU32, page_dst, [vreg_op(kv), imm(size.trailing_zeros() as u64)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_kv_in", [vreg_op(kv), imm((size - 1) as u64)]));
@@ -1619,7 +1619,7 @@ fn emit_page_divmod(body: &mut Vec<String>, size: u32, kv: &str, page_dst: &str)
 
 /// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows_placed` and `emit_key_row_address`:
 /// the page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
-pub(crate) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+pub(crate) fn emit_key_place(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kv: &str) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
@@ -1632,14 +1632,14 @@ pub(crate) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 }
 
 /// Initializes the same-page cache (`%r_kv_pidx_cur` sentinel and `%r_kv_page`) before a paged tile loop.
-pub(crate) fn emit_key_place_cached_init(body: &mut Vec<String>) {
+pub(crate) fn emit_key_place_cached_init(body: &mut Vec<Line>) {
     body.emit(Line::scalar(Alu::MovU32, "%r_kv_pidx_cur", [ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
     body.emit(Line::scalar(Alu::MovU32, "%r_kv_page", [imm(0)]));
 }
 
 /// Places key `kv` in a multi-tile-per-page pool (`pages.size > block_kv`), carrying `%r_kv_page` across
 /// consecutive tiles inside the same clamped page so only page crossings hit global memory.
-pub(crate) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+pub(crate) fn emit_key_place_cached(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kv: &str) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
@@ -1661,7 +1661,7 @@ pub(crate) enum PageOffset<'a> {
 
 /// Loads clamped page-table entry `min(%r_kv_pidx + page_off, %r_table_last)` into `dst` (after
 /// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`).
-pub(crate) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: PageOffset<'_>, dst: &str) {
+pub(crate) fn emit_key_place_page_offset(body: &mut Vec<Line>, page_off: PageOffset<'_>, dst: &str) {
     match page_off {
         PageOffset::Imm(0) => body.emit(Line::scalar(Alu::MinU32, dst, [vreg_op("%r_kv_pidx"), vreg_op("%r_table_last")])),
         PageOffset::Imm(off) => body.emit_all([
@@ -1681,7 +1681,7 @@ pub(crate) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: PageO
 /// Batch-prefetches `prefetched` (`>= 1`) consecutive clamped page-table entries starting at key `kv` into
 /// `%r_kv_pg0..prefetched`, computing `%r_kv_pidx` and `%r_kv_in` once (`(kv + p * page_size) % page_size == kv % page_size`).
 pub(crate) fn emit_key_place_pages_batch(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     kv: &str,
     prefetched: u32,
@@ -1697,7 +1697,7 @@ pub(crate) fn emit_key_place_pages_batch(
 
 /// Emits `dst = base + (row of key `kv`) * row_bytes` for the keys or values a forward reads, which a cache lays out
 /// as `emit_key_place` finds (run first for `kv`): its page and offset in a pool of `%r_pool_pages`, or its row.
-pub(crate) fn emit_key_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, base: &str, kv: &str, row_bytes: u32) {
+pub(crate) fn emit_key_row_address(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, dst: &str, base: &str, kv: &str, row_bytes: u32) {
     let kv_heads = spec.kv_heads();
     match spec.surface.cache {
         Some(KeyCache { pages: Some(pages), .. }) => {
@@ -1742,14 +1742,14 @@ pub(crate) fn emit_key_row_address(body: &mut Vec<String>, spec: &AttentionCodeg
 /// Emits the dropout's word of row slot `slot` (`row`, of batch row `%r_batch`) into `%r_drop_w{slot}`: the seed's part
 /// hashed with the places of its batch row, head and query, in turn. A row past the queries reads the first query's
 /// place, and weighs nothing.
-fn emit_drop_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, row: &QueryRow) {
+fn emit_drop_row(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, row: &QueryRow) {
     let q_tok = row.tok.as_str();
     let Some(dropout) = spec.surface.dropout else {
         return;
     };
     let word = format!("%r_drop_w{slot}");
     body.emit(Line::scalar(Alu::MovU32, &word, [vreg_op("%r_drop_seed")]));
-    let hash = |body: &mut Vec<String>, place: &str| {
+    let hash = |body: &mut Vec<Line>, place: &str| {
         body.emit(Line::scalar(Alu::XorB32, &word, [vreg_op(&word), vreg_op(place)]));
         super::super::emit_fmix32(body, &word, "%r_drop_h");
     };
@@ -1773,7 +1773,7 @@ fn emit_drop_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str
 
 /// Emits the dropout's weight of row slot `slot` and key `kv_tok` into `%f_drop`: `scale` for a key it keeps, 0 for one
 /// it drops. A key past the keys reads the first key's place; its probability is 0 either way.
-pub(crate) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
+pub(crate) fn emit_drop(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
     let Some(dropout) = spec.surface.dropout else {
         return;
     };
@@ -1980,7 +1980,7 @@ pub(crate) fn emit_span_bits<B: crate::codegen::inst::EmitPtx>(body: &mut B, spe
 
 /// `dst = rb * Hb + hb`, the bias operand's row of batch row `%r_batch` and query head `head`: each its own where the
 /// operand has its own batch rows (`rows`) or heads (`heads`), and the shared one otherwise.
-fn emit_bias_head(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, (rows, heads): (bool, bool), head: &str) {
+fn emit_bias_head(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, dst: &str, (rows, heads): (bool, bool), head: &str) {
     match (rows, heads) {
         (false, false) => body.emit(Line::scalar(Alu::MovU32, dst, [imm(0)])),
         (false, true) => body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op(head)])),
@@ -2005,7 +2005,7 @@ pub(crate) fn key_extent(spec: &AttentionCodegenSpec) -> &'static str {
 /// ([`emit_drop_row`]) and what its bias reads: the pointer to the terms of its keys (`key_terms`, a key's or a separable
 /// bias's columns), its own row of a dense bias or a band (`%rd_bias_row{slot}`, with `%p_bias_q{slot}` whether the
 /// query exists), its term of a separable bias (`%f_bias_row{slot}`) and its band's origin (`%r_bias_o{slot}`).
-pub(crate) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+pub(crate) fn emit_row_terms(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str) {
     let row = query_row(spec, slot);
     let (q_tok, head) = (row.tok.as_str(), row.head.as_str());
     emit_drop_row(body, spec, slot, &row);
@@ -2015,7 +2015,7 @@ pub(crate) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     };
     // `dst = base + (index * extent + at) * elems * elem_bytes`, all in 64 bits.
     let address_bytes =
-        |body: &mut Vec<String>, dst: &str, base: &str, (index, extent): (&str, ins::Operand), at: Option<&str>, elems: u32, elem_bytes: u32| {
+        |body: &mut Vec<Line>, dst: &str, base: &str, (index, extent): (&str, ins::Operand), at: Option<&str>, elems: u32, elem_bytes: u32| {
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op(index), extent]));
             if let Some(at) = at {
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf_ptr", [vreg_op(&at)]));
@@ -2025,11 +2025,11 @@ pub(crate) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(base), vreg_op("%rd_sf")]));
         };
     let address =
-        |body: &mut Vec<String>, dst: &str, base: &str, (index, extent): (&str, &str), at: Option<&str>, elems: u32| {
+        |body: &mut Vec<Line>, dst: &str, base: &str, (index, extent): (&str, &str), at: Option<&str>, elems: u32| {
             address_bytes(body, dst, base, (index, vreg_op(extent)), at, elems, 4);
         };
     // `dst = base + ((index * Sq + %r_bias_q) * keys) * 4`: a dense bias's row of row `index` of the operand.
-    let dense_row = |body: &mut Vec<String>, dst: &str, base: &str, keys: &str| {
+    let dense_row = |body: &mut Vec<Line>, dst: &str, base: &str, keys: &str| {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_bias_c"), vreg_op("%r_seq_q")]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf_ptr", [vreg_op("%r_bias_q")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_sf", [vreg_op("%rd_sf"), vreg_op("%rd_sf_ptr")]));
@@ -2120,7 +2120,7 @@ pub(crate) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
         return;
     }
     // The gradient lies as the bias does: each of its pointers at the bias's offset.
-    let moved = |body: &mut Vec<String>, dst: &str, (at, from): (&str, &str), to: &str| {
+    let moved = |body: &mut Vec<Line>, dst: &str, (at, from): (&str, &str), to: &str| {
         body.emit(Line::scalar(Alu::SubU64, "%rd_sf", [vreg_op(&at), vreg_op(&from)]));
         body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(to), vreg_op("%rd_sf")]));
     };
@@ -2150,7 +2150,7 @@ fn key_scales(spec: &AttentionCodegenSpec, slot: &str) -> String {
 /// Emits a quantized call's scales of row slot `slot` (`row`, of head `b * H + h` in both layouts): its query's into
 /// `%f_qs{slot}`, 0 past the queries, and the pointer to its head's keys' (`key_scales`): once, or each slot's where a tile
 /// packs heads.
-fn emit_scale_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, row: &QueryRow) {
+fn emit_scale_row(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, row: &QueryRow) {
     let q_tok = row.tok.as_str();
     if spec.surface.query_scales {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op(&row.bh), vreg_op("%r_seq_q")]));
@@ -2176,7 +2176,7 @@ fn emit_scale_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &st
 
 /// Emits key `kv_tok`'s scale into `%f_ks`, 0 past the keys, where a quantized call scales its keys, from row slot
 /// `slot`'s pointer to its head's (`key_scales`).
-fn emit_key_scale_of(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str, slot: &str) {
+fn emit_key_scale_of(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kv_tok: &str, slot: &str) {
     body.emit(Line::scalar(Alu::MovF32, "%f_ks", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_sc", [vreg_op(kv_tok), vreg_op("%r_seq_kv")]));
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op(kv_tok), imm(4)]));
@@ -2186,7 +2186,7 @@ fn emit_key_scale_of(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok
 
 /// Emits key `kv_tok`'s scale into `%f_ks` for every row of the tile, which share a head unless the tile packs heads
 /// (whose rows read their own in `emit_scales`).
-pub(crate) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
+pub(crate) fn emit_key_scale(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kv_tok: &str) {
     if spec.surface.key_scales && spec.packed_heads == 1 {
         emit_key_scale_of(body, spec, kv_tok, "0");
     }
@@ -2194,7 +2194,7 @@ pub(crate) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 
 /// Multiplies score `s` of row slot `slot` and key `kv_tok` by its query's scale and its key's (`emit_key_scale`, or the
 /// row's own of a tile of packed heads), before the cap.
-pub(crate) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
+pub(crate) fn emit_scales(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
     if spec.surface.query_scales {
         body.emit(Line::scalar(Alu::MulF32, s, [vreg_op(s), vreg_op(&format!("%f_qs{slot}"))]));
     }
@@ -2209,7 +2209,7 @@ pub(crate) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 /// A call that rounds its probabilities walks its keys twice, the first walk finding each row's peak logit. The walk's
 /// coordinate `%r_walk` runs over `[%r_kv, %r_kv_end + W)`, `W` the keys' tiles, and a coordinate before `%r_kv_wrap`
 /// is the first walk's; this widens `%r_kv_end` to the walk's end. A call that does not round walks `[%r_kv, %r_kv_end)`.
-pub(crate) fn emit_double_walk(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_double_walk(body: &mut Vec<Line>, spec: &AttentionCodegenSpec) {
     if spec.surface.rounds.is_none() {
         return;
     }
@@ -2225,14 +2225,14 @@ pub(crate) fn emit_double_walk(body: &mut Vec<String>, spec: &AttentionCodegenSp
 
 /// Emits the keys' position `at` of walk coordinate `walk` (`emit_double_walk`), with `%p_peak` where its tile is the
 /// first walk's.
-pub(crate) fn emit_walk_position(body: &mut Vec<String>, walk: &str, at: &str) {
+pub(crate) fn emit_walk_position(body: &mut Vec<Line>, walk: &str, at: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_peak", [vreg_op(walk), vreg_op("%r_kv_wrap")]));
     body.emit(Line::scalar(Alu::SelpU32, at, [imm(0), vreg_op("%r_kv_shift"), vreg_op("%p_peak")]));
     body.emit(Line::scalar(Alu::SubU32, at, [vreg_op(walk), vreg_op(at)]));
 }
 
 /// Emits `codes = min(round(bound * p), floor(bound))` of probability `p`, in place, where the call rounds them.
-pub(crate) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSpec, p: &str) {
+pub(crate) fn emit_round_codes(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, p: &str) {
     if let Some(rounds) = spec.surface.rounds {
         body.emit(Line::scalar(Alu::MulF32, p, [vreg_op(p), ins::Operand::Imm(ins::Imm::F32(rounds.bound))]));
         body.emit(Line::scalar(Alu::RoundF32, p, [vreg_op(p)]));
@@ -2254,7 +2254,7 @@ pub(crate) fn bias_sums_rows(spec: &AttentionCodegenSpec) -> bool {
 /// Adds `g`, the gradient of the logit of row slot `slot` and key `kv_tok` (`P (dP - D)`), into the bias's gradient
 /// where each logit has a term of its own: a dense bias's and a band's. A key past the keys or outside the band, and a
 /// query past the queries, add nothing.
-pub(crate) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, g: &str) {
+pub(crate) fn emit_bias_grad_point(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, g: &str) {
     if !spec.surface.bias_grads || spec.surface.orders_band_grads() {
         return;
     }
@@ -2282,7 +2282,7 @@ pub(crate) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodeg
 /// chunk. The window that straddles two chunks takes the tail of one (`%f_gc`) with the head of the next; the row's first
 /// head and last tail go one term at a time, as does a window that a band's edge or the keys' end cuts.
 pub(crate) fn emit_bias_grad_points(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     slot: &str,
     kv_first: &str,
@@ -2322,7 +2322,7 @@ pub(crate) fn emit_bias_grad_points(
         }
     }
     // `%r_bias_c`, the column `k0 + off`, past the phase where `phased`.
-    let column = |body: &mut Vec<String>, off: i32, phased: bool| {
+    let column = |body: &mut Vec<Line>, off: i32, phased: bool| {
         body.emit(if phased {
             Line::scalar(Alu::AddU32, "%r_bias_c", [vreg_op("%r_bias_k0"), vreg_op("%r_bias_h")])
         } else { Line::scalar(Alu::MovU32, "%r_bias_c", [vreg_op("%r_bias_k0")]) });
@@ -2331,12 +2331,12 @@ pub(crate) fn emit_bias_grad_points(
             body.emit(Line::scalar(op, "%r_bias_c", [vreg_op("%r_bias_c"), imm(off.unsigned_abs().into())]));
         }
     };
-    let address = |body: &mut Vec<String>| {
+    let address = |body: &mut Vec<Line>| {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_bias_c"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_dbias_at", [vreg_op(&row), vreg_op("%rd_sf")]));
     };
     // One term at column `%r_bias_c`, where `guard` holds and the column is the row's.
-    let scalar = |body: &mut Vec<String>, term: &str, guard: &str| {
+    let scalar = |body: &mut Vec<Line>, term: &str, guard: &str| {
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_bias", [vreg_op("%r_bias_c"), limit.clone()]));
         body.emit(Line::scalar(Alu::AndPred, "%p_bias", [vreg_op("%p_bias"), vreg_op(guard)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_bias", [vreg_op("%p_bias"), vreg_op(&in_row)]));
@@ -2344,7 +2344,7 @@ pub(crate) fn emit_bias_grad_points(
         body.emit(Line::guarded("%p_bias", false, Typed::RedGlobal { op: ins::RedOp::AddF32, addr: "%rd_dbias_at".into(), src: vec![vreg_op(&term)] }));
     };
     // Four terms from column `%r_bias_c` at once where `active` holds and all four are the row's, else each alone.
-    let window = |body: &mut Vec<String>, terms: [String; 4], active: &str| {
+    let window = |body: &mut Vec<Line>, terms: [String; 4], active: &str| {
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_bias_v", [vreg_op("%r_bias_c"), limit.clone()]));
         body.emit(Line::scalar(Alu::AndPred, "%p_bias_v", [vreg_op("%p_bias_v"), vreg_op(active)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_bias_v", [vreg_op("%p_bias_v"), vreg_op(&in_row)]));
@@ -2365,7 +2365,7 @@ pub(crate) fn emit_bias_grad_points(
     let term = |k: u32| format!("{g}{k}");
     let windowed = || [0, 1, 2, 3].map(|k| format!("%f_gw{k}"));
     // `%f_gw{k}` takes the term that phase `h` puts at place `k` of a window, `at(h)`.
-    let pick = |body: &mut Vec<String>, k: u32, at: &dyn Fn(u32) -> String| {
+    let pick = |body: &mut Vec<Line>, k: u32, at: &dyn Fn(u32) -> String| {
         for h in 0..4 {
             body.emit(Line::guarded(&format!("%p_bias_h{h}"), false, Typed::Scalar {
                 op: Alu::MovF32, dst: format!("%f_gw{k}").into(), srcs: vec![vreg_op(&at(h))],
@@ -2414,7 +2414,7 @@ pub(crate) fn emit_bias_grad_points(
 
 /// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane: the
 /// lane `%r_lane` of thread `tid`, which no map of rows need have made.
-pub(crate) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
+pub(crate) fn emit_lane_columns(body: &mut Vec<Line>, tid: &str) {
     body.emit(Line::scalar(Alu::AndB32, "%r_lane", [vreg_op(tid), imm(31)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_gcol", [vreg_op("%r_lane"), imm(3)]));
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_lead", [vreg_op("%r_gcol"), imm(0)]));
@@ -2430,7 +2430,7 @@ pub(crate) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
 /// holds a row, over the warp's 32 rows: each exchange sends the half of the columns a lane's partner keeps, so a
 /// fourth lane ends with column `(lane >> 2) & 7` ([`emit_lane_columns`]), which it adds into the gradient of a key's
 /// bias or a separable bias's columns, or keeps in `keep` for a deterministic call to add in order. Leaves `g` spent.
-pub(crate) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str, keep: Option<&str>) {
+pub(crate) fn emit_bias_grad_columns(body: &mut Vec<Line>, kv_first: &str, g: &str, keep: Option<&str>) {
     for (lane, half) in [(16u32, 4u32), (8, 2), (4, 1)] {
         for j in 0..half {
             let (low, high) = (format!("{g}{j}"), format!("{g}{}", j + half));
@@ -2454,7 +2454,7 @@ pub(crate) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: 
 
 /// Adds `sum`, the logits' gradients of key `kv_tok` summed over rows, into the gradient of a key's bias or a separable
 /// bias's columns, from the threads `lead` names.
-pub(crate) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &str, lead: &str) {
+pub(crate) fn emit_bias_grad_column(body: &mut Vec<Line>, kv_tok: &str, sum: &str, lead: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_bias", [vreg_op(kv_tok), vreg_op("%r_seq_kv")]));
     body.emit(Line::scalar(Alu::AndPred, "%p_bias", [vreg_op("%p_bias"), vreg_op(lead)]));
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op(kv_tok), imm(4)]));
@@ -2464,7 +2464,7 @@ pub(crate) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &
 
 /// Adds `sum`, the logits' gradients of row slot `slot` (query `q_tok`) summed over keys, into the gradient of a
 /// separable bias's rows, from the threads `lead` names.
-pub(crate) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str, sum: &str, lead: &str) {
+pub(crate) fn emit_bias_grad_row(body: &mut Vec<Line>, slot: &str, q_tok: &str, sum: &str, lead: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_bias", [vreg_op(q_tok), vreg_op("%r_seq_q")]));
     body.emit(Line::scalar(Alu::AndPred, "%p_bias", [vreg_op("%p_bias"), vreg_op(lead)]));
     body.emit(Line::guarded("%p_bias", false, Typed::RedGlobal { op: ins::RedOp::AddF32, addr: format!("%rd_dbias_q{slot}").as_str().into(), src: vec![vreg_op(&sum)] }));
@@ -2472,7 +2472,7 @@ pub(crate) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str
 
 /// Sums `value` over the lanes that `lanes` (the xor distances, in turn) pair, through `%f_gshfl`; every lane of the warp
 /// runs it.
-pub(crate) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) {
+pub(crate) fn emit_lane_sum(body: &mut Vec<Line>, value: &str, lanes: &[u32]) {
     for &lane in lanes {
         body.emit(Line::scalar(Alu::MovB32, "%r_gsh_in", [vreg_op(value)]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_gsh_out".into(), src: "%r_gsh_in".into(), lane: imm(lane as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
@@ -2490,7 +2490,7 @@ pub(crate) fn key_terms_ahead(spec: &AttentionCodegenSpec) -> bool {
 
 /// Emits `words` 32-key blocks of bias terms from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s
 /// in `%r_kb{w}` (none past the keys): `emit_key_bias_ahead` hands each row its key's by shuffle.
-pub(crate) fn emit_key_terms_ahead_words(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str, words: u32) {
+pub(crate) fn emit_key_terms_ahead_words(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kv0: &str, words: u32) {
     if !key_terms_ahead(spec) {
         return;
     }
@@ -2507,13 +2507,13 @@ pub(crate) fn emit_key_terms_ahead_words(body: &mut Vec<String>, spec: &Attentio
 
 /// Emits the terms of the tile's keys from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s in `%r_kb{w}` (none
 /// past the keys), loads that meet no score: `emit_key_bias_ahead` hands each row its key's by shuffle.
-pub(crate) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
+pub(crate) fn emit_key_terms_ahead(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kv0: &str) {
     emit_key_terms_ahead_words(body, spec, kv0, spec.bit_words());
 }
 
 /// `emit_bias` of key column `col` of a tile whose terms `emit_key_terms_ahead` loaded, into score `s` of row slot `slot`:
 /// the term from the lane that holds it.
-pub(crate) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, col: u32, s: &str) {
+pub(crate) fn emit_key_bias_ahead(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, col: u32, s: &str) {
     body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%r_kb_col".into(), src: format!("%r_kb{}", col / 32).into(), lane: imm((col % 32) as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
     body.emit(Line::scalar(Alu::MovB32, "%f_bias", [vreg_op("%r_kb_col")]));
     if spec.surface.bias == Some(Bias::Separable) {
@@ -2527,7 +2527,7 @@ pub(crate) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodege
 /// in-band quads, keeping scalar `emit_bias` loads only for the at-most-two quads straddling `[orig, orig + width)`.
 #[allow(clippy::too_many_arguments)]
 fn emit_band_quad_fallback(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     slot: &str,
     kv0: &str,
@@ -2536,7 +2536,7 @@ fn emit_band_quad_fallback(
     width: u32,
     block_kv: u32,
     elem_bytes: u32,
-    mut emit_quad: impl FnMut(&mut Vec<String>, u32),
+    mut emit_quad: impl FnMut(&mut Vec<Line>, u32),
 ) {
     let hi4_skip = u32::MAX.checked_sub(3).filter(|&hi| width <= hi);
     let max4_in = width.checked_sub(4);
@@ -2586,7 +2586,7 @@ fn emit_band_quad_fallback(
 ///   128-bit `v4` / 64-bit `v2` loads with zero out-of-bounds reads;
 /// - skips out-of-band quads and vectorizes aligned in-band quads on band-boundary partial tiles.
 pub(crate) fn emit_band_bias_tile(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     slot: &str,
     kv0: &str,
@@ -2609,7 +2609,7 @@ pub(crate) fn emit_band_bias_tile(
         body.emit(Line::guarded("%p_b_skip", false, Typed::Bra { target: format!("L_BAND_DONE_{slot}") }));
     }
     if bf16 {
-        let emit_pair = |body: &mut Vec<String>, word: &str, col0: u32| {
+        let emit_pair = |body: &mut Vec<Line>, word: &str, col0: u32| {
             body.emit(Line::scalar(Alu::ShlB32, "%r_bu0", [vreg_op(word), imm(16)]));
             body.emit(Line::scalar(Alu::AndB32, "%r_bu1", [vreg_op(word), ins::Operand::Imm(ins::Imm::Hex(0xFFFF0000))]));
             body.emit(Line::scalar(Alu::MovB32, "%f_bv0", [vreg_op("%r_bu0")]));
@@ -2617,7 +2617,7 @@ pub(crate) fn emit_band_bias_tile(
             body.emit(Line::scalar(Alu::FmaF32, &format!("%f_s{col0}"), [vreg_op("%f_bv0"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LOG2_E.to_bits())), vreg_op(&format!("%f_s{col0}"))]));
             body.emit(Line::scalar(Alu::FmaF32, &format!("%f_s{}", col0 + 1), [vreg_op("%f_bv1"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LOG2_E.to_bits())), vreg_op(&format!("%f_s{}", col0 + 1))]));
         };
-        let emit_v2_at = |body: &mut Vec<String>, col: u32, ptr_base_col: u32| {
+        let emit_v2_at = |body: &mut Vec<Line>, col: u32, ptr_base_col: u32| {
             let off = (col - ptr_base_col) * 2;
             if off == 0 {
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_bw0".into(), "%r_bw1".into()], addr: ins::Addr::from("%rd_sf_ptr") }));
@@ -2676,7 +2676,7 @@ pub(crate) fn emit_band_bias_tile(
         return;
     }
     if let Some(max_c0) = width.checked_sub(block_kv) {
-        let emit_v4_run = |body: &mut Vec<String>, start_col: u32, end_col: u32| {
+        let emit_v4_run = |body: &mut Vec<Line>, start_col: u32, end_col: u32| {
             let mut c = start_col;
             while c + 4 <= end_col {
                 let off = c * 4;
@@ -2691,7 +2691,7 @@ pub(crate) fn emit_band_bias_tile(
                 c += 4;
             }
         };
-        let emit_v2_at = |body: &mut Vec<String>, col: u32| {
+        let emit_v2_at = |body: &mut Vec<Line>, col: u32| {
             let off = col * 4;
             if off == 0 {
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_bv0".into(), "%f_bv1".into()], addr: ins::Addr::from("%rd_sf_ptr") }));
@@ -2701,7 +2701,7 @@ pub(crate) fn emit_band_bias_tile(
             body.emit(Line::scalar(Alu::FmaF32, &format!("%f_s{col}"), [vreg_op("%f_bv0"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LOG2_E.to_bits())), vreg_op(&format!("%f_s{col}"))]));
             body.emit(Line::scalar(Alu::FmaF32, &format!("%f_s{}", col + 1), [vreg_op("%f_bv1"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LOG2_E.to_bits())), vreg_op(&format!("%f_s{}", col + 1))]));
         };
-        let emit_f32_at = |body: &mut Vec<String>, col: u32| {
+        let emit_f32_at = |body: &mut Vec<Line>, col: u32| {
             let off = col * 4;
             if off == 0 {
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_bv0".into()], addr: ins::Addr::from("%rd_sf_ptr") }));
@@ -2757,7 +2757,7 @@ pub(crate) fn emit_band_bias_tile(
         body.emit(Line::Label(format!("L_BAND_SCALAR_{slot}")));
     }
     emit_band_quad_fallback(body, spec, slot, kv0, &row, &orig, width, block_kv, 4, |b, c| {
-        b.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
+        b.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_bv0".into(), "%f_bv1".into(), "%f_bv2".into(), "%f_bv3".into()], addr: ins::Addr::from("%rd_sf_ptr") }));
         for k in 0..4u32 {
             b.emit(Line::scalar(Alu::FmaF32, &format!("%f_s{}", c + k), [vreg_op(&format!("%f_bv{k}")), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LOG2_E.to_bits())), vreg_op(&format!("%f_s{}", c + k))]));
         }
@@ -2767,7 +2767,7 @@ pub(crate) fn emit_band_bias_tile(
 
 /// Adds the bias of row slot `slot` and key `kv_tok`, times `log2(e)`, into score `s` (weighed by powers of 2, past the
 /// cap). Every tile takes it, whole or cut; a key past the keys or outside a band takes nothing.
-pub(crate) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
+pub(crate) fn emit_bias(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
     let Some(bias) = spec.surface.bias else {
         return;
     };
@@ -2828,7 +2828,7 @@ pub(crate) fn emit_lse_tail_load<B: crate::codegen::inst::EmitPtx>(body: &mut B,
 }
 
 /// A backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
-pub(crate) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
+pub(crate) fn emit_lse_tail(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
     if spec.keeps_tail() {
         body.emit(Line::scalar(Alu::SubF32, p, [vreg_op(p), vreg_op(&format!("%f_lse_tail{slot}"))]));
     }
@@ -2836,7 +2836,7 @@ pub(crate) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 
 /// Gives score `s` of a key that `%p_mask` hides its logit: the fill where the call states one, unless the key or query
 /// (`kv_tok`, `q_tok`) lies past the sequences, and `-inf` otherwise.
-pub(crate) fn emit_hide(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s: &str, toks: (&str, &str)) {
+pub(crate) fn emit_hide(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, s: &str, toks: (&str, &str)) {
     let exists = emit_hide_backward(body, spec, s, toks);
     body.emit(Line::scalar(Alu::SelpF32, &s, [vreg_op(&s), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op(&exists)]));
 }
@@ -2874,7 +2874,7 @@ pub(crate) fn emit_key_id<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: 
 
 /// Emits the words `%r_sf_im{slot}_{w}` whose bit `b` says whether key `kv0 + 32 w + b` of a tile is of slot `slot`'s
 /// document: a row's ids of a whole tile ahead of its scores, whose loads then never meet them.
-pub(crate) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+pub(crate) fn emit_id_bits(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
     if !spec.surface.spans.is_some_and(|spans| spans.ids) {
         return;
     }
@@ -2931,7 +2931,7 @@ pub(crate) fn emit_span_pred<B: crate::codegen::inst::EmitPtx>(
 
 /// Ors into `%p_mask` whether slot `slot`'s row misses some key of `[kv0, kv0 + width)` by its runs: none of
 /// them holds the whole range. Ids and bits cut every tile (`tiles_may_be_whole`).
-pub(crate) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, width: u32) {
+pub(crate) fn emit_span_cut(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, width: u32) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
@@ -3195,7 +3195,7 @@ fn emit_meets<B: crate::codegen::inst::EmitPtx>(body: &mut B, j: u32, threads: u
 /// `-inf` and `0`, no state, without one. A sink joins a carried state as one more key: the carried values then weigh
 /// `alpha` (the carried peak's part of the new one).
 pub(crate) fn emit_initial_row(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     row: &QueryRow,
     (m, l, alpha): (&str, &str, &str),
@@ -3210,7 +3210,7 @@ pub(crate) fn emit_initial_row(
         return;
     }
     let heads = spec.surface.heads;
-    let load_into = |body: &mut Vec<String>, reg: &str, param: &str| {
+    let load_into = |body: &mut Vec<Line>, reg: &str, param: &str| {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_sf_ptr".into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
         body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_sf_ptr", [vreg_op("%rd_sf_ptr")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_sf_ptr"), vreg_op("%rd_sf")]));
@@ -3270,7 +3270,7 @@ pub(crate) fn starts_with_values(spec: &AttentionCodegenSpec) -> bool {
 }
 
 /// Emits `dst = 1 / src`: IEEE where the call is accurate.
-pub(crate) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, src: &str) {
+pub(crate) fn emit_reciprocal(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, dst: &str, src: &str) {
     body.emit(if spec.surface.accurate {
         Line::scalar(Alu::DivF32, dst, [ins::Operand::Imm(ins::Imm::F32(1.0f32.to_bits())), vreg_op(src)])
     } else { Line::scalar(Alu::RcpF32, dst, [vreg_op(src)]) });
@@ -3281,7 +3281,7 @@ pub(crate) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
 pub(crate) use crate::codegen::cute::schedule::order::emit_stats_row_offset;
 
 /// Emits `dst`, the address of row `row`'s carried sum of values (the output's layout).
-pub(crate) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
+pub(crate) fn emit_initial_values_row(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_sf_ptr".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_initial_acc".into()), offset: 0 } }));
     body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_sf_ptr", [vreg_op("%rd_sf_ptr")]));
     emit_row_address(body, spec, Side::Query, dst, "%rd_sf_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), 4 * spec.value_dim);
@@ -3290,7 +3290,7 @@ pub(crate) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCo
 
 /// Emits `dst +=` the bytes of the columns before the CTA's part of the value head (`%r_vpart_col`, of `elem` bytes
 /// each), where the forward splits it (`AttentionCodegenSpec::value_parts`).
-pub(crate) fn emit_part_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, elem: u32) {
+pub(crate) fn emit_part_columns(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, dst: &str, elem: u32) {
     if spec.value_parts() > 1 {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_vpart_off", [vreg_op("%r_vpart_col"), imm(elem as u64)]));
         body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_vpart_off")]));
@@ -3356,7 +3356,7 @@ pub(crate) fn emit_gate_act<B: ins::EmitPtx>(body: &mut B, act: GateAct, slope: 
 }
 
 /// Emits `%f_gx`, a 16-bit gate element (`Bf16` or `F16`) in the word `word` of two: its low half where `!high`.
-pub(crate) fn emit_gate_element(body: &mut Vec<String>, dtype: ReductionIoDType, word: &str, high: bool) {
+pub(crate) fn emit_gate_element(body: &mut Vec<Line>, dtype: ReductionIoDType, word: &str, high: bool) {
     debug_assert!(matches!(dtype, ReductionIoDType::Bf16 | ReductionIoDType::F16));
     if dtype == ReductionIoDType::F16 {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h_glo".into(), "%h_ghi".into()], src: word.into() }));
@@ -3372,7 +3372,7 @@ pub(crate) fn emit_gate_element(body: &mut Vec<String>, dtype: ReductionIoDType,
 
 /// Emits the addresses of output row `row`'s gate (`%rd_gate_row`) and, where the forward keeps it, of its output before
 /// the gate (`%rd_ou_row`, rows of `out_row_bytes`).
-pub(crate) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &QueryRow, out_row_bytes: u32) {
+pub(crate) fn emit_gate_rows(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, row: &QueryRow, out_row_bytes: u32) {
     let Some(gate) = spec.surface.gate else { return };
     let elem = gate.dtype.element_bytes();
     let width = if gate.per_head { 1 } else { spec.value_dim };
@@ -3393,7 +3393,7 @@ pub(crate) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// Applies a pre-loaded 16-byte (`4 × b32` = `8` 16-bit elements) gate packet `gw_regs` to `8` FP32
 /// output registers `regs` (`scale · act(f32(gate))`). Shared between `emit_gate_values` and
 /// pipelined coalesced epilogues so gate math has one single source of truth.
-pub(crate) fn emit_gate_apply_16bit_v4(body: &mut Vec<String>, gate: Gate, gw_regs: [&str; 4], regs: &[String]) {
+pub(crate) fn emit_gate_apply_16bit_v4(body: &mut Vec<Line>, gate: Gate, gw_regs: [&str; 4], regs: &[String]) {
     debug_assert!(gate.dtype != ReductionIoDType::F32 && regs.len() == 8);
     let scale = f32::from_bits(gate.scale);
     for (pair, values) in regs.chunks(2).enumerate() {
@@ -3410,18 +3410,18 @@ pub(crate) fn emit_gate_apply_16bit_v4(body: &mut Vec<String>, gate: Gate, gw_re
 
 /// Gates the output's `regs` of columns from `col` on (`col_reg` a register holding it, else the immediate `col`), each by
 /// `scale · act(f32(gate))`, the gate's row at `%rd_gate_row` (`emit_gate_rows`) in `gate.dtype`, its loads under `pred`.
-pub(crate) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: Option<&str>) {
+pub(crate) fn emit_gate_values(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: Option<&str>) {
     let Some(gate) = spec.surface.gate else { return };
     let elem = gate.dtype.element_bytes();
     let scale = f32::from_bits(gate.scale);
-    let load_words = |body: &mut Vec<String>, off: u32| {
+    let load_words = |body: &mut Vec<Line>, off: u32| {
         let words = ["%r_gw0", "%r_gw1", "%r_gw2", "%r_gw3"];
         for dst in words {
             body.emit(Line::scalar(Alu::MovB32, dst, [imm(0)]));
         }
         body.emit(Line::predicated(pred, Typed::read(ins::Space::Global, PtxTy::B32, ("%rd_gate_at", off), &words)));
     };
-    let scaled = |body: &mut Vec<String>| {
+    let scaled = |body: &mut Vec<Line>| {
         emit_gate_act(body, gate.act, false);
         if scale != 1.0 {
             body.emit(Line::scalar(Alu::MulF32, "%f_ga", [vreg_op("%f_ga"), ins::Operand::Imm(ins::Imm::F32(gate.scale))]));
@@ -3517,7 +3517,7 @@ pub(crate) enum QueryTile {
 
 /// Emits `dst`, the shared address of element `col` (a register) of row `local` (a register) of the tile of queries at
 /// `tile` laid out `layout`.
-fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile, layout): (&str, QueryTile), (local, col): (&str, &str), dst: &str) {
+fn emit_query_element(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, (tile, layout): (&str, QueryTile), (local, col): (&str, &str), dst: &str) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     if elem.is_power_of_two() {
         body.emit(Line::scalar(Alu::ShlB32, "%r_pl_bytes", [vreg_op(col), imm(elem.trailing_zeros() as u64)]));
@@ -3553,7 +3553,7 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
 }
 
 /// Emits `f32` `dst` of the element in the queries' type at shared address `at`.
-fn emit_load_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, dst: &str) {
+fn emit_load_query_element(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, at: &str, dst: &str) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec!["%h_pl".into()], addr: ins::Addr { base: vreg_op(at), offset: 0 } }));
     if spec.dtype == crate::codegen::ir::MmaDType::F16 {
         body.emit(Line::scalar(Alu::CvtF32F16, dst, [vreg_op("%h_pl")]));
@@ -3565,7 +3565,7 @@ fn emit_load_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
 }
 
 /// Emits `f32` `(dst_a, dst_b)` of two adjacent 16-bit elements in one 4-byte aligned shared word at `at`.
-fn emit_load_query_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, (dst_a, dst_b): (&str, &str)) {
+fn emit_load_query_pair(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, at: &str, (dst_a, dst_b): (&str, &str)) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec!["%b_pl_in".into()], addr: ins::Addr { base: vreg_op(at), offset: 0 } }));
     if spec.dtype == crate::codegen::ir::MmaDType::F16 {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h_pl".into(), "%h_pl1".into()], src: "%b_pl_in".into() }));
@@ -3580,14 +3580,14 @@ fn emit_load_query_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at:
 }
 
 /// Emits the store of `f32` `src`, rounded once to the queries' type, at shared address `at`.
-fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, src: &str) {
+fn emit_store_query_element(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, at: &str, src: &str) {
     let cvt = if spec.dtype == crate::codegen::ir::MmaDType::F16 { Alu::CvtF16F32 } else { Alu::CvtBf16F32 };
     body.emit(Line::scalar(cvt, "%h_pl", [vreg_op(&src)]));
     body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![vreg_op("%h_pl")], addr: ins::Addr { base: vreg_op(at), offset: 0 } }));
 }
 
 /// Emits the packed 32-bit store of two adjacent 16-bit elements `(src_a, src_b)` at 4-byte aligned `at`.
-fn emit_store_query_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, (src_a, src_b): (&str, &str)) {
+fn emit_store_query_pair(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, at: &str, (src_a, src_b): (&str, &str)) {
     let cvt = Alu::pack_16x2(spec.dtype != crate::codegen::ir::MmaDType::F16);
     body.emit(Line::scalar(cvt, "%b_pl_out", [vreg_op(&src_b), vreg_op(&src_a)]));
     body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%b_pl_out")], addr: ins::Addr { base: vreg_op(at), offset: 0 } }));
@@ -3637,7 +3637,7 @@ pub(crate) fn emit_rope_row_byte_offset<B: crate::codegen::inst::EmitPtx>(
 /// - saved `Q'` (`prologue.keeps`) writes 16-byte chunks coalesced along each row after `bar.warp.sync`.
 ///
 /// Rows past `%r_seq_q` stay as they came.
-fn emit_prologue_params(body: &mut Vec<String>, prologue: QueryPrologue) {
+fn emit_prologue_params(body: &mut Vec<Line>, prologue: QueryPrologue) {
     body.emit(Line::scalar(Alu::AndB32, "%r_pl_l", [vreg_op("%r_tid"), imm(31)]));
     if prologue.keeps {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_pl_qout".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_q_prologued".into()), offset: 0 } }));
@@ -3656,7 +3656,7 @@ fn emit_prologue_params(body: &mut Vec<String>, prologue: QueryPrologue) {
 }
 
 fn emit_keep_prologued_row(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
     row: &QueryRow,
@@ -3685,7 +3685,7 @@ fn emit_keep_prologued_row(
 /// Emits the SMEM address of the partner column `col_a + pairs` for half-split RoPE, reusing
 /// `addr_a` via a single `add`/`xor` whenever the layout permits and falling back to `emit_query_element`.
 fn emit_half_rope_partner_addr(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
     (addr_a, addr_b, col_b): (&str, &str, &str),
@@ -3727,7 +3727,7 @@ fn emit_half_rope_partner_addr(
 }
 
 /// Emits the 5-step warp-butterfly RMSNorm reduction of `%f_pl_ss` into `%f_pl_r = rsqrt(mean(x^2) + eps)`.
-fn emit_rmsnorm_warp_rsqrt(body: &mut Vec<String>, d: u32, eps: u32) {
+fn emit_rmsnorm_warp_rsqrt(body: &mut Vec<Line>, d: u32, eps: u32) {
     for delta in [16u32, 8, 4, 2, 1] {
         body.emit(Line::scalar(Alu::MovB32, "%b_pl_in", [vreg_op("%f_pl_ss")]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%b_pl_out".into(), src: "%b_pl_in".into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
@@ -3740,7 +3740,7 @@ fn emit_rmsnorm_warp_rsqrt(body: &mut Vec<String>, d: u32, eps: u32) {
 }
 
 /// Emits one 2D rotary turn `(xa, xb) * (c, s) -> (ya, yb)` (safe when `dst` aliases `src`).
-fn emit_rope_turn(body: &mut Vec<String>, (xa, xb): (&str, &str), (c, s): (&str, &str), (ya, yb): (&str, &str)) {
+fn emit_rope_turn(body: &mut Vec<Line>, (xa, xb): (&str, &str), (c, s): (&str, &str), (ya, yb): (&str, &str)) {
     body.emit(Line::scalar(Alu::MulF32, "%f_pl_ya", [vreg_op(xb), vreg_op(s)]));
     body.emit(Line::scalar(Alu::NegF32, "%f_pl_ya", [vreg_op("%f_pl_ya")]));
     body.emit(Line::scalar(Alu::FmaF32, "%f_pl_ya", [vreg_op(xa), vreg_op(c), vreg_op("%f_pl_ya")]));
@@ -3754,13 +3754,13 @@ fn emit_rope_turn(body: &mut Vec<String>, (xa, xb): (&str, &str), (c, s): (&str,
 /// Emits the outer prologue loop over rows `0..num_rows`, grouping `packed_heads` heads per token
 /// so `on_token` (`cos`/`sin` setup or loads) executes once per token instead of once per head.
 fn emit_prologue_row_loop(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
     tag: &str,
     keeps: bool,
-    on_token: &dyn Fn(&mut Vec<String>, &QueryRow),
-    on_row: &dyn Fn(&mut Vec<String>, &QueryRow),
+    on_token: &dyn Fn(&mut Vec<Line>, &QueryRow),
+    on_row: &dyn Fn(&mut Vec<Line>, &QueryRow),
 ) {
     let p = spec.packed_heads;
     let tok_grouped = p > 1
@@ -3841,7 +3841,7 @@ fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<QueryGroups> {
 }
 
 fn emit_query_prologue_fast(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
     loop_cfg: (u32, Option<&str>, &str, u32),
@@ -3883,7 +3883,7 @@ fn emit_query_prologue_fast(
         }
     }
 
-    let load_cos_sin = |body: &mut Vec<String>, row: &QueryRow| {
+    let load_cos_sin = |body: &mut Vec<Line>, row: &QueryRow| {
         if let Some(rope) = prologue.rope {
             emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_pl_row", [vreg_op("%r_pl_l"), imm(4)]));
@@ -3915,7 +3915,7 @@ fn emit_query_prologue_fast(
                 emit_load_query_element(body, spec, &ab, &xb);
             }
         }
-        let apply_rope = |body: &mut Vec<String>| {
+        let apply_rope = |body: &mut Vec<Line>| {
             for (idx, &(_, _, _, rot_g)) in lane_pairs.iter().enumerate() {
                 if let Some(g) = rot_g {
                     let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
@@ -3956,7 +3956,7 @@ fn emit_query_prologue_fast(
 }
 
 pub(crate) fn emit_query_prologue(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
     loop_cfg: (u32, Option<&str>, &str, u32),
@@ -3979,9 +3979,9 @@ pub(crate) fn emit_query_prologue(
     };
     let rope_first = prologue.rope.is_some() && prologue.rope_first;
     emit_prologue_params(body, prologue);
-    let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), ("%r_pl_r", col), dst);
+    let element = |body: &mut Vec<Line>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), ("%r_pl_r", col), dst);
     let interleaved_vec = prologue.rope.is_some_and(|rope| rope.interleaved) && elem == 2 && first.is_multiple_of(2);
-    let pair = |body: &mut Vec<String>| {
+    let pair = |body: &mut Vec<Line>| {
         let Some(rope) = prologue.rope else { return };
         if interleaved_vec {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_pl_ca", [vreg_op("%r_pl_p"), imm(2), imm(first as u64)]));
@@ -4004,7 +4004,7 @@ pub(crate) fn emit_query_prologue(
         emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
     };
-    let turn = |body: &mut Vec<String>| {
+    let turn = |body: &mut Vec<Line>| {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_pl_row", [vreg_op("%r_pl_p"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_pl_ptr", [vreg_op("%rd_pl_row"), vreg_op("%rd_pl_cos")]));
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_pl_c".into()], addr: ins::Addr::from("%rd_pl_ptr") }));
@@ -4014,11 +4014,11 @@ pub(crate) fn emit_query_prologue(
     };
     // Columns `0..d` striped across the 32 lanes of the warp, skipping `[skip_from, skip_to)`.
     // Vectorizes adjacent 16-bit elements (`ld.shared.b32`) whenever bounds are even.
-    let columns = |body: &mut Vec<String>,
+    let columns = |body: &mut Vec<Line>,
                    (skip_from, skip_to): (u32, u32),
                    label: &str,
-                   each_one: &dyn Fn(&mut Vec<String>),
-                   each_two: &dyn Fn(&mut Vec<String>)| {
+                   each_one: &dyn Fn(&mut Vec<Line>),
+                   each_two: &dyn Fn(&mut Vec<Line>)| {
         let vec2 = elem == 2 && d.is_multiple_of(2) && skip_from.is_multiple_of(2) && skip_to.is_multiple_of(2);
         let step = if vec2 { 64 } else { 32 };
         body.emit(if vec2 { Line::scalar(Alu::ShlB32, "%r_pl_c", [vreg_op("%r_pl_l"), imm(1)]) }
@@ -4045,7 +4045,7 @@ pub(crate) fn emit_query_prologue(
         body.emit(Line::instruction(Typed::Bra { target: format!("L_PL_{label}_{tag}") }));
         body.emit(Line::Label(format!("L_PL_{label}_END_{tag}")));
     };
-    let each_pair = |body: &mut Vec<String>, label: &str, each: &dyn Fn(&mut Vec<String>)| {
+    let each_pair = |body: &mut Vec<Line>, label: &str, each: &dyn Fn(&mut Vec<Line>)| {
         body.emit(Line::scalar(Alu::MovU32, "%r_pl_p", [vreg_op("%r_pl_l")]));
         body.emit(Line::Label(format!("L_PL_{label}_{tag}")));
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_pl_loop", [vreg_op("%r_pl_p"), imm(pairs as u64)]));
@@ -4056,7 +4056,7 @@ pub(crate) fn emit_query_prologue(
         body.emit(Line::instruction(Typed::Bra { target: format!("L_PL_{label}_{tag}") }));
         body.emit(Line::Label(format!("L_PL_{label}_END_{tag}")));
     };
-    let normed = |body: &mut Vec<String>, x: &str, col: &str| {
+    let normed = |body: &mut Vec<Line>, x: &str, col: &str| {
         if prologue.norm_eps.is_some() {
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_pl_ptr", [vreg_op(col), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_pl_ptr", [vreg_op("%rd_pl_ptr"), vreg_op("%rd_pl_w")]));
@@ -4065,7 +4065,7 @@ pub(crate) fn emit_query_prologue(
             body.emit(Line::scalar(Alu::MulF32, x, [vreg_op(x), vreg_op("%f_pl_w")]));
         }
     };
-    let normed_adj = |body: &mut Vec<String>, (xa, xb): (&str, &str), col: &str| {
+    let normed_adj = |body: &mut Vec<Line>, (xa, xb): (&str, &str), col: &str| {
         if prologue.norm_eps.is_some() {
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_pl_ptr", [vreg_op(col), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_pl_ptr", [vreg_op("%rd_pl_ptr"), vreg_op("%rd_pl_w")]));
@@ -4077,7 +4077,7 @@ pub(crate) fn emit_query_prologue(
             body.emit(Line::scalar(Alu::MulF32, xb, [vreg_op(xb), vreg_op("%f_pl_c")]));
         }
     };
-    let on_token = |body: &mut Vec<String>, row: &QueryRow| {
+    let on_token = |body: &mut Vec<Line>, row: &QueryRow| {
         if let Some(rope) = prologue.rope {
             emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
             body.emit(Line::scalar(Alu::AddU64, "%rd_pl_cos", [vreg_op("%rd_pl_cs"), vreg_op("%rd_pl_cos_base")]));

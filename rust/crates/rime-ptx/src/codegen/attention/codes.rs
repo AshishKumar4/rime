@@ -55,7 +55,7 @@ impl CodeStage {
     /// two areas) lands its `load`-th stage (a register) in, from the shared memory's `smem`: the stages alternate, so
     /// that each gather overwrites the area the loader last read, right after the wait for the tiles that reading wrote,
     /// and waits for nothing it does not need.
-    pub(super) fn emit_area(&self, body: &mut Vec<String>, dst: &str, load: &str, smem: &str) {
+    pub(super) fn emit_area(&self, body: &mut Vec<Line>, dst: &str, load: &str, smem: &str) {
         if !self.alternating {
             body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(smem), imm(self.start as u64)]));
             return;
@@ -94,7 +94,7 @@ pub(super) fn code_registers() -> Vec<PtxRegDecl> {
 /// threads that `lane` numbers each take their part.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_code_gather(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     stage: &CodeStage,
     base: &str,
@@ -188,7 +188,7 @@ pub(super) fn emit_code_gather(
             ]),
             CodeScales::Block32 => {
                 // An exponent of 127 (`0x7F`) is scale 1: rows past the keys read as codes of 0 at scale 1.
-                let emit_bytes = |body: &mut Vec<String>| {
+                let emit_bytes = |body: &mut Vec<Line>| {
                     for j in 0..bytes {
                         body.emit(Line::scalar(Alu::MovB32, "%r_cc_x", [imm(127)]));
                         body.emit(Line::guarded("%p_cc_in", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::U8, dst: vec!["%r_cc_x".into()], addr: ins::Addr { base: vreg_op("%rd_sf"), offset: (j) as i64 } }));
@@ -240,7 +240,7 @@ pub(super) fn emit_code_gather(
 
 /// Emits `dst =` the flat 64-bit token index of key `kv` in a cache's scale operand, head-major:
 /// `[Hkv, P, size]` of a pool (its page and offset as `emit_key_place` found them, run first), `[R, Hkv, Skv]` of rows.
-fn emit_scale_token_index(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, kv: &str) {
+fn emit_scale_token_index(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, dst: &str, kv: &str) {
     match spec.surface.cache.and_then(|cache| cache.pages) {
         Some(pages) => {
             body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op("%r_kv_head"), vreg_op("%r_pool_pages")]));
@@ -302,7 +302,7 @@ fn can_xor16_second_half(composed: &ComposedLayout) -> bool {
 /// `%r_vpart_col` on). The `lanes` threads that `lane` numbers each take 16 codes a step.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_code_convert(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &AttentionCodegenSpec,
     stage: &CodeStage,
     base: &str,
@@ -402,7 +402,7 @@ pub(super) fn emit_code_convert(
 /// Emits codes `2 * pair` and `2 * pair + 1` of word `word` (`%r_cv{word}`, low byte first) as `f32` in `%f_cc0` and
 /// `%f_cc1`, exactly: an `int8`'s value, or an `e4m3`'s or `e5m2`'s (the hardware's conversion from `sm_89` on, else its
 /// fields; an `e5m2` is the high byte of its `f16`).
-fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: CodeKind, (word, pair): (u32, u32)) {
+fn emit_code_pair(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, kind: CodeKind, (word, pair): (u32, u32)) {
     let src = format!("%r_cv{word}");
     match kind {
         CodeKind::S8 => {

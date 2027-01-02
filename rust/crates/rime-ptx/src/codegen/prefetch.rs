@@ -446,13 +446,13 @@ pub(crate) fn one_tile(
 /// Frees tensor memory at `at` in `body`, right after the last load from it, so that the last stores do not
 /// keep the next CTA from allocating. Warp 0 (`w0`) allocated it; a pair of CTAs frees it together.
 pub(crate) fn insert_tmem_free(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     at: usize,
     (tmem, columns): (&str, u32),
     cta_group: u32,
     w0: &str,
 ) {
-    let mut free = Vec::new();
+    let mut free = Vec::<Line>::new();
     emit_tmem_free(&mut free, (tmem, columns), cta_group, w0);
     body.splice(at..at, free);
 }
