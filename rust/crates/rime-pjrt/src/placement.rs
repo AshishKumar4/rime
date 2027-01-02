@@ -383,7 +383,8 @@ enum Frame {
 fn root_of(tensors: &[Tensor], i: usize) -> usize {
     if let Some(t) = tensors.get(i) {
         let base = |tensor: &Tensor| match &tensor.constant {
-            Some(Constant::DynamicDim(_) | Constant::StageTiles(_) | Constant::Work(crate::program::WorkField::Rows)) => Some(false),
+            Some(Constant::DynamicDim(_) | Constant::StageTiles(_)
+                | Constant::Work(crate::program::WorkField::Rows | crate::program::WorkField::Destinations(_))) => Some(false),
             Some(Constant::LoopPasses(_) | Constant::Work(_)) => Some(true),
             _ => None,
         };
@@ -486,31 +487,27 @@ impl Recording<'_> {
                     Ok(vec![Access { tensor, kind: AccessKind::Write { reads: false, all } }])
                 })?;
             }
-            let zeroed: Vec<_> = launch.cleared_results().map(|i| results[i]).collect();
-            for &id in &zeroed {
-                self.push_compute(frame, OpRole::Compute, |_, _, _| Ok(vec![write(id)]))?;
-            }
-            self.push_compute(frame, OpRole::Launch, |tensors, _, _| {
-                let code = &launch.code;
-                let abi = &code.abi;
-                let args: Vec<_> = launch.operands.iter().map(|&i| step.reads[i as usize]).collect();
-                let rets: Vec<_> = launch.results.iter().map(|&i| results[i as usize]).collect();
-                let mut views = Vec::new();
-                if !launch.scratch.is_empty() {
-                    let free = launch.free_scalar_bindings()?;
-                    let certified = abi
-                        .eval_launch(code.target, &launch.args, &launch.rets, &free, None)
-                        .map_err(|why| Error::internal(why.to_string()))?;
-                    for (&(slot, first), spec) in launch.scratch.iter().zip(&abi.scratch_specs) {
-                        let span = spec
-                            .eval_size_bytes(&launch.args, &launch.rets, certified.grid())
-                            .map_err(Error::internal)?;
-                        let slot = scratch[slot as usize];
-                        views.push((ScratchView { slot, first, span, writes: spec.writes_output }, spec.needs_initialized));
-                    }
+            let code = &launch.code;
+            let abi = &code.abi;
+            let args: Vec<_> = launch.operands.iter().map(|&i| step.reads[i as usize]).collect();
+            let rets: Vec<_> = launch.results.iter().map(|&i| results[i as usize]).collect();
+            let mut views = Vec::new();
+            if !launch.scratch.is_empty() {
+                let free = launch.free_scalar_bindings()?;
+                let certified = abi.eval_launch(code.target, &launch.args, &launch.rets, &free, None)
+                    .map_err(|why| Error::internal(why.to_string()))?;
+                for (&(slot, first), spec) in launch.scratch.iter().zip(&abi.scratch_specs) {
+                    let span = spec.eval_size_bytes(&launch.args, &launch.rets, certified.grid()).map_err(Error::internal)?;
+                    let slot = scratch[slot as usize];
+                    views.push((ScratchView { slot, first, span, writes: spec.writes_output }, spec.needs_initialized));
                 }
-                Ok(placement::launch(&args, &rets, &zeroed, &views, |id| tensors[id].shape.bytes() as u64))
-            })?;
+            }
+            let clear = abi.zeroed_ret_indices.iter().copied().map(usize::from);
+            let effects = placement::launch(&args, &rets, clear, &views, |id| self.bytes(id)).map_err(Error::internal)?;
+            for edge in effects.initialize {
+                self.push_compute(frame, OpRole::Compute, |_, _, _| Ok(vec![edge]))?;
+            }
+            self.push_compute(frame, OpRole::Launch, |_, _, _| Ok(effects.execute))?;
         }
         Ok(())
     }

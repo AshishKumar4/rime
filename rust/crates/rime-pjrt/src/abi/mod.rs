@@ -241,6 +241,25 @@ unsafe fn field<S, F: Copy>(from: *const S, at: usize, _of: fn(&S) -> &F) -> Opt
     }
 }
 
+/// Borrow a complete PJRT program for the duration of one compile.
+/// Both the online and offline API accept generic MLIR text, bytecode
+/// and portable StableHLO artifacts through the same decoder.
+///
+/// # Safety
+///
+/// The caller retains the program and its buffers for the call.
+unsafe fn program_bytes<'a>(program: *const PJRT_Program) -> Result<&'a [u8], Error> {
+    // SAFETY: the same caller supplies the sized struct and both byte arrays.
+    unsafe {
+        let p = whole(program)?;
+        let format = elements((*p).format.cast::<u8>(), (*p).format_size)?;
+        if !matches!(format, b"mlir" | b"stablehlo" | b"vhlo") {
+            return Err(Error::unimplemented(format!("programs in the format {}", String::from_utf8_lossy(format))));
+        }
+        elements((*p).code.cast_const().cast::<u8>(), (*p).code_size)
+    }
+}
+
 /// An error if `pointer` is null.
 fn present<T>(pointer: *const T) -> Result<(), Error> {
     if pointer.is_null() { Err(Error::invalid("a pointer is null")) } else { Ok(()) }
@@ -1839,12 +1858,7 @@ functions! {
 
     fn client_compile(args: PJRT_Client_Compile_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        let program = whole((*args).program)?;
-        let format = text((*program).format, (*program).format_size)?;
-        if format != "mlir" {
-            return Err(Error::unimplemented(format!("programs in the format {format}")));
-        }
-        let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
+        let code = program_bytes((*args).program)?;
         let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
         (*args).executable = client.loaded(client.client.compile(code, options)?)?;
     }
@@ -2208,12 +2222,7 @@ functions! {
 
     fn offline_compile(args: PJRT_Compile_Args) {
         let topology: &TopologyHandle = behind((*args).topology)?;
-        let program = whole((*args).program)?;
-        let format = text((*program).format, (*program).format_size)?;
-        if format != "mlir" {
-            return Err(Error::unimplemented(format!("programs in the format {format}")));
-        }
-        let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
+        let code = program_bytes((*args).program)?;
         let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
         let executable = Executable::compile_offline(&topology.target, code, options)?;
         (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::new(executable))?)).cast();

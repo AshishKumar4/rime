@@ -179,11 +179,27 @@ theorem sum_le_of_apart {size : ℕ} {l : List (ℕ × ℕ)}
   rw [Finset.mem_range]
   omega
 
-/-- `bytes` rounded up to whole blocks of 256. -/
-def blocks (bytes : ℕ) : ℕ := (bytes + 255) / 256 * 256
+/-- Round the requested byte count to an arena's allocation units. -/
+def blocks (unit bytes : ℕ) : ℕ :=
+  if bytes % unit = 0 then bytes else bytes + (unit - bytes % unit)
 
-theorem blocks_mono {a b : ℕ} (h : a ≤ b) : blocks a ≤ blocks b := by
-  unfold blocks; omega
+/-- Rounding cannot pass a later aligned address. A positive remainder
+plus the distance to that address is at least one allocation unit. -/
+theorem blocks_fit {unit start bytes stop : ℕ} (hs : start % unit = 0)
+    (he : stop % unit = 0) (hle : start + bytes ≤ stop) :
+    start + blocks unit bytes ≤ stop := by
+  unfold blocks
+  split
+  · exact hle
+  · rename_i hr
+    have hd : unit ∣ bytes % unit + (stop - (start + bytes)) := by
+      apply Nat.dvd_of_mod_eq_zero
+      rw [Nat.mod_add_mod, show bytes + (stop - (start + bytes)) = stop - start by omega]
+      have he' : (start + (stop - start)) % unit = 0 := by rwa [Nat.add_sub_of_le (by omega : start ≤ stop)]
+      rw [Nat.add_mod, hs, Nat.zero_add, Nat.mod_mod] at he'
+      exact he'
+    have := Nat.le_of_dvd (by omega) hd
+    omega
 
 /-- Whether two stretches of memory, each a start and a length, have a byte in common. -/
 def Share (a b : ℕ × ℕ) : Prop := 0 < a.2 ∧ 0 < b.2 ∧ a.1 < b.1 + b.2 ∧ b.1 < a.1 + a.2
@@ -197,12 +213,28 @@ theorem share_iff {a b : ℕ × ℕ} : Share a b ↔ ∃ x, x ∈ bytesOf a ∧ 
     omega
 
 /-- Stretches that start at whole blocks and share no byte share no block. -/
-theorem blocks_apart {a b : ℕ × ℕ} {a' b' : ℕ} (ha : a.1 % 256 = 0) (hb : b.1 % 256 = 0)
+theorem blocks_apart {unit : ℕ} {a b : ℕ × ℕ} {a' b' : ℕ} (ha : a.1 % unit = 0) (hb : b.1 % unit = 0)
     (h : ¬ Share a b) (ha' : a' ≤ a.2) (hb' : b' ≤ b.2) :
-    Disjoint (bytesOf (a.1, blocks a')) (bytesOf (b.1, blocks b')) := by
+    Disjoint (bytesOf (a.1, blocks unit a')) (bytesOf (b.1, blocks unit b')) := by
   rw [Finset.disjoint_left]
   intro x hx hy
-  simp only [bytesOf, Finset.mem_Ico, blocks, Share] at *
-  omega
+  simp only [bytesOf, Finset.mem_Ico] at hx hy
+  have hz : blocks unit 0 = 0 := by simp [blocks]
+  have ha0 : 0 < a.2 := by
+    by_contra hn
+    rw [show a' = 0 by omega, hz] at hx
+    omega
+  have hb0 : 0 < b.2 := by
+    by_contra hn
+    rw [show b' = 0 by omega, hz] at hy
+    omega
+  apply h
+  refine ⟨ha0, hb0, ?_, ?_⟩
+  · by_contra hn
+    have := blocks_fit hb ha (show b.1 + b' ≤ a.1 by omega)
+    omega
+  · by_contra hn
+    have := blocks_fit ha hb (show a.1 + a' ≤ b.1 by omega)
+    omega
 
 end Rime.Graph

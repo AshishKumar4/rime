@@ -107,17 +107,9 @@ where
     results.into_iter().flatten().collect()
 }
 
-pub(crate) struct PlanCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    label: &'static str,
-}
+pub(crate) use crate::wire::WireReader as PlanCursor;
 
 impl<'a> PlanCursor<'a> {
-    pub(crate) fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
     pub(crate) fn new(
         bytes: &'a [u8],
         expected_magic: &[u8; 4],
@@ -131,68 +123,30 @@ impl<'a> PlanCursor<'a> {
         } else {
             bytes
         };
-        let mut cur = Self {
-            bytes,
-            pos: 0,
-            label,
-        };
-        let magic = cur.read_exact::<4>()?;
-        if &magic != expected_magic {
-            return Err(XlaError::Wire(format!("bad {label} magic")));
-        }
-        let ver = cur.read_u32()?;
-        if ver != RIME_XLA_ABI_VERSION {
-            return Err(XlaError::Wire(format!(
-                "unsupported {label} ABI version {ver} (expected {RIME_XLA_ABI_VERSION})"
-            )));
-        }
-        Ok(cur)
-    }
-
-    pub(crate) fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], XlaError> {
-        let end = self
-            .pos
-            .checked_add(N)
-            .ok_or_else(|| XlaError::Wire(format!("{} cursor overflow", self.label)))?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| XlaError::Wire(format!("truncated {}", self.label)))?;
-        self.pos = end;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
-    }
-
-    pub(crate) fn read_u8(&mut self) -> Result<u8, XlaError> {
-        Ok(self.read_exact::<1>()?[0])
-    }
-
-    pub(crate) fn read_bool(&mut self) -> Result<bool, XlaError> {
-        match self.read_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            v => Err(XlaError::Wire(format!(
-                "invalid bool byte {v} in {}",
-                self.label
-            ))),
-        }
-    }
-
-    pub(crate) fn read_u16(&mut self) -> Result<u16, XlaError> {
-        Ok(u16::from_le_bytes(self.read_exact::<2>()?))
-    }
-
-    pub(crate) fn read_u32(&mut self) -> Result<u32, XlaError> {
-        Ok(u32::from_le_bytes(self.read_exact::<4>()?))
-    }
-
-    pub(crate) fn read_u64(&mut self) -> Result<u64, XlaError> {
-        Ok(u64::from_le_bytes(self.read_exact::<8>()?))
+        Self::frame(bytes, expected_magic, label)
     }
 
     pub(crate) fn read_wire<T: WireCodec>(&mut self) -> Result<T, XlaError> {
         T::wire_decode(self)
+    }
+
+    /// Field names determine both width and the set of permitted bits.
+    pub(crate) fn bits<const N: usize>(&mut self) -> Result<[bool; N], XlaError> {
+        const { assert!(N > 0 && N <= u16::BITS as usize); }
+        let flags = if N <= 8 { u16::from(self.read_u8()?) } else { self.read_u16()? };
+        if flags.checked_shr(N as u32).is_some_and(|high| high != 0) {
+            return Err(XlaError::Wire(format!("unknown {} flags {flags:#x}", self.label)));
+        }
+        Ok(std::array::from_fn(|i| (flags >> i) & 1 != 0))
+    }
+
+    pub(crate) fn non_default<T: WireCodec + PartialEq>(&mut self, present: bool, default: T) -> Result<T, XlaError> {
+        if !present { return Ok(default); }
+        let value = self.read_wire()?;
+        if value == default {
+            return Err(XlaError::Wire(format!("redundant {} extension", self.label)));
+        }
+        Ok(value)
     }
 
     pub(crate) fn read_flags_u8(&mut self, bits: u32, label: &str) -> Result<u8, XlaError> {
@@ -203,36 +157,9 @@ impl<'a> PlanCursor<'a> {
         Ok(flags)
     }
 
-    pub(crate) fn read_flags_u16(&mut self, bits: u32, label: &str) -> Result<u16, XlaError> {
-        let flags = self.read_u16()?;
-        if bits < 16 && (flags >> bits) != 0 {
-            return Err(XlaError::Wire(format!("unknown {label} flags {flags:#x}")));
-        }
-        Ok(flags)
-    }
-
     pub(crate) fn read_bytes_bounded(&mut self, count: usize, label: &str) -> Result<Vec<u8>, XlaError> {
-        if count > self.remaining() {
-            return Err(XlaError::Wire(format!(
-                "{label} length {count} exceeds remaining {} bytes",
-                self.remaining()
-            )));
-        }
-        let end = self.pos + count;
-        let out = self.bytes[self.pos..end].to_vec();
-        self.pos = end;
-        Ok(out)
-    }
-
-    pub(crate) fn finish(self) -> Result<(), XlaError> {
-        if self.pos != self.bytes.len() {
-            return Err(XlaError::Wire(format!(
-                "{} trailing bytes in {}",
-                self.bytes.len() - self.pos,
-                self.label
-            )));
-        }
-        Ok(())
+        self.read_slice(count).map(<[u8]>::to_vec)
+            .map_err(|_| XlaError::Wire(format!("truncated {label}")))
     }
 }
 
@@ -246,7 +173,94 @@ pub(crate) trait WireTag: Copy {
 pub(crate) trait WireCodec: Sized {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError>;
     fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError>;
+
+    fn write_slice(items: &[Self], out: &mut Vec<u8>) -> Result<(), XlaError> {
+        items.iter().try_for_each(|x| x.wire_encode(out))
+    }
+
+    fn read_slice(cur: &mut PlanCursor<'_>, len: usize) -> Result<Vec<Self>, XlaError> {
+        // No preallocation from an untrusted variable-length record count.
+        let mut items = Vec::new();
+        for _ in 0..len { items.push(cur.read_wire()?); }
+        Ok(items)
+    }
 }
+
+impl<T: WireCodec> WireCodec for Vec<T> {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        let len = u32::try_from(self.len()).map_err(|_| XlaError::Wire("wire list length overflow".into()))?;
+        len.wire_encode(out)?;
+        T::write_slice(self, out)
+    }
+
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        let len = cur.read_remaining_bounded_count(1, "wire list")?;
+        T::read_slice(cur, len)
+    }
+}
+
+macro_rules! wire_record {
+    ($name:ty { $($field:ident),+ $(,)? }) => {
+        impl $crate::stage4_bridge::WireCodec for $name {
+            fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), $crate::XlaError> {
+                let Self { $($field),+ } = self;
+                $($crate::stage4_bridge::write_wire(out, $field)?;)+
+                Ok(())
+            }
+
+            fn wire_decode(cur: &mut $crate::stage4_bridge::PlanCursor<'_>) -> Result<Self, $crate::XlaError> {
+                Ok(Self { $($field: cur.read_wire()?),+ })
+            }
+        }
+    };
+}
+
+macro_rules! wire_variants {
+    (@put $out:ident [$($field:ident),+]) => {
+        $($crate::stage4_bridge::write_wire($out, $field)?;)+
+    };
+    (@put $out:ident [$($field:ident),+] $codec:ident) => {
+        $codec::write($out, $($field),+)?;
+    };
+    (@get $cur:ident $variant:ident [$($field:ident),+]) => {
+        Self::$variant { $($field: $cur.read_wire()?),+ }
+    };
+    (@get $cur:ident $variant:ident [$($field:ident),+] $codec:ident) => {{
+        let ($($field),+) = $codec::read($cur)?;
+        Self::$variant { $($field),+ }
+    }};
+    (@variant $cur:ident $variant:ident) => { Self::$variant };
+    (@variant $cur:ident $variant:ident ($($arg:ident),+)) => {{
+        $(let $arg = $cur.read_wire()?;)+
+        Self::$variant($($arg),+)
+    }};
+    (@variant $cur:ident $variant:ident {$($field:ident),+} $($codec:ident)?) => {
+        $crate::stage4_bridge::wire_variants!(@get $cur $variant [$($field),+] $($codec)?)
+    };
+    ($name:ty { $($tag:literal => $variant:ident $(($($arg:ident),+))? $({$($field:ident),+} $(via $codec:ident)?)?),+ $(,)? }) => {
+        impl $crate::stage4_bridge::WireCodec for $name {
+            fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), $crate::XlaError> {
+                match self {
+                    $(Self::$variant $(($($arg),+))? $({$($field),+})? => {
+                        out.push($tag);
+                        $($($crate::stage4_bridge::write_wire(out, $arg)?;)+)?
+                        $($crate::stage4_bridge::wire_variants!(@put out [$($field),+] $($codec)?);)?
+                    })+
+                }
+                Ok(())
+            }
+
+            fn wire_decode(cur: &mut $crate::stage4_bridge::PlanCursor<'_>) -> Result<Self, $crate::XlaError> {
+                Ok(match cur.read_u8()? {
+                    $($tag => $crate::stage4_bridge::wire_variants!(@variant cur $variant
+                        $(($($arg),+))? $({$($field),+} $($codec)?)?),)+
+                    tag => return Err($crate::XlaError::Wire(format!("unknown {} tag {tag}", stringify!($name)))),
+                })
+            }
+        }
+    };
+}
+pub(crate) use {wire_record, wire_variants};
 
 pub(crate) fn write_wire<T: WireCodec>(out: &mut Vec<u8>, val: &T) -> Result<(), XlaError> {
     val.wire_encode(out)
@@ -295,6 +309,76 @@ pub(crate) fn read_plan_header<'a>(
     let max_smem_bytes = cur.read_u32()?;
     let sm_count = cur.read_u32()?;
     Ok((cur, target_sm, max_smem_bytes, sm_count))
+}
+
+/// A plan's tag, the complete nested Rust record, and its wire order.
+/// Fields have the codec of their declared type. Bits use the position
+/// in the declaration, including derived presence bits. Only dependent
+/// fields, e.g. a payload selected by its preceding mask, need a custom
+/// reader or writer. Exhaustive destructuring also checks new fields.
+macro_rules! plan_codec {
+    ($name:ident($out:ident, $cur:ident, $target:ident) {
+        $($tag:ident => $variant:ident {
+            $($field:ident $(: $record:ident { $($inner:ident),* $(,)? })?),* $(,)?
+        } { $($part:ident $body:tt)* })*
+    }) => {
+        impl $name {
+            fn write_fields(&self, $out: &mut Vec<u8>) -> Result<(), crate::XlaError> {
+                match self {
+                    $(Self::$variant { $($field $(: $record { $($inner),* })?),* } => {
+                        let _ = $target;
+                        $out.push($tag);
+                        $(crate::stage4_bridge::wire_part!(put $out $part $body);)*
+                    })*
+                }
+                Ok(())
+            }
+
+            fn read_fields($cur: &mut crate::stage4_bridge::PlanCursor<'_>, $target: TargetSm)
+                -> Result<Self, crate::XlaError>
+            {
+                match $cur.read_u8()? {
+                    $($tag => {
+                        $(crate::stage4_bridge::wire_part!(get $cur $part $body);)*
+                        Ok(Self::$variant { $($field $(: $record { $($inner),* })?),* })
+                    })*
+                    tag => Err(crate::XlaError::Wire(format!("unknown {} tag {tag}", stringify!($name)))),
+                }
+            }
+        }
+    };
+}
+
+macro_rules! wire_part {
+    (bit $b:ident) => { *$b };
+    (bit $b:ident = $value:expr) => { $value };
+    (put $out:ident fields($($f:ident),+)) => {
+        $(crate::stage4_bridge::write_wire($out, $f)?;)+
+    };
+    (get $cur:ident fields($($f:ident),+)) => { $(let $f = $cur.read_wire()?;)+ };
+    (put $out:ident bits($($b:ident $(= $value:expr)?),+)) => {
+        crate::stage4_bridge::write_bits($out, [$(crate::stage4_bridge::wire_part!(bit $b $(= $value)?)),+]);
+    };
+    (get $cur:ident bits($($b:ident $(= $value:expr)?),+)) => {
+        let [$($b),+] = $cur.bits()?;
+    };
+    (put $out:ident write { $($s:tt)* }) => { $($s)* };
+    (get $cur:ident read { $($s:tt)* }) => { $($s)* };
+    (put $out:ident read $body:tt) => {};
+    (get $cur:ident write $body:tt) => {};
+    (put $out:ident optional($($f:ident),+)) => {
+        $(if let Some(value) = $f { crate::stage4_bridge::write_wire($out, value)?; })+
+    };
+    (get $cur:ident optional($($f:ident),+)) => {
+        $(let $f = $f.then(|| $cur.read_wire()).transpose()?;)+
+    };
+}
+pub(crate) use {plan_codec, wire_part};
+
+pub(crate) fn write_bits<const N: usize>(out: &mut Vec<u8>, bits: [bool; N]) {
+    const { assert!(N > 0 && N <= u16::BITS as usize); }
+    let flags = pack_flags_u16(&bits).to_le_bytes();
+    out.extend_from_slice(&flags[..N.div_ceil(8)]);
 }
 
 macro_rules! wire_enum {
@@ -348,6 +432,13 @@ impl WireCodec for u8 {
     fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
         cur.read_u8()
     }
+    fn write_slice(items: &[Self], out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.extend_from_slice(items);
+        Ok(())
+    }
+    fn read_slice(cur: &mut PlanCursor<'_>, len: usize) -> Result<Vec<Self>, XlaError> {
+        Ok(cur.read_slice(len)?.to_vec())
+    }
 }
 
 impl WireCodec for u16 {
@@ -400,27 +491,21 @@ impl WireCodec for Program {
     }
 }
 
-impl WireCodec for Option<u32> {
-    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
-        match self {
-            Some(v) => {
-                out.push(1);
-                v.wire_encode(out)
-            }
-            None => {
-                out.push(0);
+macro_rules! optional_wire {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl WireCodec for Option<$ty> {
+            fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+                self.is_some().wire_encode(out)?;
+                if let Some(value) = self { value.wire_encode(out)?; }
                 Ok(())
             }
+            fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+                cur.read_bool()?.then(|| cur.read_wire()).transpose()
+            }
         }
-    }
-    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
-        if cur.read_bool()? {
-            Ok(Some(cur.read_u32()?))
-        } else {
-            Ok(None)
-        }
-    }
+    )+};
 }
+optional_wire!(u32, String, crate::wire::KernelMetrics, rime_fusion::ir::ValueId);
 
 impl WireCodec for AttentionMask {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
@@ -1703,18 +1788,38 @@ fn validate_stage4_launch_sequence(
     for s in scratch_buffers {
         s.validate()?;
     }
-    validate_composite_aliases(
+    let sources = validate_composite_aliases(
         composite_operands.len(),
         composite_results.len(),
         composite_aliases,
         composite_name,
     )?;
+    // A launch writing an aliased result consumes the previous value
+    // of its source. A later launch must not read that value again.
+    // Use the composite-wide numbers, even when stores were dropped or
+    // retained in an order different from the source program's.
+    let mut overwritten = BTreeSet::new();
 
     let mut initialized = ScratchIntervals::new(scratch_buffers.len());
     let mut covered_results = vec![false; composite_results.len()];
     let mut evaluated_all = Vec::with_capacity(launches.len());
 
     for (li, stage) in launches.iter().enumerate() {
+        if let Some(old) = stage.operand_indices.iter().find(|&i| overwritten.contains(i)) {
+            return Err(XlaError::Verification(format!(
+                "{composite_name} launch {li} reads operand {old} after an aliased result replaced it"
+            )));
+        }
+        for (local, index) in stage.result_indices.iter().enumerate() {
+            if let Some(&source) = sources.get(index) {
+                if stage.formal_abi.zeroed_ret_indices.iter().any(|&i| usize::from(i) == local) {
+                    return Err(XlaError::Verification(format!(
+                        "{composite_name} cannot clear retained result {index} over operand {source}"
+                    )));
+                }
+                overwritten.insert(source);
+            }
+        }
         if smem_limit > 0 && stage.formal_abi.smem_bytes > smem_limit {
             return Err(XlaError::Verification(format!(
                 "Stage 4 {composite_name} launch {li} SMEM {} B exceeds target smem_per_block_optin {} B",
@@ -2752,6 +2857,25 @@ mod tests {
             .outcome,
             PlanOutcome::Declined(_)
         ));
+        // A retained output may use the source's last read, including
+        // after preceding launches that read the same source. Moving
+        // the donation to the first launch would change the second.
+        let mut update = k0.formal_abi.clone();
+        update.allowed_aliases.push(rime_ptx::codegen::abi::AliasRule {
+            arg_index: 0, ret_index: 0, required: false,
+        });
+        let produce = |result_indices: &'static [u32], scratch_bindings: &'static [(u32, u64)]| {
+            Stage4LaunchPlan { formal_abi: &update, result_indices, scratch_bindings, ..planned_stages[0] }
+        };
+        let retained = [produce(&[1], &[(0, 0)]), produce(&[0], &[(0, 512)])];
+        for result_index in [0, 1] {
+            let alias = OutputAlias { result_index, operand_index: 0 };
+            let outcome = finalize_stage4_plan_launches(&plan_req, TargetSm::Sm103a, vec![alias], scratch.clone(),
+                &retained, b"retained".to_vec(), b"rime.xla.test.retained", "rime.test_multi_scratch", false)
+                .unwrap().outcome;
+            assert_eq!(matches!(outcome, PlanOutcome::Accepted(_)), result_index == 0);
+        }
+
         // Plan-time admission rejects consumer running before producer without a zero region.
         let uninit_stages = [
             Stage4LaunchPlan { scratch_bindings: &[(0, 512)], ..planned_stages[1] },

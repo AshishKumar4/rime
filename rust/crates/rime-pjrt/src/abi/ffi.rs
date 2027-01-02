@@ -272,6 +272,9 @@ impl Workload {
                 words.iter().copied().map(word).collect::<Result<Vec<_>, _>>()
             };
             match field {
+                // Only the submitted row descriptors are public. Physical
+                // destinations are derived for each compiled cache.
+                WorkField::Destinations(_) => return Err(bad()),
                 WorkField::DecodeSteps => work.decode_steps = Some(scalar()?),
                 WorkField::LoopPasses => work.loop_passes = Some(scalar()?),
                 WorkField::EarlyExit => work.early_exit = Some(scalar()?),

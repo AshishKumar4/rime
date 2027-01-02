@@ -1498,6 +1498,7 @@ impl Fuser<'_> {
         for mut next in frame.work.drain(..) {
             let mut update_inputs: Vec<usize> = next.updates().into_iter().map(|(_, input)| input).collect();
             if matches!(&next.doing, Doing::Node(Node { op: Op::DynamicUpdateSlice | Op::Scatter(_), .. }))
+                && !matches!(&next.doing, Doing::Node(Node { op: Op::Scatter(Scatter { by: Some(Binary::Add), .. }), .. }))
                 && !next.reads.is_empty()
             {
                 update_inputs.push(0);
@@ -1584,7 +1585,7 @@ impl Fuser<'_> {
             work
         });
         let work: Vec<Work> = work.collect();
-        let (items, mut groups) = self.fuse_work_to_groups(&args, work, &results, aliases, splats);
+        let (items, mut groups) = self.fuse_work_to_groups(&args, work, &results, aliases, splats, splat_consts);
         let mut frame_defined: HashSet<Value> = HashSet::new();
         let mut mutated_in_frame: HashSet<Value> = HashSet::new();
         let mut reads_by_value: HashMap<Value, Vec<usize>> = HashMap::new();
@@ -1691,6 +1692,7 @@ impl Fuser<'_> {
         results: &[Value],
         aliases: &[(Value, Value)],
         splats: &mut HashMap<Value, Vec<u8>>,
+        splat_consts: &HashMap<Value, u64>,
     ) -> (Vec<Result<Work, usize>>, Vec<Option<Group>>) {
         let frame_args: HashSet<Value> = args.iter().map(|&v| self.views.viewed(v).0).collect();
         let frame_results: HashSet<Value> = results.iter().copied().collect();
@@ -1725,6 +1727,7 @@ impl Fuser<'_> {
             use_counts: HashMap::new(),
             view_parent: HashMap::new(),
             splats,
+            splat_consts,
             fuser: self,
         };
         let mut makes: Vec<(Value, Making)> = Vec::new();
@@ -4121,6 +4124,7 @@ struct Pass<'f, 'p> {
     view_parent: HashMap<Value, Value>,
     /// 0-D scalar splat constant bytes for O(1) neutral-initializer checks on parallel reductions.
     splats: &'f mut HashMap<Value, Vec<u8>>,
+    splat_consts: &'f HashMap<Value, u64>,
 }
 
 /// How a node of a frame makes its results, for what computing one again at several places costs.
@@ -5559,7 +5563,13 @@ impl Pass<'_, '_> {
         }
         let by = scatter.by.and_then(binary);
         part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by, unique: scatter.unique });
-        self.updated(part, asks, into, node);
+        if scatter.by == Some(Binary::Add) && self.splat_consts.get(&into) == Some(&0) {
+            // The fresh result carries the fill through the launch ABI.
+            let group = self.group(vec![part], &node.results);
+            for ask in asks { self.ask((group, 0), ask); }
+        } else {
+            self.updated(part, asks, into, node);
+        }
     }
 
     /// Has `part`, which asks for `asks`, update `into` where it is to `node`'s result.

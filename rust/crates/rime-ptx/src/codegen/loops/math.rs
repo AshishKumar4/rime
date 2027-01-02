@@ -264,6 +264,12 @@ impl Writer {
         self.statements.push(PtxStmt::Op { guard: None, inst });
     }
 
+    pub(super) fn guarded(&mut self, pred: &str, inst: PtxInst) {
+        self.flush();
+        let guard = Some(Guard { pred: pred.into(), negated: false });
+        self.statements.push(PtxStmt::Op { guard, inst });
+    }
+
     pub(super) fn branch(&mut self, target: &str, predicate: Option<(&str, bool)>) {
         let at = self.position();
         self.branch_at(at, target, predicate);

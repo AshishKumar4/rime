@@ -275,7 +275,7 @@ impl Writer<'_> {
         let Shape { element, dims } = self.to.values[value].clone();
         let (word, cast, mut shape) = match element.bytes() {
             4 => (Element::U32, Op::Bitcast, dims.clone()),
-            1 => (Element::U8, Op::Bitcast, dims.clone()),
+            1 if element.width() == 8 => (Element::U8, Op::Bitcast, dims.clone()),
             _ => (Element::U8, Op::BitcastBytes, dims.clone()),
         };
         if matches!(cast, Op::BitcastBytes) { shape.push(element.bytes() as u64); }

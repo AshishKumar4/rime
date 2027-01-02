@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, LayoutTransfer, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
+use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, LayoutKernels, LayoutTransfer, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Constant, StageTilesPlan, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
@@ -106,7 +106,7 @@ struct Device {
     gpu: Gpu,
     /// Layout conversions are loaded on the device that owns their
     /// addresses. Their word type depends on the actual input alignment.
-    layout_kernels: Mutex<HashMap<(LayoutTransfer, rime_xla::loops::Ty), LoadedKernel>>,
+    layout_kernels: LayoutKernels<LoadedKernel>,
     physical: DeviceTarget,
     /// What it is called.
     kind: String,
@@ -217,7 +217,7 @@ impl Device {
         gpu.share_workspace()?;
         Ok(Self {
             physical: Self::target(&gpu)?,
-            layout_kernels: Mutex::default(),
+            layout_kernels: LayoutKernels::default(),
             kind: gpu.context().device_name()?,
             limit: gpu.free_memory()?,
             work: Arc::new(Mutex::new(gpu.stream()?)),
@@ -534,23 +534,16 @@ impl Backend for Cuda {
         let to = output.as_any().downcast_ref::<CudaMemory>().and_then(|m| m.tensor.as_ref())
             .ok_or_else(|| Error::internal("empty layout destination"))?;
         let ty = transfer.word(from.storage().cu_deviceptr(), to.storage().cu_deviceptr());
-        let kernel = {
-            let mut loaded = lock(&owner.layout_kernels);
-            match loaded.entry((transfer.clone(), ty)) {
-                std::collections::hash_map::Entry::Occupied(at) => at.get().clone(),
-                std::collections::hash_map::Entry::Vacant(at) => {
-                    let target = compilation_device(&[owner.physical])?;
-                    let code = rime_xla::loops::compile_loops(&transfer.loops(ty), &target)
-                        .map_err(|e| Error::internal(e.to_string()))?.kernel;
-                    #[allow(unsafe_code)]
-                    // SAFETY: the same certified emission supplies both PTX and ABI.
-                    let kernel = unsafe { LoadedKernel::load_ptx(
-                        &owner.gpu, &code.ptx_text, &code.symbol, &code.formal_abi, code.module.target_sm,
-                    ) }.map_err(failed)?;
-                    at.insert(kernel).clone()
-                }
-            }
-        };
+        let kernel = owner.layout_kernels.get_or_build((transfer.clone(), ty), || {
+            let target = compilation_device(&[owner.physical])?;
+            let code = rime_xla::loops::compile_loops(&transfer.loops(ty), &target)
+                .map_err(|e| Error::internal(e.to_string()))?.kernel;
+            #[allow(unsafe_code)]
+            // SAFETY: the same certified emission supplies both PTX and ABI.
+            unsafe { LoadedKernel::load_ptx(
+                &owner.gpu, &code.ptx_text, &code.symbol, &code.formal_abi, code.module.target_sm,
+            ) }.map_err(failed)
+        })?;
         let view = |tensor: &Tensor, bytes: usize| {
             let words = bytes as u64 / ty.bytes();
             let dtype = rime_xla::loops::Buffer { ty, count: words }.contract().dtype;
@@ -826,6 +819,8 @@ struct Part {
     direct_tiles: Vec<StageTilesPlan>,
     loop_slot: Option<usize>,
     work_inputs: HashMap<WorkField, usize>,
+    /// Offset of each distinct cache row map in the graph's auxiliary table.
+    cache_rows: RowTables,
     /// Pre-allocated scratch for zero-allocation derived-gate `DimExpr` evaluation (`> 64` nodes).
     eval_scratch: Mutex<Vec<i64>>,
     /// Monotonic replay sequence number written into `DynamicWorkHeader::step_seq`.
@@ -1126,11 +1121,17 @@ enum Given {
     Output(usize),
 }
 
+type RowTables = BTreeMap<rime_runtime::rime_graph::placement::CacheRows, (u32, u32)>;
+
 /// Every graph edge initially carries bytes, including copies of live
 /// counters into results. The consuming kernel or control op types them.
-fn live_input(step: &mut Step, tensor: &Shaped) -> Result<Option<Value>, RuntimeError> {
+fn live_input(step: &mut Step, tensor: &Shaped, cache: &RowTables) -> Result<Option<Value>, RuntimeError> {
     let value = match tensor.constant {
         Some(Constant::Work(WorkField::Rows)) => step.dynamic_work_rows_view()?,
+        Some(Constant::Work(WorkField::Destinations(rows))) => {
+            let (index, count) = cache[&rows];
+            step.dynamic_work_aux_view(index, count, BufferDType::U32)?
+        }
         Some(Constant::Work(field)) => {
             let header = step.dynamic_work_header()?;
             let (offset, words) = match field {
@@ -1139,7 +1140,7 @@ fn live_input(step: &mut Step, tensor: &Shaped) -> Result<Option<Value>, Runtime
                 WorkField::EarlyExit => (dynamic_work::OFF_EARLY_EXIT_MASK, 1),
                 WorkField::DecodeSteps => (dynamic_work::OFF_DECODE_STEPS, 1),
                 WorkField::MoeCounts => (dynamic_work::OFF_MOE_ACTIVE_TOKENS, 2),
-                WorkField::Rows => unreachable!(),
+                WorkField::Rows | WorkField::Destinations(_) => unreachable!(),
             };
             step.dynamic_work_words(header, offset.into(), words)?
         }
@@ -1190,12 +1191,25 @@ impl Part {
                 }
             }
         }
+        let mut cache_rows = RowTables::new();
+        let mut aux = u32::try_from(compiled.program.dynamic_inputs.len())
+            .map_err(|_| Error::invalid("too many extent words"))?;
+        for (&field, &size) in &work_inputs {
+            if let WorkField::Destinations(rows) = field {
+                let length = u32::try_from(size).map_err(|_| Error::invalid("cache update count exceeds u32"))?;
+                cache_rows.insert(rows, (0, length));
+            }
+        }
+        for (index, length) in cache_rows.values_mut() {
+            *index = aux;
+            aux = aux.checked_add(*length).ok_or_else(|| Error::invalid("cache row table exceeds device index range"))?;
+        }
         let decode_rows = work_inputs.get(&WorkField::Rows).copied().unwrap_or(0) / 3;
         if !compiled.program.dynamic_inputs.is_empty() || !compiled.stage_tiles.is_empty() || !work_inputs.is_empty() {
             step.dynamic_work_header_with(DynamicWorkTables {
                 rows: u32::try_from(decode_rows).map_err(|_| Error::invalid("row table exceeds device index range"))?,
                 stages: u32::try_from(compiled.stage_tiles.len()).map_err(|_| Error::invalid("too many stage words"))?,
-                aux: u32::try_from(compiled.program.dynamic_inputs.len()).map_err(|_| Error::invalid("too many extent words"))?,
+                aux,
             }).map_err(failed)?;
         }
         let mut loop_slot = None;
@@ -1218,7 +1232,7 @@ impl Part {
             }
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
-            if let Some(live) = live_input(&mut step, &compiled.tensors[tensor]).map_err(failed)? {
+            if let Some(live) = live_input(&mut step, &compiled.tensors[tensor], &cache_rows).map_err(failed)? {
                 if let Some(Constant::LoopPasses(slot)) = compiled.tensors[tensor].constant {
                     loop_slot = Some(slot);
                 }
@@ -1292,6 +1306,7 @@ impl Part {
             direct_tiles: compiled.direct_tiles.clone(),
             loop_slot,
             work_inputs,
+            cache_rows,
             eval_scratch: Mutex::new(vec![0i64; max_nodes]),
             step_seq: AtomicU64::new(0),
             watch: None,
@@ -1882,11 +1897,17 @@ fn launch(
     step.launch_with_scratch(loaded, &args, &rets, scratch, &scalars)
 }
 
+struct Arguments<'a> {
+    tensors: Vec<&'a Tensor>,
+    destinations: Vec<u32>,
+}
+
 impl Part {
     /// What its graph is to run on, which is then ready for it.
-    fn arguments<'r>(&self, run: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn arguments<'r>(&self, run: &'r Run) -> Result<Arguments<'r>, Error> {
         let Run { inputs, outputs, after, .. } = run;
         let work = run.context.as_ref().and_then(|ctx| ctx.workload.as_ref());
+        let mut destinations = Vec::new();
         if work.is_some() || !self.work_inputs.is_empty() {
             for (field, supplied) in [
                 (WorkField::Rows, work.is_some_and(|w| w.rows.is_some())),
@@ -1897,7 +1918,8 @@ impl Part {
                 (WorkField::EarlyExit, work.is_some_and(|w| w.early_exit.is_some())),
             ] {
                 let implicit = self.loop_slot.is_some() && matches!(field, WorkField::LoopPasses | WorkField::EarlyExit);
-                let required = self.work_inputs.contains_key(&field);
+                let required = self.work_inputs.contains_key(&field)
+                    || (field == WorkField::Rows && !self.cache_rows.is_empty());
                 if required && !supplied {
                     return Err(Error::invalid(format!("missing execution input {field:?}")));
                 }
@@ -1905,10 +1927,15 @@ impl Part {
                     return Err(Error::invalid(format!("no {field:?} consumer in executable")));
                 }
             }
-            if let Some(rows) = work.and_then(|w| w.rows.as_ref())
-                && rows.len() > self.work_inputs[&WorkField::Rows] / 3
-            {
-                return Err(Error::invalid("KV rows exceed the compiled row bound"));
+            if let Some(rows) = work.and_then(|w| w.rows.as_ref()) {
+                if self.work_inputs.get(&WorkField::Rows).is_some_and(|&size| rows.len() > size / 3) {
+                    return Err(Error::invalid("KV rows exceed the compiled row bound"));
+                }
+                for (&map, &(_, count)) in &self.cache_rows {
+                    let start = destinations.len();
+                    destinations.resize(start + count as usize, 0);
+                    map.destinations(rows, &mut destinations[start..]).map_err(Error::invalid)?;
+                }
             }
             if let Some(slot) = self.loop_slot
                 && work.and_then(|w| w.loop_passes).is_some_and(|count| count > run.dynamic_extents[slot])
@@ -1930,19 +1957,20 @@ impl Part {
             let tensor = memory.tensor.as_ref();
             arguments.push(tensor.ok_or_else(|| Error::internal("a buffer has no memory"))?);
         }
-        Ok(arguments)
+        Ok(Arguments { tensors: arguments, destinations })
     }
 
-    fn ready<'r>(&self, run: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn ready<'r>(&self, run: &'r Run) -> Result<Arguments<'r>, Error> {
         let arguments = self.arguments(run)?;
         if let Some(graph) = &self.graph {
-            lock(graph).ready(&arguments).map_err(failed)?;
+            lock(graph).ready(&arguments.tensors).map_err(failed)?;
         }
         Ok(arguments)
     }
 
     /// Mark completion on the same stream before releasing its submission lock.
-    fn start(&self, arguments: &[&Tensor], run: &Run, ranks: Option<(&Rendezvous, usize)>) -> Result<Event, Error> {
+    fn start(&self, prepared: &Arguments<'_>, run: &Run, ranks: Option<(&Rendezvous, usize)>) -> Result<Event, Error> {
+        let arguments = prepared.tensors.as_slice();
         if let Some(graph) = &self.graph {
             let mut graph = lock(graph);
             let needs_hosted = self.has_host_work || graph.waits_for_host() || ranks.is_some();
@@ -1983,16 +2011,20 @@ impl Part {
                     [header.moe_active_tokens, header.moe_active_experts] = counts;
                 }
                 let rows = work.and_then(|w| w.rows.as_deref()).unwrap_or_default();
-                header.kv_active_slots = rows.len() as u32;
+                // Cache-only consumers use the resolved auxiliary vector.
+                // Do not advertise raw descriptors in an absent row table.
+                header.kv_active_slots = if patch.rows.is_empty() { 0 } else { rows.len() as u32 };
                 if !rows.is_empty() || work.is_some_and(|w| w.decode_steps.is_some()) {
                     header.flags |= dynamic_work::DYN_FLAG_DECODE_MODE;
                 }
                 if work.is_some_and(|w| w.early_exit.is_some()) {
                     header.flags |= dynamic_work::DYN_FLAG_EARLY_EXIT_ENABLED;
                 }
-                patch.rows[rows.len()..].fill(RowKv::default());
-                for (dst, &[reads, start, page_offset]) in patch.rows.iter_mut().zip(rows) {
-                    *dst = RowKv { reads, start, page_offset };
+                if !patch.rows.is_empty() {
+                    patch.rows[rows.len()..].fill(RowKv::default());
+                    for (dst, &[reads, start, page_offset]) in patch.rows.iter_mut().zip(rows) {
+                        *dst = RowKv { reads, start, page_offset };
+                    }
                 }
                 let mut max_tiles = self.direct_tiles.iter()
                     .map(|plan| plan.eval(&run.dynamic_extents)).max().unwrap_or(0);
@@ -2005,7 +2037,9 @@ impl Part {
                     }
                 }
                 patch.header.num_tiles_x = max_tiles;
-                patch.aux.copy_from_slice(&run.dynamic_extents);
+                let (extents, addresses) = patch.aux.split_at_mut(run.dynamic_extents.len());
+                extents.copy_from_slice(&run.dynamic_extents);
+                addresses.copy_from_slice(&prepared.destinations);
             };
             let mut stream = if needs_hosted {
                 if has_dynamic {
@@ -2364,7 +2398,7 @@ mod tests {
                 let part = Part {
                     device, has_host_work: preview || fail, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
-                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None, work_inputs: HashMap::new(),
+                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None, work_inputs: HashMap::new(), cache_rows: RowTables::new(),
                     eval_scratch: Mutex::default(), step_seq: AtomicU64::new(0),
                 };
                 Ok((part, total))
@@ -2482,7 +2516,7 @@ mod tests {
                 joined: vec![world],
                 given: Vec::new(),
                 code_bytes: 0,
-                stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None, work_inputs: HashMap::new(),
+                stage_tiles: Vec::new(), direct_tiles: Vec::new(), loop_slot: None, work_inputs: HashMap::new(), cache_rows: RowTables::new(),
                 eval_scratch: Mutex::default(),
                 step_seq: AtomicU64::new(0),
             };
@@ -4380,6 +4414,50 @@ mod tests {
                 assert_eq!(got, want);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "uses the stand-in driver"]
+    fn cache_writes_replay_only_exclusive_physical_destinations() {
+        use rime_pjrt::ffi::ExecutionContext;
+        use rime_pjrt::program::{FfiAttr, Program};
+        let cuda = Cuda::open().unwrap();
+        let code = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", arg_attrs = [{tf.aliasing_output = 0 : i32}, {}],
+            function_type = (tensor<4x5x8xf32>, tensor<3x8xf32>) -> tensor<4x5x8xf32>}> ({
+          ^bb0(%cache: tensor<4x5x8xf32>, %x: tensor<3x8xf32>):
+            %out = "stablehlo.custom_call"(%cache, %x) <{api_version = 4 : i32,
+              call_target_name = "rime.paged_kv_write", backend_config = {}}> :
+                (tensor<4x5x8xf32>, tensor<3x8xf32>) -> tensor<4x5x8xf32>
+            "func.return"(%out) : (tensor<4x5x8xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let compiled = rime_pjrt::compile::compile(Program::read(code).unwrap(), &Default::default(), cuda.target()).unwrap();
+        assert_eq!(compiled.aliases[0], Some(0));
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true).unwrap();
+        let parts = rime_pjrt::exchange::Room::run(vec![Arc::clone(&cuda.devices[0])], |peer, device| {
+            Part::load(&compiled, device, &peer, None, 1, &ffi)
+        }).unwrap();
+        let prog = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
+        let cache = cuda.allocate(0, Space::Device, 4 * 5 * 8 * 4).unwrap();
+        let update = cuda.allocate(0, Space::Device, 3 * 8 * 4).unwrap();
+        let replay = |rows: &[i64]| {
+            let bytes = rows.iter().flat_map(|&n| n.to_le_bytes()).collect();
+            let attr = FfiAttr::Array { element: Element::S64, count: rows.len(), bytes };
+            let context = ExecutionContext::from_custom_options(vec![("rime.dynamic_work.rows".into(), attr)]).unwrap();
+            let run = Run {
+                inputs: vec![Arc::clone(&cache), Arc::clone(&update)], outputs: vec![Arc::clone(&cache)],
+                after: vec![], transfers: None, context: Some(context), run_id: 0, dynamic_extents: vec![],
+            };
+            let events = prog.run(vec![run], Invocation::default())?;
+            for event in events { event.wait()?; }
+            let graph = lock(prog.parts[0].graph.as_ref().unwrap());
+            Ok::<_, Error>(graph.dynamic_work_tables_snapshot().unwrap().2.to_vec())
+        };
+        assert_eq!(replay(&[8, 3, 2, 1, 1, 0]).unwrap(), [11, 2, 20]);
+        assert!(replay(&[5, 3, 2, 0, 3, 2]).is_err());
+        assert!(replay(&[0, 0, 4]).is_err());
+        assert_eq!(replay(&[]).unwrap(), [20, 20, 20]);
     }
 
     /// Compiles a bounded-dynamic StableHLO module ONCE on the stand-in CUDA driver and verifies:

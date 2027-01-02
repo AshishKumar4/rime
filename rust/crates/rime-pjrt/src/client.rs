@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
-pub use crate::layout::{ActiveRuns, LayoutTransfer};
+pub use crate::layout::{ActiveRuns, LayoutKernels, LayoutTransfer};
 use crate::layout::Layout;
 use crate::program::{Program, Shape, Space};
 use crate::{Code, Error, serial};
@@ -2139,9 +2139,9 @@ impl Buffer {
     }
 
     fn copy_into(&self, (device, space): (i64, Space), layout: Layout) -> Result<Self, Error> {
-        let transfer = (self.layout != layout).then(|| LayoutTransfer {
-            shape: self.shape.clone(), source: self.layout.clone(), target: layout.clone(),
-        });
+        let transfer = (self.layout != layout).then(|| {
+            LayoutTransfer::new(self.shape.clone(), self.layout.clone(), layout.clone())
+        }).transpose()?;
         let submit = move |backend: &Arc<dyn Backend>, memory: &Arc<dyn Memory>, ready: &Event| {
             match &transfer {
                 Some(plan) => backend.relayout(memory, plan, (device, space), ready),

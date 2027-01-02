@@ -647,17 +647,7 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
             Some(Wanted { name: name.into(), version: COMPOSITE_VERSION, attrs, operands: operands(), results: results() })
         }
         Op::Composite(Composite { name, version, attrs, .. }) => {
-            let attr = |(name, setting): &(String, Setting)| {
-                let value = match setting.clone() {
-                    Setting::Bool(val) => AttrValue::Bool(val),
-                    Setting::Integer(val) => AttrValue::I64(val),
-                    Setting::Float(val) => AttrValue::F64(val),
-                    Setting::Text(val) => AttrValue::Str(val),
-                    Setting::Integers(val) => AttrValue::I64List(val),
-                };
-                (name.clone(), value)
-            };
-            let attrs = attrs.iter().map(attr).collect();
+            let attrs = attrs.iter().map(|(name, value)| (name.clone(), crate::fusion::attr(value))).collect();
             Some(Wanted { name: name.clone(), version: *version, attrs, operands: operands(), results: results() })
         }
         Op::Dot(dot) => {
@@ -1223,7 +1213,7 @@ impl Kernel {
             target,
             operands,
             results,
-            output_aliases: output_aliases.clone(),
+            output_aliases,
             // The driver assembles kernels for the device it finds.
             ptxas_path: None,
             scratch_dir: None,
@@ -1231,20 +1221,9 @@ impl Kernel {
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let mut updates = Vec::new();
         let mut optional_updates = Vec::new();
-        for alias in &output_aliases {
-            let pair = (alias.result_index as usize, alias.operand_index as usize);
-            let required = compiled.emitted.iter().any(|emitted| {
-                emitted.kernel.formal_abi.allowed_aliases.iter().any(|rule| {
-                    rule.required
-                        && emitted.results.get(usize::from(rule.ret_index)) == Some(&alias.result_index)
-                        && emitted.operands.get(usize::from(rule.arg_index)) == Some(&alias.operand_index)
-                })
-            });
-            if required {
-                updates.push(pair);
-            } else {
-                optional_updates.push(pair);
-            }
+        for (result, source, required) in compiled.updates(&request.output_aliases) {
+            let list = if required { &mut updates } else { &mut optional_updates };
+            list.push((result, source));
         }
         let (products, turns, cost) =
             work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
@@ -1915,4 +1894,59 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     let (bits_prod, bits_turns, bits_cost) = work_full(&request);
     assert_eq!((bits_prod, bits_turns), (0.0, 0.0));
     assert!(!bits_cost.unknown_work && bits_cost.hardware_flops == 0.0 && bits_cost.model_flops == 0.0);
+}
+
+#[test]
+fn expert_order_replays_the_priced_scratch_pipeline_in_stable_order() {
+    use crate::fuse::tests::{B200, launch_kernel};
+    let mut target = B200;
+    target.sm_count = 8;
+    let vector = |size: usize| TensorDesc {
+        dtype: Dtype::S32, dims: vec![size as u64], minor_to_major: vec![0],
+    };
+    let bytes = |indices: &[usize]| indices.iter().flat_map(|&n| (n as i32).to_le_bytes()).collect::<Vec<_>>();
+    let mut keys = std::collections::HashSet::new();
+    for (experts, slots) in [(7, 17), (7, 237), (35, 237), (35, 301), (128, 1543)] {
+        let request = RegionPlanRequest {
+            composite_name: rime_xla::schema::COMPOSITE_EXPERT_ORDER.into(), composite_version: COMPOSITE_VERSION,
+            target, operands: vec![vector(slots)],
+            results: vec![vector(slots), vector(slots), vector(experts + 1), vector(slots)],
+            attrs: vec![("experts".into(), AttrValue::I64(experts as i64))], has_inplace_accumulator: false,
+        };
+        let result = plan_region_standalone_with_output_dims(&request).unwrap();
+        let PlanOutcome::Accepted(plan) = result.outcome else { panic!("stable permutation declined") };
+        assert!(keys.insert(plan.backend_config.clone()));
+        let Found::Kernel(kernel) = Kernel::planned(request, FoldHint::None).unwrap() else {
+            panic!("missing permutation kernel")
+        };
+        assert!(kernel.estimated_seconds.is_some_and(|s| s > 0.0));
+        let split = slots > 17;
+        assert_eq!(kernel.launches.len(), 1 + usize::from(split));
+        assert_eq!(kernel.scratch.len(), usize::from(split));
+        if split {
+            let [a, b] = &kernel.launches[..] else { unreachable!() };
+            assert_eq!(a.scratch, b.scratch);
+            let producer = &a.code.abi.scratch_specs[0];
+            assert!(producer.unique_writes && !producer.needs_initialized && producer.writes_output);
+            assert!(b.code.abi.scratch_specs[0].needs_initialized);
+        }
+        for indices in [
+            vec![experts; slots],
+            (0..slots).map(|i| (i * 37 + i / 3) % (experts + 1)).collect::<Vec<_>>(),
+        ] {
+            let mut order: Vec<_> = (0..slots).collect();
+            order.sort_by_key(|&i| indices[i]);
+            let sorted = order.iter().map(|&i| indices[i]).collect::<Vec<_>>();
+            let bounds = (0..=experts).map(|id| sorted.partition_point(|&i| i < id)).collect::<Vec<_>>();
+            let mut inverse = vec![0; slots];
+            for (i, &slot) in order.iter().enumerate() { inverse[slot] = i; }
+            let expected = [order, sorted, bounds, inverse].map(|v| bytes(&v));
+            let mut buffers = vec![bytes(&indices)];
+            buffers.extend(expected.iter().map(|v| vec![0xa5; v.len()]));
+            buffers.extend(kernel.scratch.iter().map(|&n| vec![0xcd; n as usize]));
+            let outputs: Vec<_> = (1..buffers.len()).collect();
+            launch_kernel(&kernel, &[0], &outputs, &mut buffers);
+            assert_eq!(buffers[1..5], expected, "{experts} experts, {slots} slots");
+        }
+    }
 }

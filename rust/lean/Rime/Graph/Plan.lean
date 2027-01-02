@@ -80,22 +80,22 @@ def Over (p : Program) (plan : Plan) (a b : ℕ) : Prop :=
   ∀ i j, Uses p a i → Uses p b j → Before (Waits plan) i j
 
 /-- What a bound's tensors take at the least, in whole blocks. -/
-def leastOf (p : Program) (t : ℕ) : ℕ :=
+def leastOf (p : Program) (unit t : ℕ) : ℕ :=
   match memory p t with
-  | .Workspace _ least => blocks least.val
+  | .Workspace _ least => blocks unit least.val
   | _ => 0
 
 /-- `bound` is the size of tensors in use, no two of which can share memory. -/
-structure Bounds (p : Program) (plan : Plan) : Prop where
+structure Bounds (p : Program) (plan : Plan) (unit : ℕ) : Prop where
   rising : (plan.bound.tensors.val.map (·.val)).Pairwise (· < ·)
   held : ∀ t ∈ plan.bound.tensors.val.map (·.val), ∃ b l, Held p t b l
   together : ∀ a ∈ plan.bound.tensors.val.map (·.val), ∀ b ∈ plan.bound.tensors.val.map (·.val),
     a < b → ¬ Over p plan a b ∧ ¬ Over p plan b a
-  bytes : plan.bound.bytes.val = ((plan.bound.tensors.val.map (·.val)).map (leastOf p)).sum
+  bytes : plan.bound.bytes.val = ((plan.bound.tensors.val.map (·.val)).map (leastOf p unit)).sum
   le : plan.bound.bytes.val ≤ plan.bytes.val
 
 /-- What `rime_graph::check` decides. -/
-structure Valid (p : Program) (plan : Plan) : Prop where
+structure Valid (p : Program) (plan : Plan) (unit : ℕ := 256) : Prop where
   ops : plan.waits.val.length = p.ops.val.length
   tensors : plan.offsets.val.length = p.tensors.val.length
   named : ∀ j, ∀ x ∈ touches p j, x.tensor.val < p.tensors.val.length
@@ -105,12 +105,12 @@ structure Valid (p : Program) (plan : Plan) : Prop where
   once : ∀ i j k, Waits plan i j → Waits plan k j → ¬ Before (Waits plan) i k
   written : ∀ j, ∀ x ∈ touches p j, reads x = true → (∃ b l, memory p x.tensor.val = .Workspace b l) →
     ∃ i < j, ∃ y ∈ touches p i, y.tensor = x.tensor ∧ writesAll y = true
-  whole : plan.bytes.val % 256 = 0
+  whole : plan.bytes.val % unit = 0
   least : ∀ t b l, memory p t = .Workspace b l → l.val ≤ b.val
-  placed : ∀ t b l, Held p t b l → offset plan t % 256 = 0 ∧ offset plan t + b ≤ plan.bytes.val
+  placed : ∀ t b l, Held p t b l → offset plan t % unit = 0 ∧ offset plan t + b ≤ plan.bytes.val
   apart : ∀ a b m l m' l', a < b → Held p a m l → Held p b m' l' →
     Share (offset plan a, m) (offset plan b, m') → Over p plan a b ∨ Over p plan b a
-  bound : Bounds p plan
+  bound : Bounds p plan unit
 
 /-! ## What a valid plan guarantees -/
 
@@ -128,27 +128,27 @@ theorem waits_lt {plan : Plan} {i j : ℕ} (h : Waits plan i j) : j < plan.waits
 theorem needs_forward (p : Program) : Forward p.ops.val.length (Needs p) :=
   fun _ _ h => ⟨h.1, h.2.1⟩
 
-variable {p : Program} {plan plan' : Plan}
+variable {p : Program} {plan plan' : Plan} {unit : ℕ}
 
-theorem Valid.forward (h : Valid p plan) : Forward p.ops.val.length (Waits plan) :=
+theorem Valid.forward (h : Valid p plan unit) : Forward p.ops.val.length (Waits plan) :=
   fun i j h1 => ⟨h.earlier i j h1, h.ops ▸ waits_lt h1⟩
 
 /-- **No plan starts any operation earlier.** Each operation started as soon as its waits are over, every
 order the program needs is respected, and whatever start times respect them start no operation earlier,
 however long the operations take. -/
-theorem Valid.optimal (h : Valid p plan) (t : Times) :
+theorem Valid.optimal (h : Valid p plan unit) (t : Times) :
     Respects t (Needs p) (soonest p.ops.val.length (Waits plan) t) ∧
       ∀ s, Respects t (Needs p) s → ∀ j, soonest p.ops.val.length (Waits plan) t j ≤ s j :=
   starts_optimal (needs_forward p) h.forward h.order t
 
 /-- **No wait can be left out**: the others would not keep its order. -/
-theorem Valid.no_wait_spare (h : Valid p plan) {i j : ℕ} (hw : Waits plan i j) :
+theorem Valid.no_wait_spare (h : Valid p plan unit) {i j : ℕ} (hw : Waits plan i j) :
     Before (Needs p) i j ∧ ¬ Before (fun a b => Waits plan a b ∧ ¬ (a = i ∧ b = j)) i j :=
   ⟨(h.order i j).mpr (.single hw), needed_wait fun k hk => h.once i j k hw hk⟩
 
 /-- **Memory two tensors share is free of one before the other is used**, whenever the operations start:
 all uses of one are over by the start of any of the other. -/
-theorem Valid.undisturbed (h : Valid p plan) {t : Times} {s : ℕ → ℕ}
+theorem Valid.undisturbed (h : Valid p plan unit) {t : Times} {s : ℕ → ℕ}
     (hs : Respects t (Waits plan) s) {a b m l m' l' : ℕ} (hab : a ≠ b) (ha : Held p a m l)
     (hb : Held p b m' l') (hshare : Share (offset plan a, m) (offset plan b, m')) :
     (∀ i j, Uses p a i → Uses p b j → s i + t.done i ≤ s j) ∨
@@ -169,7 +169,7 @@ theorem writes_of_all {x : Access} (h : writesAll x = true) : writes x = true :=
   | Write _ _ => rfl
 
 /-- What is read of a workspace tensor was written: an operation that writes all of it is over first. -/
-theorem Valid.written_before (h : Valid p plan) {t : Times} {s : ℕ → ℕ}
+theorem Valid.written_before (h : Valid p plan unit) {t : Times} {s : ℕ → ℕ}
     (hs : Respects t (Waits plan) s) {j : ℕ} {x : Access} (hx : x ∈ touches p j)
     (hr : reads x = true) (hw : ∃ b l, memory p x.tensor.val = .Workspace b l) :
     ∃ i, ∃ y ∈ touches p i, y.tensor = x.tensor ∧ writesAll y = true ∧ s i + t.done i ≤ s j := by
@@ -179,23 +179,23 @@ theorem Valid.written_before (h : Valid p plan) {t : Times} {s : ℕ → ℕ}
   exact ⟨i, y, hy, hyt, hya, ((h.order i j).mp (.single h2)).over hs⟩
 
 /-- Valid plans of one program keep the same order. -/
-theorem Valid.over_iff (h : Valid p plan) (h' : Valid p plan') (a b : ℕ) :
+theorem Valid.over_iff (h : Valid p plan unit) (h' : Valid p plan' unit) (a b : ℕ) :
     Over p plan a b ↔ Over p plan' a b := by
   constructor <;> intro h1 i j hi hj
   · exact (h'.order i j).mp ((h.order i j).mpr (h1 i j hi hj))
   · exact (h.order i j).mp ((h'.order i j).mpr (h1 i j hi hj))
 
 /-- **No valid plan has a smaller workspace than the bound of any other.** -/
-theorem Valid.bound_least (h : Valid p plan) (h' : Valid p plan') :
+theorem Valid.bound_least (h : Valid p plan unit) (h' : Valid p plan' unit) :
     plan.bound.bytes.val ≤ plan'.bytes.val := by
   obtain ⟨hrising, hheld, htogether, hbytes, -⟩ := h.bound
   rw [hbytes]
   generalize plan.bound.tensors.val.map (·.val) = T at hrising hheld htogether
-  have hsum : (T.map (leastOf p)) = (T.map fun t => (offset plan' t, leastOf p t)).map Prod.snd := by
+  have hsum : (T.map (leastOf p unit)) = (T.map fun t => (offset plan' t, leastOf p unit t)).map Prod.snd := by
     rw [List.map_map]
     rfl
   -- what a tensor in use takes, and where
-  have hroom : ∀ t ∈ T, ∃ b l : ℕ, Held p t b l ∧ l ≤ b ∧ leastOf p t = blocks l := by
+  have hroom : ∀ t ∈ T, ∃ b l : ℕ, Held p t b l ∧ l ≤ b ∧ leastOf p unit t = blocks unit l := by
     intro t ht
     obtain ⟨b, l, h1⟩ := hheld t ht
     obtain ⟨⟨b', l', h2, h3, h4⟩, -⟩ := id h1
@@ -221,13 +221,12 @@ theorem Valid.bound_least (h : Valid p plan) (h' : Valid p plan') :
     obtain ⟨m, l, h1, h2, h3⟩ := hroom t ht
     have h4 := h'.placed t m l h1
     have h5 := h'.whole
-    show offset plan' t + leastOf p t ≤ plan'.bytes.val
+    show offset plan' t + leastOf p unit t ≤ plan'.bytes.val
     rw [h3]
-    unfold blocks
-    omega
+    exact blocks_fit h4.1 h5 (by omega)
 
 /-- **A plan as small as its bound is the smallest there is.** -/
-theorem Valid.smallest (h : Valid p plan) (hb : plan.bytes = plan.bound.bytes) (h' : Valid p plan') :
+theorem Valid.smallest (h : Valid p plan unit) (hb : plan.bytes = plan.bound.bytes) (h' : Valid p plan' unit) :
     plan.bytes.val ≤ plan'.bytes.val := by
   rw [hb]
   exact h.bound_least h'

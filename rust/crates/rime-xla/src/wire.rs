@@ -7,6 +7,7 @@
 
 use rime_facts::TargetSm;
 
+use crate::stage4_bridge::{WireCodec, wire_record, wire_variants};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 pub const MAGIC_PLAN_REQ: &[u8; 4] = b"RXPL";
@@ -241,15 +242,8 @@ pub struct TensorDesc {
     pub minor_to_major: Vec<u32>,
 }
 
-/// Typed `stablehlo.composite` attribute value.
-#[derive(Debug, Clone, PartialEq)]
-pub enum AttrValue {
-    Bool(bool),
-    I64(i64),
-    F64(f64),
-    Str(String),
-    I64List(Vec<i64>),
-}
+/// The same typed attributes cross the fusion and lowering boundaries.
+pub use rime_fusion::ir::AttrVal as AttrValue;
 
 /// Request from XLA's HLO pass to plan lowering of one `stablehlo.composite`.
 #[derive(Debug, Clone, PartialEq)]
@@ -444,140 +438,30 @@ fn validate_layout_field(
     Ok(())
 }
 
-pub(crate) struct WireWriter {
-    buf: Vec<u8>,
+pub(crate) fn encode_frame<T: WireCodec>(magic: &[u8; 4], message: &T) -> Result<Vec<u8>, XlaError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+    message.wire_encode(&mut out)?;
+    Ok(out)
 }
 
-impl WireWriter {
-    pub(crate) fn new(magic: &[u8; 4]) -> Self {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(magic);
-        buf.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        Self { buf }
-    }
-
-    pub(crate) fn write_u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    pub(crate) fn write_bool(&mut self, v: bool) {
-        self.write_u8(u8::from(v));
-    }
-
-    pub(crate) fn write_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn write_i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn write_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8], label: &'static str) -> Result<(), XlaError> {
-        let len = encode_u32_len(bytes.len(), label)?;
-        self.write_u32(len);
-        self.buf.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    pub(crate) fn write_str(&mut self, s: &str) -> Result<(), XlaError> {
-        self.write_bytes(s.as_bytes(), "string")
-    }
-
-    fn write_opt_str(&mut self, s: Option<&str>) -> Result<(), XlaError> {
-        match s {
-            None => {
-                self.write_bool(false);
-                Ok(())
-            }
-            Some(text) => {
-                self.write_bool(true);
-                self.write_str(text)
-            }
-        }
-    }
-
-    pub(crate) fn write_device_target(&mut self, target: DeviceTarget) {
-        self.write_u16(target.sm_major);
-        self.write_u16(target.sm_minor);
-        self.write_u8(target.arch_suffix as u8);
-        self.write_u32(target.sm_count);
-        self.write_u32(target.clock_mhz);
-        self.write_u32(target.smem_per_block_optin);
-        self.write_u64(target.l2_bytes);
-        self.write_u16(target.driver_ptx_major);
-        self.write_u16(target.driver_ptx_minor);
-    }
-
-    fn write_layout(
-        &mut self,
-        layout: &[u32],
-        allow_empty: bool,
-        expected_rank: Option<usize>,
-    ) -> Result<(), XlaError> {
-        validate_layout_field(layout, allow_empty, expected_rank, "layout")?;
-        let len = encode_u32_len(layout.len(), "layout")?;
-        self.write_u32(len);
-        for &axis in layout {
-            self.write_u32(axis);
-        }
-        Ok(())
-    }
-
-    fn write_tensors(
-        &mut self,
-        tensors: &[TensorDesc],
-        allow_empty_layout: bool,
-        label: &'static str,
-    ) -> Result<(), XlaError> {
-        let count = encode_u32_len(tensors.len(), label)?;
-        self.write_u32(count);
-        for t in tensors {
-            let rank = encode_u32_len(t.dims.len(), "tensor rank")?;
-            self.write_u8(t.dtype as u8);
-            self.write_u32(rank);
-            for &d in &t.dims {
-                self.write_u64(d);
-            }
-            self.write_layout(&t.minor_to_major, allow_empty_layout, Some(t.dims.len()))?;
-        }
-        Ok(())
-    }
-
-    fn write_aliases(&mut self, aliases: &[OutputAlias]) -> Result<(), XlaError> {
-        let count = encode_u32_len(aliases.len(), "output_aliases")?;
-        self.write_u32(count);
-        for alias in aliases {
-            self.write_u32(alias.result_index);
-            self.write_u32(alias.operand_index);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish(self) -> Result<Vec<u8>, XlaError> {
-        Ok(self.buf)
-    }
+pub(crate) fn decode_frame<T: WireCodec>(magic: &[u8; 4], bytes: &[u8]) -> Result<T, XlaError> {
+    let mut cur = WireReader::frame(bytes, magic, std::any::type_name::<T>())?;
+    let message = cur.read_wire()?;
+    cur.finish()?;
+    Ok(message)
 }
 
 pub(crate) struct WireReader<'a> {
+    pub(crate) label: &'static str,
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
-    pub(crate) fn new(bytes: &'a [u8], expected_magic: &[u8; 4]) -> Result<Self, XlaError> {
-        let mut reader = Self { bytes, pos: 0 };
+    pub(crate) fn frame(bytes: &'a [u8], expected_magic: &[u8; 4], label: &'static str) -> Result<Self, XlaError> {
+        let mut reader = Self { bytes, pos: 0, label };
         let magic = reader.read_exact::<4>()?;
         if &magic != expected_magic {
             return Err(XlaError::Wire(format!(
@@ -593,7 +477,7 @@ impl<'a> WireReader<'a> {
         Ok(reader)
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
 
@@ -607,7 +491,7 @@ impl<'a> WireReader<'a> {
         Ok(())
     }
 
-    fn read_slice(&mut self, n: usize) -> Result<&'a [u8], XlaError> {
+    pub(crate) fn read_slice(&mut self, n: usize) -> Result<&'a [u8], XlaError> {
         let end = self
             .pos
             .checked_add(n)
@@ -623,7 +507,7 @@ impl<'a> WireReader<'a> {
         Ok(slice)
     }
 
-    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], XlaError> {
+    pub(crate) fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], XlaError> {
         let slice = self.read_slice(N)?;
         let mut out = [0u8; N];
         out.copy_from_slice(slice);
@@ -683,11 +567,6 @@ impl<'a> WireReader<'a> {
         Ok(count)
     }
 
-    fn read_bytes(&mut self, label: &'static str) -> Result<Vec<u8>, XlaError> {
-        let len = self.read_remaining_bounded_count(1, label)?;
-        Ok(self.read_slice(len)?.to_vec())
-    }
-
     pub(crate) fn read_str(&mut self, label: &'static str) -> Result<String, XlaError> {
         let len = self.read_remaining_bounded_count(1, label)?;
         let raw = self.read_slice(len)?;
@@ -696,245 +575,66 @@ impl<'a> WireReader<'a> {
             .map_err(|_| XlaError::Wire(format!("{label} is not valid UTF-8")))
     }
 
-    fn read_opt_str(&mut self, label: &'static str) -> Result<Option<String>, XlaError> {
-        if self.read_bool()? {
-            Ok(Some(self.read_str(label)?))
-        } else {
-            Ok(None)
-        }
-    }
+}
 
-    pub(crate) fn read_device_target(&mut self) -> Result<DeviceTarget, XlaError> {
-        Ok(DeviceTarget {
-            sm_major: self.read_u16()?,
-            sm_minor: self.read_u16()?,
-            arch_suffix: ArchSuffix::from_u8(self.read_u8()?)?,
-            sm_count: self.read_u32()?,
-            clock_mhz: self.read_u32()?,
-            smem_per_block_optin: self.read_u32()?,
-            l2_bytes: self.read_u64()?,
-            driver_ptx_major: self.read_u16()?,
-            driver_ptx_minor: self.read_u16()?,
-        })
-    }
+macro_rules! tagged {
+    ($ty:ty) => {
+        impl WireCodec for $ty {
+            fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+                out.push(*self as u8);
+                Ok(())
+            }
 
-    fn read_layout(
-        &mut self,
-        allow_empty: bool,
-        expected_rank: Option<usize>,
-    ) -> Result<Vec<u32>, XlaError> {
-        let len = self.read_remaining_bounded_count(4, "layout")?;
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            out.push(self.read_u32()?);
+            fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> {
+                Self::from_u8(cur.read_u8()?)
+            }
         }
-        validate_layout_field(&out, allow_empty, expected_rank, "layout")?;
-        Ok(out)
-    }
+    };
+}
+tagged!(ArchSuffix);
+tagged!(Dtype);
+wire_record!(DeviceTarget {
+    sm_major, sm_minor, arch_suffix, sm_count, clock_mhz, smem_per_block_optin,
+    l2_bytes, driver_ptx_major, driver_ptx_minor,
+});
+wire_record!(TensorDesc { dtype, dims, minor_to_major });
+wire_record!(RegionPlanRequest {
+    composite_name, composite_version, target, has_inplace_accumulator, operands, results, attrs,
+});
+wire_record!(CompileKernelRequest {
+    backend_config, target, operands, results, output_aliases, ptxas_path, scratch_dir,
+});
 
-    fn read_tensor_desc(&mut self, allow_empty_layout: bool) -> Result<TensorDesc, XlaError> {
-        let dtype = Dtype::from_u8(self.read_u8()?)?;
-        let rank = self.read_remaining_bounded_count(8, "tensor rank")?;
-        let mut dims = Vec::with_capacity(rank);
-        for _ in 0..rank {
-            dims.push(self.read_u64()?);
-        }
-        let minor_to_major = self.read_layout(allow_empty_layout, Some(dims.len()))?;
-        Ok(TensorDesc {
-            dtype,
-            dims,
-            minor_to_major,
-        })
+impl WireCodec for (String, AttrValue) {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        self.0.wire_encode(out)?;
+        self.1.wire_encode(out)
     }
-
-    fn read_tensors(
-        &mut self,
-        allow_empty_layout: bool,
-        label: &'static str,
-    ) -> Result<Vec<TensorDesc>, XlaError> {
-        // Minimum wire footprint of a TensorDesc is 9 bytes (1 dtype + 4 rank + 4 layout len,
-        // for a rank-0 scalar tensor).
-        let count = self.read_remaining_bounded_count(9, label)?;
-        let mut tensors = Vec::with_capacity(count);
-        for _ in 0..count {
-            tensors.push(self.read_tensor_desc(allow_empty_layout)?);
-        }
-        Ok(tensors)
-    }
-
-    fn read_aliases(&mut self) -> Result<Vec<OutputAlias>, XlaError> {
-        let alias_count = self.read_remaining_bounded_count(8, "output_aliases")?;
-        let mut output_aliases = Vec::with_capacity(alias_count);
-        for _ in 0..alias_count {
-            output_aliases.push(OutputAlias {
-                result_index: self.read_u32()?,
-                operand_index: self.read_u32()?,
-            });
-        }
-        Ok(output_aliases)
+    fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> {
+        Ok((cur.read_wire()?, cur.read_wire()?))
     }
 }
 
-impl RegionPlanRequest {
-    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        let mut w = WireWriter::new(MAGIC_PLAN_REQ);
-        w.write_str(&self.composite_name)?;
-        w.write_u32(self.composite_version);
-        w.write_device_target(self.target);
-        w.write_bool(self.has_inplace_accumulator);
-
-        w.write_tensors(&self.operands, true, "operands")?;
-        w.write_tensors(&self.results, true, "results")?;
-
-        let attr_count = encode_u32_len(self.attrs.len(), "attrs")?;
-        w.write_u32(attr_count);
-        for (k, v) in &self.attrs {
-            w.write_str(k)?;
-            match v {
-                AttrValue::Bool(b) => {
-                    w.write_u8(0);
-                    w.write_bool(*b);
-                }
-                AttrValue::I64(i) => {
-                    w.write_u8(1);
-                    w.write_i64(*i);
-                }
-                AttrValue::F64(f) => {
-                    w.write_u8(2);
-                    w.write_f64(*f);
-                }
-                AttrValue::Str(s) => {
-                    w.write_u8(3);
-                    w.write_str(s)?;
-                }
-                AttrValue::I64List(xs) => {
-                    let len = encode_u32_len(xs.len(), "attr i64 list")?;
-                    w.write_u8(4);
-                    w.write_u32(len);
-                    for &x in xs {
-                        w.write_i64(x);
-                    }
-                }
-            }
-        }
-        w.finish()
+fn validate_signature(operands: &[TensorDesc], results: &[TensorDesc], assigned: bool) -> Result<(), XlaError> {
+    for t in operands.iter().chain(results) {
+        validate_layout_field(&t.minor_to_major, !assigned, Some(t.dims.len()), "layout")?;
     }
+    Ok(())
+}
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        let mut r = WireReader::new(bytes, MAGIC_PLAN_REQ)?;
-        let composite_name = r.read_str("composite_name")?;
-        let composite_version = r.read_u32()?;
-        let target = r.read_device_target()?;
-        let has_inplace_accumulator = r.read_bool()?;
-
-        let operands = r.read_tensors(true, "operands")?;
-        let results = r.read_tensors(true, "results")?;
-
-        let attr_count = r.read_remaining_bounded_count(6, "attrs")?;
-        let mut attrs = Vec::with_capacity(attr_count);
-        for _ in 0..attr_count {
-            let key = r.read_str("attr key")?;
-            let val = match r.read_u8()? {
-                0 => AttrValue::Bool(r.read_bool()?),
-                1 => AttrValue::I64(r.read_i64()?),
-                2 => AttrValue::F64(r.read_f64()?),
-                3 => AttrValue::Str(r.read_str("attr string")?),
-                4 => {
-                    let len = r.read_remaining_bounded_count(8, "attr i64 list")?;
-                    let mut xs = Vec::with_capacity(len);
-                    for _ in 0..len {
-                        xs.push(r.read_i64()?);
-                    }
-                    AttrValue::I64List(xs)
-                }
-                other => return Err(XlaError::Wire(format!("unknown AttrValue tag {other}"))),
-            };
-            attrs.push((key, val));
-        }
-
-        r.finish()?;
-        Ok(Self {
-            composite_name,
-            composite_version,
-            target,
-            operands,
-            results,
-            attrs,
-            has_inplace_accumulator,
-        })
+impl RegionPlanRequest {
+    fn validate(&self) -> Result<(), XlaError> {
+        validate_signature(&self.operands, &self.results, false)
     }
 }
 
 impl RegionPlanResponse {
-    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        let mut w = WireWriter::new(MAGIC_PLAN_RESP);
-        w.buf.extend_from_slice(&self.plan_digest);
-        w.write_str(&self.custom_call_target)?;
-
-        let write_layouts = |w: &mut WireWriter, layouts: &[Vec<u32>]| -> Result<(), XlaError> {
-            let count = encode_u32_len(layouts.len(), "layout list")?;
-            w.write_u32(count);
-            for layout in layouts {
-                w.write_layout(layout, true, None)?;
-            }
-            Ok(())
-        };
-        write_layouts(&mut w, &self.operand_layouts)?;
-        write_layouts(&mut w, &self.result_layouts)?;
-        w.write_aliases(&self.output_aliases)?;
-        let scratch_count = encode_u32_len(self.scratch_buffers.len(), "scratch_buffers")?;
-        w.write_u32(scratch_count);
-        for spec in &self.scratch_buffers {
-            spec.validate()?;
-            w.write_u64(spec.size_bytes);
-            w.write_u32(spec.align_bytes);
+    fn validate(&self) -> Result<(), XlaError> {
+        for layout in self.operand_layouts.iter().chain(&self.result_layouts) {
+            validate_layout_field(layout, true, None, "layout")?;
         }
-        w.write_bytes(&self.backend_config, "backend_config")?;
-        w.write_opt_str(self.output_dims_json.as_deref())?;
-        w.finish()
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        let mut r = WireReader::new(bytes, MAGIC_PLAN_RESP)?;
-        let plan_digest = r.read_exact::<32>()?;
-        let custom_call_target = r.read_str("custom_call_target")?;
-
-        let op_count = r.read_remaining_bounded_count(4, "operand_layouts")?;
-        let mut operand_layouts = Vec::with_capacity(op_count);
-        for _ in 0..op_count {
-            operand_layouts.push(r.read_layout(true, None)?);
-        }
-
-        let res_count = r.read_remaining_bounded_count(4, "result_layouts")?;
-        let mut result_layouts = Vec::with_capacity(res_count);
-        for _ in 0..res_count {
-            result_layouts.push(r.read_layout(true, None)?);
-        }
-
-        let output_aliases = r.read_aliases()?;
-        let scratch_count = r.read_remaining_bounded_count(12, "scratch_buffers")?;
-        let mut scratch_buffers = Vec::with_capacity(scratch_count);
-        for _ in 0..scratch_count {
-            let spec = ScratchBufferSpec {
-                size_bytes: r.read_u64()?,
-                align_bytes: r.read_u32()?,
-            };
-            spec.validate()?;
-            scratch_buffers.push(spec);
-        }
-        let backend_config = r.read_bytes("backend_config")?;
-        let output_dims_json = r.read_opt_str("output_dims_json")?;
-        r.finish()?;
-        Ok(Self {
-            plan_digest,
-            custom_call_target,
-            operand_layouts,
-            result_layouts,
-            output_aliases,
-            scratch_buffers,
-            backend_config,
-            output_dims_json,
-        })
+        for spec in &self.scratch_buffers { spec.validate()?; }
+        Ok(())
     }
 }
 
@@ -1129,39 +829,8 @@ impl TmaDescriptorBinding {
 }
 
 impl CompileKernelRequest {
-    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        let mut w = WireWriter::new(MAGIC_COMPILE_REQ);
-        w.write_bytes(&self.backend_config, "backend_config")?;
-        w.write_device_target(self.target);
-        w.write_tensors(&self.operands, false, "operands")?;
-        w.write_tensors(&self.results, false, "results")?;
-        w.write_aliases(&self.output_aliases)?;
-        w.write_opt_str(self.ptxas_path.as_deref())?;
-        w.write_opt_str(self.scratch_dir.as_deref())?;
-        w.finish()
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        let mut r = WireReader::new(bytes, MAGIC_COMPILE_REQ)?;
-        let backend_config = r.read_bytes("backend_config")?;
-        let target = r.read_device_target()?;
-
-        let operands = r.read_tensors(false, "operands")?;
-        let results = r.read_tensors(false, "results")?;
-
-        let output_aliases = r.read_aliases()?;
-        let ptxas_path = r.read_opt_str("ptxas_path")?;
-        let scratch_dir = r.read_opt_str("scratch_dir")?;
-        r.finish()?;
-        Ok(Self {
-            backend_config,
-            target,
-            operands,
-            results,
-            output_aliases,
-            ptxas_path,
-            scratch_dir,
-        })
+    fn validate(&self) -> Result<(), XlaError> {
+        validate_signature(&self.operands, &self.results, true)
     }
 }
 
@@ -1215,323 +884,134 @@ fn validate_tma_against_launch(
     Ok(())
 }
 
-impl CompileKernelResponse {
-    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        let mut w = WireWriter::new(MAGIC_COMPILE_RESP);
-        w.buf.extend_from_slice(&self.kernel_digest);
-        let scratch_count = encode_u32_len(self.scratch_buffers.len(), "scratch_buffers")?;
-        w.write_u32(scratch_count);
-        for spec in &self.scratch_buffers {
-            spec.validate()?;
-            w.write_u64(spec.size_bytes);
-            w.write_u32(spec.align_bytes);
-        }
-        if self.launches.is_empty() {
-            return Err(XlaError::Wire(
-                "CompileKernelResponse launches must be non-empty".into(),
-            ));
-        }
-        let launch_count = encode_u32_len(self.launches.len(), "launches")?;
-        w.write_u32(launch_count);
+wire_record!(OutputAlias { result_index, operand_index });
+wire_record!(ScratchBufferSpec { size_bytes, align_bytes });
+wire_record!(ScratchZeroRegion { scratch_index, offset_bytes, size_bytes });
+wire_record!(KernelMetrics { registers, frame_bytes });
+wire_variants!(KernelArgBinding {
+    0 => Operand(index), 1 => Result(index), 2 => ScalarU32(value), 3 => ScalarU64(value),
+    4 => ScalarF32Bits(bits), 5 => ScalarF64Bits(bits), 6 => Scratch { index, byte_offset },
+});
+wire_variants!(CompiledKernelPayload { 0 => Ptx(text), 1 => Cubin(image) });
+wire_variants!(AttrValue { 0 => Bool(b), 1 => I64(i), 2 => F64(f), 3 => Str(s), 4 => I64List(values) });
+wire_record!(KernelLaunchSpec {
+    entry_symbol, payload, grid_dims, block_dims, cluster_dims, shared_memory_bytes, arg_bindings,
+    tma_descriptors, zeroed_output_indices, zeroed_scratch_regions, use_pdl, metrics,
+});
+wire_record!(CompileKernelResponse { kernel_digest, scratch_buffers, launches });
+wire_record!(RegionPlanResponse {
+    plan_digest, custom_call_target, operand_layouts, result_layouts, output_aliases,
+    scratch_buffers, backend_config, output_dims_json,
+});
 
-        for launch in &self.launches {
-            w.write_str(&launch.entry_symbol)?;
-            match &launch.payload {
-                CompiledKernelPayload::Ptx(ptx) => {
-                    w.write_u8(0);
-                    w.write_bytes(ptx.as_bytes(), "ptx payload")?;
-                }
-                CompiledKernelPayload::Cubin(cubin) => {
-                    w.write_u8(1);
-                    w.write_bytes(cubin, "cubin payload")?;
-                }
-            }
-            for d in launch.grid_dims {
-                w.write_u32(d);
-            }
-            for d in launch.block_dims {
-                w.write_u32(d);
-            }
-            for d in launch.cluster_dims {
-                w.write_u32(d);
-            }
-            w.write_u32(launch.shared_memory_bytes);
+impl WireCodec for i64 {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.extend_from_slice(&self.to_le_bytes());
+        Ok(())
+    }
+    fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> { cur.read_i64() }
+}
 
-            let bind_count = encode_u32_len(launch.arg_bindings.len(), "arg_bindings")?;
-            w.write_u32(bind_count);
-            for &binding in &launch.arg_bindings {
-                validate_launch_binding_scratch(binding, &self.scratch_buffers)?;
-                match binding {
-                    KernelArgBinding::Operand(idx) => {
-                        w.write_u8(0);
-                        w.write_u32(idx);
-                    }
-                    KernelArgBinding::Result(idx) => {
-                        w.write_u8(1);
-                        w.write_u32(idx);
-                    }
-                    KernelArgBinding::ScalarU32(val) => {
-                        w.write_u8(2);
-                        w.write_u32(val);
-                    }
-                    KernelArgBinding::ScalarU64(val) => {
-                        w.write_u8(3);
-                        w.write_u64(val);
-                    }
-                    KernelArgBinding::ScalarF32Bits(bits) => {
-                        w.write_u8(4);
-                        w.write_u32(bits);
-                    }
-                    KernelArgBinding::ScalarF64Bits(bits) => {
-                        w.write_u8(5);
-                        w.write_u64(bits);
-                    }
-                    KernelArgBinding::Scratch { index, byte_offset } => {
-                        w.write_u8(6);
-                        w.write_u32(index);
-                        w.write_u64(byte_offset);
-                    }
-                }
-            }
+impl WireCodec for f64 {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> { self.to_bits().wire_encode(out) }
+    fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> { cur.read_f64() }
+}
 
-            let tma_count = encode_u32_len(launch.tma_descriptors.len(), "tma_descriptors")?;
-            w.write_u32(tma_count);
-            for (i, desc) in launch.tma_descriptors.iter().enumerate() {
-                validate_tma_against_launch(
-                    desc,
-                    &launch.tma_descriptors[..i],
-                    &launch.arg_bindings,
-                )?;
-                let rank = usize::from(desc.rank);
-                w.write_bool(desc.is_result);
-                w.write_u32(desc.buffer_index);
-                w.write_u8(desc.rank);
-                w.write_u8(desc.element_byte_width);
-                w.write_u8(desc.data_type);
-                for &d in &desc.global_dims[..rank] {
-                    w.write_u64(d);
-                }
-                for &s in &desc.global_strides[..rank - 1] {
-                    w.write_u64(s);
-                }
-                for &b in &desc.box_dims[..rank] {
-                    w.write_u32(b);
-                }
-                for &es in &desc.element_strides[..rank] {
-                    w.write_u32(es);
-                }
-                w.write_u8(desc.interleave);
-                w.write_u8(desc.swizzle);
-                w.write_u8(desc.l2_promotion);
-                w.write_u8(desc.float_oob_fill);
-            }
+impl WireCodec for String {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        encode_u32_len(self.len(), "string")?.wire_encode(out)?;
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> { cur.read_str("string") }
+}
 
-            let zero_count =
-                encode_u32_len(launch.zeroed_output_indices.len(), "zeroed_output_indices")?;
-            w.write_u32(zero_count);
-            for (i, &idx) in launch.zeroed_output_indices.iter().enumerate() {
-                if launch.zeroed_output_indices[..i].contains(&idx) {
-                    return Err(XlaError::Wire(format!(
-                        "duplicate zeroed_output_index {idx} in launch"
-                    )));
-                }
-                w.write_u32(idx);
-            }
+impl<T: WireCodec + Copy + Default, const N: usize> WireCodec for [T; N] {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> { T::write_slice(self, out) }
+    fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> {
+        let mut array = [T::default(); N];
+        for x in &mut array { *x = cur.read_wire()?; }
+        Ok(array)
+    }
+}
 
-            let zero_scratch_count =
-                encode_u32_len(launch.zeroed_scratch_regions.len(), "zeroed_scratch_regions")?;
-            w.write_u32(zero_scratch_count);
-            for region in &launch.zeroed_scratch_regions {
-                region.validate(&self.scratch_buffers)?;
-                w.write_u32(region.scratch_index);
-                w.write_u64(region.offset_bytes);
-                w.write_u64(region.size_bytes);
-            }
-
-            w.write_bool(launch.use_pdl);
-            match launch.metrics {
-                None => w.write_bool(false),
-                Some(m) => {
-                    w.write_bool(true);
-                    w.write_u32(m.registers);
-                    w.write_u32(m.frame_bytes);
-                }
-            }
-        }
-        w.finish()
+impl WireCodec for TmaDescriptorBinding {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        let rank = usize::from(self.rank);
+        self.is_result.wire_encode(out)?;
+        self.buffer_index.wire_encode(out)?;
+        out.extend([self.rank, self.element_byte_width, self.data_type]);
+        u64::write_slice(&self.global_dims[..rank], out)?;
+        u64::write_slice(&self.global_strides[..rank - 1], out)?;
+        u32::write_slice(&self.box_dims[..rank], out)?;
+        u32::write_slice(&self.element_strides[..rank], out)?;
+        out.extend([self.interleave, self.swizzle, self.l2_promotion, self.float_oob_fill]);
+        Ok(())
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        let mut r = WireReader::new(bytes, MAGIC_COMPILE_RESP)?;
-        let kernel_digest = r.read_exact::<32>()?;
-        let scratch_count = r.read_remaining_bounded_count(12, "scratch_buffers")?;
-        let mut scratch_buffers = Vec::with_capacity(scratch_count);
-        for _ in 0..scratch_count {
-            let spec = ScratchBufferSpec {
-                size_bytes: r.read_u64()?,
-                align_bytes: r.read_u32()?,
-            };
-            spec.validate()?;
-            scratch_buffers.push(spec);
-        }
-        let launch_count = r.read_remaining_bounded_count(67, "launches")?;
-        if launch_count == 0 {
-            return Err(XlaError::Wire(
-                "CompileKernelResponse launches must be non-empty".into(),
-            ));
-        }
-        let mut launches = Vec::with_capacity(launch_count);
-        for _ in 0..launch_count {
-            let entry_symbol = r.read_str("entry_symbol")?;
-            let payload = match r.read_u8()? {
-                0 => {
-                    let raw = r.read_bytes("ptx payload")?;
-                    let text = String::from_utf8(raw)
-                        .map_err(|_| XlaError::Wire("ptx payload is not valid UTF-8".into()))?;
-                    CompiledKernelPayload::Ptx(text)
-                }
-                1 => CompiledKernelPayload::Cubin(r.read_bytes("cubin payload")?),
-                other => return Err(XlaError::Wire(format!("unknown payload tag {other}"))),
-            };
-            let grid_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
-            let block_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
-            let cluster_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
-            let shared_memory_bytes = r.read_u32()?;
-
-            let bind_count = r.read_remaining_bounded_count(5, "arg_bindings")?;
-            let mut arg_bindings = Vec::with_capacity(bind_count);
-            for _ in 0..bind_count {
-                let binding = match r.read_u8()? {
-                    0 => KernelArgBinding::Operand(r.read_u32()?),
-                    1 => KernelArgBinding::Result(r.read_u32()?),
-                    2 => KernelArgBinding::ScalarU32(r.read_u32()?),
-                    3 => KernelArgBinding::ScalarU64(r.read_u64()?),
-                    4 => KernelArgBinding::ScalarF32Bits(r.read_u32()?),
-                    5 => KernelArgBinding::ScalarF64Bits(r.read_u64()?),
-                    6 => KernelArgBinding::Scratch {
-                        index: r.read_u32()?,
-                        byte_offset: r.read_u64()?,
-                    },
-                    other => {
-                        return Err(XlaError::Wire(format!(
-                            "unknown KernelArgBinding tag {other}"
-                        )));
-                    }
-                };
-                validate_launch_binding_scratch(binding, &scratch_buffers)?;
-                arg_bindings.push(binding);
-            }
-
-            let tma_count = r.read_remaining_bounded_count(28, "tma_descriptors")?;
-            let mut tma_descriptors: Vec<TmaDescriptorBinding> = Vec::with_capacity(tma_count);
-            for _ in 0..tma_count {
-                let is_result = r.read_bool()?;
-                let buffer_index = r.read_u32()?;
-                let rank_u8 = r.read_u8()?;
-                let element_byte_width = r.read_u8()?;
-                let data_type = r.read_u8()?;
-                let rank = usize::from(rank_u8);
-                if !(1..=5).contains(&rank) {
-                    return Err(XlaError::Wire(format!(
-                        "TMA rank {rank_u8} outside [1, 5]"
-                    )));
-                }
-                let mut global_dims = [0u64; 5];
-                for d in &mut global_dims[..rank] {
-                    *d = r.read_u64()?;
-                }
-                let mut global_strides = [0u64; 4];
-                for s in &mut global_strides[..rank - 1] {
-                    *s = r.read_u64()?;
-                }
-                let mut box_dims = [0u32; 5];
-                for b in &mut box_dims[..rank] {
-                    *b = r.read_u32()?;
-                }
-                let mut element_strides = [0u32; 5];
-                for es in &mut element_strides[..rank] {
-                    *es = r.read_u32()?;
-                }
-                let interleave = r.read_u8()?;
-                let swizzle = r.read_u8()?;
-                let l2_promotion = r.read_u8()?;
-                let float_oob_fill = r.read_u8()?;
-                let desc = TmaDescriptorBinding {
-                    is_result,
-                    buffer_index,
-                    rank: rank_u8,
-                    element_byte_width,
-                    data_type,
-                    global_dims,
-                    global_strides,
-                    box_dims,
-                    element_strides,
-                    interleave,
-                    swizzle,
-                    l2_promotion,
-                    float_oob_fill,
-                };
-                validate_tma_against_launch(&desc, &tma_descriptors, &arg_bindings)?;
-                tma_descriptors.push(desc);
-            }
-
-            let zero_count = r.read_remaining_bounded_count(4, "zeroed_output_indices")?;
-            let mut zeroed_output_indices = Vec::with_capacity(zero_count);
-            for _ in 0..zero_count {
-                let idx = r.read_u32()?;
-                if zeroed_output_indices.contains(&idx) {
-                    return Err(XlaError::Wire(format!(
-                        "duplicate zeroed_output_index {idx} in launch"
-                    )));
-                }
-                zeroed_output_indices.push(idx);
-            }
-
-            let zero_scratch_count =
-                r.read_remaining_bounded_count(20, "zeroed_scratch_regions")?;
-            let mut zeroed_scratch_regions = Vec::with_capacity(zero_scratch_count);
-            for _ in 0..zero_scratch_count {
-                let region = ScratchZeroRegion {
-                    scratch_index: r.read_u32()?,
-                    offset_bytes: r.read_u64()?,
-                    size_bytes: r.read_u64()?,
-                };
-                region.validate(&scratch_buffers)?;
-                zeroed_scratch_regions.push(region);
-            }
-
-            let use_pdl = r.read_bool()?;
-            let metrics = if r.read_bool()? {
-                Some(KernelMetrics {
-                    registers: r.read_u32()?,
-                    frame_bytes: r.read_u32()?,
-                })
-            } else {
-                None
-            };
-            launches.push(KernelLaunchSpec {
-                entry_symbol,
-                payload,
-                grid_dims,
-                block_dims,
-                cluster_dims,
-                shared_memory_bytes,
-                arg_bindings,
-                tma_descriptors,
-                zeroed_output_indices,
-                zeroed_scratch_regions,
-                use_pdl,
-                metrics,
-            });
-        }
-        r.finish()?;
+    fn wire_decode(cur: &mut WireReader<'_>) -> Result<Self, XlaError> {
+        let is_result = cur.read_bool()?;
+        let buffer_index = cur.read_u32()?;
+        let [rank, element_byte_width, data_type] = cur.read_exact()?;
+        let n = usize::from(rank);
+        let mut global_dims = [0; 5];
+        if n == 0 || n > global_dims.len() { return Err(XlaError::Wire(format!("invalid TMA rank {rank}"))); }
+        let mut global_strides = [0; 4];
+        let mut box_dims = [0; 5];
+        let mut element_strides = [0; 5];
+        for d in &mut global_dims[..n] { *d = cur.read_u64()?; }
+        for s in &mut global_strides[..n - 1] { *s = cur.read_u64()?; }
+        for b in &mut box_dims[..n] { *b = cur.read_u32()?; }
+        for e in &mut element_strides[..n] { *e = cur.read_u32()?; }
+        let [interleave, swizzle, l2_promotion, float_oob_fill] = cur.read_exact()?;
         Ok(Self {
-            kernel_digest,
-            scratch_buffers,
-            launches,
+            is_result, buffer_index, rank, element_byte_width, data_type, global_dims, global_strides,
+            box_dims, element_strides, interleave, swizzle, l2_promotion, float_oob_fill,
         })
     }
 }
+
+impl CompileKernelResponse {
+    fn validate(&self) -> Result<(), XlaError> {
+        if self.launches.is_empty() { return Err(XlaError::Wire("no launches".into())); }
+        for spec in &self.scratch_buffers { spec.validate()?; }
+        for launch in &self.launches {
+            for &arg in &launch.arg_bindings { validate_launch_binding_scratch(arg, &self.scratch_buffers)?; }
+            for (i, desc) in launch.tma_descriptors.iter().enumerate() {
+                validate_tma_against_launch(desc, &launch.tma_descriptors[..i], &launch.arg_bindings)?;
+            }
+            let mut unique = std::collections::BTreeSet::new();
+            for &index in &launch.zeroed_output_indices {
+                if !unique.insert(index) {
+                    return Err(XlaError::Wire(format!("duplicate zeroed output {index}")));
+                }
+            }
+            for region in &launch.zeroed_scratch_regions { region.validate(&self.scratch_buffers)?; }
+        }
+        Ok(())
+    }
+}
+
+/// Requests and responses enforce identical contracts in both directions.
+macro_rules! frame {
+    ($name:ty, $magic:ident) => {
+        impl $name {
+            pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+                self.validate()?;
+                encode_frame($magic, self)
+            }
+            pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+                let result: Self = decode_frame($magic, bytes)?;
+                result.validate()?;
+                Ok(result)
+            }
+        }
+    };
+}
+frame!(RegionPlanRequest, MAGIC_PLAN_REQ);
+frame!(RegionPlanResponse, MAGIC_PLAN_RESP);
+frame!(CompileKernelRequest, MAGIC_COMPILE_REQ);
+frame!(CompileKernelResponse, MAGIC_COMPILE_RESP);
 
 #[cfg(test)]
 mod tests {

@@ -35,10 +35,10 @@ use rime_ptx::codegen::reduction::{
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, WireTag, attention_mask_from_wire,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, write_wire, attention_mask_from_wire,
     attention_mask_to_wire, check_compile_target, check_plan_target, device_facts,
     emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_compile_launches,
-    finalize_stage4_plan_abi, finalize_stage4_plan_launches_with_prices, pack_flags_u8,
+    finalize_stage4_plan_abi, finalize_stage4_plan_launches_with_prices, plan_codec,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_swizzle_str,
     required_output_aliases,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
@@ -1598,306 +1598,173 @@ impl Stage4FamilyPlan {
         out.extend_from_slice(MAGIC_STAGE4_FAMILIES_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&self.target_sm().as_u16().to_le_bytes());
-        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
-        match *self {
-            Self::Reduction {
-                kind,
-                io_dtype,
-                epilogue,
-                has_weight,
-                has_bias,
-                has_residual,
-                accurate,
-                uses_pdl,
-                threads_per_block,
-                row_width_hint,
-                param_f32_bits,
-                ..
-            } => {
-                out.push(TAG_REDUCTION);
-                out.push(kind.wire_tag());
-                out.push(io_dtype.wire_tag());
-                out.push(epilogue.wire_tag());
-                out.push(pack_flags_u8(&[has_weight, has_bias, has_residual, accurate, uses_pdl]));
-                push_u32(&mut out, threads_per_block);
-                push_u32(&mut out, row_width_hint);
-                push_u32(&mut out, param_f32_bits);
-            }
-            Self::Attention {
-                direction,
-                dtype,
-                block_q,
-                block_kv,
-                head_dim,
-                stages,
-                cluster_ctas,
-                allow_nonportable_cluster,
-                uses_cta_group_2,
-                uses_pdl,
-                mask,
-                softcap,
-                gqa_ratio,
-                swizzle,
-                scale_log2e_bits,
-                softcap_val_bits,
-                fill_bits,
-                value_dim,
-                surface,
-                kv_splits,
-                packed_heads,
-                dq_tile,
-                ..
-            } => {
-                out.push(TAG_ATTENTION);
-                out.push(match direction {
-                    AttentionDirection::Forward => if surface.persistent_batch_ctas > 0 {
-                        7
-                    } else if surface.narrow_output {
-                        5
-                    } else {
-                        0
-                    },
-                    // A delta call's form after the backward's: 2 of f32 `O`, 3 of the walk's products, 6 of narrow `O`.
-                    AttentionDirection::BackwardDkvDq => if surface.delta && !surface.delta_products && surface.narrow_output {
-                        6
-                    } else {
-                        1 + u8::from(surface.delta) + u8::from(surface.delta_products)
-                    },
-                    AttentionDirection::BackwardDq => 4,
-                });
-                out.push(dtype.wire_tag());
-                let (mask_tag, win_size) = attention_mask_to_wire(mask);
-                out.push(mask_tag);
-                out.push(swizzle.wire_tag());
-                out.push(pack_flags_u8(&[
-                    allow_nonportable_cluster,
-                    uses_cta_group_2,
-                    uses_pdl,
-                    softcap,
-                    surface.separate_dq,
-                    dq_tile.is_some(),
-                    surface.batch_on_x,
-                    surface.gqa_splits > 1,
-                ]));
-                push_u32(&mut out, block_q);
-                push_u32(&mut out, block_kv);
-                push_u32(&mut out, head_dim);
-                push_u32(&mut out, stages);
-                push_u32(&mut out, cluster_ctas);
-                push_u32(&mut out, win_size);
-                push_u32(&mut out, gqa_ratio);
-                push_u32(&mut out, scale_log2e_bits);
-                if let Some(sc) = softcap_val_bits {
-                    push_u32(&mut out, sc);
-                }
-                push_u32(&mut out, value_dim);
-                let extended = attention_extended(&surface, kv_splits, packed_heads);
-                encode_attention_surface(&mut out, surface, extended);
-                if let Some(fill) = fill_bits {
-                    push_u32(&mut out, fill);
-                }
-                if extended {
-                    encode_attention_extensions(&mut out, dtype, &surface, kv_splits, packed_heads);
-                }
-                if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
-                    push_u32(&mut out, dq_bq);
-                    push_u32(&mut out, dq_bkv);
-                    push_u32(&mut out, dq_st);
-                }
-                if surface.gqa_splits > 1 {
-                    push_u32(&mut out, surface.gqa_splits);
-                }
-                if surface.persistent_batch_ctas > 0 {
-                    push_u32(&mut out, surface.persistent_batch_ctas);
-                }
-            }
-        }
+        // RXF4 has only fixed-width fields without fallible length conversions.
+        self.write_fields(&mut out).expect("fixed-size family fields");
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_FAMILIES_PLAN, "Stage4FamilyPlan")?;
-        let target_sm: TargetSm = cur.read_wire()?;
-        let tag = cur.read_u8()?;
-        let plan = match tag {
-            TAG_REDUCTION => {
-                let kind: ReductionKind = cur.read_wire()?;
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let epilogue: ReductionEpilogue = cur.read_wire()?;
-                let flags = cur.read_flags_u8(5, "Reduction")?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let param_f32_bits = cur.read_u32()?;
-                validate_reduction_param_bits(kind, param_f32_bits).map_err(XlaError::Wire)?;
-                Self::Reduction {
-                    target_sm,
-                    kind,
-                    io_dtype,
-                    epilogue,
-                    has_weight: (flags & 1) != 0,
-                    has_bias: (flags & (1 << 1)) != 0,
-                    has_residual: (flags & (1 << 2)) != 0,
-                    accurate: (flags & (1 << 3)) != 0,
-                    uses_pdl: (flags & (1 << 4)) != 0,
-                    threads_per_block,
-                    row_width_hint,
-                    param_f32_bits,
-                }
-            }
-            TAG_ATTENTION => {
-                let (direction, delta, delta_products, narrow_output, has_persistent_batch) = match cur.read_u8()? {
-                    0 => (AttentionDirection::Forward, false, false, false, false),
-                    1 => (AttentionDirection::BackwardDkvDq, false, false, false, false),
-                    2 => (AttentionDirection::BackwardDkvDq, true, false, false, false),
-                    3 => (AttentionDirection::BackwardDkvDq, true, true, false, false),
-                    4 => (AttentionDirection::BackwardDq, false, false, false, false),
-                    5 => (AttentionDirection::Forward, false, false, true, false),
-                    6 => (AttentionDirection::BackwardDkvDq, true, false, true, false),
-                    7 => (AttentionDirection::Forward, false, false, false, true),
-                    v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
-                };
-                let dtype: MmaDType = cur.read_wire()?;
-                if narrow_output && !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
-                    return Err(XlaError::Wire(
-                        "Attention narrow_output is only valid for BF16/F16 forward or output-delta plans".into(),
-                    ));
-                }
-                let mask_tag = cur.read_u8()?;
-                let swizzle: SwizzleMode = cur.read_wire()?;
-                let flags = cur.read_flags_u8(8, "Attention")?;
-                let separate_dq = (flags & (1 << 4)) != 0;
-                let has_dq_tile = (flags & (1 << 5)) != 0;
-                let batch_on_x = (flags & (1 << 6)) != 0;
-                let has_gqa_splits = (flags & (1 << 7)) != 0;
-                if separate_dq && (direction != AttentionDirection::BackwardDkvDq || delta) {
-                    return Err(XlaError::Wire(
-                        "Attention separate_dq is only valid on non-delta BackwardDkvDq plans".into(),
-                    ));
-                }
-                if has_gqa_splits && (direction != AttentionDirection::BackwardDkvDq || delta) {
-                    return Err(XlaError::Wire(
-                        "Attention gqa_splits is only valid on non-delta BackwardDkvDq plans".into(),
-                    ));
-                }
-                if batch_on_x && direction != AttentionDirection::Forward {
-                    return Err(XlaError::Wire(
-                        "Attention batch_on_x is only valid on Forward cache decode plans".into(),
-                    ));
-                }
-                let uses_cta_group_2 = (flags & (1 << 1)) != 0;
-                let block_q = cur.read_u32()?;
-                let block_kv = cur.read_u32()?;
-                let head_dim = cur.read_u32()?;
-                let stages = cur.read_u32()?;
-                let cluster_ctas = cur.read_u32()?;
-                if direction != AttentionDirection::Forward
-                    && cluster_ctas > 1
-                    && !(direction == AttentionDirection::BackwardDkvDq && uses_cta_group_2 && cluster_ctas == 2)
-                {
-                    return Err(XlaError::Wire(
-                        "Attention backward only supports cluster_ctas=2 with uses_cta_group_2=true".into(),
-                    ));
-                }
-                let win_size = cur.read_u32()?;
-                let gqa_ratio = cur.read_u32()?;
-                let scale_log2e_bits = cur.read_u32()?;
-                let mask = attention_mask_from_wire(mask_tag, win_size)?;
-                let softcap = (flags & (1 << 3)) != 0;
-                let softcap_val_bits = if softcap { Some(cur.read_u32()?) } else { None };
-                validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
-                let value_dim = cur.read_u32()?;
-                let (mut surface, extended) = decode_attention_surface(&mut cur)?;
-                surface.delta = delta;
-                surface.delta_products = delta_products;
-                let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
-                if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
-                    return Err(XlaError::Wire("Attention fill must be finite f32".into()));
-                }
-                let (kv_splits, packed_heads) =
-                    if extended { decode_attention_extensions(&mut cur, dtype, &mut surface)? } else { (1, 1) };
-                if batch_on_x && surface.cache.is_none() {
-                    return Err(XlaError::Wire(
-                        "Attention batch_on_x requires a cache decode surface".into(),
-                    ));
-                }
-                if narrow_output && surface.cache.is_some() {
-                    return Err(XlaError::Wire(
-                        "Attention narrow_output is only valid on non-cache prefill forward or output-delta plans".into(),
-                    ));
-                }
-                surface.narrow_output = narrow_output;
-                surface.separate_dq = separate_dq;
-                surface.batch_on_x = batch_on_x;
-                let dq_tile = if has_dq_tile {
-                    if direction != AttentionDirection::BackwardDkvDq || !two_passes(&surface) {
-                        return Err(XlaError::Wire(
-                            "Attention dq_tile is only valid on two-pass BackwardDkvDq plans".into(),
-                        ));
-                    }
-                    let (dq_bq, dq_bkv, dq_st) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
-                    if dq_bq == 0 || dq_bkv == 0 || dq_st == 0 {
-                        return Err(XlaError::Wire("Attention dq_tile extents must be positive".into()));
-                    }
-                    Some((dq_bq, dq_bkv, dq_st))
-                } else {
-                    None
-                };
-                if has_gqa_splits {
-                    let splits = cur.read_u32()?;
-                    if splits <= 1
-                        || surface.deterministic
-                        || surface.bias_grads
-                        || surface.dq_only
-                        || gqa_ratio == 0
-                        || !gqa_ratio.is_multiple_of(splits)
-                    {
-                        return Err(XlaError::Wire(format!(
-                            "invalid Attention gqa_splits={splits} for gqa_ratio={gqa_ratio}"
-                        )));
-                    }
-                    surface.gqa_splits = splits;
-                }
-                if has_persistent_batch {
-                    let ctas = cur.read_u32()?;
-                    if ctas == 0 || ctas > CUDA_MAX_GRID_YZ || surface.cache.is_none() || batch_on_x {
-                        return Err(XlaError::Wire(format!(
-                            "invalid Attention persistent_batch_ctas={ctas}"
-                        )));
-                    }
-                    surface.persistent_batch_ctas = ctas;
-                }
-                Self::Attention {
-                    target_sm,
-                    direction,
-                    dtype,
-                    block_q,
-                    block_kv,
-                    head_dim,
-                    value_dim,
-                    surface,
-                    stages,
-                    cluster_ctas,
-                    allow_nonportable_cluster: (flags & 1) != 0,
-                    uses_cta_group_2: (flags & (1 << 1)) != 0,
-                    uses_pdl: (flags & (1 << 2)) != 0,
-                    mask,
-                    softcap,
-                    gqa_ratio,
-                    swizzle,
-                    scale_log2e_bits,
-                    softcap_val_bits,
-                    fill_bits,
-                    kv_splits,
-                    packed_heads,
-                    dq_tile,
-                }
-            }
-            v => return Err(XlaError::Wire(format!("unknown Stage4FamilyPlan tag {v}"))),
-        };
+        let target_sm = cur.read_wire()?;
+        let plan = Self::read_fields(&mut cur, target_sm)?;
         cur.finish()?;
         Ok(plan)
     }
 }
+
+plan_codec!(Stage4FamilyPlan(out, cur, target_sm) {
+    TAG_REDUCTION => Reduction {
+        target_sm, kind, io_dtype, epilogue, has_weight, has_bias, has_residual,
+        accurate, uses_pdl, threads_per_block, row_width_hint, param_f32_bits,
+    } {
+        fields(kind, io_dtype, epilogue)
+        bits(has_weight, has_bias, has_residual, accurate, uses_pdl)
+        fields(threads_per_block, row_width_hint, param_f32_bits)
+        read { validate_reduction_param_bits(kind, param_f32_bits).map_err(XlaError::Wire)?; }
+    }
+    TAG_ATTENTION => Attention {
+        target_sm, direction, dtype, block_q, block_kv, head_dim, value_dim, surface, stages,
+        cluster_ctas, allow_nonportable_cluster, uses_cta_group_2, uses_pdl, mask, softcap,
+        gqa_ratio, swizzle, scale_log2e_bits, softcap_val_bits, fill_bits, kv_splits, packed_heads, dq_tile,
+    } {
+        write {
+            out.push(match direction {
+                AttentionDirection::Forward if surface.persistent_batch_ctas > 0 => 7,
+                AttentionDirection::Forward if surface.narrow_output => 5,
+                AttentionDirection::Forward => 0,
+                AttentionDirection::BackwardDkvDq if surface.delta && !surface.delta_products && surface.narrow_output => 6,
+                AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
+                AttentionDirection::BackwardDq => 4,
+            });
+            let (tag, size) = attention_mask_to_wire(*mask);
+            let (mask_tag, win_size) = (&tag, &size);
+        }
+        read {
+            let (direction, delta, delta_products, narrow_output, has_persistent_batch) = match cur.read_u8()? {
+                0 => (AttentionDirection::Forward, false, false, false, false),
+                1 => (AttentionDirection::BackwardDkvDq, false, false, false, false),
+                2 => (AttentionDirection::BackwardDkvDq, true, false, false, false),
+                3 => (AttentionDirection::BackwardDkvDq, true, true, false, false),
+                4 => (AttentionDirection::BackwardDq, false, false, false, false),
+                5 => (AttentionDirection::Forward, false, false, true, false),
+                6 => (AttentionDirection::BackwardDkvDq, true, false, true, false),
+                7 => (AttentionDirection::Forward, false, false, false, true),
+                v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
+            };
+        }
+        fields(dtype, mask_tag, swizzle)
+        bits(allow_nonportable_cluster, uses_cta_group_2, uses_pdl, softcap,
+            separate_dq = surface.separate_dq, has_dq_tile = dq_tile.is_some(),
+            batch_on_x = surface.batch_on_x, has_gqa_splits = surface.gqa_splits > 1)
+        fields(block_q, block_kv, head_dim, stages, cluster_ctas, win_size, gqa_ratio, scale_log2e_bits)
+        write { if let Some(sc) = softcap_val_bits { write_wire(out, sc)?; } }
+        read {
+            if narrow_output && !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
+                return Err(XlaError::Wire("Attention narrow_output requires BF16/F16".into()));
+            }
+            if separate_dq && (direction != AttentionDirection::BackwardDkvDq || delta) {
+                return Err(XlaError::Wire(
+                    "Attention separate_dq is only valid on non-delta BackwardDkvDq plans".into(),
+                ));
+            }
+            if has_gqa_splits && (direction != AttentionDirection::BackwardDkvDq || delta) {
+                return Err(XlaError::Wire(
+                    "Attention gqa_splits is only valid on non-delta BackwardDkvDq plans".into(),
+                ));
+            }
+            if batch_on_x && direction != AttentionDirection::Forward {
+                return Err(XlaError::Wire(
+                    "Attention batch_on_x is only valid on Forward cache decode plans".into(),
+                ));
+            }
+            if direction != AttentionDirection::Forward
+                && cluster_ctas > 1
+                && !(direction == AttentionDirection::BackwardDkvDq && uses_cta_group_2 && cluster_ctas == 2)
+            {
+                return Err(XlaError::Wire(
+                    "Attention backward only supports cluster_ctas=2 with uses_cta_group_2=true".into(),
+                ));
+            }
+            let mask = attention_mask_from_wire(mask_tag, win_size)?;
+            let softcap_val_bits = softcap.then(|| cur.read_u32()).transpose()?;
+            validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
+        }
+        fields(value_dim)
+        write {
+            let extended = attention_extended(surface, *kv_splits, *packed_heads);
+            encode_attention_surface(out, *surface, extended);
+            if let Some(fill) = fill_bits { write_wire(out, fill)?; }
+            if extended { encode_attention_extensions(out, *dtype, surface, *kv_splits, *packed_heads); }
+            if let Some((q, kv, stages)) = dq_tile {
+                for n in [q, kv, stages] { write_wire(out, n)?; }
+            }
+            if surface.gqa_splits > 1 { write_wire(out, &surface.gqa_splits)?; }
+            if surface.persistent_batch_ctas > 0 { write_wire(out, &surface.persistent_batch_ctas)?; }
+        }
+        read {
+            let (mut surface, extended) = decode_attention_surface(cur)?;
+            surface.delta = delta;
+            surface.delta_products = delta_products;
+            let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
+            if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
+                return Err(XlaError::Wire("Attention fill must be finite f32".into()));
+            }
+            let (kv_splits, packed_heads) =
+                if extended { decode_attention_extensions(cur, dtype, &mut surface)? } else { (1, 1) };
+            if batch_on_x && surface.cache.is_none() {
+                return Err(XlaError::Wire(
+                    "Attention batch_on_x requires a cache decode surface".into(),
+                ));
+            }
+            if narrow_output && surface.cache.is_some() {
+                return Err(XlaError::Wire(
+                    "Attention narrow_output is only valid on non-cache prefill forward or output-delta plans".into(),
+                ));
+            }
+            surface.narrow_output = narrow_output;
+            surface.separate_dq = separate_dq;
+            surface.batch_on_x = batch_on_x;
+            let dq_tile = if has_dq_tile {
+                if direction != AttentionDirection::BackwardDkvDq || !two_passes(&surface) {
+                    return Err(XlaError::Wire(
+                        "Attention dq_tile is only valid on two-pass BackwardDkvDq plans".into(),
+                    ));
+                }
+                let (dq_bq, dq_bkv, dq_st) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+                if dq_bq == 0 || dq_bkv == 0 || dq_st == 0 {
+                    return Err(XlaError::Wire("Attention dq_tile extents must be positive".into()));
+                }
+                Some((dq_bq, dq_bkv, dq_st))
+            } else {
+                None
+            };
+            if has_gqa_splits {
+                let splits = cur.read_u32()?;
+                if splits <= 1
+                    || surface.deterministic
+                    || surface.bias_grads
+                    || surface.dq_only
+                    || gqa_ratio == 0
+                    || !gqa_ratio.is_multiple_of(splits)
+                {
+                    return Err(XlaError::Wire(format!(
+                        "invalid Attention gqa_splits={splits} for gqa_ratio={gqa_ratio}"
+                    )));
+                }
+                surface.gqa_splits = splits;
+            }
+            if has_persistent_batch {
+                let ctas = cur.read_u32()?;
+                if ctas == 0 || ctas > CUDA_MAX_GRID_YZ || surface.cache.is_none() || batch_on_x {
+                    return Err(XlaError::Wire(format!(
+                        "invalid Attention persistent_batch_ctas={ctas}"
+                    )));
+                }
+                surface.persistent_batch_ctas = ctas;
+            }
+        }
+    }
+});
 
 fn build_family_plan(
     req: &RegionPlanRequest,

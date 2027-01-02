@@ -71,10 +71,6 @@ class _Sources(Inventory):
         super().__init__(repo)
         rust = repo / "rust"
         self.version, self.members = workspace(repo)
-        py_dir = self.crates["rime-py"] / "src"
-        self.files = {path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8") for path in sorted(py_dir.rglob("*.rs"))}
-        self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
-        self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))
         self.shared = self._text(rust / "Cargo.toml") + self._text(repo / "rust-toolchain.toml")
         self.built = self.inputs()
@@ -102,33 +98,6 @@ class _Sources(Inventory):
         if any(READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
             data += f"{crate} reads its version {self.version}\0".encode()
         return data
-
-    @cache
-    def closure(self, start: str) -> frozenset[str]:
-        """`start` and every `rime-py` file it reaches through `crate::`, `super::` or `mod`."""
-        seen, left = set(), [start]
-        while left:
-            path = left.pop()
-            if path in seen:
-                continue
-            seen.add(path)
-            text = self.files[path]
-            # `crate::a`, `super::a`, and each first name of `crate::{a, b::c}`.
-            paths = re.findall(r"\b(crate|super)::(?:(\w+)|\{([^}]*)\})", text)
-            named = [(root, one) for root, one, _ in paths if one]
-            named += [(root, part.strip().split("::")[0]) for root, _, group in paths if group for part in group.split(",") if part.strip()]
-            used = {name for _, name in named} | set(re.findall(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", text, re.M))
-            left.extend(self.modules[module] for module in used if module in self.modules)
-            # What `crate::` names that is no module of its own is the crate root's.
-            if any(root == "crate" and name not in self.modules for root, name in named):
-                left.append(self.root)
-        return frozenset(seen)
-
-    @cache
-    def taken_from(self, path: str) -> frozenset[str]:
-        """The workspace crates that a `rime-py` file names something of."""
-        return frozenset(crate for crate in self.crates if crate != "rime-py"
-                         and re.search(rf"\b{crate.replace('-', '_')}::", self.files[path]))
 
     def digest(self, reached: frozenset[str], own: str | None, roots: frozenset[str]) -> str:
         """The digest of `reached` `rime-py` files (none for the library), the workspace crates they and `roots` use,

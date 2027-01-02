@@ -10,9 +10,9 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use rime_algebra::egraph::compile::CompiledRuleset;
 use rime_algebra::egraph::driver::{
-    MultiRootExtractionSpec, NativeChunkDeriveResult, NativeDerivationPlanResult,
+    ChunkProposal, MultiRootExtractionSpec, NativeChunkDeriveResult, NativeDerivationPlanResult,
     NativeExtractedRegion, NativeOracleConfig, ReplayOutcome, native_check_equivalences,
-    native_derive_scan_chunk, native_derive_scan_token, native_price_traced_region,
+    native_derive_scan_chunk_with_replay, native_derive_scan_token_with_replay, native_price_traced_region,
     native_saturate_and_extract_multi_roots, native_saturate_and_extract_region_full,
 };
 use rime_algebra::egraph::session::{NativeSession, TypedNodeDef, TypedRegionJob, TypedSeed};
@@ -338,15 +338,18 @@ fn replay_outcome_to_py<'py>(
     d.set_item("status", outcome.status_str())?;
     d.set_item("proved", outcome.is_proved_unconditional())?;
     d.set_item("claim_levels", outcome.claim_level_strs())?;
+    d.set_item("requires_numerical_check", outcome.requires_numerical_check())?;
     match outcome {
         ReplayOutcome::Proved(v) => {
             d.set_item("input_unions_used", v.input_unions_used)?;
             d.set_item("input_facts_used", v.input_facts_used)?;
+            d.set_item("rule_steps", v.rule_steps)?;
             d.set_item("step_count", v.step_count)?;
         }
         ReplayOutcome::Uncertified => {
             d.set_item("input_unions_used", 0usize)?;
             d.set_item("input_facts_used", 0usize)?;
+            d.set_item("rule_steps", 0usize)?;
             d.set_item("step_count", 0usize)?;
         }
     }
@@ -1192,19 +1195,24 @@ fn native_algebra_derive_scan_token<'py>(
         admitted_rulesets: Vec::new(),
         saturation: sat,
     };
-    let (report, dags) = py
-        .allow_threads(move || native_derive_scan_token(coupled, &job, sized_hint, &root_names))
+    let (report, proposals) = py
+        .allow_threads(move || native_derive_scan_token_with_replay(coupled, &job, sized_hint, &root_names))
         .map_err(alg_err)?;
     let d = PyDict::new(py);
     d.set_item("report", report_to_py(py, &report)?)?;
-    let list = PyList::empty(py);
-    for dag_opt in &dags {
-        match dag_opt {
-            Some(dag) => list.append(checked_dag_to_py(py, dag)?)?,
-            None => list.append(py.None())?,
+    let dags = PyList::empty(py);
+    let verdicts = PyList::empty(py);
+    for proposal in proposals {
+        if let Some(p) = proposal {
+            dags.append(checked_dag_to_py(py, &p.dag)?)?;
+            verdicts.append(replay_outcome_to_py(py, &p.replay_verdict)?)?;
+        } else {
+            dags.append(py.None())?;
+            verdicts.append(py.None())?;
         }
     }
-    d.set_item("dags", list)?;
+    d.set_item("dags", dags)?;
+    d.set_item("replay_verdicts", verdicts)?;
     Ok(d)
 }
 
@@ -1317,11 +1325,9 @@ fn native_algebra_derive_scan_chunk<'py>(
         }),
         dot_tpu_preset,
     };
-    let NativeChunkDeriveResult {
-        report,
-        dag,
-        critical_work,
-        verdict_telemetry,
+    let ChunkProposal {
+        extraction: NativeChunkDeriveResult { report, dag, critical_work, verdict_telemetry },
+        total_cost, certified_global, replay_verdict,
     } = py
         .allow_threads(move || {
             let oracle_cfg = NativeOracleConfig {
@@ -1329,7 +1335,7 @@ fn native_algebra_derive_scan_chunk<'py>(
                 options: &parsed_opts,
                 cache: cache.as_ref().map(|c| c as &(dyn VerdictCache + Sync)),
             };
-            native_derive_scan_chunk(
+            native_derive_scan_chunk_with_replay(
                 chunk_spec,
                 &price_spec,
                 &job,
@@ -1342,6 +1348,9 @@ fn native_algebra_derive_scan_chunk<'py>(
     let d = PyDict::new(py);
     d.set_item("report", report_to_py(py, &report)?)?;
     d.set_item("dag", checked_dag_to_py(py, &dag)?)?;
+    d.set_item("total_cost", cost_to_py(py, &total_cost)?)?;
+    d.set_item("certified_global", certified_global)?;
+    d.set_item("replay_verdict", replay_outcome_to_py(py, &replay_verdict)?)?;
     d.set_item(
         "critical_work",
         PyWork {

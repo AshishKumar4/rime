@@ -1674,10 +1674,12 @@ EquivalenceStatus = Literal["not_equal", "exact", "reorders", "bounded", "uncert
 
 class ReplayVerdictDict(TypedDict):
     status: Literal[
-        "exact", "reorders", "bounded", "token_symbolic", "chunk_algebraic", "uncertified"
+        "exact", "reorders", "bounded", "token_symbolic", "chunk_algebraic", "conditional", "uncertified"
     ]
     proved: bool
     claim_levels: list[str]
+    requires_numerical_check: bool
+    rule_steps: int
     input_unions_used: int
     input_facts_used: int
     step_count: int
@@ -1714,8 +1716,12 @@ class NativeTracedPriceDict(TypedDict):
 class NativeScanTokenDict(TypedDict):
     report: SaturationReportDict
     dags: list[CheckedDagDict | None]
+    replay_verdicts: list[ReplayVerdictDict | None]
 
 class NativeScanChunkDict(TypedDict):
+    total_cost: list[CostLevelDict]
+    certified_global: bool
+    replay_verdict: ReplayVerdictDict
     report: SaturationReportDict
     dag: CheckedDagDict
     critical_work: Work
