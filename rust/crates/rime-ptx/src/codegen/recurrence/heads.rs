@@ -248,7 +248,7 @@ fn emit_block_address(
     (heads, key_dim, value_dim): (u32, u32, u32),
     voff_bytes: &str,
 ) {
-    body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op("%r_b"), imm(rows as u64)]));
+    body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op("%r_b"), vreg_op(rows)]));
     body.push(format!("cvt.u64.u32 %rd_tmp, {slot};"));
     body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_tmp")]));
     body.push(format!("mul.lo.u64 {dst}, {dst}, {heads};"));

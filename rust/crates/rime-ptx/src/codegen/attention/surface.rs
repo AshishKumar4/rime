@@ -562,8 +562,6 @@ impl AttentionSurface {
     }
 }
 
-/// `log2(e)` as an `f32` immediate.
-
 /// Which operands' rows an address names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -2448,7 +2446,7 @@ pub(crate) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: 
             body.emit(Line::scalar(Alu::SelpF32, "%f_gsend", [vreg_op(&low), vreg_op(&high), vreg_op(&format!("%p_g{lane}"))]));
             body.emit(Line::scalar(Alu::SelpF32, "%f_gkeep", [vreg_op(&high), vreg_op(&low), vreg_op(&format!("%p_g{lane}"))]));
             body.emit(Line::scalar(Alu::MovB32, "%r_gsh_in", [vreg_op("%f_gsend")]));
-            body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_gsh_out".into(), src: "%r_gsh_in".into(), lane: vreg_op(&lane), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
+            body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_gsh_out".into(), src: "%r_gsh_in".into(), lane: imm(lane as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
             body.emit(Line::scalar(Alu::MovB32, "%f_gshfl", [vreg_op("%r_gsh_out")]));
             body.emit(Line::scalar(Alu::AddF32, &low, [vreg_op("%f_gkeep"), vreg_op("%f_gshfl")]));
         }
@@ -2490,7 +2488,7 @@ pub(crate) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str
 pub(crate) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) {
     for lane in lanes {
         body.emit(Line::scalar(Alu::MovB32, "%r_gsh_in", [vreg_op(value)]));
-        body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_gsh_out".into(), src: "%r_gsh_in".into(), lane: vreg_op(&lane), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
+        body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_gsh_out".into(), src: "%r_gsh_in".into(), lane: imm(lane as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::scalar(Alu::MovB32, "%f_gshfl", [vreg_op("%r_gsh_out")]));
         body.emit(Line::scalar(Alu::AddF32, value, [vreg_op(value), vreg_op("%f_gshfl")]));
     }

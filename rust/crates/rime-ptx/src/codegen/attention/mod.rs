@@ -3045,8 +3045,6 @@ fn emit_forward_softcap(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr:
     emit_softcap_from_z_f32(body, "%f_sc_z", sr, "%f_cap", None, exact_softcap(spec));
 }
 
-/// Registers `first..first + 4` of a bank, as one vector operand.
-
 /// Emits exact `(q_tok, kv_tok)` validity predicate `%p_mask` covering `seq_q`, `seq_kv`, Causal, and SlidingWindow.
 pub(super) fn emit_score_mask_pred<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, (q_tok, q_pos): (&str, &str), kv_tok: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op(kv_tok), vreg_op("%r_seq_kv")]));
@@ -10489,7 +10487,7 @@ fn emit_dense_cp_async_waves(
     ]);
     if rows_per_wave.is_multiple_of(8) {
         crate::codegen::tma::emit_swizzle(body, bytes, "%r_swz", row_swz);
-        body.emit(Line::scalar(Alu::AddU32, &dst, [vreg_op(&smem_base), imm(bytes as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, &dst, [vreg_op(&smem_base), vreg_op(bytes)]));
     }
     let wave_g_bytes = u64::from(rows_per_wave) * global_row_stride;
     let wave_s_bytes = rows_per_wave * row_bytes;
@@ -10510,11 +10508,11 @@ fn emit_dense_cp_async_waves(
             let imm = w * wave_s_bytes;
             crate::codegen::cute::emit_cp_async(body, cp_atom, (dst, imm), "%rd_use", Some(src_size));
         } else {
-            let imm = w * wave_s_bytes;
-            if imm == 0 {
-                body.emit(Line::scalar(Alu::MovU32, &dst, [imm(bytes as u64)]));
+            let offset = w * wave_s_bytes;
+            if offset == 0 {
+                body.emit(Line::scalar(Alu::MovU32, &dst, [vreg_op(bytes)]));
             } else {
-                body.emit(Line::scalar(Alu::AddU32, &dst, [imm(bytes as u64), imm(imm as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, &dst, [vreg_op(bytes), imm(offset as u64)]));
             }
             crate::codegen::tma::emit_swizzle(body, dst, "%r_swz", row_swz);
             body.emit(Line::scalar(Alu::AddU32, &dst, [vreg_op(&smem_base), vreg_op(&dst)]));

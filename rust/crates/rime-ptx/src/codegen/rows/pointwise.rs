@@ -4252,21 +4252,21 @@ pub fn emit_mixed_sources_ptx_with_options(
         let out_row_off = if spec.shifted { "%rd_row_off" } else { "%rd_row_f_off" };
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_out".into()), offset: 0 } }));
         body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_base", [vreg_op("%rd_base")]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_base"), imm(out_row_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_base"), vreg_op(out_row_off)]));
         if opts.emit_stream {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_stream_out".into()), offset: 0 } }));
             body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_base", [vreg_op("%rd_base")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_strout_row", [vreg_op("%rd_base"), imm(out_row_off as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_strout_row", [vreg_op("%rd_base"), vreg_op(out_row_off)]));
         }
     } else {
         let dout_row_off = if spec.shifted { "%rd_row_off" } else { "%rd_row_f_off" };
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_dout".into()), offset: 0 } }));
         body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_base", [vreg_op("%rd_base")]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_dout_row", [vreg_op("%rd_base"), imm(dout_row_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_dout_row", [vreg_op("%rd_base"), vreg_op(dout_row_off)]));
         if opts.emit_stream {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_dstream".into()), offset: 0 } }));
             body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_base", [vreg_op("%rd_base")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_dstr_row", [vreg_op("%rd_base"), imm(dout_row_off as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_dstr_row", [vreg_op("%rd_base"), vreg_op(dout_row_off)]));
         }
     }
 
@@ -4486,10 +4486,10 @@ pub fn emit_mixed_sources_ptx_with_options(
         emit_load_q_4(&mut body, &tag, vec_mode);
         if opts.backward {
             let do_off = if spec.shifted { "%rd_coff" } else { "%rd_fcoff" };
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dout_row"), imm(do_off as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dout_row"), vreg_op(do_off)]));
             emit_load_4_mode(&mut body, &A0_VEC, "%rd_ptr", out_dt, vec_mode, &format!("{tag}_do"));
             if opts.emit_stream {
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dstr_row"), imm(do_off as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dstr_row"), vreg_op(do_off)]));
                 emit_load_4_mode(&mut body, &A1_VEC, "%rd_ptr", out_dt, vec_mode, &format!("{tag}_ds"));
             }
         }
@@ -4891,7 +4891,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_jd", [vreg_op(idx_reg), vreg_op(len_expr)]));
         body.emit(Line::guarded("%p_jd", false, Typed::Bra { target: format!("L_{tag}_dw4e") }));
         if let Some(k0) = k0_reg {
-            body.emit(Line::scalar(Alu::AddU32, "%r_k", [imm(k0 as u64), vreg_op("%r_j")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op(k0), vreg_op("%r_j")]));
         }
         if by_source {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_ks", [vreg_op("%r_k"), imm(n_src as u64), vreg_op("%r_s")]));
@@ -5021,16 +5021,16 @@ pub fn emit_mixed_sources_ptx_with_options(
             emit_store_4_mode(&mut body, "%rd_ptr", &A0_VEC, out_dt, vec_mode, &format!("f2out_{m}"));
             if opts.emit_stream {
                 let strout_off = if spec.shifted { "%rd_coff" } else { "%rd_fcoff" };
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_strout_row"), imm(strout_off as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_strout_row"), vreg_op(strout_off)]));
                 emit_store_4_mode(&mut body, "%rd_ptr", &A1_VEC, out_dt, vec_mode, &format!("f2str_{m}"));
             }
         } else {
             let do_off = if spec.shifted { "%rd_coff" } else { "%rd_fcoff" };
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dout_row"), imm(do_off as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dout_row"), vreg_op(do_off)]));
             emit_load_4_mode(&mut body, &A0_VEC, "%rd_ptr", out_dt, vec_mode, &format!("b2do_{m}"));
             emit_load_q_4(&mut body, &format!("b2_{m}"), vec_mode);
             if opts.emit_stream {
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dstr_row"), imm(do_off as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dstr_row"), vreg_op(do_off)]));
                 emit_load_4_mode(&mut body, &A1_VEC, "%rd_ptr", out_dt, vec_mode, &format!("b2ds_{m}"));
             }
             for &dr in &DQ_VEC {
@@ -5227,7 +5227,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                 body.emit(Line::scalar(Alu::ShlB64, "%rd_fcoff", [vreg_op("%rd_col64"), imm(2)]));
                 if is_anchored {
                     let do_off = if spec.shifted { "%rd_coff" } else { "%rd_fcoff" };
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dout_row"), imm(do_off as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dout_row"), vreg_op(do_off)]));
                     emit_load_4_mode(&mut body, &A0_VEC, "%rd_ptr", out_dt, vec_mode, &format!("dwt_do_{m}"));
                 }
                 for &dr in &DQ_VEC {

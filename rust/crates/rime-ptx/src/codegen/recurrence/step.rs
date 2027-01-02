@@ -2142,7 +2142,7 @@ impl StageTransfer {
                     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_{tag}HE_{stream}_{j}") }));
                     body.emit(Line::scalar(Alu::MadLoU32, "%r_soff", [vreg_op("%r_i"), imm(size as u64), imm((j * columns * size) as u64)]));
                     body.push(format!("add.u32 %r_saddr, {shared}, %r_soff;"));
-                    body.emit(Line::scalar(Alu::AddU32, "%r_hc", [imm(offset as u64), vreg_op("%r_i")]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_hc", [vreg_op(offset), vreg_op("%r_i")]));
                     if j > 0 {
                         body.emit(Line::scalar(Alu::AddU32, "%r_hc", [vreg_op("%r_hc"), imm((j * stride) as u64)]));
                     }

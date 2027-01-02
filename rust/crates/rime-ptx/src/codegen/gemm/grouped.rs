@@ -378,12 +378,12 @@ pub(crate) fn emit_gmm_tma_atoms(
             cluster,
         );
     } else if swiglu_b_segments == 2 {
-        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), imm(up_rows as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
     } else if swiglu_b_segments == 4 {
         let q = rows_b / 4;
-        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), imm(up_rows as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_bcol_g1", [vreg_op(n_reg), imm(q as u64)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), imm(up_rows as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), vreg_op(up_rows)]));
     }
     let emit_atom_loads = |body: &mut Vec<String>, a_dst: crate::codegen::inst::Addr, b_dst: &str| {
         if load_a {
@@ -2716,8 +2716,8 @@ fn build_gmm_weight_only(
                     body.emit(Line::guarded("%p_v", true, Typed::Bra { target: format!("L_WMS_DONE_{itag}") }));
                 }
                 body.emit(Line::scalar(Alu::MovU32, "%r_lr", [vreg_op("%r_tid")]));
-                let align_mask = if is_nvfp4 { "0xfffffffe" } else { "0xfffffffc" };
-                body.emit(Line::scalar(Alu::AndB32, "%r_kblk", [vreg_op(&pk), imm(align_mask as u64)]));
+                let align_mask = if is_nvfp4 { 0xfffffffe } else { 0xfffffffc };
+                body.emit(Line::scalar(Alu::AndB32, "%r_kblk", [vreg_op(&pk), ins::Operand::Imm(ins::Imm::Hex(align_mask))]));
                 body.emit(Line::scalar(Alu::ShlB32, "%r_kblk", [vreg_op("%r_kblk"), imm(kg_shift as u64)]));
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_kblk"), vreg_op("%r_kblks")]));
                 emit_resolve_tile_row(body, b_src, "%r_lr", None);
@@ -3811,7 +3811,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
                 body.push(format!("add.u64 %rd_ep_ptr, {table}, %rd_ep_off;"));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_gt".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_gt"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_r_in", [vreg_op("%r_gt"), imm(rows as u64)]));
+                body.emit(Line::scalar(Alu::SetpLtU32, "%p_r_in", [vreg_op("%r_gt"), vreg_op(rows)]));
                 body.emit(Line::scalar(Alu::AndPred, "%p_k_in", [vreg_op("%p_k_in"), vreg_op("%p_r_in")]));
                 body.emit(Line::guarded("%p_k_in", true, Typed::Bra { target: format!("L_ST_{pfx}") }));
             }
@@ -3913,7 +3913,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_gt".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_gt"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
             body.emit(Line::scalar(Alu::AndPred, "%p_r_in", [vreg_op("%p_r_in"), vreg_op("%p_k_in")]));
-            body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_gt"), imm(rows as u64)]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_gt"), vreg_op(rows)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_r_in", [vreg_op("%p_r_in"), vreg_op("%p_k_in")]));
             body.emit(Line::guarded("%p_r_in", true, Typed::Bra { target: format!("L_ST_{pfx}") }));
         }
@@ -4285,7 +4285,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_mc_tok".into()], addr: ins::Addr::from("%rd_mc_off") }));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_mc", [vreg_op("%r_mc_tok"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
         body.emit(Line::scalar(Alu::AndPred, "%p_mc_v", [vreg_op("%p_mc_v"), vreg_op("%p_mc")]));
-        body.emit(Line::scalar(Alu::SetpLtU32, "%p_mc", [vreg_op("%r_mc_tok"), imm(rows as u64)]));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_mc", [vreg_op("%r_mc_tok"), vreg_op(rows)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_mc_v", [vreg_op("%p_mc_v"), vreg_op("%p_mc")]));
         body.emit(Line::Label(format!("L_MC_{tag}_ROW")));
     }

@@ -6107,7 +6107,7 @@ fn build_ws_tcgen05_kernel(
             "%r_grow"
         };
         let scale_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
-        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_kidx"), imm(scale_rows as u64)]));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_kidx"), vreg_op(scale_rows)]));
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {scale_row};"));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
         body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(2)]));

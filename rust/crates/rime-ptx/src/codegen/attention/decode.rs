@@ -640,10 +640,10 @@ fn emit_row(body: &mut Vec<String>, first: &str, within: &[(&str, &str)]) {
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_row", [vreg_op(first)]));
     for (count, at) in within {
         if count.starts_with('%') {
-            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_count", [imm(count as u64)]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_count", [vreg_op(count)]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_row", [vreg_op("%rd_row"), vreg_op("%rd_count")]));
         } else {
-            body.emit(Line::scalar(Alu::MulLoU64, "%rd_row", [vreg_op("%rd_row"), imm(count as u64)]));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_row", [vreg_op("%rd_row"), vreg_op(count)]));
         }
         body.push(format!("cvt.u64.u32 %rd_count, {at};"));
         body.emit(Line::scalar(Alu::AddU64, "%rd_row", [vreg_op("%rd_row"), vreg_op("%rd_count")]));

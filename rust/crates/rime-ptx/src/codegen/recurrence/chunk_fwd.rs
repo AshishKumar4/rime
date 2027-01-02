@@ -1974,7 +1974,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     }
     let tape_bytes = spec.tape_dtype().element_bytes();
     let offset = if spec.tape_dtype() != ReductionIoDType::F32 { "%rd_tmp" } else { "%rd_voff4" };
-    body.emit(Line::scalar(Alu::AddU64, "%rd_hc", [vreg_op("%rd_hc"), imm(offset as u64)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_hc", [vreg_op("%rd_hc"), vreg_op(offset)]));
     // A document's first chunk owns the whole interval up to the next load. A chunk
     // with no store clears only its own unused slot. No CTA reads another CTA's output.
     let clear_slot = |body: &mut Vec<String>| {

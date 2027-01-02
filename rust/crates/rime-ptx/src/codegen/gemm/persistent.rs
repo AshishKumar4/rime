@@ -859,12 +859,12 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, cl,
             );
         } else if swiglu_b_segments == 2 {
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), imm(up_rows as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
         } else if swiglu_b_segments == 4 {
             let q = rows_b / 4;
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), imm(up_rows as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_bcol_g1", [vreg_op(n_reg), imm(q as u64)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), imm(up_rows as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), vreg_op(up_rows)]));
         }
     };
     let emit_mcast_a = |body: &mut Vec<String>| -> &str {
@@ -911,7 +911,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             }
             body.emit(Line::instruction(Typed::Bra { target: "L_MCAST_B_DONE".into() }));
             body.emit(Line::Label("L_MCAST_B_UP".into()));
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), imm(up_rows as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
             for atom in 0..num_atoms {
                 if atom > 0 {
                     body.emit(Line::scalar(Alu::AddU32, b_k_reg, [vreg_op(b_k_reg), imm(atom_elems as u64)]));

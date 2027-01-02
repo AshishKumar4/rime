@@ -2312,7 +2312,7 @@ impl Carry {
     ) {
         for d in (0..self.padded).step_by(64) {
             for (r, row) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
-                body.emit(Line::scalar(Alu::AddU32, "%r_lr", [imm(row as u64), imm(d as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op(row), imm(d as u64)]));
                 for col in (0..self.values).step_by(8) {
                     body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_c2"), imm(col as u64)]));
                     let reg = self.offset(d, col) + 2 * r as u32;
@@ -6175,7 +6175,7 @@ fn emit_gradient_rows(
             emit_lane_sum(body, "%f_sum", "%f_tmp", 4);
             body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op("%f_sum")]));
             for lane in (0..(dk - base).min(KEYS_PER_WARP) / 4).step_by(4) {
-                body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: vreg_op(&lane), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
+                body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(lane as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
                 body.emit(Line::scalar(Alu::MovB32, "%f_tmp", [vreg_op("%b_shfl_out")]));
                 body.emit(Line::guarded("%p_in", false, Typed::Scalar { op: Alu::AddF32, dst: "%f_head_sum".into(), srcs: vec![vreg_op("%f_head_sum"), vreg_op("%f_tmp")] }));
             }
