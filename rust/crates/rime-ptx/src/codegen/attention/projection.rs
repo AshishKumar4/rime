@@ -12,7 +12,7 @@ use crate::codegen::attention::{self as attn, AttentionCodegenSpec, AttentionMas
 use super::programs::PlannedTiledSchedule;
 use super::bwd::{
     BwdSkipSmem, LN2_F32_HEX, bwd_blackwell_f32_regs, bwd_tma_u64_regs, bwd_uses_fast_vis,
-    dq_causal_l2_band, emit_blackwell_tmem_grad_out, emit_build_tile_vis_mask,
+    causal_tile_view, emit_causal_view, emit_blackwell_tmem_grad_out, emit_build_tile_vis_mask,
     emit_bwd_col_vis, emit_bwd_dq_q_origin, emit_bwd_kv_grid_and_heads, emit_bwd_tma_params,
     emit_d_row_load, emit_d_rows_base, emit_dq_base, emit_gradient_bases, emit_gradient_row,
     emit_key_rope_pullback_rows, emit_kf_stats_stage_store, emit_normalize_lse,
@@ -265,10 +265,10 @@ fn emit_attention_prologue(
     ]);
     match spec.direction {
         attn::AttentionDirection::BackwardDq => {
-            let dq_causal_remap = spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none();
+            let dq_causal_remap = causal_tile_view(spec);
             if dq_causal_remap {
                 body.push("ld.param.u32 %r_seq_kv, [seq_kv];".into());
-                surface::emit_causal_tile_outer_remap_banded(body, 1, 1, true, "%r_q", dq_causal_l2_band(spec));
+                emit_causal_view(body, spec, 1, true);
                 body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
             } else {
                 emit_bwd_dq_q_origin(body, spec);
@@ -492,8 +492,7 @@ fn append_attention_registers(
         kf_loop_mode(spec).1
     } else {
         spec.direction == attn::AttentionDirection::BackwardDq
-            && spec.walk_mask() == AttentionMask::Causal
-            && spec.surface.spans.is_none()
+            && causal_tile_view(spec)
     };
     let row_tags: &[&str] = if uses_pair_bwd { &["0", "1"] } else if uses_128_bwd || uses_hopper_bwd { &[] } else { &["0"] };
     reg_decls.extend(surface::surface_registers(spec, row_tags));

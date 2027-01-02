@@ -1318,7 +1318,7 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
                 PtxInst::Scalar { .. }
                     | PtxInst::Pack { .. }
                     | PtxInst::Unpack { .. }
-                    | PtxInst::Load { space: Space::Global, .. }
+                    | PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
             ),
             (_, PtxInst::Bra { target }) => own(target),
             (_, PtxInst::WgmmaMma { .. }) => false,

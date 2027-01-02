@@ -23,8 +23,8 @@ pub(super) fn retain_bounds(code: &mut Function) {
         }
         let addr = match &s.inst {
             Inst::CpAsync { src: addr, .. } | Inst::BulkLoad { src: addr, .. }
-            | Inst::Load { space: Space::Global, addr, .. }
-            | Inst::Store { space: Space::Global, addr, .. }
+            | Inst::Load { space: Space::Global | Space::Cached(_), addr, .. }
+            | Inst::Store { space: Space::Global | Space::Cached(_), addr, .. }
             | Inst::RedGlobal { addr, .. }
             | Inst::AtomGlobalCas { addr, .. }
             | Inst::AtomGlobalAddU32 { addr, .. }

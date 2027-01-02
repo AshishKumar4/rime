@@ -3043,11 +3043,11 @@ fn gemm_work_slices(
                 // Each split gets floor(steps/splits) steps, plus one
                 // for the first remainder splits. Tails cannot combine
                 // across independent accumulators.
-                let steps = depth / i64::from(plan.tile_k);
-                let splits = if req.kind.is_dense() { i64::from(plan.splits.max(1)) } else { 1 };
-                let (base, more) = (steps / splits, steps % splits);
-                let triples = (splits - more) * (base / 3) + more * ((base + 1) / 3);
-                triples * 3 * i64::from(plan.tile_k)
+                let steps = u32::try_from(depth / i64::from(plan.tile_k)).ok()?;
+                let splits = if req.kind.is_dense() { plan.splits.max(1) } else { 1 };
+                let assignment = rime_schedule::work_domain::SplitSteps::new(steps, splits)?;
+                let triples = assignment.complete_groups(std::num::NonZeroU32::new(3)?);
+                i64::from(triples) * 3 * i64::from(plan.tile_k)
             } else { 0 };
             nvfp4_product_depths(area.checked_mul(slice_mma_mult)?, depth, extended)
         }

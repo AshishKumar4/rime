@@ -466,6 +466,21 @@ pub struct RowNormOperands<'a> {
     pub omit_dx: bool,
 }
 
+/// Storage of the incoming gradient, independent of post-dx consumers.
+/// A sum reads the second tensor immediately after dy. Its two values
+/// are widened before addition and rounded once to the dy ABI dtype.
+#[derive(Debug, Clone, Copy)]
+pub struct RowNormBackward<'a> {
+    pub operands: RowNormOperands<'a>,
+    pub dy2: Option<ReductionIoDType>,
+}
+
+impl<'a> From<RowNormOperands<'a>> for RowNormBackward<'a> {
+    fn from(operands: RowNormOperands<'a>) -> Self {
+        Self { operands, dy2: None }
+    }
+}
+
 /// Returns the standard IO dtypes (`F32`/`Bf16`/`F16`) of every output of `cotangent_hook`, or
 /// `None` when absent or any output uses a non-standard dtype (e.g. FP8).
 fn cotangent_io_dtypes(prog: Option<&Program>) -> Option<Vec<ReductionIoDType>> {
@@ -1036,7 +1051,7 @@ fn build_gate_act_and_slope(
 
 fn build_row_norm_bwd_tiled_program(
     spec: RowNormSpec,
-    ops: RowNormOperands<'_>,
+    RowNormBackward { operands: ops, dy2 }: RowNormBackward<'_>,
     facts: NvidiaTargetFacts,
 ) -> Result<TiledProgram, RowSpecError> {
     check_row_facts(spec.target_sm, facts)?;
@@ -1053,7 +1068,7 @@ fn build_row_norm_bwd_tiled_program(
     let emit_dx = !ops.omit_dx;
     let can_single_reg = bwd.single_reg_eligible;
     let wpr_multi_elems = bwd.wpr_multi_elems.unwrap_or(0) as u8;
-    let kernel_name = norm_kernel_name(
+    let mut kernel_name = norm_kernel_name(
         spec,
         ops,
         true,
@@ -1062,6 +1077,9 @@ fn build_row_norm_bwd_tiled_program(
         bwd.warp_per_row.then_some(bwd_plan.warps_per_block),
     );
 
+    if let Some(dt) = dy2 {
+        kernel_name.push_str(&format!("_dy2_{dt:?}"));
+    }
     let io_dt = io_to_hook_dtype(spec.io_dtype);
     let out_dt = io_to_hook_dtype(ops.out_dtype(spec));
     let w_dt = io_to_hook_dtype(ops.weight_dtype(spec));
@@ -1084,7 +1102,7 @@ fn build_row_norm_bwd_tiled_program(
     };
 
     // Declare kernel GMEM inputs in exact backward RowNorm ABI order:
-    // `[x, dy, stat0, (stat1), (w), (b), (gate), (ds), (branch), (ep_sides...), (cot_sides...)]`.
+    // `[x, dy, (dy2), stat0, (stat1), (w), (b), (gate), (ds), (branch), (ep_sides...), (cot_sides...)]`.
     let mut inputs: Vec<(ScalarDType, RowInputAxis)> = Vec::new();
     let x_arg = 0usize;
     inputs.push((hook_dtype_to_scalar(io_dt), RowInputAxis::Elem2D));
@@ -1094,6 +1112,26 @@ fn build_row_norm_bwd_tiled_program(
     } else {
         inputs.push((hook_dtype_to_scalar(out_dt), RowInputAxis::Elem2D));
     }
+    let dy2_arg = dy2.map(|dtype| {
+        let arg = inputs.len();
+        let side = io_to_hook_dtype(dtype);
+        let axis = if is_stats_only { RowInputAxis::Row1D } else { RowInputAxis::Elem2D };
+        inputs.push((hook_dtype_to_scalar(side), axis));
+        (arg, side)
+    });
+    let read_cotangent = |b: &mut Builder, sides: &mut Vec<usize>| -> Result<Value, HookError> {
+        let (storage, index) = if is_stats_only { (HookDtype::F32, Index::ROW) } else { (out_dt, Index::ELEMENT) };
+        sides.push(dy_arg);
+        let first = b.side(storage, index)?;
+        if let Some((arg, dt)) = dy2_arg {
+            sides.push(arg);
+            let other = b.side(dt, index)?;
+            let sum = b.binary(Binary::Add, first, other)?;
+            round_if(b, storage, sum)
+        } else {
+            Ok(first)
+        }
+    };
     let stat0_arg = inputs.len();
     inputs.push((ScalarDType::F32, RowInputAxis::Row1D));
     let stat1_arg = is_ln.then(|| {
@@ -1220,8 +1258,7 @@ fn build_row_norm_bwd_tiled_program(
      -> Result<ColTerms, HookError> {
         sides.push(x_arg);
         let mut val = b.side(io_dt, Index::ELEMENT)?;
-        sides.push(dy_arg);
-        let mut dy = b.side(out_dt, Index::ELEMENT)?;
+        let mut dy = read_cotangent(b, sides)?;
         let w_opt = read_weight(b, sides)?;
         let mut x_raw = None;
         let mut gate_val = None;
@@ -1500,8 +1537,7 @@ fn build_row_norm_bwd_tiled_program(
         if is_stats_only {
             pass2_side_indices.push(stat0_arg);
             let inv = b.side(HookDtype::F32, Index::ROW)?;
-            pass2_side_indices.push(dy_arg);
-            let dy = b.side(HookDtype::F32, Index::ROW)?;
+            let dy = read_cotangent(&mut b, &mut pass2_side_indices)?;
             let i2 = b.binary(Binary::Mul, inv, inv)?;
             let i3 = b.binary(Binary::Mul, i2, inv)?;
             let m = if spec.accurate {
@@ -1647,12 +1683,12 @@ pub fn plan_row_norm_bwd_hooked(
 
 /// Plans a Stage 4 backward row-norm kernel with explicit per-operand dtypes, optional epilogue
 /// derivative hook, and optional post-`dx` cotangent hook.
-pub fn plan_row_norm_bwd_with_operands(
+pub fn plan_row_norm_bwd_with_operands<'a>(
     spec: RowNormSpec,
-    ops: RowNormOperands<'_>,
+    ops: impl Into<RowNormBackward<'a>>,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    let tiled = build_row_norm_bwd_tiled_program(spec, ops, facts)?;
+    let tiled = build_row_norm_bwd_tiled_program(spec, ops.into(), facts)?;
     plan_tiled_row_persistent_reduce_program(&tiled, facts)
 }
 
@@ -1681,11 +1717,11 @@ pub fn emit_row_norm_bwd_ptx_hooked(
 /// Emits a certified Stage 4 backward row-norm kernel with explicit per-operand dtypes, optional
 /// 1-lane epilogue derivative `epilogue_hook` (`y_pre -> f'(y_pre)` multiplied into `dy`), and
 /// optional post-`dx` `cotangent_hook`, lowered directly through `TiledProgram` (`RowPersistentReduce`).
-pub fn emit_row_norm_bwd_ptx_with_operands(
+pub fn emit_row_norm_bwd_ptx_with_operands<'a>(
     spec: RowNormSpec,
-    ops: RowNormOperands<'_>,
+    ops: impl Into<RowNormBackward<'a>>,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let tiled = build_row_norm_bwd_tiled_program(spec, ops, facts)?;
+    let tiled = build_row_norm_bwd_tiled_program(spec, ops.into(), facts)?;
     emit_tiled_row_persistent_reduce_kernel(&tiled, Emitter::RowNormBackward, facts)
 }

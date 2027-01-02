@@ -449,9 +449,11 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
         };
         // Extent witnesses vary the backing shape at the last sampled
         // coordinate. A malformed descriptor is diagnosed by eval_launch.
+        let Ok(geometry) = crate::codegen::tma::transfer(
+            exp.data_type, usize::from(exp.rank), exp.box_dim, exp.element_stride,
+        ) else { continue };
         let reach = |dim: usize| {
-            let step = u64::from(exp.element_stride[dim]);
-            (u64::from(exp.box_dim[dim]) - 1) / step * step + 1
+            u64::from(geometry.counts[dim] - 1) * u64::from(exp.element_stride[dim]) + 1
         };
         let align = exp.data_type.address_alignment(exp.interleave);
         let inner_dim = if exp.data_type.is_padded() { 128 } else { 8 * align / bits };

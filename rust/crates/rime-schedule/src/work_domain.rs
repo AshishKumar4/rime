@@ -21,6 +21,32 @@ pub enum WorkPartitionMode {
     },
 }
 
+/// Equal K ranges used by resident work, split products, and
+/// pricing. A complete issue group cannot straddle contributors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitSteps {
+    base: u32,
+    extra: u32,
+    parts: u32,
+}
+
+impl SplitSteps {
+    pub fn new(steps: u32, parts: u32) -> Option<Self> {
+        Some(Self { base: steps.checked_div(parts)?, extra: steps % parts, parts })
+    }
+
+    pub fn interval(self, slot: u32) -> Option<std::ops::Range<u32>> {
+        if slot >= self.parts { return None; }
+        let lo = slot * self.base + slot.min(self.extra);
+        Some(lo..lo + self.base + u32::from(slot < self.extra))
+    }
+
+    pub fn complete_groups(self, width: std::num::NonZeroU32) -> u32 {
+        let size = width.get();
+        self.parts * (self.base / size) + if self.base % size == size - 1 { self.extra } else { 0 }
+    }
+}
+
 /// A single contiguous contribution. Scratch addresses depend only
 /// on the logical contribution, never on arrival order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +63,14 @@ pub struct TileWorkItem {
 impl TileWorkItem {
     pub const fn owns_epilogue(self) -> bool {
         self.total_contributors != 0 && self.contributor_slot == self.total_contributors - 1
+    }
+
+    /// All partial slots in mathematical K order for the one owner of
+    /// the final store. Empty work and unsplit tiles do not read scratch.
+    pub fn reduction_slots(self) -> Option<std::ops::Range<u64>> {
+        let end = self.partial_slot?.checked_add(1)?;
+        if !self.owns_epilogue() { return None; }
+        Some(end.checked_sub(u64::from(self.total_contributors))?..end)
     }
 
     pub const fn is_split(self) -> bool {
@@ -213,11 +247,9 @@ impl WorkDomain {
             let ordinal = wave * u64::from(self.workers) + u64::from(worker);
             let splits = self.prefix().1;
             let slot = (ordinal % u64::from(splits)) as u32;
-            let base = self.steps / splits;
-            let extra = self.steps % splits;
-            let lo = slot * base + slot.min(extra);
-            let hi = lo + base + u32::from(slot < extra);
-            ((ordinal / u64::from(splits)) as u32, u64::from(lo), u64::from(hi), slot, splits, ordinal)
+            let interval = SplitSteps::new(self.steps, splits)?.interval(slot)?;
+            ((ordinal / u64::from(splits)) as u32, u64::from(interval.start), u64::from(interval.end),
+             slot, splits, ordinal)
         } else {
             let WorkPartitionMode::BalancedTail { full_wave_tiles, tail_tiles, split_workers } = self.mode else {
                 return None;

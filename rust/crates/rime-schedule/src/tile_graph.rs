@@ -49,7 +49,38 @@ pub enum GridRemap {
     CausalBandPartition { group_x: u32, longest_first: bool },
 }
 
+/// Transpose tiles and the flattened (head, split) coordinate
+/// independently in each batch. Peers stay adjacent within a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SupportPlane {
+    pub peers: u32,
+    pub longest_first: bool,
+}
+
+impl SupportPlane {
+    /// Decode a physical CTA into (batch, head, split, tile, peer).
+    pub fn project(self, grid: [u32; 3], raw: [u32; 3], splits: u32) -> Option<[u32; 5]> {
+        let [width, batches, copies] = grid;
+        let [x, batch, z] = raw;
+        if x >= width || batch >= batches || z >= copies || self.peers == 0 || splits == 0
+            || !width.is_multiple_of(self.peers) || !copies.is_multiple_of(splits)
+        {
+            return None;
+        }
+        let tiles = width / self.peers;
+        let linear = u64::from(z) * u64::from(tiles) + u64::from(x / self.peers);
+        let tile = (linear / u64::from(copies)) as u32;
+        let copy = (linear % u64::from(copies)) as u32;
+        let tile = if self.longest_first { tiles - 1 - tile } else { tile };
+        Some([batch, copy / splits, copy % splits, tile, x % self.peers])
+    }
+}
+
 impl GridRemap {
+    pub const fn support_plane(peers: u32, longest_first: bool) -> SupportPlane {
+        SupportPlane { peers, longest_first }
+    }
+
     /// Evaluates the exact bijection `(raw_x, raw_y, raw_z) -> (logical_x, logical_y, logical_z)`
     /// over `grid = [gx, gy, gz]`.
     pub fn eval(self, grid: [u32; 3], raw: [u32; 3]) -> [u32; 3] {
@@ -8790,6 +8821,9 @@ mod tests {
                 assert_eq!(coverage.len(), replay.tiles() as usize);
                 for items in coverage.values_mut() {
                     items.sort_by_key(|s| s.k_start);
+                    let sources: Vec<_> = items.iter().filter_map(|item| item.partial_slot).collect();
+                    let consumed: Vec<_> = items.iter().filter_map(|item| item.reduction_slots()).flatten().collect();
+                    assert_eq!(sources, consumed);
                     let mut cursor = 0;
                     for (i, item) in items.iter().enumerate() {
                         assert_eq!(item.k_start, cursor);

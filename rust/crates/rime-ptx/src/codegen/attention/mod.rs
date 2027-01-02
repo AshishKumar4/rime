@@ -12867,6 +12867,47 @@ pub(crate) mod tests {
     /// unaligned span start (`19`, crossing 32-bit word boundaries), empty/all-zero query rows,
     /// empty/all-zero key tiles, GQA (`H_q=4, H_kv=2`), and multi-chunk (`>32` Q-tiles) backward.
     #[test]
+    fn packed_bitmap_views_keep_batch_heads_splits_and_peers() {
+        use crate::codegen::inst::parse_ptx_body;
+        use crate::codegen::numbers::{self, Argument, Shape};
+        use rime_schedule::tile_graph::GridRemap;
+        for (peers, splits, reverse) in [(1, 3, false), (2, 1, true), (2, 2, false)] {
+            let grid = [5 * peers, 3, 4 * splits];
+            let plane = GridRemap::support_plane(peers, reverse);
+            let mut code = vec!["ld.param.u64 %out, [out];".into()];
+            surface::emit_support_plane(&mut code, plane, "%tile");
+            code.extend([
+                "mov.u32 %x, %ctaid.x;".into(),
+                "mov.u32 %y, %ctaid.y;".into(),
+                "mov.u32 %z, %ctaid.z;".into(),
+                format!("mad.lo.u32 %row, %z, {}, %y;", grid[1]),
+                format!("mad.lo.u32 %row, %row, {}, %x;", grid[0]),
+                "mad.wide.u32 %ptr, %row, 12, %out;".into(),
+                "st.global.u32 [%ptr], %tile;".into(),
+                "st.global.u32 [%ptr+4], %r_cg_y;".into(),
+                "st.global.u32 [%ptr+8], %r_cg_z;".into(),
+                "ret;".into(),
+            ]);
+            let shape = Shape { grid, block: [1; 3], cluster: [peers, 1, 1], shared_bytes: 0, turns: 1 };
+            let n = grid.into_iter().product::<u32>() as usize;
+            let result = numbers::run(&parse_ptx_body(&code).unwrap(), None, shape,
+                &[("out", Argument::Buffer { buffer: 0, first: 0 })], vec![vec![0xff; n * 12]]).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, bytes) in result.buffers[0].chunks_exact(12).enumerate() {
+                let x = i as u32 % grid[0];
+                let y = i as u32 / grid[0] % grid[1];
+                let z = i as u32 / (grid[0] * grid[1]);
+                let get = |offset: usize| u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap());
+                let got = [get(4), get(8) / splits, get(8) % splits, get(0), x % peers];
+                assert_eq!(Some(got), plane.project(grid, [x,y,z], splits));
+                assert_eq!(got[0], y);
+                assert!(seen.insert(got));
+            }
+            assert_eq!(seen.len(), n);
+        }
+    }
+
+    #[test]
     fn spans_bits_tile_skipping_matches_f64_forward_and_backward_on_blackwell_and_hopper() {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,

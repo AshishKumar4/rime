@@ -11046,7 +11046,7 @@ fn lower_tiled_schedule_impl(
         work::bind(&mut kernel, &mut abi, launch, persistent_loop, false)?;
     }
     let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(target)
-        .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
+        .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
     let (module, ptx_text) = crate::codegen::certify::certify_static_kernel(kernel, facts, ptx_version, &mut abi)
         .map_err(ScheduleLowerError::Emit)?;
     let kernel = module.kernels[0].clone();

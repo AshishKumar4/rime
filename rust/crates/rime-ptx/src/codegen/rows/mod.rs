@@ -36,7 +36,7 @@ pub use gated_read::{
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
-    RowNormOperands, RowNormPriceOpts, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
+    RowNormBackward, RowNormOperands, RowNormPriceOpts, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
     emit_row_norm_bwd_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_operands,
     plan_row_norm_bwd_hooked, plan_row_norm_bwd_with_facts, plan_row_norm_bwd_with_operands,
@@ -7722,6 +7722,9 @@ mod tests {
             assert!(mix_plan.single_reg_at_cols(mix_spec, 132));
             assert!(!mix_plan.single_reg_at_cols(mix_spec, 130));
             let k_mix = emit_row_norm_bwd_ptx_with_operands(mix_spec, mix_ops, facts).unwrap();
+            let k_pair = emit_row_norm_bwd_ptx_with_operands(
+                mix_spec, RowNormBackward { operands: mix_ops, dy2: Some(ReductionIoDType::Bf16) }, facts,
+            ).unwrap();
             for (cols, hko_off) in [(132usize, 0usize), (132usize, 8usize), (132usize, 2usize), (130usize, 0usize)] {
                 let rows = 3usize;
                 let x: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.13).sin()).collect();
@@ -7753,6 +7756,21 @@ mod tests {
                         vec![0xFFu8; hko_off + rows * cols * 2],
                     ],
                 );
+                // The mixed-precision sum has the same value in both passes
+                // as a materialized upstream add, including scalar row tails.
+                let second = bf16_bytes(&x);
+                let total: Vec<_> = dy.iter().zip(read_bf16s(&second)).map(|(&a,b)| a+b).collect();
+                let run_sum = |pair: bool| {
+                    let mut args = vec![ParamVal::Buf(0), ParamVal::Buf(1)];
+                    if pair { args.push(ParamVal::Buf(7)); }
+                    args.extend([ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)]);
+                    run_row_abi(if pair { &k_pair } else { &k_mix }, [1, 1], &args,
+                        &[ParamVal::Buf(5), ParamVal::BufFrom(6, hko_off)], &[rows as u32, cols as u32], &[],
+                        vec![f32_bytes(&x), f32_bytes(if pair { &dy } else { &total }), f32_bytes(&msq),
+                             f32_bytes(&w), bf16_bytes(&dres_raw), vec![0xFF; cols * 4],
+                             vec![0xFF; hko_off + rows * cols * 2], second.clone()]).buffers
+                };
+                assert_eq!(&run_sum(true)[5..7], &run_sum(false)[5..7]);
                 let got_o0 = read_bf16s(&res.buffers[6][hko_off..]);
                 for r in 0..rows {
                     let m = msq[r] as f64;

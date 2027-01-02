@@ -473,12 +473,77 @@ spelled! {
 }
 
 spelled! {
-    /// Address space of a plain load or store.
-    Space {
-        Global = "global",
-        Shared = "shared",
-        SharedCluster = "shared::cluster",
-        Param = "param",
+    /// PTX ISA 9.0 §9.7.9.1 cache operators and the non-coherent
+    /// load path. These qualifiers belong only to global accesses.
+    GlobalCache {
+        All = "ca",
+        Levels = "cg",
+        Streaming = "cs",
+        LastUse = "lu",
+        Refetch = "cv",
+        NonCoherent = "nc",
+        WriteBack = "wb",
+        WriteThrough = "wt",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Space {
+    Global,
+    Cached(GlobalCache),
+    Shared,
+    SharedCluster,
+    Param,
+}
+
+impl Space {
+    pub const fn is_global(self) -> bool {
+        matches!(self, Self::Global | Self::Cached(_))
+    }
+
+    /// Allocation/eviction hints leave address identity unchanged.
+    /// A refetch invalidates L2 and a non-coherent read samples a
+    /// separate cache. Neither can consume or publish a forwarded value.
+    pub const fn forwarding_space(self) -> Option<Self> {
+        match self {
+            Self::Cached(GlobalCache::Refetch | GlobalCache::NonCoherent) => None,
+            Self::Cached(_) => Some(Self::Global),
+            other => Some(other),
+        }
+    }
+
+    fn parse(s: &str, load: bool) -> Option<(Self, &str)> {
+        let (space, rest) = s.split_once('.')?;
+        let space = match space {
+            "global" => Self::Global,
+            "shared" => Self::Shared,
+            "shared::cluster" => Self::SharedCluster,
+            "param" if load => Self::Param,
+            _ => return None,
+        };
+        if let Some((hint, tail)) = rest.split_once('.')
+            && let Some(cache) = GlobalCache::from_text(hint)
+        {
+            let valid = match cache {
+                GlobalCache::Streaming | GlobalCache::Levels => true,
+                GlobalCache::WriteBack | GlobalCache::WriteThrough => !load,
+                _ => load,
+            };
+            return (space == Self::Global && valid).then_some((Self::Cached(cache), tail));
+        }
+        Some((space, rest))
+    }
+}
+
+impl fmt::Display for Space {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Global => f.write_str("global"),
+            Self::Cached(op) => write!(f, "global.{}", op.text()),
+            Self::Shared => f.write_str("shared"),
+            Self::SharedCluster => f.write_str("shared::cluster"),
+            Self::Param => f.write_str("param"),
+        }
     }
 }
 
@@ -1302,10 +1367,10 @@ impl<R> PtxInst<R> {
                 if *wide { "mov.b64" } else { "mov.b32" }.into()
             }
             Self::Load { space, ty, dst, .. } => {
-                format!("ld.{}.{}{}", space.text(), vector_modifier(dst.len()), &ty.as_ptx()[1..])
+                format!("ld.{}.{}{}", space, vector_modifier(dst.len()), &ty.as_ptx()[1..])
             }
             Self::Store { space, ty, src, .. } => {
-                format!("st.{}.{}{}", space.text(), vector_modifier(src.len()), &ty.as_ptx()[1..])
+                format!("st.{}.{}{}", space, vector_modifier(src.len()), &ty.as_ptx()[1..])
             }
             Self::AtomSharedAddU32 { .. } => "atom.shared.add.u32".into(),
             Self::AtomGlobalCas { ty, .. } => format!("atom.global.cas{}", ty.as_ptx()),
@@ -1838,8 +1903,7 @@ fn parse_memory(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         Some(rest) => (true, rest),
         None => (false, opcode.strip_prefix("st.")?),
     };
-    let (space, ty) = rest.split_once('.')?;
-    let space = Space::from_text(space)?;
+    let (space, ty) = Space::parse(rest, is_load)?;
     let (n, ty) = match ty.split_once('.') {
         Some(("v2", ty)) => (2, ty),
         Some(("v4", ty)) => (4, ty),

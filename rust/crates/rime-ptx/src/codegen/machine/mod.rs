@@ -432,7 +432,7 @@ fn mark_packets(ops: &mut [Op], loops: &[Loop], registers: usize) {
             }
             _ => None,
         };
-        let load = matches!(op.inst, PtxInst::Load { space: Space::Global, .. });
+        let load = matches!(op.inst, PtxInst::Load { space: Space::Global | Space::Cached(_), .. });
         for &dst in &op.defs {
             loaded[dst as usize] = load.then_some(pc);
             packed[dst as usize] = converted.map(|from| (from, pc));
@@ -487,7 +487,7 @@ fn as_loaded(ops: &[Op], body: Loop, reg: u32, seen: &mut Vec<u32>) -> bool {
     let mut writes = ops[body.first..=body.last].iter().filter(|op| op.defs.contains(&reg)).peekable();
     writes.peek().is_some()
         && writes.all(|op| match &op.inst {
-            PtxInst::Load { space: Space::Global, .. } => true,
+            PtxInst::Load { space: Space::Global | Space::Cached(_), .. } => true,
             PtxInst::Scalar {
                 op: ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::MovB32 | ScalarOp::MovF32 | ScalarOp::MovS32
                     | ScalarOp::MovU32 | ScalarOp::MovB64 | ScalarOp::MovU64,
@@ -574,8 +574,8 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
     let bases = |addrs: &[&Addr<u32>]| addrs.iter().map(|addr| reg_of(&addr.base)).collect();
     match inst {
         PtxInst::Scalar { .. }
-        | PtxInst::Load { space: Space::Global, .. }
-        | PtxInst::Store { space: Space::Global, .. }
+        | PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
+        | PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
         | PtxInst::AtomGlobalCas { .. }
         | PtxInst::RedGlobal { .. }
         | PtxInst::AtomGlobalAddU32 { .. }
@@ -671,7 +671,7 @@ fn ptr_goes_on(op: &Op) -> bool {
 fn is_unknown_ptr_def(op: &Op) -> bool {
     matches!(
         &op.inst,
-        PtxInst::Load { space: Space::Shared | Space::Global, ty, .. }
+        PtxInst::Load { space: Space::Shared | Space::Global | Space::Cached(_), ty, .. }
         | PtxInst::AtomGlobalCas { ty, .. }
             if ty.bytes() == 8
     ) || matches!(op.inst, PtxInst::Pack { .. })
@@ -680,10 +680,10 @@ fn is_unknown_ptr_def(op: &Op) -> bool {
 /// Returns `(base_reg, transfer_bytes)` for every global-memory-touching PTX instruction.
 fn global_access_of(op: &Op) -> Option<(u32, u32)> {
     match &op.inst {
-        PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+        PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } => {
             Some((reg_of(&addr.base), ty.bytes() * dst.len() as u32))
         }
-        PtxInst::Store { space: Space::Global, ty, addr, src } => {
+        PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src } => {
             Some((reg_of(&addr.base), ty.bytes() * src.len() as u32))
         }
         PtxInst::RedGlobal { op, addr, src } => {
@@ -798,7 +798,7 @@ impl<'a> Program<'a> {
             }
         }
         for (pc, op) in ops.iter_mut().enumerate() {
-            if let PtxInst::Store { space: Space::Global, .. }
+            if let PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
             | PtxInst::RedGlobal { .. }
             | PtxInst::AtomGlobalCas { .. }
             | PtxInst::AtomGlobalAddU32 { .. }
@@ -824,7 +824,7 @@ impl<'a> Program<'a> {
         let reads_global = uses(|inst| {
             matches!(
                 inst,
-                PtxInst::Load { space: Space::Global, .. }
+                PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
                     | PtxInst::CpAsync { .. }
                     | PtxInst::BulkLoad { .. }
                     | PtxInst::RedGlobal { .. }
@@ -951,7 +951,7 @@ impl<'a> Program<'a> {
             for (nth, op) in ops.iter().enumerate() {
                 let reads = matches!(
                     op.inst,
-                    PtxInst::Load { space: Space::Global | Space::Shared, .. }
+                    PtxInst::Load { space: Space::Global | Space::Cached(_) | Space::Shared, .. }
                         | PtxInst::AtomSharedAddU32 { .. }
                         | PtxInst::AtomGlobalCas { .. }
                         | PtxInst::AtomGlobalAddU32 { .. }
@@ -1006,15 +1006,15 @@ impl<'a> Program<'a> {
         self.spread(&mut may, |op, from| match &op.inst {
             PtxInst::Scalar { .. } => from,
             PtxInst::Load { space: Space::Param, .. } => true,
-            PtxInst::Load { space: Space::Global, ty, .. } => !is_tensor(*ty),
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, .. } => !is_tensor(*ty),
             _ => false,
         });
         let any = |may: &[bool], regs: &[u32]| regs.iter().any(|reg| may[*reg as usize]);
         for op in &mut self.ops {
             let global = matches!(
                 op.inst,
-                PtxInst::Load { space: Space::Global, .. }
-                    | PtxInst::Store { space: Space::Global, .. }
+                PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
+                    | PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
                     | PtxInst::TmaStore { .. }
                     | PtxInst::RedGlobal { .. }
                     | PtxInst::AtomGlobalCas { .. }
@@ -1630,7 +1630,7 @@ impl<'a> Program<'a> {
             let mut release = None;
             for (at, other) in self.ops.iter().enumerate() {
                 let base = match &other.inst {
-                    PtxInst::Store { space: Space::Global, addr, .. }
+                    PtxInst::Store { space: Space::Global | Space::Cached(_), addr, .. }
                     | PtxInst::RedGlobal { addr, .. }
                     | PtxInst::AtomGlobalCas { addr, .. }
                     | PtxInst::AtomGlobalAddU32 { addr, .. } => reg_of(&addr.base),
@@ -3643,7 +3643,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Param, .. } => {
                 self.exec_plain((c, w), pc, op, mask)?;
             }
-            PtxInst::Load { space: Space::Global, ty, addr, dst } => {
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, addr, dst } => {
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes() * dst.len() as u32;
                 let base_reg = reg_of(&addr.base);
@@ -3678,7 +3678,7 @@ impl<'a> Machine<'a> {
             PtxInst::Store { space: Space::Param, .. } => {
                 return Err("parameters are read-only".into());
             }
-            PtxInst::Store { space: Space::Global, ty, addr, src } => {
+            PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src } => {
                 self.conditional_store = true;
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes() * src.len() as u32;
@@ -5552,7 +5552,7 @@ impl<'a> Machine<'a> {
                     left &= !group;
                 }
             }
-            PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } => {
                 self.global_load((c, w), pc, mask, *ty, (dst, addr))?;
             }
             PtxInst::Load { space: Space::Shared, ty, dst, addr } => {
@@ -5563,7 +5563,7 @@ impl<'a> Machine<'a> {
                 self.shared_cluster_load((c, w), pc, mask, ty.bytes(), (dst, addr))?;
                 dst.iter().for_each(|&reg| self.followers.same(warp, reg, mask));
             }
-            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
+            PtxInst::Store { space: Space::Global | Space::Cached(_), .. } | PtxInst::RedGlobal { .. } => {
                 self.global_store((c, w), op, mask)?;
             }
             PtxInst::AtomGlobalCas { dst, .. } => {

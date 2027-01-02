@@ -440,6 +440,19 @@ pub struct Program {
 }
 
 impl Program {
+    /// The entire element program is a single residual tile. Inspect
+    /// def-use edges so commutative order and value numbering are immaterial.
+    pub fn residual_side(&self) -> Option<Dtype> {
+        let [output] = self.outputs() else { return None };
+        let [side] = self.sides() else { return None };
+        if self.lanes() != 1 || output.summed.is_some() || side.index != Index::ELEMENT {
+            return None;
+        }
+        let Node::Binary(Binary::Add, lhs, rhs) = self.nodes()[output.value.index()] else { return None };
+        matches!((self.nodes()[lhs.index()], self.nodes()[rhs.index()]),
+            (Node::Lane(0), Node::Side(0)) | (Node::Side(0), Node::Lane(0))).then_some(side.dtype)
+    }
+
     pub fn lanes(&self) -> u8 {
         self.lanes.len() as u8
     }

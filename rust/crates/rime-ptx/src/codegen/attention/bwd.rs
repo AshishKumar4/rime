@@ -314,8 +314,27 @@ pub(crate) fn emit_tcgen05_dq_smem_issue(
 pub(crate) fn can_causal_bwd_grid_remap(spec: &AttentionCodegenSpec) -> bool {
     !takes_turns(spec)
         && !spec.surface.deterministic
-        && spec.walk_mask() == AttentionMask::Causal
-        && spec.surface.spans.is_none()
+        && causal_tile_view(spec)
+}
+
+/// A batch-indexed bitmap can change head or split within a plane,
+/// while the support pointer remains the one acquired for its batch.
+pub(crate) fn causal_tile_view(spec: &AttentionCodegenSpec) -> bool {
+    spec.walk_mask() == AttentionMask::Causal
+        && (spec.surface.spans.is_none()
+            || (spec.packed_heads > 1 && spec.surface.layout == AttentionLayout::Bshd
+                && spec.surface.spans.is_some_and(|s| s.bits)))
+}
+
+pub(crate) fn emit_causal_view(body: &mut Vec<String>, spec: &AttentionCodegenSpec, peers: u32, query: bool) {
+    let dst = if query { "%r_q" } else { "%r_bid_kv_blk" };
+    if spec.surface.spans.is_some() {
+        let plane = rime_schedule::tile_graph::GridRemap::support_plane(peers, query);
+        surface::emit_support_plane(body, plane, dst);
+    } else {
+        let band = if query { dq_causal_l2_band(spec) } else { bwd_causal_l2_band(spec, peers) };
+        surface::emit_causal_tile_outer_remap_banded(body, peers, 1, query, dst, band);
+    }
 }
 
 /// Shared L2-bounded copy-band parameters `(max_q_rows, min_band_ctas)` for KV-stationary causal
@@ -1000,7 +1019,7 @@ pub(crate) fn emit_bwd_kv_grid_and_heads(
     block_kv: u32,
 ) {
     if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
+        emit_causal_view(body, spec, 1, false);
     } else {
         body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
     }
@@ -3882,7 +3901,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
             ]);
         }
         let gx = if split { 2 } else { 1 };
-        surface::emit_causal_tile_outer_remap_banded(&mut body, gx, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, gx));
+        emit_causal_view(&mut body, spec, gx, false);
     } else {
         body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
         if split {
@@ -5623,10 +5642,10 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
         "add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem_base;".into(),
         format!("add.u32 %r_tmem_s_row, %r_tmem_s_row, {s_tmem_off};"),
     ]);
-    let dq_causal_remap = spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none();
+    let dq_causal_remap = causal_tile_view(spec);
     if dq_causal_remap {
         body.push("ld.param.u32 %r_seq_kv, [seq_kv];".into());
-        surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, true, "%r_q", dq_causal_l2_band(spec));
+        emit_causal_view(&mut body, spec, 1, true);
         body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
     } else {
         emit_bwd_dq_q_origin(&mut body, spec);
@@ -6282,7 +6301,7 @@ pub(crate) fn emit_pair_heads(
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
     if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(body, 2, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 2));
+        emit_causal_view(body, spec, 2, false);
     } else {
         body.extend([
             format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
@@ -9238,7 +9257,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     ]);
     emit_ticket(&mut body, spec, ticket_off);
     let hopper_causal_remap = if keys_walk {
-        spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none()
+        causal_tile_view(spec)
     } else {
         can_causal_bwd_grid_remap(spec)
     };
@@ -9248,13 +9267,13 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     ]);
     if keys_walk {
         if hopper_causal_remap {
-            surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, true, "%r_q", dq_causal_l2_band(spec));
+            emit_causal_view(&mut body, spec, 1, true);
             body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
         } else {
             emit_bwd_dq_q_origin(&mut body, spec);
         }
     } else if hopper_causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
+        emit_causal_view(&mut body, spec, 1, false);
         body.push(format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv));
     } else {
         body.extend([

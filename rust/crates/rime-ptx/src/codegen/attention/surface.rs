@@ -1098,9 +1098,42 @@ pub(crate) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
                 &["%r_cg_y", "%r_cg_z", "%r_cg_t0", "%r_cg_t1", "%r_cg_t2", "%r_cg_t3", "%r_cg_t4"],
             ),
             PtxRegDecl::named(PtxType::Pred, &["%p_cg"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_cg_index", "%rd_cg_copies", "%rd_cg_tile"]),
         ]
     } else {
         Vec::new()
+    }
+}
+
+/// Lower the same plane as SupportPlane::project. The flattened
+/// coordinate can exceed u32 even though each launch axis fits.
+pub(crate) fn emit_support_plane(
+    body: &mut Vec<String>, plane: rime_schedule::tile_graph::SupportPlane, dst: &str,
+) {
+    body.extend([
+        "mov.u32 %r_cg_y, %ctaid.y;".into(),
+        "mov.u32 %r_cg_t0, %nctaid.x;".into(),
+        "mov.u32 %r_cg_t1, %ctaid.x;".into(),
+        "mov.u32 %r_cg_t2, %ctaid.z;".into(),
+        "mov.u32 %r_cg_t3, %nctaid.z;".into(),
+    ]);
+    if plane.peers > 1 {
+        emit_divide(body, "%r_cg_t0", "%r_cg_t0", plane.peers);
+        emit_divide(body, "%r_cg_t1", "%r_cg_t1", plane.peers);
+    }
+    body.extend([
+        "cvt.u64.u32 %rd_cg_index, %r_cg_t1;".into(),
+        "mad.wide.u32 %rd_cg_index, %r_cg_t2, %r_cg_t0, %rd_cg_index;".into(),
+        "cvt.u64.u32 %rd_cg_copies, %r_cg_t3;".into(),
+        "div.u64 %rd_cg_tile, %rd_cg_index, %rd_cg_copies;".into(),
+        format!("cvt.u32.u64 {dst}, %rd_cg_tile;"),
+        format!("mul.lo.u32 %r_cg_t2, {dst}, %r_cg_t3;"),
+        "cvt.u32.u64 %r_cg_z, %rd_cg_index;".into(),
+        "sub.u32 %r_cg_z, %r_cg_z, %r_cg_t2;".into(),
+    ]);
+    if plane.longest_first {
+        body.push("sub.u32 %r_cg_t0, %r_cg_t0, 1;".into());
+        body.push(format!("sub.u32 {dst}, %r_cg_t0, {dst};"));
     }
 }
 
