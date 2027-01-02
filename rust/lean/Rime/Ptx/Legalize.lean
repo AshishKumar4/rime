@@ -61,6 +61,7 @@ theorem dtype_supported_on_spec (sm : rime_ptx.rime_facts.TargetSm) (dt : codege
     rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
     rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
     rime_facts.TargetSm.supports_tma, rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
+  all_goals first | exact (WP.spec_ok true).mpr rfl | exact (WP.spec_ok false).mpr rfl
 
 @[step]
 private theorem threads_invalid_spec
@@ -849,6 +850,9 @@ theorem legalize_nvidia_request_with_facts_sound
                 rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
                 rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.supports_fp8,
                 rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
+              all_goals first
+                | exact (WP.spec_ok (8#u32, 1#u32)).mpr trivial
+                | exact (WP.spec_ok (7#u32, 8#u32)).mpr trivial
             apply WP.spec_bind hfeat
             rintro ⟨a, b⟩ _
             exact htail a b
