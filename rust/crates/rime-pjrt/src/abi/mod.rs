@@ -1648,7 +1648,9 @@ unsafe fn read_host_bytes_for_layout<'a>(
 
 /// Infers a dense `minor_to_major` permutation from explicit byte strides, returning `None` for
 /// canonical row-major, `Some(order)` for a non-canonical dense permutation, or `Err(Unimplemented)`
-/// for non-dense (padded/broadcast/negative) strides.
+/// for non-dense (padded/broadcast/negative) strides. Unit axes (`dims[d] == 1`) only index `0`, so
+/// their stride does not affect density: matching strides preserve supplied order where recoverable,
+/// and other unit axes (such as stride-0 `newaxis` dimensions) are appended deterministically.
 fn dense_order_from_strides(element: Element, dims: &[u64], strides: &[i64]) -> Result<Option<Vec<usize>>, Error> {
     if strides.len() != dims.len() {
         return Err(Error::invalid(format!("{} strides for {} dimensions", strides.len(), dims.len())));
@@ -1657,19 +1659,31 @@ fn dense_order_from_strides(element: Element, dims: &[u64], strides: &[i64]) -> 
         return Ok(None);
     }
     let rank = dims.len();
+    let has_zero = dims.contains(&0);
     let mut used = vec![false; rank];
     let mut order = Vec::with_capacity(rank);
     let mut expected = element.bytes() as i64;
-    for _ in 0..rank {
-        let next = (0..rank)
-            .find(|&d| !used[d] && strides[d] == expected && dims[d] <= 1)
-            .or_else(|| (0..rank).find(|&d| !used[d] && strides[d] == expected));
-        let Some(dim) = next else {
+    loop {
+        while let Some(dim) = (0..rank).find(|&d| !used[d] && dims[d] == 1 && strides[d] == expected) {
+            used[dim] = true;
+            order.push(dim);
+        }
+        if let Some(dim) = (0..rank).find(|&d| !used[d] && dims[d] > 1 && strides[d] == expected) {
+            used[dim] = true;
+            order.push(dim);
+            expected = expected.wrapping_mul(dims[dim] as i64);
+            continue;
+        }
+        if !has_zero && (0..rank).any(|d| !used[d] && dims[d] > 1) {
             return Err(Error::unimplemented("non-dense strided buffers on a device"));
-        };
-        used[dim] = true;
-        order.push(dim);
-        expected = expected.wrapping_mul(dims[dim].max(1) as i64);
+        }
+        break;
+    }
+    for d in (0..rank).rev() {
+        if !used[d] {
+            used[d] = true;
+            order.push(d);
+        }
     }
     Ok((!crate::options::is_canonical_minor_to_major(&order)).then_some(order))
 }
@@ -2032,6 +2046,12 @@ functions! {
         let handle: &AsyncH2DHandle = behind((*args).transfer_manager)?;
         let idx = buffer_index((*args).buffer_index)?;
         let (shape, bytes) = validate_shape_dims((*args).shape_element_type, (*args).shape_dims, (*args).shape_num_dims)?;
+        let (slot_shape, dst_layout) = handle.manager.buffer_shape_and_layout(idx)?;
+        if slot_shape != shape {
+            return Err(Error::invalid(format!(
+                "literal shape {shape:?} does not match expected buffer shape {slot_shape:?}"
+            )));
+        }
         let strides: Cow<'_, [i64]> = if (*args).shape_layout.is_null() {
             Cow::Borrowed(&[])
         } else {
@@ -2040,7 +2060,6 @@ functions! {
                 LayoutStrides::Custom(s) => s,
             }
         };
-        let dst_layout = handle.manager.buffer_layout(idx)?;
         let mut held = Vec::new();
         let content = read_host_bytes_for_layout(
             (*args).data.cast::<u8>(),
@@ -3168,18 +3187,24 @@ fn sharding(split: &Split) -> Vec<u8> {
     message
 }
 
-/// Whether `strides` equals exact dense row-major byte strides (`dense(element, dims, rev(0..rank))`)
-/// without allocating a stride vector.
+/// Whether `strides` lays out `(element, dims)` in dense canonical row-major order without
+/// allocating a stride vector. Unit axes (`dims[d] == 1`) only index `0` and are ignored.
 fn is_dense_row_major_strides(element: Element, dims: &[u64], strides: &[i64]) -> bool {
     if strides.len() != dims.len() {
         return false;
     }
+    if dims.contains(&0) {
+        return true;
+    }
     let mut expected = element.bytes() as i64;
     for (&size, &stride) in dims.iter().zip(strides).rev() {
+        if size == 1 {
+            continue;
+        }
         if stride != expected {
             return false;
         }
-        expected = expected.wrapping_mul(size.max(1) as i64);
+        expected = expected.wrapping_mul(size as i64);
     }
     true
 }

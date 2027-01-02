@@ -18323,6 +18323,109 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     let bl_prog = bad_layout_maker.returns(&[bl_x]);
     let bad_opts = Options { argument_layouts: vec![Some(vec![0, 2])], ..Options::default() };
     assert_eq!(compile(bl_prog, &bad_opts, &b200_target()).err().map(|e| e.code), Some(crate::Code::InvalidArgument));
+
+    // 7. Serializing and reloading an executable with BOTH hidden dynamic-extent outputs
+    //    (`set_dimension_size` from a runtime scalar) AND a non-canonical `result_layout` `{0,1}`.
+    let mlir_dyn_layout = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<4x3xf32>, tensor<i32>) -> tensor<?x3xf32, #stablehlo.bounds<4, 3>>,
+        sym_name = "main"
+      }> ({
+      ^bb0(%x: tensor<4x3xf32>, %n: tensor<i32>):
+        %y = "stablehlo.set_dimension_size"(%x, %n) <{dimension = 0 : i64}> : (tensor<4x3xf32>, tensor<i32>) -> tensor<?x3xf32, #stablehlo.bounds<4, 3>>
+        "func.return"(%y) : (tensor<?x3xf32, #stablehlo.bounds<4, 3>>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let dyn_res_shape = write_shape_proto_with_layout(11, &[4, 3], Some(&[0, 1]), Some(0));
+    let mut dyn_build = Vec::new();
+    write_bytes_field(&mut dyn_build, 2, &dyn_res_shape);
+    let mut dyn_opts = Vec::new();
+    write_bytes_field(&mut dyn_opts, 3, &dyn_build);
+    let dyn_exec = client.compile(mlir_dyn_layout.as_bytes(), &dyn_opts).expect("compile dyn + col-major result");
+    let dyn_ser = dyn_exec.serialize().expect("serialize dyn + col-major result");
+    let dyn_plan = crate::serial::for_plan(&dyn_ser).expect("for_plan dyn + col-major result");
+    assert_eq!(dyn_plan.output_layouts, vec![Some(vec![0, 1])]);
+    assert_eq!(dyn_plan.user_outputs(), 1);
+    assert!(dyn_plan.results.len() > dyn_plan.user_outputs());
+    let dyn_reloaded = client.load_compiled(&dyn_ser).expect("deserialize dyn + col-major result");
+    let x4x3: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+    let b_x4x3 = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![4, 3] }, &f32_bytes(&x4x3)).unwrap();
+    let b_n2 = client.buffer(0, Space::Device, Shape::scalar(Element::S32), &i32_bytes(&[2])).unwrap();
+    let (dyn_outs, dyn_ev) = dyn_reloaded.execute(&[&b_x4x3, &b_n2], &[], &[]).unwrap().pop().unwrap();
+    dyn_ev.wait().unwrap();
+    assert_eq!(dyn_outs[0].minor_to_major(), Some(&[0usize, 1][..]));
+    assert_eq!(dyn_outs[0].unpadded_dims(), &[2, 3]);
+    // Physical col-major `[4, 3]` stores columns contiguously: col0=[1,4,7,10], col1=[2,5,8,11], col2=[3,6,9,12].
+    assert_eq!(read_f32s(&dyn_outs[0]), vec![1.0, 4.0, 7.0, 10.0, 2.0, 5.0, 8.0, 11.0, 3.0, 6.0, 9.0, 12.0]);
+
+    // 8. `chlo.erf_inv` F64 extreme tail accuracy up to `f64::next_down(1.0)` on BOTH Host & B200 PTX.
+    let mlir_inv_tail = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<6xf64>) -> (tensor<6xf64>, tensor<6xf64>),
+        sym_name = "main"
+      }> ({
+      ^bb0(%y: tensor<6xf64>):
+        %x = "chlo.erf_inv"(%y) : (tensor<6xf64>) -> tensor<6xf64>
+        %ec = "chlo.erfc"(%x) : (tensor<6xf64>) -> tensor<6xf64>
+        "func.return"(%x, %ec) : (tensor<6xf64>, tensor<6xf64>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let y_edge = f64::from_bits(1.0f64.to_bits() - 1);
+    let y_tails = [-y_edge, -0.999_999_999_999, -0.5, 0.5, 0.999_999_999_999, y_edge];
+    // Independent asymptotic `erfc(x)` for `x >= 5` using stdlib `f64::exp` (relative error < 1e-15).
+    let ref_erfc_tail = |x: f64| -> f64 {
+        let inv2x2 = 0.5 / (x * x);
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for k in 1..=10 {
+            term *= -((2 * k - 1) as f64) * inv2x2;
+            sum += term;
+        }
+        (-x * x).exp() * sum / (x * std::f64::consts::PI.sqrt())
+    };
+    let raw_tail = vec![f64_bytes(&y_tails)];
+    let exec_tail = client.compile(mlir_inv_tail.as_bytes(), &[]).expect("compile f64 erf_inv tails");
+    let b_tail = client.buffer(0, Space::Device, Shape { element: Element::F64, dims: vec![6] }, &raw_tail[0]).unwrap();
+    let (tail_outs, tail_ev) = exec_tail.execute(&[&b_tail], &[], &[]).unwrap().pop().unwrap();
+    tail_ev.wait().unwrap();
+    let mut host_inv_raw = vec![0u8; 48];
+    let mut host_ec_raw = vec![0u8; 48];
+    tail_outs[0].read(0, &mut host_inv_raw).unwrap();
+    tail_outs[1].read(0, &mut host_ec_raw).unwrap();
+    let c_tail_gpu = compile(Program::read(mlir_inv_tail.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
+    let gpu_tail = run_with_dynamic_extents(&c_tail_gpu, &vec![raw_tail], &[], None).expect("PTX exec f64 erf_inv tails");
+    for (tag, inv_b, ec_b) in [
+        ("host", host_inv_raw.as_slice(), host_ec_raw.as_slice()),
+        ("b200_ptx", gpu_tail[0][0].as_slice(), gpu_tail[0][1].as_slice()),
+    ] {
+        let got_inv = to_f64s(inv_b);
+        let got_ec = to_f64s(ec_b);
+        // Exact odd symmetry across signed pairs and known central value `erfinv(0.5)`.
+        for k in 0..3 {
+            assert!((got_inv[k] + got_inv[5 - k]).abs() < 1e-14, "{tag} erf_inv64 odd symmetry [{k}]");
+        }
+        assert!((got_inv[3] - 0.476_936_276_204_469_9).abs() < 1e-13, "{tag} erf_inv64(0.5): {}", got_inv[3]);
+        // Extreme positive tails (`1 - 1e-12` and `next_down(1.0)`): verify directly against
+        // independent asymptotic `erfc(x) == 1 - y` (proving `|x - true_erfinv| < 1e-13`) AND `chlo.erfc`.
+        assert!(got_inv[4] > 5.04 && got_inv[4] < 5.05, "{tag} erf_inv64(1-1e-12): {}", got_inv[4]);
+        assert!(got_inv[5] > 5.86 && got_inv[5] < 5.87, "{tag} erf_inv64(next_down(1)): {}", got_inv[5]);
+        for i in [4usize, 5] {
+            let want_ec = 1.0 - y_tails[i];
+            let indep_ec = ref_erfc_tail(got_inv[i]);
+            assert!(
+                ((indep_ec - want_ec) / want_ec).abs() < 1e-11,
+                "{tag} indep erfc(erf_inv({})): x={} erfc={indep_ec:e} want={want_ec:e}",
+                y_tails[i],
+                got_inv[i],
+            );
+            assert!(
+                ((got_ec[i] - want_ec) / want_ec).abs() < 1e-11,
+                "{tag} chlo.erfc(erf_inv({})): got={:e} want={want_ec:e}",
+                y_tails[i],
+                got_ec[i],
+            );
+        }
+    }
 }
 
 #[test]

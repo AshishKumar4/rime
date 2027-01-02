@@ -171,8 +171,8 @@ impl Maker<'_> {
         (self.select(is_small, erf_s, erf_l), self.select(is_small, erfc_s, erfc_l))
     }
 
-    /// Giles (2010) piecewise Horner polynomial for `erf_inv(|y|)` on `0 <= |y| < 1` (0 divisions).
-    fn giles_erf_inv_pos(&mut self, safe_ay: Value) -> Value {
+    /// Giles (2010) / StableHLO piecewise Horner polynomial for `F32` `erf_inv(|y|)` on `0 <= |y| < 1` (0 divisions).
+    fn giles_erf_inv_f32_pos(&mut self, safe_ay: Value) -> Value {
         const CENTRAL: [f64; 9] = [
             2.810_226_36e-08,
             3.432_739_39e-07,
@@ -214,6 +214,126 @@ impl Maker<'_> {
         let p_t = self.horner(wt, &TAIL);
         let poly = self.select(is_central, p_c, p_t);
         self.binary(Binary::Multiply, poly, safe_ay)
+    }
+
+    /// Giles (2010) / StableHLO 3-interval Horner polynomial for `F64` `erf_inv(|y|)` across the
+    /// full `0 <= |y| < 1` domain including `f64::next_down(1.0)` (0 divisions, 22 FMAs).
+    fn giles_erf_inv_f64_pos(&mut self, safe_ay: Value) -> Value {
+        const W_LT_625: [f64; 23] = [
+            -3.644_412_064_017_82e-21,
+            -1.685_059_138_182_017e-19,
+            1.285_848_071_525_64e-18,
+            1.115_787_767_802_518e-17,
+            -1.333_171_662_854_621e-16,
+            2.097_276_787_596_856e-17,
+            6.637_638_134_358_324e-15,
+            -4.054_566_272_975_207e-14,
+            -8.151_934_197_605_472e-14,
+            2.633_509_315_308_232e-12,
+            -1.297_513_325_345_353e-11,
+            -5.415_412_054_294_628e-11,
+            1.051_212_273_321_532e-09,
+            -4.112_633_980_346_984e-09,
+            -2.907_036_995_788_201e-08,
+            4.234_787_782_793_24e-07,
+            -1.365_469_200_083_468e-06,
+            -1.388_252_336_278_647e-05,
+            1.867_342_080_340_571e-04,
+            -7.407_025_341_662_67e-04,
+            -6.033_670_871_430_149e-03,
+            2.401_581_824_255_896e-01,
+            1.653_654_562_683_103,
+        ];
+        const W_LT_16: [f64; 19] = [
+            2.213_737_692_177_579e-09,
+            9.075_656_193_888_539e-08,
+            -2.751_740_629_706_455e-07,
+            1.823_962_921_438_923e-08,
+            1.502_740_396_890_983e-06,
+            -4.013_867_526_981_546e-06,
+            2.923_444_908_995_545e-06,
+            1.247_530_448_167_178e-05,
+            -4.731_822_900_905_573e-05,
+            6.828_485_145_957_318e-05,
+            2.403_111_038_709_789e-05,
+            -3.550_375_203_628_475e-04,
+            9.532_893_797_373_805e-04,
+            -1.688_275_556_023_505e-03,
+            2.491_442_096_107_851e-03,
+            -3.751_208_507_569_241e-03,
+            5.370_914_553_590_064e-03,
+            1.005_258_967_694_159,
+            3.083_885_610_492_221,
+        ];
+        const W_GE_16: [f64; 17] = [
+            -2.710_992_061_643_857e-11,
+            -2.555_641_816_996_525e-10,
+            1.507_657_269_350_055e-09,
+            -3.789_465_440_126_737e-09,
+            7.615_701_208_078_339e-09,
+            -1.496_002_662_714_924e-08,
+            2.914_795_345_090_108e-08,
+            -6.771_199_775_845_234e-08,
+            2.290_048_222_802_665e-07,
+            -9.929_827_294_231_7e-07,
+            4.526_062_597_223_154e-06,
+            -1.968_177_810_553_167e-05,
+            7.599_527_703_001_776e-05,
+            -2.150_301_193_004_448e-04,
+            -1.387_193_183_362_312e-04,
+            1.010_300_464_864_534,
+            4.849_906_401_408_584,
+        ];
+        let Shape { element: w, dims } = self.shape(safe_ay);
+        let neg_ay = self.unary(Unary::Negate, safe_ay);
+        let l1 = self.unary(Unary::LogPlusOne, neg_ay);
+        let l2 = self.unary(Unary::LogPlusOne, safe_ay);
+        let sum_l = self.binary(Binary::Add, l1, l2);
+        let w_val = self.unary(Unary::Negate, sum_l);
+
+        let c625 = self.float_splat(w, &dims, 6.25);
+        let c16 = self.float_splat(w, &dims, 16.0);
+        let lt625 = self.compare(Compare::Lt, w_val, c625);
+        let lt16 = self.compare(Compare::Lt, w_val, c16);
+
+        let c3125 = self.float_splat(w, &dims, 3.125);
+        let c325 = self.float_splat(w, &dims, 3.25);
+        let c5 = self.float_splat(w, &dims, 5.0);
+        let w_cent = self.binary(Binary::Subtract, w_val, c3125);
+        let w_tail_in = self.binary(Binary::Maximum, w_val, c625);
+        let sqrt_w = self.unary(Unary::Sqrt, w_tail_in);
+        let shift = self.select(lt16, c325, c5);
+        let w_tail = self.binary(Binary::Subtract, sqrt_w, shift);
+        let t = self.select(lt625, w_cent, w_tail);
+
+        let coeff_at = |m: &mut Self, i: usize| -> Value {
+            let mut c = m.float_splat(w, &dims, W_LT_625[i]);
+            if i < W_LT_16.len() {
+                let c1 = m.float_splat(w, &dims, W_LT_16[i]);
+                c = m.select(lt625, c, c1);
+            }
+            if i < W_GE_16.len() {
+                let c2 = m.float_splat(w, &dims, W_GE_16[i]);
+                c = m.select(lt16, c, c2);
+            }
+            c
+        };
+        let mut p = coeff_at(self, 0);
+        for i in 1..W_GE_16.len() {
+            let ci = coeff_at(self, i);
+            p = self.fma(p, t, ci);
+        }
+        for i in W_GE_16.len()..W_LT_16.len() {
+            let ci = coeff_at(self, i);
+            let next = self.fma(p, t, ci);
+            p = self.select(lt16, next, p);
+        }
+        for i in W_LT_16.len()..W_LT_625.len() {
+            let ci = coeff_at(self, i);
+            let next = self.fma(p, t, ci);
+            p = self.select(lt625, next, p);
+        }
+        self.binary(Binary::Multiply, p, safe_ay)
     }
 
     /// Lowers a unary CHLO float/complex op (`erf`, `erfc`, `erf_inv`, `asin`, `acos`, `atan`,
@@ -379,26 +499,11 @@ impl Maker<'_> {
                 let is_in_range = self.compare(Compare::Lt, ay, one);
                 let safe_ay = self.select(is_in_range, ay, half);
 
-                let mut cur = self.giles_erf_inv_pos(safe_ay);
-                if w == Element::F64 {
-                    // One cubic-convergence Halley step lifts Giles's ~7-digit seed to full `F64` precision.
-                    let tail_thresh = self.float_splat(w, &dims, 0.75);
-                    let is_tail = self.compare(Compare::Gt, safe_ay, tail_thresh);
-                    let one_minus_ay = self.binary(Binary::Subtract, one, safe_ay);
-                    let two_over_sqrt_pi = self.float_splat(w, &dims, std::f64::consts::FRAC_2_SQRT_PI);
-                    let (erf_cur, erfc_cur) = self.erf_erfc_f64_pos(cur);
-                    let diff_mid = self.binary(Binary::Subtract, erf_cur, safe_ay);
-                    let diff_tail = self.binary(Binary::Subtract, one_minus_ay, erfc_cur);
-                    let diff = self.select(is_tail, diff_tail, diff_mid);
-                    let cur2 = self.binary(Binary::Multiply, cur, cur);
-                    let neg_cur2 = self.unary(Unary::Negate, cur2);
-                    let exp_neg = self.unary(Unary::Exp, neg_cur2);
-                    let deriv = self.binary(Binary::Multiply, two_over_sqrt_pi, exp_neg);
-                    let u = self.binary(Binary::Divide, diff, deriv);
-                    let denom = self.fma(cur, u, one);
-                    let step = self.binary(Binary::Divide, u, denom);
-                    cur = self.binary(Binary::Subtract, cur, step);
-                }
+                let cur = if w == Element::F64 {
+                    self.giles_erf_inv_f64_pos(safe_ay)
+                } else {
+                    self.giles_erf_inv_f32_pos(safe_ay)
+                };
 
                 let nan = self.float_splat(w, &dims, f64::NAN);
                 let inf = self.float_splat(w, &dims, f64::INFINITY);

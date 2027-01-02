@@ -4480,43 +4480,87 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     // Explicit matching `{1,0,2}` host layout copies physical `[2, 8, 4, 10, 6, 12]`.
     assert_eq!(read_with_layout(&[1, 0, 2]), [2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
 
-    // Dense strided device layout with a singleton axis sharing an inner stride (`f32 [2, 1, 3]`,
-    // `byte_strides = [4, 4, 8]`, order `[1, 0, 2]`) must be accepted and preserve physical order.
+    // Dense strided device layouts with singleton axes: both explicit matching stride
+    // (`[4, 4, 8]` -> `[1, 0, 2]`) and stride-0 `newaxis` (`[4, 0, 8]` -> `[0, 2, 1]`) on
+    // `f32 [2, 1, 3]` must be accepted and preserve physical order `[1, 4, 2, 5, 3, 6]`.
     let strided_dims = [2i64, 1, 3];
-    let strided_bytes = [4i64, 4, 8];
-    let strided_dev_layout = PJRT_Buffer_MemoryLayout {
-        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
-        extension_start: null_mut(),
-        value: PJRT_Buffer_MemoryLayout_Value {
-            strides: PJRT_Buffer_MemoryLayout_Strides {
-                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
-                extension_start: null_mut(),
-                byte_strides: strided_bytes.as_ptr(),
-                num_byte_strides: strided_bytes.len(),
+    for (strided_bytes, want_order) in [([4i64, 4, 8], [1i64, 0, 2]), ([4i64, 0, 8], [0i64, 2, 1])] {
+        let strided_dev_layout = PJRT_Buffer_MemoryLayout {
+            struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+            extension_start: null_mut(),
+            value: PJRT_Buffer_MemoryLayout_Value {
+                strides: PJRT_Buffer_MemoryLayout_Strides {
+                    struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
+                    extension_start: null_mut(),
+                    byte_strides: strided_bytes.as_ptr(),
+                    num_byte_strides: strided_bytes.len(),
+                },
             },
-        },
-        type_: PJRT_Buffer_MemoryLayout_Type_Strides,
+            type_: PJRT_Buffer_MemoryLayout_Type_Strides,
+        };
+        let strided_made = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+            client,
+            data: host_in.as_ptr().cast(),
+            type_: Element::F32.code(),
+            dims: strided_dims.as_ptr(),
+            num_dims: strided_dims.len(),
+            device_layout: (&raw const strided_dev_layout).cast_mut(),
+            device,
+        }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: strided_made.done_with_host_buffer }));
+        let strided_l = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args {
+            buffer: strided_made.buffer,
+        }))
+        .layout;
+        assert_eq!(
+            list(unsafe { strided_l.value.tiled.minor_to_major }, unsafe { strided_l.value.tiled.minor_to_major_size }),
+            &want_order,
+        );
+        assert_eq!(values(strided_made.buffer), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: strided_made.buffer }));
+    }
+
+    // AsyncH2D TransferLiteral into a [2, 3] col-major slot with a mismatched rank-1 [6] literal
+    // must return INVALID_ARGUMENT rather than panicking in layout permutation.
+    let mems = get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client }));
+    let dev_mem = list(mems.addressable_memories, mems.num_addressable_memories)[0];
+    let spec_2x3 = PJRT_ShapeSpec {
+        struct_size: size_of::<PJRT_ShapeSpec>(),
+        extension_start: null_mut(),
+        dims: dims_2x3.as_ptr(),
+        num_dims: dims_2x3.len(),
+        element_type: Element::F32.code(),
     };
-    let strided_made = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
-        client,
-        data: host_in.as_ptr().cast(),
-        type_: Element::F32.code(),
-        dims: strided_dims.as_ptr(),
-        num_dims: strided_dims.len(),
-        device_layout: (&raw const strided_dev_layout).cast_mut(),
-        device,
-    }));
-    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: strided_made.done_with_host_buffer }));
-    let strided_l = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args {
-        buffer: strided_made.buffer,
-    }))
-    .layout;
-    assert_eq!(
-        list(unsafe { strided_l.value.tiled.minor_to_major }, unsafe { strided_l.value.tiled.minor_to_major_size }),
-        &[1, 0, 2],
-    );
-    assert_eq!(values(strided_made.buffer), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
-    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: strided_made.buffer }));
+    let mut slot_col_layout = tiled_memory_layout(&col_m2m);
+    let slot_layouts = [&raw mut slot_col_layout];
+    let mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
+        PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+            client,
+            shape_specs: &raw const spec_2x3,
+            num_shape_specs: 1,
+            device_layouts: slot_layouts.as_ptr().cast_mut(),
+            num_device_layouts: 1,
+            memory: dev_mem,
+        }
+    ))
+    .transfer_manager;
+    let bad_dims_6 = [6i64];
+    let (_, bad_tl) = ask!(AsyncHostToDeviceTransferManager_TransferLiteral(
+        PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
+            transfer_manager: mgr,
+            buffer_index: 0,
+            data: host_in.as_ptr().cast(),
+            shape_dims: bad_dims_6.as_ptr(),
+            shape_num_dims: bad_dims_6.len(),
+            shape_element_type: Element::F32.code(),
+            shape_layout: null_mut(),
+        }
+    ));
+    assert_eq!(bad_tl.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(AsyncHostToDeviceTransferManager_Destroy(
+        PJRT_AsyncHostToDeviceTransferManager_Destroy_Args { transfer_manager: mgr }
+    ));
+
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: out_buf }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: in_buf }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: reloaded }));

@@ -1564,6 +1564,11 @@ impl AsyncH2DManager {
         Ok(lock(self.slot(index)?).minor_to_major.clone())
     }
 
+    pub fn buffer_shape_and_layout(&self, index: usize) -> Result<(Shape, Option<Vec<usize>>), Error> {
+        let slot = lock(self.slot(index)?);
+        Ok((slot.shape.clone(), slot.minor_to_major.clone()))
+    }
+
     pub fn retrieve_buffer(&self, index: usize) -> Result<Buffer, Error> {
         lock(self.slot(index)?)
             .buffer

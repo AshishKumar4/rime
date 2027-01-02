@@ -190,10 +190,15 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
         }
     }
     if !compiled.output_layouts.is_empty() {
-        if compiled.output_layouts.len() != compiled.results.len() {
-            return Err(Error::invalid("serialized output_layouts length does not match results"));
+        let user_outputs = compiled.user_outputs();
+        if compiled.output_layouts.len() != user_outputs {
+            return Err(Error::invalid("serialized output_layouts length does not match user outputs"));
         }
-        for (layout, shape) in compiled.output_layouts.iter_mut().zip(&compiled.results) {
+        let user_results = compiled
+            .results
+            .get(..user_outputs)
+            .ok_or_else(|| Error::invalid("serialized hidden_dim_outputs exceeds results"))?;
+        for (layout, shape) in compiled.output_layouts.iter_mut().zip(user_results) {
             *layout = crate::options::normalize_layout(layout.as_deref(), shape.dims.len())?;
         }
     }
