@@ -296,7 +296,7 @@ pub(super) fn split_interval(body: &mut Vec<String>, count: &str) {
 }
 
 /// Steps of one K split. The first K % splits partitions take one extra.
-pub(crate) fn split_steps(body: &mut impl EmitPtx, index: &str, dst: &str) {
+pub(crate) fn split_steps(body: &mut impl ins::EmitPtx, index: &str, dst: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_kempty", [vreg_op(index), vreg_op("%r_krem")]));
     body.emit(Line::scalar(Alu::SelpU32, dst, [imm(1), imm(0), vreg_op("%p_kempty")]));
     body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op("%r_kper")]));

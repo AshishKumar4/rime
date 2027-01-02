@@ -2089,7 +2089,7 @@ theorem derive_gemm_swizzle_spec
     · simp only [h, ↓reduceIte]; exact h64
   cases family with
   | warp =>
-    simp only [bind_ok, ↓reduceIte, WP.spec_ok]; exact ⟨by simp, by simp⟩
+    simp only [Bool.false_eq_true, bind_ok, ↓reduceIte, WP.spec_ok]; exact ⟨by simp, by simp⟩
   | group | tensor =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     step as ⟨o⟩
@@ -4395,7 +4395,7 @@ private theorem mma_sync_warpgroups_spec
         (match exec_family with
          | .MmaSync bulk => if bulk then ok false else ok true | .Wgmma => ok false
          | .Tcgen05 => ok false) ⦃ _ => True ⦄ := by
-      cases exec_family <;> simp only [WP.spec_ok]
+      cases exec_family <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hb1; intro b1 _
     cases b1
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; left; rfl
@@ -13303,10 +13303,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                 | core.ops.control_flow.ControlFlow.Continue val7 =>
                   let (stages, stage_stride_bytes, base_smem) := val7
                   let b5 ← match f with
-                    | (codegen.legalize.ProductPath.MmaSync false) => ok false
+                    | codegen.legalize.ProductPath.MmaSync _ => ok false
                     | codegen.legalize.ProductPath.Wgmma => ok false
                     | codegen.legalize.ProductPath.Tcgen05 => ok true
-                    | (codegen.legalize.ProductPath.MmaSync true) => ok false
                   let ep_slack ←
                     if b5 = true then
                       codegen.gemm.plan.blackwell_epilogue_slack_smem req f facts (tile_m, tile_n, tile_k, cluster_ctas)
@@ -13621,10 +13620,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                       | core.ops.control_flow.ControlFlow.Continue val7 =>
                         let (stages, stage_stride_bytes, base_smem) := val7
                         let b5 ← match f with
-                          | (codegen.legalize.ProductPath.MmaSync false) => ok false
+                          | codegen.legalize.ProductPath.MmaSync _ => ok false
                           | codegen.legalize.ProductPath.Wgmma => ok false
                           | codegen.legalize.ProductPath.Tcgen05 => ok true
-                          | (codegen.legalize.ProductPath.MmaSync true) => ok false
                         let ep_slack ←
                           if b5 = true then
                             codegen.gemm.plan.blackwell_epilogue_slack_smem req f facts (tile_m, tile_n, tile_k, cluster_ctas)
@@ -13701,10 +13699,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                   | core.ops.control_flow.ControlFlow.Continue val7 =>
                     let (stages, stage_stride_bytes, base_smem) := val7
                     let b5 ← match f with
-                      | (codegen.legalize.ProductPath.MmaSync false) => ok false
+                      | codegen.legalize.ProductPath.MmaSync _ => ok false
                       | codegen.legalize.ProductPath.Wgmma => ok false
                       | codegen.legalize.ProductPath.Tcgen05 => ok true
-                      | (codegen.legalize.ProductPath.MmaSync true) => ok false
                     let ep_slack ←
                       if b5 = true then
                         codegen.gemm.plan.blackwell_epilogue_slack_smem req f facts (tile_m, tile_n, tile_k, cluster_ctas)

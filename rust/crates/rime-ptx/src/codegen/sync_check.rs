@@ -502,6 +502,7 @@ impl Template {
 }
 
 impl EmitPtx for Vec<Item> {
+    fn position(&self) -> usize { self.len() }
     fn emit(&mut self, stmt: PtxStmt) { self.push(Item::Stmt(Box::new(stmt))); }
 }
 
