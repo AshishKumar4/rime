@@ -1187,11 +1187,6 @@ fn emit_tma_atoms(
         };
         for atom in 0..emit_atoms {
             let smem_off = row * row_bytes + atom * atom_stride;
-            let smem_expr = if smem_off == 0 {
-                "%r_tma_dst".to_owned()
-            } else {
-                format!("%r_tma_dst + {smem_off}")
-            };
             let c0_expr = if atom == 0 {
                 "%r_tmac0".to_owned()
             } else {
@@ -1202,7 +1197,7 @@ fn emit_tma_atoms(
             if vp.row_wise {
                 coords[row_coord_idx] = r_expr.as_str();
             }
-            emit_tma_copy(b, vp.rank, mode, &smem_expr, tma_reg, &coords[..usize::from(vp.rank)]);
+            emit_tma_copy(b, vp.rank, mode, ("%r_tma_dst", smem_off), tma_reg, &coords[..usize::from(vp.rank)]);
         }
     }
 }

@@ -1585,11 +1585,6 @@ impl KnTmaBAtoms {
     }
 }
 
-/// Formats an inline shared-memory address expression for [`cute::emit_tma_copy`] (`base` or `base + off`).
-pub(crate) fn smem_offset_expr(base: &str, off: u32) -> String {
-    if off == 0 { base.to_string() } else { format!("{base} + {off}") }
-}
-
 fn emit_tma_kn_atom(
     body: &mut Vec<String>,
     mode: TmaCopyMode<'_>,
@@ -1599,11 +1594,11 @@ fn emit_tma_kn_atom(
     k_reg: &str,
     g_reg: Option<&str>,
 ) {
-    let dst = smem_offset_expr(base_reg, off);
+    let dst = (base_reg, off);
     if let Some(g) = g_reg {
-        cute::emit_tma_copy(body, 3, mode, &dst, map, &["%r_bcol_u", k_reg, g]);
+        cute::emit_tma_copy(body, 3, mode, dst, map, &["%r_bcol_u", k_reg, g]);
     } else {
-        cute::emit_tma_copy(body, 2, mode, &dst, map, &["%r_bcol_u", k_reg]);
+        cute::emit_tma_copy(body, 2, mode, dst, map, &["%r_bcol_u", k_reg]);
     }
 }
 

@@ -208,6 +208,14 @@ pub struct Addr<R = Reg> {
     pub offset: i64,
 }
 
+impl From<&str> for Addr {
+    fn from(base: &str) -> Self { Self { base: register(base), offset: 0 } }
+}
+
+impl From<(&str, u32)> for Addr {
+    fn from((base, offset): (&str, u32)) -> Self { Self { base: register(base), offset: offset.into() } }
+}
+
 impl<R> Addr<R> {
     fn map<S>(&self, f: &mut dyn FnMut(Access, &R) -> S) -> Addr<S> {
         Addr {

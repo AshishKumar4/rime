@@ -28,27 +28,6 @@ pub enum TmaClusterMode<'a> {
     Paired2CtaMulticast(&'a str),
 }
 
-impl<'a> TmaClusterMode<'a> {
-    /// Returns `(scope_modifiers, optional_mask_tail)` matching PTX ISA 8.x/9.x TMA syntax.
-    pub fn scope_tail(self) -> (&'static str, String) {
-        match self {
-            Self::Local => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
-            Self::Multicast(mask) => (
-                "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
-                format!(", {mask}"),
-            ),
-            Self::Paired2Cta => (
-                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes",
-                String::new(),
-            ),
-            Self::Paired2CtaMulticast(mask) => (
-                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster",
-                format!(", {mask}"),
-            ),
-        }
-    }
-}
-
 /// Direction and hardware operation mode for [`emit_tma_copy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TmaCopyMode<'a> {
@@ -67,45 +46,30 @@ pub fn emit_tma_copy(
     body: &mut Vec<String>,
     rank: u8,
     mode: TmaCopyMode<'_>,
-    smem_addr: &str,
+    smem_addr: impl Into<Addr>,
     tmap: &str,
     coords: &[&str],
 ) {
-    debug_assert!(matches!(rank, 1..=5));
-    let coord_list = coords.join(", ");
-    match mode {
+    let shared = smem_addr.into();
+    let map = tmap.into();
+    let coords = coords.iter().copied().map(register).collect::<Vec<_>>();
+    debug_assert_eq!(usize::from(rank), if matches!(mode, TmaCopyMode::Gather4 { .. }) { 2 } else { coords.len() });
+    body.emit(Stmt::instruction(match mode {
         TmaCopyMode::Load { bar, cluster } => {
-            debug_assert_eq!(coords.len(), usize::from(rank));
-            let (scope, tail) = cluster.scope_tail();
-            body.push(format!(
-                "cp.async.bulk.tensor.{rank}d.{scope} [{smem_addr}], [{tmap}, {{{coord_list}}}], [{bar}]{tail};"
-            ));
+            let peers = match cluster {
+                TmaClusterMode::Multicast(mask) | TmaClusterMode::Paired2CtaMulticast(mask) => Some(register(mask)),
+                _ => None,
+            };
+            let cta_group_2 = matches!(cluster, TmaClusterMode::Paired2Cta | TmaClusterMode::Paired2CtaMulticast(_));
+            Inst::TmaLoad { dst: shared, map, coords, bar: bar.into(), peers, cta_group_2, gather4: false }
         }
         TmaCopyMode::Gather4 { bar, cta_group } => {
-            debug_assert_eq!(rank, 2);
-            debug_assert_eq!(coords.len(), 5, "gather4 takes [col, y0, y1, y2, y3]");
-            let scope = if cta_group == 2 {
-                "shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
-            } else {
-                "shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes"
-            };
-            body.push(format!(
-                "cp.async.bulk.tensor.2d.{scope} [{smem_addr}], [{tmap}, {{{coord_list}}}], [{bar}];"
-            ));
+            debug_assert_eq!(coords.len(), 5);
+            Inst::TmaLoad { dst: shared, map, coords, bar: bar.into(), peers: None, cta_group_2: cta_group == 2, gather4: true }
         }
-        TmaCopyMode::Store => {
-            debug_assert_eq!(coords.len(), usize::from(rank));
-            body.push(format!(
-                "cp.async.bulk.tensor.{rank}d.global.shared::cta.bulk_group [{tmap}, {{{coord_list}}}], [{smem_addr}];"
-            ));
-        }
-        TmaCopyMode::ReduceAdd => {
-            debug_assert_eq!(coords.len(), usize::from(rank));
-            body.push(format!(
-                "cp.reduce.async.bulk.tensor.{rank}d.global.shared::cta.add.tile.bulk_group [{tmap}, {{{coord_list}}}], [{smem_addr}];"
-            ));
-        }
-    }
+        TmaCopyMode::Store => Inst::TmaStore { map, coords, src: shared },
+        TmaCopyMode::ReduceAdd => Inst::TmaReduceAdd { map, coords, src: shared },
+    }));
 }
 
 /// Emits one `ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16` lowered from [`CopyAtom::LdMatrix`].
@@ -114,11 +78,10 @@ pub fn emit_ldmatrix(body: &mut Vec<String>, atom: CopyAtom, dst: &[&str], smem_
         panic!("emit_ldmatrix requires CopyAtom::LdMatrix, got {atom:?}");
     };
     debug_assert!(matches!(matrices, 1 | 2 | 4) && dst.len() == usize::from(matrices));
-    let trans = if transpose { ".trans" } else { "" };
-    body.push(format!(
-        "ldmatrix.sync.aligned.m8n8.x{matrices}{trans}.shared.b16 {{{}}}, [{smem_addr}];",
-        dst.join(", ")
-    ));
+    body.emit(Stmt::instruction(Inst::LdMatrix {
+        trans: transpose, addr: smem_addr.into(),
+        dst: dst.iter().copied().map(Into::into).collect(),
+    }));
 }
 
 /// Emits one `stmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16` lowered from [`CopyAtom::StMatrix`].
@@ -127,11 +90,10 @@ pub fn emit_stmatrix(body: &mut Vec<String>, atom: CopyAtom, smem_addr: &str, sr
         panic!("emit_stmatrix requires CopyAtom::StMatrix, got {atom:?}");
     };
     debug_assert!(matches!(matrices, 1 | 2 | 4) && src.len() == usize::from(matrices));
-    let trans = if transpose { ".trans" } else { "" };
-    body.push(format!(
-        "stmatrix.sync.aligned.m8n8.x{matrices}{trans}.shared.b16 [{smem_addr}], {{{}}};",
-        src.join(", ")
-    ));
+    body.emit(Stmt::instruction(Inst::StMatrix {
+        trans: transpose, addr: smem_addr.into(),
+        src: src.iter().copied().map(Into::into).collect(),
+    }));
 }
 
 /// Emits one `cp.async.{ca,cg}.shared.global` lowered from [`CopyAtom::CpAsync`], with optional
@@ -181,22 +143,16 @@ pub fn emit_vec_global_load(
     let CopyAtom::LdgVec { bytes } = atom else {
         panic!("emit_vec_global_load requires CopyAtom::LdgVec, got {atom:?}");
     };
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    match bytes {
-        16 => {
-            debug_assert_eq!(dst.len(), 4);
-            body.push(format!("{prefix}ld.global.v4.b32 {{{}}}, [{gmem_addr}];", dst.join(", ")));
-        }
-        8 => {
-            debug_assert_eq!(dst.len(), 2);
-            body.push(format!("{prefix}ld.global.v2.b32 {{{}}}, [{gmem_addr}];", dst.join(", ")));
-        }
-        4 => {
-            debug_assert_eq!(dst.len(), 1);
-            body.push(format!("{prefix}ld.global.b32 {}, [{gmem_addr}];", dst[0]));
-        }
-        other => panic!("unsupported LdgVec width {other}"),
-    }
+    debug_assert_eq!(usize::from(bytes), dst.len() * 4);
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }),
+        inst: Inst::Load {
+            space: crate::codegen::inst::Space::Global,
+            ty: crate::codegen::ir::PtxType::B32,
+            addr: gmem_addr.into(),
+            dst: dst.iter().copied().map(Into::into).collect(),
+        },
+    });
 }
 
 /// Emits a vectorized (`v4.b32`/`v2.b32`/`b32`) global store lowered from [`CopyAtom::StgVec`].
@@ -210,22 +166,16 @@ pub fn emit_vec_global_store(
     let CopyAtom::StgVec { bytes } = atom else {
         panic!("emit_vec_global_store requires CopyAtom::StgVec, got {atom:?}");
     };
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    match bytes {
-        16 => {
-            debug_assert_eq!(src.len(), 4);
-            body.push(format!("{prefix}st.global.v4.b32 [{gmem_addr}], {{{}}};", src.join(", ")));
-        }
-        8 => {
-            debug_assert_eq!(src.len(), 2);
-            body.push(format!("{prefix}st.global.v2.b32 [{gmem_addr}], {{{}}};", src.join(", ")));
-        }
-        4 => {
-            debug_assert_eq!(src.len(), 1);
-            body.push(format!("{prefix}st.global.b32 [{gmem_addr}], {};", src[0]));
-        }
-        other => panic!("unsupported StgVec width {other}"),
-    }
+    debug_assert_eq!(usize::from(bytes), src.len() * 4);
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }),
+        inst: Inst::Store {
+            space: crate::codegen::inst::Space::Global,
+            ty: crate::codegen::ir::PtxType::B32,
+            addr: gmem_addr.into(),
+            src: src.iter().copied().map(register).collect(),
+        },
+    });
 }
 
 /// Emits a 16-byte swizzled shared-memory `ld.shared.v4.b32` or `st.shared.v4.b32` addressed

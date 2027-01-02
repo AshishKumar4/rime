@@ -39,7 +39,7 @@ use crate::codegen::gemm::epilogue::{
     GemmAbiBuilder, PlannedGemmKernel, StageLayout, TileRowSource, blackwell_half_smem_stages,
     blackwell_min_cta_per_sm, emit_kbytes_from_k, emit_load_tma_or_ptr, emit_mma_sync_quad,
     emit_pdl_barrier_exit, emit_pdl_consumer_exit, emit_stage_rowmajor_tile_to_smem, gemm_buf_1d,
-    gemm_buf_2d, legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
+    gemm_buf_2d, legalize_gemm_aux_request, legalize_gemm_isa_request,
     tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
@@ -403,11 +403,11 @@ fn emit_lce_tma_2d(
         if atom > 0 {
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
-        let a_dst = smem_offset_expr(a_base_reg, atom * a_atom_bytes);
-        let b_dst = smem_offset_expr(b_base_reg, atom * b_atom_bytes);
+        let a_dst = (a_base_reg, atom * a_atom_bytes);
+        let b_dst = (b_base_reg, atom * b_atom_bytes);
         let mode = TmaCopyMode::Load { bar: bar_reg, cluster: TmaClusterMode::Local };
-        cute::emit_tma_copy(body, 2, mode, &a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
-        cute::emit_tma_copy(body, 2, mode, &b_dst, "%rd_tmap_b", &[k_reg, n_reg]);
+        cute::emit_tma_copy(body, 2, mode, a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
+        cute::emit_tma_copy(body, 2, mode, b_dst, "%rd_tmap_b", &[k_reg, n_reg]);
     }
 }
 
