@@ -1,9 +1,24 @@
 ---
 title: Canonical graphs and hardware pricing
-description: Build the Rime Rust workspace or Python wheel, query sourced GPU/TPU specs, compose verified CuTe layouts, and derive content-addressed artifact keys.
+description: Content-addressed Merkle identity (SemanticKey vs TargetArtifactKey vs LocalExecKey), Tarjan SCC cycle canonicalization, sourced hardware catalogs, and verified CuTe layouts in Rust and Python.
 ---
 
 Stage 1 (`rime-facts`, `rime-canon`) and `rime-cute` run on CPU with no CUDA driver, no `jaxlib`, and no `unsafe` Rust.
+
+## Why compiler caches get poisoned without three separate keys
+
+A naive tensor compiler hashes a graph string plus a few flags into one cache key. That collapses three distinct concepts and causes two opposite failures:
+
+- **Under-keying (silent corruption):** if the key omits the `ptxas` binary digest, compiler flags, hardware facts digest, or exact `TargetSm` (silently equating `sm_90` with `sm_90a`), an upgraded assembler or different GPU SKU loads a stale CUBIN or wrong ABI silently.
+- **Over-keying (cache misses everywhere):** if process-local pointers, Python object IDs, or node allocation order leak into the mathematical graph hash, two identical computations built in different orders miss the e-graph and extraction cache completely.
+
+`rime-canon` enforces a strict three-way identity split (`rime-canon/src/keys.rs` and `recipe.rs`), proved injective up to BLAKE3 collisions in `Rime/Canon/`:
+
+1. **`SemanticKey` (what the graph computes):** canonical BLAKE3 Merkle digest over graph structure and numerics policy alone. `canonicalize_graph_many` runs in $O(V + E + B + \sum d \log d)$ time: Tarjan's algorithm partitions reachable nodes into strongly connected components in reverse topological order (`Rime.Canon.tarjan_of_spec`), marks cycle-reaching components (`reaches_cycle_of_marks`), sorts unordered containers (such as map entries) by canonical child tags (`unordered_child_tag_spec`), hashes acyclic subgraphs bottom up, and encodes cyclic components into one canonical document order. `Rime.Canon.canonicalize_graph_many_same` proves that two graphs producing equal digests have identical structure (cycles included) unless BLAKE3 collides on two distinct hashed streams.
+2. **`TargetArtifactKey` (what it compiles to on one target):** binds `SemanticKey` to an exact `TargetSm` code, `target_facts_digest`, `schedule_layout_digest`, `compiler_options_digest`, `abi_version`, `schema_version`, `rules_revision`, and `AssemblerFingerprint` (version tuple, build ID, `ptxas` binary BLAKE3, flags). `Rime.Canon.target_artifact_keys` proves two recipes hash identically if and only if every field matches.
+3. **`LocalExecKey` (this process's live handle):** a non-serializable monotonic handle (`LocalExecKey::fresh()`) pointing into the current process's loaded CUDA module table; it can never be written to disk or confused with a portable artifact key.
+
+<!-- ILLUSTRATION: Disjoint Three-Key Merkle Identity (SemanticKey, TargetArtifactKey, LocalExecKey) - Architecture diagram showing two differently-ordered graphs canonicalizing via Tarjan SCCs to the exact same SemanticKey, fanning out into distinct TargetArtifactKeys per (TargetSm, facts digest, ptxas fingerprint), and binding at runtime to non-serializable LocalExecKeys. -->
 
 ## 1. Clone and test the workspace
 
@@ -15,13 +30,7 @@ cargo test --manifest-path rust/Cargo.toml --release
 
 The workspace pins Rust in `rust-toolchain.toml` (Edition 2024) and builds identically on Linux `x86_64` and `aarch64`. Cargo skips `rime-runtime` and `rime-pjrt-cuda` by default because only those two crates require CUDA 13 headers.
 
-## 2. Query specs, compose CuTe layouts, and hash a graph in Rust
-
-`rime-canon` keeps three identities disjoint so mathematical equivalence, compiled artifacts, and process-local handles never alias:
-
-- `SemanticKey`: canonical BLAKE3 Merkle digest of the tensor graph and numerics policy. Two graphs with the same computation produce the same `SemanticKey` regardless of node allocation order or unordered map-entry order.
-- `TargetArtifactKey`: `SemanticKey` bound to an exact `TargetSm`, hardware facts digest, schedule/layout digest, compiler options digest, ABI/schema/rule revisions, and `AssemblerFingerprint`. Changing `ptxas` version or target SKU produces a new artifact key automatically so stale CUBINs can never poison a cache.
-- `LocalExecKey`: non-serializable process-local handle (`LocalExecKey::fresh()`).
+## 2. Query specs, compose CuTe layouts, and derive keys in Rust
 
 `rime-facts` refuses silent target promotion: `target_by_generation("sm103")` or `target_for_sm(TargetSm::Sm103a)` selects Blackwell Ultra explicitly, while `Sm90` never promotes to `Sm90a`.
 
@@ -97,6 +106,6 @@ From Python, `CanonSession` and `RegionBuilder` construct canonical graphs and t
 
 ## Next steps
 
+- Learn the full layout and schedule math in [CuTe layout algebra and TiledProgram](/guides/cute-layouts-and-schedules/).
 - Understand why Rime pairs equality saturation with MILP and Lean-proved optimality certificates in [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/).
 - Learn how physics-bounded pricing and `nvgpu-lean` tie-breaking work in [Physics-bounded cost model and calibration](/guides/cost-model-calibration/).
-- Walk through e-graph extraction in code in [E-graph fusion and MILP extraction](/tutorials/verified-extraction/).

@@ -1,14 +1,23 @@
 ---
 title: Crates, targets, and Python API
-description: Reference for all 19 Rime workspace crates, explicit TargetSm variants, Python _rime exports, and verification commands.
+description: Dependency architecture separating Rime's 9 #![forbid(unsafe_code)] compiler crates from narrow audited boundary crates, explicit TargetSm variants, Python _rime exports, and verification commands.
 ---
+
+## Safe-core vs audited-boundary crate graph
+
+Rime's 19 workspace crates (`rust/Cargo.toml`) enforce a strict architectural boundary between pure compiler logic and unsafe system interfaces:
+
+- **Safe compiler core (9 crates, `#![forbid(unsafe_code)]`):** `rime-cute`, `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-fusion`, `rime-graph`, `rime-ptx`, and `rime-mosaic-tpu`. None of these crates link CUDA, `jaxlib`, Python, or C++ solvers. Eight of them extract directly via Charon and Aeneas into Lean 4 (`tools/aeneas_lean.sh`), so proofs check the exact Rust that ships.
+- **Audited boundary and plugin layer (10 crates):** `rime-highs` (static MIT HiGHS C API, untrusted oracle), `rime-fs` (handle-relative no-follow POSIX I/O), `rime-ffi` (XLA FFI v0.5 & `.rimekb`), `rime-xla` (`librime_xla.so`), `rime-py` (PyO3 `abi3-py312`), `rime-pjrt`, `rime-pjrt-host`, `rime-pjrt-cuda`, `rime-pjrt-client`, and `rime-runtime` (CUDA 13 driver/NCCL graph engine). Every unsafe ABI boundary module is directly `#include`d into Verus Z3 SMT harnesses (`rust/verus/TRUST_SURFACE.json`, zero shadow models, zero `assume_specification`) and tested under Miri.
+
+<!-- ILLUSTRATION: Rime Workspace Dependency Graph (9 Safe Compiler Crates vs Audited Boundaries) - Layered crate dependency DAG separating the 9 #![forbid(unsafe_code)] Aeneas/Lean-verified crates (rime-cute, rime-facts, rime-canon, rime-algebra, rime-schedule, rime-fusion, rime-graph, rime-ptx, rime-mosaic-tpu) from the narrow Verus/Miri/Kani boundary crates (rime-highs, rime-fs, rime-ffi, rime-xla, rime-py, rime-pjrt*, rime-runtime), showing zero build-time CUDA linkage on the safe core. -->
 
 ## Workspace crates (`rust/Cargo.toml`)
 
 | Crate | Path | Safety / Verification | Role |
 |---|---|---|---|
 | `rime-cute` | `rust/crates/rime-cute` | `#![forbid(unsafe_code)]`, Lean 4 | CuTe layout algebra, Hopper/Blackwell swizzles, `SmemStorage`, sub-byte/block-scale FP4/MXFP8 layouts, `TiledCopy`, `TiledMma` |
-| `rime-facts` | `rust/crates/rime-facts` | `#![forbid(unsafe_code)]`, Lean 4, Kani | Explicit `TargetSm`, SKU catalog with provenance, `Work`/`Rates`/`Chain` pricing, `ExactSum`, residual GBDT calibration |
+| `rime-facts` | `rust/crates/rime-facts` | `#![forbid(unsafe_code)]`, Lean 4, Kani | Explicit `TargetSm`, SKU catalog with provenance, `Work`/`Rates`/`Chain` pricing, `ExactSum`, residual GBDT calibration, `online_cal` |
 | `rime-canon` | `rust/crates/rime-canon` | `#![forbid(unsafe_code)]`, Lean 4, Kani | `CanonArena`, Region DAG IR, Merkle hashing, disjoint `SemanticKey` / `TargetArtifactKey` / `LocalExecKey` |
 | `rime-algebra` | `rust/crates/rime-algebra` | `#![forbid(unsafe_code)]`, Lean 4, Verus, Kani | Typed e-graph, online walk rules, rewrite certificates, MILP formulation, `check_choice`/`check_optimal`/`check_search_cover`, remat liveness |
 | `rime-schedule` | `rust/crates/rime-schedule` | `#![forbid(unsafe_code)]`, Lean 4 | Device-agnostic `KernelSchedule` and `TiledProgram`, async ring protocol, 4 KiB `DynamicWorkHeader` ABI |
@@ -33,7 +42,7 @@ Target architectures never promote silently (`Sm90` never promotes to `Sm90a`; u
 - **NVIDIA GPUs:** `Sm75` (Turing), `Sm80` / `Sm86` / `Sm87` (Ampere), `Sm89` (Ada), `Sm90` / `Sm90a` (Hopper), `Sm100` / `Sm100a` / `Sm103` / `Sm103a` (Blackwell / Blackwell Ultra), `Sm110` / `Sm110a`, `Sm120` / `Sm120a` / `Sm121` / `Sm121a` (Workstation/Consumer Blackwell).
 - **TPUs:** `TpuV2`, `TpuV3`, `TpuV4`, `TpuV5e`, `TpuV5p`, `TpuV6e`, `Tpu7x`.
 
-Note: `target_by_generation` expects generation keys (`"sm80"`, `"sm90"`, `"sm100"`, `"sm103"`, `"sm120"`, `"tpu7x"`), while `target_for_sm` accepts any `TargetSm` enum variant directly.
+`target_by_generation` expects generation keys (`"sm80"`, `"sm90"`, `"sm100"`, `"sm103"`, `"sm120"`, `"tpu7x"`), while `target_for_sm` accepts any `TargetSm` enum variant directly.
 
 ## Python `_rime` extension exports (`rime-py`)
 
