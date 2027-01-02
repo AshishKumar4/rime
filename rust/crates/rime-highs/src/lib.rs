@@ -68,7 +68,7 @@ const HIGHS_DEFAULT_OPTIONS: [&str; 13] = [
 ];
 
 /// Bump whenever `Feasible` / `ExactSum` verdict-replay semantics change.
-const CHECKER_VERSION: u32 = 1;
+const CHECKER_VERSION: u32 = 2;
 
 fn canonical_option_name(name: &str) -> &str {
     match name {
@@ -384,7 +384,7 @@ impl HighsOracle {
             }
             HighsRunOutcome::Infeasible => {
                 return Err(MilpError::Infeasible(
-                    "HiGHS proved the extraction model infeasible".to_owned(),
+                    "HiGHS reported an infeasible model".to_owned(),
                 ));
             }
             HighsRunOutcome::NotOptimal => {
@@ -459,6 +459,15 @@ impl HighsOracle {
         } else {
             None
         };
+
+        // Status and the scalar dual are hints only. Reject malformed primal
+        // witnesses at the adapter even for consumers outside DAG extraction.
+        rime_algebra::milp::validate_oracle_primal(
+            problem, &[], objective, &col_values, dual_bound, force_continuous,
+        ).map_err(|error| MilpError::SolverFailure(error.to_string()))?;
+        if row_duals.iter().any(|y| !y.is_finite()) {
+            return Err(MilpError::SolverFailure("non-finite LP multiplier".into()));
+        }
 
         Ok(HighsRawSolution {
             objective,
@@ -693,7 +702,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         use rime_algebra::extract::{
-            ExtractGraph, Level, MultiLevelCost, build_milp_base, certify_extract_graph_choice,
+            ExtractGraph, Level, MultiLevelCost, certify_extract_graph_choice,
             extract_greedy_dag_with,
         };
         use rime_algebra::milp::MilpSession;
@@ -805,11 +814,10 @@ mod tests {
         .expect("HiGHS LP duals + cycle cut must certify 90-node cyclic graph via Lean check_optimal");
         assert!(!cert.cycle_nodes.is_empty());
 
-        // 3. 80-node Region MilpSession (exceeding the old 64-node cap!) solved and certified
-        //    globally optimal end-to-end via `HighsOracle` + Lean `check_optimal`!
+        // Price a calibrated, shared extraction through the native solver and certificate checker.
         let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
         let spec = RegionPriceSpec {
-            target,
+            target: target.with_fused_scale(0.75).unwrap(),
             schedule: PriceSchedule::Fused,
             stable: false,
             forbid_derivation_markers: false,
@@ -830,8 +838,6 @@ mod tests {
             allowed_state_sides: None,
             rescaled_ops: Vec::new(),
         };
-        // 80-node diamond chain with 2^15 > 4096 DAGs so pure residual B&B would exhaust its 4096
-        // step budget, proving `certified_global == true` came strictly from Lean `check_optimal`!
         let num_stages = 15usize;
         let num_classes = num_stages + 1;
         let mut rg = ExtractGraph::new(num_classes, 2);
@@ -865,42 +871,18 @@ mod tests {
             spec.sum_nodes_to_cost(&rworks, nodes).unwrap()
         })
         .unwrap();
-        let greedy_work = rime_algebra::pricing::sum_chosen_work(
-            &rg,
-            &rworks,
-            &greedy.chosen_by_class,
-            0,
-            false,
-        )
-        .unwrap();
-        let greedy_cost = spec.summed_work_to_cost(
-            &greedy_work.0,
-            &greedy_work.1,
-            &greedy_work.2,
-            &greedy_work.3,
-        );
-        let mut session = MilpSession::new_region(
-            rg.clone(),
-            rworks,
-            spec,
-            0,
-            true,
-            false,
-            greedy,
-            greedy_cost,
-            greedy_work.0,
-            greedy_work.1,
-            0.0,
-            build_milp_base(&rg, 0),
-        )
-        .unwrap();
+        let expected = greedy.total_cost;
+        let mut session = MilpSession::from_region(
+            rg, rworks, spec, 0, true, false, greedy.chosen_by_class,
+        ).unwrap();
         let (resolved, _) = session
             .solve_choices_with_oracle(HighsOracle::global(), &[], None)
             .expect("solve 76-node 5^15-DAG region via HiGHS");
+        assert_eq!(resolved.total_cost, expected);
         assert!(resolved.solver_within_tol);
         assert!(
             resolved.certified_global,
-            "5^15-DAG >64-node region MUST be globally certified via Lean check_optimal LP duals"
+            "large calibrated extraction lacks an independent certificate"
         );
     }
 

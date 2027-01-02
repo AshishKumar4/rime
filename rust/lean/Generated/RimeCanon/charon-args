@@ -13,3 +13,4 @@
 --start-from=rime_canon::recipe::rung_program
 --start-from=rime_canon::recipe::rung_record
 --start-from=rime_canon::recipe::ahead_artifact
+--start-from=rime_canon::region::write_slot

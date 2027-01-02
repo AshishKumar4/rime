@@ -542,7 +542,9 @@ pub fn chunk_rulesets(spec: ChunkSpec) -> Result<(RulesetSpec, RulesetSpec), &'s
             ],
         )
     };
-    let mut sh_rules = vec![RuleSpec::rule(
+    let mut sh_rules = vec![
+        fixed(Expr::call("ChunkEntering", vec![]), spec.keys, spec.values),
+        RuleSpec::rule(
         vec![
             Fact::eq(t.clone(), Expr::call("ChunkMatmul", vec![a.clone(), b.clone()])),
             Fact::eq(r.clone(), Expr::call("rows_of", vec![a.clone()])),

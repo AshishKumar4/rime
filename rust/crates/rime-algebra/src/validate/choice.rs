@@ -319,6 +319,12 @@ pub fn check_choice(p: &ChoiceProblem, c: &Choice) -> Result<Price, ChoiceReject
     })
 }
 
+/// Calibration applies to analytic work and span before their maximum.
+/// Added risk is already denominated in objective units.
+pub fn calibrated_pair(piece: f64, span: f64, scale: f64) -> (f64, f64) {
+    (piece * scale, span * scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

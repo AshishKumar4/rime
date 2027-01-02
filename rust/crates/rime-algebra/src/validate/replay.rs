@@ -14,7 +14,7 @@ use super::kernel::{
 /// measurement admits (`Bounded`, as `RoundingClass::Bounded`), which the replay records as the
 /// rewriting alone and never as a numerical bound, so a claim at this level stands only once the
 /// final candidate's measured error admits it; or by the `Token`/`Affine` and `Chunk` languages'
-/// own symbolic laws, which no table row states yet.
+/// own symbolic laws, subject to their numerical admission contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Exact,

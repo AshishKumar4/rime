@@ -1,4 +1,5 @@
 import Rime.Algebra.Optimal
+import Rime.Facts.Round
 
 /-!
 # `check_optimal`'s soundness
@@ -5362,5 +5363,127 @@ theorem choice_optimal {p : ChoiceProblem} {obj : Objective} {c : Choice} {cert 
   have h2 := check_optimal_sound p obj c cert hl hc
   rw [hopt, WP.spec_ok] at h2
   exact h2 rfl
+
+/-! ## Calibrated work, span, and exact penalties
+
+A fused level has one summed piece and one peak. Carry uses this construction twice.
+The multiplier acts on the two analytic seconds fields, before adding the separate
+exact penalty. The two fields can have different maximizing nodes.
+-/
+
+namespace Calibrated
+
+def value (pair : F64 × F64) (extra : ℚ) : ℚ :=
+  max pair.1.toRat pair.2.toRat + extra
+
+/-- The extracted evaluator, including the IEEE rounding at both scaling sites. -/
+theorem evaluator_agreement (work span scale : F64) (extra : ℚ) :
+    calibrated_pair work span scale ⦃ pair =>
+      value pair extra =
+        max (IEEEFloat.mul work scale).toRat (IEEEFloat.mul span scale).toRat + extra ⦄ := by
+  unfold calibrated_pair
+  rw [WP.spec_ok]
+  rfl
+
+/-- Retained fraction after the directed margin in the linear coefficient compiler. -/
+def retained : ℚ := 1 - 32 / 2 ^ 52
+
+/-- Round-to-nearest cannot consume the directed margin in a normal binade. -/
+theorem margin_le_round {q : ℚ} (hq : 0 < q)
+    (hn : binary64.qmin < IEEEFloat.quantum binary64 q) :
+    q * retained ≤ IEEEFloat.rounded binary64 q := by
+  let u : ℚ := 2 ^ IEEEFloat.quantum binary64 q
+  have hu : 0 < u := zpow_pos (by norm_num) _
+  have hb : (2 : ℚ) ^ 52 * u ≤ q := by
+    unfold u
+    rw [IEEEFloat.two_pow_mul_zpow]
+    exact IEEEFloat.two_pow_quantum_le hq hn
+  have hf : (⌊q / u⌋₊ : ℚ) ≤ (IEEEFloat.rne (q / u) : ℚ) := by
+    exact_mod_cast IEEEFloat.floor_le_rne (q / u)
+  have hq' : q < ((IEEEFloat.rne (q / u) : ℚ) + 1) * u := by
+    rw [← div_lt_iff₀ hu]
+    linarith [Nat.lt_floor_add_one (q / u)]
+  change q * retained ≤ (IEEEFloat.rne (q / u) : ℚ) * u
+  unfold retained
+  linarith
+
+/-- Domain of a finite, nonnegative analytic component and its calibration. -/
+structure Component (x s : F64) : Prop where
+  valid : x.isNaN = false ∧ x.isInf = false ∧ x.sign = false
+  scale : s.isNaN = false ∧ s.isInf = false ∧ s.sign = false
+  positive : 0 < s.toRat
+  nonnegative : 0 ≤ x.toRat
+  fits : IEEEFloat.rounded binary64 (x.toRat * s.toRat) < 2 ^ (1024 : ℤ)
+
+/-- A sum of downward coefficients is dominated by the *single* calibrated
+rounding of aggregate work. The pre-scaling floors include rate division and
+analytic aggregation error. Tiny coefficients may always be rounded to zero. -/
+theorem coefficient_domination {x s : F64} (domain : Component x s)
+    (nodes : Finset ℕ) (analytic coeff : ℕ → ℚ)
+    (raw : ∑ i ∈ nodes, analytic i ≤ x.toRat)
+    (directed : ∀ i ∈ nodes, coeff i ≤ analytic i * s.toRat * retained)
+    (tiny : binary64.qmin < IEEEFloat.quantum binary64 (x.toRat * s.toRat) ∨
+      ∀ i ∈ nodes, coeff i = 0) :
+    ∑ i ∈ nodes, coeff i ≤ (IEEEFloat.mul x s).toRat := by
+  have hq := mul_nonneg domain.nonnegative domain.positive.le
+  have hm : IEEEFloat.mul x s = IEEEFloat.round (x.toRat * s.toRat) false := by
+    obtain ⟨xn, xi, xs⟩ := domain.valid
+    obtain ⟨sn, si, ss⟩ := domain.scale
+    simp [IEEEFloat.mul, xn, xi, xs, sn, si, ss]
+    rintro (hz | hz) <;> simp [hz, IEEEFloat.round]
+  rw [hm, ((Rime.Facts.round_nonneg hq).2.2.1 domain.fits).2]
+  have lower : ∑ i ∈ nodes, coeff i ≤ (x.toRat * s.toRat) * retained := by
+    refine le_trans (Finset.sum_le_sum directed) ?_
+    rw [← Finset.sum_mul, ← Finset.sum_mul]
+    exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_right raw domain.positive.le)
+      (by norm_num [retained])
+  rcases tiny with hn | hz
+  · rcases hq.eq_or_lt with he | hp
+    · rw [← he, zero_mul] at lower
+      exact le_trans lower (IEEEFloat.rounded_nonneg _)
+    · exact le_trans lower (margin_le_round hp hn)
+  · rw [Finset.sum_eq_zero hz]
+    exact IEEEFloat.rounded_nonneg _
+
+/-- Lifting the directed work and peak bounds through the extracted evaluator.
+In chunk mode the peak floor can be zero or a dependency-path bound. -/
+theorem level_domination {work span scale : F64} {pieceLo peakLo penaltyLo extra : ℚ}
+    (hw : pieceLo ≤ (IEEEFloat.mul work scale).toRat)
+    (hs : peakLo ≤ (IEEEFloat.mul span scale).toRat)
+    (he : penaltyLo ≤ extra) :
+    calibrated_pair work span scale ⦃ pair =>
+      max pieceLo peakLo + penaltyLo ≤ value pair extra ⦄ := by
+  apply WP.spec_mono (evaluator_agreement work span scale extra)
+  intro pair hp
+  rw [hp]
+  exact add_le_add (max_le_max hw hs) he
+
+/-- A checked optimum transfers to pointwise larger competitor levels,
+with the returned DAG priced exactly by the incumbent arm. -/
+theorem transfer {p : ChoiceProblem} {obj : Objective} {c : Choice} {cert : BranchCert}
+    {price : Price} (hc : check_choice p c = ok (.Ok price))
+    (ho : check_optimal p obj c cert = ok (.Ok ())) (x : Choice) (hx : Feasible p x)
+    (actual : List (WithTop ℚ))
+    (bound : List.Forall₂ (· ≤ ·) (levelsAt p obj x) actual) :
+    LexGe actual (levelsAt p obj c) := by
+  have liftLevels : ∀ {lo hi : List (WithTop ℚ)}, List.Forall₂ (· ≤ ·) lo hi →
+      ∀ incumbent, LexGe lo incumbent → LexGe hi incumbent := by
+    intro lo hi rel
+    induction rel with
+    | nil => intro _ _; exact True.intro
+    | cons hle _ ih =>
+      intro incumbent
+      cases incumbent with
+      | nil => intro _; exact True.intro
+      | cons b bs =>
+        simp only [LexGe]
+        rintro (hlt | ⟨he, tail⟩)
+        · exact Or.inl (lt_of_lt_of_le hlt hle)
+        · rcases hle.eq_or_lt with eq | lt
+          · exact Or.inr ⟨eq.symm.trans he, ih bs tail⟩
+          · exact Or.inl (lt_of_eq_of_lt he.symm lt)
+  exact liftLevels bound _ (choice_optimal hc ho x hx)
+
+end Calibrated
 
 end Rime.Algebra

@@ -6,9 +6,8 @@
 //! pattern node and discharges each citing guard from e-graph provenance pools) is compiled
 //! straight from [`CompiledRule`]s produced by `egraph/compile.rs`.
 //!
-//! Token/Affine, Chunk, and runtime `experimental` rules intentionally receive no row in the
-//! static `Term` table so `validate::replay::check_cert` reports [`CertFault::Uncertified`]
-//! whenever a proof cites them.
+//! Scan tables are scoped to one language and the job's compiled extents.
+//! Experimental rules have no certified rows.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -22,13 +21,14 @@ use crate::schema::{
     ALL_FUNCS, ALL_RELS, CtorId, FUNC_COUNT, FuncId, PrimId as SchemaPrimId, REL_COUNT, RelId, Sort,
 };
 use crate::validate::kernel::{
-    BinaryPrim, CheckedOp, ComparePrim, ReducePrim, ShapedPrim, UnaryPrim,
+    BinaryPrim, CheckedOp, ReducePrim, ShapedPrim, UnaryPrim,
 };
 use crate::validate::replay::{
     Guard, Head, Level, Pat, PrimId as ReplayPrimId, RuleTable, phase_marker,
 };
 use crate::validate::{
-    binary_prim_str, compare_prim_str, reduce_prim_str, shaped_prim_str, unary_prim_str,
+    ALL_BINARY_VARIANTS, ALL_COMPARE_VARIANTS, ALL_REDUCE_VARIANTS, ALL_SHAPED_VARIANTS,
+    ALL_UNARY_VARIANTS,
 };
 
 /// Total number of closed fact kinds (`51` functions `0..51`, then `65` relations `51..116`).
@@ -465,110 +465,6 @@ impl PrimFamily {
     }
 }
 
-const ALL_BINARY_VARIANTS: &[(&str, CheckedOp)] = &[
-    (binary_prim_str(BinaryPrim::Add), CheckedOp::TermBinary(BinaryPrim::Add)),
-    (binary_prim_str(BinaryPrim::Sub), CheckedOp::TermBinary(BinaryPrim::Sub)),
-    (binary_prim_str(BinaryPrim::Mul), CheckedOp::TermBinary(BinaryPrim::Mul)),
-    (binary_prim_str(BinaryPrim::Div), CheckedOp::TermBinary(BinaryPrim::Div)),
-    (binary_prim_str(BinaryPrim::Max), CheckedOp::TermBinary(BinaryPrim::Max)),
-    (binary_prim_str(BinaryPrim::Min), CheckedOp::TermBinary(BinaryPrim::Min)),
-    (binary_prim_str(BinaryPrim::Atan2), CheckedOp::TermBinary(BinaryPrim::Atan2)),
-    (binary_prim_str(BinaryPrim::Rem), CheckedOp::TermBinary(BinaryPrim::Rem)),
-    (
-        binary_prim_str(BinaryPrim::Nextafter),
-        CheckedOp::TermBinary(BinaryPrim::Nextafter),
-    ),
-    (binary_prim_str(BinaryPrim::Pow), CheckedOp::TermBinary(BinaryPrim::Pow)),
-    (binary_prim_str(BinaryPrim::And), CheckedOp::TermBinary(BinaryPrim::And)),
-    (binary_prim_str(BinaryPrim::Or), CheckedOp::TermBinary(BinaryPrim::Or)),
-    (binary_prim_str(BinaryPrim::Xor), CheckedOp::TermBinary(BinaryPrim::Xor)),
-    (binary_prim_str(BinaryPrim::Fadd), CheckedOp::TermBinary(BinaryPrim::Fadd)),
-    (binary_prim_str(BinaryPrim::Fsub), CheckedOp::TermBinary(BinaryPrim::Fsub)),
-    (binary_prim_str(BinaryPrim::Fmul), CheckedOp::TermBinary(BinaryPrim::Fmul)),
-    (
-        binary_prim_str(BinaryPrim::Rescale),
-        CheckedOp::TermBinary(BinaryPrim::Rescale),
-    ),
-];
-
-const ALL_COMPARE_VARIANTS: &[(&str, CheckedOp)] = &[
-    (compare_prim_str(ComparePrim::Lt), CheckedOp::TermCompare(ComparePrim::Lt)),
-    (compare_prim_str(ComparePrim::Le), CheckedOp::TermCompare(ComparePrim::Le)),
-    (compare_prim_str(ComparePrim::Eq), CheckedOp::TermCompare(ComparePrim::Eq)),
-    (compare_prim_str(ComparePrim::Ne), CheckedOp::TermCompare(ComparePrim::Ne)),
-    (compare_prim_str(ComparePrim::Ge), CheckedOp::TermCompare(ComparePrim::Ge)),
-    (compare_prim_str(ComparePrim::Gt), CheckedOp::TermCompare(ComparePrim::Gt)),
-];
-
-const ALL_UNARY_VARIANTS: &[(&str, CheckedOp)] = &[
-    (unary_prim_str(UnaryPrim::Sign), CheckedOp::TermUnary(UnaryPrim::Sign)),
-    (
-        unary_prim_str(UnaryPrim::IntegerPow),
-        CheckedOp::TermUnary(UnaryPrim::IntegerPow),
-    ),
-    (unary_prim_str(UnaryPrim::Square), CheckedOp::TermUnary(UnaryPrim::Square)),
-    (unary_prim_str(UnaryPrim::ErfInv), CheckedOp::TermUnary(UnaryPrim::ErfInv)),
-    (
-        unary_prim_str(UnaryPrim::IsFinite),
-        CheckedOp::TermUnary(UnaryPrim::IsFinite),
-    ),
-    (
-        unary_prim_str(UnaryPrim::OptimizationBarrier),
-        CheckedOp::TermUnary(UnaryPrim::OptimizationBarrier),
-    ),
-    (
-        unary_prim_str(UnaryPrim::BitcastConvertType),
-        CheckedOp::TermUnary(UnaryPrim::BitcastConvertType),
-    ),
-    (unary_prim_str(UnaryPrim::Neg), CheckedOp::TermUnary(UnaryPrim::Neg)),
-    (unary_prim_str(UnaryPrim::Abs), CheckedOp::TermUnary(UnaryPrim::Abs)),
-    (unary_prim_str(UnaryPrim::Exp), CheckedOp::TermUnary(UnaryPrim::Exp)),
-    (unary_prim_str(UnaryPrim::Exp2), CheckedOp::TermUnary(UnaryPrim::Exp2)),
-    (unary_prim_str(UnaryPrim::Log), CheckedOp::TermUnary(UnaryPrim::Log)),
-    (unary_prim_str(UnaryPrim::Log2), CheckedOp::TermUnary(UnaryPrim::Log2)),
-    (unary_prim_str(UnaryPrim::Log1p), CheckedOp::TermUnary(UnaryPrim::Log1p)),
-    (unary_prim_str(UnaryPrim::Expm1), CheckedOp::TermUnary(UnaryPrim::Expm1)),
-    (unary_prim_str(UnaryPrim::Sqrt), CheckedOp::TermUnary(UnaryPrim::Sqrt)),
-    (unary_prim_str(UnaryPrim::Rsqrt), CheckedOp::TermUnary(UnaryPrim::Rsqrt)),
-    (unary_prim_str(UnaryPrim::Tanh), CheckedOp::TermUnary(UnaryPrim::Tanh)),
-    (
-        unary_prim_str(UnaryPrim::Logistic),
-        CheckedOp::TermUnary(UnaryPrim::Logistic),
-    ),
-    (unary_prim_str(UnaryPrim::Sin), CheckedOp::TermUnary(UnaryPrim::Sin)),
-    (unary_prim_str(UnaryPrim::Cos), CheckedOp::TermUnary(UnaryPrim::Cos)),
-    (unary_prim_str(UnaryPrim::Erf), CheckedOp::TermUnary(UnaryPrim::Erf)),
-    (unary_prim_str(UnaryPrim::Floor), CheckedOp::TermUnary(UnaryPrim::Floor)),
-    (unary_prim_str(UnaryPrim::Ceil), CheckedOp::TermUnary(UnaryPrim::Ceil)),
-    (unary_prim_str(UnaryPrim::Round), CheckedOp::TermUnary(UnaryPrim::Round)),
-    (unary_prim_str(UnaryPrim::Not), CheckedOp::TermUnary(UnaryPrim::Not)),
-];
-
-const ALL_SHAPED_VARIANTS: &[(&str, CheckedOp)] = &[
-    (
-        shaped_prim_str(ShapedPrim::BroadcastInDim),
-        CheckedOp::TermShaped(ShapedPrim::BroadcastInDim),
-    ),
-    (
-        shaped_prim_str(ShapedPrim::Reshape),
-        CheckedOp::TermShaped(ShapedPrim::Reshape),
-    ),
-    (
-        shaped_prim_str(ShapedPrim::Transpose),
-        CheckedOp::TermShaped(ShapedPrim::Transpose),
-    ),
-    (
-        shaped_prim_str(ShapedPrim::Squeeze),
-        CheckedOp::TermShaped(ShapedPrim::Squeeze),
-    ),
-];
-
-const ALL_REDUCE_VARIANTS: &[(&str, CheckedOp)] = &[
-    (reduce_prim_str(ReducePrim::Sum), CheckedOp::TermReduce(ReducePrim::Sum)),
-    (reduce_prim_str(ReducePrim::Max), CheckedOp::TermReduce(ReducePrim::Max)),
-    (reduce_prim_str(ReducePrim::Min), CheckedOp::TermReduce(ReducePrim::Min)),
-];
-
 struct TableBuilder {
     table: RuleTable,
     str_intern: HashMap<String, u32>,
@@ -633,7 +529,10 @@ impl TableBuilder {
     }
 
     fn add_ruleset(&mut self, rs: &CompiledRuleset) {
-        let level = rounding_to_level(rs.rounding);
+        self.add_at(rs, rounding_to_level(rs.rounding));
+    }
+
+    fn add_at(&mut self, rs: &CompiledRuleset, level: Level) {
         for rule in &rs.rules {
             if rule.unsatisfiable || rule.experimental {
                 continue;
@@ -1254,6 +1153,10 @@ impl<'a> RowBuilder<'a> {
                 }
             }
             BuildExpr::Const { lit, .. } => self.push_const(lit),
+            // form_of is a search projection. Its semantic endpoint is the token itself.
+            BuildExpr::Ctor { ctor: CtorId::FormOf, args } => {
+                self.lower_build_expr(&args[0], true, inside_marker)
+            }
             BuildExpr::Ctor { ctor, args } => {
                 let skip_prim = ctor.has_embedded_prim();
                 let op = self.resolve_ctor_op_from_build(
@@ -1566,6 +1469,19 @@ fn build_builtin_replay_table() -> CompiledReplayTable {
     for rs in ordered_sets {
         tb.add_ruleset(rs);
     }
+    finish_table(tb)
+}
+
+pub(super) fn scan_replay_table(sets: &[&CompiledRuleset], level: Level) -> CompiledReplayTable {
+    let mut tb = TableBuilder::new();
+    tb.table.facts[rel_fact_kind(RelId::Free) as usize] = Level::TokenSymbolic;
+    for rs in sets {
+        tb.add_at(rs, level);
+    }
+    finish_table(tb)
+}
+
+fn finish_table(tb: TableBuilder) -> CompiledReplayTable {
     let unsigned_nonneg_rows = index_unsigned_nonneg_rows(&tb.table);
     CompiledReplayTable {
         table: tb.table,

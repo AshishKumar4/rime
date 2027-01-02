@@ -1227,25 +1227,30 @@ fn extract_exact_dag_monotone_slice_inner<F, G>(
     can_prune: bool,
     greedy_seed: ExtractionResult,
     record_trace: bool,
-    price_vals: F,
+    mut price_vals: F,
     finalize_cost: G,
 ) -> Option<(ExactExtraction, Option<SearchTree>)>
 where
     F: FnMut(&[usize], &[usize], usize, &mut [ExactSum]),
     G: FnOnce(&BTreeMap<usize, usize>, &[usize]) -> ExactCost,
 {
-    let mut seed_choices: Vec<usize> = vec![UNCHOSEN; graph.num_classes];
-    for (&cls, &nid) in &greedy_seed.chosen_by_class {
+    // A caller-supplied price is never a pruning bound. Start from exactly
+    // the same evaluator that compares competitors, after rooting the mask.
+    let seed = super::prune_and_check_acyclic(graph, root, &greedy_seed.chosen_by_class)?;
+    let mut seed_choices = vec![UNCHOSEN; graph.num_classes];
+    let mut seed_nodes = Vec::with_capacity(seed.len());
+    for (&cls, &nid) in &seed {
         seed_choices[cls] = nid;
+        seed_nodes.push(nid);
     }
+    sort_unique_nodes(&mut seed_nodes);
     let flat = FlatGraphCosts::from_graph(graph);
-    let val_levels = graph.num_levels.max(greedy_seed.total_cost.levels.len());
-    let seed_vals: Vec<ExactSum> =
-        (0..val_levels).map(|i| greedy_seed.total_cost.value_at(i)).collect();
+    let mut seed_vals = vec![ExactSum::new(); graph.num_levels];
+    price_vals(&seed_choices, &seed_nodes, seed_nodes.len(), &mut seed_vals);
 
     let Some(DenseSearchResult {
         choices: best_choices,
-        improved,
+        improved: _,
         trace,
     }) = extract_exact_dag_dense_core(
         graph,
@@ -1261,7 +1266,11 @@ where
         let milp = build_milp_base(graph, root);
         return Some((
             ExactExtraction::NeedsExternalMilp {
-                greedy_fallback: greedy_seed,
+                greedy_fallback: ExtractionResult {
+                    total_cost: finalize_cost(&seed, &seed_nodes),
+                    chosen_by_class: seed,
+                    chosen_nodes: seed_nodes,
+                },
                 milp,
             },
             None,
@@ -1277,11 +1286,7 @@ where
         }
     }
     sort_unique_nodes(&mut chosen_nodes);
-    let total_cost = if improved {
-        finalize_cost(&chosen_by_class, &chosen_nodes)
-    } else {
-        greedy_seed.total_cost
-    };
+    let total_cost = finalize_cost(&chosen_by_class, &chosen_nodes);
     Some((
         ExactExtraction::Solved(ExtractionResult {
             chosen_by_class,
@@ -1310,7 +1315,13 @@ where
     F: FnMut(&[usize]) -> ExactCost,
 {
     let greedy = match greedy_seed {
-        Some(seed) => seed,
+        Some(seed) => {
+            let chosen_by_class = super::prune_and_check_acyclic(graph, root, &seed.chosen_by_class)?;
+            let mut chosen_nodes: Vec<_> = chosen_by_class.values().copied().collect();
+            sort_unique_nodes(&mut chosen_nodes);
+            let total_cost = price_nodes(&chosen_nodes);
+            ExtractionResult { chosen_by_class, chosen_nodes, total_cost }
+        }
         None => extract_greedy_dag_with(graph, root, &mut price_nodes)?,
     };
     let mut seed_choices: Vec<usize> = vec![UNCHOSEN; graph.num_classes];

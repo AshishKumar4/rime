@@ -286,21 +286,6 @@ pub fn facts_ruleset() -> RulesetSpec {
         ),
         RuleSpec::rule(
             vec![
-                Fact::eq(term.clone(), x.clone().term_shaped(Expr::str_lit("transpose"), params.clone())),
-                Fact::eq(left.clone(), shape_of(x.clone())),
-                Fact::eq(Expr::vec_len(left.clone()), Expr::int(2)),
-            ],
-            vec![Action::set(
-                "shape",
-                vec![term.clone()],
-                Expr::vec_of(vec![
-                    Expr::vec_get(left.clone(), Expr::int(1)),
-                    Expr::vec_get(left.clone(), Expr::int(0)),
-                ]),
-            )],
-        ),
-        RuleSpec::rule(
-            vec![
                 Fact::eq(term.clone(), x.clone().term_dot(y.clone(), params.clone())),
                 Fact::eq(kept.clone(), matrix_product(params.clone())),
                 Fact::eq(left.clone(), shape_of(x.clone())),
@@ -1771,7 +1756,7 @@ pub fn carry_rulesets() -> (RulesetSpec, RulesetSpec) {
     (carrying, carried)
 }
 
-/// `summed` exact ruleset (`rules._summed`): narrow-float contraction as float32 sums
+/// A contraction lowered to explicit float32 sums can reorder the reduction
 /// when cuBLAS padding (`cost._cublas`) prices the dot dearer than a fused broadcast+mul+reduce_sum.
 pub fn summed_ruleset() -> RulesetSpec {
     let x = Expr::var("x");
@@ -1887,7 +1872,7 @@ pub fn summed_ruleset() -> RulesetSpec {
     RulesetSpec {
         name: "summed",
         egglog_id: "rs_summed",
-        rounding: RoundingClass::Exact,
+        rounding: RoundingClass::Reorders,
         dev: false,
         aid: false,
         families: vec![RuleFamilySpec {

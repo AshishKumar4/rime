@@ -43,7 +43,7 @@ pub struct DagLiveness {
 pub(crate) struct AnalyzedDag {
     pub(crate) liveness: DagLiveness,
     pub(crate) def_op: Vec<Option<usize>>,
-    pub(crate) last_fwd_use: Vec<Option<usize>>,
+    pub(crate) next_read: Vec<Option<usize>>,
 }
 
 pub(crate) fn analyze_dag(
@@ -128,11 +128,7 @@ pub(crate) fn analyze_dag(
             && !pinned[tid]
             && first_bwd_use[tid].is_some();
         let forward_end = if is_residual {
-            let last_fwd = last_fwd_use[tid].map_or(start as usize, |u| u.max(start as usize));
-            let bwd_start = first_bwd_use[tid].unwrap();
-            ((last_fwd + 1).min(bwd_start) as u32)
-                .max(start + 1)
-                .min(end)
+            (last_fwd_use[tid].unwrap_or(start as usize) + 1) as u32
         } else {
             end
         };
@@ -168,6 +164,17 @@ pub(crate) fn analyze_dag(
         memory_budget_bytes: u64::MAX,
     };
     let eval = evaluate_peak(&profile, &[])?;
+    let mut next_read = vec![None; num_tensors];
+    for (step, op) in ops.iter().enumerate().rev() {
+        if op.is_backward {
+            for &input in &op.inputs {
+                let tid = input as usize;
+                if last_fwd_use[tid].is_none_or(|last| last < step) {
+                    next_read[tid] = Some(step);
+                }
+            }
+        }
+    }
     Ok(AnalyzedDag {
         liveness: DagLiveness {
             lifetimes,
@@ -175,7 +182,7 @@ pub(crate) fn analyze_dag(
             peak_step: eval.peak_time,
         },
         def_op: def_step,
-        last_fwd_use,
+        next_read,
     })
 }
 
@@ -227,6 +234,43 @@ pub(crate) fn collect_canonical_remat_ops(
     Ok(())
 }
 
+#[derive(Default, Clone)]
+struct ReplayStep {
+    producers: Vec<usize>,
+    release: Vec<u32>,
+}
+
+/// Releases happen after the last forward read, including when backward reads
+/// are interleaved. A producer regenerates exactly its currently absent outputs.
+fn replay_steps(
+    analyzed: &AnalyzedDag,
+    ops: &[DagOp],
+    dropped: &BTreeSet<u32>,
+) -> Result<Vec<ReplayStep>, RematError> {
+    let mut events = vec![ReplayStep::default(); ops.len()];
+    for lt in &analyzed.liveness.lifetimes {
+        if dropped.contains(&lt.tensor) {
+            events[lt.forward_end as usize - 1].release.push(lt.tensor);
+        }
+    }
+    let mut missing = BTreeSet::new();
+    for (op, event) in ops.iter().zip(&mut events) {
+        if op.is_backward && !missing.is_empty() {
+            let mut restored = BTreeSet::new();
+            for &inp in &op.inputs {
+                collect_canonical_remat_ops(
+                    inp, ops, &analyzed.def_op, &missing, &mut restored, &mut event.producers,
+                )?;
+            }
+            for out in restored {
+                missing.remove(&out);
+            }
+        }
+        missing.extend(event.release.iter().copied());
+    }
+    Ok(events)
+}
+
 pub(crate) fn build_dag_remat_problem_analyzed(
     analyzed: &AnalyzedDag,
     ops: &[DagOp],
@@ -254,30 +298,16 @@ pub(crate) fn build_dag_remat_problem_analyzed(
 
     // Assign compact dense `u32` event slots in ONE canonical `ops[b].inputs` DFS execution order
     // (total slots <= ops.len() + droppable_producers; zero N^2 overflow past 65,536 ops).
-    let mut materialized_before: BTreeSet<u32> = BTreeSet::new();
     let mut remat_slot_by_prod: BTreeMap<usize, u32> = BTreeMap::new();
     let mut op_slot: Vec<u32> = Vec::with_capacity(ops.len());
     let mut next_slot: u32 = 0;
 
-    for op in ops {
-        if op.is_backward {
-            let mut prods = Vec::new();
-            for &inp in &op.inputs {
-                collect_canonical_remat_ops(
-                    inp,
-                    ops,
-                    &analyzed.def_op,
-                    &droppable_set,
-                    &mut materialized_before,
-                    &mut prods,
-                )?;
-            }
-            for prod_op in prods {
-                remat_slot_by_prod.insert(prod_op, next_slot);
-                next_slot = next_slot.checked_add(1).ok_or_else(|| {
-                    RematError::InvalidInput("dense DAG event timeline exceeds u32::MAX".into())
-                })?;
-            }
+    for event in replay_steps(analyzed, ops, &droppable_set)? {
+        for producer in event.producers {
+            remat_slot_by_prod.insert(producer, next_slot);
+            next_slot = next_slot.checked_add(1).ok_or_else(|| {
+                RematError::InvalidInput("dense DAG event timeline exceeds u32::MAX".into())
+            })?;
         }
         op_slot.push(next_slot);
         next_slot = next_slot.checked_add(1).ok_or_else(|| {
@@ -340,7 +370,7 @@ pub(crate) fn build_dag_remat_problem_analyzed(
         let lt = lifetime_by_tensor[&tid];
         let rec_start = slot_rec_start(tid, lt);
         let s_end = slot_end(lt);
-        let rec_phase_end = (rec_start + 1).min(s_end);
+        let rec_phase_end = rec_start.saturating_add(1).min(s_end);
         let recompute_scratch = scratch_opt
             .filter(|&b| b > 0 && rec_start < rec_phase_end)
             .map(|b| (rec_start, rec_phase_end, b));
@@ -370,7 +400,7 @@ pub(crate) fn build_dag_remat_problem_analyzed(
 
         let mut visited_ancestors: BTreeSet<u32> = BTreeSet::new();
         let mut stack: Vec<u32> = Vec::new();
-        if let Some(op_idx) = analyzed.def_op[tid as usize] {
+        if rec_start < s_end && let Some(op_idx) = analyzed.def_op[tid as usize] {
             for &inp in &ops[op_idx].inputs {
                 stack.push(inp);
             }
@@ -549,68 +579,44 @@ pub(crate) fn replay_dag_remat_peak_analyzed(
         }
     }
 
-    let mut free_after_fwd: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for &dt in dropped_tensors {
-        let last_fwd = analyzed.last_fwd_use[dt as usize]
-            .or(analyzed.def_op[dt as usize])
-            .unwrap_or(0);
-        free_after_fwd.entry(last_fwd).or_default().push(dt);
-    }
-
-    let mut currently_missing: BTreeSet<u32> = BTreeSet::new();
-
-    for (orig_step, op) in ops.iter().enumerate() {
+    let events = replay_steps(analyzed, ops, dropped_tensors)?;
+    for (orig_step, (op, event)) in ops.iter().zip(events).enumerate() {
         let orig_u32 = orig_step as u32;
-        if op.is_backward && !currently_missing.is_empty() {
-            let mut prods = Vec::new();
-            let mut newly_mat: BTreeSet<u32> = BTreeSet::new();
-            for &inp in &op.inputs {
-                collect_canonical_remat_ops(
-                    inp,
-                    ops,
-                    &analyzed.def_op,
-                    &currently_missing,
-                    &mut newly_mat,
-                    &mut prods,
-                )?;
+        for prod_idx in event.producers {
+            let prod = &ops[prod_idx];
+            let step_idx = expanded.len();
+            let mut inp_vids = Vec::with_capacity(prod.inputs.len());
+            for &inp in &prod.inputs {
+                let vid = cur_val[inp as usize].ok_or_else(|| {
+                    RematError::InvalidInput(format!(
+                        "tensor {inp} unavailable during rematerialization of op {prod_idx}"
+                    ))
+                })?;
+                inp_vids.push(vid);
             }
-            for prod_idx in prods {
-                let prod = &ops[prod_idx];
-                let step_idx = expanded.len();
-                let mut inp_vids = Vec::with_capacity(prod.inputs.len());
-                for &inp in &prod.inputs {
-                    let vid = cur_val[inp as usize].ok_or_else(|| {
-                        RematError::InvalidInput(format!(
-                            "tensor {inp} unavailable during rematerialization of op {prod_idx}"
-                        ))
-                    })?;
-                    inp_vids.push(vid);
+            let mut out_vids = Vec::with_capacity(prod.outputs.len());
+            let mut op_scratch: u64 = 0;
+            for &out in &prod.outputs {
+                let vid = val_bytes.len();
+                val_bytes.push(tensor_bytes[out as usize]);
+                val_pinned.push(false);
+                val_def_step.push(step_idx);
+                // Only bind recomputed outputs for tensors that were actually dropped/freed;
+                // kept siblings retain their original forward storage intact.
+                if cur_val[out as usize].is_none() {
+                    cur_val[out as usize] = Some(vid);
                 }
-                let mut out_vids = Vec::with_capacity(prod.outputs.len());
-                let mut op_scratch: u64 = 0;
-                for &out in &prod.outputs {
-                    let vid = val_bytes.len();
-                    val_bytes.push(tensor_bytes[out as usize]);
-                    val_pinned.push(false);
-                    val_def_step.push(step_idx);
-                    // Only bind recomputed outputs for tensors that were actually dropped/freed;
-                    // kept siblings retain their original forward storage intact.
-                    if cur_val[out as usize].is_none() {
-                        cur_val[out as usize] = Some(vid);
-                        currently_missing.remove(&out);
-                    }
-                    out_vids.push(vid);
-                    if let Some(&sb) = scratch_bytes.get(&out) {
-                        op_scratch = op_scratch.saturating_add(sb);
-                    }
+                out_vids.push(vid);
+                if let Some(&sb) = scratch_bytes.get(&out) {
+                    op_scratch = op_scratch.saturating_add(sb);
                 }
-                expanded.push(ExpandedOp {
-                    orig_step: orig_u32,
-                    inputs: inp_vids,
-                    outputs: out_vids,
-                    scratch: op_scratch,
-                });
             }
+            expanded.push(ExpandedOp {
+                orig_step: orig_u32,
+                inputs: inp_vids,
+                outputs: out_vids,
+                scratch: op_scratch,
+            });
         }
 
         let step_idx = expanded.len();
@@ -630,7 +636,6 @@ pub(crate) fn replay_dag_remat_peak_analyzed(
             val_pinned.push(pinned_set.contains(&out));
             val_def_step.push(step_idx);
             cur_val[out as usize] = Some(vid);
-            currently_missing.remove(&out);
             out_vids.push(vid);
         }
         expanded.push(ExpandedOp {
@@ -640,13 +645,8 @@ pub(crate) fn replay_dag_remat_peak_analyzed(
             scratch: 0,
         });
 
-        if !op.is_backward
-            && let Some(to_free) = free_after_fwd.get(&orig_step)
-        {
-            for &dt in to_free {
-                cur_val[dt as usize] = None;
-                currently_missing.insert(dt);
-            }
+        for dt in event.release {
+            cur_val[dt as usize] = None;
         }
     }
 
