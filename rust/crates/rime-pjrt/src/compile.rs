@@ -278,7 +278,7 @@ impl Target {
             reconciled = Some(explicit);
         }
         let count = reconciled.unwrap_or(1);
-        let arch_suffix = if sm.is_arch_accelerated() || major >= 9 {
+        let arch_suffix = if sm.is_arch_accelerated() {
             ArchSuffix::Accelerated
         } else {
             ArchSuffix::Base

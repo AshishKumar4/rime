@@ -1627,8 +1627,20 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
         assert!(a.get("memory_bytes").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0), "{spec}");
         destroy_topo(t);
     }
-    let err = Target::cuda_offline("sm_90", &[]).expect_err("explicit sm_90 must not silently promote to sm_90a");
-    assert_eq!(err.code, crate::Code::InvalidArgument);
+    use rime_facts::TargetSm;
+    use rime_xla::wire::ArchSuffix;
+    for (spec, suffix, sm) in [
+        ("sm_90", ArchSuffix::Base, TargetSm::Sm90),
+        ("sm_90a", ArchSuffix::Accelerated, TargetSm::Sm90a),
+        ("sm90", ArchSuffix::Accelerated, TargetSm::Sm90a),
+        ("h100:1", ArchSuffix::Accelerated, TargetSm::Sm90a),
+        ("sm_100", ArchSuffix::Base, TargetSm::Sm100),
+        ("sm_100a", ArchSuffix::Accelerated, TargetSm::Sm100a),
+    ] {
+        let device = Target::cuda_offline(spec, &[]).unwrap().device.unwrap();
+        assert_eq!(device.arch_suffix, suffix, "{spec}");
+        assert_eq!(device.to_target_sm(), Some(sm), "{spec}");
+    }
 
     // 5. `num_slices` + `devices_per_slice` derives total device count, rejects conflicting counts,
     //    and `PJRT_TopologyDescription_Attributes` exposes `device_count`, `device_kind`,
