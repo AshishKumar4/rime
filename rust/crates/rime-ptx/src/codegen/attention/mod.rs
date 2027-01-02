@@ -5576,6 +5576,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         q_landed_off, o_empty_off, tmem_slot_off, slots_off, stage_kv_off, s_kv_off, q_off, kv_base, v_base, ..
     } = smem_cfg;
     let kv_tx_bytes = k_tile_bytes + v_tile_bytes;
+    let prologue = spec.surface.query_prologue.is_some();
     let two_cta_resident = blackwell_fwd_two_cta_resident(
         facts,
         cta_group,
