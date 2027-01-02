@@ -1457,7 +1457,7 @@ pub(super) fn emit_stage_tile(
     staged: Staged,
     gmem_base_reg: &str,
     smem_dst_reg: &str,
-    (rows, valid): (u32, &str),
+    (rows, valid): (u32, ins::Operand),
     (cols, smem_cols): (u32, u32),
     g_stride_elems: u64,
     core_matrix: bool,
@@ -1465,11 +1465,11 @@ pub(super) fn emit_stage_tile(
     tag: &str,
 ) {
     let (per, elem_bytes, smem_eb, words, ty) = match staged {
-        Staged::Narrow => (8, 2, 2u32, &STAGE_B32, "b32"),
-        Staged::F32 => (4, 4, 4u32, &STAGE_F32, "f32"),
-        Staged::Wide(_) => (4, 4, 2u32, &STAGE_F32, "f32"),
-        Staged::Widened(_) => (8, 2, 4u32, &STAGE_B32, "b32"),
-        Staged::Exponents => (4, 4, 4u32, &STAGE_F32, "f32"),
+        Staged::Narrow => (8, 2, 2u32, &STAGE_B32, PtxTy::B32),
+        Staged::F32 => (4, 4, 4u32, &STAGE_F32, PtxTy::F32),
+        Staged::Wide(_) => (4, 4, 2u32, &STAGE_F32, PtxTy::F32),
+        Staged::Widened(_) => (8, 2, 4u32, &STAGE_B32, PtxTy::B32),
+        Staged::Exponents => (4, 4, 4u32, &STAGE_F32, PtxTy::F32),
     };
     let (loads, smem_row_bytes) = (smem_cols / per, smem_cols * smem_eb);
     let total = rows * loads;
@@ -1490,13 +1490,17 @@ pub(super) fn emit_stage_tile(
     for u in 0..batch {
         place(body, u);
         for word in held(u) {
-            body.push(if ty == "f32" { format!("mov.f32 {word}, 0f00000000;") } else { format!("mov.b32 {word}, 0;") });
+            body.emit(if ty == PtxTy::F32 {
+                Line::scalar(Alu::MovF32, word, [ins::Operand::Imm(ins::Imm::F32(0))])
+            } else {
+                Line::scalar(Alu::MovB32, word, [imm(0)])
+            });
         }
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg", [vreg_op("%r_sgv"), imm(total as u64)]));
         if matches!(staged, Staged::Exponents) {
-            body.push(format!("min.u32 %r_lr, %r_lr, {valid};"));
+            body.emit(Line::scalar(Alu::MinU32, "%r_lr", [vreg_op("%r_lr"), valid.clone()]));
         } else {
-            body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_lr"), valid.clone()]));
             body.emit(Line::scalar(Alu::AndPred, "%p_sg", [vreg_op("%p_sg"), vreg_op("%p_in")]));
         }
         if cols < smem_cols {
@@ -1508,8 +1512,7 @@ pub(super) fn emit_stage_tile(
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(gmem_base_reg), vreg_op("%rd_off")]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_lc"), imm(elem_bytes)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_off")]));
-        let [w0, w1, w2, w3] = held(u);
-        body.push(format!("@%p_sg ld.global.v4.{ty} {{{w0}, {w1}, {w2}, {w3}}}, [%rd_ptr];"));
+        body.emit(Line::guarded("%p_sg", false, Typed::read(ins::Space::Global, ty, "%rd_ptr", &held(u))));
     }
     // Then their stores: a narrow load's 16 bytes as they are, a wide one's four floats as four 16-bit elements.
     for u in 0..batch {
@@ -1525,7 +1528,7 @@ pub(super) fn emit_stage_tile(
         let [w0, w1, w2, w3] = held(u);
         match staged {
             Staged::Narrow | Staged::Exponents | Staged::F32 => {
-                body.push(format!("@%p_sg st.shared.v4.{ty} [%r_saddr], {{{w0}, {w1}, {w2}, {w3}}};"));
+                body.emit(Line::guarded("%p_sg", false, Typed::write(ins::Space::Shared, ty, "%r_saddr", &[w0, w1, w2, w3])));
             }
             Staged::Wide(dtype) => {
                 emit_pack_quad(body, [w0, w1, w2, w3], dtype);
@@ -1576,7 +1579,7 @@ pub(super) fn emit_ring_load_tokens(
     if spec.mixed_whole() {
         emit_stage_tile(
             body, Staged::Widened(spec.io_dtype), "%rd_load_src", "%r_load_dst",
-            (CHUNK, "%r_valid_ld"), (cols, smem_cols), stride_elems, false, threads, tag,
+            (CHUNK, vreg_op("%r_valid_ld")), (cols, smem_cols), stride_elems, false, threads, tag,
         );
     } else {
         emit_copy_rows(
@@ -2659,18 +2662,17 @@ pub(super) fn emit_drain_tc_to_smem_f32(
 ) {
     let acc = slice_acc_prefix(family, dtype, n);
     let write = |body: &mut Vec<String>, start: u32, count: u32, offset: u32| {
-        let regs = (start..start + count).map(|i| format!("{acc}{i}")).collect::<Vec<_>>().join(", ");
-        let address = format!("[%r_saddr + {offset}]");
+        let regs = (start..start + count).map(|i| format!("{acc}{i}")).collect::<Vec<_>>();
+        let addr = ("%r_saddr", offset);
         if let Some(sign) = mode {
-            let op = match sign { SmemAccumMode::Add => "add", SmemAccumMode::Sub => "sub" };
-            let old = STAGE_F32[..count as usize].join(", ");
-            body.push(format!("ld.shared.v{count}.f32 {{{old}}}, {address};"));
-            for i in 0..count {
-                let reg = start + i;
-                body.push(format!("{op}.f32 {acc}{reg}, %f_sg{i}, {acc}{reg};"));
+            let op = match sign { SmemAccumMode::Add => Alu::AddF32, SmemAccumMode::Sub => Alu::SubF32 };
+            let old = &STAGE_F32[..regs.len()];
+            body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, addr, old)));
+            for (reg, prior) in regs.iter().zip(old) {
+                body.emit(Line::scalar(op, reg, [vreg_op(prior), vreg_op(reg)]));
             }
         }
-        body.push(format!("st.shared.v{count}.f32 {address}, {{{regs}}};"));
+        body.emit(Line::instruction(Typed::write(ins::Space::Shared, PtxTy::F32, addr, &regs)));
     };
     for g in 0..(n / 8) {
         for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
@@ -3563,7 +3565,7 @@ pub fn emit_scaled_query_adjoint(
                 body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {};", token_stride(hv, c) * 4));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_load_src", [vreg_op("%rd_load_src"), vreg_op("%rd_scores")]));
                 emit_stage_tile(
-                    body, Staged::F32, "%rd_load_src", "%r_load_dst", (c, "%r_valid_ld"), (c, c),
+                    body, Staged::F32, "%rd_load_src", "%r_load_dst", (c, vreg_op("%r_valid_ld")), (c, c),
                     token_stride(hv, c), false, plan.threads_per_block, &format!("SC_{suffix}"),
                 );
             } else {
@@ -3704,7 +3706,7 @@ pub fn emit_scaled_query_adjoint(
                 body.emit(Line::scalar(Alu::AddU64, "%rd_load_src", [vreg_op("%rd_load_src"), imm((start * src_eb) as u64)]));
             }
             emit_stage_tile(
-                body, staged, "%rd_load_src", dest, (c, "%r_valid"), columns,
+                body, staged, "%rd_load_src", dest, (c, vreg_op("%r_valid")), columns,
                 token_stride(heads_cnt, width), core_matrix, threads, tag,
             );
             if async_mma {
@@ -3775,7 +3777,8 @@ pub fn emit_scaled_query_adjoint(
                     emit_tile_addr(body, core_matrix, "%r_q_addr", row, "%r_lcb", c, c * eb);
                     if eb == 4 {
                         let lo = 2 * pair;
-                        body.push(format!("st.shared.v2.f32 [%r_saddr], {{{}{lo}, {}{}}};", GRAM.registers(), GRAM.registers(), lo + 1));
+                        let pair = [lo, lo + 1].map(|i| format!("{}{i}", GRAM.registers()));
+                        body.emit(Line::instruction(Typed::write(ins::Space::Shared, PtxTy::F32, "%r_saddr", &pair)));
                     } else {
                         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op(&format!("%b_gram{pair}"))], addr: ins::Addr::from("%r_saddr") }));
                     }
@@ -4945,8 +4948,8 @@ fn emit_step_decay_intra_reduce(body: &mut Vec<String>, scratch: &str, reg_off: 
     for g in 0..8u32 {
         let r0 = reg_off + g * 2;
         let off = g * 32;
-        let dst = if off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {off}]") };
-        body.push(format!("@%p_in st.shared.v2.f32 {dst}, {{%f_c{r0}, %f_c{}}};", r0 + 1));
+        let regs = [format!("%f_c{r0}"), format!("%f_c{}", r0 + 1)];
+        body.emit(Line::guarded("%p_in", false, Typed::write(ins::Space::Shared, PtxTy::F32, ("%r_saddr", off), &regs)));
     }
     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
     super::lanes::emit_sum_4warps_shifted_64(body, scratch, "%f_dintra");
@@ -5004,12 +5007,12 @@ fn emit_step_decay_intra(
             body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
             body.emit(Line::scalar(Alu::AddU64, "%rd_off4", [vreg_op("%rd_q_c"), imm((s * eb) as u64)]));
             emit_stage_tile(
-                body, Staged::tokens(req.dtype), "%rd_off4", "%r_sa_addr", (CHUNK, "%r_valid"), (dk, dk),
+                body, Staged::tokens(req.dtype), "%rd_off4", "%r_sa_addr", (CHUNK, vreg_op("%r_valid")), (dk, dk),
                 token_stride(hk, width), core_matrix, threads, &format!("SDQ_{s}"),
             );
             body.emit(Line::scalar(Alu::AddU64, "%rd_off4", [vreg_op("%rd_k_c"), imm((s * eb) as u64)]));
             emit_stage_tile(
-                body, Staged::tokens(req.dtype), "%rd_off4", "%r_sb_addr", (CHUNK, "%r_valid"), (dk, dk),
+                body, Staged::tokens(req.dtype), "%rd_off4", "%r_sb_addr", (CHUNK, vreg_op("%r_valid")), (dk, dk),
                 token_stride(hk, width), core_matrix, threads, &format!("SDK_{s}"),
             );
             publish(body);
@@ -5025,11 +5028,11 @@ fn emit_step_decay_intra(
         }
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
         emit_stage_tile(
-            body, Staged::tokens(req.dtype), "%rd_q_c", "%r_sa_addr", (CHUNK, "%r_valid"), (dk, dk),
+            body, Staged::tokens(req.dtype), "%rd_q_c", "%r_sa_addr", (CHUNK, vreg_op("%r_valid")), (dk, dk),
             token_stride(hk, width), core_matrix, threads, "SDQ_0",
         );
         emit_stage_tile(
-            body, Staged::tokens(req.dtype), "%rd_k_c", "%r_sb_addr", (CHUNK, "%r_valid"), (dk, dk),
+            body, Staged::tokens(req.dtype), "%rd_k_c", "%r_sb_addr", (CHUNK, vreg_op("%r_valid")), (dk, dk),
             token_stride(hk, width), core_matrix, threads, "SDK_0",
         );
         publish(body);
@@ -5573,7 +5576,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
     };
     let tokens = |body: &mut Vec<String>, src, dst, label| {
-        emit_stage_tile(body, Staged::spec_tokens(spec), src, dst, (c, "%r_valid"), (vq, vq), token_stride(hv, dv),
+        emit_stage_tile(body, Staged::spec_tokens(spec), src, dst, (c, vreg_op("%r_valid")), (vq, vq), token_stride(hv, dv),
                         core_matrix, threads, label);
         publish(body);
     };
@@ -5781,7 +5784,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
                 super::heads::emit_zero_mid_chunk_resets(&mut body, "%r_g_addr");
             }
         } else {
-            emit_stage_tile(&mut body, Staged::Exponents, "%rd_g_c", "%r_g_addr", (c, "%r_last"), (dk, dk),
+            emit_stage_tile(&mut body, Staged::Exponents, "%rd_g_c", "%r_g_addr", (c, vreg_op("%r_last")), (dk, dk),
                             token_stride(hv, width), false, threads, "GPKD");
         }
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -5817,11 +5820,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         body.emit(Line::scalar(Alu::AddU32, "%r_sb_addr", [vreg_op("%r_smem_base"), imm(layout.k_off as u64)]));
     } else {
         emit_stage_tile(
-            &mut body, Staged::spec_tokens(spec), "%rd_q_c", "%r_sa_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width),
+            &mut body, Staged::spec_tokens(spec), "%rd_q_c", "%r_sa_addr", (c, vreg_op("%r_valid")), (dk, dk), token_stride(hk, width),
             core_matrix, plan.threads_per_block, "QC",
         );
         emit_stage_tile(
-            &mut body, Staged::spec_tokens(spec), "%rd_k_c", "%r_sb_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width),
+            &mut body, Staged::spec_tokens(spec), "%rd_k_c", "%r_sb_addr", (c, vreg_op("%r_valid")), (dk, dk), token_stride(hk, width),
             core_matrix, plan.threads_per_block, "KC",
         );
         publish(&mut body);

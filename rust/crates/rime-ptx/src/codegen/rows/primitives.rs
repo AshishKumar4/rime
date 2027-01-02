@@ -39,18 +39,28 @@ pub fn emit_scalar_load_to_f32(
     ptr_u64: &str,
     io_dtype: ReductionIoDType,
 ) {
+    emit_load_f32_at(body, dst_f32, ins::Space::Global, ptr_u64, io_dtype);
+}
+
+pub(crate) fn emit_load_f32_at(
+    body: &mut impl ins::EmitPtx,
+    dst_f32: &str,
+    space: ins::Space,
+    addr: impl Into<ins::Addr>,
+    io_dtype: ReductionIoDType,
+) {
     match io_dtype {
         ReductionIoDType::F32 => {
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![dst_f32.into()], addr: ins::Addr { base: vreg_op(ptr_u64), offset: 0 } }));
+            body.emit(Line::instruction(Typed::Load { space, ty: PtxTy::F32, dst: vec![dst_f32.into()], addr: addr.into() }));
         }
         ReductionIoDType::Bf16 => {
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U16, dst: vec!["%uh0".into()], addr: ins::Addr { base: vreg_op(ptr_u64), offset: 0 } }));
+            body.emit(Line::instruction(Typed::Load { space, ty: PtxTy::U16, dst: vec!["%uh0".into()], addr: addr.into() }));
             body.emit(Line::scalar(Alu::CvtU32U16, "%r_cvt", [vreg_op("%uh0")]));
             body.emit(Line::scalar(Alu::ShlB32, "%r_cvt", [vreg_op("%r_cvt"), imm(16)]));
             body.emit(Line::scalar(Alu::MovB32, dst_f32, [vreg_op("%r_cvt")]));
         }
         ReductionIoDType::F16 => {
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr { base: vreg_op(ptr_u64), offset: 0 } }));
+            body.emit(Line::instruction(Typed::Load { space, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: addr.into() }));
             body.emit(Line::scalar(Alu::CvtF32F16, dst_f32, [vreg_op("%h0")]));
         }
     }
@@ -63,19 +73,25 @@ pub fn emit_scalar_store_from_f32(
     src_f32: &str,
     io_dtype: ReductionIoDType,
 ) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(src_f32)], addr: ins::Addr { base: vreg_op(ptr_u64), offset: 0 } }));
+    emit_store_f32_at(body, ins::Space::Global, ptr_u64, src_f32, io_dtype);
+}
+
+pub(crate) fn emit_store_f32_at(
+    body: &mut impl ins::EmitPtx,
+    space: ins::Space,
+    addr: impl Into<ins::Addr>,
+    src_f32: &str,
+    io_dtype: ReductionIoDType,
+) {
+    let store = match io_dtype {
+        ReductionIoDType::F32 => Typed::write(space, PtxTy::F32, addr, &[src_f32]),
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            let narrow = if io_dtype == ReductionIoDType::Bf16 { Alu::CvtBf16F32 } else { Alu::CvtF16F32 };
+            body.emit(Line::scalar(narrow, "%h0", [vreg_op(src_f32)]));
+            Typed::write(space, PtxTy::B16, addr, &["%h0"])
         }
-        ReductionIoDType::Bf16 => {
-            body.emit(Line::scalar(Alu::CvtBf16F32, "%h0", [vreg_op(src_f32)]));
-            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::B16, src: vec![vreg_op("%h0")], addr: ins::Addr { base: vreg_op(ptr_u64), offset: 0 } }));
-        }
-        ReductionIoDType::F16 => {
-            body.emit(Line::scalar(Alu::CvtF16F32, "%h0", [vreg_op(src_f32)]));
-            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::B16, src: vec![vreg_op("%h0")], addr: ins::Addr { base: vreg_op(ptr_u64), offset: 0 } }));
-        }
-    }
+    };
+    body.emit(Line::instruction(store));
 }
 
 /// Jumps to `unaligned` unless the address `ptr_u64` is a multiple of 16. Overwrites `%r_low` and `%p_low`.

@@ -698,7 +698,7 @@ fn stage_tokens(
     chunk_start(body, src, stride * u64::from(io_eb));
     if spec.mixed_whole() {
         emit_stage_tile(
-            body, Staged::Widened(spec.io_dtype), "%rd_src", dst, (CHUNK, "%r_valid"), (cols, pitch), stride, false,
+            body, Staged::Widened(spec.io_dtype), "%rd_src", dst, (CHUNK, vreg_op("%r_valid")), (cols, pitch), stride, false,
             THREADS, tag,
         );
     } else {
@@ -713,7 +713,7 @@ fn replace_tokens(
 ) {
     let io_eb = spec.io_dtype.element_bytes();
     chunk_start(body, src, stride * u64::from(io_eb));
-    emit_stage_tile(body, Staged::spec_tokens(spec), "%rd_src", dst, (CHUNK, "%r_valid"), (cols, cols), stride, core, THREADS, tag);
+    emit_stage_tile(body, Staged::spec_tokens(spec), "%rd_src", dst, (CHUNK, vreg_op("%r_valid")), (cols, cols), stride, core, THREADS, tag);
 }
 
 fn chunk_start(body: &mut Vec<String>, src: &str, stride_bytes: u64) {
@@ -3083,7 +3083,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             body.emit(Line::scalar(Alu::AddU64, "%rd_src", [vreg_op("%rd_src"), imm((d0 * io_eb) as u64)]));
         }
         emit_stage_tile(
-            body, Staged::spec_tokens(spec), "%rd_src", dst, (c, "%r_valid"), (cols, dk_tile),
+            body, Staged::spec_tokens(spec), "%rd_src", dst, (c, vreg_op("%r_valid")), (cols, dk_tile),
             token_stride(hk, dk), core_matrix, THREADS, tag,
         );
     };
@@ -3211,7 +3211,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 body.push(format!("add.u64 %rd_src, %rd_hc, {};", u64::from(d0) * u64::from(dv) * u64::from(bytes)));
                 emit_stage_tile(
                     &mut body, Staged::state(dtype, spec.token_tape),
-                    "%rd_src", "%r_h16_addr", (dk_tile, &cols.to_string()), (bv, bv),
+                    "%rd_src", "%r_h16_addr", (dk_tile, imm(cols.into())), (bv, bv),
                     u64::from(dv), core_matrix, THREADS, &format!("H_{off}_{d0}"),
                 );
                 body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -3349,7 +3349,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 state_origin(&mut body, bytes);
                 emit_stage_tile(
                     &mut body, Staged::state(dtype, spec.token_tape),
-                    "%rd_src", "%r_h16_addr", (dk_pad, &dk.to_string()), (bv, bv),
+                    "%rd_src", "%r_h16_addr", (dk_pad, imm(dk.into())), (bv, bv),
                     u64::from(dv), core_matrix, THREADS, "H",
                 );
             }
@@ -3756,7 +3756,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         let stride = token_stride(hv, dk);
         chunk_start(body, "%rd_g", stride * 4);
         emit_stage_tile(
-            body, Staged::Exponents, "%rd_src", "%r_g_addr", (c, "%r_last"), (dk, dk),
+            body, Staged::Exponents, "%rd_src", "%r_g_addr", (c, vreg_op("%r_last")), (dk, dk),
             stride, false, THREADS, tag,
         );
     };
