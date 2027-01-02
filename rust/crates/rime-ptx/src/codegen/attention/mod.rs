@@ -270,7 +270,7 @@ use rime_schedule::tile_graph::ProductTile;
 /// - `%f_scale_inv_cap = (scale_log2e * ln(2)) / cap` (fast `rcp.approx.ftz.f32` in default mode,
 ///   IEEE `div.rn.f32` when `accurate = true`), eliminating per-logit division by `cap`.
 pub(super) fn emit_softcap_prologue_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     scale_log2e_reg: &str,
     cap_reg: &str,
     accurate: bool,
@@ -307,7 +307,7 @@ pub(crate) use crate::codegen::cute::schedule::rows::{emit_softcap_from_z_f32, e
 /// Applies hoisted softcap (`%f_scale_inv_cap`, `%f_cap_log2e` prepared by `emit_softcap_prologue_f32`)
 /// to raw dot-product `score_reg`, optionally writing cancellation-free `sech^2(z)` to `dcap_reg`.
 pub(super) fn emit_softcap_tanh_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     score_reg: &str,
     dcap_reg: Option<&str>,
     accurate: bool,

@@ -371,7 +371,7 @@ fn emit_store(body: &mut Vec<Line>, (nth, value): (u32, &str), (queries, words):
     body.emit(Line::scalar(Alu::AddU64, "%rd_t", [vreg_op("%rd_t"), vreg_op("%rd_ptr")]));
     body.emit(Line::scalar(Alu::ShlB64, "%rd_t", [vreg_op("%rd_t"), imm(2)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_out"), vreg_op("%rd_t")]));
-    body.emit(Line::guarded("%p_st", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::U32, src: vec![vreg_op(&value)], addr: ins::Addr::from("%rd_ptr") }));
+    body.emit(Line::guarded("%p_st", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::U32, src: vec![vreg_op(value)], addr: ins::Addr::from("%rd_ptr") }));
 }
 
 /// Reduces one or more `(lo, hi)` signed-integer bound pairs across the 128-thread CTA via warp butterfly
@@ -382,9 +382,9 @@ fn emit_cta_minmax_bounds(body: &mut Vec<Line>, pairs: &[(&str, &str)], off: u32
     for delta in [16u32, 8, 4, 2, 1] {
         for &(lo, hi) in pairs {
             body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_t".into(), src: lo.to_string().into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-            body.emit(Line::scalar(Alu::MinS32, &lo, [vreg_op(&lo), vreg_op("%r_t")]));
+            body.emit(Line::scalar(Alu::MinS32, lo, [vreg_op(lo), vreg_op("%r_t")]));
             body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_t".into(), src: hi.to_string().into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-            body.emit(Line::scalar(Alu::MaxS32, &hi, [vreg_op(&hi), vreg_op("%r_t")]));
+            body.emit(Line::scalar(Alu::MaxS32, hi, [vreg_op(hi), vreg_op("%r_t")]));
         }
     }
     body.emit(Line::scalar(Alu::AndB32, "%r_t", [vreg_op("%r_tid"), imm(31)]));
@@ -423,10 +423,10 @@ fn emit_cta_minmax_bounds(body: &mut Vec<Line>, pairs: &[(&str, &str)], off: u32
                     body.emit(Line::scalar(Alu::MovU32, lo1, [vreg_op("%r_b2")]));
                     body.emit(Line::scalar(Alu::MovU32, hi1, [vreg_op("%r_b3")]));
                 } else {
-                    body.emit(Line::scalar(Alu::MinS32, &lo0, [vreg_op(&lo0), vreg_op("%r_b0")]));
-                    body.emit(Line::scalar(Alu::MaxS32, &hi0, [vreg_op(&hi0), vreg_op("%r_b1")]));
-                    body.emit(Line::scalar(Alu::MinS32, &lo1, [vreg_op(&lo1), vreg_op("%r_b2")]));
-                    body.emit(Line::scalar(Alu::MaxS32, &hi1, [vreg_op(&hi1), vreg_op("%r_b3")]));
+                    body.emit(Line::scalar(Alu::MinS32, lo0, [vreg_op(lo0), vreg_op("%r_b0")]));
+                    body.emit(Line::scalar(Alu::MaxS32, hi0, [vreg_op(hi0), vreg_op("%r_b1")]));
+                    body.emit(Line::scalar(Alu::MinS32, lo1, [vreg_op(lo1), vreg_op("%r_b2")]));
+                    body.emit(Line::scalar(Alu::MaxS32, hi1, [vreg_op(hi1), vreg_op("%r_b3")]));
                 }
             }
             chunk_off += (THREADS / 32) * 16;
@@ -439,8 +439,8 @@ fn emit_cta_minmax_bounds(body: &mut Vec<Line>, pairs: &[(&str, &str)], off: u32
                     body.emit(Line::scalar(Alu::MovU32, lo0, [vreg_op("%r_b0")]));
                     body.emit(Line::scalar(Alu::MovU32, hi0, [vreg_op("%r_b1")]));
                 } else {
-                    body.emit(Line::scalar(Alu::MinS32, &lo0, [vreg_op(&lo0), vreg_op("%r_b0")]));
-                    body.emit(Line::scalar(Alu::MaxS32, &hi0, [vreg_op(&hi0), vreg_op("%r_b1")]));
+                    body.emit(Line::scalar(Alu::MinS32, lo0, [vreg_op(lo0), vreg_op("%r_b0")]));
+                    body.emit(Line::scalar(Alu::MaxS32, hi0, [vreg_op(hi0), vreg_op("%r_b1")]));
                 }
             }
             chunk_off += (THREADS / 32) * 8;
@@ -452,12 +452,12 @@ fn emit_cta_minmax_bounds(body: &mut Vec<Line>, pairs: &[(&str, &str)], off: u32
 /// Branches CTA-uniformly to `zero_lbl` when live query doc bounds `[qlo, qhi]` and key doc bounds
 /// `[dlo, dhi]` are empty or disjoint.
 fn emit_doc_bounds_meet(body: &mut Vec<Line>, (qlo, qhi): (&str, &str), (dlo, dhi): (&str, &str), zero_lbl: &str) {
-    body.emit(Line::scalar(Alu::SetpLeS32, "%p_meet", [vreg_op(&qlo), vreg_op(&qhi)]));
-    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op(&dlo), vreg_op(&dhi)]));
+    body.emit(Line::scalar(Alu::SetpLeS32, "%p_meet", [vreg_op(qlo), vreg_op(qhi)]));
+    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op(dlo), vreg_op(dhi)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_meet", [vreg_op("%p_meet"), vreg_op("%p_t")]));
-    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op(&qlo), vreg_op(&dhi)]));
+    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op(qlo), vreg_op(dhi)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_meet", [vreg_op("%p_meet"), vreg_op("%p_t")]));
-    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op(&dlo), vreg_op(&qhi)]));
+    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op(dlo), vreg_op(qhi)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_meet", [vreg_op("%p_meet"), vreg_op("%p_t")]));
     body.emit(Line::guarded("%p_meet", true, Typed::Bra { target: zero_lbl.to_string() }));
 }
@@ -467,9 +467,9 @@ fn emit_doc_bounds_meet(body: &mut Vec<Line>, (qlo, qhi): (&str, &str), (dlo, dh
 fn emit_query_doc_in_key_bounds(body: &mut Vec<Line>, (dlo, dhi): (&str, &str), zero_lbl: &str) {
     body.emit(Line::scalar(Alu::SetpNeU32, "%p_live", [vreg_op("%r_qid"), imm(0)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_held")]));
-    body.emit(Line::scalar(Alu::SetpGeS32, "%p_t", [vreg_op("%r_qid"), vreg_op(&dlo)]));
+    body.emit(Line::scalar(Alu::SetpGeS32, "%p_t", [vreg_op("%r_qid"), vreg_op(dlo)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_t")]));
-    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op("%r_qid"), vreg_op(&dhi)]));
+    body.emit(Line::scalar(Alu::SetpLeS32, "%p_t", [vreg_op("%r_qid"), vreg_op(dhi)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_live", [vreg_op("%p_live"), vreg_op("%p_t")]));
     body.emit(Line::guarded("%p_live", true, Typed::Bra { target: zero_lbl.to_string() }));
 }

@@ -3343,15 +3343,14 @@ pub(crate) const GATE_ACT_PREDS: [&str; 1] = ["%p_gneg"];
 /// so a sigmoid's slope `σ(x) σ(-x)` and a SiLU's `σ(x) (1 + x σ(-x))` keep their tails (at `x = 17`, `4.1e-8`, not 0). A
 /// softplus adds to `max(x, 0)` the log of `1 + u` to its own size (`emit_log1p_unit_f32`), however small `u`; its slope is
 /// `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
-pub(crate) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
+pub(crate) fn emit_gate_act<B: ins::EmitPtx>(body: &mut B, act: GateAct, slope: bool) {
     let base2 = act == GateAct::Softplus2;
-    body.extend([
-        "abs.f32 %f_gt0, %f_gx;".into(),
-        format!("mul.f32 %f_gt0, %f_gt0, {};", if base2 { "0fBF800000" } else { "0fBFB8AA3B" }),
-        "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
-    ]);
+    let scale = if base2 { -1.0 } else { -std::f32::consts::LOG2_E };
+    body.emit(Line::scalar(Alu::AbsF32, "%f_gt0", [vreg_op("%f_gx")]));
+    body.emit(Line::scalar(Alu::MulF32, "%f_gt0", [vreg_op("%f_gt0"), ins::Operand::Imm(ins::Imm::F32(scale.to_bits()))]));
+    body.emit(Line::scalar(Alu::Ex2FtzF32, "%f_gt0", [vreg_op("%f_gt0")]));
     // `%f_gs = σ(x)` and `%f_gn = σ(-x)`.
-    let sigmoids = |body: &mut Vec<String>| {
+    let sigmoids = |body: &mut B| {
         body.emit(Line::scalar(Alu::AddF32, "%f_gt1", [vreg_op("%f_gt0"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
         body.emit(Line::scalar(Alu::RcpFtzF32, "%f_gs", [vreg_op("%f_gt1")]));
         body.emit(Line::scalar(Alu::MulF32, "%f_gn", [vreg_op("%f_gt0"), vreg_op("%f_gs")]));

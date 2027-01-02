@@ -103,10 +103,10 @@ pub(super) fn emit_code_gather(
     tag: &str,
 ) {
     let (hd, dv) = (spec.head_dim, spec.value_dim);
-    body.push(format!("add.u32 %r_cc_stage, {base}, {};", stage.keys));
+    body.emit(Line::scalar(Alu::AddU32, "%r_cc_stage", [vreg_op(&base), imm(stage.keys.into())]));
     super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k".into(), hd), &cute_row_layout(hd, rows), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
     if let Some(values) = stage.values {
-        body.push(format!("add.u32 %r_cc_stage, {base}, {values};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_cc_stage", [vreg_op(&base), imm(values.into())]));
         super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v".into(), dv), &cute_row_layout(dv, rows), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
     }
     // Fused K+V scale gather: shares `emit_key_place` (halving paged table loads) and the 64-bit token index
@@ -150,15 +150,13 @@ pub(super) fn emit_code_gather(
             }
         }
     }
-    body.extend([
-        format!("mov.u32 %r_cc, {lane};"),
-        format!("L_CS_{tag}:"),
-        format!("setp.ge.u32 %p_cc, %r_cc, {rows};"),
-        format!("@%p_cc bra L_CS_DONE_{tag};"),
-        format!("add.u32 %r_cc_row, {kv}, %r_cc;"),
-        "setp.lt.u32 %p_cc_in, %r_cc_row, %r_seq_kv;".into(),
-        "selp.u32 %r_cc_row, %r_cc_row, 0, %p_cc_in;".into(),
-    ]);
+    body.emit(Line::scalar(Alu::MovU32, "%r_cc", [vreg_op(&lane)]));
+    body.emit(Line::Label(format!("L_CS_{tag}")));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_cc", [vreg_op("%r_cc"), imm(rows as u64)]));
+    body.emit(Line::guarded("%p_cc", false, Typed::Bra { target: format!("L_CS_DONE_{tag}") }));
+    body.emit(Line::scalar(Alu::AddU32, "%r_cc_row", [vreg_op(&kv), vreg_op("%r_cc")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_cc_in", [vreg_op("%r_cc_row"), vreg_op("%r_seq_kv")]));
+    body.emit(Line::scalar(Alu::SelpU32, "%r_cc_row", [vreg_op("%r_cc_row"), imm(0), vreg_op("%p_cc_in")]));
     surface::emit_key_place(body, spec, "%r_cc_row");
     if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
         // A page outside the pool reads nothing.
@@ -255,11 +253,9 @@ fn emit_scale_token_index(body: &mut Vec<String>, spec: &AttentionCodegenSpec, d
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf", [vreg_op("%r_kv_in")]));
                 body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_sf")]));
             } else {
-                body.extend([
-                    format!("mul.lo.u64 {dst}, {dst}, {};", pages.size),
-                    "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
-                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
-                ]);
+                body.emit(Line::scalar(Alu::MulLoU64, &dst, [vreg_op(&dst), imm(pages.size.into())]));
+                body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf", [vreg_op("%r_kv_in")]));
+                body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_sf")]));
             }
         }
         None => {
@@ -269,11 +265,11 @@ fn emit_scale_token_index(body: &mut Vec<String>, spec: &AttentionCodegenSpec, d
                 (false, _) => "%r_bid_kv",
                 (true, AttentionLayout::Bhsd) => "%r_kv_batch",
                 (true, AttentionLayout::Bshd) => {
-                    body.push(format!("mad.lo.u32 %r_cc_x, %r_kv_batch, {}, %r_kv_head;", spec.kv_heads()));
+                    body.emit(Line::scalar(Alu::MadLoU32, "%r_cc_x", [vreg_op("%r_kv_batch"), imm((spec.kv_heads()) as u64), vreg_op("%r_kv_head")]));
                     "%r_cc_x"
                 }
             };
-            body.push(format!("mul.wide.u32 {dst}, {row}, {};", super::surface::key_extent(spec)));
+            body.emit(Line::scalar(Alu::MulWideU32, &dst, [vreg_op(&row), vreg_op(&super::surface::key_extent(spec))]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf", [vreg_op(kv)]));
             body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_sf")]));
         }
@@ -334,22 +330,18 @@ pub(super) fn emit_code_convert(
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_cc", [vreg_op("%r_cc"), imm((rows * chunks) as u64)]));
         body.emit(Line::guarded("%p_cc", false, Typed::Bra { target: format!("L_CC_DONE_{tag}_{what}") }));
         surface::emit_div_rem_const(body, ("%r_cc_row", "%r_cc_col"), "%r_cc", chunks);
-        body.extend([
-            // The 16 codes.
-            format!("mad.lo.u32 %r_cc_x, %r_cc_row, {pitch}, {base};"),
-            format!("add.u32 %r_cc_x, %r_cc_x, {codes_at};"),
-            "shl.b32 %r_cc_tmp, %r_cc_col, 4;".into(),
-            "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
-        ]);
+        // The 16 codes.
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_cc_x", [vreg_op("%r_cc_row"), imm(pitch as u64), vreg_op(base)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), imm(codes_at.into())]));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_cc_tmp", [vreg_op("%r_cc_col"), imm(4)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), vreg_op("%r_cc_tmp")]));
         if part_codes {
             body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), vreg_op("%r_vpart_col")]));
         }
-        body.extend([
-            "ld.shared.v4.b32 {%r_cv0, %r_cv1, %r_cv2, %r_cv3}, [%r_cc_x];".into(),
-            // Their scale: the row's, or the exponent of their 32 columns.
-            format!("mad.lo.u32 %r_cc_x, %r_cc_row, {scale_bytes}, {base};"),
-            format!("add.u32 %r_cc_x, %r_cc_x, {scales_at};"),
-        ]);
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec!["%r_cv0".into(), "%r_cv1".into(), "%r_cv2".into(), "%r_cv3".into()], addr: ins::Addr::from("%r_cc_x") }));
+        // Their scale: the row's, or the exponent of their 32 columns.
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_cc_x", [vreg_op("%r_cc_row"), imm(scale_bytes as u64), vreg_op(base)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), imm(scales_at.into())]));
         match stage.codes.scales {
             CodeScales::Token => body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_cc_s".into()], addr: ins::Addr::from("%r_cc_x") })),
             CodeScales::Block32 => {
@@ -361,17 +353,15 @@ pub(super) fn emit_code_convert(
                 } else {
                     body.emit(Line::scalar(Alu::ShrU32, "%r_cc_tmp", [vreg_op("%r_cc_col"), imm(1)]));
                 }
-                body.extend([
-                    "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
-                    "ld.shared.u8 %r_cc_e, [%r_cc_x];".into(),
-                    // `2^(e - 127)`: the exponent field, but the smallest (a subnormal's) and NaN at 0xFF.
-                    "shl.b32 %r_cc_x, %r_cc_e, 23;".into(),
-                    "setp.eq.u32 %p_cc_lo, %r_cc_e, 0;".into(),
-                    "setp.eq.u32 %p_cc_hi, %r_cc_e, 255;".into(),
-                    "selp.b32 %r_cc_x, 0x00400000, %r_cc_x, %p_cc_lo;".into(),
-                    "selp.b32 %r_cc_x, 0x7FC00000, %r_cc_x, %p_cc_hi;".into(),
-                    "mov.b32 %f_cc_s, %r_cc_x;".into(),
-                ]);
+                body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), vreg_op("%r_cc_tmp")]));
+                body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U8, dst: vec!["%r_cc_e".into()], addr: ins::Addr::from("%r_cc_x") }));
+                // `2^(e - 127)`: the exponent field, but the smallest (a subnormal's) and NaN at 0xFF.
+                body.emit(Line::scalar(Alu::ShlB32, "%r_cc_x", [vreg_op("%r_cc_e"), imm(23)]));
+                body.emit(Line::scalar(Alu::SetpEqU32, "%p_cc_lo", [vreg_op("%r_cc_e"), imm(0)]));
+                body.emit(Line::scalar(Alu::SetpEqU32, "%p_cc_hi", [vreg_op("%r_cc_e"), imm(255)]));
+                body.emit(Line::scalar(Alu::SelpB32, "%r_cc_x", [ins::Operand::Imm(ins::Imm::Hex(0x00400000)), vreg_op("%r_cc_x"), vreg_op("%p_cc_lo")]));
+                body.emit(Line::scalar(Alu::SelpB32, "%r_cc_x", [ins::Operand::Imm(ins::Imm::Hex(0x7FC00000)), vreg_op("%r_cc_x"), vreg_op("%p_cc_hi")]));
+                body.emit(Line::scalar(Alu::MovB32, "%f_cc_s", [vreg_op("%r_cc_x")]));
             }
         }
         let hw_fp8 = matches!(stage.codes.kind, CodeKind::E4m3 | CodeKind::E5m2) && fp8_converts(spec.target_sm);
@@ -381,15 +371,10 @@ pub(super) fn emit_code_convert(
             }
             for pair in 0..2 {
                 emit_code_pair(body, spec, stage.codes.kind, (word, pair));
-                body.extend([
-                    "mul.f32 %f_cc0, %f_cc0, %f_cc_s;".into(),
-                    "mul.f32 %f_cc1, %f_cc1, %f_cc_s;".into(),
-                    format!(
-                        "{} %r_co{}, %f_cc1, %f_cc0;",
-                        if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" },
-                        word * 2 + pair
-                    ),
-                ]);
+                body.emit(Line::scalar(Alu::MulF32, "%f_cc0", [vreg_op("%f_cc0"), vreg_op("%f_cc_s")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_cc1", [vreg_op("%f_cc1"), vreg_op("%f_cc_s")]));
+                let pack = if spec.dtype == MmaDType::F16 { Alu::CvtF16x2F32 } else { Alu::CvtBf16x2F32 };
+                body.emit(Line::scalar(pack, &format!("%r_co{}", word * 2 + pair), [vreg_op("%f_cc1"), vreg_op("%f_cc0")]));
             }
         }
         // The 32 bytes they take in the tile, where a gather of the queries' type would have put them.
@@ -428,40 +413,36 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
             }
         }
         CodeKind::E4m3 | CodeKind::E5m2 if fp8_converts(spec.target_sm) => {
-            let fp8 = if kind == CodeKind::E4m3 { "e4m3" } else { "e5m2" };
-            body.extend([
-                format!("cvt.rn.f16x2.{fp8}x2 %b_cc_h2, %h_cc{pair};"),
-                "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
-                "cvt.f32.f16 %f_cc0, %h_cc2;".into(),
-                "cvt.f32.f16 %f_cc1, %h_cc3;".into(),
-            ]);
+            let fp8 = if kind == CodeKind::E4m3 { Alu::CvtF16x2E4m3x2 } else { Alu::CvtF16x2E5m2x2 };
+            body.emit(Line::scalar(fp8, "%b_cc_h2", [vreg_op(&format!("%h_cc{pair}"))]));
+            body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h_cc2".into(), "%h_cc3".into()], src: "%b_cc_h2".into() }));
+            body.emit(Line::scalar(Alu::CvtF32F16, "%f_cc0", [vreg_op("%h_cc2")]));
+            body.emit(Line::scalar(Alu::CvtF32F16, "%f_cc1", [vreg_op("%h_cc3")]));
         }
         CodeKind::E4m3 => {
             for (i, dst) in [(2 * pair, "%f_cc0"), (2 * pair + 1, "%f_cc1")] {
-                body.extend([
-                    // The byte, its sign to bit 31, and its exponent and mantissa where `f32`'s go, rebiased by 120.
-                    format!("shr.u32 %r_cc_b, {src}, {};", 8 * i),
-                    "and.b32 %r_cc_b, %r_cc_b, 255;".into(),
-                    "shl.b32 %r_cc_tmp, %r_cc_b, 24;".into(),
-                    "and.b32 %r_cc_tmp, %r_cc_tmp, 0x80000000;".into(),
-                    "and.b32 %r_cc_x, %r_cc_b, 127;".into(),
-                    "shl.b32 %r_cc_x, %r_cc_x, 20;".into(),
-                    "add.u32 %r_cc_x, %r_cc_x, 0x3C000000;".into(),
-                    "or.b32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
-                    format!("mov.b32 {dst}, %r_cc_x;"),
-                    // A subnormal (no exponent) is its mantissa times 2^-9, signed; 0x7F and 0xFF are NaN.
-                    "and.b32 %r_cc_x, %r_cc_b, 120;".into(),
-                    "setp.eq.u32 %p_cc_lo, %r_cc_x, 0;".into(),
-                    "and.b32 %r_cc_x, %r_cc_b, 7;".into(),
-                    "cvt.rn.f32.u32 %f_cc2, %r_cc_x;".into(),
-                    "mul.f32 %f_cc2, %f_cc2, 0f3B000000;".into(),
-                    "setp.ne.u32 %p_cc_hi, %r_cc_tmp, 0;".into(),
-                    "@%p_cc_hi neg.f32 %f_cc2, %f_cc2;".into(),
-                    format!("@%p_cc_lo mov.f32 {dst}, %f_cc2;"),
-                    "and.b32 %r_cc_x, %r_cc_b, 127;".into(),
-                    "setp.eq.u32 %p_cc_hi, %r_cc_x, 127;".into(),
-                    format!("@%p_cc_hi mov.b32 {dst}, 0x7FC00000;"),
-                ]);
+                // The byte, its sign to bit 31, and its exponent and mantissa where `f32`'s go, rebiased by 120.
+                body.emit(Line::scalar(Alu::ShrU32, "%r_cc_b", [vreg_op(&src), imm((8 * i) as u64)]));
+                body.emit(Line::scalar(Alu::AndB32, "%r_cc_b", [vreg_op("%r_cc_b"), imm(255)]));
+                body.emit(Line::scalar(Alu::ShlB32, "%r_cc_tmp", [vreg_op("%r_cc_b"), imm(24)]));
+                body.emit(Line::scalar(Alu::AndB32, "%r_cc_tmp", [vreg_op("%r_cc_tmp"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
+                body.emit(Line::scalar(Alu::AndB32, "%r_cc_x", [vreg_op("%r_cc_b"), imm(127)]));
+                body.emit(Line::scalar(Alu::ShlB32, "%r_cc_x", [vreg_op("%r_cc_x"), imm(20)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), ins::Operand::Imm(ins::Imm::Hex(0x3C000000))]));
+                body.emit(Line::scalar(Alu::OrB32, "%r_cc_x", [vreg_op("%r_cc_x"), vreg_op("%r_cc_tmp")]));
+                body.emit(Line::scalar(Alu::MovB32, &dst, [vreg_op("%r_cc_x")]));
+                // A subnormal (no exponent) is its mantissa times 2^-9, signed; 0x7F and 0xFF are NaN.
+                body.emit(Line::scalar(Alu::AndB32, "%r_cc_x", [vreg_op("%r_cc_b"), imm(120)]));
+                body.emit(Line::scalar(Alu::SetpEqU32, "%p_cc_lo", [vreg_op("%r_cc_x"), imm(0)]));
+                body.emit(Line::scalar(Alu::AndB32, "%r_cc_x", [vreg_op("%r_cc_b"), imm(7)]));
+                body.emit(Line::scalar(Alu::CvtF32U32, "%f_cc2", [vreg_op("%r_cc_x")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_cc2", [vreg_op("%f_cc2"), ins::Operand::Imm(ins::Imm::F32(0x3B000000))]));
+                body.emit(Line::scalar(Alu::SetpNeU32, "%p_cc_hi", [vreg_op("%r_cc_tmp"), imm(0)]));
+                body.emit(Line::guarded("%p_cc_hi", false, Typed::Scalar { op: Alu::NegF32, dst: "%f_cc2".into(), srcs: vec![vreg_op("%f_cc2")] }));
+                body.emit(Line::guarded("%p_cc_lo", false, Typed::Scalar { op: Alu::MovF32, dst: dst.to_string().into(), srcs: vec![vreg_op("%f_cc2")] }));
+                body.emit(Line::scalar(Alu::AndB32, "%r_cc_x", [vreg_op("%r_cc_b"), imm(127)]));
+                body.emit(Line::scalar(Alu::SetpEqU32, "%p_cc_hi", [vreg_op("%r_cc_x"), imm(127)]));
+                body.emit(Line::guarded("%p_cc_hi", false, Typed::Scalar { op: Alu::MovB32, dst: dst.to_string().into(), srcs: vec![ins::Operand::Imm(ins::Imm::Hex(0x7FC00000))] }));
             }
         }
         CodeKind::E5m2 => {
