@@ -8992,25 +8992,6 @@ fn attention_launch_entries_with_grid_and_balance(
     Ok(Some(AttentionLaunches { entries, tail_imbalance }))
 }
 
-fn score_attention_with_grid<F, E>(
-    req: &AttentionPlanRequest,
-    plan: &AttentionLaunchPlan,
-    grid_z: (u32, u32),
-    surface: AttentionCostSurface,
-    facts: &NvidiaTargetFacts,
-    scorer: F,
-) -> Result<Option<f64>, AttentionPlanError>
-where
-    F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
-{
-    let Some(launches) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
-        return Ok(None);
-    };
-    score_launches_with_features(facts, "attention", &launches, scorer)
-        .map(Some)
-        .map_err(AttentionPlanError::Legalize)
-}
-
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`
 /// and `surface` flags (`has_spans`, `has_dropout`, `split_products`).
 pub fn attention_plan_seconds_with_surface(
@@ -9020,7 +9001,14 @@ pub fn attention_plan_seconds_with_surface(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    score_attention_with_grid(req, plan, grid_z, surface, facts, quote)
+    if attention_uses_analytic_ranking(req.kind, plan.family, surface.has_spans) {
+        return attention_analytic_seconds_with_grid(req, plan, grid_z, surface, facts);
+    }
+    let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
+        return Ok(None);
+    };
+    score_launches_with_features(facts, "attention", &entries, quote)
+        .map(Some).map_err(AttentionPlanError::Legalize)
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.

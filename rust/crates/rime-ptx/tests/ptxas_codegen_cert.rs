@@ -1845,8 +1845,8 @@ ptxas: &Path, version: Version) -> Report {
                     packed_heads: 1,
                 };
                 for (tag, hd, dv, st, want_smem, want_tmem) in [
-                    ("d64_wide512", 64u32, 64u32, 2u32, 164_864u32, 512u32),
-                    ("d128_asym230k", 128, 128, 1, 230_400, 512),
+                    ("d64_wide512", 64u32, 64u32, 2u32, 150_400u32, 512u32),
+                    ("d128_overlay", 128, 128, 1, 232_320, 512),
                     ("d192v32_asym230k", 192, 32, 1, 230_400, 512),
                 ] {
                     let lbl = format!("attn_bwd_{tag}_sm100a");
@@ -1864,7 +1864,7 @@ ptxas: &Path, version: Version) -> Report {
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
                 }
                 // Blackwell forward of one softmax warpgroup (192t) and two (384t), alone and in pairs,
-                // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
+                // 4-WG tiled backward (`128x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
                 // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
                 for (tag, dir, (bq, bkv, hd, st), pair, separate_dq, softcap, gqa_splits, want_t) in [
                     ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, false, 0u32, 192u32),
@@ -1873,9 +1873,12 @@ ptxas: &Path, version: Version) -> Report {
                     ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, false, 0, 192),
                     ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, false, 0, 384),
                     ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, false, 0, 384),
-                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, false, 0, 512),
-                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, false, 0, 512),
-                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, true, 4, 512),
+                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, false, 0, 128),
+                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, false, 0, 128),
+                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, true, 4, 128),
+                    ("bwd_kf_128x128_d64", AttentionDirection::BackwardDkvDq, (128, 128, 64, 2), false, false, false, 0, 512),
+                    ("bwd_kf_128x128_d128", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), false, false, false, 0, 512),
+                    ("bwd_kf_128x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), false, false, true, 4, 512),
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, false, 0, 384),
                     ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, true, false, 0, 384),

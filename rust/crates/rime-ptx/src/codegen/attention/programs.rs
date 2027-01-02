@@ -453,7 +453,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, max_smem_
         [Some(q_s), Some(k_s), Some(v_s), Some(do_s), None],
         slab_members(&[
             (SmemRegion::Ring(r_q_held), 0, q_bytes),
-            (SmemRegion::Ring(r_do_held), q_bytes + k_bytes, q_bytes),
+            (SmemRegion::Ring(r_do_held), q_bytes, q_bytes),
             (SmemRegion::Ring(r_k), q_bytes, 3 * k_bytes),
             (SmemRegion::Ring(r_v), q_bytes + 3 * k_bytes, 2 * k_bytes),
             (SmemRegion::View(dq_ep_s), q_bytes, dq_ep_bytes),

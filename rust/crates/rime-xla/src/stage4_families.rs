@@ -2203,16 +2203,8 @@ fn build_family_plan(
                         }
                         split_cands
                     };
-                    let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cost_surface: AttentionCostSurface| {
-                        if rime_ptx::codegen::cost::attention_uses_analytic_ranking(
-                            r.kind,
-                            products_facts(facts, dtype).family,
-                            cost_surface.has_spans,
-                        ) {
-                            attention_analytic_seconds_with_grid(r, p, grid_z, cost_surface, &facts)
-                        } else {
-                            attention_plan_seconds_with_surface(r, p, grid_z, cost_surface, &facts)
-                        }
+                    let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, surface| {
+                        attention_plan_seconds_with_surface(r, p, grid_z, surface, &facts)
                     };
                     let bw_family = products_facts(facts, dtype).family;
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool, packed_cand: u32| {

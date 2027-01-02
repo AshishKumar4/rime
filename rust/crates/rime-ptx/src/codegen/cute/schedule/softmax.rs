@@ -200,8 +200,39 @@ fn emit_column_stats_preload(body: &mut Vec<String>, spec: &Domain<'_>, col8: u3
     }
 }
 
-/// Applies per-column visibility masking to `%f_p0..7` and (when `spec.output_only`)
-/// single-key zeroing to `%f_dp{reg_off..reg_off+8}`.
+/// The softmax Jacobian vanishes on a singleton visible interval.
+fn zero_singleton_gradient(body: &mut Vec<String>, mask: TileMask, base: &str, col: u32, grad: &str) {
+    match mask {
+        TileMask::Full => body.push(format!("@%p_any_sg mov.f32 {grad}, 0f00000000;")),
+        TileMask::LowerTriangle => {
+            let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
+            body.push(format!("@{pred} mov.f32 {grad}, 0f00000000;"));
+        }
+        TileMask::LowerBand { width: 1 } => body.push(format!("mov.f32 {grad}, 0f00000000;")),
+        TileMask::LowerBand { .. } => body.extend([
+            format!("add.u32 %r_vm_t, {base}, {col};"),
+            "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
+            "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
+            "setp.ge.u32 %p_mask, %r_vm_t, %r_sg_cut;".into(),
+            "or.pred %p_m2, %p_m2, %p_mask;".into(),
+            format!("selp.f32 {grad}, 0f00000000, {grad}, %p_m2;"),
+        ]),
+    }
+}
+
+fn emit_masked_gradient_pair(body: &mut Vec<String>, p: u32, c0: u32) {
+    let c1 = c0 + 1;
+    body.extend([
+        format!("mov.b64 {{%f_tmp, %f_t}}, %rd_l{p};"),
+        format!("mov.b64 {{%f_s{c0}, %f_s{c1}}}, %rd_v{p};"),
+        "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
+        format!("selp.f32 %f_s{c0}, 0f00000000, %f_s{c0}, %p_m2;"),
+        "setp.eq.f32 %p_m2, %f_t, 0f00000000;".into(),
+        format!("selp.f32 %f_s{c1}, 0f00000000, %f_s{c1}, %p_m2;"),
+    ]);
+}
+
+/// Apply visibility and singleton-gradient masking to an eight-column panel.
 fn emit_column_mask_8col(
     body: &mut Vec<String>,
     spec: &Domain<'_>,
@@ -218,33 +249,13 @@ fn emit_column_mask_8col(
             format!("selp.f32 %f_p{i}, %f_p{i}, 0f00000000, %p_mask;"),
         ]);
         if spec.output_only {
-            let c = reg_off + i;
-            match spec.mask {
-                TileMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_dp{c}, 0f00000000;")),
-                TileMask::LowerTriangle => {
-                    let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
-                    body.push(format!("@{pred} mov.f32 %f_dp{c}, 0f00000000;"));
-                }
-                TileMask::LowerBand { width: 1 } => {
-                    body.push(format!("mov.f32 %f_dp{c}, 0f00000000;"));
-                }
-                TileMask::LowerBand { .. } => body.extend([
-                    format!("add.u32 %r_vm_t, {q_base_reg}, {col};"),
-                    "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
-                    "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
-                    "setp.ge.u32 %p_mask, %r_vm_t, %r_sg_cut;".into(),
-                    "or.pred %p_m2, %p_m2, %p_mask;".into(),
-                    format!("selp.f32 %f_dp{c}, 0f00000000, %f_dp{c}, %p_m2;"),
-                ]),
-            }
+            zero_singleton_gradient(body, spec.mask, q_base_reg, col, &format!("%f_dp{}", reg_off + i));
         }
     }
 }
 
-/// Evaluates 8 contiguous query columns (`col8..col8+8`) of keys-first `P` and `dS` from SMEM-staged
-/// negated `LSE`/`D`/`lse_tail` at `[%r_st_addr]` (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
-/// Non-softcap paths execute native Blackwell dual-FP32 (`fma.rn.f32x2`/`add.rn.f32x2`/`mul.rn.f32x2`)
-/// using preloaded `%rd_l0..3` / `%rd_lt0..3` from [`emit_column_stats_preload`].
+/// Reconstruct eight probabilities and their gradients from interleaved row statistics.
+/// When no scalar softcap derivative is needed, pack each pair into one f32x2 operation.
 fn emit_column_8col_alu(
     body: &mut Vec<String>,
     spec: &Domain<'_>,
@@ -312,16 +323,7 @@ fn emit_column_8col_alu(
             body.push(format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"));
         }
         for p in 0..4u32 {
-            let c0 = reg_off + p * 2;
-            let c1 = c0 + 1;
-            body.extend([
-                format!("mov.b64 {{%f_tmp, %f_t}}, %rd_l{p};"),
-                format!("mov.b64 {{%f_s{c0}, %f_s{c1}}}, %rd_v{p};"),
-                "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
-                format!("selp.f32 %f_s{c0}, 0f00000000, %f_s{c0}, %p_m2;"),
-                "setp.eq.f32 %p_m2, %f_t, 0f00000000;".into(),
-                format!("selp.f32 %f_s{c1}, 0f00000000, %f_s{c1}, %p_m2;"),
-            ]);
+            emit_masked_gradient_pair(body, p, reg_off + p * 2);
         }
         return;
     }
@@ -704,19 +706,7 @@ pub(super) fn emit_softmax_gradient(
                         }
                         for i in 0..8u32 {
                             let col = c8 + i;
-                            match spec.mask {
-                                TileMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_s{col}, 0f00000000;")),
-                                TileMask::LowerTriangle => body.push(format!("@{} mov.f32 %f_s{col}, 0f00000000;", if col == 0 { "%p_any_sg" } else { "%p_kv_le1" })),
-                                TileMask::LowerBand { width: 1 } => body.push(format!("mov.f32 %f_s{col}, 0f00000000;")),
-                                TileMask::LowerBand { .. } => body.extend([
-                                    format!("add.u32 %r_vm_t, %r_q_tok, {col};"),
-                                    "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
-                                    "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
-                                    "setp.ge.u32 %p_mask, %r_vm_t, %r_sg_cut;".into(),
-                                    "or.pred %p_m2, %p_m2, %p_mask;".into(),
-                                    format!("selp.f32 %f_s{col}, 0f00000000, %f_s{col}, %p_m2;"),
-                                ]),
-                            }
+                            zero_singleton_gradient(body, spec.mask, "%r_q_tok", col, &format!("%f_s{col}"));
                         }
                         for p in 0..4u32 {
                             let c = c8 + p * 2;
@@ -731,14 +721,9 @@ pub(super) fn emit_softmax_gradient(
                             format!("mov.b64 %rd_l{p}, {{%f_p{c0}, %f_p{c1}}};"),
                             format!("mul.rn.f32x2 %rd_l{p}, %rd_l{p}, %rd_scale_ln2;"),
                             format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"),
-                            format!("mov.b64 {{%f_tmp, %f_t}}, %rd_l{p};"),
-                            format!("mov.b64 {{%f_s{c0}, %f_s{c1}}}, %rd_v{p};"),
-                            "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
-                            format!("selp.f32 %f_s{c0}, 0f00000000, %f_s{c0}, %p_m2;"),
-                            "setp.eq.f32 %p_m2, %f_t, 0f00000000;".into(),
-                            format!("selp.f32 %f_s{c1}, 0f00000000, %f_s{c1}, %p_m2;"),
-                            format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", half * 16 + g8 * 4 + p),
                         ]);
+                        emit_masked_gradient_pair(body, p, c0);
+                        body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", half * 16 + g8 * 4 + p));
                     }
                 }
             }

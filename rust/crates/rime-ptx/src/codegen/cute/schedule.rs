@@ -4418,6 +4418,15 @@ fn lower_tiled_schedule_impl(
                                         "LoopReuseWait op {w_oi} (role {w_role}, depth {loop_depth}) found no write to view {before_view} in the same role and loop"
                                     )));
                                 };
+                                // The ring reserves its completion before any of
+                                // the constituent copies. A reuse wait must also
+                                // precede that reservation.
+                                let target_oi = if let ScheduleOp::AsyncCopy { ring: Some(ring), .. } = schedule.ops[target_oi] {
+                                    body_ops.iter().copied().take_while(|&oi| oi < target_oi)
+                                        .filter(|&oi| matches!(schedule.ops[oi],
+                                            ScheduleOp::RingAcquire { ring: rid, for_producer: true, .. } if ring == rid
+                                        )).last().expect("verified producer acquisition")
+                                } else { target_oi };
                                 reuse_waits_before
                                     .entry((s_idx, target_oi))
                                     .or_default()

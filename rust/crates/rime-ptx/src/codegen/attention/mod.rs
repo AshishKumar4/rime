@@ -14255,6 +14255,12 @@ pub(crate) mod tests {
             };
             let run_bwd6 = |tag: &str, spec: &AttentionCodegenSpec, q_br: u32, kv_br: u32, gx: u32, tmap_dq: bool| -> GeneratedKernel {
                 let k = emit_attention_ptx(spec).unwrap_or_else(|e| panic!("{tag} emit: {e}"));
+                for (map, height) in [("tmap_q", q_br), ("tmap_k", kv_br), ("tmap_v", kv_br), ("tmap_do", q_br)] {
+                    let descriptor = k.formal_abi.tma_expectations.iter().find(|d|
+                        k.module.kernels[0].params[usize::from(d.param_index)].name == map
+                    ).unwrap();
+                    assert_eq!(descriptor.box_dim[2], height, "{tag} {map} box height");
+                }
                 let dq_param = if tmap_dq {
                     ParamVal::Writable(Box::new(ParamVal::Tma4d {
                         buf: 7, batches: b6 as u32, rows: s6 as u32, heads: hq6 as u32, cols: hd6 as u32,
@@ -14316,7 +14322,7 @@ pub(crate) mod tests {
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 32, 64, 4, false);
                 assert_eq!(k_pb2.threads_per_block, 384, "pair bwd st=2 must use 384t 3-WG warp specialization");
-                run_bwd6("Sm90a d128 RS dQ bwd", &mk6("rime_c6_h_d128_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
+                run_bwd6("Sm90a d128 RS dQ bwd", &mk6("rime_c6_h_d128_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 128, 2, true);
                 let dq_spec = mk6("rime_c6_bw_d128_dq", TargetSm::Sm103a, AttentionDirection::BackwardDq, (128, 64, 2), false, AttentionSurface { separate_dq: true, ..bshd_out_only });
                 let k_dq = emit_attention_ptx(&dq_spec).unwrap();
                 let res_dq = run_ptx_grid_3d(
