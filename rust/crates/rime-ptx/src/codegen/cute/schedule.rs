@@ -8297,10 +8297,121 @@ fn lower_tiled_schedule_impl(
                     Some(TileOpAttachment::Drain(m)) => *m,
                     _ => DrainMode::Store,
                 };
-                if matches!(red_kind, ReduceKind::SinkPullback { .. }) {
-                    return Err(ScheduleLowerError::UnsupportedFeature(
-                        "SinkPullback not yet wired in NVIDIA cute::schedule lowerer".into(),
-                    ));
+                if let ReduceKind::SinkPullback {
+                    lse_view, vis_view, sinks_view, dsinks_view, q_bounds_from, lse_log2,
+                } = red_kind {
+                    used_softmax = true;
+                    let mut reads = vec![*src];
+                    let mut writes = vec![*dst];
+                    red_kind.visit_auxiliary_views(|id, read| {
+                        if read { reads.push(id); } else { writes.push(id); }
+                        Ok::<_, ScheduleLowerError>(())
+                    })?;
+                    let inputs = filter_mutable_views(&view_storage, &reads);
+                    let outputs = filter_mutable_views(&view_storage, &writes);
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &inputs, &outputs)?;
+                    let load = |body: &mut Vec<Line>, id: BufferId, index: &str, dst: &str| {
+                        emit_view_load_f32_default(
+                            body, view_by_id[&id], view_storage[&id], consumer_ring_view_off.get(&id).copied(),
+                            &tiled_ctx, index, dst, 0.0,
+                        )
+                    };
+                    let store = |body: &mut Vec<Line>, id: BufferId, index: &str, src: &str| {
+                        let view = view_by_id[&id];
+                        let (g, p) = emit_view_elem_addr(body, view, view_storage[&id], None, &tiled_ctx, index, "%rd_a", "%r_saddr")?;
+                        emit_store_elem_f32(body, g, p, DrainMode::Store, if g { "%rd_a" } else { "%r_saddr" }, view.dtype, src)
+                    };
+                    let f = |x: f32| ins::Operand::Imm(ins::Imm::F32(x.to_bits()));
+                    let rows = u32::try_from(src_v.shape[0]).map_err(|_| ScheduleLowerError::Emit("sink row count exceeds u32".into()))?;
+                    let shared = dsinks_view.filter(|&id| view_by_id[&id].shape[0] == 1);
+                    // A scalar sink is shared by all rows. Use the largest
+                    // aligned group of participating lanes for a local sum.
+                    let lanes = if shared.is_some() {
+                        1 << span.threads.min(32).ilog2().min(span.start.trailing_zeros())
+                    } else { span.threads };
+                    let exit = format!("L_SINK_EXIT_{op_idx}");
+                    let row = format!("L_SINK_ROW_{op_idx}");
+                    let done = format!("L_SINK_DONE_{op_idx}");
+                    emit_role_local_tid(&mut body, span, "%r_row");
+                    if shared.is_some() {
+                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_row"), imm(lanes.into())]));
+                        body.emit(Line::guarded("%p_done", false, Typed::Bra { target: exit.clone() }));
+                        body.emit(Line::scalar(Alu::MovF32, "%f_acc", [f(0.0)]));
+                    }
+                    body.emit(Line::Label(row.clone()));
+                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_row"), imm(rows.into())]));
+                    body.emit(Line::guarded("%p_done", false, Typed::Bra { target: done.clone() }));
+                    load(&mut body, vis_view, "%r_row", "%f_vis")?;
+                    if let Some(sink) = sinks_view {
+                        load(&mut body, lse_view, "%r_row", "%f_l")?;
+                        body.emit(Line::scalar(Alu::SetpGtF32, "%p_vld", [vreg_op("%f_vis"), f(0.0)]));
+                        if let Some((q, axis)) = q_bounds_from
+                            && tiled_report.views_needing_tail_bounds.contains(&q)
+                        {
+                            let tm = tile_map_by_id[&q];
+                            emit_kv_col_pred_inner(&mut body, tm, axis, tm.global_shape[axis], "%r_row", false, tiled_ctx.active_loop_trips)?;
+                            body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_inb")]));
+                        }
+                        let index = if view_by_id[&sink].shape[0] == 1 {
+                            body.emit(Line::scalar(Alu::MovU32, "%r_idx", [imm(0)]));
+                            "%r_idx"
+                        } else { "%r_row" };
+                        load(&mut body, sink, index, "%f_sc")?;
+                        for x in ["%f_l", "%f_sc"] {
+                            body.emit(Line::scalar(Alu::AbsF32, "%f_a", [vreg_op(x)]));
+                            body.emit(Line::scalar(Alu::SetpLtF32, "%p_tchk", [vreg_op("%f_a"), f(f32::INFINITY)]));
+                            body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_tchk")]));
+                        }
+                        body.emit(Line::guarded("%p_vld", false, Typed::Scalar {
+                            op: Alu::AddF32, dst: "%f_vis".into(), srcs: vec![vreg_op("%f_vis"), f(1.0)],
+                        }));
+                        if let Some(ds) = dsinks_view {
+                            load(&mut body, *src, "%r_row", "%f_m")?;
+                            let log2e = f(std::f32::consts::LOG2_E);
+                            if lse_log2 {
+                                body.emit(Line::scalar(Alu::MulF32, "%f_sc", [vreg_op("%f_sc"), log2e.clone()]));
+                            }
+                            body.emit(Line::scalar(Alu::SubF32, "%f_a", [vreg_op("%f_sc"), vreg_op("%f_l")]));
+                            if !lse_log2 {
+                                body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), log2e]));
+                            }
+                            body.emit(Line::scalar(Alu::Ex2F32, "%f_a", [vreg_op("%f_a")]));
+                            body.emit(Line::scalar(Alu::NegF32, "%f_a", [vreg_op("%f_a")]));
+                            body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_m")]));
+                            body.emit(Line::scalar(Alu::SelpF32, "%f_a", [vreg_op("%f_a"), f(0.0), vreg_op("%p_vld")]));
+                            if shared.is_some() {
+                                body.emit(Line::scalar(Alu::AddF32, "%f_acc", [vreg_op("%f_acc"), vreg_op("%f_a")]));
+                            } else {
+                                store(&mut body, ds, "%r_row", "%f_a")?;
+                            }
+                        }
+                    }
+                    store(&mut body, *dst, "%r_row", "%f_vis")?;
+                    body.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_row"), imm(lanes.into())]));
+                    body.emit(Line::instruction(Typed::Bra { target: row }));
+                    body.emit(Line::Label(done));
+                    if let Some(ds) = shared {
+                        let mask = (u32::MAX >> (32 - lanes)) << (span.start % 32);
+                        for bit in 0..lanes.ilog2() {
+                            body.emit(Line::scalar(Alu::MovB32, "%r_i", [vreg_op("%f_acc")]));
+                            body.emit(Line::instruction(Typed::Shfl {
+                                mode: ins::ShflMode::Bfly, dst: "%r_tmp".into(), src: "%r_i".into(),
+                                lane: imm(1 << bit), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(mask.into())),
+                            }));
+                            body.emit(Line::scalar(Alu::MovB32, "%f_a", [vreg_op("%r_tmp")]));
+                            body.emit(Line::scalar(Alu::AddF32, "%f_acc", [vreg_op("%f_acc"), vreg_op("%f_a")]));
+                        }
+                        emit_role_local_tid(&mut body, span, "%r_row");
+                        body.emit(Line::scalar(Alu::SetpNeU32, "%p_done", [vreg_op("%r_row"), imm(0)]));
+                        body.emit(Line::guarded("%p_done", false, Typed::Bra { target: exit.clone() }));
+                        store(&mut body, ds, "%r_row", "%f_acc")?;
+                        body.emit(Line::Label(exit));
+                    }
+                    for id in writes { consumer_ring_view_off.remove(&id); }
+                    hazards.record(&mut body, &view_storage, role, &inputs, &outputs);
+                    if guarded { body.emit(Line::Label(skip.to_string())); }
+                    continue;
                 }
                 if matches!(
                     red_kind,
@@ -8313,23 +8424,20 @@ fn lower_tiled_schedule_impl(
                             "fragment reduction without coordinate bindings".into(),
                         ));
                     };
-                    let smem_info = |vid: BufferId| -> (u32, Option<tma_ring::RingBinding>) {
-                        let off = match view_storage.get(&vid).copied() {
-                            Some(ViewStorage::Smem { offset, .. }) => offset,
-                            _ => 0,
-                        };
-                        (off, consumer_ring_view_off.get(&vid).copied())
+                    let smem_info = |vid: BufferId| {
+                        let ViewStorage::Smem { offset, .. } = *view_storage.get(&vid)? else { return None };
+                        Some((offset, consumer_ring_view_off.get(&vid).copied()))
                     };
                     let stats = red_kind.normalizer();
-                    let lse_ring = stats.map(|s| smem_info(s.value));
-                    let lse_tail_ring = stats.and_then(|s| s.residual.map(smem_info));
+                    let lse_ring = stats.and_then(|s| smem_info(s.value));
+                    let lse_tail_ring = stats.and_then(|s| s.residual.and_then(smem_info));
                     let (d_ring, p_view_info) = match red_kind {
                         ReduceKind::SoftmaxPullback { probability, output: PullbackOutput::Gradient { d_view, .. }, .. } => {
                             let p = match probability {
                                 rime_schedule::tile_graph::ProbabilityInput::Saved(id) => Some((id, view_by_id[&id].dtype)),
                                 _ => None,
                             };
-                            (Some(smem_info(d_view)), p)
+                            (smem_info(d_view), p)
                         }
                         _ => (None, None),
                     };
@@ -8360,7 +8468,7 @@ fn lower_tiled_schedule_impl(
                         (p_view_info, reg_width),
                         [tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx), tmem.saved_slices.get(&op_idx)],
                         (lse_ring, lse_tail_ring, d_ring),
-                        (pair_smem_dsts, publish_waits, ping_pong_sparse_dom.is_some(), aux_smem_off.unwrap_or(0)),
+                        (pair_smem_dsts, publish_waits, ping_pong_sparse_dom.is_some()),
                     )?;
                     if let Some(l) = red_sub_skip {
                         body.emit(Line::Label(l.to_string()));
@@ -8513,10 +8621,16 @@ fn lower_tiled_schedule_impl(
                     }
                     continue;
                 }
-                if let ReduceKind::OnlineSoftmax {
-                    p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg,
-                } = red_kind
-                {
+                let pullback = red_kind.recomputed();
+                let score_inputs = match red_kind {
+                    ReduceKind::OnlineSoftmax { mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg, .. } =>
+                        Some((mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg)),
+                    _ => pullback.map(|p| {
+                        let ScoreTransform { mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg, .. } = p.scores;
+                        (mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg)
+                    }),
+                };
+                if let Some((mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg)) = score_inputs {
                     used_softmax = true;
                     let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("OnlineSoftmax M exceeds u32".into())
@@ -8564,38 +8678,6 @@ fn lower_tiled_schedule_impl(
                     } else {
                         None
                     };
-                    let p_v = view_by_id[&p_view];
-                    let p_st = view_storage[&p_view];
-                    let l_v = view_by_id[&sum_view];
-                    let l_st = view_storage[&sum_view];
-                    let mut r_ids = vec![*src, *dst, sum_view];
-                    r_ids.extend(
-                        [
-                            mask_view,
-                            bias_view,
-                            score_cfg.q_seg_view,
-                            score_cfg.kv_seg_view,
-                            score_cfg.q_start_view,
-                        ]
-                        .into_iter()
-                        .flatten(),
-                    );
-                    let mut w_ids = vec![*dst, p_view, sum_view];
-                    if let Some(av) = acc_view {
-                        r_ids.push(av);
-                        w_ids.push(av);
-                    }
-                    let smem_reads = filter_mutable_views(&view_storage, &r_ids);
-                    let smem_writes = filter_mutable_views(&view_storage, &w_ids);
-                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
-                    emit_role_local_tid(&mut body, span, "%r_row");
-                    let l_o = format!("L_SM_{op_idx}");
-                    let l_oe = format!("L_SME_{op_idx}");
-                    let l_m = format!("L_SMM_{op_idx}");
-                    let l_me = format!("L_SMME_{op_idx}");
-                    let l_p = format!("L_SMP_{op_idx}");
-                    let l_pe = format!("L_SMPE_{op_idx}");
                     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
                     let emit_load_u32 = |body: &mut Vec<Line>, vid: BufferId, idx_reg: &str, dst_reg: &str| -> Result<(), ScheduleLowerError> {
                         let v = view_by_id[&vid];
@@ -8619,6 +8701,12 @@ fn lower_tiled_schedule_impl(
                         if let Some((inv_cap, cap_bits)) = softcap_pair {
                             body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(inv_cap))]));
                             body.emit(Line::scalar(Alu::TanhF32, "%f_a", [vreg_op("%f_a")]));
+                            if pullback.is_some_and(|p| matches!(p.output, PullbackOutput::Gradient { .. })) {
+                                body.emit(Line::scalar(Alu::NegF32, "%f_alpha", [vreg_op("%f_a")]));
+                                body.emit(Line::scalar(Alu::FmaF32, "%f_alpha", [
+                                    vreg_op("%f_alpha"), vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(1.0f32.to_bits())),
+                                ]));
+                            }
                             body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(cap_bits))]));
                         }
                         if let Some(bv_id) = bias_view {
@@ -8692,400 +8780,378 @@ fn lower_tiled_schedule_impl(
                         }
                         Ok(())
                     };
-                    body.emit(Line::scalar(Alu::MovF32, "%f_sc", [ins::Operand::Imm(ins::Imm::F32(scale_bits))]));
-                    body.emit(Line::Label(l_o.to_string()));
-                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_row"), imm(m_rows as u64)]));
-                    body.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_oe.to_string() }));
-                    body.emit(Line::scalar(Alu::MulLoU32, "%r_off", [vreg_op("%r_row"), imm(n_cols as u64)]));
-                    body.emit(Line::scalar(Alu::SetpEqU32, "%p_qok", [vreg_op("%r_tid"), vreg_op("%r_tid")]));
-                    if let Some((q_tm, q_axis, q_gdim, need_tail)) = q_coord_info {
-                        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_qpos", [vreg_op("%r_row")]));
-                        emit_tile_axis_terms(&mut body, q_tm, q_axis, "%rd_qpos", tiled_ctx.active_loop_trips)?;
-                        if need_tail {
-                            body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_qpos"), imm(q_gdim)]));
+                    let emit_query = |body: &mut Vec<Line>| -> Result<(), ScheduleLowerError> {
+                        body.emit(Line::scalar(Alu::SetpEqU32, "%p_qok", [vreg_op("%r_tid"), vreg_op("%r_tid")]));
+                        if let Some((q_tm, q_axis, q_gdim, need_tail)) = q_coord_info {
+                            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_qpos", [vreg_op("%r_row")]));
+                            emit_tile_axis_terms(body, q_tm, q_axis, "%rd_qpos", tiled_ctx.active_loop_trips)?;
+                            if need_tail {
+                                body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_qpos"), imm(q_gdim)]));
+                                body.emit(Line::scalar(Alu::AndPred, "%p_qok", [vreg_op("%p_qok"), vreg_op("%p_tchk")]));
+                            }
+                        } else if need_kv_pos {
+                            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_qpos", [vreg_op("%r_row")]));
+                        }
+                        if need_kv_pos
+                            && let Some(qst_id) = score_cfg.q_start_view
+                        {
+                            body.emit(Line::scalar(Alu::MovU32, "%r_idx", [imm(0)]));
+                            emit_load_u32(body, qst_id, "%r_idx", "%r_tmp")?;
+                            body.emit(Line::scalar(Alu::CvtS64S32, "%rd_tmp", [vreg_op("%r_tmp")]));
+                            body.emit(Line::scalar(Alu::AddU64, "%rd_qpos", [vreg_op("%rd_qpos"), vreg_op("%rd_tmp")]));
+                        }
+                        if let Some(qseg_id) = score_cfg.q_seg_view {
+                            emit_load_u32(body, qseg_id, "%r_row", "%r_qseg")?;
+                            body.emit(Line::scalar(Alu::SetpNeU32, "%p_tchk", [vreg_op("%r_qseg"), imm(0)]));
                             body.emit(Line::scalar(Alu::AndPred, "%p_qok", [vreg_op("%p_qok"), vreg_op("%p_tchk")]));
                         }
-                    } else if need_kv_pos {
-                        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_qpos", [vreg_op("%r_row")]));
-                    }
-                    if need_kv_pos
-                        && let Some(qst_id) = score_cfg.q_start_view
-                    {
-                        body.emit(Line::scalar(Alu::MovU32, "%r_idx", [imm(0)]));
-                        emit_load_u32(&mut body, qst_id, "%r_idx", "%r_tmp")?;
-                        body.emit(Line::scalar(Alu::CvtS64S32, "%rd_tmp", [vreg_op("%r_tmp")]));
-                        body.emit(Line::scalar(Alu::AddU64, "%rd_qpos", [vreg_op("%rd_qpos"), vreg_op("%rd_tmp")]));
-                    }
-                    if let Some(qseg_id) = score_cfg.q_seg_view {
-                        emit_load_u32(&mut body, qseg_id, "%r_row", "%r_qseg")?;
-                        body.emit(Line::scalar(Alu::SetpNeU32, "%p_tchk", [vreg_op("%r_qseg"), imm(0)]));
-                        body.emit(Line::scalar(Alu::AndPred, "%p_qok", [vreg_op("%p_qok"), vreg_op("%p_tchk")]));
-                    }
-                    body.emit(Line::scalar(Alu::MovF32, "%f_m", [ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
-                    body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
-                    body.emit(Line::Label(l_m.to_string()));
-                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(n_cols as u64)]));
-                    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_me.to_string() }));
-                    emit_softmax_logit(&mut body, "%f_b")?;
-                    body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::MaxF32, dst: "%f_m".into(), srcs: vec![vreg_op("%f_m"), vreg_op("%f_a")] }));
-                    body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                    body.emit(Line::instruction(Typed::Bra { target: l_m.to_string() }));
-                    body.emit(Line::Label(l_me.to_string()));
-                    body.emit(Line::scalar(Alu::MovF32, "%f_a", [ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
-                    body.emit(Line::scalar(Alu::MovF32, "%f_l", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                    if let Some(&(_, depth, ..)) = active_loops.last() {
-                        let l_init = format!("L_SM_INIT_{op_idx}");
-                        body.emit(Line::scalar(Alu::SetpEqU64, "%p_first", [vreg_op(&format!("%rd_lp{depth}")), imm(0)]));
-                        body.emit(Line::guarded("%p_first", false, Typed::Bra { target: l_init.to_string() }));
-                        let (mg, mp) = emit_view_elem_addr(
-                            &mut body, dst_v, dst_st, consumer_ring_view_off.get(dst).copied(),
-                            &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_load_elem_f32_default(
-                            &mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a", f32::NEG_INFINITY,
-                        )?;
-                        let (lg, lp) = emit_view_elem_addr(
-                            &mut body, l_v, l_st, consumer_ring_view_off.get(&sum_view).copied(),
-                            &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_load_elem_f32(&mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
-                        body.emit(Line::Label(l_init.to_string()));
-                    } else {
-                        body.emit(Line::scalar(Alu::SetpEqU32, "%p_first", [vreg_op("%r_tid"), vreg_op("%r_tid")]));
-                    }
-                    body.emit(Line::scalar(Alu::MaxF32, "%f_b", [vreg_op("%f_a"), vreg_op("%f_m")]));
-                    let (mg2, mp2) = emit_view_elem_addr(
-                        &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                    )?;
-                    emit_store_elem_f32(&mut body, mg2, mp2, DrainMode::Store, if mg2 { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_b")?;
-                    body.emit(Line::scalar(Alu::SetpEqF32, "%p_tchk", [vreg_op("%f_a"), vreg_op("%f_b")]));
-                    body.emit(Line::scalar(Alu::SubF32, "%f_alpha", [vreg_op("%f_a"), vreg_op("%f_b")]));
-                    body.emit(Line::guarded("%p_tchk", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_alpha".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                    body.emit(Line::scalar(Alu::MulF32, "%f_alpha", [vreg_op("%f_alpha"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
-                    body.emit(Line::scalar(Alu::Ex2F32, "%f_alpha", [vreg_op("%f_alpha")]));
-                    body.emit(Line::scalar(Alu::MulF32, "%f_l", [vreg_op("%f_l"), vreg_op("%f_alpha")]));
-                    if let Some(av_id) = acc_view {
-                        let av = view_by_id[&av_id];
-                        let ast = view_storage[&av_id];
-                        let dv = u32::try_from(av.shape[1]).map_err(|_| {
-                            ScheduleLowerError::UnsupportedFeature("OnlineSoftmax acc Dv exceeds u32".into())
-                        })?;
-                        let l_a = format!("L_SMA_{op_idx}");
-                        let l_ast = format!("L_SMAST_{op_idx}");
-                        let l_ae = format!("L_SMAE_{op_idx}");
-                        body.emit(Line::scalar(Alu::MulLoU32, "%r_col", [vreg_op("%r_row"), imm(dv.into())]));
+                        Ok(())
+                    };
+                    if let ReduceKind::OnlineSoftmax { p_view, sum_view, acc_view, .. } = red_kind {
+                        let p_v = view_by_id[&p_view];
+                        let p_st = view_storage[&p_view];
+                        let l_v = view_by_id[&sum_view];
+                        let l_st = view_storage[&sum_view];
+                        let mut r_ids = vec![*src, *dst, sum_view];
+                        r_ids.extend(
+                            [
+                                mask_view,
+                                bias_view,
+                                score_cfg.q_seg_view,
+                                score_cfg.kv_seg_view,
+                                score_cfg.q_start_view,
+                            ]
+                            .into_iter()
+                            .flatten(),
+                        );
+                        let mut w_ids = vec![*dst, p_view, sum_view];
+                        if let Some(av) = acc_view {
+                            r_ids.push(av);
+                            w_ids.push(av);
+                        }
+                        let smem_reads = filter_mutable_views(&view_storage, &r_ids);
+                        let smem_writes = filter_mutable_views(&view_storage, &w_ids);
+                        emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                        hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
+                        emit_role_local_tid(&mut body, span, "%r_row");
+                        let l_o = format!("L_SM_{op_idx}");
+                        let l_oe = format!("L_SME_{op_idx}");
+                        let l_m = format!("L_SMM_{op_idx}");
+                        let l_me = format!("L_SMME_{op_idx}");
+                        let l_p = format!("L_SMP_{op_idx}");
+                        let l_pe = format!("L_SMPE_{op_idx}");
+                        body.emit(Line::scalar(Alu::MovF32, "%f_sc", [ins::Operand::Imm(ins::Imm::F32(scale_bits))]));
+                        body.emit(Line::Label(l_o.to_string()));
+                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_row"), imm(m_rows as u64)]));
+                        body.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_oe.to_string() }));
+                        body.emit(Line::scalar(Alu::MulLoU32, "%r_off", [vreg_op("%r_row"), imm(n_cols as u64)]));
+                        emit_query(&mut body)?;
+                        body.emit(Line::scalar(Alu::MovF32, "%f_m", [ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
                         body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
-                        body.emit(Line::Label(l_a.to_string()));
-                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(dv.into())]));
-                        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_ae.to_string() }));
-                        body.emit(Line::scalar(Alu::AddU32, "%r_idx", [vreg_op("%r_col"), vreg_op("%r_k")]));
-                        body.emit(Line::scalar(Alu::MovF32, "%f_a", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                        body.emit(Line::guarded("%p_first", false, Typed::Bra { target: l_ast.to_string() }));
-                        let (ag, ap) = emit_view_elem_addr(
-                            &mut body, av, ast, consumer_ring_view_off.get(&av_id).copied(),
-                            &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_load_elem_f32(&mut body, ag, ap, if ag { "%rd_a" } else { "%r_saddr" }, av.dtype, "%f_a")?;
-                        body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_alpha")]));
-                        body.emit(Line::Label(l_ast.to_string()));
-                        let (ag2, ap2) = emit_view_elem_addr(
-                            &mut body, av, ast, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_store_elem_f32(&mut body, ag2, ap2, DrainMode::Store, if ag2 { "%rd_a" } else { "%r_saddr" }, av.dtype, "%f_a")?;
+                        body.emit(Line::Label(l_m.to_string()));
+                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(n_cols as u64)]));
+                        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_me.to_string() }));
+                        emit_softmax_logit(&mut body, "%f_b")?;
+                        body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::MaxF32, dst: "%f_m".into(), srcs: vec![vreg_op("%f_m"), vreg_op("%f_a")] }));
                         body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                        body.emit(Line::instruction(Typed::Bra { target: l_a.to_string() }));
-                        body.emit(Line::Label(l_ae.to_string()));
-                    }
-                    body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
-                    body.emit(Line::Label(l_p.to_string()));
-                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(n_cols as u64)]));
-                    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_pe.to_string() }));
-                    emit_softmax_logit(&mut body, "%f_alpha")?;
-                    body.emit(Line::scalar(Alu::SubF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_b")]));
-                    // Guard BEFORE LOG2_E/ex2 so all-masked or `-inf`-biased tiles never evaluate `-inf - (-inf) = NaN`
-                    // and visible biases down to `-f32::MAX` subtract `m_new` cleanly before scaling by `LOG2_E`.
-                    body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                    body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
-                    body.emit(Line::scalar(Alu::Ex2F32, "%f_a", [vreg_op("%f_a")]));
-                    body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                    let (pg, pp) = emit_view_elem_addr(
-                        &mut body, p_v, p_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                    )?;
-                    emit_store_elem_f32(&mut body, pg, pp, DrainMode::Store, if pg { "%rd_a" } else { "%r_saddr" }, p_v.dtype, "%f_a")?;
-                    body.emit(Line::scalar(Alu::AddF32, "%f_l", [vreg_op("%f_l"), vreg_op("%f_a")]));
-                    body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                    body.emit(Line::instruction(Typed::Bra { target: l_p.to_string() }));
-                    body.emit(Line::Label(l_pe.to_string()));
-                    let (lg2, lp2) = emit_view_elem_addr(
-                        &mut body, l_v, l_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                    )?;
-                    emit_store_elem_f32(&mut body, lg2, lp2, DrainMode::Store, if lg2 { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
-                    body.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_row"), imm(span.threads as u64)]));
-                    body.emit(Line::instruction(Typed::Bra { target: l_o.to_string() }));
-                    body.emit(Line::Label(l_oe.to_string()));
-                    consumer_ring_view_off.remove(dst);
-                    consumer_ring_view_off.remove(&p_view);
-                    consumer_ring_view_off.remove(&sum_view);
-                    if let Some(av) = acc_view {
-                        consumer_ring_view_off.remove(&av);
-                    }
-                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
-                    if guarded {
-                        body.emit(Line::Label(skip.to_string()));
-                    }
-                    continue;
-                }
-                if let Some(RecomputedPullback { gradient: dp_view, stats, save, scores, output }) = red_kind.recomputed() {
-                    let ScoreTransform { mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2 } = scores;
-                    let lse_view = stats.value;
-                    if !(rime_schedule::tile_graph::AttentionScoreConfig { lse_tail_view: None, ..score_cfg }).is_default() {
-                        return Err(ScheduleLowerError::UnsupportedFeature(
-                            "score transformation needs projected coordinates".into(),
-                        ));
-                    }
-                    used_softmax = true;
-                    let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("SoftmaxBwd M exceeds u32".into())
-                    })?;
-                    let n_cols = u32::try_from(src_v.shape[1]).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("SoftmaxBwd N exceeds u32".into())
-                    })?;
-                    let dp_v = view_by_id[&dp_view];
-                    let dp_st = view_storage[&dp_view];
-                    let dp_ring = consumer_ring_view_off.get(&dp_view).copied();
-                    let lse_v = view_by_id[&lse_view];
-                    let lse_st = view_storage[&lse_view];
-                    let lse_ring = consumer_ring_view_off.get(&lse_view).copied();
-                    let kv_tail_info: Option<(&ViewTileMap, usize, u64)> =
-                        if let Some((kv_vid, kv_axis)) = kv_bounds_from
-                            && let Some(&kv_tm) = tile_map_by_id.get(&kv_vid)
-                            && tiled_report.views_needing_tail_bounds.contains(&kv_vid)
-                        {
-                            Some((kv_tm, kv_axis, kv_tm.global_shape[kv_axis]))
+                        body.emit(Line::instruction(Typed::Bra { target: l_m.to_string() }));
+                        body.emit(Line::Label(l_me.to_string()));
+                        body.emit(Line::scalar(Alu::MovF32, "%f_a", [ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
+                        body.emit(Line::scalar(Alu::MovF32, "%f_l", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                        if let Some(&(_, depth, ..)) = active_loops.last() {
+                            let l_init = format!("L_SM_INIT_{op_idx}");
+                            body.emit(Line::scalar(Alu::SetpEqU64, "%p_first", [vreg_op(&format!("%rd_lp{depth}")), imm(0)]));
+                            body.emit(Line::guarded("%p_first", false, Typed::Bra { target: l_init.to_string() }));
+                            let (mg, mp) = emit_view_elem_addr(
+                                &mut body, dst_v, dst_st, consumer_ring_view_off.get(dst).copied(),
+                                &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32_default(
+                                &mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a", f32::NEG_INFINITY,
+                            )?;
+                            let (lg, lp) = emit_view_elem_addr(
+                                &mut body, l_v, l_st, consumer_ring_view_off.get(&sum_view).copied(),
+                                &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(&mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
+                            body.emit(Line::Label(l_init.to_string()));
                         } else {
-                            None
-                        };
-                    let mut r_ids = vec![*src];
-                    let mut w_ids = vec![*dst];
-                    red_kind.visit_auxiliary_views(|id, read| {
-                        if read { r_ids.push(id); } else { w_ids.push(id); }
-                        Ok::<_, ScheduleLowerError>(())
-                    })?;
-                    let smem_reads = filter_mutable_views(&view_storage, &r_ids);
-                    let smem_writes = filter_mutable_views(&view_storage, &w_ids);
-                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
-                    emit_role_local_tid(&mut body, span, "%r_row");
-                    let l_o = format!("L_SB_{op_idx}");
-                    let l_oe = format!("L_SBE_{op_idx}");
-                    let l_k = format!("L_SBK_{op_idx}");
-                    let l_ke = format!("L_SBKE_{op_idx}");
-                    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
-                    body.emit(Line::scalar(Alu::MovF32, "%f_sc", [ins::Operand::Imm(ins::Imm::F32(scale_bits))]));
-                    body.emit(Line::Label(l_o.to_string()));
-                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_row"), imm(m_rows as u64)]));
-                    body.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_oe.to_string() }));
-                    body.emit(Line::scalar(Alu::MulLoU32, "%r_off", [vreg_op("%r_row"), imm(n_cols as u64)]));
-                    let (lg, lp) = emit_view_elem_addr(
-                        &mut body, lse_v, lse_st, lse_ring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                    )?;
-                    emit_load_elem_f32_default(
-                        &mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, lse_v.dtype, "%f_l", f32::NEG_INFINITY,
-                    )?;
-                    // `%p_first` holds `lse[row].is_finite()` (false for ±inf / NaN -> zero P & dS).
-                    body.emit(Line::scalar(Alu::AbsF32, "%f_alpha", [vreg_op("%f_l")]));
-                    body.emit(Line::scalar(Alu::SetpLtF32, "%p_first", [vreg_op("%f_alpha"), ins::Operand::Imm(ins::Imm::F32(0x7F800000))]));
-                    if let PullbackOutput::Gradient { d_view, d_out_view, .. } = output {
-                        let dv = view_by_id[&d_view];
-                        let dst_s = view_storage[&d_view];
-                        let d_ring = consumer_ring_view_off.get(&d_view).copied();
-                        let (dg, dp_pred) = emit_view_elem_addr(
-                            &mut body, dv, dst_s, d_ring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_load_elem_f32(
-                            &mut body, dg, dp_pred, if dg { "%rd_a" } else { "%r_saddr" }, dv.dtype, "%f_m",
-                        )?;
-                        if let Some(vv_id) = vis_view {
-                            let vv = view_by_id[&vv_id];
-                            let vst = view_storage[&vv_id];
-                            let vring = consumer_ring_view_off.get(&vv_id).copied();
-                            let (vg, vp) = emit_view_elem_addr(
-                                &mut body, vv, vst, vring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                            )?;
-                            emit_load_elem_f32(
-                                &mut body, vg, vp, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis",
-                            )?;
+                            body.emit(Line::scalar(Alu::SetpEqU32, "%p_first", [vreg_op("%r_tid"), vreg_op("%r_tid")]));
                         }
-                        if d_out_view.is_some() {
-                            body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                        }
-                    } else {
-                        body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                        if vis_view.is_some() {
-                            body.emit(Line::scalar(Alu::MovF32, "%f_vis", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                        }
-                    }
-                    body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
-                    body.emit(Line::Label(l_k.to_string()));
-                    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(n_cols as u64)]));
-                    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_ke.to_string() }));
-                    body.emit(Line::scalar(Alu::AddU32, "%r_idx", [vreg_op("%r_off"), vreg_op("%r_k")]));
-                    // Maintain score validity strictly in `%p_vld`, keeping `%p_inb` exclusively
-                    // for `emit_view_elem_addr` memory bounds so direct GMEM mapped loads/stores
-                    // never clobber row/score validity.
-                    body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_first"), vreg_op("%p_first")]));
-                    let (sg, sp) = emit_view_elem_addr(
-                        &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                    )?;
-                    if sp {
-                        body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_inb")]));
-                    }
-                    emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
-                    body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_sc")]));
-                    if let Some(bv_id) = bias_view {
-                        let bv = view_by_id[&bv_id];
-                        let bst = view_storage[&bv_id];
-                        let bring = consumer_ring_view_off.get(&bv_id).copied();
-                        let (bg, bp) = emit_view_elem_addr(
-                            &mut body, bv, bst, bring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                        )?;
-                        if bp {
-                            body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_inb")]));
-                        }
-                        emit_load_elem_f32(&mut body, bg, bp, if bg { "%rd_a" } else { "%r_saddr" }, bv.dtype, "%f_b")?;
-                        body.emit(Line::scalar(Alu::AddF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_b")]));
-                    }
-                    body.emit(Line::scalar(Alu::SetpGtF32, "%p_tchk", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
-                    body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_tchk")]));
-                    if lse_log2 {
-                        body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
-                    }
-                    body.emit(Line::scalar(Alu::SubF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_l")]));
-                    if let Some(id) = stats.residual {
-                        let (global, pred) = emit_view_elem_addr(
-                            &mut body, view_by_id[&id], view_storage[&id], consumer_ring_view_off.get(&id).copied(),
-                            &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_load_elem_f32(&mut body, global, pred, if global { "%rd_a" } else { "%r_saddr" }, ScalarDType::F32, "%f_b")?;
-                        body.binary(crate::codegen::inst::ScalarOp::SubF32, "%f_a", "%f_a", "%f_b");
-                    }
-                    if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
-                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false, tiled_ctx.active_loop_trips)?;
-                        body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_inb")]));
-                    }
-                    if let Some(mv_id) = mask_view {
-                        let mv = view_by_id[&mv_id];
-                        let mst = view_storage[&mv_id];
-                        let mring = consumer_ring_view_off.get(&mv_id).copied();
-                        let (mg, mp) = emit_view_elem_addr(
-                            &mut body, mv, mst, mring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                        )?;
-                        if mp {
-                            body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_inb")]));
-                        }
-                        emit_load_elem_f32(&mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, mv.dtype, "%f_b")?;
-                        body.emit(Line::scalar(Alu::SetpGtF32, "%p_tchk", [vreg_op("%f_b"), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                        body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_tchk")]));
-                    }
-                    body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                    if !lse_log2 {
-                        body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
-                    }
-                    body.emit(Line::scalar(Alu::Ex2F32, "%f_a", [vreg_op("%f_a")]));
-                    body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                    // Load dP[row, k] -> %f_b (memory predicate `%p_inb` does not touch `%p_vld`).
-                    let (dpg, dpp) = emit_view_elem_addr(
-                        &mut body, dp_v, dp_st, dp_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                    )?;
-                    emit_load_elem_f32(&mut body, dpg, dpp, if dpg { "%rd_a" } else { "%r_saddr" }, dp_v.dtype, "%f_b")?;
-                    if let PullbackOutput::Gradient { d_out_view, .. } = output {
-                        let p_view = save.ok_or_else(|| ScheduleLowerError::Emit("missing probability output".into()))?.view;
-                        if vis_view.is_some() {
-                            // Exact singleton row handling (`vis_acc <= 1.0`): forces `P = 1.0`
-                            // on the sole visible key and `dS = 0.0` bit-exact even when forward
-                            // LSE rounded differently in f64 vs f32.
-                            body.emit(Line::scalar(Alu::SetpLeF32, "%p_tchk", [vreg_op("%f_vis"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
-                            body.emit(Line::scalar(Alu::AndPred, "%p_tchk", [vreg_op("%p_tchk"), vreg_op("%p_vld")]));
-                            body.emit(Line::guarded("%p_tchk", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x3F800000))] }));
-                        }
-                        if d_out_view.is_some() {
-                            body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::FmaF32, dst: "%f_acc".into(), srcs: vec![vreg_op("%f_a"), vreg_op("%f_b"), vreg_op("%f_acc")] }));
-                        }
-                        let pv = view_by_id[&p_view];
-                        let pst = view_storage[&p_view];
-                        let (pg, pp) = emit_view_elem_addr(
-                            &mut body, pv, pst, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_store_elem_f32(&mut body, pg, pp, DrainMode::Store, if pg { "%rd_a" } else { "%r_saddr" }, pv.dtype, "%f_a")?;
-                        body.emit(Line::scalar(Alu::SubF32, "%f_b", [vreg_op("%f_b"), vreg_op("%f_m")]));
-                        body.emit(Line::scalar(Alu::MulF32, "%f_b", [vreg_op("%f_a"), vreg_op("%f_b")]));
-                        body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_b".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                        if vis_view.is_some() {
-                            body.emit(Line::scalar(Alu::SetpLeF32, "%p_tchk", [vreg_op("%f_vis"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
-                            body.emit(Line::guarded("%p_tchk", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_b".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                        }
-                        if let PullbackOutput::Gradient { dbias_view: Some(id), .. } = output {
-                            let (g, p) = emit_view_elem_addr(
-                                &mut body, view_by_id[&id], view_storage[&id], None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                            )?;
-                            emit_store_elem_f32(&mut body, g, p, DrainMode::Store, if g { "%rd_a" } else { "%r_saddr" }, view_by_id[&id].dtype, "%f_b")?;
-                        }
-                        body.binary(crate::codegen::inst::ScalarOp::MulF32, "%f_b", "%f_b", "%f_sc");
-                        let (dsg, dsp) = emit_view_elem_addr(
-                            &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                        )?;
-                        emit_store_elem_f32(&mut body, dsg, dsp, drain_mode, if dsg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_b")?;
-                    } else {
-                        body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::FmaF32, dst: "%f_acc".into(), srcs: vec![vreg_op("%f_a"), vreg_op("%f_b"), vreg_op("%f_acc")] }));
-                        if vis_view.is_some() {
-                            body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::AddF32, dst: "%f_vis".into(), srcs: vec![vreg_op("%f_vis"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))] }));
-                        }
-                    }
-                    body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                    body.emit(Line::instruction(Typed::Bra { target: l_k.to_string() }));
-                    body.emit(Line::Label(l_ke.to_string()));
-                    if output == PullbackOutput::Dot {
-                        let (dg, dp_out) = emit_view_elem_addr(
+                        body.emit(Line::scalar(Alu::MaxF32, "%f_b", [vreg_op("%f_a"), vreg_op("%f_m")]));
+                        let (mg2, mp2) = emit_view_elem_addr(
                             &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                         )?;
-                        emit_store_elem_f32(&mut body, dg, dp_out, drain_mode, if dg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_acc")?;
-                        if let Some(vv_id) = vis_view {
-                            let vv = view_by_id[&vv_id];
-                            let vst = view_storage[&vv_id];
-                            let (vg, vp) = emit_view_elem_addr(
-                                &mut body, vv, vst, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                        emit_store_elem_f32(&mut body, mg2, mp2, DrainMode::Store, if mg2 { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_b")?;
+                        body.emit(Line::scalar(Alu::SetpEqF32, "%p_tchk", [vreg_op("%f_a"), vreg_op("%f_b")]));
+                        body.emit(Line::scalar(Alu::SubF32, "%f_alpha", [vreg_op("%f_a"), vreg_op("%f_b")]));
+                        body.emit(Line::guarded("%p_tchk", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_alpha".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                        body.emit(Line::scalar(Alu::MulF32, "%f_alpha", [vreg_op("%f_alpha"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
+                        body.emit(Line::scalar(Alu::Ex2F32, "%f_alpha", [vreg_op("%f_alpha")]));
+                        body.emit(Line::scalar(Alu::MulF32, "%f_l", [vreg_op("%f_l"), vreg_op("%f_alpha")]));
+                        if let Some(av_id) = acc_view {
+                            let av = view_by_id[&av_id];
+                            let ast = view_storage[&av_id];
+                            let dv = u32::try_from(av.shape[1]).map_err(|_| {
+                                ScheduleLowerError::UnsupportedFeature("OnlineSoftmax acc Dv exceeds u32".into())
+                            })?;
+                            let l_a = format!("L_SMA_{op_idx}");
+                            let l_ast = format!("L_SMAST_{op_idx}");
+                            let l_ae = format!("L_SMAE_{op_idx}");
+                            body.emit(Line::scalar(Alu::MulLoU32, "%r_col", [vreg_op("%r_row"), imm(dv.into())]));
+                            body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
+                            body.emit(Line::Label(l_a.to_string()));
+                            body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(dv.into())]));
+                            body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_ae.to_string() }));
+                            body.emit(Line::scalar(Alu::AddU32, "%r_idx", [vreg_op("%r_col"), vreg_op("%r_k")]));
+                            body.emit(Line::scalar(Alu::MovF32, "%f_a", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                            body.emit(Line::guarded("%p_first", false, Typed::Bra { target: l_ast.to_string() }));
+                            let (ag, ap) = emit_view_elem_addr(
+                                &mut body, av, ast, consumer_ring_view_off.get(&av_id).copied(),
+                                &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                             )?;
-                            emit_store_elem_f32(&mut body, vg, vp, DrainMode::Store, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis")?;
-                            consumer_ring_view_off.remove(&vv_id);
+                            emit_load_elem_f32(&mut body, ag, ap, if ag { "%rd_a" } else { "%r_saddr" }, av.dtype, "%f_a")?;
+                            body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_alpha")]));
+                            body.emit(Line::Label(l_ast.to_string()));
+                            let (ag2, ap2) = emit_view_elem_addr(
+                                &mut body, av, ast, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(&mut body, ag2, ap2, DrainMode::Store, if ag2 { "%rd_a" } else { "%r_saddr" }, av.dtype, "%f_a")?;
+                            body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
+                            body.emit(Line::instruction(Typed::Bra { target: l_a.to_string() }));
+                            body.emit(Line::Label(l_ae.to_string()));
                         }
-                    }
-                    if let PullbackOutput::Gradient { d_out_view: Some(dov_id), .. } = output {
-                        let dov = view_by_id[&dov_id];
-                        let dost = view_storage[&dov_id];
-                        let (dog, dop) = emit_view_elem_addr(
-                            &mut body, dov, dost, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                        body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
+                        body.emit(Line::Label(l_p.to_string()));
+                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(n_cols as u64)]));
+                        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_pe.to_string() }));
+                        emit_softmax_logit(&mut body, "%f_alpha")?;
+                        body.emit(Line::scalar(Alu::SubF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_b")]));
+                        // Guard BEFORE LOG2_E/ex2 so all-masked or `-inf`-biased tiles never evaluate `-inf - (-inf) = NaN`
+                        // and visible biases down to `-f32::MAX` subtract `m_new` cleanly before scaling by `LOG2_E`.
+                        body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                        body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
+                        body.emit(Line::scalar(Alu::Ex2F32, "%f_a", [vreg_op("%f_a")]));
+                        body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                        let (pg, pp) = emit_view_elem_addr(
+                            &mut body, p_v, p_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                         )?;
-                        emit_store_elem_f32(
-                            &mut body,
-                            dog,
-                            dop,
-                            DrainMode::Store,
-                            if dog { "%rd_a" } else { "%r_saddr" },
-                            dov.dtype,
-                            "%f_acc",
+                        emit_store_elem_f32(&mut body, pg, pp, DrainMode::Store, if pg { "%rd_a" } else { "%r_saddr" }, p_v.dtype, "%f_a")?;
+                        body.emit(Line::scalar(Alu::AddF32, "%f_l", [vreg_op("%f_l"), vreg_op("%f_a")]));
+                        body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
+                        body.emit(Line::instruction(Typed::Bra { target: l_p.to_string() }));
+                        body.emit(Line::Label(l_pe.to_string()));
+                        let (lg2, lp2) = emit_view_elem_addr(
+                            &mut body, l_v, l_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                         )?;
-                        consumer_ring_view_off.remove(&dov_id);
+                        emit_store_elem_f32(&mut body, lg2, lp2, DrainMode::Store, if lg2 { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
+                        body.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_row"), imm(span.threads as u64)]));
+                        body.emit(Line::instruction(Typed::Bra { target: l_o.to_string() }));
+                        body.emit(Line::Label(l_oe.to_string()));
+                        consumer_ring_view_off.remove(dst);
+                        consumer_ring_view_off.remove(&p_view);
+                        consumer_ring_view_off.remove(&sum_view);
+                        if let Some(av) = acc_view {
+                            consumer_ring_view_off.remove(&av);
+                        }
+                        hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                        if guarded {
+                            body.emit(Line::Label(skip.to_string()));
+                        }
+                        continue;
                     }
-                    body.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_row"), imm(span.threads as u64)]));
-                    body.emit(Line::instruction(Typed::Bra { target: l_o.to_string() }));
-                    body.emit(Line::Label(l_oe.to_string()));
-                    consumer_ring_view_off.remove(dst);
-                    for id in red_kind.pullback_writes() { consumer_ring_view_off.remove(&id); }
-                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
-                    if guarded {
-                        body.emit(Line::Label(skip.to_string()));
+                    if let Some(RecomputedPullback { gradient: dp_view, stats, save, scores, output }) = pullback {
+                        let ScoreTransform { vis_view, lse_log2, .. } = scores;
+                        let lse_view = stats.value;
+                        let dp_v = view_by_id[&dp_view];
+                        let dp_st = view_storage[&dp_view];
+                        let dp_ring = consumer_ring_view_off.get(&dp_view).copied();
+                        let lse_v = view_by_id[&lse_view];
+                        let lse_st = view_storage[&lse_view];
+                        let lse_ring = consumer_ring_view_off.get(&lse_view).copied();
+                        let mut r_ids = vec![*src];
+                        let mut w_ids = vec![*dst];
+                        red_kind.visit_auxiliary_views(|id, read| {
+                            if read { r_ids.push(id); } else { w_ids.push(id); }
+                            Ok::<_, ScheduleLowerError>(())
+                        })?;
+                        let smem_reads = filter_mutable_views(&view_storage, &r_ids);
+                        let smem_writes = filter_mutable_views(&view_storage, &w_ids);
+                        emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                        hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
+                        emit_role_local_tid(&mut body, span, "%r_row");
+                        let l_o = format!("L_SB_{op_idx}");
+                        let l_oe = format!("L_SBE_{op_idx}");
+                        let l_k = format!("L_SBK_{op_idx}");
+                        let l_ke = format!("L_SBKE_{op_idx}");
+                        body.emit(Line::scalar(Alu::MovF32, "%f_sc", [ins::Operand::Imm(ins::Imm::F32(scale_bits))]));
+                        body.emit(Line::Label(l_o.to_string()));
+                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_row"), imm(m_rows as u64)]));
+                        body.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_oe.to_string() }));
+                        body.emit(Line::scalar(Alu::MulLoU32, "%r_off", [vreg_op("%r_row"), imm(n_cols as u64)]));
+                        emit_query(&mut body)?;
+                        let (lg, lp) = emit_view_elem_addr(
+                            &mut body, lse_v, lse_st, lse_ring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32_default(
+                            &mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, lse_v.dtype, "%f_l", f32::NEG_INFINITY,
+                        )?;
+                        // `%p_first` holds `lse[row].is_finite()` (false for ±inf / NaN -> zero P & dS).
+                        body.emit(Line::scalar(Alu::AbsF32, "%f_alpha", [vreg_op("%f_l")]));
+                        body.emit(Line::scalar(Alu::SetpLtF32, "%p_first", [vreg_op("%f_alpha"), ins::Operand::Imm(ins::Imm::F32(0x7F800000))]));
+                        body.emit(Line::scalar(Alu::AndPred, "%p_qok", [vreg_op("%p_qok"), vreg_op("%p_first")]));
+                        if let PullbackOutput::Gradient { d_view, d_out_view, .. } = output {
+                            let dv = view_by_id[&d_view];
+                            let dst_s = view_storage[&d_view];
+                            let d_ring = consumer_ring_view_off.get(&d_view).copied();
+                            let (dg, dp_pred) = emit_view_elem_addr(
+                                &mut body, dv, dst_s, d_ring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(
+                                &mut body, dg, dp_pred, if dg { "%rd_a" } else { "%r_saddr" }, dv.dtype, "%f_m",
+                            )?;
+                            if let Some(vv_id) = vis_view {
+                                let vv = view_by_id[&vv_id];
+                                let vst = view_storage[&vv_id];
+                                let vring = consumer_ring_view_off.get(&vv_id).copied();
+                                let (vg, vp) = emit_view_elem_addr(
+                                    &mut body, vv, vst, vring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                                )?;
+                                emit_load_elem_f32(
+                                    &mut body, vg, vp, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis",
+                                )?;
+                            }
+                            if d_out_view.is_some() {
+                                body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                            }
+                        } else {
+                            body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                            if vis_view.is_some() {
+                                body.emit(Line::scalar(Alu::MovF32, "%f_vis", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                            }
+                        }
+                        body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
+                        body.emit(Line::Label(l_k.to_string()));
+                        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_k"), imm(n_cols as u64)]));
+                        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: l_ke.to_string() }));
+                        emit_softmax_logit(&mut body, "%f_b")?;
+                        if lse_log2 {
+                            body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
+                        }
+                        body.emit(Line::scalar(Alu::SubF32, "%f_a", [vreg_op("%f_a"), vreg_op("%f_l")]));
+                        if let Some(id) = stats.residual {
+                            let (global, pred) = emit_view_elem_addr(
+                                &mut body, view_by_id[&id], view_storage[&id], consumer_ring_view_off.get(&id).copied(),
+                                &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(&mut body, global, pred, if global { "%rd_a" } else { "%r_saddr" }, ScalarDType::F32, "%f_b")?;
+                            body.binary(crate::codegen::inst::ScalarOp::SubF32, "%f_a", "%f_a", "%f_b");
+                        }
+                        body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                        if !lse_log2 {
+                            body.emit(Line::scalar(Alu::MulF32, "%f_a", [vreg_op("%f_a"), ins::Operand::Imm(ins::Imm::F32(log2e_bits))]));
+                        }
+                        body.emit(Line::scalar(Alu::Ex2F32, "%f_a", [vreg_op("%f_a")]));
+                        body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                        // Load dP[row, k] -> %f_b (memory predicate `%p_inb` does not touch `%p_vld`).
+                        let (dpg, dpp) = emit_view_elem_addr(
+                            &mut body, dp_v, dp_st, dp_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, dpg, dpp, if dpg { "%rd_a" } else { "%r_saddr" }, dp_v.dtype, "%f_b")?;
+                        if let PullbackOutput::Gradient { d_out_view, .. } = output {
+                            let p_view = save.ok_or_else(|| ScheduleLowerError::Emit("missing probability output".into()))?.view;
+                            if vis_view.is_some() {
+                                // Exact singleton row handling (`vis_acc <= 1.0`): forces `P = 1.0`
+                                // on the sole visible key and `dS = 0.0` bit-exact even when forward
+                                // LSE rounded differently in f64 vs f32.
+                                body.emit(Line::scalar(Alu::SetpLeF32, "%p_tchk", [vreg_op("%f_vis"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
+                                body.emit(Line::scalar(Alu::AndPred, "%p_tchk", [vreg_op("%p_tchk"), vreg_op("%p_vld")]));
+                                body.emit(Line::guarded("%p_tchk", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_a".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x3F800000))] }));
+                            }
+                            if d_out_view.is_some() {
+                                body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::FmaF32, dst: "%f_acc".into(), srcs: vec![vreg_op("%f_a"), vreg_op("%f_b"), vreg_op("%f_acc")] }));
+                            }
+                            let pv = view_by_id[&p_view];
+                            let pst = view_storage[&p_view];
+                            let (pg, pp) = emit_view_elem_addr(
+                                &mut body, pv, pst, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(&mut body, pg, pp, DrainMode::Store, if pg { "%rd_a" } else { "%r_saddr" }, pv.dtype, "%f_a")?;
+                            body.emit(Line::scalar(Alu::SubF32, "%f_b", [vreg_op("%f_b"), vreg_op("%f_m")]));
+                            body.emit(Line::scalar(Alu::MulF32, "%f_b", [vreg_op("%f_a"), vreg_op("%f_b")]));
+                            body.emit(Line::guarded("%p_vld", true, Typed::Scalar { op: Alu::MovF32, dst: "%f_b".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                            if vis_view.is_some() {
+                                body.emit(Line::scalar(Alu::SetpLeF32, "%p_tchk", [vreg_op("%f_vis"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
+                                body.emit(Line::guarded("%p_tchk", false, Typed::Scalar { op: Alu::MovF32, dst: "%f_b".into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+                            }
+                            if let PullbackOutput::Gradient { dbias_view: Some(id), .. } = output {
+                                let (g, p) = emit_view_elem_addr(
+                                    &mut body, view_by_id[&id], view_storage[&id], None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                                )?;
+                                emit_store_elem_f32(&mut body, g, p, DrainMode::Store, if g { "%rd_a" } else { "%r_saddr" }, view_by_id[&id].dtype, "%f_b")?;
+                            }
+                            if softcap_pair.is_some() {
+                                body.emit(Line::guarded("%p_vld", false, Typed::Scalar {
+                                    op: Alu::MulF32, dst: "%f_b".into(), srcs: vec![vreg_op("%f_b"), vreg_op("%f_alpha")],
+                                }));
+                            }
+                            body.binary(crate::codegen::inst::ScalarOp::MulF32, "%f_b", "%f_b", "%f_sc");
+                            let (dsg, dsp) = emit_view_elem_addr(
+                                &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(&mut body, dsg, dsp, drain_mode, if dsg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_b")?;
+                        } else {
+                            body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::FmaF32, dst: "%f_acc".into(), srcs: vec![vreg_op("%f_a"), vreg_op("%f_b"), vreg_op("%f_acc")] }));
+                            if vis_view.is_some() {
+                                body.emit(Line::guarded("%p_vld", false, Typed::Scalar { op: Alu::AddF32, dst: "%f_vis".into(), srcs: vec![vreg_op("%f_vis"), ins::Operand::Imm(ins::Imm::F32(0x3F800000))] }));
+                            }
+                        }
+                        body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
+                        body.emit(Line::instruction(Typed::Bra { target: l_k.to_string() }));
+                        body.emit(Line::Label(l_ke.to_string()));
+                        if output == PullbackOutput::Dot {
+                            let (dg, dp_out) = emit_view_elem_addr(
+                                &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(&mut body, dg, dp_out, drain_mode, if dg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_acc")?;
+                            if let Some(vv_id) = vis_view {
+                                let vv = view_by_id[&vv_id];
+                                let vst = view_storage[&vv_id];
+                                let (vg, vp) = emit_view_elem_addr(
+                                    &mut body, vv, vst, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                                )?;
+                                emit_store_elem_f32(&mut body, vg, vp, DrainMode::Store, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis")?;
+                                consumer_ring_view_off.remove(&vv_id);
+                            }
+                        }
+                        if let PullbackOutput::Gradient { d_out_view: Some(dov_id), .. } = output {
+                            let dov = view_by_id[&dov_id];
+                            let dost = view_storage[&dov_id];
+                            let (dog, dop) = emit_view_elem_addr(
+                                &mut body, dov, dost, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(
+                                &mut body,
+                                dog,
+                                dop,
+                                DrainMode::Store,
+                                if dog { "%rd_a" } else { "%r_saddr" },
+                                dov.dtype,
+                                "%f_acc",
+                            )?;
+                            consumer_ring_view_off.remove(&dov_id);
+                        }
+                        body.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_row"), imm(span.threads as u64)]));
+                        body.emit(Line::instruction(Typed::Bra { target: l_o.to_string() }));
+                        body.emit(Line::Label(l_oe.to_string()));
+                        consumer_ring_view_off.remove(dst);
+                        for id in red_kind.pullback_writes() { consumer_ring_view_off.remove(&id); }
+                        hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                        if guarded {
+                            body.emit(Line::Label(skip.to_string()));
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 if matches!(red_kind, ReduceKind::RmsNorm { .. } | ReduceKind::RmsNormBwd { .. }) {
                     used_softmax = true;
@@ -11932,6 +11998,53 @@ mod tests {
                 assert!(output.iter().all(|&val| val == 0.0));
             } else {
                 assert_eq!(output, &b[offset..offset + n]);
+            }
+        }
+    }
+
+    #[test]
+    fn capped_causal_pullback_includes_the_sink_only_on_live_rows() {
+        use rime_schedule::tile_graph::{FlashAttentionConfig, SinksKind, build_tiled_bhsd_flash_attention_bwd};
+        let mask = vec![1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1];
+        let score = 2.0 * 1.0f32.tanh();
+        let slope = 0.5 * (1.0 - 1.0f32.tanh().powi(2));
+        let keys = [1.0f32, 1.0, 0.0, 2.0];
+        for (sinks, lse_log2) in [(SinksKind::PerHead, true), (SinksKind::PerQuery, false)] {
+            let cfg = FlashAttentionConfig {
+                batch: 1, num_q_heads: 1, num_kv_heads: 1, seq_q: 4, seq_kv: 4, head_dim: 4,
+                tile_q: 4, tile_kv: 4, io_dtype: ScalarDType::F32, out_dtype: ScalarDType::F32,
+                scale_bits: 0.5f32.to_bits(), softcap_bits: 2.0f32.to_bits(), causal: true,
+                window_left: None, window_right: None, bias: None,
+                mask: Some((1, 1, ScalarDType::Bool)), sinks, has_segment_ids: false, has_q_start: false, lse_log2,
+            };
+            let program = build_tiled_bhsd_flash_attention_bwd("capped", cfg, MemorySpace::Smem, 32, GridRemap::Identity).unwrap();
+            let target = TargetSm::Sm90a;
+            let compiled = NvidiaPtxLowerer.lower_tiled(&program, &target).unwrap();
+            audit_protocol(&compiled.kernel, &compiled.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+            let lse = keys.map(|count| {
+                if count == 0.0 { return f32::NEG_INFINITY; }
+                let normalizer = score + (count + 1.0).ln();
+                if lse_log2 { normalizer * std::f32::consts::LOG2_E } else { normalizer }
+            });
+            let count = if sinks == SinksKind::PerHead { 1 } else { 4 };
+            let values = [1.0f32, 0.0, 0.0, 0.0].repeat(4);
+            let result = crate::codegen::machine::launch::try_run_ptx_stmts(
+                compiled.kernel.body.stmts().unwrap(), Some("smem_sched"), program.schedule.grid, [1; 3], 32, compiled.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_arg_5", "p_arg_6",
+                    "p_ret_0", "p_ret_1", "p_ret_2", "p_ret_3"]),
+                vec![
+                    to_f32_bytes(&[1.0; 16]), to_f32_bytes(&[1.0; 16]), to_f32_bytes(&values), to_f32_bytes(&values),
+                    to_f32_bytes(&lse), mask.clone(), to_f32_bytes(&vec![score; count]),
+                    vec![0; 64], vec![0; 64], vec![0; 64], vec![0; 4 * count],
+                ],
+            ).unwrap();
+            let grad = keys.map(|n| n / (n + 1.0).powi(2));
+            for (i, x) in read_f32s(&result.buffers[7]).into_iter().enumerate() {
+                assert!((x - grad[i / 4] * slope).abs() < 1e-5, "dQ[{i}] = {x}");
+            }
+            for (i, x) in read_f32s(&result.buffers[10]).into_iter().enumerate() {
+                let expected = if count == 1 { -grad.iter().sum::<f32>() } else { -grad[i] };
+                assert!((x - expected).abs() < 1e-5, "sink gradient[{i}] = {x}");
             }
         }
     }

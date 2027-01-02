@@ -458,26 +458,28 @@ pub(super) fn emit_softmax_gradient(
         StatAddress,
         StatAddress,
     ),
-    (pair_smem_dsts, mut publish_waits, sparse_bits, _aux_off): (
-        Option<PairedStores>, Vec<Line>, bool, u32,
+    (pair_smem_dsts, mut publish_waits, sparse_bits): (
+        Option<PairedStores>, Vec<Line>, bool,
     ),
 ) -> Result<(), ScheduleLowerError> {
     let emit_stats_addr =
         |body: &mut Vec<Line>, dst_reg: &str, info: StatAddress, add_off: Option<&str>| {
-            let (static_off, rb) = info.unwrap_or((0, None));
+            let (static_off, rb) = info.ok_or_else(|| ScheduleLowerError::Emit(format!("missing statistics for {dst_reg}")))?;
             emit_ring_or_static_smem_addr(body, dst_reg, static_off, rb);
             if let Some(off_reg) = add_off {
                 body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op(off_reg)]));
             }
+            Ok::<_, ScheduleLowerError>(())
         };
     let emit_stats_wg_addr = |body: &mut Vec<Line>, dst_reg: &str, info: StatAddress| {
-        emit_stats_addr(body, dst_reg, info, None);
+        emit_stats_addr(body, dst_reg, info, None)?;
         body.emit_all([
             Line::scalar(Alu::SelpU32, "%r_step_a", [imm(256), imm(0), vreg_op("%p_is_wg1")]),
             Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op("%r_step_a")]),
         ]);
+        Ok::<_, ScheduleLowerError>(())
     };
-    let ex2 = if spec.accurate { Alu::Ex2F32 } else { Alu::Ex2FtzF32 };
+    let ex2 = Alu::ex2(spec.accurate);
     let r_p32: Vec<String> = (0..32u32).map(|i| format!("%r_p{i}")).collect();
     let r_p32_ref: Vec<&str> = r_p32.iter().map(String::as_str).collect();
     let req_sl = |sl: Option<&TmemSlice>, msg: &str| sl.map(|s| s.start).ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
@@ -554,9 +556,9 @@ pub(super) fn emit_softmax_gradient(
             let s_groups = block_q / 8;
             let source = format!("%f_rv{}_", src_v.id);
             let s_bank = if dst_v.dtype == ScalarDType::F32 { format!("%f_rv{}_", dst_v.id) } else { source.clone() };
-            emit_stats_addr(body, "%r_lse_addr", lse_ring, Some("%r_q_col_off"));
+            emit_stats_addr(body, "%r_lse_addr", lse_ring, Some("%r_q_col_off"))?;
             if spec.residual {
-                emit_stats_addr(body, "%r_lt_addr", lse_tail_ring, Some("%r_q_col_off"));
+                emit_stats_addr(body, "%r_lt_addr", lse_tail_ring, Some("%r_q_col_off"))?;
             }
             let emit_body = |body: &mut Vec<Line>, masked: bool| {
                 for g in 0..s_groups {
@@ -625,7 +627,7 @@ pub(super) fn emit_softmax_gradient(
             let (p_vid, p_dt) = p_view_info.ok_or_else(|| ScheduleLowerError::Emit("register pullback requires p_view".into()))?;
             let unpack_p = p_dt != ScalarDType::F32;
             let p_bank = format!("%{}_rv{p_vid}_", if unpack_p { "r" } else { "f" });
-            emit_stats_addr(body, "%r_d_addr", d_ring, Some("%r_q_col_off"));
+            emit_stats_addr(body, "%r_d_addr", d_ring, Some("%r_q_col_off"))?;
             if spec.output_only && !unpack_p {
                 emit_whole_tile_pred(body, spec);
             }
@@ -687,9 +689,9 @@ pub(super) fn emit_softmax_gradient(
             body.emit(Line::scalar(Alu::AddU32, "%r_q_tok", [vreg_op("%r_q"), vreg_op("%r_wg_q_off")]));
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
             emit_column_mask(body, spec, "%r_q_tok", 64);
-            emit_stats_wg_addr(body, "%r_lse_addr", lse_ring);
+            emit_stats_wg_addr(body, "%r_lse_addr", lse_ring)?;
             if spec.residual {
-                emit_stats_wg_addr(body, "%r_lt_addr", lse_tail_ring);
+                emit_stats_wg_addr(body, "%r_lt_addr", lse_tail_ring)?;
             }
             emit_tmem_ld_issue_at(body, "%r_tmem_s_row", 0, 32, ("%f_p", 0));
             for half in 0..2u32 {
@@ -725,7 +727,7 @@ pub(super) fn emit_softmax_gradient(
             let dp_col = req_sl(s_slice, "pullback requires TMEM dp slice")?;
             let dst = dst_slice.ok_or_else(|| ScheduleLowerError::Emit("missing pullback output".into()))?;
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
-            emit_stats_wg_addr(body, "%r_d_addr", d_ring);
+            emit_stats_wg_addr(body, "%r_d_addr", d_ring)?;
             // One dP vector matches one eight-column statistics panel.
             // Issue its successor while evaluating the current pullback.
             emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 8, ("%f_s", 0));
@@ -783,7 +785,7 @@ pub(super) fn emit_softmax_gradient(
                 req_sl(aux_slice, "Pair pullback requires TMEM dp slice")?,
             );
             let (p_off, ds_off, ds_dq_off) = pair_smem_dsts.ok_or_else(|| ScheduleLowerError::Emit("Pair pullback requires SMEM p/ds offsets".into()))?;
-            emit_stats_addr(body, "%r_st_addr", lse_ring, None);
+            emit_stats_addr(body, "%r_st_addr", lse_ring, None)?;
             body.emit_all([
                 Line::scalar(Alu::ShlB32, "%r_step_a", [vreg_op("%r_half"), imm(7)]),
                 Line::scalar(Alu::AddU32, "%r_st_addr", [vreg_op("%r_st_addr"), vreg_op("%r_step_a")]),
@@ -869,11 +871,11 @@ pub(super) fn emit_softmax_gradient(
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
             emit_column_mask(body, spec, "%r_q_tok", 64);
-            emit_stats_wg_addr(body, "%r_lse_addr", lse_ring);
+            emit_stats_wg_addr(body, "%r_lse_addr", lse_ring)?;
             if spec.residual {
-                emit_stats_wg_addr(body, "%r_lt_addr", lse_tail_ring);
+                emit_stats_wg_addr(body, "%r_lt_addr", lse_tail_ring)?;
             }
-            emit_stats_wg_addr(body, "%r_d_addr", d_ring);
+            emit_stats_wg_addr(body, "%r_d_addr", d_ring)?;
             for ch in 0..4u32 {
                 let col_base = ch * 16;
                 emit_tmem_ld_issue_at(body, "%r_tmem_s_row", col_base, 16, ("%f_s", 0));
