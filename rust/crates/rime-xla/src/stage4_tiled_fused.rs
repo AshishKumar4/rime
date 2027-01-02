@@ -1040,8 +1040,9 @@ mod tests {
         }
         let outcome = run(code.kernel.body.stmts().unwrap(),Some("smem_sched"),shape,&args,
             vec![encode(a),encode(w),encode(v),vec![0;16*16*4],vec![0;16*4096*2]]).unwrap();
-        let got: Vec<_> = outcome.buffers[3].chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let (words, tail) = outcome.buffers[3].as_chunks::<4>();
+        assert!(tail.is_empty());
+        let got: Vec<_> = words.iter().copied().map(f32::from_le_bytes).collect();
         assert_eq!(got,expected);
         let want = encode(hidden);
         assert_eq!(outcome.buffers[4].iter().zip(want).position(|(&got,want)| got != want), None);
