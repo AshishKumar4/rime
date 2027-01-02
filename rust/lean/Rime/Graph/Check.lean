@@ -438,7 +438,7 @@ theorem empty_spec {p : Program} {us : List (alloc.vec.Vec Std.Usize)} (h : User
 
 theorem multiple_spec (x unit : Std.U64) :
     core.num.U64.is_multiple_of x unit ⦃ b => b = true ↔ x.val % unit.val = 0 ⦄ :=
-  core.num.U64.is_multiple_of.spec x unit
+  WP.spec_mono (core.num.U64.is_multiple_of.spec x unit) fun _ h => by rw [h]
 
 /-- Where a plan puts workspace tensor `t`: at whole blocks and inside the workspace. -/
 def Placed (p : Program) (plan : Plan) (unit t : ℕ) : Prop :=

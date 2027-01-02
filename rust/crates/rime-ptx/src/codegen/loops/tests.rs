@@ -358,7 +358,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
     let loops = one(vec![buffer(Ty::Bf16, rows * columns)], buffer(Ty::F32, columns), part);
-    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[], scalars: &[] };
+    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[], initial: &[], scalars: &[] };
     let mut sums = vec![0.0; columns as usize];
     let input: Vec<_> = (0..rows * columns).flat_map(|at| {
         let x = ((at * 19) % 137) as f32;
@@ -6358,7 +6358,7 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         };
         let phase_written = write::write_phases(&phases, &facts, device).expect("write_phases col_var");
         assert_eq!(phase_written.turns, written.turns, "write_phases must share multi-stage turn bound");
-        let buffers = Buffers { inputs: &col_var.inputs, outputs: &col_var.outputs, in_place: &[], scalars: &[] };
+        let buffers = Buffers { inputs: &col_var.inputs, outputs: &col_var.outputs, in_place: &[], initial: &[], scalars: &[] };
         let kernel =
             certified(Emitter::Loops, written, &buffers, (BLOCK, 0), facts, LoopsLaunch::default()).expect("certify col_var");
         let x: Vec<f32> = (0..(rows * k_len * cols) as usize).map(|i| ((i * 13) % 29) as f32 - 14.0).collect();

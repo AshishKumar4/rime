@@ -19,17 +19,17 @@ const WARP: u32 = super::write::WARP as u32;
 pub struct StableOrder {
     slots: u32,
     buckets: u32,
-    pub threads: u32,
-    pub chunks: u32,
+    threads: u32,
+    chunks: u32,
     tiles: u32,
     turns: u32,
     uses_pdl: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OrderPass {
-    Histogram,
-    Scatter,
+pub struct OrderPass {
+    order: StableOrder,
+    scatter: bool,
 }
 
 impl StableOrder {
@@ -60,8 +60,8 @@ impl StableOrder {
     pub fn blocks(self) -> u32 { self.tiles * self.chunks }
 
     pub fn passes(self) -> impl Iterator<Item = OrderPass> {
-        (self.scratch_bytes() != 0).then_some(OrderPass::Histogram).into_iter()
-            .chain([OrderPass::Scatter])
+        (self.scratch_bytes() != 0).then_some(OrderPass { order: self, scatter: false })
+            .into_iter().chain([OrderPass { order: self, scatter: true }])
     }
 
     pub fn scratch_bytes(self) -> u64 {
@@ -69,8 +69,7 @@ impl StableOrder {
         else { u64::from(self.chunks) * u64::from(self.tiles) * u64::from(self.threads) * 4 }
     }
 
-    pub fn plan(self, pass: OrderPass, facts: NvidiaTargetFacts) -> Result<(FormalKernelAbi, LegalizedIsaPlan), LoopsError> {
-        let scatter = pass == OrderPass::Scatter;
+    fn plan(self, scatter: bool, facts: NvidiaTargetFacts) -> Result<(FormalKernelAbi, LegalizedIsaPlan), LoopsError> {
         let words = |n: u32| Buffer { ty: Ty::S32, count: n.into() };
         let rows = words(self.slots);
         let outputs = [rows, rows, words(self.buckets), rows];
@@ -99,13 +98,12 @@ impl StableOrder {
 
     /// Every tile streams its slots once. Each placement CTA also
     /// reads the histogram of every bucket tile through its own.
-    pub fn work(self, pass: OrderPass) -> rime_facts::work::Work {
+    fn work(self, scan: bool) -> rime_facts::work::Work {
         let items = f64::from(self.slots);
         let buckets = f64::from(self.buckets);
         let tiles = f64::from(self.tiles);
-        let scan = pass == OrderPass::Scatter;
         let histogram = !scan || self.scratch_bytes() == 0;
-        let counter_reads = if scan { self.scratch_bytes() as f64 * (tiles + 1.0) / 2.0 } else { 0.0 };
+        let counter_reads = if scan { self.scratch_bytes() as f64 * f64::from(self.chunks) * (tiles + 1.0) / 2.0 } else { 0.0 };
         let counter_writes = if scan { 0.0 } else { self.scratch_bytes() as f64 };
         let writes = if scan { 4.0 * (3.0 * items + buckets) } else { 0.0 };
         let rounds = f64::from(u32::from(scan) + u32::from(histogram));
@@ -126,9 +124,19 @@ impl StableOrder {
         }
     }
 
-    pub fn emit(self, pass: OrderPass, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
-        let (abi, isa) = self.plan(pass, facts)?;
-        let written = self.write(pass, &abi, facts);
+}
+impl OrderPass {
+    pub fn publishes_results(self) -> bool { self.scatter }
+
+    pub fn work(self) -> rime_facts::work::Work { self.order.work(self.scatter) }
+
+    pub fn plan(self, facts: NvidiaTargetFacts) -> Result<(FormalKernelAbi, LegalizedIsaPlan), LoopsError> {
+        self.order.plan(self.scatter, facts)
+    }
+
+    pub fn emit(self, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+        let (abi, isa) = self.plan(facts)?;
+        let written = self.order.write(self.scatter, &abi, facts);
         emit_checked(Emitter::Loops, facts, written, abi, isa)
     }
 }
@@ -261,7 +269,7 @@ impl Block {
 }
 
 impl StableOrder {
-    fn write(self, pass: OrderPass, abi: &FormalKernelAbi, facts: NvidiaTargetFacts) -> Written {
+    fn write(self, scatter: bool, abi: &FormalKernelAbi, facts: NvidiaTargetFacts) -> Written {
         use ScalarOp::*;
         let mut block = Block(Writer::new(facts.target_sm));
         let params: Vec<_> = (0..abi.param_roles.len()).map(|i| format!("p{i}")).collect();
@@ -289,7 +297,7 @@ impl StableOrder {
             let local = b.value(RemU32, [reg(&key), imm(self.threads)]);
             (slot, key, local, valid)
         };
-        let local_hist = pass == OrderPass::Histogram || self.scratch_bytes() == 0;
+        let local_hist = !scatter || self.scratch_bytes() == 0;
         let (count, earlier, previous) = if local_hist {
             block.write_shared(cell.clone(), &zero);
             block.barrier();
@@ -303,7 +311,7 @@ impl StableOrder {
             block.barrier();
             let count = block.load(Space::Shared, cell.clone());
             block.barrier();
-            if pass == OrderPass::Histogram {
+            if !scatter {
                 let index = block.value(MadLoU32, [reg(&cta), imm(self.threads), reg(&tid)]);
                 let addr = block.global(&ptr[1], &index);
                 block.0.instruction(PtxInst::Store { space: Space::Global, ty: PtxType::U32, addr, src: vec![reg(&count)] });
@@ -352,7 +360,7 @@ impl StableOrder {
             (count, earlier, previous)
         };
 
-        if pass == OrderPass::Scatter {
+        if scatter {
             let prefix = block.prefix(&smem, &tid, &count, self.threads);
             let start = block.value(AddU32, [reg(&prefix), reg(&previous)]);
             let active = block.value(SetpLtU32, [reg(&bin), imm(self.buckets)]);
