@@ -404,12 +404,12 @@ pub(crate) fn emit_strided_u32_loop(
     (lbl, end_lbl, pred): (&str, &str, &str),
     emit_body: impl FnOnce(&mut Vec<Line>),
 ) {
-    body.emit(Line::scalar(Alu::MovU32, &idx, [vreg_op(&init)]));
+    body.emit(Line::scalar(Alu::MovU32, idx, [vreg_op(init)]));
     body.emit(Line::Label(lbl.to_string()));
-    body.emit(Line::scalar(Alu::SetpGeU32, &pred, [vreg_op(&idx), imm(limit as u64)]));
+    body.emit(Line::scalar(Alu::SetpGeU32, pred, [vreg_op(idx), imm(limit as u64)]));
     body.emit(Line::guarded(pred, false, Typed::Bra { target: end_lbl.to_string() }));
     emit_body(body);
-    body.emit(Line::scalar(Alu::AddU32, &idx, [vreg_op(&idx), imm(step as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, idx, [vreg_op(idx), imm(step as u64)]));
     body.emit(Line::instruction(Typed::Bra { target: lbl.to_string() }));
     body.emit(Line::Label(end_lbl.to_string()));
 }

@@ -4589,7 +4589,7 @@ pub(super) fn emit_composed_place(
     (dst, base): (&str, &str),
     (row, col, tmp): (&str, &str, &str),
 ) {
-    crate::codegen::cute::emit_composed_addr(body, composed, (dst, base), (row, col, tmp, col));
+    crate::codegen::cute::emit_composed_addr(body, composed, (dst, base), (vreg_op(row), col, tmp, col));
 }
 
 /// Whether a forward CTA with `%r_seq_kv == 0` or `%r_kv >= %r_kv_end` can fast-exit before `mbarrier.init`,

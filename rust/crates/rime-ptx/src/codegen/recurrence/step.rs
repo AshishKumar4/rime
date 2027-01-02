@@ -567,7 +567,7 @@ impl StepStripe {
                 };
                 if let Some(scale) = decay {
                     for s in &states {
-                        body.emit(Line::scalar(Alu::MulF32, &s, [vreg_op(&s), vreg_op(&scale)]));
+                        body.emit(Line::scalar(Alu::MulF32, s, [vreg_op(s), vreg_op(scale)]));
                     }
                 }
             }
@@ -576,7 +576,7 @@ impl StepStripe {
             if writing {
                 for (c, s) in states.iter().enumerate() {
                     if req.has_state_in {
-                        body.emit(Line::scalar(Alu::FmaF32, &s, [vreg_op("%f_kv"), vreg_op(&format!("%f_dv{c}")), vreg_op(&s)]));
+                        body.emit(Line::scalar(Alu::FmaF32, s, [vreg_op("%f_kv"), vreg_op(&format!("%f_dv{c}")), vreg_op(s)]));
                     } else {
                         body.emit(Line::scalar(Alu::MulF32, s, [vreg_op("%f_kv"), vreg_op(&format!("%f_dv{c}"))]));
                     }
@@ -607,11 +607,11 @@ impl StepStripe {
                 let q_addr = displaced("%r_saddr", (layout.q_off + smem_step) as i32);
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_qv".into()], addr: q_addr }));
                 for (c, s) in states.iter().enumerate() {
-                    body.emit(Line::scalar(Alu::FmaF32, &format!("%f_y{c}"), [vreg_op("%f_qv"), vreg_op(&s), vreg_op(&format!("%f_y{c}"))]));
+                    body.emit(Line::scalar(Alu::FmaF32, &format!("%f_y{c}"), [vreg_op("%f_qv"), vreg_op(s), vreg_op(&format!("%f_y{c}"))]));
                 }
             } else {
                 for (c, s) in states.iter().enumerate() {
-                    body.emit(Line::scalar(Alu::FmaF32, &format!("%f_vhat{c}"), [vreg_op("%f_kv"), vreg_op(&s), vreg_op(&format!("%f_vhat{c}"))]));
+                    body.emit(Line::scalar(Alu::FmaF32, &format!("%f_vhat{c}"), [vreg_op("%f_kv"), vreg_op(s), vreg_op(&format!("%f_vhat{c}"))]));
                 }
             }
         }
@@ -756,7 +756,7 @@ fn emit_step_f32_copy_or_zero(
         body.emit(Line::guarded("%p_cdone", false, Typed::Bra { target: end_lbl.to_string() }));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_cp"), imm(4)]));
         if let Some(s) = src {
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&s), vreg_op("%rd_off")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(s), vreg_op("%rd_off")]));
             emit_pred_v4_f32(body, false, None, "%p_sin_unal", "%rd_ptr", 0, ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], &format!("{tag}L"));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(dst), vreg_op("%rd_off")]));
             emit_pred_v4_f32(body, true, None, "%p_sout_unal", "%rd_ptr", 0, ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], &format!("{tag}S"));
@@ -776,7 +776,7 @@ fn emit_step_f32_copy_or_zero(
         body.emit(Line::guarded("%p_cdone", false, Typed::Bra { target: end_lbl.to_string() }));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_cp"), imm(4)]));
         if let Some(s) = src {
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&s), vreg_op("%rd_off")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(s), vreg_op("%rd_off")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_h".into()], addr: ins::Addr::from("%rd_ptr") }));
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(dst), vreg_op("%rd_off")]));
@@ -1285,9 +1285,9 @@ fn emit_bwd_col_dot_loop(
                 if !matches!(decay, DecayKind::None) {
                     body.emit(Line::scalar(Alu::MulF32, &v, [vreg_op(&v), vreg_op(&dec)]));
                 }
-                body.emit(Line::scalar(Alu::FmaF32, &acc, [vreg_op(&k), vreg_op(&v), vreg_op(&acc)]));
+                body.emit(Line::scalar(Alu::FmaF32, acc, [vreg_op(&k), vreg_op(&v), vreg_op(acc)]));
             } else {
-                body.emit(Line::scalar(Alu::FmaF32, &acc, [vreg_op(&k), vreg_op(&v), vreg_op(&acc)]));
+                body.emit(Line::scalar(Alu::FmaF32, acc, [vreg_op(&k), vreg_op(&v), vreg_op(acc)]));
                 if write_decayed {
                     body.emit(Line::scalar(Alu::MulF32, &v, [vreg_op(&v), vreg_op(&dec)]));
                     if dv > 1 {
@@ -1324,13 +1324,13 @@ fn emit_bwd_col_dot_loop(
         let dec = if matches!(decay, DecayKind::PerKeyDim) { "%f_dec" } else { "%f_g_head" };
         if apply_decay_to_load {
             if !matches!(decay, DecayKind::None) {
-                body.emit(Line::scalar(Alu::MulF32, &val_prefix, [vreg_op(&val_prefix), vreg_op(&dec)]));
+                body.emit(Line::scalar(Alu::MulF32, val_prefix, [vreg_op(val_prefix), vreg_op(dec)]));
             }
             body.emit(Line::scalar(Alu::FmaF32, acc, [vreg_op("%f_kv"), vreg_op(val_prefix), vreg_op(acc)]));
         } else {
             body.emit(Line::scalar(Alu::FmaF32, acc, [vreg_op("%f_kv"), vreg_op(val_prefix), vreg_op(acc)]));
             if write_decayed {
-                body.emit(Line::scalar(Alu::MulF32, &val_prefix, [vreg_op(&val_prefix), vreg_op(&dec)]));
+                body.emit(Line::scalar(Alu::MulF32, val_prefix, [vreg_op(val_prefix), vreg_op(dec)]));
                 body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(val_prefix)], addr: ins::Addr::from("%rd_ptr") }));
             }
         }
@@ -2076,7 +2076,7 @@ impl StageTransfer {
                     body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(columns as u64)]));
                     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_{tag}HE_{stream}_{j}") }));
                     body.emit(Line::scalar(Alu::MadLoU32, "%r_soff", [vreg_op("%r_i"), imm(size as u64), imm((j * columns * size) as u64)]));
-                    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&shared), vreg_op("%r_soff")]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(shared), vreg_op("%r_soff")]));
                     body.emit(Line::scalar(Alu::AddU32, "%r_hc", [vreg_op(offset), vreg_op("%r_i")]));
                     if j > 0 {
                         body.emit(Line::scalar(Alu::AddU32, "%r_hc", [vreg_op("%r_hc"), imm((j * stride) as u64)]));

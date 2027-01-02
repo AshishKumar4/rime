@@ -767,7 +767,7 @@ pub const fn encode_tcgen05_idesc(dtype: MmaDType, tile_m: u32, tile_n: u32) -> 
 ///   (`active_pred = false`) and must predicate off SMEM/global writes without branching around
 ///   `.sync.aligned` TMEM instructions.
 pub fn emit_tcgen05_local_row_map(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_m: u32,
     tid_reg: &str,
     warp_reg: &str,

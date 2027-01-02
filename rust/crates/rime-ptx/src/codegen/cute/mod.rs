@@ -117,7 +117,7 @@ mod tests {
                 &mut body,
                 layout,
                 ("%r_dst", "%r_base"),
-                ("%r_row", "%r_col", "%r_ta", "%r_tb"),
+                (crate::codegen::inst::register("%r_row"), "%r_col", "%r_ta", "%r_tb"),
             );
             body.extend([
                 "mul.wide.u32 %rd_off, %r_i, 4;".into(),

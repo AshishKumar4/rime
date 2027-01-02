@@ -143,7 +143,7 @@ impl WalkBody<'_> {
     pub(super) fn emit_share(&self, body: &mut Vec<Line>, grads: &[String], i: u32) {
         body.emit(Line::scalar(Alu::MovF32, "%f_gs", [vreg_op(&grads[0])]));
         for grad in &grads[1..] {
-            body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op(&grad)]));
+            body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op(grad)]));
         }
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_gs")], addr: ins::Addr { base: vreg_op("%r_share"), offset: (i * self.layout.threads * 4) as i64 } }));
     }
@@ -238,7 +238,7 @@ impl WalkBody<'_> {
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_o", [vreg_op("%r_o"), imm(turn as u64)]));
                 body.emit(Line::scalar(Alu::ShlB32, "%r_x", [vreg_op("%r_o"), imm(2)]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_x", [vreg_op("%r_x"), vreg_op("%r_smem")]));
-                body.emit(Line::scalar(Alu::MovF32, &value, [ins::Operand::Imm(ins::Imm::F32(0))]));
+                body.emit(Line::scalar(Alu::MovF32, value, [ins::Operand::Imm(ins::Imm::F32(0))]));
                 body.emit(Line::guarded("%p_o", false, Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec![value.to_string().into()], addr: ins::Addr { base: vreg_op("%r_x"), offset: (sums) as i64 } }));
             }
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_k"), imm(u64::from(rows) * self.layout.row_bytes())]));
@@ -284,7 +284,7 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_x"), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_sp", [vreg_op(&Scratch::Partials.register()), vreg_op("%rd_el")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_sp", [vreg_op(Scratch::Partials.register()), vreg_op("%rd_el")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_sp") }));
             body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op("%f_v")]));
             body.emit(Line::scalar(Alu::AddU32, "%r_s", [vreg_op("%r_s"), imm(1)]));

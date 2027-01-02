@@ -186,7 +186,7 @@ pub fn emit_swizzled_smem_v4(
     regs: [&str; 4],
     pred: Option<&str>,
 ) {
-    emit_composed_addr(body, composed, (dst_addr, base), (row, col_bytes, tmp_a, tmp_b));
+    emit_composed_addr(body, composed, (dst_addr, base), (register(row), col_bytes, tmp_a, tmp_b));
     let addr = dst_addr.into();
     let ty = crate::codegen::ir::PtxType::B32;
     let space = crate::codegen::inst::Space::Shared;

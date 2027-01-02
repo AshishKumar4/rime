@@ -1090,14 +1090,14 @@ pub(crate) const fn row_bank_bits(row_bytes: u32) -> (u32, u32) {
 pub(crate) fn emit_row_bank_swizzle(
     body: &mut impl EmitPtx,
     offset: &str,
-    row_reg: &str,
+    row: crate::codegen::inst::Operand,
     tmp: &str,
     row_bytes: u32,
 ) {
     let (shift, mask) = row_bank_bits(row_bytes);
     if mask != 0 {
         body.emit_all([
-            Line::scalar(Alu::ShlB32, tmp, [vreg_op(row_reg), imm(shift.into())]),
+            Line::scalar(Alu::ShlB32, tmp, [row, imm(shift.into())]),
             Line::scalar(Alu::AndB32, tmp, [vreg_op(tmp), imm(mask.into())]),
             Line::scalar(Alu::XorB32, offset, [vreg_op(offset), vreg_op(tmp)]),
         ]);

@@ -81,7 +81,7 @@ pub fn emit_composed_addr(
     body: &mut impl EmitPtx,
     composed: &ComposedLayout,
     (dst, base): (&str, &str),
-    (row, col_bytes, tmp_a, tmp_b): (&str, &str, &str, &str),
+    (row, col_bytes, tmp_a, tmp_b): (crate::codegen::inst::Operand, &str, &str, &str),
 ) {
     let shape = dimensions(composed);
     if shape.len() == 3 {
@@ -91,7 +91,7 @@ pub fn emit_composed_addr(
         composed.layout.stride.flatten(&mut stride);
         let atom_stride = stride[1] as u32;
         if num_atoms <= 1 {
-            body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(atom_bytes.into()), vreg_op(col_bytes)]));
+            body.emit(Line::scalar(Alu::MadLoU32, dst, [row, imm(atom_bytes.into()), vreg_op(col_bytes)]));
         } else {
             if atom_bytes.is_power_of_two() {
                 let shift = atom_bytes.trailing_zeros();
@@ -101,7 +101,7 @@ pub fn emit_composed_addr(
                 body.emit(Line::scalar(Alu::DivU32, tmp_a, [vreg_op(col_bytes), imm(atom_bytes.into())]));
                 body.emit(Line::scalar(Alu::RemU32, tmp_b, [vreg_op(col_bytes), imm(atom_bytes.into())]));
             }
-            body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(atom_bytes.into()), vreg_op(tmp_b)]));
+            body.emit(Line::scalar(Alu::MadLoU32, dst, [row, imm(atom_bytes.into()), vreg_op(tmp_b)]));
             let swz = composed.swizzle;
             let swz_hi = u32::from(swz.base()) + u32::from(swz.shift()) + u32::from(swz.bits());
             let stride_preserves_swz = swz.bits() == 0
@@ -119,7 +119,7 @@ pub fn emit_composed_addr(
         }
     } else {
         let row_bytes = shape[0] as u32;
-        body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(row_bytes.into()), vreg_op(col_bytes)]));
+        body.emit(Line::scalar(Alu::MadLoU32, dst, [row, imm(row_bytes.into()), vreg_op(col_bytes)]));
     }
     if composed.offset != 0 {
         body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), imm(composed.offset)]));
@@ -133,7 +133,7 @@ pub fn emit_composed_addr(
 pub fn emit_row_swizzle(
     body: &mut impl EmitPtx,
     dst: &str,
-    row: &str,
+    row: crate::codegen::inst::Operand,
     tmp: &str,
     row_bytes: u32,
 ) {

@@ -80,7 +80,7 @@ fn load_side(
 ) {
     let req = spec.req;
     emit_tile_addr(body, core, tile, origin, "%r_dcb", CHUNK, pitch);
-    let (shift, bits) = super::chunk_bwd::bank_bits(pitch);
+    let (shift, bits) = crate::codegen::tma::row_bank_bits(pitch);
     let atom = super::chunk_bwd::tile_atom_bytes(pitch);
     let tma_mask = super::chunk_bwd::tile_swizzle(pitch).tma_xor_mask();
     for i in 0..SIDE {
@@ -103,8 +103,8 @@ fn load_side(
     }
     if load_logs {
         for i in 0..SIDE {
-            body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op(&origin), imm(i as u64)]));
-            emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim, tma_g)),
+            body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op(origin), imm(i as u64)]));
+            emit_query_exponent(body, exponent, vreg_op("%r_lr"), Some(("%r_d", req.key_dim, tma_g)),
                                 &[&format!("{logs}{i}")], "%r_saddr");
         }
     }
@@ -195,7 +195,7 @@ fn off_diagonal(
     let pow = Alu::ex2(req.accurate);
     let docs = documents_within(spec);
     let logs = |body: &mut Vec<Line>, row: &str, pair: &str| {
-        emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim, tma_g)),
+        emit_query_exponent(body, ChunkReadout::After, vreg_op(row), Some(("%r_dc", req.key_dim, tma_g)),
                             &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
     };
     let load_and_scale = |body: &mut Vec<Line>, tile: &str, key: bool, doc_pred: &str, slot: u32| {
@@ -470,7 +470,7 @@ fn factored_4x4_blocks(
     }
     body.emit(Line::scalar(Alu::ShlB32, "%r_dcb", [vreg_op("%r_d"), imm(1)]));
     emit_query_exponent(
-        body, ChunkReadout::After, "%r_anchor", Some(("%r_d", req.key_dim, tma_g)), &["%f_keep"], "%r_saddr",
+        body, ChunkReadout::After, vreg_op("%r_anchor"), Some(("%r_d", req.key_dim, tma_g)), &["%f_keep"], "%r_saddr",
     );
     load_side(body, spec, core, tma_g, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent, true);
     load_side(body, spec, core, tma_g, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After, true);
@@ -664,12 +664,12 @@ fn store_pair(
             wide(body, "%r_f1_addr");
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_left0".into(), "%f_left1".into()], addr: ins::Addr::from("%r_saddr") }));
             for (p, (score, delta)) in scores.into_iter().zip(weighted).enumerate() {
-                body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op(&col), imm(p as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op(col), imm(p as u64)]));
                 mask(body, spec, mask_kind, "%p_in");
-                body.emit(Line::scalar(Alu::NegF32, &score, [vreg_op(&score)]));
+                body.emit(Line::scalar(Alu::NegF32, score, [vreg_op(score)]));
                 body.emit(Line::guarded("%p_in", true, Typed::Scalar { op: Alu::MovF32, dst: score.to_string().into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
-                body.emit(Line::scalar(Alu::MulF32, &delta, [vreg_op(&score), vreg_op("%f_old")]));
-                body.emit(Line::scalar(Alu::MulF32, &score, [vreg_op(&score), vreg_op(&format!("%f_pair{}", first + p as u32))]));
+                body.emit(Line::scalar(Alu::MulF32, delta, [vreg_op(score), vreg_op("%f_old")]));
+                body.emit(Line::scalar(Alu::MulF32, score, [vreg_op(score), vreg_op(&format!("%f_pair{}", first + p as u32))]));
             }
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_left0"), vreg_op("%f_left1")], addr: ins::Addr::from("%r_saddr") }));
             narrow(body, "%r_s16_addr", weighted[0], weighted[1]);

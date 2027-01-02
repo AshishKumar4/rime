@@ -7350,7 +7350,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         });
         let mut lay = tile_layout(128, SwizzleMode::B128, 128, 32, true);
         lay.offset = 128;
-        emit_composed_addr(&mut body, &lay, ("%r_dst", "%r_sm"), ("%r_r0", "%r_c2", "%r_ta", "%r_tb"));
+        emit_composed_addr(&mut body, &lay, ("%r_dst", "%r_sm"), (rime_ptx::codegen::inst::register("%r_r0"), "%r_c2", "%r_ta", "%r_tb"));
         emit_cp_async(&mut body, CopyAtom::CpAsync { bytes: 16, cache_global: true }, "%r_dst", "%rd_g", Some("%r_sz"));
         emit_cp_async(&mut body, CopyAtom::CpAsync { bytes: 16, cache_global: false }, "%r_dst", "%rd_g", Some("%r_sz"));
         emit_cp_async(&mut body, CopyAtom::CpAsync { bytes: 4, cache_global: false }, "%r_dst", "%rd_g", None);
