@@ -116,6 +116,9 @@ fn lower_specialized_tiled(
     lowered.abi.validate_self().map_err(EmitError::Internal)?;
     let threads_per_block = lowered.abi.required_block[0];
     let tmem_columns = lowered.peak_tmem_columns;
+    if let Some(ring) = prog.schedule.rings.first() {
+        plan.stages = ring.stages;
+    }
     plan.smem_bytes = lowered.smem_bytes;
     plan.threads_per_block = threads_per_block;
     plan.tmem_columns = tmem_columns;
@@ -139,6 +142,41 @@ fn lower_specialized_tiled(
         params: lowered.kernel.params.clone(),
     };
     Ok((planned, lowered))
+}
+
+/// Reserve one producer warpgroup and price all consumer groups in the
+/// same register pool. Reducing the ring for occupancy only pays when
+/// the launch actually has another tile to overlap on an SM.
+fn product_ring(
+    plan: &GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
+    output_tiles: u64,
+    stage_bytes: u64,
+    stages: u32,
+    use_tma_store: bool,
+    swizzles: [SwizzleMode; 2],
+) -> ProductPipeline {
+    let use_tmem = plan.exec_family() == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let groups = if use_tmem { 1 } else { plan.tile_m.div_ceil(64) };
+    let half = u64::from(facts.smem_per_sm / 2).saturating_sub(u64::from(facts.reserved_smem_per_cta));
+    let output = if use_tma_store { 128 * 128 } else { 0 };
+    let room = half.saturating_sub(output + 256);
+    let mut depth = stages;
+    let mut copies = 1;
+    if use_tmem && output_tiles > u64::from(facts.multiprocessors)
+        && plan.tmem_columns * 2 <= facts.max_tmem_columns
+    {
+        let fit = room / stage_bytes;
+        if fit >= u64::from(stages.min(2)) {
+            depth = fit.min(u64::from(stages)) as u32;
+            copies = 2;
+        }
+    }
+    ProductPipeline::Ring {
+        stages: depth, use_tmem, consumer_threads: groups * 128,
+        consumer_regs: hopper_setmaxnreg_budgets((1 + groups) * copies, copies).1,
+        use_tma_store, swizzles,
+    }
 }
 
 fn specialized_threads_per_block(plan: &GemmLaunchPlan) -> u32 {
@@ -307,27 +345,15 @@ fn prepare_syrk_tiled(
         requested_splits: 0,
     };
     let b_syrk = spec.batch.unwrap_or(1);
-    let (mut raw_plan, a_km_swz, _) = derive_batched_gemm_plan(
+    let (raw_plan, a_km_swz, _) = derive_batched_gemm_plan(
         req,
         facts,
         (b_syrk, b_syrk),
         (spec.a_km, spec.a_km),
         BatchedSplitPolicy::None,
     )?;
-    raw_plan.threads_per_block = specialized_threads_per_block(&raw_plan);
     let syrk_tiles = u64::from(spec.m.div_ceil(raw_plan.tile_m));
     let syrk_out_tiles = u64::from(b_syrk).saturating_mul(syrk_tiles * (syrk_tiles + 1) / 2);
-    if let Some(s) = super::epilogue::blackwell_half_smem_stages(raw_plan, syrk_out_tiles, facts)
-        && let Ok((capped, _, _)) = derive_batched_gemm_plan(
-            GemmPlanRequest { requested_stages: s, ..req },
-            facts,
-            (b_syrk, b_syrk),
-            (spec.a_km, spec.a_km),
-            BatchedSplitPolicy::None,
-        )
-    {
-        raw_plan = capped;
-    }
     let mut plan = one_tile(req, raw_plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
@@ -371,42 +397,10 @@ fn prepare_syrk_tiled(
         &spec_key,
     );
     let pipeline = if use_pipelined {
-        let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        let k_tiles = spec.k.div_ceil(tile_k).max(1);
-        let consumer_threads = if use_tmem {
-            128
-        } else {
-            ((tile / 64).max(1) * 128).min(256)
-        };
-        let half_room = (u64::from(facts.smem_per_sm) / 2)
-            .saturating_sub(u64::from(facts.reserved_smem_per_cta));
-        let stage_bytes =
-            2 * dtype.byte_size_of(u64::from(tile) * u64::from(tile_k)).next_multiple_of(128);
-        let max_half_stages = if use_tmem && tile <= 128 && stage_bytes > 0 {
-            (half_room.saturating_sub(256) / stage_bytes) as u32
-        } else {
-            0
-        };
-        let eff_stages = if max_half_stages >= 2 {
-            plan.stages.min(k_tiles).min(max_half_stages).max(1)
-        } else {
-            plan.stages.min(k_tiles).max(1)
-        };
-        let fits_half = use_tmem
-            && tile <= 128
-            && stage_bytes * u64::from(eff_stages) + 256 <= half_room;
-        let consumer_regs = if use_tmem {
-            if fits_half { 216 } else { 256 }
-        } else if consumer_threads == 256 {
-            232
-        } else {
-            256
-        };
         let width = if spec.a_km { tile } else { tile_k };
-        ProductPipeline::Ring {
-            stages: eff_stages, use_tmem, consumer_threads, consumer_regs,
-            use_tma_store: false, swizzles: input_swizzles(dtype, [width; 2]),
-        }
+        let bytes = 2 * dtype.byte_size_of(u64::from(tile) * u64::from(tile_k)).next_multiple_of(128);
+        product_ring(&plan, facts, syrk_out_tiles, bytes, plan.stages.min(spec.k.div_ceil(tile_k)),
+            false, input_swizzles(dtype, [width; 2]))
     } else {
         ProductPipeline::Scan { space: MemorySpace::Smem, threads: 128 }
     };
@@ -708,31 +702,9 @@ fn prepare_chained_gemm_tiled(
     );
     let n_dims64: Vec<u64> = spec.n_dims.iter().map(|&n| u64::from(n)).collect();
     let pipeline = if use_pipelined {
-        let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        let consumer_threads = if use_tmem {
-            128
-        } else {
-            ((plan.tile_m / 64).max(1) * 128).min(256)
-        };
-        let consumer_regs = if use_tmem {
-            let half_room = (u64::from(facts.smem_per_sm) / 2)
-                .saturating_sub(u64::from(facts.reserved_smem_per_cta));
-            if plan.tmem_columns <= 256
-                && u64::from(stage_stride) * u64::from(pipe_stages) + 128 <= half_room
-            {
-                216
-            } else {
-                256
-            }
-        } else if consumer_threads == 256 {
-            232
-        } else {
-            256
-        };
-        ProductPipeline::Ring {
-            stages: pipe_stages, use_tmem, consumer_threads, consumer_regs,
-            use_tma_store: false, swizzles: input_swizzles(dtype, [plan.tile_k; 2]),
-        }
+        let tiles = u64::from(spec.m.div_ceil(plan.tile_m)) * u64::from(max_n.div_ceil(plan.tile_n));
+        product_ring(&plan, facts, tiles, stage_stride.into(), pipe_stages,
+            false, input_swizzles(dtype, [plan.tile_k; 2]))
     } else {
         let threads = if is_hopper { ((plan.tile_m / 64).max(1) * 128).min(256) } else { 128 };
         ProductPipeline::Scan { space: MemorySpace::Smem, threads }
@@ -925,24 +897,12 @@ fn prepare_batched_gemm_tiled(
     } else {
         BatchedSplitPolicy::Atomic
     };
-    let BatchedRawPlan { b_batch, b_group, req, mut raw_plan, b_kn_swz } =
+    let BatchedRawPlan { b_batch, b_group, req, raw_plan, b_kn_swz } =
         derive_batched_raw_plan(spec, facts, split_policy)?;
-    raw_plan.threads_per_block = specialized_threads_per_block(&raw_plan);
     let bg_out_tiles = u64::from(spec.batch)
         .saturating_mul(u64::from(spec.m.div_ceil(raw_plan.tile_m)))
         .saturating_mul(u64::from(spec.n.div_ceil(raw_plan.tile_n)))
         .saturating_mul(u64::from(raw_plan.splits.max(1)));
-    if let Some(s) = super::epilogue::blackwell_half_smem_stages(raw_plan, bg_out_tiles, facts)
-        && let Ok((capped, _, _)) = derive_batched_gemm_plan(
-            GemmPlanRequest { requested_stages: s, ..req },
-            facts,
-            (spec.batch, b_batch),
-            (spec.a_km, spec.b_kn),
-            split_policy,
-        )
-    {
-        raw_plan = capped;
-    }
     let mut plan = one_tile(req, raw_plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
@@ -1016,8 +976,6 @@ fn prepare_batched_gemm_tiled(
         } else {
             ((plan.tile_m / 64).max(1) * 128).min(256)
         };
-        let half_room = (u64::from(facts.smem_per_sm) / 2)
-            .saturating_sub(u64::from(facts.reserved_smem_per_cta));
         let stage_bytes = dtype.byte_size_of(u64::from(plan.tile_m) * u64::from(plan.tile_k)).next_multiple_of(128)
             + dtype.byte_size_of(u64::from(plan.tile_n) * u64::from(plan.tile_k)).next_multiple_of(128);
         let out_eb = epilogue_side_elem_bytes(spec.output_dtype);
@@ -1047,35 +1005,12 @@ fn prepare_batched_gemm_tiled(
                 GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
             )
             && (plan.splits <= 1 || spec.output_dtype == GemmOutputDType::F32);
-        let tma_store_smem = if use_tma_store { 16_384u64 } else { 0 };
-        let max_half_stages = if use_tmem && plan.tile_n <= 256 && stage_bytes > 0 {
-            (half_room.saturating_sub(tma_store_smem + 256) / stage_bytes) as u32
-        } else {
-            0
-        };
-        let eff_stages = if max_half_stages >= 2 {
-            eff_stages.min(max_half_stages)
-        } else {
-            eff_stages
-        };
-        let fits_half = use_tmem
-            && plan.tile_n <= 256
-            && stage_bytes * u64::from(eff_stages) + tma_store_smem + 256 <= half_room;
-        let consumer_regs = if use_tmem {
-            if fits_half { 216 } else { 256 }
-        } else if consumer_threads == 256 {
-            232
-        } else {
-            256
-        };
         let widths = [
             if spec.a_km { plan.tile_m } else { plan.tile_k },
             if spec.b_kn { plan.tile_n } else { plan.tile_k },
         ];
-        ProductPipeline::Ring {
-            stages: eff_stages, use_tmem, consumer_threads, consumer_regs, use_tma_store,
-            swizzles: input_swizzles(dtype, widths),
-        }
+        product_ring(&plan, facts, bg_out_tiles, stage_bytes, eff_stages,
+            use_tma_store, input_swizzles(dtype, widths))
     } else {
         let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
             ((plan.tile_m / 64).max(1) * 128).min(256)

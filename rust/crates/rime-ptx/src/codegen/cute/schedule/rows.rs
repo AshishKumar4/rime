@@ -790,28 +790,23 @@ impl VecSidePlan {
     }
 }
 
-/// Column-invariant hoisting for row programs: like `held_over_with_invariant_lanes`, except
-/// wide `Axis::Slots(n > 16)` entries are left unhoisted so high-stream kernels (e.g. `S = 132`)
-/// stream slot weights from L1 instead of spilling registers.
-fn row_held_over(program: &Program, invariant_lane_mask: u64) -> Vec<bool> {
+/// Row-invariant values live beside the vector inputs for the entire
+/// column loop. Stream any remaining slots, including their dependents.
+fn row_held_over(
+    program: &Program, invariant_lane_mask: u64, budget: usize, vectors: &VecSidePlan,
+) -> Vec<bool> {
     let mut held = held_over_with_invariant_lanes(
-        program,
-        Run { along: Coordinate::Col, length: 0 },
-        invariant_lane_mask,
+        program, Run { along: Coordinate::Col, length: 0 }, invariant_lane_mask,
     );
-    let has_wide_slots = program
-        .sides()
-        .iter()
-        .any(|s| matches!(s.index.col, Axis::Slots(n) if n > 16));
-    if has_wide_slots {
-        for (idx, node) in program.nodes().iter().enumerate() {
-            let wide = matches!(
-                *node,
-                Node::Entry(side, _) if matches!(program.sides()[usize::from(side)].index.col, Axis::Slots(n) if n > 16)
-            );
-            if wide || operands(node).iter().any(|op| !held[op.index()]) {
-                held[idx] = false;
-            }
+    let mut free = budget.saturating_sub(2 * vectors.anchors.len() + 4 * vectors.entries.len());
+    for (idx, node) in program.nodes().iter().enumerate() {
+        if !held[idx] || operands(node).iter().any(|op| !held[op.index()]) {
+            held[idx] = false;
+        } else if matches!(*node, Node::Entry(side, _)
+            if matches!(program.sides()[usize::from(side)].index.col, Axis::Slots(_)))
+        {
+            held[idx] = free > 0;
+            free = free.saturating_sub(1);
         }
     }
     held
@@ -850,19 +845,35 @@ fn emit_hoist_vec_side_ptrs(
         } else {
             *uses_coff4 = true;
         }
-        emit_side_addr(body, cfg.program, &site_col0, entry);
         let reg = format!("{}{a_idx}", cfg.reg_prefix);
-        body.push(format!("mov.u64 {reg}, %hkd0;"));
+        let index = cfg.program.sides()[usize::from(entry.0)].index;
+        let arg = cfg.side_refs[usize::from(entry.0)];
+        // All row loop forms already calculated row * columns. Keep
+        // part zero as the anchor and offset other parts in the load.
+        match (index.row, index.col.at_entry(entry.1)) {
+            (Axis::Broadcast, Axis::Block(1) | Axis::Part { at: 0, .. }) => {
+                body.push(format!("mov.u64 {reg}, {arg};"));
+            }
+            (Axis::Block(1), col @ (Axis::Block(1) | Axis::Part { at: 0, .. })) => {
+                let count = if let Axis::Part { count, .. } = col { u32::from(count) } else { 1 };
+                body.push(format!("mad.lo.u64 {reg}, %rd_row_el, {}, {arg};", count * eb));
+            }
+            _ => {
+                emit_side_addr(body, cfg.program, &site_col0, entry);
+                body.push(format!("mov.u64 {reg}, %hkd0;"));
+            }
+        }
         emit_or_aligned_ptr(body, "%rd_al", &reg, (cfg.vlen * eb).min(16));
     }
-    for ep in &cfg.plan.entries {
-        if ep.part_delta > 0 {
-            let eb = cfg.program.sides()[usize::from(ep.entry.0)].dtype.bytes();
-            let step_bytes = u64::from(ep.part_delta) * u64::from(eb);
-            body.push(format!("mul.lo.u64 %rd_tmp, %rd_cols, {step_bytes};"));
-            emit_or_aligned_ptr(body, "%rd_al", "%rd_tmp", (cfg.vlen * eb).min(16));
-        }
-    }
+    // Alignment is a power of two. The strongest constraint on the
+    // shared row pitch implies every other anchor-relative offset.
+    let pitch_align = cfg.plan.entries.iter().filter(|ep| ep.part_delta != 0).map(|ep| {
+        let eb = cfg.program.sides()[usize::from(ep.entry.0)].dtype.bytes();
+        let align = (cfg.vlen * eb).min(16);
+        let step = u32::from(ep.part_delta) * eb;
+        align / (1u32 << step.trailing_zeros()).min(align)
+    }).max().unwrap_or(1);
+    emit_or_aligned_ptr(body, "%rd_al", "%rd_cols", pitch_align);
 }
 
 fn emit_preload_vec_chunk_at_elem(
@@ -924,7 +935,8 @@ fn emit_verified_row_program_kernel(
     };
     let vec_side_plan = VecSidePlan::from_entries(program, &vec_entries);
     let can_vec = vlen > 1;
-    let held = row_held_over(program, 0);
+    let available = vector_register_budget(stride, facts, outputs.len(), total_rowsums);
+    let held = row_held_over(program, 0, available, &vec_side_plan);
     let has_held = held.iter().any(|&h| h);
 
     let mut body = Vec::with_capacity(256);
@@ -1771,7 +1783,7 @@ fn emit_verified_row_reduce_program_kernel(
         || VecSidePlan { anchors: Vec::new(), entries: Vec::new() },
         |p| VecSidePlan::from_entries(p, &post_vec_entries),
     );
-    let pre_held = row_held_over(&dec.pre_prog, 0);
+    let pre_held = row_held_over(&dec.pre_prog, 0, available, &pre_vec_plan);
     let has_pre_held = pre_held.iter().any(|&h| h);
 
     let stats_only = dec.post_prog.is_none();
@@ -3031,16 +3043,16 @@ fn emit_verified_row_persistent_reduce_kernel(
         |p| VecSidePlan::from_entries(p, &sr_p2_per_row),
     );
 
-    let p1_held = dec.pass1_prog.as_ref().map_or_else(Vec::new, |p| row_held_over(p, 0b11));
+    let p1_held = dec.pass1_prog.as_ref().map_or_else(Vec::new, |p| row_held_over(p, 0b11, available, &p1_vec_plan_gen));
     let p1_red_needed = dec
         .pass1_prog
         .as_ref()
         .map_or_else(Vec::new, |p| nodes_needed_for_outputs(p, usize::from(dec.num_row_reds)));
-    let p2_held = row_held_over(&dec.pass2_prog, 0b1111);
+    let p2_held = row_held_over(&dec.pass2_prog, 0b1111, available, &p2_vec_plan_gen);
     let sr_p2_held = dec
         .sr_pass2_prog
         .as_ref()
-        .map_or_else(Vec::new, |p| row_held_over(p, 0b1111));
+        .map_or_else(Vec::new, |p| row_held_over(p, 0b1111, available, &sr_p2_plan));
 
     #[derive(Clone, Copy)]
     struct PackSlotInfo {

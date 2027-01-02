@@ -723,6 +723,13 @@ impl Products {
         let mut result = Self::default();
 
         for (idx, op) in schedule.ops.iter().enumerate() {
+            if let ScheduleOp::Reduce { src, dst, .. } = *op
+                && views[&dst].space == MemorySpace::Reg
+                && views[&dst].dtype == ScalarDType::Bf16
+                && let Some(&source_words) = result.reg_f32_banks.get(&src)
+            {
+                result.reg_b32_banks.insert(dst, source_words / 2);
+            }
             let ScheduleOp::Product { lhs, rhs, acc, m, n, k, role, cta_group } = *op else {
                 continue;
             };
@@ -3116,6 +3123,26 @@ impl Product {
         let skip_wg_drain = in_fused_loop || self.reg_dst;
         let keep_in_rv_bank = self.acc_reg_bank.is_some();
         let groups = ctx.span.threads / self.atom.threads();
+        let split_b = (self.n_split_across_groups && skip_wg_drain && self.sub_wg.is_none()
+            && self.a_reg_bank.is_none()).then(|| {
+            let width = self.n / groups;
+            let stride = self.b.offset(bm, width, 0) - self.b.offset(bm, 0, 0);
+            (1..groups).all(|wg| (0..self.k).step_by(self.atom.k as usize).all(|k| {
+                self.b.offset(bm, wg * width, k) == self.b.offset(bm, 0, k) + wg * stride
+            })).then_some(stride)
+        }).flatten();
+        // A and B share the descriptor base. Move it to the current
+        // column partition and subtract that same delta on A.
+        let (smem_base_reg, a_extra_reg) = if let Some(stride) = split_b {
+            emit_role_local_tid(body, ctx.span, "%r_i");
+            body.push("shr.u32 %r_wg, %r_i, 7;".into());
+            body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
+            body.push(format!("add.u32 %r_col, {smem_base_reg}, %r_row;"));
+            body.push(format!("sub.u32 %r_row, {}, %r_row;", a_extra_reg.unwrap_or("0")));
+            ("%r_col", Some("%r_row"))
+        } else {
+            (smem_base_reg, a_extra_reg)
+        };
         let emit_wgmma_kloop = |body: &mut Vec<String>,
                                 row: u32,
                                 b_col: u32,
@@ -3177,13 +3204,14 @@ impl Product {
             .clone()
             .unwrap_or_else(|| format!("%f_wg{}_", self.atom.n));
 
-        if self.sub_wg.is_none()
+        if split_b.is_some() || (self.sub_wg.is_none()
             && !self.n_split_across_groups
             && self.a_reg_bank.is_some()
             && keep_in_rv_bank
-            && self.m == groups * self.atom.m
+            && self.m == groups * self.atom.m)
         {
-            for column in (0..self.n).step_by(self.atom.n as usize) {
+            let width = if split_b.is_some() { self.n / groups } else { self.n };
+            for column in (0..width).step_by(self.atom.n as usize) {
                 emit_wgmma_kloop(body, 0, column / b_col_div, &bank, column / 2, a_extra_reg);
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);

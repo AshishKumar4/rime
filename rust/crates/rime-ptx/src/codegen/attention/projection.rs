@@ -209,8 +209,13 @@ impl Coordinates for Surface<'_> {
                 } else {
                     ("%rd_dk_base", spec.head_dim, format!("HFA3_DK_{op_idx}"))
                 };
+                let columns = if spec.block_kv == 64 { dim / 2 } else { dim };
+                if columns < dim {
+                    body.push(format!("mul.wide.u32 %rd_off, %r_wg_idx, {};", columns * 4));
+                    body.push(format!("add.u64 {base_reg}, {base_reg}, %rd_off;"));
+                }
                 emit_two_row_matrix_write_regs(
-                    body, spec, Side::Key, (dim, 0, spec.head_cols() / 8), base_reg, ("%r_bid_kv", "%r_kv_head"),
+                    body, spec, Side::Key, (dim, 0, columns / 8), base_reg, ("%r_bid_kv", "%r_kv_head"),
                     ("%r_seq_kv", "%r_kv_tok0"), |i| format!("{src_bank}{i}"), atomic_dkv, &tag,
                 );
                 if atomic_dkv {
@@ -423,7 +428,7 @@ fn emit_hopper_fa3_role_setup(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     span_start: u32,
-    has_sub_wg: bool,
+    split_columns: bool,
 ) {
     if span_start == 0 {
         body.push("shr.u32 %r_wg_idx, %r_tid, 7;".into());
@@ -435,14 +440,14 @@ fn emit_hopper_fa3_role_setup(
         "shr.u32 %r_group, %r_lane, 2;".into(),
         "and.b32 %r_col_lane, %r_lane, 3;".into(),
         "mad.lo.u32 %r_local_k, %r_h_wrow, 16, %r_group;".into(),
-        if !has_sub_wg && spec.block_kv == 128 {
+        if !split_columns && spec.block_kv == 128 {
             "mad.lo.u32 %r_kv_wg_base, %r_wg_idx, 64, %r_kv_base;".into()
         } else {
             "mov.u32 %r_kv_wg_base, %r_kv_base;".into()
         },
         "add.u32 %r_kv_tok0, %r_kv_wg_base, %r_local_k;".into(),
         "add.u32 %r_kv_tok1, %r_kv_tok0, 8;".into(),
-        if !has_sub_wg && spec.block_q == 128 {
+        if !split_columns && spec.block_q == 128 {
             "mad.lo.u32 %r_local_q, %r_wg_idx, 64, %r_local_k;".into()
         } else {
             "mov.u32 %r_local_q, %r_local_k;".into()
@@ -466,15 +471,8 @@ fn emit_hopper_fa3_role_setup(
         "add.u32 %r_stm_base, %r_stm_base, %r_stm_k;".into(),
         "shl.b32 %r_q_col_off, %r_col_lane, 3;".into(),
     ]);
-    if has_sub_wg {
-        body.extend([
-            "shl.b32 %r_pf_rel, %r_local_k, 8;".into(),
-            "and.b32 %r_step_a, %r_local_k, 7;".into(),
-            "shl.b32 %r_step_a, %r_step_a, 5;".into(),
-            "shl.b32 %r_step_b, %r_col_lane, 3;".into(),
-            "or.b32 %r_step_a, %r_step_a, %r_step_b;".into(),
-            "or.b32 %r_pf_rel, %r_pf_rel, %r_step_a;".into(),
-        ]);
+    if split_columns {
+        body.push(format!("mad.lo.u32 %r_q_col_off, %r_wg_idx, {}, %r_q_col_off;", spec.block_q * 2));
     }
     emit_output_only_setup(body, spec);
 }
@@ -594,7 +592,7 @@ fn append_attention_registers(
         u32s.extend([
             "%r_wg_idx", "%r_h_wrow", "%r_group", "%r_col_lane", "%r_kv_wg_base", "%r_local_k",
             "%r_local_q", "%r_kv_tok0", "%r_kv_tok1", "%r_ds_addr", "%r_dq_addr", "%r_lse_addr",
-            "%r_lt_addr", "%r_d_addr", "%r_dq_col_off", "%r_tma_col", "%r_pf_rel", "%r_stm_q",
+            "%r_lt_addr", "%r_d_addr", "%r_dq_col_off", "%r_tma_col", "%r_stm_q",
             "%r_stm_k", "%r_stm_base", "%r_q_col_off", "%r_dq_line0", "%r_dq_l0", "%r_dq_y",
             "%r_dq_y1", "%r_dq_at", "%r_col_base", "%r_row_cur", "%r_col_cur",
         ]);

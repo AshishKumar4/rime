@@ -79,7 +79,7 @@ fn window(spec: &AttentionCodegenSpec, query: bool) -> TensorWindow {
     } else {
         super::surface::tile_rows(spec, row, bh, head)
     };
-    TensorWindow { rows, packed, offset: [0, 0], partition: None, box_rows: None, panel_major: false }
+    TensorWindow { rows, packed, offset: [0, 0], partition: None, box_rows: None }
 }
 
 fn slab_members(entries: &[(SmemRegion, u64, u64)]) -> Vec<SmemSlabMember> {
@@ -136,7 +136,7 @@ pub(super) fn plan_tiled_exec_program(
     }
 }
 
-/// Blackwell 1-CTA 4-WG (`512t`, `160/160/128/64`) `128Q × 128K` backward (`D ∈ {64, 128}`).
+/// Blackwell 1-CTA 4-WG (`512t`, `144/144/128/96`) `128Q × 128K` backward (`D ∈ {64, 128}`).
 pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
     let head_cols = spec.head_cols();
     let d = u64::from(head_cols);
@@ -163,9 +163,9 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     let (t_s, t_dp) = (b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]), b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]));
 
     let [r_comp, r_wg2, r_ld, r_mma, r_tdq, r_st] = b.roles([
-        (RoleKind::Consumer, 256, Some(160)), (RoleKind::Consumer, 128, Some(128)),
-        (RoleKind::Producer, 32, Some(64)), (RoleKind::Consumer, 32, Some(64)),
-        (RoleKind::Producer, 32, Some(64)), (RoleKind::Producer, 32, Some(64)),
+        (RoleKind::Consumer, 256, Some(144)), (RoleKind::Consumer, 128, Some(128)),
+        (RoleKind::Producer, 32, Some(96)), (RoleKind::Consumer, 32, Some(96)),
+        (RoleKind::Producer, 32, Some(96)), (RoleKind::Producer, 32, Some(96)),
     ]);
     let [
         b_kv_full, b_kv_empty, b_q_full, b_q_empty, b_do_full, b_do_empty,
@@ -669,17 +669,17 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
 
     let view_bindings = bind_views(
         [
-            (k_g, "tmap_k", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64, false))),
-            (k_dq_g, "tmap_k", Some(window(spec, false).partition(rime_cute::Partition::Columns, 0, 64, true))),
-            (v_g, "tmap_v", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64, false))),
-            (q_row0_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32, false))),
-            (do_row0_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32, false))),
-            (q_row1_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Rows, 64, 32, false))),
-            (do_row1_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Rows, 64, 32, false))),
-            (q_col0_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32, spec.packed_heads > 1))),
-            (do_col0_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32, spec.packed_heads > 1))),
-            (q_col1_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Columns, 64, 32, spec.packed_heads > 1))),
-            (do_col1_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Columns, 64, 32, spec.packed_heads > 1))),
+            (k_g, "tmap_k", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64))),
+            (k_dq_g, "tmap_k", Some(window(spec, false).partition(rime_cute::Partition::Columns, 0, 64))),
+            (v_g, "tmap_v", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64))),
+            (q_row0_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32))),
+            (do_row0_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32))),
+            (q_row1_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Rows, 64, 32))),
+            (do_row1_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Rows, 64, 32))),
+            (q_col0_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32))),
+            (do_col0_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32))),
+            (q_col1_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Columns, 64, 32))),
+            (do_col1_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Columns, 64, 32))),
             (dk_g, "ptr_dk", None),
             (dv_g, "ptr_dv", None),
             (dq_g, "ptr_dq", None),
@@ -835,12 +835,12 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Pla
 
     let view_bindings = bind_views(
         [
-            (k_g, "tmap_k", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64, false))),
-            (v_g, "tmap_v", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64, false))),
-            (q_row_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32, false))),
-            (do_row_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32, false))),
-            (q_col_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32, spec.packed_heads > 1))),
-            (do_col_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32, spec.packed_heads > 1))),
+            (k_g, "tmap_k", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64))),
+            (v_g, "tmap_v", Some(window(spec, false).partition(rime_cute::Partition::Rows, 0, 64))),
+            (q_row_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32))),
+            (do_row_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Rows, 0, 32))),
+            (q_col_g, "tmap_q", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32))),
+            (do_col_g, "tmap_do", Some(window(spec, true).partition(rime_cute::Partition::Columns, 0, 32))),
             (dk_g, "ptr_dk", None),
             (dv_g, "ptr_dv", None),
             (stats_g, "ptr_lse", None),
@@ -1036,11 +1036,12 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     let adds_dq = bwd::walk_adds_dq(spec);
     let mut b = TiledScheduleBuilder::new(spec.symbol.clone(), KernelFamily::Attention, LaunchVariant::Backward, 384, 1, 1);
     let c = init_hopper_fa3_common(&mut b, spec, (64, 64, 256, 2));
-    let p_f32_s = b.smem(ScalarDType::F32, vec![64, 64], &["k", "q"]);
-    let (reg_s, reg_dp, reg_p, reg_dkv) = (
+    let [p_s, ds_s] = [(); 2].map(|_| b.smem_swizzled(ScalarDType::Bf16, vec![64, 64], &["q", "k"], SwizzleMode::B128));
+    let (reg_s, reg_dp, reg_p, reg_dk, reg_dv) = (
         b.reg(ScalarDType::F32, vec![64, 64], &["k", "q"]),
         b.reg(ScalarDType::F32, vec![64, 64], &["k", "q"]),
         b.reg(ScalarDType::Bf16, vec![64, 64], &["k", "q"]),
+        b.reg(ScalarDType::F32, vec![64, 256], &["k", "d"]),
         b.reg(ScalarDType::F32, vec![64, 256], &["k", "d"]),
     );
     let reg_ds = b.reg(ScalarDType::Bf16, vec![64, 64], &["k", "q"]);
@@ -1048,7 +1049,6 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
         (
             b.gmem(ScalarDType::F32, vec![64, 128], &["q", "d"], true),
             b.gmem(ScalarDType::F32, vec![64, 128], &["q", "d"], true),
-            b.smem_swizzled(ScalarDType::Bf16, vec![64, 64], &["q", "k"], SwizzleMode::B128),
             b.smem_swizzled(ScalarDType::F32, vec![64, 128], &["q", "d"], SwizzleMode::B128),
             b.reg(ScalarDType::F32, vec![64, 256], &["q", "d"]),
         )
@@ -1058,36 +1058,24 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     emit_hopper_fa3_loop_prologue(&mut b, spec, &c, 64);
 
     b.consume(c.r_q, Cycling(0));
-    b.product_accum((c.k_s, c.q_s, reg_s), (64, 64, 256), c.r_comp, (false, true, false, false));
-    b.sub_wg_last(0);
+    // Each group owns half the query columns for S and dP. Transpose
+    // both packed operands into shared memory so dV and dK consume
+    // every query, splitting their output columns between the same groups.
+    b.product_accum((c.k_s, c.q_s, reg_s), (64, 64, 256), c.r_comp, (false, true, false, true));
+    b.product_accum((c.v_s, c.do_s, reg_dp), (64, 64, 256), c.r_comp, (false, true, false, true));
     b.consume(c.r_stats, Cycling(0));
-
     b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::Normalize {
         stats: LogNormalizer { value: c.lse_s, residual: c.lse_tail_s }, dst_tmem_slice: None,
     });
-    b.sub_wg_last(0);
-    b.fragment_copy((reg_s, p_f32_s), c.r_comp, FragmentMap::RowXor, None);
-    b.sub_wg_last(0);
-    b.product_accum((c.v_s, c.do_s, reg_dp), (64, 64, 256), c.r_comp, (false, true, false, false));
-    b.sub_wg_last(1);
-    b.fragment_copy((p_f32_s, reg_s), c.r_comp, FragmentMap::RowXor, None);
-    b.sub_wg_last(1);
-    b.product_accum((reg_p, c.do_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, false));
-    b.sub_wg_last(0);
+    b.fragment_copy((reg_p, p_s), c.r_comp, FragmentMap::Transpose, None);
     b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
-        probability: ProbabilityInput::Saved(reg_s),
-        d_view: c.d_s, dst_tmem_slice: None,
+        probability: ProbabilityInput::Saved(reg_s), d_view: c.d_s, dst_tmem_slice: None,
     });
-    b.sub_wg_last(1);
-    if let Some((_, _, ds_s, _, _)) = dq_views {
-        b.fragment_copy((reg_ds, ds_s), c.r_comp, FragmentMap::Transpose, None);
-        b.sub_wg_last(1);
-        b.proxy_fence(c.r_comp);
-        b.sub_wg_last(1);
-    }
-    b.product_accum((reg_ds, c.q_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, false));
-    b.sub_wg_last(1);
-    if let Some((_, _, ds_s, _, reg_dq)) = dq_views {
+    b.fragment_copy((reg_ds, ds_s), c.r_comp, FragmentMap::Transpose, None);
+    b.proxy_fence(c.r_comp);
+    b.product_accum((p_s, c.do_s, reg_dv), (64, 256, 64), c.r_comp, (true, false, true, true));
+    b.product_accum((ds_s, c.q_s, reg_dk), (64, 256, 64), c.r_comp, (true, false, true, true));
+    if let Some((_, _, _, reg_dq)) = dq_views {
         b.product_accum((ds_s, c.k_s, reg_dq), (64, 256, 64), c.r_comp, (false, false, false, true));
     }
     b.release(c.r_q, Cycling(0));
@@ -1095,7 +1083,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.release(c.r_stats, Cycling(0));
     b.bar_arrive_cycled(c.b_st_empty, c.r_comp, Scope::Cta, 0, 0);
 
-    if let (Some((dq_h0_g, dq_h1_g, _, dq_s, reg_dq)), Some([b_dq0_full, b_dq0_empty, b_dq1_full, b_dq1_empty, _])) = (dq_views, dq_bars) {
+    if let (Some((dq_h0_g, dq_h1_g, dq_s, reg_dq)), Some([b_dq0_full, b_dq0_empty, b_dq1_full, b_dq1_empty, _])) = (dq_views, dq_bars) {
         for (wg, dq_hg, wait_prev, b_full, b_empty) in [
             (0u8, dq_h0_g, None, b_dq0_full, b_dq0_empty),
             (1u8, dq_h1_g, Some(b_dq0_empty), b_dq1_full, b_dq1_empty),
@@ -1115,8 +1103,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
             b.tma_bulk_wait(c.r_tdq, 0);
             b.bar_arrive(b_empty, c.r_tdq, Scope::Cta, 0);
         }
-        b.bar_wait_reuse(b_dq1_empty, c.r_comp, Scope::Cta, 0, p_f32_s);
-        b.sub_wg_last(0);
+        b.bar_wait_reuse(b_dq1_empty, c.r_comp, Scope::Cta, 0, p_s);
     }
     wait_cycled_all(&mut b, &[(c.b_q_empty, c.r_ld, Scope::Cta), (c.b_st_empty, c.r_st, Scope::Cta)]);
     b.loop_end(c.r_comp);
@@ -1126,10 +1113,8 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
         b.bar_arrive(b_dq_done, c.r_tdq, Scope::Cta, 0);
         b.bar_wait(b_dq_done, c.r_comp, Scope::Cta);
     }
-    b.fragment_copy((reg_dkv, c.dv_g), c.r_comp, FragmentMap::Identity, None);
-    b.sub_wg_last(0);
-    b.fragment_copy((reg_dkv, c.dk_g), c.r_comp, FragmentMap::Identity, None);
-    b.sub_wg_last(1);
+    b.fragment_copy((reg_dv, c.dv_g), c.r_comp, FragmentMap::Identity, None);
+    b.fragment_copy((reg_dk, c.dk_g), c.r_comp, FragmentMap::Identity, None);
 
     let mut view_bindings = hopper_fa3_base_bindings(spec, &c);
     if let Some((dq_h0_g, dq_h1_g, ..)) = dq_views {
@@ -1145,20 +1130,18 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     let mut members = slab_members(&[
         (SmemRegion::Ring(c.r_kv_held), 0, 65_536),
         (SmemRegion::Ring(c.r_q), 65_536, 2 * 65_536),
-        (SmemRegion::View(p_f32_s), overlay_off, 16_384),
+        (SmemRegion::View(p_s), overlay_off, 8_192),
+        (SmemRegion::View(ds_s), overlay_off + 8_192, 8_192),
     ]);
-    if let Some((_, _, ds_s, dq_s, _)) = dq_views {
-        members.extend(slab_members(&[
-            (SmemRegion::View(ds_s), overlay_off + 16_384, 8_192),
-            (SmemRegion::View(dq_s), overlay_off, 32_768),
-        ]));
+    if let Some((_, _, dq_s, _)) = dq_views {
+        members.extend(slab_members(&[(SmemRegion::View(dq_s), overlay_off, 32_768)]));
     }
     b.finish_tiled_schedule(
         ("hopper_fa3_d256_overlay", spec.target_sm, Some(1)),
         Some(c.aux_s),
         view_bindings,
         super::projection::Outputs { value: Some(c.dv_g), query: None },
-        [Some(c.q_s), Some(c.k_s), Some(c.v_s), Some(c.do_s), dq_views.map(|(_, _, _, dq_s, _)| dq_s)],
+        [Some(c.q_s), Some(c.k_s), Some(c.v_s), Some(c.do_s), dq_views.map(|(_, _, dq_s, _)| dq_s)],
         members,
     )
 }

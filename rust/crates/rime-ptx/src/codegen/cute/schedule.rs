@@ -147,7 +147,6 @@ pub(crate) struct TensorWindow {
     pub(crate) packed: u32,
     pub(crate) partition: Option<rime_cute::Partition>,
     pub(crate) box_rows: Option<u32>,
-    pub(crate) panel_major: bool,
 }
 
 impl TensorWindow {
@@ -155,8 +154,8 @@ impl TensorWindow {
         Self { offset: [row, column], ..self }
     }
 
-    pub(crate) fn partition(self, axis: rime_cute::Partition, row: u32, rows: u32, panel_major: bool) -> Self {
-        Self { partition: Some(axis), box_rows: Some(rows), panel_major, ..self.offset(row, 0) }
+    pub(crate) fn partition(self, axis: rime_cute::Partition, row: u32, rows: u32) -> Self {
+        Self { partition: Some(axis), box_rows: Some(rows), ..self.offset(row, 0) }
     }
 }
 
@@ -5089,7 +5088,6 @@ fn lower_tiled_schedule_impl(
                     }
                 }
                 let mut local_layouts = BTreeSet::new();
-                let split = op_indices.iter().any(|&oi| prog.op_sub_wg(oi).is_some());
                 let mut inside_loop = false;
                 for &oi in &op_indices {
                     match schedule.ops[oi] {
@@ -5108,7 +5106,7 @@ fn lower_tiled_schedule_impl(
                             } else if kind.probability_store().is_some_and(|s| s.tmem.is_none()) {
                                 LaneLayout::PairedColumns
                             } else if view_by_id[src].space == MemorySpace::Reg {
-                                LaneLayout::RegisterPairs { split }
+                                LaneLayout::RegisterPairs { split: view_by_id[src].shape[0] == 64 }
                             } else {
                                 LaneLayout::Columns
                             }
@@ -8442,18 +8440,17 @@ fn lower_tiled_schedule_impl(
                     };
                     let keep_f32_p_in_src = src_v.space == MemorySpace::Reg
                         && matches!(red_kind, ReduceKind::Normalize { .. })
-                        && op_indices[seg_pos + 1..].iter().any(|&fut_oi| {
-                            matches!(
-                                schedule.ops[fut_oi],
-                                ScheduleOp::AsyncCopy { src: fsrc, .. } if fsrc == *src
-                            ) && matches!(
-                                prog.op_attachment(fut_oi),
-                                Some(TileOpAttachment::FragmentCopy {
-                                    map: rime_schedule::tile_graph::FragmentMap::RowXor,
-                                    ..
-                                })
-                            )
-                        });
+                        && op_indices[seg_pos + 1..].iter().any(|&fut| matches!(
+                            prog.op_attachment(fut),
+                            Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxPullback {
+                                probability: rime_schedule::tile_graph::ProbabilityInput::Saved(p), ..
+                            })) if p == src
+                        ));
+                    let reg_width = if src_v.space == MemorySpace::Reg {
+                        products.reg_f32_banks.get(src).copied().map(|regs| regs * 2)
+                    } else {
+                        None
+                    };
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     let red_sub_skip = op_sub_wg.map(|wg| {
                         let l = format!("L_RED_SWG_{lbl_id}");
@@ -8473,7 +8470,7 @@ fn lower_tiled_schedule_impl(
                         &mut body,
                         coords,
                         (red_kind, op_idx, src_v, dst_v),
-                        (p_view_info, keep_f32_p_in_src),
+                        (p_view_info, keep_f32_p_in_src, reg_width),
                         (tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx)),
                         (lse_ring, lse_tail_ring, d_ring),
                         (pair_smem_dsts, deferred_p_empty_wait, ping_pong_sparse_dom.is_some(), aux_smem_off.unwrap_or(0)),

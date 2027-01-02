@@ -3817,8 +3817,8 @@ pub fn validate_tiled_program_with_access_plan(
                     (Reg | Tmem, Gmem, FragmentMap::Identity)
                     | (Smem, Gmem, FragmentMap::RowXor) => d.is_output,
                     (Smem, Tmem, FragmentMap::Identity)
-                    | (Reg | Tmem, Smem, FragmentMap::Identity | FragmentMap::RowXor)
-                    | (Smem, Reg, FragmentMap::RowXor) => s.dtype == d.dtype,
+                    | (Reg | Tmem, Smem, FragmentMap::Identity)
+                    | (Tmem, Smem, FragmentMap::RowXor) => s.dtype == d.dtype,
                     _ => false,
                 };
                 if !valid || tmem_slice.is_some() != (s.space == Tmem || d.space == Tmem) {

@@ -107,12 +107,12 @@ fn emit_window(
         let dst = if panel == 0 {
             "%r_tma_dst"
         } else {
-            let bytes = panel * layout.pitch * view.atom_bytes * view.num_atoms;
+            let bytes = panel * layout.pitch * view.atom_bytes;
             body.push(format!("add.u32 %r_window_dst, %r_tma_dst, {bytes};"));
             "%r_window_dst"
         };
         emit_tma_tile_atoms_rolled(
-            body, (dtype, view.swizzle), (view.inner_elems, layout.pitch, layout.rows, layout.box_rows),
+            body, (dtype, view.swizzle), (view.inner_elems, view.outer_rows, layout.rows, layout.box_rows),
             (dst, "%rd_tma_tmp"), col, at, copy,
         );
     }
@@ -120,8 +120,9 @@ fn emit_window(
 
 fn box_layout(window: TensorWindow, view: &TmaViewPlan) -> Result<rime_cute::BoxLayout, ScheduleLowerError> {
     let height = window.box_rows.unwrap_or(view.outer_rows);
-    rime_cute::BoxLayout::project(view.outer_rows, height, window.packed,
-        window.panel_major)
+    // A packed descriptor advances in physical tokens. Its destination
+    // advances in logical rows within the same swizzle atom.
+    rime_cute::BoxLayout::project(view.outer_rows, height, window.packed, window.packed > 1)
         .ok_or_else(|| ScheduleLowerError::Emit(format!("invalid window {window:?} for {view:?}")))
 }
 
@@ -1299,7 +1300,9 @@ pub(super) fn emit_copy(
             return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc }, op_idx));
         }
         (Reg, Smem, FragmentMap::Transpose) => {
-            let block_q = spec.tile_rows;
+            let groups = if sub_wg.is_some() { 1 } else { role_ctx.span.threads / 128 };
+            let columns = if src_v.shape[0] == 64 { groups } else { 1 };
+            let block_q = spec.tile_rows / columns;
             let src_bank = format!("%r_rv{}_", src_v.id);
             emit_ring_or_static_smem_addr(body, "%r_ds_addr", dst_smem_off.unwrap_or(0), dst_ring);
             if role_ctx.span.threads == 256 && sub_wg.is_none() {
@@ -1321,41 +1324,12 @@ pub(super) fn emit_copy(
             let src_bank = format!("%f_rv{}_", src_v.id);
             let (dst_rows, dst_cols) = (dst_v.shape[0] as u32, dst_v.shape[1] as u32);
             body.extend(["fence.proxy.async.shared::cta;".into(), format!("add.u32 %r_dq_addr, %r_smem, {dst_off};")]);
-            if sub_wg.is_none() && dst_rows == 64 && dst_cols == 128 && role_ctx.span.threads == 256 {
-                let (l_wg2, l_done) = (format!("L_HDQ_WG2_{op_idx}"), format!("L_HDQ_DONE_{op_idx}"));
-                body.extend(["setp.eq.u32 %p_done, %r_wg_idx, 0;".into(), format!("@!%p_done bra {l_wg2};")]);
-                tb::emit_b128_panel_slice(body, (&src_bank, "%r_dq_addr"), (64, 0, 64, 0), (false, false));
-                body.extend([format!("bra {l_done};"), format!("{l_wg2}:")]);
-                tb::emit_b128_panel_slice(body, (&src_bank, "%r_dq_addr"), (64, 64, 64, 0), (false, false));
-                body.push(format!("{l_done}:"));
-            } else {
-                tb::emit_b128_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, dst_cols, 0), (false, false));
+            let groups = if sub_wg.is_none() && dst_rows == 64 { role_ctx.span.threads / 128 } else { 1 };
+            let width = dst_cols / groups;
+            if groups > 1 {
+                body.push(format!("mad.lo.u32 %r_dq_addr, %r_wg_idx, {}, %r_dq_addr;", width * dst_rows * 4));
             }
-        }
-        (Reg, Smem, FragmentMap::RowXor) | (Smem, Reg, FragmentMap::RowXor) => {
-            let is_load = src_v.space == Smem;
-            let smem_off = req_off(if is_load { src_smem_off } else { dst_smem_off }, "P32 SMEM XOR copy requires SMEM offset")?;
-            let bank = format!("%f_rv{}_", if is_load { dst_v.id } else { src_v.id });
-            body.push(format!("add.u32 %r_dq_addr, %r_smem, {smem_off};"));
-            for g in 0..8u32 {
-                let r0 = g * 4;
-                if g == 0 {
-                    body.push("add.u32 %r_p_off, %r_dq_addr, %r_pf_rel;".into());
-                } else {
-                    body.extend([format!("xor.b32 %r_step_a, %r_pf_rel, {};", g * 32), "add.u32 %r_p_off, %r_dq_addr, %r_step_a;".into()]);
-                }
-                if is_load {
-                    body.extend([
-                        format!("ld.shared.v2.f32 {{{bank}{r0}, {bank}{}}}, [%r_p_off];", r0 + 1),
-                        format!("ld.shared.v2.f32 {{{bank}{}, {bank}{}}}, [%r_p_off + 2048];", r0 + 2, r0 + 3),
-                    ]);
-                } else {
-                    body.extend([
-                        format!("st.shared.v2.f32 [%r_p_off], {{{bank}{r0}, {bank}{}}};", r0 + 1),
-                        format!("st.shared.v2.f32 [%r_p_off + 2048], {{{bank}{}, {bank}{}}};", r0 + 2, r0 + 3),
-                    ]);
-                }
-            }
+            tb::emit_b128_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, width, 0), (false, false));
         }
         (Reg, Gmem, _) => return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Registers(src_v.id), op_idx)),
         _ => return Err(ScheduleLowerError::Emit(format!("invalid fragment transfer {map:?}"))),

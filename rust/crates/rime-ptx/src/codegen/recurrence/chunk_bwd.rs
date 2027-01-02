@@ -4862,6 +4862,8 @@ fn scale_inter_step_decay(
     // 2. Walk each warp's 16 rows, scaling `dQ_inter` and `dK_inter` and accumulating row dots.
     body.push("mov.u32 %r_lr, %r_warp;".into());
     body.push("L_SI_SD_ROW:".into());
+    // Keep one row's two exponent lookups and vector products live.
+    body.push(".pragma \"nounroll\";".into());
     if spec.step_exponents {
         if before {
             let at = emit_prior_query_row(body, "%r_lr");

@@ -172,8 +172,11 @@ fn single_ring_ws_scaffold(
         id: 0, space: MemorySpace::Smem, stages, bytes_per_stage: stage_bytes,
         full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 1,
     }];
+    // A full-register consumer has one producer and no co-resident
+    // block. Its descriptor lanes can keep their entry allocation.
+    let producer_regs = if consumer_threads == 128 && consumer_regs == 256 { 128 } else { 40 };
     let roles = vec![
-        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(producer_regs) },
         RoleSpec { id: 1, kind: RoleKind::Consumer, threads: consumer_threads, reg_target: Some(consumer_regs) },
     ];
     let mut ops = vec![

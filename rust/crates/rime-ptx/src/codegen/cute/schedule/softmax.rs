@@ -402,7 +402,7 @@ pub(super) fn emit_softmax_gradient(
     body: &mut Vec<String>,
     spec: &Domain<'_>,
     (kind, op_idx, src_v, dst_v): (ReduceKind, usize, &TensorView, &TensorView),
-    (p_view_info, keep_f32_p_in_src): (Option<(BufferId, ScalarDType)>, bool),
+    (p_view_info, keep_f32_p_in_src, reg_width): (Option<(BufferId, ScalarDType)>, bool, Option<u32>),
     (s_slice, aux_slice, dst_slice): (Option<&TmemSlice>, Option<&TmemSlice>, Option<&TmemSlice>),
     (lse_ring, lse_tail_ring, d_ring): (
         StatAddress,
@@ -493,7 +493,8 @@ pub(super) fn emit_softmax_gradient(
             emit_tmem_st_p32(body, s_col, ds_col, "%r_tmem_s_row", false, &r_p32_ref);
         }
         ReduceKind::Normalize { .. } if s_slice.is_none() => {
-            let (block_q, s_groups) = (spec.tile_rows, spec.tile_rows / 8);
+            let block_q = reg_width.ok_or_else(|| ScheduleLowerError::Emit("missing score register bank".into()))?;
+            let s_groups = block_q / 8;
             let (s_bank, p_bank) = (format!("%f_rv{}_", src_v.id), format!("%r_rv{}_", dst_v.id));
             emit_stats_addr(body, "%r_lse_addr", lse_ring, Some("%r_q_col_off"));
             if spec.residual {
@@ -519,7 +520,7 @@ pub(super) fn emit_softmax_gradient(
                         body.push(format!("{ex2} {s_bank}{i}, {s_bank}{i};"));
                         if masked {
                             body.extend([
-                                "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                "shr.u32 %r_step_a, %r_q_col_off, 2;".into(),
                                 format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
                                 "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
                                 format!("setp.lt.u32 %p_mask, {k_reg}, %r_seq_kv;"),
@@ -560,7 +561,8 @@ pub(super) fn emit_softmax_gradient(
             }
         }
         ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Saved(_), .. } if s_slice.is_none() => {
-            let (block_q, s_groups) = (spec.tile_rows, spec.tile_rows / 8);
+            let block_q = reg_width.ok_or_else(|| ScheduleLowerError::Emit("missing score register bank".into()))?;
+            let s_groups = block_q / 8;
             let (dp_bank, dst_bank) = (format!("%f_rv{}_", src_v.id), format!("%r_rv{}_", dst_v.id));
             let (p_vid, p_dt) = p_view_info.ok_or_else(|| ScheduleLowerError::Emit("register pullback requires p_view".into()))?;
             let unpack_p = p_dt != ScalarDType::F32;
@@ -592,7 +594,7 @@ pub(super) fn emit_softmax_gradient(
                                 TileMask::LowerBand { width: 1 } => body.push(format!("mov.f32 {dp_bank}{i}, 0f00000000;")),
                                 TileMask::LowerTriangle | TileMask::LowerBand { .. } => {
                                     body.extend([
-                                        "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                        "shr.u32 %r_step_a, %r_q_col_off, 2;".into(),
                                         format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
                                         "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
                                         "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
