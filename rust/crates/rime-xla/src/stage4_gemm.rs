@@ -6,9 +6,11 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
+use rime_facts::quote::PlanningContext;
 use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi, FormalParamRole};
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::gemm::plan::GemmPlanError;
+use rime_ptx::codegen::cost;
+use rime_ptx::codegen::gemm::plan::{GemmLaunchPlan, GemmPlanError};
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
@@ -177,6 +179,8 @@ fn validate_out_tensor_scale(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage4GemmPlan {
+    /// A live selector's chosen cluster. Offline requests derive this at emission.
+    pub selected_cluster: Option<std::num::NonZeroU32>,
     pub target_sm: TargetSm,
     pub req: GemmPlanRequest,
     pub out_tensor_scale_bits: Option<u32>,
@@ -221,6 +225,276 @@ pub struct Stage4GemmPlan {
     pub k_parted: bool,
 }
 
+/// A product after layout selection. The reference is a cost estimate for a
+/// regular library GEMM, including any separate transforms. It cannot use the
+/// learned residual of a native kernel or assume a copy instruction that the
+/// actual leading dimension forbids.
+#[derive(Clone, Copy)]
+pub(crate) struct ProductSurface {
+    pub dtype: MmaDType,
+    pub output: GemmOutputDType,
+    pub batch: u32,
+    pub b_batch: u32,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub a_km: bool,
+    pub b_kn: bool,
+    pub triangular: bool,
+    pub epilogue: GemmEpilogue,
+    pub accumulate: bool,
+}
+
+impl ProductSurface {
+    /// Traffic of the actual launch, including repeated reads of a broadcast
+    /// matrix, both drains of off-diagonal tiles, padding and partial sums.
+    fn charge(
+        self,
+        plan: GemmLaunchPlan,
+        facts: &NvidiaTargetFacts,
+        side_bytes: f64,
+        scratch: u64,
+        native: bool,
+    ) -> Result<f64, XlaError> {
+        use rime_facts::gbdt::LaunchFeatureInput;
+        use rime_facts::quote::{quote, pricing_sku};
+        use rime_facts::work::{Work, launch_seconds};
+        use rime_ptx::codegen::gemm::plan::gemm_row_stride_tma_aligned;
+        let target = cost::priced_target(facts).map_err(|e| XlaError::Wire(format!("product rates: {e:?}")))?;
+        let sm = target.spec();
+        let bytes = f64::from(self.dtype.element_bits()) / 8.0;
+        let rows = f64::from(self.m.div_ceil(plan.tile_m));
+        let cols = f64::from(self.n.div_ceil(plan.tile_n));
+        let tiles = if native && self.triangular { rows * (rows + 1.0) / 2.0 } else { rows * cols };
+        let batch = f64::from(self.batch);
+        let splits = f64::from(plan.splits);
+        let products = batch * tiles;
+        let groups = if plan.uses_cta_group_2 { 2.0 } else { 1.0 };
+        let programs = products * groups * splits;
+        let depth = f64::from(self.k.div_ceil(plan.tile_k)) * f64::from(plan.tile_k);
+        let tm = f64::from(plan.tile_m);
+        let tn = f64::from(plan.tile_n);
+        let a = products * tm * depth * bytes;
+        let b = products * tn * depth * bytes;
+        let output = batch * f64::from(self.m) * f64::from(self.n)
+            * f64::from(self.output.element_bytes());
+        let left = batch * f64::from(self.m);
+        let right = if self.triangular { 0.0 } else { f64::from(self.b_batch) * f64::from(self.n) };
+        let inputs = (left + right) * f64::from(self.k) * bytes;
+        let stride_a = if self.a_km { self.m } else { self.k };
+        let stride_b = if self.b_kn { self.n } else { self.k };
+        // Each software load must also stage its value. The vector size is
+        // the largest legal common alignment of the row stride and 128 bits.
+        let copy_ops = |amount: f64, stride: u32, tma: bool| {
+            if tma && gemm_row_stride_tma_aligned(self.dtype, stride) {
+                return 0.0;
+            }
+            let row_bits = u64::from(stride) * u64::from(self.dtype.element_bits());
+            let vector_bits = 1u64 << row_bits.trailing_zeros().min(128u64.trailing_zeros());
+            2.0 * amount * 8.0 / vector_bits as f64
+        };
+        let writes = if scratch > 0 { scratch as f64 } else { output };
+        let work = Work {
+            flops: 2.0 * products * tm * tn * depth,
+            device_bytes: inputs + writes + side_bytes,
+            l2_bytes: a + b + writes + side_bytes,
+            compulsory_l2_bytes: inputs + writes + side_bytes,
+            shared_bytes: 2.0 * (a + b),
+            control: copy_ops(a, stride_a, plan.uses_tma) + copy_ops(b, stride_b, plan.b_uses_tma),
+            kernels: 1.0,
+            ..Work::default()
+        };
+        let warps = f64::from(plan.threads_per_block) / 32.0;
+        let registers = rime_ptx::codegen::gemm::specialized::product_ring_registers(&plan, facts)
+            .unwrap_or_else(|| cost::staged_product_registers(&plan, false));
+        let live_regs = f64::from(registers) / f64::from(plan.threads_per_block);
+        let slots = (facts.smem_per_sm / (plan.smem_bytes + facts.reserved_smem_per_cta))
+            .min(facts.block_registers / registers)
+            .min(facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(facts.resident_blocks))
+            .min(facts.resident_threads / plan.threads_per_block)
+            .min(facts.resident_blocks)
+            .max(1);
+        let analytic = launch_seconds(&work, programs as i64, &target, i64::from(slots), warps, None);
+        let sku = pricing_sku(facts.target_sm).ok_or_else(|| XlaError::Wire("missing product target".into()))?;
+        let context = PlanningContext::current();
+        let profile = context.profile().filter(|p| p.sku() == sku);
+        let launch = LaunchFeatureInput {
+            work, programs: programs as u64, resident: slots.into(), warps, live_regs,
+            shared_bytes_cta: plan.smem_bytes.into(), wave_slots: None,
+        };
+        let mut price = if native {
+            quote(sku, "gemm", &[launch], analytic).map_err(|e| XlaError::Wire(e.to_string()))?
+        } else if let Some(p) = profile {
+            rime_facts::quote::analytic_on_node(p, &[launch], analytic)
+                .map_err(|e| XlaError::Wire(e.to_string()))?
+        } else if let Some(part) = rime_facts::catalog::pinned_facts_for(sku) {
+            let (floor, _) = rime_facts::gbdt::extract_residual_features_from_facts(
+                part, &[launch], Some(analytic), None,
+            ).map_err(|e| XlaError::Wire(e.to_string()))?;
+            analytic.max(floor)
+        } else {
+            analytic
+        };
+        if scratch > 0 {
+            price += Self::extra(facts, writes + output)?;
+        }
+        if let Some(ring) = facts.ring {
+            let cycles = f64::from(ring.copy_latency_cycles);
+            let hz = profile.map(|p| p.measured_clock_mhz() * 1e6)
+                .or_else(|| sm.loaded_clock_hz()).ok_or_else(|| XlaError::Wire("missing product clock".into()))?;
+            price += cycles / hz;
+        }
+        Ok(price)
+    }
+
+    fn extra(facts: &NvidiaTargetFacts, bytes: f64) -> Result<f64, XlaError> {
+        let target = cost::priced_target(facts).map_err(|e| XlaError::Wire(format!("copy rates: {e:?}")))?;
+        let rate = target.rates(true).device.ok_or_else(|| XlaError::Wire("missing copy rate".into()))?;
+        let profile = rime_facts::quote::PlanningContext::current();
+        let scale = profile.profile().filter(|p| rime_facts::quote::pricing_sku(facts.target_sm) == Some(p.sku()))
+            .map_or(1.0, |p| p.dram_scale());
+        Ok(cost::extra_kernel_launch_seconds(*facts) + rate.per(bytes) / scale)
+    }
+
+    /// Derive legal unhooked alternatives with the device's ordinary tile
+    /// legalizer. Each copy and each intermediate lives in this comparison,
+    /// including any K padding needed to turn a strided copy into a TMA.
+    pub(crate) fn reference(
+        self, facts: &NvidiaTargetFacts, side_bytes: f64, hooks: &PlanHooks,
+    ) -> Result<Option<f64>, XlaError> {
+        use rime_ptx::codegen::gemm::plan::{GemmReads, derive_gemm_plan_for_b};
+        let mut best: Option<f64> = None;
+        let width = f64::from(self.dtype.element_bits()) / 8.0;
+        let packed_k = self.k.checked_next_multiple_of(128 / self.dtype.element_bits());
+        let pad = packed_k.filter(|&p| p != self.k && (!self.a_km || !self.b_kn) && facts.supports_tma);
+        let separate_epilogue = hooks.epilogue.is_some() || self.epilogue.is_gated_packed()
+            || matches!(self.epilogue, GemmEpilogue::Silu | GemmEpilogue::ReluSq)
+            || (self.accumulate && self.epilogue.has_residual());
+        for depth in std::iter::once(self.k).chain(pad) {
+            let mut extra = 0.0;
+            let elements = |rows: u32, batch: u32| f64::from(rows) * f64::from(batch);
+            // An unfused transform is a real launch. Price its pointwise
+            // program, extra results and side reads where they are used.
+            let mut product_sides = side_bytes;
+            let mut transform = |rows: u32, cols: u32, batch: u32, program: Option<&Program>,
+                                 read_bytes: f64, write_bytes: f64| {
+                let op = cost::block_quantize_price_opts(program, rows, cols);
+                let sides = op.prologue_side_bytes as f64 * f64::from(batch);
+                product_sides = (product_sides - sides).max(0.0);
+                let lanes = f64::from(rows) * f64::from(cols) * f64::from(batch);
+                cost::raw_pointwise_seconds(cost::PointwiseWork {
+                    io_bytes: (read_bytes + write_bytes + sides) as u64,
+                    out_bytes: write_bytes as u64,
+                    operations: lanes * (f64::from(op.prologue_fp_ops) + f64::from(op.prologue_int_ops)),
+                    exponentials: lanes * f64::from(op.prologue_special_ops),
+                    conversions: lanes * f64::from(op.prologue_convs),
+                    ..Default::default()
+                }, facts).map_err(|e| XlaError::Wire(format!("materialized transform: {e:?}")))
+            };
+            for (rows, count, hook) in [
+                (self.m, self.batch, hooks.a.as_ref()),
+                (self.n, if self.triangular { 0 } else { self.b_batch }, hooks.b.as_ref()),
+            ] {
+                if count > 0 && (hook.is_some() || depth != self.k) {
+                    let size = elements(rows, count) * width;
+                    extra += transform(rows, self.k, count, hook.map(|(_, prog)| prog),
+                        size * f64::from(self.k), size * f64::from(depth))?;
+                }
+            }
+            if separate_epilogue {
+                let n_out = if self.epilogue.is_gated_packed() { self.n / 2 } else { self.n };
+                let row_bytes = hooks.epilogue.as_ref().map_or(
+                    f64::from(n_out) * f64::from(self.output.element_bytes()),
+                    |program| program.outputs().iter().map(|out| cost::hook_output_row_bytes(out, n_out)).sum(),
+                );
+                let rows = elements(self.m, self.batch);
+                extra += transform(self.m, n_out, self.batch, hooks.epilogue.as_ref(),
+                    4.0 * rows * f64::from(self.n), rows * row_bytes)?;
+            }
+            let output_dtype = if separate_epilogue { GemmOutputDType::F32 } else { self.output };
+            let surface = Self { k: depth, output: output_dtype, ..self };
+            for persistent in [true, false] {
+                let request = GemmPlanRequest {
+                    kind: GemmKernelKind::Dense, dtype: self.dtype, output_dtype,
+                    epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None, m: self.m, n: self.n, k: depth, groups: 1,
+                    accumulate: false, tiled_scales: false, persistent, uses_pdl: false, uses_clc: false,
+                    accurate: false, requested_tile_m: 0, requested_tile_n: 0, requested_tile_k: 0,
+                    requested_stages: 0, requested_splits: 1,
+                };
+                if let Ok(plan) = derive_gemm_plan_for_b(request, *facts, self.b_kn, GemmReads::NONE) {
+                    let mut pending = vec![plan];
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(tile) = pending.pop() {
+                        if !seen.insert((tile.tile_m, tile.tile_n)) {
+                            continue;
+                        }
+                        let seconds = surface.charge(tile, facts, product_sides, 0, false)? + extra;
+                        best = Some(best.map_or(seconds, |prev| prev.min(seconds)));
+                        // A library can divide an underfilled grid into smaller
+                        // blocks. Stop subdividing when a whole wave is active
+                        // or no legal subdivision exists on this device.
+                        let grid = u64::from(self.m.div_ceil(tile.tile_m))
+                            * u64::from(self.n.div_ceil(tile.tile_n));
+                        if grid >= u64::from(facts.multiprocessors.div_ceil(self.batch)) {
+                            continue;
+                        }
+                        for (m, n) in [(tile.tile_m / 2, tile.tile_n), (tile.tile_m, tile.tile_n / 2)] {
+                            let requested = GemmPlanRequest {
+                                requested_tile_m: m, requested_tile_n: n, ..request
+                            };
+                            if let Ok(next) = derive_gemm_plan_for_b(requested, *facts, self.b_kn, GemmReads::NONE) {
+                                pending.push(next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// Compare only contracts a library GEMM expresses. Pinned launches and
+    /// standalone calls have no choice to make. Admission always comes first.
+    pub(crate) fn decide(
+        self, req: &RegionPlanRequest, mut result: PlanResult,
+        hooks: &PlanHooks, compare: bool, scratch: u64,
+    ) -> Result<PlanResult, XlaError> {
+        let Some(launch) = result.gemm_launch else { return Ok(result) };
+        if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16)
+            || !matches!(self.output, GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32)
+        {
+            return Ok(result);
+        }
+        let target = check_plan_target(req).map_err(XlaError::Wire)?;
+        let facts = device_facts(target, req.target.smem_per_block_optin, req.target.sm_count)
+            .map_err(XlaError::Wire)?;
+        let first_side = if self.triangular { 1 } else { 2 };
+        let side_bytes = req.operands.iter().skip(first_side).map(|op| {
+            op.dims.iter().map(|&dim| dim as f64).product::<f64>() * op.dtype.byte_width() as f64
+        }).sum();
+        let native = if result.gemm_price.is_some() {
+            let Some(seconds) = result.gemm_seconds()? else { return Ok(result) };
+            seconds
+        } else {
+            let seconds = self.charge(launch, &facts, side_bytes, scratch, true)?;
+            result = result.with_seconds(Some(seconds));
+            seconds
+        };
+        // An explicitly aliased result must overwrite its operand.
+        // Inlining a portable decomposition cannot certify this promise.
+        if compare && matches!(&result.outcome, PlanOutcome::Accepted(abi) if abi.output_aliases.is_empty())
+            && let Some(reference) = self.reference(&facts, side_bytes, hooks)?
+            && reference < native
+        {
+            return Ok(PlanResult::reference(format!(
+                "{} product: library estimate {reference:e} s, native {native:e} s", req.composite_name
+            )));
+        }
+        Ok(result)
+    }
+}
+
 impl Stage4GemmPlan {
     fn plain_defaults(
         target_sm: TargetSm,
@@ -229,6 +503,7 @@ impl Stage4GemmPlan {
         sm_count: u32,
     ) -> Self {
         Self {
+            selected_cluster: None,
             target_sm,
             req,
             out_tensor_scale_bits: None,
@@ -359,63 +634,25 @@ impl Stage4GemmPlan {
         }
     }
 
-    /// Plain, unhooked BF16 dense (and single-group `whole=true` TGMM) products where XLA's
-    /// reference currently outruns Rime's default schedule defer in post-fusion `plan_region`
-    /// unless `explicit=true`, fused/hooked/scaled/accumulated/multi-part, or explicitly pinned:
-    /// - `Sm80`, `Sm86`, `Sm100a`, `Sm103a`: deferred until natively at reference parity.
-    /// - `Sm90a`: `out_m > 128` shapes whose planned launch splits K (`lp.splits > 1`), shrinks
-    ///   below full 2-WG wide-N WGMMA (`warpgroups < 2` or `tile_n < 192`), or leaves `> 15%` of
-    ///   SMs idle on the last wave.
-    fn is_plain_bf16_dense_deferred_to_reference(
-        &self,
-        launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
-        whole: bool,
-    ) -> bool {
-        let is_plain_kind = matches!(self.req.kind, GemmKernelKind::Dense)
-            || (matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
-                && whole
-                && self.req.groups == 1
-                && matches!(self.req.gather_mode, GemmGatherMode::None));
-        let arch_deferred = match self.target_sm {
-            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
-            TargetSm::Sm90a => launch.is_some_and(|lp| {
-                let (out_m, out_n) = if matches!(self.req.kind, GemmKernelKind::GroupedTgmm) {
-                    (self.req.n, self.req.k)
-                } else {
-                    (self.req.m, self.req.n)
-                };
-                let sms = u64::from(self.sm_count.max(1));
-                let m_tiles = u64::from(out_m.div_ceil(lp.tile_m));
-                let n_tiles = u64::from(out_n.div_ceil(lp.tile_n));
-                let out_tiles = m_tiles
-                    .saturating_mul(n_tiles)
-                    .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
-                let waves = out_tiles.div_ceil(sms).max(1);
-                out_m > 128
-                    && (lp.splits > 1
-                        || lp.warpgroups < 2
-                        || lp.tile_n < 192
-                        || (m_tiles == 1 && lp.tile_n < 256)
-                        || out_tiles.saturating_mul(100)
-                            < waves.saturating_mul(sms).saturating_mul(85))
-            }),
-            _ => false,
-        };
-        arch_deferred
-            && is_plain_kind
-            && matches!(self.req.dtype, MmaDType::Bf16)
-            && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
-            && !self.computes_more_than_its_product()
-            && matches!(self.req.scale_mode, GemmScaleMode::None)
-            && self.b_parts == 1
-            && self.req.persistent
-            && !self.req.uses_clc
-            && !self.req.uses_pdl
-            && self.req.requested_tile_m == 0
-            && self.req.requested_tile_n == 0
-            && self.req.requested_tile_k == 0
-            && self.req.requested_stages == 0
-            && self.req.requested_splits <= 1
+    fn product_surface(&self, whole: bool) -> Option<ProductSurface> {
+        let req = self.req;
+        let tgmm = req.kind == GemmKernelKind::GroupedTgmm && whole && req.groups == 1;
+        if !(req.kind.is_dense() || tgmm)
+            || req.scale_mode != GemmScaleMode::None
+            || req.gather_mode != GemmGatherMode::None
+            || self.b_parts != 1 || self.k_parted || self.scatter || self.first
+            || !req.persistent || req.uses_clc || req.uses_pdl
+            || req.requested_tile_m != 0 || req.requested_tile_n != 0 || req.requested_tile_k != 0
+            || req.requested_stages != 0 || req.requested_splits > 1
+        {
+            return None;
+        }
+        let (m, n, k) = if tgmm { (req.n, req.k, req.m) } else { (req.m, req.n, req.k) };
+        Some(ProductSurface {
+            dtype: req.dtype, output: req.output_dtype, batch: 1, b_batch: 1, m, n, k,
+            a_km: tgmm, b_kn: tgmm || self.b_kn, triangular: false,
+            epilogue: req.epilogue, accumulate: req.accumulate,
+        })
     }
 
     /// Names every non-product fused capability this GEMM launch performs (epilogue activation/bias/
@@ -472,13 +709,15 @@ impl Stage4GemmPlan {
         parts
     }
 
-    /// Whether the launch computes more than its bare product: derived directly from [`Self::fused_parts`]
-    /// so the boolean and named part list never drift.
-    pub(crate) fn computes_more_than_its_product(&self) -> bool {
-        !self.fused_parts().is_empty()
-    }
-
     fn validate_kind_fields(&self) -> Result<(), String> {
+        if self.selected_cluster.is_some() && (
+            !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
+            || self.req.requested_tile_m == 0 || self.req.requested_tile_n == 0
+            || self.req.requested_tile_k == 0 || self.req.requested_stages == 0
+            || (self.req.kind != GemmKernelKind::GroupedGmm && self.req.requested_splits == 0)
+        ) {
+            return Err("selected GEMM cluster requires a complete launch tile".into());
+        }
         if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
         }
@@ -788,6 +1027,18 @@ impl Stage4GemmPlan {
         Ok(())
     }
 
+    fn grouped_options(&self) -> GroupedCall<'static> {
+        GroupedCall {
+            first: self.first,
+            scatter: self.scatter,
+            shared_matrix: self.shared_matrix,
+            b_tiled_scales: self.b_tiled_scales,
+            routed_prologue_a: self.routed_prologue_a,
+            k_parted: self.k_parted,
+            ..GroupedCall::default()
+        }
+    }
+
     fn to_spec_and_facts(&self) -> Result<(Stage4GemmKernelSpec<'_>, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = match self.req.kind {
@@ -813,15 +1064,7 @@ impl Stage4GemmPlan {
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: self.round_pre_act,
                 },
-                GroupedCall {
-                    hooks: self.hooks.hooks(),
-                    first: self.first,
-                    scatter: self.scatter,
-                    shared_matrix: self.shared_matrix,
-                    b_tiled_scales: self.b_tiled_scales,
-                    routed_prologue_a: self.routed_prologue_a,
-                    k_parted: self.k_parted,
-                },
+                GroupedCall { hooks: self.hooks.hooks(), ..self.grouped_options() },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
                 GroupedGemmSpec {
@@ -872,83 +1115,114 @@ impl Stage4GemmPlan {
         Ok((spec, facts))
     }
 
+    fn single_launch(&self) -> Result<(Stage4GemmKernelSpec<'_>, NvidiaTargetFacts), EmitError<String>> {
+        let (mut spec, facts) = self.to_spec_and_facts()?;
+        if self.deterministic && let Stage4GemmKernelSpec::Dense(s, _) = &mut spec {
+            if s.req.requested_splits > 1 {
+                return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
+            }
+            s.req.requested_splits = 1;
+        }
+        Ok((spec, facts))
+    }
+
     pub(crate) fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
-        let (spec, facts) = self.to_spec_and_facts()?;
-        let res = match spec {
-            Stage4GemmKernelSpec::Dense(mut s, hooks) => {
-                if self.deterministic {
-                    if s.req.requested_splits > 1 {
-                        return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
-                    }
-                    s.req.requested_splits = 1;
+        PlanningContext::admission(self.selected_cluster).run(|| {
+            let (spec, facts) = self.single_launch()?;
+            let res = match spec {
+                Stage4GemmKernelSpec::Dense(s, hooks) => {
+                    plan_stage4_gemm_hooked(s, facts, hooks)
                 }
-                plan_stage4_gemm_hooked(s, facts, hooks)
-            }
-            Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
-            Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => plan_grouped_tgmm_called(s, facts, hooks),
-            Stage4GemmKernelSpec::SplitKGemv(s, hooks) => {
-                plan_splitk_gemv_hooked(s, facts, hooks).map_err(EmitError::Plan)
-            }
-            Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
-                plan_splitk_gemv_merge_with_facts(s, facts).map_err(EmitError::Plan)
-            }
-            Stage4GemmKernelSpec::LinearCe(s) => plan_linear_ce_fwd_with_facts(s, facts),
-            Stage4GemmKernelSpec::LinearCeMerge(s) => {
-                plan_linear_ce_merge_with_facts(s, facts).map_err(EmitError::Plan)
-            }
-        };
-        res.map_err(emit_reason)
+                Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
+                Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => plan_grouped_tgmm_called(s, facts, hooks),
+                Stage4GemmKernelSpec::SplitKGemv(s, hooks) => {
+                    plan_splitk_gemv_hooked(s, facts, hooks).map_err(EmitError::Plan)
+                }
+                Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
+                    plan_splitk_gemv_merge_with_facts(s, facts).map_err(EmitError::Plan)
+                }
+                Stage4GemmKernelSpec::LinearCe(s) => plan_linear_ce_fwd_with_facts(s, facts),
+                Stage4GemmKernelSpec::LinearCeMerge(s) => {
+                    plan_linear_ce_merge_with_facts(s, facts).map_err(EmitError::Plan)
+                }
+            };
+            res.map_err(emit_reason)
+        })
     }
 
     /// A dense or hooked TGMM split pair (`plan_stage4_gemm_pair` / `plan_grouped_tgmm_pair`): none for another kind,
     /// or a product planned whole.
     pub(crate) fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
-        match self.to_spec_and_facts()? {
-            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
-                plan_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+        PlanningContext::admission(self.selected_cluster).run(|| {
+            match self.to_spec_and_facts()? {
+                (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
+                    plan_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+                }
+                (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
+                    plan_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
+                }
+                _ => Ok(None),
             }
-            (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
-                plan_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
-            }
-            _ => Ok(None),
-        }
+        })
     }
 
     /// The split pair `plan_pair` plans, emitted.
     fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
-        match self.to_spec_and_facts()? {
-            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
-                emit_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+        PlanningContext::replay_cluster(self.selected_cluster, || {
+            match self.to_spec_and_facts()? {
+                (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
+                    emit_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+                }
+                (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
+                    emit_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
+                }
+                _ => Ok(None),
             }
-            (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
-                emit_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
-            }
-            _ => Ok(None),
-        }
+        })
     }
 
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
-        let (spec, facts) = self.to_spec_and_facts()?;
-        let res = match spec {
-            Stage4GemmKernelSpec::Dense(mut s, hooks) => {
-                if self.deterministic {
-                    if s.req.requested_splits > 1 {
-                        return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
-                    }
-                    s.req.requested_splits = 1;
+        PlanningContext::replay_cluster(self.selected_cluster, || {
+            let (spec, facts) = self.single_launch()?;
+            let res = match spec {
+                Stage4GemmKernelSpec::Dense(s, hooks) => {
+                    emit_stage4_gemm_ptx_hooked(s, facts, hooks)
                 }
-                emit_stage4_gemm_ptx_hooked(s, facts, hooks)
-            }
-            Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
-            Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => emit_grouped_tgmm_ptx_called(s, facts, hooks),
-            Stage4GemmKernelSpec::SplitKGemv(s, hooks) => emit_splitk_gemv_ptx_hooked(s, facts, hooks),
-            Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
-                emit_splitk_gemv_merge_ptx_with_facts(s, facts)
-            }
-            Stage4GemmKernelSpec::LinearCe(s) => emit_linear_ce_fwd_ptx_with_facts(s, facts),
-            Stage4GemmKernelSpec::LinearCeMerge(s) => emit_linear_ce_merge_ptx_with_facts(s, facts),
-        };
-        res.map_err(emit_reason)
+                Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
+                Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => emit_grouped_tgmm_ptx_called(s, facts, hooks),
+                Stage4GemmKernelSpec::SplitKGemv(s, hooks) => emit_splitk_gemv_ptx_hooked(s, facts, hooks),
+                Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
+                    emit_splitk_gemv_merge_ptx_with_facts(s, facts)
+                }
+                Stage4GemmKernelSpec::LinearCe(s) => emit_linear_ce_fwd_ptx_with_facts(s, facts),
+                Stage4GemmKernelSpec::LinearCeMerge(s) => emit_linear_ce_merge_ptx_with_facts(s, facts),
+            };
+            res.map_err(emit_reason)
+        })
+    }
+
+    fn encode_admitted(&self, kernel: &PlannedGemmKernel, mode: cost::PairMode) -> Result<Vec<u8>, XlaError> {
+        if PlanningContext::cache_id() == 0
+            || !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
+        {
+            return self.encode();
+        }
+        let launch = kernel.launch_plan.ok_or_else(|| XlaError::Wire("missing admitted GEMM tile".into()))?;
+        let mut selected = self.clone();
+        // Pinning a split count bypasses automatic competition at replay.
+        // Ordered partial planes use the existing deterministic dense ABI.
+        if self.req.kind == GemmKernelKind::Dense && mode == cost::PairMode::Ordered {
+            selected.deterministic = true;
+        }
+        selected.req.requested_tile_m = launch.tile_m;
+        selected.req.requested_tile_n = launch.tile_n;
+        selected.req.requested_tile_k = launch.tile_k;
+        selected.req.requested_stages = launch.stages;
+        if self.req.kind != GemmKernelKind::GroupedGmm {
+            selected.req.requested_splits = launch.splits;
+        }
+        selected.selected_cluster = std::num::NonZeroU32::new(launch.cluster_ctas);
+        selected.encode()
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -1001,7 +1275,8 @@ impl Stage4GemmPlan {
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
         ) && self.req.requested_splits != 0;
-        let has_v016_ext = self.input_tiled_scales
+        let has_v016_ext = self.selected_cluster.is_some()
+            || self.input_tiled_scales
             || gemm_rpa
             || gemm_splits
             || !self.hooks.is_empty()
@@ -1041,15 +1316,19 @@ impl Stage4GemmPlan {
                 }
                 // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
                 // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`, bit 4: `routed_prologue_a`,
-                // bit 5: `k_parted`), omitted when all are default (`0`).
+                // bit 5: `k_parted`, bit 6: selected cluster count follows), omitted when all are default (`0`).
                 let tail_flags = u8::from(self.deterministic)
                     | if self.b_parts == 2 { 0x02 } else { 0 }
                     | if self.shared_matrix { 0x04 } else { 0 }
                     | if self.b_tiled_scales { 0x08 } else { 0 }
                     | if self.routed_prologue_a { 0x10 } else { 0 }
-                    | if self.k_parted { 0x20 } else { 0 };
+                    | if self.k_parted { 0x20 } else { 0 }
+                    | if self.selected_cluster.is_some() { 0x40 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
+                    if let Some(count) = self.selected_cluster {
+                        write_wire(&mut out, &count.get())?;
+                    }
                 }
             }
         }
@@ -1111,6 +1390,7 @@ impl Stage4GemmPlan {
         let mut b_tiled_scales = false;
         let mut routed_prologue_a = false;
         let mut k_parted = false;
+        let mut selected_cluster = None;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -1122,8 +1402,8 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                // No flag where B's parts alone follow.
-                if flags == 0 && cur.remaining() != 1 {
+                // A nonempty tail may follow without programs or split flags.
+                if flags == 0 && cur.remaining() == 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
@@ -1172,7 +1452,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x3F) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x7F) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1185,6 +1465,10 @@ impl Stage4GemmPlan {
                     b_tiled_scales = (tail_flags & 0x08) != 0;
                     routed_prologue_a = (tail_flags & 0x10) != 0;
                     k_parted = (tail_flags & 0x20) != 0;
+                    if tail_flags & 0x40 != 0 {
+                        selected_cluster = Some(std::num::NonZeroU32::new(cur.read_u32()?)
+                            .ok_or_else(|| XlaError::Wire("empty selected cluster".into()))?);
+                    }
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1201,6 +1485,7 @@ impl Stage4GemmPlan {
         };
         cur.finish()?;
         let plan = Self {
+            selected_cluster,
             target_sm,
             req: GemmPlanRequest {
                 kind,
@@ -1874,6 +2159,7 @@ fn build_gemm_plan(
                 && req.operands[1].dims[0] == 1
                 && groups > 1;
             Stage4GemmPlan {
+                selected_cluster: None,
                 target_sm,
                 req: GemmPlanRequest {
                     kind,
@@ -2098,6 +2384,7 @@ fn build_gemm_plan(
                 None => io_dtype_to_output_dtype(io_dtype),
             };
             Stage4GemmPlan {
+                selected_cluster: None,
                 out_tensor_scale_bits: w_tensor_scale_bits,
                 io_dtype,
                 round_pre_act,
@@ -2240,6 +2527,7 @@ fn build_gemm_plan(
             }
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
             Stage4GemmPlan {
+                selected_cluster: None,
                 io_dtype,
                 round_pre_act,
                 ..Stage4GemmPlan::plain_defaults(
@@ -2312,6 +2600,7 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce dimensions exceed u32 or are zero".into()));
             };
             Stage4GemmPlan {
+                selected_cluster: None,
                 round_logits,
                 emit_best,
                 store_logits,
@@ -2375,6 +2664,7 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce_merge M exceeds u32 or is zero".into()));
             };
             Stage4GemmPlan {
+                selected_cluster: None,
                 emit_best,
                 keep_oob_logsumexp,
                 ..Stage4GemmPlan::plain_defaults(
@@ -2450,19 +2740,21 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             Ok(p) => p,
             Err(reason) => return Ok(PlanResult::declined(reason)),
         };
-    let planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
-    let deferred = defer_to_xla_reference
-        && !explicit
-        && planned
-            .gemm_price
-            .as_deref()
-            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch, whole));
-    // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
-    if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
-        return Ok(PlanResult::reference(format!(
-            "plain dense BF16 product deferred to XLA reference on {}",
-            target_sm.ptx_arch_name().unwrap_or("unknown")
-        )));
+    let planned = cost::with_product_call(plan.grouped_options(), plan.round_pre_act, || {
+        let mut admitted = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
+        // Keep the same live price for the library comparison, cache hits
+        // and callers inspecting the result after the planning scope ends.
+        if PlanningContext::cache_id() != 0 {
+            admitted.timing = admitted.gemm_timing()?;
+        }
+        Ok::<_, XlaError>(admitted)
+    })?;
+    if defer_to_xla_reference && !explicit
+        && let Some((plan, _)) = planned.gemm_price.as_deref()
+        && let Some(surface) = plan.product_surface(whole)
+    {
+        let hooks = plan.hooks.clone();
+        return surface.decide(req, planned, &hooks, true, 0);
     }
     Ok(planned)
 }
@@ -2513,7 +2805,7 @@ fn plan_gemm_launches(
             output_aliases,
             scratch,
             &plans,
-            plan.encode()?,
+            plan.encode_admitted(&pair.sums, pair.pair_mode())?,
             b"rime.xla.plan.stage4_gemm.v1",
             plan.composite_name(),
             results_optional,
@@ -2536,7 +2828,7 @@ fn plan_gemm_launches(
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
-    let backend_config = plan.encode()?;
+    let backend_config = plan.encode_admitted(&planned, cost::PairMode::Whole)?;
     let finalized = finalize_stage4_plan_abi(
         req,
         target_sm,
@@ -2572,9 +2864,12 @@ impl PlanResult {
         let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
+        if let Some(timing) = self.timing {
+            return Ok(Some(timing));
+        }
         let (plan, mode) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_timing(
+        rime_ptx::codegen::cost::gemm_product_timing_for_layout(
             rime_ptx::codegen::cost::GemmQuotedLaunch {
                 req: &plan.req,
                 plan: launch,
@@ -2585,6 +2880,7 @@ impl PlanResult {
             &facts,
             plan.epilogue_scales,
             (plan.input_tiled_scales, plan.input_tiled_scales || plan.b_tiled_scales),
+            plan.b_parts,
         )
         .map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
@@ -3330,6 +3626,219 @@ mod tests {
         }
     }
 
+    fn dense_residual_request(device: DeviceTarget, m: u64, n: u64, k: u64) -> RegionPlanRequest {
+        RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: device,
+            operands: vec![
+                tensor(Dtype::Bf16, &[m, k], false),
+                tensor(Dtype::Bf16, &[n, k], false),
+                tensor(Dtype::Bf16, &[m, n], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[m, n], false)],
+            attrs: vec![("epilogue".into(), AttrValue::Str("residual_add".into()))],
+            has_inplace_accumulator: false,
+        }
+    }
+
+    #[test]
+    fn fused_unaligned_residual_competes_with_a_library_product() {
+        let mut req = dense_residual_request(target(10, 3, true, 232_448, 148, 8), 4096, 4096, 260);
+        let standalone = crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+        let launch = standalone.gemm_launch.unwrap();
+        assert!(!launch.uses_tma && !launch.b_uses_tma);
+        assert!(matches!(plan_region(&req).unwrap(), PlanOutcome::Reference(_)));
+        req.attrs.push(("explicit".into(), AttrValue::Bool(true)));
+        assert_eq!(plan_region(&req).unwrap(), standalone.outcome);
+    }
+
+    #[test]
+    fn active_pricing_preserves_ordered_partial_planes() {
+        use rime_facts::online_cal::NodeSiliconProfile;
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        let profile = PlanningContext::new(NodeSiliconProfile::catalog("b300").unwrap(), None);
+        let operands = [vec![64, 32768], vec![2048, 32768], vec![64, 2048]];
+        let req = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: operands.iter().map(|dims| tensor(Dtype::Bf16, dims, false)).collect(),
+            results: vec![tensor(Dtype::Bf16, &operands[2], false)],
+            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: true,
+        };
+        let planned = profile.run(|| crate::plan::plan_region_standalone_with_output_dims(&req)).unwrap();
+        let PlanOutcome::Accepted(plan) = planned.outcome else { panic!("expected a native split product") };
+        let splits = planned.splits.unwrap();
+        assert!(splits > 1);
+        assert_eq!(plan.scratch_buffers[0].size_bytes, u64::from(splits) * 64 * 2048 * 4);
+        let compiled = crate::compile::compile_kernel(&CompileKernelRequest {
+            target: b300,
+            backend_config: plan.backend_config,
+            operands: operands.iter().map(|dims| tensor(Dtype::Bf16, dims, true)).collect(),
+            results: vec![tensor(Dtype::Bf16, &operands[2], true)],
+            output_aliases: plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        }).unwrap();
+        assert_eq!(compiled.scratch_buffers, plan.scratch_buffers);
+        assert_eq!(compiled.launches.len(), 2);
+        assert!(compiled.launches.iter().all(|l| l.zeroed_scratch_regions.is_empty()));
+    }
+
+    #[test]
+    fn compiling_an_offline_product_never_asks_the_callers_oracle() {
+        use rime_facts::online_cal::NodeSiliconProfile;
+        let mut req = dense_residual_request(target(9, 0, true, 232_448, 132, 6), 3840, 4096, 4096);
+        req.attrs.push(("requested_splits".into(), AttrValue::I64(1)));
+        let PlanOutcome::Accepted(plan) = crate::plan::plan_region_standalone(&req).unwrap() else {
+            panic!("expected a product");
+        };
+        let finalize = |ts: Vec<TensorDesc>| ts.into_iter().map(|t| tensor(t.dtype, &t.dims, true)).collect();
+        let request = CompileKernelRequest {
+            target: req.target, backend_config: plan.backend_config, operands: finalize(req.operands),
+            results: finalize(req.results), output_aliases: plan.output_aliases, ptxas_path: None, scratch_dir: None,
+        };
+        let scoped = PlanningContext::new(NodeSiliconProfile::catalog("h100").unwrap(), Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(|_| panic!("an offline plan must emit its original product")),
+        )));
+        let compiled = scoped.run(|| crate::compile::compile_kernel(&request)).unwrap();
+        assert_eq!(compiled, crate::compile::compile_kernel(&request).unwrap());
+    }
+
+    #[test]
+    fn grouped_measurements_distinguish_bank_and_scatter_variants() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let scope = PlanningContext::new(NodeSiliconProfile::catalog("h100").unwrap(), Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            Arc::new(move |choices| {
+                let first = &choices[0];
+                captured.lock().unwrap().push((first.tile.clone(), first.fingerprint.unwrap()));
+                Ok(choices.iter().map(|_| Some(OracleTiming {
+                    cycles: 19_800_000, sim_clock_mhz: 1980.0, log_sigma: 0.001,
+                })).collect())
+            }),
+        )));
+        for (banks, scatter) in [(4, false), (1, false), (4, true)] {
+            let mut operands = vec![
+                tensor(Dtype::Bf16, &[2048, 256], false),
+                tensor(Dtype::Bf16, &[banks, 256, 256], false),
+                tensor(Dtype::S32, &[5], false),
+            ];
+            if scatter { operands.push(tensor(Dtype::S32, &[2048], false)); }
+            let request = RegionPlanRequest {
+                composite_name: COMPOSITE_GROUPED_GMM.into(), composite_version: 1,
+                target: target(9, 0, true, 232_448, 132, 6),
+                operands, results: vec![tensor(Dtype::Bf16, &[2048, 256], false)],
+                attrs: vec![("scatter".into(), AttrValue::Bool(scatter))],
+                has_inplace_accumulator: false,
+            };
+            let planned = scope.run(|| crate::plan::plan_region_standalone_with_output_dims(&request)).unwrap();
+            let PlanOutcome::Accepted(ref accepted) = planned.outcome else { panic!("{planned:?}") };
+            let decoded = Stage4GemmPlan::decode(&accepted.backend_config).unwrap();
+            assert_eq!((decoded.shared_matrix, decoded.scatter), (banks == 1, scatter));
+            assert!((0.009..0.011).contains(&planned.plan_seconds().unwrap().unwrap()));
+        }
+        let keys = seen.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.iter().all(|(tile, _)| *tile == keys[0].0));
+        assert_eq!(keys.iter().map(|(_, key)| *key).collect::<std::collections::HashSet<_>>().len(), 3);
+    }
+
+    #[test]
+    fn oracle_price_survives_the_library_decision() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        let mut req = dense_residual_request(target(9, 0, true, 232_448, 132, 6), 4096, 4096, 4096);
+        req.attrs.push(("requested_splits".into(), AttrValue::I64(1)));
+        let profile = NodeSiliconProfile::catalog("h100").unwrap();
+        let clock = profile.spec_clock_mhz();
+        let live = PlanningContext::new(profile.clone(), Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(move |choices| {
+                assert!(choices.iter().all(|entry| entry.family == "gemm"));
+                Ok([198_000_000, 99_000_000].map(|cycles| Some(OracleTiming {
+                    cycles, sim_clock_mhz: clock, log_sigma: 0.001,
+                })).to_vec())
+            }),
+        )));
+        let native = || crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+        let cold = native().plan_seconds().unwrap().unwrap();
+        let selected = live.run(native);
+        let seconds = selected.plan_seconds().unwrap().unwrap();
+        assert!((0.049..0.051).contains(&seconds), "selected {seconds}, cold {cold}");
+        assert!(matches!(live.run(|| plan_region(&req)).unwrap(), PlanOutcome::Reference(_)));
+        // A new context on the same device and the offline cache keep their own estimates.
+        assert!(PlanningContext::new(profile, None).run(native).plan_seconds().unwrap().unwrap() < seconds);
+        assert_eq!(native().plan_seconds().unwrap().unwrap(), cold);
+    }
+
+    #[test]
+    fn oracle_can_reverse_the_split_k_decision() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        let mut req = dense_residual_request(target(10, 3, true, 232_448, 148, 8), 64, 2048, 32768);
+        req.attrs = vec![("accumulate".into(), AttrValue::Bool(true))];
+        req.has_inplace_accumulator = true;
+        let plan = || crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+        let profile = NodeSiliconProfile::catalog("b300").unwrap();
+        assert!(PlanningContext::new(profile.clone(), None).run(plan).splits.unwrap() > 1);
+        let clock = profile.spec_clock_mhz();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let seen = observed.clone();
+        let live = PlanningContext::new(profile, Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(move |choices| Ok(choices.iter().map(|entry| {
+                let split = entry.tile[4] > 1;
+                seen.lock().unwrap().insert(split);
+                Some(OracleTiming {
+                    cycles: if split { 100_000_000 } else { 1_000_000 },
+                    sim_clock_mhz: clock, log_sigma: 0.001,
+                })
+            }).collect())),
+        )));
+        let chosen = live.run(plan);
+        assert_eq!(observed.lock().unwrap().len(), 2);
+        assert_eq!(chosen.splits, Some(1));
+        assert!((0.00045..0.00055).contains(&chosen.plan_seconds().unwrap().unwrap()));
+    }
+
+    #[test]
+    fn chosen_launch_survives_emission_outside_its_node_scope() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        use std::sync::{Arc, Mutex};
+        let mut req = dense_residual_request(target(9, 0, true, 232_448, 132, 6), 4096, 4096, 4096);
+        req.attrs.push(("requested_splits".into(), AttrValue::I64(1)));
+        let plan = || crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+        let offline = plan();
+        let chosen = Arc::new(Mutex::new(Vec::new()));
+        let result = chosen.clone();
+        let oracle: Arc<rime_facts::quote::TimingOracle> = Arc::new(move |options| {
+            assert_eq!(PlanningContext::cache_id(), 0);
+            assert_eq!(options.len(), 2);
+            assert_ne!(options[0].tile, options[1].tile);
+            *result.lock().unwrap() = options[1].tile.clone();
+            Ok([100_000_000, 100_000].map(|cycles| Some(OracleTiming {
+                cycles, sim_clock_mhz: 1980.0, log_sigma: 0.01,
+            })).to_vec())
+        });
+        let selected = PlanningContext::new(
+            NodeSiliconProfile::catalog("h100").unwrap(),
+            Some((std::num::NonZeroUsize::new(2).unwrap(), oracle)),
+        ).run(plan);
+        let PlanOutcome::Accepted(accepted) = selected.outcome else { panic!("selected plan declined") };
+        let saved = Stage4GemmPlan::decode(&accepted.backend_config).unwrap();
+        assert_eq!(saved.encode().unwrap(), accepted.backend_config);
+        let tile = saved.plan_kernel().unwrap().launch_plan.unwrap();
+        assert_eq!(Some(tile), selected.gemm_launch);
+        assert_eq!(vec![tile.tile_m, tile.tile_n, tile.tile_k, tile.cluster_ctas, tile.splits, tile.stages],
+                   *chosen.lock().unwrap());
+        assert_eq!(plan(), offline);
+    }
+
     #[test]
     fn stage4_dense_gemm_blackwell_hopper_ampere_tma_swiglu_mxfp8_nvfp4_and_accumulate() {
         let b300 = target(10, 3, true, 232_448, 148, 8);
@@ -3375,27 +3884,25 @@ mod tests {
         assert_eq!(b300_full.tma_descriptors.len(), 3);
         assert!(!b300_full.tma_descriptors[0].is_result && !b300_full.tma_descriptors[1].is_result);
         assert!(b300_full.tma_descriptors[2].is_result);
-        // Plain unhooked ungrouped BF16 dense products on sm_80/sm_86/sm_100a/sm_103a defer to XLA's
-        // native reference under `plan_region` (for both BF16 and F32 outputs, nk and kn, splits 0/1);
-        // on Hopper (`sm_90a`), `M <= 128` and wave-filled (`>= 85%`) grids stay on Rime while sub-wave
-        // `M > 128` grids defer until natively closed. Hooked/fused/grouped/packed/accumulated and
-        // standalone PJRT plans always stay on Rime.
+        // Check the decision against the legal library layouts on every
+        // target. This matrix contains winners on both sides.
+        let (mut native_wins, mut library_wins) = (0, 0);
         let a10 = target(8, 6, false, 101_376, 72, 1);
         let b200 = target(10, 0, true, 232_448, 148, 8);
-        for (label, dev, m, n, k, want_accept) in [
-            ("sm_80", a100, 256u64, 256u64, 512u64, false),
-            ("sm_86", a10, 256, 256, 512, false),
-            ("sm_100a", b200, 256, 256, 512, false),
-            ("sm_103a_small", b300, 256, 256, 512, false),
-            ("sm_103a_large", b300, 4096, 4096, 4096, false),
-            ("sm_90a_skinny", h100, 128, 4096, 512, true),
-            ("sm_90a_narrow_n_split_512", h100, 512, 512, 4096, false),
-            ("sm_90a_narrow_n_split_1024", h100, 1024, 512, 4096, false),
-            ("sm_90a_filled", h100, 4096, 4096, 4096, true),
-            ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288, false),
-            ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096, false),
-            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
-            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
+        for (label, dev, m, n, k) in [
+            ("sm_80", a100, 256u64, 256u64, 512u64),
+            ("sm_86", a10, 256, 256, 512),
+            ("sm_100a", b200, 256, 256, 512),
+            ("sm_103a_small", b300, 256, 256, 512),
+            ("sm_103a_large", b300, 4096, 4096, 4096),
+            ("sm_90a_skinny", h100, 128, 4096, 512),
+            ("sm_90a_narrow_n_split_512", h100, 512, 512, 4096),
+            ("sm_90a_narrow_n_split_1024", h100, 1024, 512, 4096),
+            ("sm_90a_filled", h100, 4096, 4096, 4096),
+            ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288),
+            ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096),
+            ("sm_90a_subwave_512", h100, 512, 4096, 4096),
+            ("sm_90a_subwave_24576", h100, 256, 24576, 4096),
         ] {
             for (out_dt, out_tag, b_kn, splits) in [
                 (Dtype::Bf16, "bf16", false, 0i64),
@@ -3422,14 +3929,26 @@ mod tests {
                     attrs,
                     has_inplace_accumulator: false,
                 };
-                let got = matches!(plan_region(&plain_req).unwrap(), PlanOutcome::Accepted(_));
-                assert_eq!(got, want_accept, "{label} out={out_tag} b_kn={b_kn} splits={splits}");
-                assert!(
-                    matches!(crate::plan::plan_region_standalone(&plain_req).unwrap(), PlanOutcome::Accepted(_)),
-                    "standalone PJRT must keep plain dense BF16 on {label}",
-                );
+                let native = crate::plan::plan_region_standalone_with_output_dims(&plain_req).unwrap();
+                assert!(matches!(native.outcome, PlanOutcome::Accepted(_)));
+                let (plan, _) = native.gemm_price.as_deref().unwrap();
+                let prices = plan.product_surface(false).unwrap();
+                let facts = device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count).unwrap();
+                let reference = prices.reference(&facts, 0.0, &plan.hooks).unwrap().unwrap();
+                let runtime = native.gemm_seconds().unwrap().unwrap();
+                assert!(reference > 0.0 && runtime > 0.0);
+                let selected = plan_region(&plain_req).unwrap();
+                if runtime <= reference {
+                    assert_eq!(selected, native.outcome, "{label} out={out_tag} b_kn={b_kn} splits={splits}");
+                    native_wins += 1;
+                } else {
+                    assert!(matches!(selected, PlanOutcome::Reference(_)),
+                        "{label} out={out_tag} b_kn={b_kn} splits={splits}");
+                    library_wins += 1;
+                }
             }
         }
+        assert!(library_wins > 0 && native_wins > 0);
         // Explicit `persistent=false` or `explicit=true` overrides deferral and stays on Rime.
         for (label, extra_attr) in [
             ("persistent=false", ("persistent", AttrValue::Bool(false))),
@@ -3452,12 +3971,9 @@ mod tests {
                 "{label} must not be deferred on sm_103a",
             );
         }
-        // Single-group `whole=true` plain BF16 `rime.grouped_tgmm` defers to reference unless `explicit=true`.
-        for (whole_val, explicit_val, want_accept) in [
-            (false, false, true),
-            (true, false, false),
-            (true, true, true),
-        ] {
+        // A single whole TGMM competes as a transposed product only
+        // when the caller has left selection open.
+        for (whole_val, explicit_val) in [(false, false), (true, false), (true, true)] {
             let tgmm_req = RegionPlanRequest {
                 composite_name: COMPOSITE_GROUPED_TGMM.into(),
                 composite_version: 1,
@@ -3474,11 +3990,18 @@ mod tests {
                 ],
                 has_inplace_accumulator: false,
             };
-            assert_eq!(
-                matches!(plan_region(&tgmm_req).unwrap(), PlanOutcome::Accepted(_)),
-                want_accept,
-                "grouped_tgmm whole={whole_val} explicit={explicit_val}",
-            );
+            let native = crate::plan::plan_region_standalone_with_output_dims(&tgmm_req).unwrap();
+            let (plan, _) = native.gemm_price.as_deref().unwrap();
+            let facts = device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count).unwrap();
+            let product = plan.product_surface(whole_val);
+            assert_eq!(product.is_some(), whole_val);
+            let reference = product.map(|p| p.reference(&facts, 8.0, &plan.hooks).unwrap().unwrap());
+            let selected = plan_region(&tgmm_req).unwrap();
+            if !explicit_val && reference.is_some_and(|seconds| seconds < native.gemm_seconds().unwrap().unwrap()) {
+                assert!(matches!(selected, PlanOutcome::Reference(_)));
+            } else {
+                assert_eq!(selected, native.outcome);
+            }
         }
         // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
         // saturated KN unsplit (pinned tile_m=256) -> 3 TMA, 256^3 bias+residual -> 3 TMA

@@ -19,23 +19,20 @@
 
 use std::collections::BTreeMap;
 
-use crate::FactsError;
 use crate::bounds::{BoundsError, CandidateSelection, ResidualEstimate, select_candidates};
+#[cfg(test)]
 use crate::catalog::pinned_facts_for;
 use crate::gbdt::{RESIDUAL_FEATURE_COUNT, SkuFeatureRates};
 use crate::nvgpu_lean::NvgpuLeanFacts;
 
-/// Maximum physically plausible ratio between a measured node rate and the pinned SKU spec rate
-/// (`[1/MAX_RATE_RATIO, MAX_RATE_RATIO]`). Values outside this range indicate a misidentified SKU
-/// or corrupted probe and are refused loudly rather than silently clamped.
-const MAX_RATE_RATIO: f64 = 4.0;
-
-/// Maximum physically plausible measured kernel launch gap (10 ms).
-const MAX_LAUNCH_GAP_SECONDS: f64 = 1.0e-2;
-
-/// Tolerance for verifying serialized derived fields (`spec_clock_mhz`, `clock_scale`,
-/// `spec_launch_gap_seconds`) against live catalog derivation on restore.
-const RESTORE_DERIVED_REL_TOL: f64 = 1e-9;
+/// Probe values use decimal units. If the adjacent SI prefix would
+/// place a reading closer to its stated unit on a logarithmic scale,
+/// reject a likely MHz/Hz, GB/TB or milli/micro conversion mistake.
+/// Sustained rate measurements can otherwise be far below peak.
+fn same_unit(scale: f64) -> bool {
+    let kilo = 1e3_f64;
+    scale.is_finite() && scale > 0.0 && scale.ln().abs() < kilo.ln() / 2.0
+}
 
 /// Raw measurements returned by a one-time (~2 s) online silicon calibration probe on a GPU node.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,12 +61,13 @@ pub struct SerializedDerivedFields {
 }
 
 /// Validated per-node operating-point efficiency profile derived from [`SiliconProbeReading`]
-/// against pinned `nvgpu-lean` hardware facts.
+/// against the part's catalog hardware facts.
 ///
 /// All fields are private so dependent values (`spec_clock_mhz`, `clock_scale`,
 /// `spec_launch_gap_seconds`) can never drift from `sku` and `measured_clock_mhz`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeSiliconProfile {
+    pub(crate) rates: SkuFeatureRates,
     sku: String,
     spec_clock_mhz: f64,
     measured_clock_mhz: f64,
@@ -97,24 +95,25 @@ fn checked_ratio(measured: f64, reference: f64, label: &str) -> Result<f64, Boun
 }
 
 fn checked_scale(scale: f64, label: &str) -> Result<f64, BoundsError> {
-    if !scale.is_finite() || !(1.0 / MAX_RATE_RATIO..=MAX_RATE_RATIO).contains(&scale) {
+    if !same_unit(scale) {
         return Err(BoundsError::InvalidModel(format!(
-            "silicon probe {label} ratio {scale:.4} is outside plausible physical range [{:.3}, {:.1}]",
-            1.0 / MAX_RATE_RATIO,
-            MAX_RATE_RATIO
+            "silicon probe {label} ratio {scale} is inconsistent with the catalog unit"
         )));
     }
     Ok(scale)
 }
 
 fn checked_launch_gap(gap: f64, label: &str) -> Result<f64, BoundsError> {
-    if !gap.is_finite() || !(0.0..=MAX_LAUNCH_GAP_SECONDS).contains(&gap) {
+    if !gap.is_finite() || gap < 0.0 {
         return Err(BoundsError::InvalidModel(format!(
-            "silicon probe {label} must be in [0, {MAX_LAUNCH_GAP_SECONDS}], got {gap}"
+            "silicon probe {label} must be a non-negative finite duration, got {gap}"
         )));
     }
     Ok(gap)
 }
+
+/// Relative tolerance of serialized catalog fields.
+const RESTORE_DERIVED_REL_TOL: f64 = 1e-9;
 
 fn check_derived_match(supplied: Option<f64>, derived: f64, label: &str) -> Result<(), BoundsError> {
     if let Some(val) = supplied {
@@ -126,6 +125,15 @@ fn check_derived_match(supplied: Option<f64>, derived: f64, label: &str) -> Resu
         }
     }
     Ok(())
+}
+
+/// On hardware with no catalog L2 rate the first measurement supplies the
+/// missing rate, normalized to the nominal clock. It remains profile-local.
+fn l2_ratio(rates: &mut SkuFeatureRates, measured: f64, clock_scale: f64) -> Result<f64, BoundsError> {
+    let reference = rates.l2_per_s.unwrap_or(measured / clock_scale);
+    let ratio = checked_ratio(measured, reference, "l2_bytes_per_s")?;
+    rates.l2_per_s = Some(reference);
+    Ok(ratio)
 }
 
 impl NodeSiliconProfile {
@@ -141,7 +149,10 @@ impl NodeSiliconProfile {
                 probe.sku, facts.part
             )));
         }
-        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        Self::measured(probe, &facts.part, SkuFeatureRates::cached_or_compute(facts)?)
+    }
+
+    fn measured(probe: &SiliconProbeReading, sku: &str, mut rates: SkuFeatureRates) -> Result<Self, BoundsError> {
         let spec_clock_mhz = rates.clock_mhz;
         let clock_scale = checked_ratio(probe.sm_clock_mhz, spec_clock_mhz, "sm_clock_mhz")?;
 
@@ -151,12 +162,7 @@ impl NodeSiliconProfile {
         };
 
         let l2_scale = match probe.l2_bytes_per_s {
-            Some(v) => {
-                let l2_spec = rates.l2_per_s.ok_or_else(|| {
-                    BoundsError::InvalidModel(format!("SKU {:?} missing L2 spec rate", facts.part))
-                })?;
-                checked_ratio(v, l2_spec, "l2_bytes_per_s")?
-            }
+            Some(v) => l2_ratio(&mut rates, v, clock_scale)?,
             None => clock_scale,
         };
 
@@ -172,7 +178,8 @@ impl NodeSiliconProfile {
         };
 
         Ok(Self {
-            sku: facts.part.clone(),
+            rates,
+            sku: sku.to_owned(),
             spec_clock_mhz,
             measured_clock_mhz: probe.sm_clock_mhz,
             clock_scale,
@@ -184,49 +191,38 @@ impl NodeSiliconProfile {
         })
     }
 
-    /// Builds the catalog-baseline [`NodeSiliconProfile`] for `sku` when no live silicon probe
-    /// has been run (`measured_clock_mhz == spec_clock_mhz`, all resource scales `1.0`,
-    /// `launch_gap_seconds == spec_launch_gap_seconds`).
+    /// Create a profile from the device model, including parts without simulator tables.
     pub fn catalog(sku: &str) -> Result<Self, BoundsError> {
-        let facts = pinned_facts_for(sku).ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        let rates = SkuFeatureRates::cached_or_compute(facts)?;
-        let spec_clock_mhz = rates.clock_mhz;
-        let spec_launch_gap_seconds = rates.kernel_gap_s;
+        let (sku, rates) = SkuFeatureRates::for_profile(sku)?;
         Ok(Self {
-            sku: facts.part.clone(),
-            spec_clock_mhz,
-            measured_clock_mhz: spec_clock_mhz,
+            rates,
+            sku: sku.to_owned(),
+            spec_clock_mhz: rates.clock_mhz,
+            measured_clock_mhz: rates.clock_mhz,
             clock_scale: 1.0,
             dram_scale: 1.0,
             l2_scale: 1.0,
             tensor_scale: 1.0,
-            launch_gap_seconds: spec_launch_gap_seconds,
-            spec_launch_gap_seconds,
+            launch_gap_seconds: rates.kernel_gap_s,
+            spec_launch_gap_seconds: rates.kernel_gap_s,
         })
     }
 
-    /// Resolves `probe.sku` against pinned `nvgpu-lean` facts and constructs the node profile.
     pub fn from_probe(probe: &SiliconProbeReading) -> Result<Self, BoundsError> {
-        let facts = pinned_facts_for(&probe.sku)
-            .ok_or_else(|| FactsError::UnknownTarget(probe.sku.clone()))?;
-        Self::from_probe_and_facts(probe, facts)
+        let (sku, rates) = SkuFeatureRates::for_profile(&probe.sku)?;
+        Self::measured(probe, sku, rates)
     }
 
-    /// Whether `sm_clock_mhz` is a physically valid sustained clock for `sku`'s pinned facts.
     pub fn is_valid_sm_clock(sku: &str, sm_clock_mhz: f64) -> bool {
-        let Some(facts) = pinned_facts_for(sku) else {
-            return false;
-        };
-        let Ok(rates) = SkuFeatureRates::cached_or_compute(facts) else {
-            return false;
-        };
-        checked_ratio(sm_clock_mhz, rates.clock_mhz, "sm_clock_mhz").is_ok()
+        SkuFeatureRates::for_profile(sku).is_ok_and(|(_, rates)| {
+            checked_ratio(sm_clock_mhz, rates.clock_mhz, "sm_clock_mhz").is_ok()
+        })
     }
 
     /// Builds or updates a validated [`NodeSiliconProfile`] from optional probe fields without
     /// throwing on out-of-range clocks or throughput samples: each rejected field is returned in
     /// the second element (`field -> reason`) while valid sibling rates or `base` scales are
-    /// retained. Raises [`BoundsError`] only when `sku` is unknown or lacks pinned facts.
+    /// retained. Raises [`BoundsError`] when the target cannot supply an operating point.
     #[allow(clippy::too_many_arguments)]
     pub fn from_validated_probe(
         sku: &str,
@@ -237,14 +233,17 @@ impl NodeSiliconProfile {
         tensor16_flops_per_s: Option<f64>,
         launch_gap_seconds: Option<f64>,
     ) -> Result<(Self, BTreeMap<String, String>), BoundsError> {
-        let facts = pinned_facts_for(sku)
-            .ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        let (sku, mut rates) = SkuFeatureRates::for_profile(sku)?;
         let spec_clock_mhz = rates.clock_mhz;
-        let prior = base.filter(|p| p.sku.eq_ignore_ascii_case(&facts.part));
+        if base.is_some_and(|p| p.sku() != sku) {
+            return Err(BoundsError::InvalidModel("probe and base profile target different devices".into()));
+        }
+        if let Some(p) = base {
+            rates = p.rates;
+        }
         let mut rejected = BTreeMap::new();
 
-        let fallback_clock = prior.map_or(spec_clock_mhz, |p| p.measured_clock_mhz);
+        let fallback_clock = base.map_or(spec_clock_mhz, |p| p.measured_clock_mhz);
         let (valid_clock, clock_scale) = match sm_clock_mhz {
             Some(clk) => match checked_ratio(clk, spec_clock_mhz, "sm_clock_mhz") {
                 Ok(scale) => (clk, scale),
@@ -256,28 +255,15 @@ impl NodeSiliconProfile {
             None => (fallback_clock, fallback_clock / spec_clock_mhz),
         };
 
-        let reclock = |existing: &Self| -> Self {
-            let ratio = clock_scale / existing.clock_scale;
-            let project = |val: f64, label: &str| {
-                let scaled = val * ratio;
-                if checked_scale(scaled, label).is_ok() {
-                    scaled
-                } else {
-                    clock_scale
-                }
-            };
-            Self {
-                sku: existing.sku.clone(),
-                spec_clock_mhz: existing.spec_clock_mhz,
-                measured_clock_mhz: valid_clock,
-                clock_scale,
-                dram_scale: existing.dram_scale,
-                l2_scale: project(existing.l2_scale, "l2_scale"),
-                tensor_scale: project(existing.tensor_scale, "tensor_scale"),
-                launch_gap_seconds: existing.launch_gap_seconds,
-                spec_launch_gap_seconds: existing.spec_launch_gap_seconds,
-            }
+        let mut profile = match base {
+            Some(existing) => existing.clone(),
+            None => Self::catalog(sku)?,
         };
+        let ratio = clock_scale / profile.clock_scale;
+        profile.measured_clock_mhz = valid_clock;
+        profile.clock_scale = clock_scale;
+        profile.l2_scale *= ratio;
+        profile.tensor_scale *= ratio;
 
         let mut kept_dram: Option<f64> = None;
         if let Some(v) = dram_bytes_per_s {
@@ -293,10 +279,7 @@ impl NodeSiliconProfile {
 
         let mut kept_l2: Option<f64> = None;
         if let Some(v) = l2_bytes_per_s {
-            let l2_spec = rates.l2_per_s.ok_or_else(|| {
-                BoundsError::InvalidModel(format!("SKU {:?} missing L2 spec rate", facts.part))
-            })?;
-            match checked_ratio(v, l2_spec, "l2_bytes_per_s") {
+            match l2_ratio(&mut rates, v, clock_scale) {
                 Ok(scale) => {
                     kept_l2 = Some(scale);
                 }
@@ -330,23 +313,7 @@ impl NodeSiliconProfile {
             }
         }
 
-        let mut profile = match prior {
-            Some(existing) => reclock(existing),
-            None => {
-                let spec_launch_gap_seconds = rates.kernel_gap_s;
-                Self {
-                    sku: facts.part.clone(),
-                    spec_clock_mhz,
-                    measured_clock_mhz: valid_clock,
-                    clock_scale,
-                    dram_scale: 1.0,
-                    l2_scale: clock_scale,
-                    tensor_scale: clock_scale,
-                    launch_gap_seconds: spec_launch_gap_seconds,
-                    spec_launch_gap_seconds,
-                }
-            }
-        };
+        profile.rates = rates;
         if let Some(scale) = kept_dram {
             profile.dram_scale = scale;
         }
@@ -359,10 +326,12 @@ impl NodeSiliconProfile {
         if let Some(gap) = kept_gap {
             profile.launch_gap_seconds = gap;
         }
+        checked_scale(profile.tensor_scale, "reclocked tensor rate")?;
+        checked_scale(profile.l2_scale, "reclocked L2 rate")?;
         Ok((profile, rejected))
     }
 
-    /// Canonical restore entry point: resolves `sku` against pinned `nvgpu-lean` facts, derives
+    /// Restores the catalog rates for `sku`, derives
     /// `spec_clock_mhz`, `clock_scale`, and `spec_launch_gap_seconds` from the catalog, validates
     /// all scales and gap bounds, and rejects any supplied derived fields that disagree.
     pub fn from_serialized(
@@ -374,8 +343,7 @@ impl NodeSiliconProfile {
         launch_gap_seconds: f64,
         derived: SerializedDerivedFields,
     ) -> Result<Self, BoundsError> {
-        let facts = pinned_facts_for(sku).ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        let (sku, rates) = SkuFeatureRates::for_profile(sku)?;
         let spec_clock_mhz = rates.clock_mhz;
         let clock_scale = checked_ratio(measured_clock_mhz, spec_clock_mhz, "sm_clock_mhz")?;
         let dram_scale = checked_scale(dram_scale, "dram_scale")?;
@@ -393,7 +361,8 @@ impl NodeSiliconProfile {
         )?;
 
         Ok(Self {
-            sku: facts.part.clone(),
+            rates,
+            sku: sku.to_owned(),
             spec_clock_mhz,
             measured_clock_mhz,
             clock_scale,
@@ -403,6 +372,23 @@ impl NodeSiliconProfile {
             launch_gap_seconds,
             spec_launch_gap_seconds,
         })
+    }
+
+    /// The optional L2 baseline needed to restore a probe on an untuned part.
+    pub fn l2_reference(&self) -> Option<f64> {
+        self.rates.l2_per_s
+    }
+
+    pub fn with_l2_reference(mut self, reference: f64) -> Result<Self, BoundsError> {
+        if !reference.is_finite() || reference <= 0.0 {
+            return Err(BoundsError::InvalidModel("invalid profile L2 reference".into()));
+        }
+        if let Some(basis) = self.rates.l2_per_s {
+            check_derived_match(Some(reference), basis, "l2_reference")?;
+        } else {
+            self.rates.l2_per_s = Some(reference);
+        }
+        Ok(self)
     }
 
     pub fn sku(&self) -> &str {

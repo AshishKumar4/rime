@@ -90,6 +90,15 @@ structure gbdt.GbdtEnsemble where
   max_target : F64
   members : alloc.vec.Vec gbdt.GbdtMember
 
+/-- [rime_facts::calibrator_bytes::RankerHeader]
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+structure calibrator_bytes.RankerHeader where
+  nodes : Std.U64
+  globals : Std.U64
+  hidden : Std.U64
+  layers : Std.U64
+  bound : F64
+
 /-- [rime_facts::catalog::RegisterRaises]
     Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/

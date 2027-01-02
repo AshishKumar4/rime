@@ -801,6 +801,16 @@ class ResidualCalibrator:
         base_is_rime: bool | None = None,
     ) -> ResidualEstimate: ...
     @staticmethod
+    def compare_schedules(
+        observations: Iterable[_ResidualObservation],
+        graphs: Iterable[ScheduleGraphDict],
+        floors: Sequence[float],
+        workloads: Sequence[tuple[str, str, str]],
+        holdout: Literal["group", "sku", "cell"],
+        workers: int,
+        **options: float,
+    ) -> list[list[float]]: ...
+    @staticmethod
     def cross_validate(
         observations: Iterable[_ResidualObservation],
         folds: int | None = None,
@@ -2163,6 +2173,14 @@ class ScheduleGraphDict(TypedDict):
     edges: NotRequired[Sequence[tuple[int, int]]]
     global_features: NotRequired[Sequence[float]]
 
+_Plan = TypeVar("_Plan")
+
+class PlanningFinalist(TypedDict):
+    family: str
+    dimensions: list[int]
+    tile: list[int]
+    launch_count: int
+
 class NodeSiliconProfile:
     sku: str
     spec_clock_mhz: float
@@ -2176,6 +2194,13 @@ class NodeSiliconProfile:
     def __init__(self, data: Mapping[str, object]) -> None: ...
     @staticmethod
     def catalog(sku: str) -> NodeSiliconProfile: ...
+    def plan_with_profile(
+        self,
+        plan: Callable[[], _Plan],
+        *,
+        oracle: Callable[[list[PlanningFinalist]], Sequence[tuple[int, float, float] | None]] | None = None,
+        finalists: int | None = None,
+    ) -> _Plan: ...
     @staticmethod
     def from_probe(
         sku: str,

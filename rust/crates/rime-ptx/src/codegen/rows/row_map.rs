@@ -313,6 +313,8 @@ pub fn plan_row_map_with_facts(
 /// between PTX emission (`row_map_vec_elems`) and Stage 4 cost ranking (`codegen::cost`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct RowMapPriceOpts {
+    /// Exact element program and logical output layout, independent of its operation count.
+    pub program_digest: u64,
     pub io_bytes: u32,
     pub row_sums: u32,
     pub ops: u32,
@@ -404,6 +406,7 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
         vectorizable = false;
     }
     RowMapPriceOpts {
+        program_digest: crate::codegen::cost::fingerprint((program, outputs)),
         io_bytes,
         row_sums,
         ops,

@@ -434,6 +434,166 @@ def calibrator_bytes.read_f64
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       (F64 × Std.Usize) residual
 
+/-- [rime_facts::calibrator_bytes::RANKER_FORMAT]
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[global_simps, irreducible]
+def calibrator_bytes.RANKER_FORMAT : Std.U64 := 13910412930935154#u64
+
+/-- [rime_facts::calibrator_bytes::put_header]:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+def calibrator_bytes.put_header
+  (out : alloc.vec.Vec Std.U8) (header : calibrator_bytes.RankerHeader) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  let out1 ← calibrator_bytes.put_u64 out calibrator_bytes.RANKER_FORMAT
+  let out2 ← calibrator_bytes.put_u64 out1 header.nodes
+  let out3 ← calibrator_bytes.put_u64 out2 header.globals
+  let out4 ← calibrator_bytes.put_u64 out3 header.hidden
+  let out5 ← calibrator_bytes.put_u64 out4 header.layers
+  calibrator_bytes.put_f64 out5 header.bound
+
+/-- [rime_facts::calibrator_bytes::put_weights]: loop body 0:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[rust_loop_body]
+def calibrator_bytes.put_weights_loop.body
+  (values : Slice F64) (out : alloc.vec.Vec Std.U8) (index : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i := Slice.len values
+  if index < i
+  then
+    let fl ← Slice.index_usize values index
+    let out1 ← calibrator_bytes.put_f64 out fl
+    let index1 ← index + 1#usize
+    ok (cont (out1, index1))
+  else ok (done out)
+
+/-- [rime_facts::calibrator_bytes::put_weights]: loop 0:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[rust_loop]
+def calibrator_bytes.put_weights_loop
+  (out : alloc.vec.Vec Std.U8) (values : Slice F64) (index : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, index1) => calibrator_bytes.put_weights_loop.body values out1
+      index1)
+    (out, index)
+
+/-- [rime_facts::calibrator_bytes::put_weights]:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[reducible]
+def calibrator_bytes.put_weights
+  (out : alloc.vec.Vec Std.U8) (values : Slice F64) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  calibrator_bytes.put_weights_loop out values 0#usize
+
+/-- [rime_facts::calibrator_bytes::read_header]:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+def calibrator_bytes.read_header
+  (bytes : Slice Std.U8) :
+  Result (Option (calibrator_bytes.RankerHeader × Std.Usize))
+  := do
+  let o ← calibrator_bytes.read_u64 bytes 0#usize
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (format, «at») := val
+    if format != calibrator_bytes.RANKER_FORMAT
+    then ok none
+    else
+      let o1 ← calibrator_bytes.read_u64 bytes «at»
+      let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (nodes, at1) := val1
+        let o2 ← calibrator_bytes.read_u64 bytes at1
+        let cf2 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let (globals, at2) := val2
+          let o3 ← calibrator_bytes.read_u64 bytes at2
+          let cf3 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val3 =>
+            let (hidden, at3) := val3
+            let o4 ← calibrator_bytes.read_u64 bytes at3
+            let cf4 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val4 =>
+              let (layers, at4) := val4
+              let o5 ← calibrator_bytes.read_f64 bytes at4
+              let cf5 ←
+                core.option.Option.Insts.CoreOpsTry_traitTry.branch o5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue val5 =>
+                let (bound, at5) := val5
+                ok (some ({ nodes, globals, hidden, layers, bound }, at5))
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                  (calibrator_bytes.RankerHeader × Std.Usize) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                (calibrator_bytes.RankerHeader × Std.Usize) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+              (calibrator_bytes.RankerHeader × Std.Usize) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+            (calibrator_bytes.RankerHeader × Std.Usize) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+          (calibrator_bytes.RankerHeader × Std.Usize) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      (calibrator_bytes.RankerHeader × Std.Usize) residual
+
+/-- [rime_facts::calibrator_bytes::read_weights]: loop body 0:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[rust_loop_body]
+def calibrator_bytes.read_weights_loop.body
+  (bytes : Slice Std.U8) (count : Std.U64) («at» : Std.Usize)
+  (values : alloc.vec.Vec F64) (index : Std.U64) :
+  Result (ControlFlow (Std.Usize × (alloc.vec.Vec F64) × Std.U64) (Option
+    ((alloc.vec.Vec F64) × Std.Usize)))
+  := do
+  if index < count
+  then
+    let o ← calibrator_bytes.read_f64 bytes «at»
+    match o with
+    | none => ok (done none)
+    | some p =>
+      let (value, next) := p
+      let values1 ← alloc.vec.Vec.push values value
+      let index1 ← index + 1#u64
+      ok (cont (next, values1, index1))
+  else ok (done (some (values, «at»)))
+
+/-- [rime_facts::calibrator_bytes::read_weights]: loop 0:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[rust_loop]
+def calibrator_bytes.read_weights_loop
+  (bytes : Slice Std.U8) («at» : Std.Usize) (count : Std.U64)
+  (values : alloc.vec.Vec F64) (index : Std.U64) :
+  Result (Option ((alloc.vec.Vec F64) × Std.Usize))
+  := do
+  loop
+    (fun (at1, values1, index1) => calibrator_bytes.read_weights_loop.body
+      bytes count at1 values1 index1)
+    («at», values, index)
+
+/-- [rime_facts::calibrator_bytes::read_weights]:
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
+@[reducible]
+def calibrator_bytes.read_weights
+  (bytes : Slice Std.U8) («at» : Std.Usize) (count : Std.U64) :
+  Result (Option ((alloc.vec.Vec F64) × Std.Usize))
+  := do
+  calibrator_bytes.read_weights_loop bytes «at» count (alloc.vec.Vec.new F64)
+    0#u64
+
 /-- [rime_facts::calibrator_bytes::read_text]:
     Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_text

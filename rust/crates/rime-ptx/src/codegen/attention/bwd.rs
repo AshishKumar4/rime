@@ -1741,16 +1741,18 @@ pub(crate) fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpe
 
 /// Whether `bwd` skips empty query tiles by scanning `spans.bits` in 32-tile chunks.
 pub(crate) fn bwd_skips_bits(spec: &AttentionCodegenSpec) -> bool {
-    // A Hopper warpgroup's 255 registers hold a dropout's state or the skipped walk's bookkeeping, not both: wide heads
-    // with a dropout spilled 288 bytes a thread with both on sm_90a.
-    if !spec.surface.spans.is_some_and(|s| s.bits)
-        || spec.surface.fill
-        || takes_turns(spec)
-        || !spec.block_kv.is_multiple_of(32)
-    {
-        return false;
-    }
-    !(spec.surface.dropout.is_some() && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _))))
+    skips_bit_chunks(
+        spec.block_kv,
+        spec.surface.spans.is_some_and(|s| s.bits),
+        spec.surface.fill,
+        takes_turns(spec),
+        spec.surface.dropout.is_some() && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _))),
+    )
+}
+
+pub(crate) fn skips_bit_chunks(block_kv: u32, bits: bool, fill: bool, turns: bool, hopper_dropout: bool) -> bool {
+    // A Hopper warpgroup's 255 registers hold a dropout's state or the skipped walk's bookkeeping, not both.
+    bits && !fill && !turns && block_kv.is_multiple_of(32) && !hopper_dropout
 }
 
 pub(crate) const BWD_Q_CHUNK: u32 = 32;

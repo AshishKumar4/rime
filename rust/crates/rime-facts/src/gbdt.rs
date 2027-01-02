@@ -186,7 +186,7 @@ pub fn extract_residual_features_from_facts(
 /// [`launch_features`] and [`crate::online_cal::NodeSiliconProfile`], matching
 /// `SkuBounds::from_facts` bit-for-bit without heap allocations (`BTreeMap`/`String` construction
 /// in `SkuBounds`).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SkuFeatureRates {
     pub(crate) sms: std::num::NonZeroU32,
     pub(crate) clock_mhz: f64,
@@ -208,6 +208,61 @@ pub(crate) struct SkuFeatureRates {
 }
 
 impl SkuFeatureRates {
+    /// A catalog part without a simulator document still has an analytic
+    /// clock, memory and ISA resource model. Resolve those rates once when
+    /// a profile is created. Do not assign the part a different SKU's fit.
+    pub(crate) fn for_sku(sku: &str) -> Result<Option<(&'static str, Self)>, BoundsError> {
+        if let Some(facts) = pinned_facts_for(sku) {
+            return Ok(Some((&facts.part, Self::cached_or_compute(facts)?)));
+        }
+        let ((key, _), target) = crate::catalog::skus().iter()
+            .find(|((key, _), _)| key.eq_ignore_ascii_case(sku))
+            .ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
+        // Other accelerators and pre-BF16 GPUs still have analytic
+        // prices, but no basis for the GPU model's throughput ratios.
+        if target.spec.architecture().multiprocessor.is_none() || target.spec.bf16_peak().is_none() {
+            return Ok(None);
+        }
+        Ok(Some((key, Self::from_target(&target.spec)?)))
+    }
+
+    pub(crate) fn for_profile(sku: &str) -> Result<(&'static str, Self), BoundsError> {
+        Self::for_sku(sku)?.ok_or_else(|| BoundsError::InvalidModel(format!(
+            "a silicon profile requires GPU multiprocessor and BF16 throughput for {sku}"
+        )))
+    }
+
+    fn from_target(spec: &crate::catalog::TargetSpec) -> Result<Self, BoundsError> {
+        let missing = || BoundsError::InvalidModel(format!(
+            "incomplete GPU throughput model for {}", spec.device_kind
+        ));
+        let hardware = spec.architecture().multiprocessor.ok_or_else(missing)?;
+        let sms = spec.multiprocessors.ok_or_else(missing)?;
+        let clock_hz = spec.loaded_clock_hz().ok_or_else(missing)?;
+        let each = clock_hz * f64::from(sms.get());
+        let target = crate::work::PricedTarget::new(spec.clone())?;
+        let device = target.rates(true);
+        Ok(Self {
+            sms,
+            clock_hz,
+            clock_mhz: clock_hz / 1e6,
+            dram_per_s: spec.memory_rate().ok_or_else(missing)?,
+            l2_per_s: spec.l2_rate(),
+            shared_per_s: Some(hardware.shared_bytes_per_clock as f64 * each),
+            tensor16_flops_per_s: spec.bf16_peak().ok_or_else(missing)?,
+            tensor8_flops_per_s: spec.fp8_peak(),
+            tensor_tf32_flops_per_s: device.tf32.map(crate::work::Rate::get),
+            nvfp4_flops_per_s: device.nvfp4.map(crate::work::Rate::get),
+            nvfp4_k96_flops_per_s: device.nvfp4_k96.map(crate::work::Rate::get),
+            exp_per_s: device.special.map(crate::work::Rate::get),
+            issue_ops_per_s: hardware.issue_per_clock as f64 * each,
+            threads_per_sm: hardware.resident_threads as f64,
+            regs_per_sm: hardware.registers as f64,
+            smem_per_sm: spec.shared_budget() as f64,
+            kernel_gap_s: spec.launch_seconds().unwrap_or(0.0),
+        })
+    }
+
     pub(crate) fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
         let (sms_u32, smsps, clock_mhz_u64) = crate::bounds::sku_core_geometry(facts)?;
 
@@ -349,13 +404,22 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
     rime_seconds: Option<f64>,
     sm_clock_mhz: Option<f64>,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
+    launch_features_at(&SkuFeatureRates::cached_or_compute(facts)?, &facts.part, launches, rime_seconds, sm_clock_mhz, None)
+}
+
+pub(crate) fn launch_features_at<T: LaunchFeatureView>(
+    rates: &SkuFeatureRates,
+    sku: &str,
+    launches: &[T],
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+    profile: Option<&crate::online_cal::NodeSiliconProfile>,
+) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
     if launches.is_empty() {
         return Err(BoundsError::InvalidModel(
             "extract_residual_features requires at least one launch".into(),
         ));
     }
-    let rates = SkuFeatureRates::cached_or_compute(facts)?;
-
     let check_nonneg = |val: f64, label: &str| -> Result<f64, BoundsError> {
         if !val.is_finite() || val < 0.0 {
             return Err(BoundsError::InvalidModel(format!(
@@ -372,7 +436,7 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         let r = rate.filter(|&v| v.is_finite() && v > 0.0).ok_or_else(|| {
             BoundsError::InvalidModel(format!(
                 "SKU {:?} does not support nonzero {label} demand ({amt})",
-                facts.part
+                sku
             ))
         })?;
         Ok(amt / r)
@@ -398,7 +462,13 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         let launch = entry.as_feature_ref();
         let w = launch.work;
         let t_dram = demand_time(w.device_bytes, Some(rates.dram_per_s), "device_bytes")?;
-        let t_l2 = demand_time(w.l2_bytes, rates.l2_per_s, "l2_bytes")?;
+        // A device with no L2 spec imposes no separate L2 constraint
+        // until the first measurement supplies it (as in work::memory_rates).
+        let l2_time = |bytes, name| match rates.l2_per_s {
+            None => check_nonneg(bytes, name).map(|_| 0.0),
+            rate => demand_time(bytes, rate, name),
+        };
+        let t_l2 = l2_time(w.l2_bytes, "l2_bytes")?;
         let _ = check_nonneg(w.compulsory_l2_bytes, "compulsory_l2_bytes")?;
         let t_shared = demand_time(w.shared_bytes, rates.shared_per_s, "shared_bytes")?;
         // Canonical Work tensor counters (`flops`, `tf32_flops`, `fp8_flops`, `nvfp4_flops`,
@@ -453,7 +523,26 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         // includes every L2 request. The quote counts compulsory demand.
         let service = |l2: f64| (sm_service * sm_scale).max(t_dram).max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
-        floor += service(demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?);
+        let compulsory = l2_time(w.compulsory_l2(), "compulsory L2 bytes")?;
+        // Measured unhidden latency on the producer/consumer path is
+        // already expressed in seconds. Model estimates of overlapped
+        // work stay in the analytic price, outside the compulsory bound.
+        let dependency = w.chains.iter().map(|chain| {
+            // Inline decode issues on the same warps as mma.sync. A separate
+            // producer can overlap its work with other stages.
+            chain.exposed + if chain.mma_products > 0.0 { chain.seconds } else { 0.0 }
+        }).fold(0.0, f64::max);
+        floor += match profile {
+            None => service(compulsory).max(dependency + rates.kernel_gap_s),
+            Some(p) => {
+                // Re-evaluate the bottleneck. Scaling a single catalog maximum
+                // by an average hides crossover from compute to memory.
+                let sm = (t_shared.max(t_mufu).max(t_issue) / p.clock_scale())
+                    .max(t_tensor_total / p.tensor_scale());
+                let service = (sm * sm_scale).max(t_dram / p.dram_scale()).max(compulsory / p.l2_scale()) * tail;
+                service.max(dependency / p.clock_scale()) + p.launch_gap_seconds()
+            }
+        };
 
         for i in 0..8 {
             term_sums[i] += terms[i];
