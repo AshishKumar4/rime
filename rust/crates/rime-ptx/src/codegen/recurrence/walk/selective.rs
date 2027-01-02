@@ -321,7 +321,7 @@ impl WalkBody<'_> {
             body.emit(Line::Label(format!("L_Z{tag}")));
         }
         for (n, zero) in (0..self.states()).zip(zeros) {
-            body.push(format!("@%p_live st.global.f32 [%rd_ptr+{}], {};", self.slot_state(n), zero[0]));
+            body.emit(Line::guarded("%p_live", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&zero[0])], addr: ins::Addr { base: vreg_op("%rd_ptr"), offset: (self.slot_state(n)) as i64 } }));
         }
         if count > 1 {
             body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(self.spec.channels) * u64::from(4 * self.states())));
@@ -655,7 +655,7 @@ impl WalkBody<'_> {
                     body.push(format!("ld.shared.f32 {rate_bar}, {};", address(n)));
                 }
                 // Replay supplied this turn's entering cells before the token loads.
-                body.push(format!("mov.f32 %f_hr, {};", state[n as usize]));
+                body.emit(Line::scalar(Alu::MovF32, "%f_hr", [vreg_op(&state[n as usize])]));
                 for first in (0..turn).step_by(chunk as usize) {
                     self.emit_staged(body, 0, n, first, &self.b_names(first, chunk));
                     for i in first..first + chunk {
@@ -825,7 +825,7 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.layout.blocks as u64)]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_s")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-            body.push(format!("mul.lo.u64 %rd_el, %rd_el, {program_bytes};"));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes as u64)]));
             body.push(format!("mul.wide.u32 %rd_k, %r_blk, {};", u64::from(rows) * row_bytes));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_lane")]));

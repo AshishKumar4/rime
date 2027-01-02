@@ -165,7 +165,7 @@ pub(super) fn emit_slot_turn(
     body.emit(Line::guarded("%p_flip", false, Typed::Scalar { op: Alu::NegF32, dst: "%f_sin".into(), srcs: vec![vreg_op("%f_sin")] }));
     neighbour(body, peers);
     for (value, peer) in values.iter().zip(peers) {
-        body.push(format!("@%p_turn mul.f32 {value}, %f_cos, {value};"));
+        body.emit(Line::guarded("%p_turn", false, Typed::Scalar { op: Alu::MulF32, dst: value.to_string().into(), srcs: vec![vreg_op("%f_cos"), vreg_op(&value)] }));
         body.push(format!("@%p_turn fma.rn.f32 {value}, %f_sin, {peer}, {value};"));
     }
 }
@@ -233,7 +233,7 @@ pub(super) fn emit_entry_block(
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the entry block at `%rd_entry` (`emit_entry_block`), its rows `value_dim`
 /// floats apart, and `%p_entered` where the chunk adds an entry and the element's row is one of the keys'.
 pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (u32, u32)) {
-    body.push(format!("setp.lt.u32 %p_entered, %r_lr, {key_dim};"));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_entered", [vreg_op("%r_lr"), imm(key_dim as u64)]));
     body.emit(Line::scalar(Alu::AndPred, "%p_entered", [vreg_op("%p_entered"), vreg_op("%p_entry")]));
     emit_block_element(body, "%rd_entry", value_dim, 4);
 }
@@ -248,7 +248,7 @@ fn emit_block_address(
     (heads, key_dim, value_dim): (u32, u32, u32),
     voff_bytes: &str,
 ) {
-    body.push(format!("mul.wide.u32 {dst}, %r_b, {rows};"));
+    body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op("%r_b"), imm(rows as u64)]));
     body.push(format!("cvt.u64.u32 %rd_tmp, {slot};"));
     body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_tmp")]));
     body.push(format!("mul.lo.u64 {dst}, {dst}, {heads};"));
@@ -367,8 +367,8 @@ pub(super) fn emit_slot_block(
 ) {
     let ChunkSlots { given: count, held: stored, .. } = spec.slots;
     body.emit(Line::scalar(Alu::SubU32, "%r_fslot", [vreg_op(slot), imm(1)]));
-    body.push(format!("setp.lt.u32 %p_given, %r_fslot, {count};"));
-    body.push(format!("@!%p_given sub.u32 %r_fslot, %r_fslot, {count};"));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_given", [vreg_op("%r_fslot"), imm(count as u64)]));
+    body.emit(Line::guarded("%p_given", true, Typed::Scalar { op: Alu::SubU32, dst: "%r_fslot".into(), srcs: vec![vreg_op("%r_fslot"), imm(count as u64)] }));
     body.push(format!("selp.u32 %r_frows, {count}, {stored}, %p_given;"));
     emit_block_address(body, "%rd_slot", ("%r_frows", "%r_fslot"), state, voff_bytes);
     body.push(format!("selp.b64 %rd_tmp, {given}, {held}, %p_given;"));

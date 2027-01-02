@@ -1083,7 +1083,7 @@ impl WalkBody<'_> {
 
     /// `%r_smem`: the launch's shared memory.
     fn emit_smem(&self, body: &mut Vec<String>) {
-        body.push(format!("mov.u64 %rd_el, {SMEM_SYMBOL};"));
+        body.emit(Line::scalar(Alu::MovU64, "%rd_el", [ins::Operand::Symbol(SMEM_SYMBOL.into())]));
         body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem", [vreg_op("%rd_el")]));
     }
 
@@ -1186,7 +1186,7 @@ impl WalkBody<'_> {
         let row_bytes = self.layout.row_bytes();
         let program_bytes = rows.into() * row_bytes;
         match span {
-            None => body.push(format!("mul.lo.u64 %rd_el, %rd_prog, {program_bytes};")),
+            None => body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_prog"), imm(program_bytes as u64)])),
             Some(span) => {
                 body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.layout.blocks as u64)]));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_blk")]));
@@ -1194,7 +1194,7 @@ impl WalkBody<'_> {
                 body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.layout.spans as u64)]));
                 body.push(format!("cvt.u64.u32 %rd_k, {span};"));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-                body.push(format!("mul.lo.u64 %rd_el, %rd_el, {program_bytes};"));
+                body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes as u64)]));
             }
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_lane")]));
@@ -1343,7 +1343,7 @@ impl WalkBody<'_> {
             self.emit_turn_stream_loads(body, "%rd_g", &as_[..1], g_stride, "%rd_gc", spec.gate_dtype);
             for lane in &as_[1..] {
                 for (dst, src) in lane.iter().zip(&as_[0]) {
-                    body.push(format!("mov.f32 {dst}, {src};"));
+                    body.emit(Line::scalar(Alu::MovF32, &dst, [vreg_op(&src)]));
                 }
             }
         } else {
@@ -1386,7 +1386,7 @@ impl WalkBody<'_> {
         if turns == 0 {
             for (current, saved) in cells.iter().flatten().zip(self.cells("%f_m").into_iter().flatten()) {
                 let (dst, src) = if save { (&saved, current) } else { (current, &saved) };
-                body.push(format!("mov.f32 {dst}, {src};"));
+                body.emit(Line::scalar(Alu::MovF32, &dst, [vreg_op(&src)]));
             }
             return;
         }
@@ -1625,7 +1625,7 @@ impl WalkBody<'_> {
             // The turn's states recomputed, each token's entering one where its write was.
             for i in 0..turn {
                 for v in 0..vec {
-                    body.push(format!("mov.f32 %f_w, {};", state[v]));
+                    body.emit(Line::scalar(Alu::MovF32, "%f_w", [vreg_op(&state[v])]));
                     body.push(format!("fma.rn.f32 {0}, {1}, {0}, {2};", state[v], as_[v][i], xs[v][i]));
                     body.push(format!("mov.f32 {}, %f_w;", xs[v][i]));
                 }

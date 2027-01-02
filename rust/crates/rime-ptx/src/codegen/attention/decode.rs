@@ -97,7 +97,7 @@ fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoD
     match io_dtype {
         ReductionIoDType::F32 => {
             for (i, reg) in src.into_iter().enumerate() {
-                body.push(format!("mov.b32 %f_u{i}, {reg};"));
+                body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{i}"), [vreg_op(&reg)]));
             }
         }
         ReductionIoDType::Bf16 => {
@@ -105,9 +105,9 @@ fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoD
             for (i, reg) in src.into_iter().enumerate() {
                 let lo = i * 2;
                 let hi = lo + 1;
-                body.push(format!("shl.b32 %r_u0, {reg}, 16;"));
+                body.emit(Line::scalar(Alu::ShlB32, "%r_u0", [vreg_op(&reg), imm(16)]));
                 body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{lo}"), [vreg_op("%r_u0")]));
-                body.push(format!("and.b32 %r_u0, {reg}, 0xFFFF0000;"));
+                body.emit(Line::scalar(Alu::AndB32, "%r_u0", [vreg_op(&reg), ins::Operand::Imm(ins::Imm::Hex(0xFFFF0000))]));
                 body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{hi}"), [vreg_op("%r_u0")]));
             }
         }
@@ -115,9 +115,9 @@ fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoD
             for (i, reg) in src.into_iter().enumerate() {
                 let lo = i * 2;
                 let hi = lo + 1;
-                body.push(format!("cvt.u16.u32 %h0, {reg};"));
+                body.emit(Line::scalar(Alu::CvtU16U32, "%h0", [vreg_op(&reg)]));
                 body.emit(Line::scalar(Alu::CvtF32F16, &format!("%f_u{lo}"), [vreg_op("%h0")]));
-                body.push(format!("shr.u32 %r_u0, {reg}, 16;"));
+                body.emit(Line::scalar(Alu::ShrU32, "%r_u0", [vreg_op(&reg), imm(16)]));
                 body.emit(Line::scalar(Alu::CvtU16U32, "%h0", [vreg_op("%r_u0")]));
                 body.emit(Line::scalar(Alu::CvtF32F16, &format!("%f_u{hi}"), [vreg_op("%h0")]));
             }
@@ -565,8 +565,8 @@ fn emit_decode_common_prologue(
             body.emit(Line::scalar(Alu::SetpGtU32, "%p_tmp", [vreg_op("%r_kv_len"), vreg_op("%r_tmp")]));
             body.emit(Line::scalar(Alu::SubU32, "%r_qpos", [vreg_op("%r_kv_len"), vreg_op("%r_tmp")]));
             body.emit(Line::scalar(Alu::SelpU32, "%r_khi", [vreg_op("%r_qpos"), imm(0), vreg_op("%p_tmp")]));
-            body.push(format!("setp.gt.u32 %p_tmp, %r_khi, {window_size};"));
-            body.push(format!("sub.u32 %r_tmp, %r_khi, {window_size};"));
+            body.emit(Line::scalar(Alu::SetpGtU32, "%p_tmp", [vreg_op("%r_khi"), imm(window_size as u64)]));
+            body.emit(Line::scalar(Alu::SubU32, "%r_tmp", [vreg_op("%r_khi"), imm(window_size as u64)]));
             body.emit(Line::scalar(Alu::SelpU32, "%r_klo", [vreg_op("%r_tmp"), imm(0), vreg_op("%p_tmp")]));
         }
     }
@@ -612,21 +612,19 @@ fn emit_decode_gate(body: &mut Vec<String>, gate: Gate, col_chunk_reg: &str, sum
         }
         surface::emit_gate_act(body, gate.act, false);
         if f32::from_bits(gate.scale) != 1.0 {
-            body.push(format!("mul.f32 %f_ga, %f_ga, 0f{:08X};", gate.scale));
+            body.emit(Line::scalar(Alu::MulF32, "%f_ga", [vreg_op("%f_ga"), ins::Operand::Imm(ins::Imm::F32(gate.scale))]));
         }
     };
     if gate.per_head {
         column(body, "%rd_gate_row".into());
         for sum in sums {
-            body.push(format!("mul.f32 {sum}, {sum}, %f_ga;"));
+            body.emit(Line::scalar(Alu::MulF32, &sum, [vreg_op(&sum), vreg_op("%f_ga")]));
         }
         return;
     }
     let chunk_bytes = (sums.len() as u32) * elem;
-    body.extend([
-        format!("mul.wide.u32 %rd_gate_at, {col_chunk_reg}, {chunk_bytes};"),
-        "add.u64 %rd_gate_at, %rd_gate_row, %rd_gate_at;".into(),
-    ]);
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_gate_at", [vreg_op(col_chunk_reg), imm(chunk_bytes as u64)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_gate_at", [vreg_op("%rd_gate_row"), vreg_op("%rd_gate_at")]));
     for (c, sum) in sums.iter().enumerate() {
         let at = if c == 0 {
             "%rd_gate_at".into()
@@ -634,7 +632,7 @@ fn emit_decode_gate(body: &mut Vec<String>, gate: Gate, col_chunk_reg: &str, sum
             format!("%rd_gate_at + {}", c as u32 * elem)
         };
         column(body, at);
-        body.push(format!("mul.f32 {sum}, {sum}, %f_ga;"));
+        body.emit(Line::scalar(Alu::MulF32, &sum, [vreg_op(&sum), vreg_op("%f_ga")]));
     }
 }
 
@@ -642,10 +640,10 @@ fn emit_row(body: &mut Vec<String>, first: &str, within: &[(&str, &str)]) {
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_row", [vreg_op(first)]));
     for (count, at) in within {
         if count.starts_with('%') {
-            body.push(format!("cvt.u64.u32 %rd_count, {count};"));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_count", [imm(count as u64)]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_row", [vreg_op("%rd_row"), vreg_op("%rd_count")]));
         } else {
-            body.push(format!("mul.lo.u64 %rd_row, %rd_row, {count};"));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_row", [vreg_op("%rd_row"), imm(count as u64)]));
         }
         body.push(format!("cvt.u64.u32 %rd_count, {at};"));
         body.emit(Line::scalar(Alu::AddU64, "%rd_row", [vreg_op("%rd_row"), vreg_op("%rd_count")]));
@@ -723,12 +721,10 @@ const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool, has_band: b
 }
 
 fn emit_decode_band_bias(body: &mut Vec<String>, bb: BandBias, g: u32) {
-    body.extend([
-        "sub.u32 %r_bc, %r_k, %r_band_o;".into(),
-        format!("setp.lt.u32 %p_bc, %r_bc, {};", bb.width),
-        format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
-        "and.pred %p_bc, %p_bc, %p_gok;".into(),
-    ]);
+    body.emit(Line::scalar(Alu::SubU32, "%r_bc", [vreg_op("%r_k"), vreg_op("%r_band_o")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_bc", [vreg_op("%r_bc"), imm(bb.width as u64)]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_gok", [imm(g as u64), vreg_op("%r_gcur")]));
+    body.emit(Line::scalar(Alu::AndPred, "%p_bc", [vreg_op("%p_bc"), vreg_op("%p_gok")]));
     if bb.bf16 {
         body.emit(Line::scalar(Alu::MovU16, "%uh0", [imm(0)]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_bc"), imm(2)]));
@@ -803,7 +799,7 @@ fn build_vec_gqa_decode_kernel(
     );
     emit_decode_common_prologue(&mut body, req, plan, spec.has_spans, opts.band_bias);
 
-    body.push("mov.u64 %rd_smem, smem_dec;".into());
+    body.emit(Line::scalar(Alu::MovU64, "%rd_smem", [ins::Operand::Symbol("smem_dec".into())]));
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem_base", [vreg_op("%rd_smem")]));
     body.emit(Line::scalar(Alu::AddU32, "%r_q_base", [vreg_op("%r_smem_base"), imm(q_smem_off as u64)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_o_base", [vreg_op("%r_smem_base"), imm(o_smem_off as u64)]));
@@ -928,7 +924,7 @@ fn build_vec_gqa_decode_kernel(
         } else {
             body.emit(Line::scalar(Alu::MovU32, "%r_d", [vreg_op("%r_tid")]));
             body.emit(Line::Label(format!("L_ZO_{g}")));
-            body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_ddone", [vreg_op("%r_d"), imm(dv as u64)]));
             body.emit(Line::guarded("%p_ddone", false, Typed::Bra { target: format!("L_ZOE_{g}") }));
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_d"), imm(2)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_o_base"), imm(o_goff as u64)]));
@@ -1070,7 +1066,7 @@ fn build_vec_gqa_decode_kernel(
         body.emit(Line::Label(format!("L_STO_SCAL_{tag}")));
         for u in 0..out_vec_elems {
             if u > 0 {
-                body.push(format!("add.u64 %rd_ptr, %rd_ptr, {out_elem_bytes};"));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(out_elem_bytes as u64)]));
             }
             emit_scalar_store_from_f32(body, "%rd_ptr", &format!("%f_u{u}"), out_dtype);
         }
@@ -1131,12 +1127,10 @@ fn build_vec_gqa_decode_kernel(
             // latency overlaps K unpack, Q·K FMAs, and subwarp butterfly shuffles instead of stalling
             // serially inside the softmax loop.
             let bb_eb: u32 = if bb.bf16 { 2 } else { 4 };
-            body.extend([
-                "sub.u32 %r_bc, %r_k, %r_band_o;".into(),
-                format!("setp.lt.u32 %p_bc, %r_bc, {};", bb.width),
-                "and.pred %p_bc, %p_bc, %p_kval;".into(),
-                format!("mul.wide.u32 %rd_off, %r_bc, {bb_eb};"),
-            ]);
+            body.emit(Line::scalar(Alu::SubU32, "%r_bc", [vreg_op("%r_k"), vreg_op("%r_band_o")]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_bc", [vreg_op("%r_bc"), imm(bb.width as u64)]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_bc", [vreg_op("%p_bc"), vreg_op("%p_kval")]));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_bc"), imm(bb_eb as u64)]));
             for g in 0..g_blk {
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_gok", [imm(g as u64), vreg_op("%r_gcur")]));
                 body.emit(Line::scalar(Alu::AndPred, "%p_tmp", [vreg_op("%p_bc"), vreg_op("%p_gok")]));
@@ -1592,7 +1586,7 @@ fn build_vec_gqa_decode_kernel(
     } else {
         body.emit(Line::scalar(Alu::MovU32, "%r_d", [vreg_op("%r_tid")]));
         body.emit(Line::Label("L_ACC_V".into()));
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_ddone", [vreg_op("%r_d"), imm(dv as u64)]));
         body.emit(Line::guarded("%p_ddone", false, Typed::Bra { target: "L_ACC_VE".into() }));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_d"), imm(elem_bytes as u64)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_vrow"), vreg_op("%rd_off")]));
@@ -1646,24 +1640,20 @@ fn build_vec_gqa_decode_kernel(
             body.emit(Line::scalar(Alu::AddU32, "%r_d", [vreg_op("%r_d"), imm(threads as u64)]));
             body.emit(Line::instruction(Typed::Bra { target: format!("L_STO_{g}") }));
         } else {
-            body.extend([
-                "mov.u32 %r_d, %r_tid;".into(),
-                format!("L_STO_{g}:"),
-                format!("setp.ge.u32 %p_ddone, %r_d, {dv};"),
-                format!("@%p_ddone bra L_ST_SKIP_{g};"),
-                "shl.b32 %r_soff, %r_d, 2;".into(),
-                format!("add.u32 %r_saddr, %r_o_base, {o_goff};"),
-                "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
-                "ld.shared.f32 %f_ov, [%r_saddr];".into(),
-                "mul.f32 %f_ov, %f_ov, %f_invl;".into(),
-            ]);
+            body.emit(Line::scalar(Alu::MovU32, "%r_d", [vreg_op("%r_tid")]));
+            body.emit(Line::Label(format!("L_STO_{g}")));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_ddone", [vreg_op("%r_d"), imm(dv as u64)]));
+            body.emit(Line::guarded("%p_ddone", false, Typed::Bra { target: format!("L_ST_SKIP_{g}") }));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_d"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_o_base"), imm(o_goff as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_ov".into()], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::MulF32, "%f_ov", [vreg_op("%f_ov"), vreg_op("%f_invl")]));
             if let Some(gate) = opts.gate {
                 emit_decode_gate(&mut body, gate, "%r_d", &["%f_ov"]);
             }
-            body.extend([
-                format!("mul.wide.u32 %rd_off, %r_d, {out_elem_bytes};"),
-                "add.u64 %rd_ptr, %rd_orow, %rd_off;".into(),
-            ]);
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_d"), imm(out_elem_bytes as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_orow"), vreg_op("%rd_off")]));
             emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_ov", out_dtype);
             body.emit(Line::scalar(Alu::AddU32, "%r_d", [vreg_op("%r_d"), imm(threads as u64)]));
             body.emit(Line::instruction(Typed::Bra { target: format!("L_STO_{g}") }));
@@ -1934,7 +1924,8 @@ pub fn emit_decode_merge_ptx_with_facts(
         body.emit(Line::instruction(Typed::DependencyWait));
     }
     for (reg, param) in [("%rd_po", "p_po"), ("%rd_plse", "p_plse"), ("%rd_out", "p_out"), ("%rd_lse", "p_lse")] {
-        body.extend([format!("ld.param.u64 {reg}, [{param}];"), format!("cvta.to.global.u64 {reg}, {reg};")]);
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, &reg, [vreg_op(&reg)]));
     }
     body.extend([
         "ld.param.u32 %r_BH, [p_bh];".into(),
@@ -2140,7 +2131,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         for j in 0..parts {
             body.emit(Line::scalar(Alu::SetpEqF32, "%p_wzero", [vreg_op(&format!("%f_w{j}")), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             for (c, sum) in sums.iter().enumerate().take(width as usize) {
-                body.push(format!("@!%p_wzero fma.rn.f32 {sum}, %f_w{j}, %f_v{j}_{c}, {sum};"));
+                body.emit(Line::guarded("%p_wzero", true, Typed::Scalar { op: Alu::FmaF32, dst: sum.to_string().into(), srcs: vec![vreg_op(&format!("%f_w{j}")), vreg_op(&format!("%f_v{j}_{c}")), vreg_op(&sum)] }));
             }
         }
     };
@@ -2158,13 +2149,11 @@ pub fn emit_decode_merge_ptx_with_facts(
         body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
         body.emit(Line::Label("L_S".into()));
         add_splits(&mut body, PARTS_MERGED_AT_ONCE);
-        body.extend([
-            format!("add.u32 %r_saddr, %r_saddr, {};", PARTS_MERGED_AT_ONCE * 4),
-            format!("add.u64 %rd_ptr, %rd_ptr, {};", PARTS_MERGED_AT_ONCE * dv * 4),
-            "add.u32 %r_s, %r_s, 1;".into(),
-            format!("setp.lt.u32 %p_sdone, %r_s, {};", splits / PARTS_MERGED_AT_ONCE),
-            "@%p_sdone bra L_S;".into(),
-        ]);
+        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm((PARTS_MERGED_AT_ONCE * 4) as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm((PARTS_MERGED_AT_ONCE * dv * 4) as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_s", [vreg_op("%r_s"), imm(1)]));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_sdone", [vreg_op("%r_s"), imm((splits / PARTS_MERGED_AT_ONCE) as u64)]));
+        body.emit(Line::guarded("%p_sdone", false, Typed::Bra { target: "L_S".into() }));
     }
     add_splits(&mut body, splits % PARTS_MERGED_AT_ONCE);
     if values {
@@ -2172,7 +2161,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         let into = if vec4 { "v4.f32 {%f_v0_0, %f_v0_1, %f_v0_2, %f_v0_3}".to_string() } else { "f32 %f_v0_0".to_string() };
         body.push(format!("ld.global.{into}, [%rd_ptr];"));
         for (c, sum) in sums.iter().enumerate().take(width as usize) {
-            body.push(format!("fma.rn.f32 {sum}, %f_cw, %f_v0_{c}, {sum};"));
+            body.emit(Line::scalar(Alu::FmaF32, &sum, [vreg_op("%f_cw"), vreg_op(&format!("%f_v0_{c}")), vreg_op(&sum)]));
         }
     }
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_d"), imm((width * elem_bytes) as u64)]));

@@ -84,7 +84,7 @@ pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar:
     body.emit(Line::scalar(Alu::ShlB32, "%r_inv_off", [vreg_op("%r_inv_idx"), imm(2)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_inv_col", [vreg_op(a_addr), vreg_op("%r_inv_off")]));
     for (r, value) in held.iter().enumerate() {
-        body.push(format!("st.shared.f32 [%r_inv_col + {}], {value};", r as u32 * row));
+        body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&value)], addr: ins::Addr { base: vreg_op("%r_inv_col"), offset: (r as u32 * row) as i64 } }));
     }
     body.emit(Line::Label("L_INV_DIAG_S".into()));
     body.push(bar.into());

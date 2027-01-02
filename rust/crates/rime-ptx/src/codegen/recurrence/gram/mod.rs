@@ -98,7 +98,7 @@ fn load_side(
             body.push(format!("xor.b32 %r_soff, %r_saddr, {change};"));
             "%r_soff"
         };
-        body.push(format!("ld.shared.b16 %h0, [{addr} + {offset}];"));
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr { base: vreg_op(&addr), offset: (offset) as i64 } }));
         emit_unpack_16_to_f32(body, &format!("{values}{i}"), req.dtype);
     }
     if load_logs {
@@ -160,7 +160,7 @@ fn zero_upper_blocks(body: &mut Vec<String>, core: bool, threads: u32, product: 
     body.emit(Line::scalar(Alu::SetpLeU32, "%p_in", [vreg_op("%r_tile_x"), vreg_op("%r_tile_y")]));
     body.emit(Line::guarded("%p_in", false, Typed::Bra { target: "L_ZUP_NEXT".into() }));
     let zero_wide = |body: &mut Vec<String>, base: &str| {
-        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {CHUNK}, %r_lc;"));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_lr"), imm(CHUNK as u64), vreg_op("%r_lc")]));
         body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(4), vreg_op(base)]));
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_left0"), vreg_op("%f_left0")], addr: ins::Addr::from("%r_saddr") }));
     };
@@ -179,7 +179,7 @@ fn zero_upper_blocks(body: &mut Vec<String>, core: bool, threads: u32, product: 
     }
     body.emit(Line::Label("L_ZUP_NEXT".into()));
     body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(threads as u64)]));
-    body.push(format!("setp.lt.u32 %p_in, %r_i, {};", CHUNK * CHUNK / 2));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_i"), imm((CHUNK * CHUNK / 2) as u64)]));
     body.emit(Line::guarded("%p_in", false, Typed::Bra { target: "L_ZUP".into() }));
 }
 
@@ -425,7 +425,7 @@ fn store_4x4_pair(
     body.emit(Line::scalar(Alu::ShrU32, "%r_lr", [vreg_op("%r_part"), imm(1)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_lr"), vreg_op("%r_quad_y")]));
     body.emit(Line::scalar(Alu::AndB32, "%r_bit", [vreg_op("%r_part"), imm(1)]));
-    body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_bit", [vreg_op("%r_bit"), imm(STORES as u64), vreg_op("%r_quad_x")]));
     store_pair(body, spec, core, product, mask_kind, "%r_bit", 0);
 }
 
@@ -548,7 +548,7 @@ pub(super) fn emit(
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let docs = documents_within(spec);
     body.emit(Line::scalar(Alu::ShrU32, "%r_tile", [vreg_op("%r_tid"), imm(3)]));
-    body.push(format!("and.b32 %r_part, %r_tid, {};", LANES - 1));
+    body.emit(Line::scalar(Alu::AndB32, "%r_part", [vreg_op("%r_tid"), imm((LANES - 1) as u64)]));
     if threads < 128 {
         body.emit(Line::Label("L_GRAM_TILE".into()));
     }
@@ -611,7 +611,7 @@ pub(super) fn emit(
                 body.emit(Line::scalar(Alu::FmaF32, &format!("%f_pair{p}"), [vreg_op("%f_tmp"), vreg_op("%f_dg"), vreg_op(&format!("%f_pair{p}"))]));
             }
         }
-        body.push(format!("add.u32 %r_d, %r_d, {LANES};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_d", [vreg_op("%r_d"), imm(LANES as u64)]));
         body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
         body.emit(Line::guarded("%p_in", false, Typed::Bra { target: "L_GRAM_DIM".into() }));
         reduce(body);
@@ -619,7 +619,7 @@ pub(super) fn emit(
     store_4x4_pair(body, spec, core, product, mask_kind);
     if threads < 128 {
         body.emit(Line::scalar(Alu::AddU32, "%r_tile", [vreg_op("%r_tile"), imm((threads / 8) as u64)]));
-        body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", CHUNK / 4));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_in", [vreg_op("%r_tile"), imm((CHUNK / 4) as u64)]));
         body.emit(Line::guarded("%p_in", false, Typed::Bra { target: "L_GRAM_TILE".into() }));
     }
 }
@@ -634,7 +634,7 @@ fn store_pair(
     let weighted = ["%f_right0", "%f_right1"];
     let pack = pack_instruction(spec.req.dtype);
     let wide = |body: &mut Vec<String>, base: &str| {
-        body.push(format!("mad.lo.u32 %r_i, %r_lr, {CHUNK}, {col};"));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_i", [vreg_op("%r_lr"), imm(CHUNK as u64), vreg_op(col)]));
         body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_i"), imm(4), vreg_op(base)]));
     };
     let narrow = |body: &mut Vec<String>, base, lo: &str, hi: &str| {

@@ -324,26 +324,25 @@ fn emit_preamble(body: &mut Vec<String>, pointers: &[(&str, &str)], queries: u32
         body.emit(Line::instruction(Typed::DependencyWait));
     }
     for (reg, param) in pointers {
-        body.extend([format!("ld.param.u64 {reg}, [{param}];"), format!("cvta.to.global.u64 {reg}, {reg};")]);
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, &reg, [vreg_op(&reg)]));
     }
     let tiles = queries.div_ceil(BITS_QUERIES);
-    body.extend([
-        "mov.u32 %r_tid, %tid.x;".into(),
-        "mov.u32 %r_cta, %ctaid.x;".into(),
-        "mov.u32 %r_row, %ctaid.y;".into(),
-        format!("rem.u32 %r_tile, %r_cta, {tiles};"),
-        format!("div.u32 %r_blk, %r_cta, {tiles};"),
-        format!("and.b32 %r_ql, %r_tid, {};", BITS_QUERIES - 1),
-        format!("shr.u32 %r_half, %r_tid, {};", BITS_QUERIES.trailing_zeros()),
-        format!("mad.lo.u32 %r_q, %r_tile, {BITS_QUERIES}, %r_ql;"),
-        format!("setp.lt.u32 %p_held, %r_q, {queries};"),
-        format!("shl.b32 %r_key0, %r_blk, {};", BLOCK_KEYS.trailing_zeros()),
-        format!("mul.wide.u32 %rd_rq, %r_row, {queries};"),
-        "cvt.u64.u32 %rd_t, %r_q;".into(),
-        "add.u64 %rd_rq, %rd_rq, %rd_t;".into(),
-        format!("mul.lo.u32 %r_w0, %r_blk, {BITS_WORDS};"),
-        format!("mad.lo.u32 %r_w0, %r_half, {THREAD_WORDS}, %r_w0;"),
-    ]);
+    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_cta", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::Y))]));
+    body.emit(Line::scalar(Alu::RemU32, "%r_tile", [vreg_op("%r_cta"), imm(tiles as u64)]));
+    body.emit(Line::scalar(Alu::DivU32, "%r_blk", [vreg_op("%r_cta"), imm(tiles as u64)]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_ql", [vreg_op("%r_tid"), imm((BITS_QUERIES - 1) as u64)]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_half", [vreg_op("%r_tid"), imm(BITS_QUERIES.trailing_zeros() as u64)]));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_q", [vreg_op("%r_tile"), imm(BITS_QUERIES as u64), vreg_op("%r_ql")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_held", [vreg_op("%r_q"), imm(queries as u64)]));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_key0", [vreg_op("%r_blk"), imm(BLOCK_KEYS.trailing_zeros() as u64)]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_rq", [vreg_op("%r_row"), imm(queries as u64)]));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_t", [vreg_op("%r_q")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_rq", [vreg_op("%rd_rq"), vreg_op("%rd_t")]));
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_w0", [vreg_op("%r_blk"), imm(BITS_WORDS as u64)]));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_w0", [vreg_op("%r_half"), imm(THREAD_WORDS as u64), vreg_op("%r_w0")]));
 }
 
 /// A store of the thread's word `nth`, `value`, where the word lies within the row and the query is held.

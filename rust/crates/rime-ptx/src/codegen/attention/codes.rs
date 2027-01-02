@@ -235,7 +235,9 @@ pub(super) fn emit_code_gather(
             }
         }
     }
-    body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CS_{tag};"), format!("L_CS_DONE_{tag}:")]);
+    body.emit(Line::scalar(Alu::AddU32, "%r_cc", [vreg_op("%r_cc"), imm(lanes as u64)]));
+    body.emit(Line::instruction(Typed::Bra { target: format!("L_CS_{tag}") }));
+    body.emit(Line::Label(format!("L_CS_DONE_{tag}")));
 }
 
 /// Emits `dst =` the flat 64-bit token index of key `kv` in a cache's scale operand, head-major:
@@ -327,12 +329,10 @@ pub(super) fn emit_code_convert(
         // The part's columns of each row of value codes, and of its scales of each 32.
         let part_codes = parted && what == "V";
         let chunks = width / 16;
-        body.extend([
-            format!("mov.u32 %r_cc, {lane};"),
-            format!("L_CC_{tag}_{what}:"),
-            format!("setp.ge.u32 %p_cc, %r_cc, {};", rows * chunks),
-            format!("@%p_cc bra L_CC_DONE_{tag}_{what};"),
-        ]);
+        body.emit(Line::scalar(Alu::MovU32, "%r_cc", [vreg_op(&lane)]));
+        body.emit(Line::Label(format!("L_CC_{tag}_{what}")));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_cc", [vreg_op("%r_cc"), imm((rows * chunks) as u64)]));
+        body.emit(Line::guarded("%p_cc", false, Typed::Bra { target: format!("L_CC_DONE_{tag}_{what}") }));
         surface::emit_div_rem_const(body, ("%r_cc_row", "%r_cc_col"), "%r_cc", chunks);
         body.extend([
             // The 16 codes.
@@ -408,7 +408,9 @@ pub(super) fn emit_code_convert(
                 body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op(&format!("%r_co{w}")), vreg_op(&format!("%r_co{}", w + 1)), vreg_op(&format!("%r_co{}", w + 2)), vreg_op(&format!("%r_co{}", w + 3))], addr: ins::Addr::from("%r_cc_dst") }));
             }
         }
-        body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CC_{tag}_{what};"), format!("L_CC_DONE_{tag}_{what}:")]);
+        body.emit(Line::scalar(Alu::AddU32, "%r_cc", [vreg_op("%r_cc"), imm(lanes as u64)]));
+        body.emit(Line::instruction(Typed::Bra { target: format!("L_CC_{tag}_{what}") }));
+        body.emit(Line::Label(format!("L_CC_DONE_{tag}_{what}")));
     }
 }
 

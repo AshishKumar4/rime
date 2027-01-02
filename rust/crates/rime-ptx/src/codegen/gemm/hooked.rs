@@ -6,6 +6,7 @@
 //! their addresses loaded once.
 
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
+use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
     mma_dtype_mask,
@@ -540,7 +541,7 @@ impl Read<'_> {
         match self.stored {
             Stored::Elements(dtype) => {
                 let bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
-                body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
+                body.emit(Line::scalar(Alu::MulLoU32, dst, [vreg_op(k), imm(bytes as u64)]));
             }
             Stored::SignedI8 => body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op(k)])),
             // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
@@ -1069,14 +1070,14 @@ fn summed(
             body.emit(Line::guarded("%hkq1", false, Typed::Scalar { op: Alu::MovF32, dst: sum.to_string().into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
         }
     }
-    body.push(format!("@%hkq0 add.f32 {sum}, {sum}, {value};"));
+    body.emit(Line::guarded("%hkq0", false, Typed::Scalar { op: Alu::AddF32, dst: sum.to_string().into(), srcs: vec![vreg_op(&sum), vreg_op(value)] }));
     // Whether the column is its run's last inside the output (`%hkq1`, or the bounds' own where the layout
     // says it is).
     let stores = match ends {
         Some(true) => "%hkq0",
         Some(false) => {
             body.push(format!("add.u32 %hkr1, {col}, 1;"));
-            body.push(format!("setp.eq.u32 %hkq1, %hkr1, {cols};"));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%hkq1", [vreg_op("%hkr1"), imm(cols as u64)]));
             body.emit(Line::scalar(Alu::AndPred, "%hkq1", [vreg_op("%hkq1"), vreg_op("%hkq0")]));
             "%hkq1"
         }
@@ -1084,7 +1085,7 @@ fn summed(
             body.push(format!("add.u32 %hkr1, {col}, 1;"));
             emit_run_place(body, "%hkr0", "%hkr1", span);
             body.emit(Line::scalar(Alu::SetpEqU32, "%hkq1", [vreg_op("%hkr0"), imm(0)]));
-            body.push(format!("setp.eq.u32 %hkq2, %hkr1, {cols};"));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%hkq2", [vreg_op("%hkr1"), imm(cols as u64)]));
             body.emit(Line::scalar(Alu::OrPred, "%hkq1", [vreg_op("%hkq1"), vreg_op("%hkq2")]));
             body.emit(Line::scalar(Alu::AndPred, "%hkq1", [vreg_op("%hkq1"), vreg_op("%hkq0")]));
             "%hkq1"
@@ -1095,12 +1096,12 @@ fn summed(
     } else {
         body.push(format!("@{stores} div.u32 %hkr0, {col}, {span};"));
     }
-    body.push(format!("@{stores} mul.wide.u32 %hkd1, %hkr0, {};", element.rows));
+    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::MulWideU32, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkr0"), imm(element.rows as u64)] }));
     body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op(base)] }));
-    body.push(format!("@{stores} st.global.f32 [%hkd1], {sum};"));
+    body.emit(Line::guarded(&stores, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&sum)], addr: ins::Addr::from("%hkd1") }));
 }
 
 const fn gcd(a: u32, b: u32) -> u32 {

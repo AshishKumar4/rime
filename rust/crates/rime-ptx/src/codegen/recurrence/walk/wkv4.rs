@@ -166,7 +166,7 @@ impl WalkBody<'_> {
         } else {
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op("%r_b")]));
         }
-        body.push(format!("mad.lo.u64 %rd_el, %rd_el, {stride}, %rd_c;"));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_el", [vreg_op("%rd_el"), imm(stride as u64), vreg_op("%rd_c")]));
         body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {};", part.register()));
         if channels == 1 {
             // A lone channel's components lie side by side, in the widest transfers their run takes.

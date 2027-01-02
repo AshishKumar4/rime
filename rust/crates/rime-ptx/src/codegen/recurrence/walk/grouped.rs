@@ -112,8 +112,8 @@ impl WalkBody<'_> {
         let (layout, parts) = (self.layout, self.layout.parts);
         let set = layout.groups * self.spec.gate_group / layout.vec;
         if parts > 1 {
-            body.push(format!("div.u32 %r_set, %r_blk, {parts};"));
-            body.push(format!("rem.u32 %r_u, %r_blk, {parts};"));
+            body.emit(Line::scalar(Alu::DivU32, "%r_set", [vreg_op("%r_blk"), imm(parts as u64)]));
+            body.emit(Line::scalar(Alu::RemU32, "%r_u", [vreg_op("%r_blk"), imm(parts as u64)]));
             body.emit(Line::scalar(Alu::MadLoU32, "%r_u", [vreg_op("%r_u"), imm(layout.threads as u64), vreg_op("%r_tid")]));
         } else {
             body.emit(Line::scalar(Alu::MovU32, "%r_set", [vreg_op("%r_blk")]));
@@ -141,7 +141,7 @@ impl WalkBody<'_> {
     /// Token `i`'s share of its thread's group's decay's gradient, `grads` its channels' summed, staged at the
     /// thread's place in the turn's `[turn, threads]`.
     pub(super) fn emit_share(&self, body: &mut Vec<String>, grads: &[String], i: u32) {
-        body.push(format!("mov.f32 %f_gs, {};", grads[0]));
+        body.emit(Line::scalar(Alu::MovF32, "%f_gs", [vreg_op(&grads[0])]));
         for grad in &grads[1..] {
             body.push(format!("add.f32 %f_gs, %f_gs, {grad};"));
         }
@@ -265,9 +265,9 @@ impl WalkBody<'_> {
             body.push(format!("rem.u32 %r_q, %r_o, {decays};"));
             // The token's value among a part's turn's: its row `%r_y` of the program's and its lane `%r_x`.
             body.emit(Line::scalar(Alu::MinU32, "%r_x", [vreg_op("%r_i"), imm((turn - 1) as u64)]));
-            body.push(format!("div.u32 %r_y, %r_x, {lanes};"));
-            body.push(format!("rem.u32 %r_x, %r_x, {lanes};"));
-            body.push(format!("mad.lo.u32 %r_y, %r_blk, {rows}, %r_y;"));
+            body.emit(Line::scalar(Alu::DivU32, "%r_y", [vreg_op("%r_x"), imm(lanes as u64)]));
+            body.emit(Line::scalar(Alu::RemU32, "%r_x", [vreg_op("%r_x"), imm(lanes as u64)]));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_y", [vreg_op("%r_blk"), imm(rows as u64), vreg_op("%r_y")]));
             body.push(format!("mov.f32 %f_gs, {ZERO};"));
             body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
             body.emit(Line::Label(format!("L_G{r}")));
@@ -276,10 +276,10 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_span")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(layout.blocks as u64)]));
-            body.push(format!("mad.lo.u32 %r_z, %r_q, {parts}, %r_s;"));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_z", [vreg_op("%r_q"), imm(parts as u64), vreg_op("%r_s")]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_z")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-            body.push(format!("mul.lo.u64 %rd_el, %rd_el, {program_bytes};"));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes as u64)]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_y"), imm(row_bytes)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_x"), imm(4)]));
@@ -288,7 +288,7 @@ impl WalkBody<'_> {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_sp") }));
             body.emit(Line::scalar(Alu::AddF32, "%f_gs", [vreg_op("%f_gs"), vreg_op("%f_v")]));
             body.emit(Line::scalar(Alu::AddU32, "%r_s", [vreg_op("%r_s"), imm(1)]));
-            body.push(format!("setp.lt.u32 %p_more, %r_s, {parts};"));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_more", [vreg_op("%r_s"), imm(parts as u64)]));
             body.emit(Line::guarded("%p_more", false, Typed::Bra { target: format!("L_G{r}") }));
             // Its token `t0 + k turn + i`, where it and the value lie in the call.
             body.push(format!("mad.lo.u32 %r_t, %r_blk, {turn}, %r_t0;"));
