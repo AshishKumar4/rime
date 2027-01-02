@@ -2,35 +2,49 @@
 set -euo pipefail
 out=$PWD/.scratch/out
 mkdir -p "$out"
-sha=7c041ef780129f1afe67306d4983a876bba4e27e
-git fetch -q --depth=1 origin "$sha"
-git worktree add -q --detach "$RUNNER_TEMP/candidate" "$sha"
-cd "$RUNNER_TEMP/candidate"
-python3 - <<'PY'
-from pathlib import Path
-p=Path('rust/crates/rime-ptx/src/codegen/opt')
-def insert(name,needle,code):
-    path=p/(name+'.rs');s=path.read_text();assert s.count(needle)==1,needle
-    path.write_text(s.replace(needle,code+'\n'+needle))
-for name,needle,event in [
-    ('gvn','return Some(Op::scalar(shift,','paired'),('gvn','let product = regs.fresh(ty);','quotients'),
-    ('gvn','if s.reads.iter().any(|&r| copy(r).is_some()) {','seen'),
-    ('addresses','return Some(end);','thread_last'),('addresses','return Some(if diff == 0 {','sum_sharer'),('addresses','addr.offset = offset;','fold_offset'),
-    ('arith','return Some(Op::scalar(S::SelpU16,','half_select'),('arith','replace(if same { S::MovPred','boolean'),
-    ('arith','let reciprocal =','exact_reciprocal'),('arith','return Some(Op::scalar(mov(regs.ty[*dst])?','packs'),
-    ('placement','pre.push(s);','hoisted'),('placement','let acc = regs.fresh(ty);','stride'),
-    ('convergence','let prefix: Vec<_>','branch_prefix'),('convergence','let comparison =','test_ahead'),
-    ('coalesce','rename.insert(r, name);','coalesced'),('memory','return Some(Op::scalar(op,','load_reuse'),
-    ('analysis','if s.copy(&code.regs)','visited')]:
-    if event not in ('seen','visited'):insert(name,needle,'eprintln!("EFFECT '+event+'");')
-insert('memory','std::mem::take(&mut busy)', 'if !busy && !(cuts == 0 && enters_loop) {eprintln!("EFFECT idle_barrier");}')
-insert('coalesce','*prev = Op::map(', 'eprintln!("EFFECT {}",if half {"half_load"} else {"share_output"});')
-insert('placement','slot = consumer;', 'eprintln!("EFFECT {}",if code.regs.descriptors.contains(dst) {"descriptor_sink"} else {"address_sink"});')
-insert('gvn','return Some(Op::scalar(mov(ty)?, *dst, vec![Arg::Reg(previous.0)]));','eprintln!("EFFECT gvn_{op:?}");')
-insert('gvn','*s = Op::scalar(copy, dst, vec![Arg::Reg(source)]);','eprintln!("EFFECT cross_{op:?}");')
-insert('mod','code.lower(&mut kernel);','eprintln!("EFFECT total_kernels");')
-PY
-sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --lib --no-fail-fast -- --nocapture --skip codegen::opt::tests:: > "$RUNNER_TEMP/firings.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/firings.txt"; exit 1; }
-grep 'EFFECT ' "$RUNNER_TEMP/firings.txt" | sed 's/^.*EFFECT //' | sort | uniq -c | sort -rn > "$out/fires.txt"
-grep 'test result:' "$RUNNER_TEMP/firings.txt" >> "$out/fires.txt"
-cat "$out/fires.txt"
+uv venv -p 3.12 "$RUNNER_TEMP/cuda"
+uv pip install --python "$RUNNER_TEMP/cuda/bin/python" --no-deps nvidia-cuda-nvcc==13.4.92 nvidia-cuda-runtime==13.4.92
+site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+export DEW_PTXAS="$site/nvidia/cu13/bin/ptxas"
+export DEW_REQUIRE_PTXAS=1
+base=7c041ef780129f1afe67306d4983a876bba4e27e
+head=ca39863c2ae36a0e7bae44e92782068f0d56f098
+git fetch -q --depth=1 origin "$base" "$head"
+for sha in "$base" "$head"; do
+    git worktree add -q --detach "$RUNNER_TEMP/$sha" "$sha"
+    cd "$RUNNER_TEMP/$sha"
+    export EVIDENCE="$out/$sha"
+    mkdir -p "$EVIDENCE"
+    cat >> rust/crates/rime-ptx/src/codegen/opt/tests.rs <<'RS'
+
+#[test]
+fn mixed_emission() {
+    for (case, lines) in [
+        ("wide", "cvt.u16.u32 %r2, 65537; st.global.u32 [%d1], %r2;"),
+        ("class", "or.b32 %f0, %r0, 0; st.global.f32 [%d1], %f0;"),
+        ("select", "setp.lt.u32 %p0, %r1, %r0; selp.u32 %r2, 65538, 131075, %p0; cvt.u16.u32 %r3, %r2; st.global.u32 [%d1], %r3;")
+    ] {
+        for sm in TARGETS {
+            let raw = kernel(lines);
+            let optimized = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap(), &[]).unwrap();
+            for (step, k) in [("raw", raw), ("optimized", optimized)] {
+                let module = crate::codegen::ir::PtxModule { ptx_version: sm.min_ptx_isa().unwrap(), target_sm: sm, kernels: vec![k], mma_throughput: false };
+                let root = std::path::PathBuf::from(std::env::var_os("EVIDENCE").unwrap());
+                let filename = format!("{}_{}_{}.ptx",sm.ptx_arch_name().unwrap(),case,step);
+                std::fs::write(root.join(filename),module.emit_text().unwrap()).unwrap();
+            }
+        }
+    }
+}
+RS
+    sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --lib -- codegen::opt::tests::mixed_emission --exact > "$out/build-$sha.txt" 2>&1 || { tail -45 "$out/build-$sha.txt"; exit 1; }
+    cd "$EVIDENCE"
+    for ptx in *.ptx; do
+        arch=${ptx%_*_*}; status=0
+        "$DEW_PTXAS" -arch="$arch" "$ptx" -o "$RUNNER_TEMP/out.cubin" > "$ptx.log" 2>&1 || status=$?
+        printf '%s %s %s\n' "$sha" "$ptx" "$status" >> "$out/status.txt"
+    done
+done
+cd "$out"
+cat status.txt
+awk -v base="$base" '$1==base && /_optimized.ptx/{red+=($3!=0);next}{green+=($3==0)}END{print red,green;exit !(red==21&&green==63)}' status.txt
