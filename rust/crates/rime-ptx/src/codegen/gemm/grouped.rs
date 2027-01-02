@@ -1305,7 +1305,7 @@ fn build_gmm_hopper(
             });
         } else {
             // Unstaged, the aux warps are there for the gathered rows alone.
-            let arrival = Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: true };
+            let arrival = Arrival::Copies { proxied: true };
             walk(&mut body, "A", &mut |body: &mut Vec<String>| {
                 let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, _pbar: &str| copy_rows(body, kidx, psbase);
                 rings.push(ring.produce(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), arrival, copy));
@@ -1683,15 +1683,7 @@ fn build_gmm_mma_sync(
     let copy_threads = if ws_cp { 128 } else { plan.threads_per_block };
     // The barriers' operations as the family has them: Ampere/Ada's `mbarrier` waits by test and arrives without a
     // scope (its `cp.async` writes are the generic proxy's); Blackwell's consumer parts by `try_wait.acquire`.
-    let (wait_parity, arrive, copies_arrive) = if ws_cp {
-        ("mbarrier.test_wait.parity.shared.b64", "mbarrier.arrive.shared.b64 _,", "cp.async.mbarrier.arrive.noinc.shared::cta.b64")
-    } else {
-        (
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
-            "mbarrier.arrive.release.cta.shared::cta.b64 _,",
-            "cp.async.mbarrier.arrive.noinc.shared::cta.b64",
-        )
-    };
+    let scope = if ws_cp { ins::Scope::Plain } else { ins::Scope::Cta };
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
     let tile_k = plan.tile_k;
@@ -1837,8 +1829,7 @@ fn build_gmm_mma_sync(
         stride: stage_stride,
         full: "%r_bars",
         empty: "%r_ebars",
-        wait: wait_parity,
-        arrive,
+        scope,
         cluster_peer: None,
         turns: None,
     };
@@ -2215,7 +2206,7 @@ fn build_gmm_mma_sync(
             },
             |body| {
                 let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| issue_stage(body, kidx, psbase, pbar, "CP");
-                rings.push(ws_ring.produce(body, ("CP", "L_CPK_LOOP", "L_CPT_NEXT"), Arrival::Copies { arrive: copies_arrive, proxied: false }, copy));
+                rings.push(ws_ring.produce(body, ("CP", "L_CPK_LOOP", "L_CPT_NEXT"), Arrival::Copies { proxied: false }, copy));
             },
         );
     }
@@ -2280,7 +2271,7 @@ fn build_gmm_mma_sync(
                             a_row_swz.0, "GMA",
                         );
                     };
-                    rings.push(ws_ring.produce(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), Arrival::Copies { arrive: copies_arrive, proxied: false }, gathered));
+                    rings.push(ws_ring.produce(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), Arrival::Copies { proxied: false }, gathered));
                 },
             );
         }
@@ -5065,7 +5056,7 @@ fn build_tgmm_hopper(
         if tma {
             body.emit(Line::scalar(Alu::SubU32, "%r_tid", [vreg_op("%r_tid"), imm(64)]));
         }
-        let arrival = Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: true };
+        let arrival = Arrival::Copies { proxied: true };
         walk(&mut body, "A", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
             let copy = |body: &mut Vec<String>, kidx: &str, sbase: &str, _bar: &str| {
                 body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));

@@ -16,7 +16,7 @@
 //! - **Mode B (`PipelinedMmaSync`):** 128-thread overlapped `S`-stage ring for Ampere/Ada
 //!   `cp.async`, SM120 TMA, and hybrid `cp.async` A + TMA W `mma.sync` loops, prefetching
 //!   `min(kt, S - 1)` stages into the global ring, issuing prefetch `k + S - 1` ahead of wait `k`,
-//!   and ending every slot with `epilogue::emit_slot_release`.
+//!   and ending every slot at a CTA barrier.
 
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
 use crate::codegen::ir::PtxType as PtxTy;
@@ -35,7 +35,7 @@ use crate::codegen::gemm::epilogue::{
     emit_gmm_group_strided_ptr, emit_gmm_unrouted_tail_fill, emit_kbytes_from_k,
     emit_load_epilogue_scales, emit_load_global_ptr, emit_load_global_ptrs, emit_load_tma_map,
     emit_load_tma_or_ptr, emit_load_u32_params, emit_mbar_spin_wait, emit_pdl_barrier_exit,
-    emit_planar_snake_coords, emit_slot_release, emit_stage_advance_parity,
+    emit_planar_snake_coords, emit_stage_advance_parity,
     emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
     emit_stage_cached_gathered_rows_b128, emit_step_scale_column, emit_step_scale_row,
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_gather4_atoms,
@@ -74,8 +74,9 @@ use crate::codegen::ir::{
     swizzle_mn_major_b128_atom32b_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
+pub(crate) use crate::codegen::sync_check::Arrival;
 use crate::codegen::sync_check::{
-    AUX_STAGERS, CONSUMERS, Consumed, OwnedArrival, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
+    AUX_STAGERS, Consumed, Item, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
 };
 use crate::codegen::tma::{
     TmaDataType, emit_elected_tma_issue, target_reduces_vectors, tma_atom_bytes,
@@ -159,7 +160,7 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
 /// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage `cp.async` ring K-loop (Ampere/Ada and skinny
 /// `mxfp8_w` `mma.sync` dense and grouped kernels): its counters restart a tile, its prologue fills every slot (a
 /// group committed on each even past the launch's steps), and each step waits for all but `S - 1` groups, multiplies,
-/// releases its slot (`emit_slot_release`) and refills it `S` steps ahead; a ring of one slot issues, waits for every
+/// releases its slot and refills it `S` steps ahead; a ring of one slot issues, waits for every
 /// group and multiplies each step.
 ///
 /// Precondition: a ring of one slot needs `(%r_stage, %r_par)` started before the tile loop.
@@ -167,30 +168,6 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
 /// Scratch registers used beyond `(%r_stage, %r_par, %r_pstage, %r_kidx, %r_sbase)`: `%r_pk`, `%r_psbase`,
 /// `%p_pref`, `%p_kdone`, `%p_wrap`. `emit_issue_stage` is given the step, the slot's base, the barrier register
 /// (`%r_pbar`, which a `cp.async` ring never sets) and its tag.
-fn emit_ring_wrap_inc(body: &mut Vec<String>, reg: &str, stages: u32) {
-    body.extend([
-        format!("add.u32 {reg}, {reg}, 1;"),
-        format!("setp.eq.u32 %p_wrap, {reg}, {stages};"),
-        format!("@%p_wrap mov.u32 {reg}, 0;"),
-    ]);
-}
-
-fn emit_single_loop_ring_init(body: &mut Vec<String>, kt_reg: &str, tag: &str, prefill: u32) {
-    body.extend([
-        "mov.u32 %r_stage, 0;".into(),
-        "mov.u32 %r_pstage, 0;".into(),
-        "mov.u32 %r_pk, 0;".into(),
-        "mov.u32 %r_kidx, 0;".into(),
-        format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"),
-        format!("@%p_kdone bra L_K_DONE_{tag};"),
-        format!("L_K_LOOP_{tag}:"),
-        format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"),
-    ]);
-}
-
-/// Single-loop `S - 1` overlapped Ampere `cp.async` ring where steady-state `cp.async.cg` issues
-/// are interleaved inside `emit_compute_interleaved` while keeping one `cp.async.commit_group` and
-/// one loop back-edge (`stages >= 3 && refills`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_pipelined_mma_sync_k_loop_interleaved<FWarm, FPrep, FCompute>(
     body: &mut Vec<String>,
@@ -207,47 +184,14 @@ where
     FPrep: FnMut(&mut Vec<String>, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
-    debug_assert!(stages >= 3);
-    let prefill = stages - 1;
     let ring = RingSkeleton {
-        tag: tag.into(),
-        stages,
-        stride: stage_stride,
-        kt: kt_reg.into(),
-        refills: true,
-        interleaved: true,
+        tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills: true, interleaved: true,
     };
-    emit_single_loop_ring_init(body, kt_reg, tag, prefill);
-    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_WARM_{tag}") }));
-    cute::emit_cp_async_wait(body, stages - 2);
-    body.emit_all([
-        Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }),
-        Line::scalar(Alu::SetpLtU32, "%p_pref", [vreg_op("%r_pk"), vreg_op(kt_reg)]),
-        Line::scalar(Alu::MadLoU32, "%r_psbase", [vreg_op("%r_pstage"), imm(stage_stride as u64), vreg_op("%r_smem")]),
-    ]);
-    emit_steady_prep(body, "%r_pk", "%r_psbase", &format!("{tag}_S"));
-    body.emit(Line::scalar(Alu::MadLoU32, "%r_sbase", [vreg_op("%r_stage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-    emit_compute_interleaved(body, "%r_kidx", "%r_sbase");
-    emit_ring_wrap_inc(body, "%r_stage", stages);
-    body.emit_all([
-        Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]),
-        Line::instruction(Typed::Bra { target: format!("L_REF_COM_{tag}") }),
-        Line::Label(format!("L_WARM_{tag}")),
-        Line::scalar(Alu::SetpLtU32, "%p_pref", [vreg_op("%r_pk"), vreg_op(kt_reg)]),
-        Line::guarded("%p_pref", true, Typed::Bra { target: format!("L_REF_COM_{tag}") }),
-        Line::scalar(Alu::MadLoU32, "%r_psbase", [vreg_op("%r_pstage"), imm(stage_stride as u64), vreg_op("%r_smem")]),
-    ]);
-    emit_warm_stage(body, "%r_pk", "%r_psbase", &format!("{tag}_W"));
-    body.emit(Line::Label(format!("L_REF_COM_{tag}")));
-    cute::emit_cp_async_commit(body);
-    emit_ring_wrap_inc(body, "%r_pstage", stages);
-    body.emit_all([
-        Line::scalar(Alu::AddU32, "%r_pk", [vreg_op("%r_pk"), imm(1)]),
-        Line::scalar(Alu::SetpLtU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(kt_reg)]),
-        Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_K_LOOP_{tag}") }),
-        Line::Label(format!("L_K_DONE_{tag}")),
-        Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }),
-    ]);
+    ring.emit(body, |body, stage| match stage {
+        Item::Issue { k, dst, suffix, .. } => emit_warm_stage(body, k, dst, &format!("{tag}_{suffix}")),
+        Item::SteadyPrep => emit_steady_prep(body, "%r_pk", "%r_psbase", &format!("{tag}_S")),
+        _ => emit_compute_interleaved(body, "%r_kidx", "%r_sbase"),
+    });
     ring
 }
 
@@ -277,99 +221,13 @@ where
         refills,
         interleaved: false,
     };
-    if stages >= 3 && refills {
-        // Single-loop CUTLASS `S - 1` overlapped ring: warms up `stages - 1` slots without waiting, then
-        // runs one `bar.sync 0` per K-step (`wait_group (stages - 2); bar.sync 0; issue(k + S - 1); compute(k)`).
-        // Keeping one `cp.async.commit_group` and one back-edge ensures all `stages` slots form one ring
-        // across every runtime K depth (`kt >= 1`), with `>= 2` loads in flight and all `stages` live.
-        let prefill = stages - 1;
-        emit_single_loop_ring_init(body, kt_reg, tag, prefill);
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_ISSUE_{tag}") }));
-        cute::emit_cp_async_wait(body, stages - 2);
-        body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-        body.emit(Line::Label(format!("L_ISSUE_{tag}")));
-        body.emit(Line::scalar(Alu::SetpLtU32, "%p_pref", [vreg_op("%r_pk"), vreg_op(kt_reg)]));
-        body.emit(Line::guarded("%p_pref", true, Typed::Bra { target: format!("L_REF_COM_{tag}") }));
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_psbase", [vreg_op("%r_pstage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
-        body.emit(Line::Label(format!("L_REF_COM_{tag}")));
-        cute::emit_cp_async_commit(body);
-        emit_ring_wrap_inc(body, "%r_pstage", stages);
-        body.emit(Line::scalar(Alu::AddU32, "%r_pk", [vreg_op("%r_pk"), imm(1)]));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_K_NEXT_{tag}") }));
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_sbase", [vreg_op("%r_stage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-        emit_compute_stage(body, "%r_kidx", "%r_sbase");
-        emit_ring_wrap_inc(body, "%r_stage", stages);
-        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-        body.emit(Line::Label(format!("L_K_NEXT_{tag}")));
-        body.emit(Line::scalar(Alu::SetpLtU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(kt_reg)]));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_K_LOOP_{tag}") }));
-        body.emit(Line::Label(format!("L_K_DONE_{tag}")));
-        body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-        return ring;
-    }
-    if stages > 1 {
-        body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
-        body.emit(Line::scalar(Alu::MovU32, "%r_pstage", [imm(0)]));
-        body.emit(Line::scalar(Alu::MovU32, "%r_pk", [imm(0)]));
-        body.emit(Line::Label(format!("L_PRE_{tag}")));
-        body.push(format!("setp.ge.u32 %p_kdone, %r_pk, {stages};"));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_PRE_DONE_{tag}") }));
-        body.emit(Line::scalar(Alu::SetpLtU32, "%p_pref", [vreg_op("%r_pk"), vreg_op(kt_reg)]));
-        body.emit(Line::guarded("%p_pref", true, Typed::Bra { target: format!("L_PRE_COM_{tag}") }));
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_psbase", [vreg_op("%r_pstage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_P"));
-        body.emit(Line::Label(format!("L_PRE_COM_{tag}")));
-        cute::emit_cp_async_commit(body);
-        body.emit(Line::scalar(Alu::AddU32, "%r_pstage", [vreg_op("%r_pstage"), imm(1)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_pk", [vreg_op("%r_pk"), imm(1)]));
-        body.emit(Line::instruction(Typed::Bra { target: format!("L_PRE_{tag}") }));
-        body.emit(Line::Label(format!("L_PRE_DONE_{tag}")));
-
-        body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
-        body.emit(Line::Label(format!("L_K_LOOP_{tag}")));
-        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(kt_reg)]));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_K_DONE_{tag}") }));
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_sbase", [vreg_op("%r_stage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-        cute::emit_cp_async_wait(body, stages - 1);
-        body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-        emit_compute_stage(body, "%r_kidx", "%r_sbase");
-        emit_slot_release(body, false);
-        if refills {
-            body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
-            body.emit(Line::scalar(Alu::SetpLtU32, "%p_pref", [vreg_op("%r_pk"), vreg_op(kt_reg)]));
-            body.emit(Line::guarded("%p_pref", true, Typed::Bra { target: format!("L_REF_COM_{tag}") }));
-            emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
-            body.emit(Line::Label(format!("L_REF_COM_{tag}")));
+    ring.emit(body, |body, stage| {
+        if let Item::Issue { k, dst, suffix, .. } = stage {
+            emit_issue_stage(body, k, dst, "%r_pbar", &format!("{tag}_{suffix}"));
+        } else {
+            emit_compute_stage(body, "%r_kidx", "%r_sbase");
         }
-        cute::emit_cp_async_commit(body);
-        body.emit(Line::scalar(Alu::AddU32, "%r_stage", [vreg_op("%r_stage"), imm(1)]));
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::MovU32, dst: "%r_stage".into(), srcs: vec![imm(0)] }));
-        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-        body.emit(Line::instruction(Typed::Bra { target: format!("L_K_LOOP_{tag}") }));
-        body.emit(Line::Label(format!("L_K_DONE_{tag}")));
-        return ring;
-    }
-    body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
-    body.emit(Line::Label(format!("L_K_LOOP_{tag}")));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(kt_reg)]));
-    body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: format!("L_K_DONE_{tag}") }));
-    body.emit(Line::scalar(Alu::MadLoU32, "%r_psbase", [vreg_op("%r_stage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-    emit_issue_stage(body, "%r_kidx", "%r_psbase", "%r_pbar", &format!("{tag}_S"));
-    cute::emit_cp_async_commit(body);
-    body.emit(Line::scalar(Alu::MadLoU32, "%r_sbase", [vreg_op("%r_stage"), imm(stage_stride as u64), vreg_op("%r_smem")]));
-    cute::emit_cp_async_wait(body, 0);
-    body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-    emit_compute_stage(body, "%r_kidx", "%r_sbase");
-    emit_slot_release(body, false);
-    body.emit(Line::scalar(Alu::AddU32, "%r_stage", [vreg_op("%r_stage"), imm(1)]));
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::MovU32, dst: "%r_stage".into(), srcs: vec![imm(0)] }));
-    body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::XorB32, dst: "%r_par".into(), srcs: vec![vreg_op("%r_par"), imm(1)] }));
-    body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-    body.emit(Line::instruction(Typed::Bra { target: format!("L_K_LOOP_{tag}") }));
-    body.emit(Line::Label(format!("L_K_DONE_{tag}")));
+    });
     ring
 }
 
@@ -378,8 +236,8 @@ where
 /// `wgmma` consumers): `stages` slots `stride` bytes apart from `%r_smem`, each with
 /// its full barrier among the 8-byte mbarriers from `full` (complete once its stage is written) and its empty one from
 /// `empty` (the consumers' arrival frees it). Each side walks the launch's K steps (`%r_kt`) with its own `%r_stage` and
-/// `%r_par`, which start at zero before its walk ([`WsRing::start`]), waiting with `wait` (`try_wait.parity`, or
-/// Ampere's `test_wait`) and arriving with `arrive`. Where two consumer warpgroups take the tiles in `turns`, the side
+/// `%r_par`, which start at zero before its walk ([`WsRing::start`]), waiting at its scope (`try_wait.parity`, or
+/// Ampere's `test_wait`). Where two consumer warpgroups take the tiles in `turns`, the side
 /// fills or drains its turn's own full barriers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WsRing<'a> {
@@ -387,8 +245,7 @@ pub(crate) struct WsRing<'a> {
     pub stride: u32,
     pub full: &'a str,
     pub empty: &'a str,
-    pub wait: &'a str,
-    pub arrive: &'a str,
+    pub scope: ins::Scope,
     pub cluster_peer: Option<(&'a str, bool)>,
     pub turns: Option<Turns<'a>>,
 }
@@ -396,7 +253,7 @@ pub(crate) struct WsRing<'a> {
 /// Two consumer warpgroups taking a ring's tiles in turns (ping-pong): turn `t`, the tile count in `counter` (the
 /// producer's, or a consumer's own, which starts at its warpgroup and steps by two), is warpgroup `t % 2`'s, whose slots
 /// fill on that warpgroup's full barriers, `full[t % 2]`, selected into the ring's `full` register as the turn starts
-/// ([`Turns::select`]). Both share the empty barriers. A consumer keeps each slot's phase apart, as bit `s` of
+/// by its counter parity. Both share the empty barriers. A consumer keeps each slot's phase apart, as bit `s` of
 /// `%r_fpar_mask` (started at zero before its tiles, [`Turns::start`]; a 32-bit mask, so 32 slots at most), and starts
 /// each turn by advancing past the steps of the other warpgroup's intervening turn. Split-K turns may
 /// have different lengths, including zero.
@@ -439,10 +296,10 @@ pub(super) fn split_interval(body: &mut Vec<String>, count: &str) {
 }
 
 /// Steps of one K split. The first K % splits partitions take one extra.
-pub(crate) fn split_steps(body: &mut Vec<String>, index: &str, dst: &str) {
-    body.push(format!("setp.lt.u32 %p_kempty, {index}, %r_krem;"));
+pub(crate) fn split_steps(body: &mut impl EmitPtx, index: &str, dst: &str) {
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_kempty", [vreg_op(index), vreg_op("%r_krem")]));
     body.emit(Line::scalar(Alu::SelpU32, dst, [imm(1), imm(0), vreg_op("%p_kempty")]));
-    body.push(format!("add.u32 {dst}, {dst}, %r_kper;"));
+    body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op("%r_kper")]));
 }
 
 impl Turns<'_> {
@@ -451,25 +308,6 @@ impl Turns<'_> {
         body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
         body.emit(Line::scalar(Alu::MovU32, "%r_fpar_mask", [imm(0)]));
     }
-
-    /// The turn's full barriers into the register `full`: its warpgroup's, `self.full[counter % 2]`.
-    pub(crate) fn select(&self, body: &mut Vec<String>, full: &str) {
-        body.push(format!("and.b32 %r_owner, {}, 1;", self.counter));
-        body.emit(Line::scalar(Alu::SetpEqU32, "%p_owner", [vreg_op("%r_owner"), imm(1)]));
-        body.push(format!("selp.u32 {full}, {}, {}, %p_owner;", self.full[1], self.full[0]));
-    }
-}
-
-/// How a producer's stage completes its slot's full barrier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arrival<'a> {
-    /// Its TMA loads complete the `u32` bytes of transactions its one producing thread expects of the barrier first.
-    Transactions(u32),
-    /// Its threads' `cp.async` copies each arrive once they land (`arrive`, the spelling given, `.noinc`), then each
-    /// thread does. Where the tensor cores read the slot through the async proxy (`proxied`, Hopper's `wgmma`), a proxy
-    /// fence comes before the copies, after those reads of the slot's last stage, and another between the copies'
-    /// arrival and the thread's own, after what the thread wrote itself.
-    Copies { arrive: &'a str, proxied: bool },
 }
 
 impl<'a> WsRing<'a> {
@@ -481,8 +319,7 @@ impl<'a> WsRing<'a> {
             stride,
             full,
             empty,
-            wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
-            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            scope: ins::Scope::Cta,
             cluster_peer: None,
             turns: None,
         }
@@ -506,8 +343,7 @@ impl<'a> WsRing<'a> {
             stride,
             full,
             empty,
-            wait: "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64",
-            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            scope: ins::Scope::Cluster,
             cluster_peer: Some((peer, leader_only_empty)),
             turns: None,
         }
@@ -527,335 +363,103 @@ impl WsRing<'_> {
         body.emit(Line::scalar(Alu::MovU32, "%r_par", [imm(0)]));
     }
 
-    /// One step along the ring: the next slot, and the next phase where the slots wrap.
-    fn step(&self, body: &mut Vec<String>) {
-        body.emit(Line::scalar(Alu::AddU32, "%r_stage", [vreg_op("%r_stage"), imm(1)]));
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", self.stages));
-        body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::MovU32, dst: "%r_stage".into(), srcs: vec![imm(0)] }));
-        body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::XorB32, dst: "%r_par".into(), srcs: vec![vreg_op("%r_par"), imm(1)] }));
-    }
-
-    /// The head of the consumers' walk of the K steps (loop `L_WS_CK`): the step's slot base and full barrier, and the
-    /// wait for that barrier at the side's phase. A consumer taking turns first selects its turn's full barriers and
-    /// starts at the slot of the turn's first step, and waits at the slot's own phase (its bit of `%r_fpar_mask`).
-    fn begin_step_loop(&self, body: &mut Vec<String>, k_loop: &str, done: &str) {
-        if let Some(turns) = &self.turns {
-            turns.select(body, self.full);
-        }
-        body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
-        body.emit(Line::Label(k_loop.to_string()));
-        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op("%r_kt")]));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: done.to_string() }));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
-    }
-
-    fn consume_head(&self, body: &mut Vec<String>) {
-        if let Some(turns) = &self.turns {
-            turns.select(body, self.full);
-            body.push(format!("setp.ne.u32 %p_wrap, {}, 0;", turns.counter));
-            let steps = if let Some((splits, stride)) = turns.splits {
-                // Turn zero ignores the predecessor. Every subsequent turn
-                // follows the split one work stride behind this one.
-                body.push(format!("sub.u32 %r_tkt, %r_work_idx, {stride};"));
-                body.emit(Line::scalar(Alu::RemU32, "%r_tkt", [vreg_op("%r_tkt"), imm(splits as u64)]));
-                split_steps(body, "%r_tkt", "%r_tkt");
-                "%r_tkt"
-            } else {
-                "%r_kt"
-            };
-            body.push(format!("rem.u32 %r_tkt, {steps}, {};", self.stages));
-            body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::AddU32, dst: "%r_stage".into(), srcs: vec![vreg_op("%r_stage"), vreg_op("%r_tkt")] }));
-            body.push(format!("rem.u32 %r_stage, %r_stage, {};", self.stages));
-        }
-        body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
-        body.emit(Line::Label("L_WS_CK".into()));
-        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op("%r_kt")]));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: "L_WS_CK_DONE".into() }));
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
-        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
-        if self.turns.is_some() {
-            body.emit(Line::scalar(Alu::ShrU32, "%r_par", [vreg_op("%r_fpar_mask"), vreg_op("%r_stage")]));
-            body.emit(Line::scalar(Alu::AndB32, "%r_par", [vreg_op("%r_par"), imm(1)]));
-        }
-        body.emit(Line::Label("L_WS_SPIN_F".into()));
-        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
-        body.emit(Line::guarded("%p_wait", true, Typed::Bra { target: "L_WS_SPIN_F".into() }));
-    }
-
-    /// The tail of the consumers' walk: the next slot and step. A consumer taking turns flips the phase of the slot it
-    /// leaves, and no other.
-    fn consume_tail(&self, body: &mut Vec<String>) {
-        if self.turns.is_some() {
-            body.emit(Line::scalar(Alu::MovU32, "%r_bit", [imm(1)]));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_bit", [vreg_op("%r_bit"), vreg_op("%r_stage")]));
-            body.emit(Line::scalar(Alu::XorB32, "%r_fpar_mask", [vreg_op("%r_fpar_mask"), vreg_op("%r_bit")]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_stage", [vreg_op("%r_stage"), imm(1)]));
-            body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", self.stages));
-            body.emit(Line::guarded("%p_wrap", false, Typed::Scalar { op: Alu::MovU32, dst: "%r_stage".into(), srcs: vec![imm(0)] }));
-        } else {
-            self.step(body);
-        }
-        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-        body.emit(Line::instruction(Typed::Bra { target: "L_WS_CK".into() }));
-        body.emit(Line::Label("L_WS_CK_DONE".into()));
-    }
-
-    /// The consumers' arrival on their CTA's empty barrier that frees the slot whose barrier lies `at` (a register) past
-    /// the empty ones, where `guard` holds (`""` always, else a predicate's guard and a space).
-    fn free_slot(&self, body: &mut Vec<String>, at: &str, guard: &str) {
-        body.push(format!("{guard}add.u32 %r_fbar, {}, {at};", self.empty));
-        body.push(format!("{guard}{} [%r_fbar];", self.arrive));
-    }
-
-    /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
-    /// holds only on thread `%r_twg == 0` of each consumer warpgroup), plus the cluster peer CTA's empty barrier
-    /// symmetrically when peer-sliced or from rank 1 (`%p_peer`) to leader rank 0 when leader-only multicast.
-    fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
-        body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
-        body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
-        if let Some((peer, leader_only)) = self.cluster_peer {
-            let remote_pred = if leader_only {
-                body.push(format!("and.pred %p_wrap, {pred}, %p_peer;"));
-                "%p_wrap"
-            } else {
-                pred
-            };
-            body.emit(Line::guarded(remote_pred, false, Typed::Scalar { op: Alu::CvtU64U32, dst: "%rd_pbar".into(), srcs: vec![vreg_op("%r_fbar")] }));
-            body.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
-            // Relaxed cluster arrive: WGMMA only read SMEM through the async proxy (already ordered
-            // by `wgmma.wait_group`); `.release.cluster` compiles to `MEMBAR.ALL.GPU` and drains
-            // the producer warp's in-flight bulk TMA copies every K-step.
-            body.push(format!(
-                "@{remote_pred} mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_pbar];"
-            ));
-        }
-    }
-
     /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
     /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
     /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
     /// thread 0's arrival on its empty barrier.
-    pub(crate) fn consume<F: FnOnce(&mut Vec<String>, &str, &str)>(
+    pub(crate) fn consume<F: FnMut(&mut Vec<String>, &str, &str)>(
         &self,
         body: &mut Vec<String>,
         async_writes: bool,
-        compute: F,
+        mut compute: F,
     ) -> Ring {
-        let (id, threads) = CONSUMERS;
-        self.consume_head(body);
-        compute(body, "%r_kidx", "%r_sbase");
-        if async_writes {
-            body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-        }
-        body.push(format!("barrier.sync {id}, {threads};"));
-        body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_WS_SKIP_E".into() }));
-        self.free_slot(body, "%r_boff", "");
-        body.emit(Line::Label("L_WS_SKIP_E".into()));
-        self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Synchronously { async_writes }))
+            .emit(body, |body, _| compute(body, "%r_kidx", "%r_sbase"))
     }
 
-    /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
-    /// only add to their accumulators: each step waits for its slot's full barrier at its phase, fences the async proxy
-    /// where producers wrote the slot through the generic one (`copied`, `cp.async`'s gathered rows), and issues
-    /// `multiply`'s asynchronous products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their
-    /// commit. Where the ring has a slot past the one a step reads and the one its producer loads, they stay in flight
-    /// while the next step's issue, so the tensor cores never wait for a step's barrier: each step waits until only its
-    /// own products are pending and frees the slot of the step before (its barrier's offset kept in `%r_hoff`), every
-    /// consumer thread arriving on its empty barrier, and the walk's last slot is freed once all have landed, past its
-    /// loop. A ring of two slots frees each as [`Self::consume_wgmma_read`] does: the slot it held would leave its
-    /// producer no slot to load ahead; and so does a walk of one step where its ABI pins its steps (`steps`).
-    fn consume_wgmma_step<M>(&self, body: &mut Vec<String>, copied: bool, wait_pending: u32, multiply: M)
-    where
-        M: FnOnce(&mut Vec<String>, &str, &str),
-    {
-        self.consume_head(body);
-        if copied {
-            body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-        }
-        cute::emit_wgmma_fence(body);
-        multiply(body, "%r_kidx", "%r_sbase");
-        cute::emit_wgmma_commit(body);
-        cute::emit_wgmma_wait(body, wait_pending);
-    }
-
+    /// Keep the current group in flight only with a free slot for the
+    /// producer and another step available to overlap the wait.
     pub(crate) fn consume_wgmma<M>(
         &self,
         body: &mut Vec<String>,
         copied: bool,
         steps: Option<u32>,
-        multiply: M,
+        mut multiply: M,
     ) -> Ring
     where
-        M: FnOnce(&mut Vec<String>, &str, &str),
+        M: FnMut(&mut Vec<String>, &str, &str),
     {
-        if self.stages < 3 || steps.is_some_and(|kt| kt < 2) {
-            return self.consume_wgmma_read(body, copied, multiply, |_, _| {});
-        }
-        self.consume_wgmma_step(body, copied, 1, multiply);
-        self.free_held(body, "%r_kidx");
-        body.emit(Line::scalar(Alu::MovU32, "%r_hoff", [vreg_op("%r_boff")]));
-        self.consume_tail(body);
-        cute::emit_wgmma_wait(body, 0);
-        self.free_held(body, "%r_kt");
-        self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: true }))
+        let in_flight = self.stages >= 3 && steps.is_none_or(|kt| kt >= 2);
+        self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight }))
+            .emit(body, |body, item| {
+                if matches!(item, Item::Multiply) { multiply(body, "%r_kidx", "%r_sbase"); }
+            })
     }
 
-    /// Per-warpgroup arrival on the empty barrier of the slot a walk holds (`%r_hoff`), where `steps`, the steps it
-    /// has taken, is not 0 and this thread is a warpgroup signaling lane (`%p_rel`).
-    fn free_held(&self, body: &mut Vec<String>, steps: &str) {
-        body.push(format!("setp.ne.u32 %p_held, {steps}, 0;"));
-        body.emit(Line::scalar(Alu::AndPred, "%p_held", [vreg_op("%p_held"), vreg_op("%p_rel")]));
-        self.free_wgmma_slot(body, "%r_hoff", "%p_held");
-    }
-
-    /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
-    /// a stage reads as each step's land: each step waits for its slot's full barrier at its phase, fences the async
-    /// proxy where producers wrote the slot through the generic one (`copied`), issues `multiply`'s asynchronous
-    /// products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their commit, waits for them to
-    /// have read it, and frees it once per warpgroup per destination CTA (`%p_rel`). Then `after` (given `%r_kidx`)
-    /// does what the step's products leave to its registers alone, the slot already free.
-    pub(crate) fn consume_wgmma_read<M, A>(&self, body: &mut Vec<String>, copied: bool, multiply: M, after: A) -> Ring
+    /// When promotion reads this step's accumulators, wait for all
+    /// contributions before running it outside the slot lifetime.
+    pub(crate) fn consume_wgmma_read<M, A>(&self, body: &mut Vec<String>, copied: bool, mut multiply: M, mut after: A) -> Ring
     where
-        M: FnOnce(&mut Vec<String>, &str, &str),
-        A: FnOnce(&mut Vec<String>, &str),
+        M: FnMut(&mut Vec<String>, &str, &str),
+        A: FnMut(&mut Vec<String>, &str),
     {
-        self.consume_wgmma_step(body, copied, 0, multiply);
-        self.free_wgmma_slot(body, "%r_boff", "%p_rel");
-        after(body, "%r_kidx");
-        self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: false }))
+            .emit(body, |body, item| {
+                if matches!(item, Item::Multiply) { multiply(body, "%r_kidx", "%r_sbase"); }
+                else { after(body, "%r_kidx"); }
+            })
     }
 
-    /// A staged ring's fetching lanes' walk of the K steps (loop `k_loop`, leaving to `done`; this ring the stages'):
-    /// each step waits until its raw slot is free (`raw.moved`'s barrier, or where TMA loads beside, this ring's
-    /// empty one) at the phase before the settling threads' (its first lap passes at once), has TMA's loads expected
-    /// and issued where `fetched` says, then `copy`s the step's rows into the raw slot (given the step's index and the
-    /// stage's base) and arrives on its rows barrier as the copies land, then once for the lanes' notes. `role` names
-    /// its labels (`L_<role>_SPIN_E`, `L_<role>_ISSUED`).
     pub(crate) fn fetch_staged<L, C>(
         &self,
         body: &mut Vec<String>,
         (role, k_loop, done): (&str, &str, &str),
         raw: RawSlots<'_>,
-        fetched: Fetched<L>,
-        copy: C,
+        mut fetched: Fetched<L>,
+        mut copy: C,
     ) -> Ring
     where
-        L: FnOnce(&mut Vec<String>, &str, &str, &str),
-        C: FnOnce(&mut Vec<String>, &str, &str),
+        L: FnMut(&mut Vec<String>, &str, &str, &str),
+        C: FnMut(&mut Vec<String>, &str, &str),
     {
-        if let Some(turns) = &self.turns {
-            turns.select(body, self.full);
-        }
-        let free = match &fetched {
-            Fetched::Alone => raw.moved.unwrap_or(self.empty),
-            Fetched::BesideTma { .. } => self.empty,
+        let (free, beside) = match fetched {
+            Fetched::Alone => (raw.moved.unwrap_or(self.empty), None),
+            Fetched::BesideTma { bytes, .. } => (self.empty, Some(bytes)),
         };
-        body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
-        body.emit(Line::Label(k_loop.to_string()));
-        body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op("%r_kt")]));
-        body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: done.to_string() }));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
-        body.push(format!("add.u32 %r_pbar, {free}, %r_boff;"));
-        body.emit(Line::scalar(Alu::XorB32, "%r_epar", [vreg_op("%r_par"), imm(1)]));
-        body.emit(Line::Label(format!("L_{role}_SPIN_E")));
-        body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
-        body.emit(Line::guarded("%p_wait", true, Typed::Bra { target: format!("L_{role}_SPIN_E") }));
-        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {}, %r_smem;", self.stride));
-        let beside = match fetched {
-            Fetched::Alone => None,
-            Fetched::BesideTma { bytes, load } => {
-                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_wrap", [vreg_op("%r_tid"), imm(32)]));
-                body.emit(Line::guarded("%p_wrap", true, Typed::Bra { target: format!("L_{role}_ISSUED") }));
-                body.emit(Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-                body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
-                body.emit(Line::guarded("%p_wrap", true, Typed::Bra { target: format!("L_{role}_ISSUED") }));
-                body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
-                load(body, "%r_kidx", "%r_psbase", "%r_pbar");
-                body.emit(Line::Label(format!("L_{role}_ISSUED")));
-                body.emit(Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-                Some(bytes)
-            }
-        };
-        copy(body, "%r_kidx", "%r_psbase");
-        body.push(format!("add.u32 %r_pbar, {}, %r_boff;", raw.rows));
-        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];".into());
-        body.push(format!("{} [%r_pbar];", self.arrive));
-        self.step(body);
-        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-        body.emit(Line::instruction(Typed::Bra { target: k_loop.to_string() }));
         self.side(WsRole::Fetch {
-            role: role.into(),
-            k_loop: k_loop.into(),
-            done: done.into(),
-            rows: raw.rows.into(),
-            free: free.into(),
-            beside,
+            role: role.into(), k_loop: k_loop.into(), done: done.into(), rows: raw.rows.into(), free: free.into(), beside,
+        }).emit(body, |body, stage| {
+            if let (Item::Issue { loads: true, .. }, Fetched::BesideTma { load, .. }) = (stage, &mut fetched) {
+                load(body, "%r_kidx", "%r_psbase", "%r_pbar");
+            } else {
+                copy(body, "%r_kidx", "%r_psbase");
+            }
         })
     }
 
-    /// A staged ring's settling threads' walk of the K steps (loop `k_loop`, leaving to `done`; this ring the
-    /// stages'): each step waits until its raw slot's rows have come, at its phase, and where the fetching lanes wait
-    /// for the rows to move on (`raw.moved`) and not for the stage to be read, until the stage has been, at the phase
-    /// before; fences the async proxy (the tensor cores read the stage last), `settle`s the rows into the stage (given
-    /// the step's index and the stage's base), fences again (the tensor cores read them next), gives the raw slot back
-    /// where it is waited for, and every thread arrives on the stage's full barrier. `role` names its labels
-    /// (`L_<role>_SPIN_R`, `L_<role>_SPIN_E`).
     pub(crate) fn settle_staged<S>(
         &self,
         body: &mut Vec<String>,
         (role, k_loop, done): (&str, &str, &str),
         raw: RawSlots<'_>,
-        settle: S,
+        mut settle: S,
     ) -> Ring
     where
-        S: FnOnce(&mut Vec<String>, &str, &str),
+        S: FnMut(&mut Vec<String>, &str, &str),
     {
-        self.begin_step_loop(body, k_loop, done);
-        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", raw.rows));
-        body.emit(Line::Label(format!("L_{role}_SPIN_R")));
-        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
-        body.emit(Line::guarded("%p_wait", true, Typed::Bra { target: format!("L_{role}_SPIN_R") }));
-        if raw.moved.is_some() {
-            body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.empty));
-            body.emit(Line::scalar(Alu::XorB32, "%r_epar", [vreg_op("%r_par"), imm(1)]));
-            body.emit(Line::Label(format!("L_{role}_SPIN_E")));
-            body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
-            body.emit(Line::guarded("%p_wait", true, Typed::Bra { target: format!("L_{role}_SPIN_E") }));
-        }
-        body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
-        settle(body, "%r_kidx", "%r_sbase");
-        body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-        if let Some(moved) = raw.moved {
-            body.push(format!("add.u32 %r_pbar, {moved}, %r_boff;"));
-            body.push(format!("{} [%r_pbar];", self.arrive));
-        }
-        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
-        body.push(format!("{} [%r_fbar];", self.arrive));
-        self.step(body);
-        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-        body.emit(Line::instruction(Typed::Bra { target: k_loop.to_string() }));
         self.side(WsRole::Settle {
-            role: role.into(),
-            k_loop: k_loop.into(),
-            done: done.into(),
-            rows: raw.rows.into(),
-            moved: raw.moved.map(Into::into),
-        })
+            role: role.into(), k_loop: k_loop.into(), done: done.into(),
+            rows: raw.rows.into(), moved: raw.moved.map(Into::into),
+        }).emit(body, |body, _| settle(body, "%r_kidx", "%r_sbase"))
     }
 
-    fn side(&self, role: WsRole) -> Ring {
-        Ring::WarpSpecialized(Box::new(WsSide {
+    fn side(&self, role: WsRole) -> WsSide {
+        WsSide {
             stages: self.stages,
             stride: self.stride,
             full: self.full.into(),
             empty: self.empty.into(),
-            wait: self.wait.into(),
-            arrive: self.arrive.into(),
+            scope: self.scope,
             cluster_peer: self.cluster_peer.map(|(p, leader_only)| (p.into(), leader_only)),
             turns: self
                 .turns
@@ -865,7 +469,7 @@ impl WsRing<'_> {
                     full: turns.full.map(Into::into),
                 })),
             role,
-        }))
+        }
     }
 
     /// A producer's walk of the K steps (loop `k_loop`, leaving to `done`): each step waits for its slot's empty
@@ -874,47 +478,15 @@ impl WsRing<'_> {
     /// `Transactions` the slot's full barrier, which the loads complete, for `Copies` still its empty one), and
     /// completes the slot's full barrier as `arrival` does. `role` names its spin (`L_<role>_SPIN_E`). A producer whose
     /// tiles go to consumers in turns first selects its turn's full barriers.
-    pub(crate) fn produce<F: FnOnce(&mut Vec<String>, &str, &str, &str)>(
+    pub(crate) fn produce<F: FnMut(&mut Vec<String>, &str, &str, &str)>(
         &self,
         body: &mut Vec<String>,
         (role, k_loop, done): (&str, &str, &str),
-        arrival: Arrival<'_>,
-        issue: F,
+        arrival: Arrival,
+        mut issue: F,
     ) -> Ring {
-        self.begin_step_loop(body, k_loop, done);
-        body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.empty));
-        body.emit(Line::scalar(Alu::XorB32, "%r_epar", [vreg_op("%r_par"), imm(1)]));
-        body.emit(Line::Label(format!("L_{role}_SPIN_E")));
-        body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
-        body.emit(Line::guarded("%p_wait", true, Typed::Bra { target: format!("L_{role}_SPIN_E") }));
-        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {}, %r_smem;", self.stride));
-        match arrival {
-            Arrival::Transactions(bytes) => {
-                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
-                body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
-                issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
-            }
-            Arrival::Copies { arrive, proxied } => {
-                if proxied {
-                    body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-                }
-                issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
-                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
-                body.push(format!("{arrive} [%r_pbar];"));
-                if proxied {
-                    body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-                }
-                body.push(format!("{} [%r_pbar];", self.arrive));
-            }
-        }
-        self.step(body);
-        body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
-        body.emit(Line::instruction(Typed::Bra { target: k_loop.to_string() }));
-        let arrival = match arrival {
-            Arrival::Transactions(bytes) => OwnedArrival::Transactions(bytes),
-            Arrival::Copies { arrive, proxied } => OwnedArrival::Copies { arrive: arrive.into(), proxied },
-        };
         self.side(WsRole::Producer { role: role.into(), k_loop: k_loop.into(), done: done.into(), arrival })
+            .emit(body, |body, _| issue(body, "%r_kidx", "%r_psbase", "%r_pbar"))
     }
 }
 
