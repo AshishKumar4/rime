@@ -1557,7 +1557,7 @@ mod tests {
             Kpb::ScalarU32(k_dim as u32),
         ];
         // Accepts both non-aliased and aliased (arg 2 -> ret 0) explicit `p_acc_in`.
-        for aliases in [&[][..], &[(2u8, 0u8)][..]] {
+        for aliases in [&[][..], &[(2u16, 0u16)][..]] {
             validate_stage4_launch_against_abi(
                 &kern_acc.formal_abi,
                 &acc_binds,

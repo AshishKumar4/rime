@@ -2473,7 +2473,7 @@ pub(super) struct WalkExtent {
     pub lengths: u16,
     pub keys: u32,
     pub spans: Option<u16>,
-    pub bits: Option<u8>,
+    pub bits: Option<u16>,
 }
 
 impl PtxBody {

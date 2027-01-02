@@ -5088,7 +5088,7 @@ fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
     assert!(!grows_with_operands(&dropped_hq, abi), "dropping Hq on rank-4 BSHD must not qualify");
 
     let mut singleton_batch = *scratch;
-    singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u8, dim: 0 };
+    singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u16, dim: 0 };
     assert!(!grows_with_operands(&singleton_batch, abi), "band singleton batch axis must not replace Q[0]");
 }
 

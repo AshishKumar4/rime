@@ -804,7 +804,7 @@ mod tests {
                 buf2(BufferDType::F32, rows as u64, test_cols as u64),
             ]);
             let mut bindings: Vec<KernelParamBinding> =
-                (0..7u8).map(KernelParamBinding::DeviceArg).collect();
+                (0..7u16).map(KernelParamBinding::DeviceArg).collect();
             bindings.extend((0..rets.len() as u16).map(KernelParamBinding::DeviceRet));
             bindings.extend([
                 KernelParamBinding::ScalarU32(rows as u32),
