@@ -1318,7 +1318,7 @@ pub fn finalize_planned_row_kernel(
     kernel_name: String,
     extern_shared_sym: Option<String>,
     reg_decls: Vec<PtxRegDecl>,
-    body: impl Into<ins::PtxBody>,
+    body: Vec<String>,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     finalize_planned_row_kernel_turning(
         emitter,

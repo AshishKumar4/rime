@@ -406,10 +406,10 @@ fn replay_gates_reversed_peer_groups_and_copies_on_every_axis() {
                 ("p_dyn_hdr", Argument::Buffer { buffer: 0, first: 0 }),
                 ("out", Argument::Buffer { buffer: 1, first: 0 }),
             ], vec![header.to_le_bytes().to_vec(), vec![0xff; 18 * 4]]).unwrap();
-            for (worker, value) in result.buffers[1].chunks_exact(4).enumerate() {
+            for (worker, value) in result.buffers[1].as_chunks::<4>().0.iter().enumerate() {
                 let tile = (if reverse { 17 - worker } else { worker }) / 6;
                 let want = if tile < 2 { tile as u32 } else { u32::MAX };
-                assert_eq!(u32::from_le_bytes(value.try_into().unwrap()), want);
+                assert_eq!(u32::from_le_bytes(*value), want);
             }
         }
     }

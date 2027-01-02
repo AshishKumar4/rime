@@ -48,7 +48,7 @@ use crate::codegen::rows::plan::{ROW_CONTROL_REGISTERS, RowSpecError};
 use crate::codegen::rows::primitives::{
     PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_batch,
     emit_or_aligned_ptr, emit_warp_prefix_reduce_f32, emit_warp_reduce_f32,
-    finalize_planned_row_kernel, io_to_buffer_dtype, emit_row_exit, plan_row_kernel,
+    finalize_planned_row_kernel_turning, io_to_buffer_dtype, emit_row_exit, plan_row_kernel,
 };
 use crate::codegen::rows::row_map::{
     RowMapOut, row_map_price_opts, row_map_smem_bytes, row_map_vec_width_and_regs,
@@ -676,7 +676,7 @@ fn finish_row(
     regs: Vec<PtxRegDecl>, body: ins::PtxBody,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let symbol = (planned.formal_abi.smem_bytes > 0).then(|| "smem_row".into());
-    finalize_planned_row_kernel(emitter, facts, planned, prog.schedule.name.clone(), symbol, regs, body)
+    finalize_planned_row_kernel_turning(emitter, facts, planned, prog.schedule.name.clone(), symbol, regs, body, 0)
 }
 
 /// Keep one vector of output values and one accumulator per row sum

@@ -44,7 +44,7 @@ theorem isa_family_for_spec (sm : rime_ptx.rime_facts.TargetSm) :
         r = .Err .NotCudaTarget ⦄ := by
   cases sm <;> simp [codegen.legalize.isa_family_for, rime_facts.TargetSm.supports_mma_sync,
     rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
-    rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.compute_capability, WP.spec_ok]
+    rime_facts.TargetSm.supports_tma, rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
 
 @[step]
 theorem dtype_supported_on_spec (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
@@ -60,7 +60,7 @@ theorem dtype_supported_on_spec (sm : rime_ptx.rime_facts.TargetSm) (dt : codege
     rime_facts.TargetSm.supports_mma_sync, rime_facts.TargetSm.supports_fp8,
     rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
     rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
-    rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.compute_capability, WP.spec_ok]
+    rime_facts.TargetSm.supports_tma, rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
 
 @[step]
 private theorem threads_invalid_spec
@@ -245,9 +245,14 @@ private theorem mma_tiles_invalid_spec
                       exact hn512
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
 
+unseal Result in
 private theorem dtype_supported_on_eq_ok (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
     ∃ b, codegen.legalize.dtype_supported_on sm dt = ok b := by
-  cases dt <;> cases sm <;> exact ⟨_, rfl⟩
+  have h := dtype_supported_on_spec sm dt
+  cases he : codegen.legalize.dtype_supported_on sm dt using Result.cases with
+  | ret b => exact ⟨b, rfl⟩
+  | vis _ _ => simp [he] at h
+  | div => simp [he] at h
 
 /-- Helper spec for `legalize_threads_and_mem`: panic-free, and acceptance certifies positive
 stages, warp-aligned thread count in hardware budget, dtype support, SMEM fit, and TMEM fit. -/
@@ -275,10 +280,9 @@ theorem legalize_threads_and_mem_spec
   unfold codegen.legalize.legalize_threads_and_mem
   have hmax_tmem_spec :
       (match fam with
-        | (.MmaSync false) => ok 0#u32
+        | .MmaSync _ => ok 0#u32
         | .Wgmma => ok 0#u32
-        | .Tcgen05 => ok facts.max_tmem_columns
-        | (.MmaSync true) => ok 0#u32) ⦃ max_tmem =>
+        | .Tcgen05 => ok facts.max_tmem_columns) ⦃ max_tmem =>
         max_tmem = (match fam with | .Tcgen05 => facts.max_tmem_columns | _ => 0#u32) ⦄ := by
     cases fam <;> simp [WP.spec_ok]
   apply WP.spec_bind hmax_tmem_spec
@@ -425,8 +429,9 @@ theorem legalize_features_and_cluster_spec
   step as ⟨stma, hstma⟩
   have hpdl_spec : (if facts.supports_pdl = true then do
       let b ← match fam with
-        | (.MmaSync false) => ok false | .Wgmma => ok true
-        | .Tcgen05 => ok true | (.MmaSync true) => ok true
+        | .MmaSync bulk => if bulk then ok true else ok false
+        | .Wgmma => ok true
+        | .Tcgen05 => ok true
       ok (fam, b)
     else ok (fam, false)) ⦃ p =>
       p.1 = fam ∧ (p.2 = true ↔ facts.supports_pdl = true ∧ fam ≠ (.MmaSync false)) ⦄ := by
@@ -436,8 +441,8 @@ theorem legalize_features_and_cluster_spec
   subst hfam1
   have hclc_spec : (if facts.supports_clc = true then do
       let b ← match fam1 with
-        | (.MmaSync false) => ok false | .Wgmma => ok false
-        | .Tcgen05 => ok true | (.MmaSync true) => ok false
+        | .MmaSync _ => ok false | .Wgmma => ok false
+        | .Tcgen05 => ok true
       ok (fam1, b)
     else ok (fam1, false)) ⦃ p =>
       p.1 = fam1 ∧ (p.2 = true ↔ facts.supports_clc = true ∧ fam1 = .Tcgen05) ⦄ := by
@@ -446,10 +451,9 @@ theorem legalize_features_and_cluster_spec
   rintro ⟨fam2, sclc⟩ ⟨hfam2, hsclc⟩
   subst hfam2
   have hcl_spec : (match fam2 with
-      | (.MmaSync false) => ok (1#u32, 1#u32)
+      | .MmaSync bulk => if bulk then ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas) else ok (1#u32, 1#u32)
       | .Wgmma => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
-      | .Tcgen05 => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)
-      | (.MmaSync true) => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)) ⦃ _ => True ⦄ := by
+      | .Tcgen05 => ok (facts.portable_cluster_ctas, facts.hw_cluster_ctas)) ⦃ _ => True ⦄ := by
     cases fam2 <;> simp [WP.spec_ok]
   apply WP.spec_bind hcl_spec
   rintro ⟨pc, hw⟩ _
@@ -457,10 +461,9 @@ theorem legalize_features_and_cluster_spec
   let cta2_body : Result (core.result.Result Unit codegen.legalize.IsaLegalityError) :=
     if req.uses_cta_group_2 = true then do
       let b ← match fam2 with
-        | (.MmaSync false) => ok false
+        | .MmaSync _ => ok false
         | .Wgmma => ok false
         | .Tcgen05 => ok true
-        | (.MmaSync true) => ok false
       if b = true then
         if req.uses_cta_group_2 = true then
           if req.cluster_ctas < 2#u32 then ok (core.result.Result.Err codegen.legalize.IsaLegalityError.CtaGroup2RequiresEvenCluster)
@@ -510,8 +513,8 @@ theorem legalize_features_and_cluster_spec
       split
       · rename_i h2
         have hfam_b : (match fam2 with
-            | (.MmaSync false) => ok false | .Wgmma => ok false
-            | .Tcgen05 => ok true | (.MmaSync true) => ok false) ⦃ b =>
+            | .MmaSync _ => ok false | .Wgmma => ok false
+            | .Tcgen05 => ok true) ⦃ b =>
               b = true → fam2 = .Tcgen05 ⦄ := by
           cases fam2 <;> simp [WP.spec_ok]
         apply WP.spec_bind hfam_b
@@ -654,7 +657,7 @@ theorem legalize_mma_tiles_spec
         exact hb rfl
       · simp [WP.spec_ok]
     have h_align_pair : (match fam with
-        | (.MmaSync false) => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)
+        | .MmaSync _ => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)
         | .Wgmma => do let i ← codegen.ir.MmaDType.wgmma_k req.mma_dtype; ok (64#u32, 8#u32, i)
         | .Tcgen05 => do
             let k_unit ← codegen.ir.MmaDType.tcgen05_k req.mma_dtype
@@ -669,8 +672,7 @@ theorem legalize_mma_tiles_spec
             else do
               let b ← codegen.ir.MmaDType.is_block_scaled_fp4 req.mma_dtype
               let i ← if b = true then ok 128#u32 else ok 64#u32
-              ok (i, 8#u32, k_unit)
-        | (.MmaSync true) => do let i ← codegen.ir.MmaDType.mma_sync_k req.mma_dtype; ok (16#u32, 8#u32, i)) ⦃ _ => True ⦄ := by
+              ok (i, 8#u32, k_unit)) ⦃ _ => True ⦄ := by
       cases fam <;> cases req.mma_dtype <;> cases req.uses_cta_group_2 <;>
         simp [codegen.ir.MmaDType.mma_sync_k, codegen.ir.MmaDType.wgmma_k,
           codegen.ir.MmaDType.tcgen05_k, codegen.ir.MmaDType.is_block_scaled_fp4, WP.spec_ok]
@@ -739,7 +741,7 @@ theorem legalize_nvidia_request_with_facts_sound
     have hnative : codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) := by
       cases hsm : req.target_sm <;> simp [hsm, codegen.legalize.isa_family_for, rime_facts.TargetSm.supports_mma_sync,
         rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
-        rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.compute_capability] at hr ⊢ <;>
+        rime_facts.TargetSm.supports_tma, rime_ptx.rime_facts.TargetSm.compute_capability] at hr ⊢ <;>
         first | (cases hr; rfl) | cases hr
     step as ⟨rf, hrf⟩
     cases rf with
@@ -784,10 +786,9 @@ theorem legalize_nvidia_request_with_facts_sound
                     else ok (a, b)
                   let warp_group_threads ←
                     match fam with
-                    | (.MmaSync false) => ok 32#u32
+                    | .MmaSync _ => ok 32#u32
                     | .Wgmma => ok 128#u32
                     | .Tcgen05 => ok 32#u32
-                    | (.MmaSync true) => ok 32#u32
                   if req.uses_cta_group_2 = true then
                     ok (core.result.Result.Ok (E := codegen.legalize.IsaLegalityError)
                       (codegen.legalize.LegalizedIsaPlan.mk fam (i4, i5) max_smem max_tmem
@@ -825,10 +826,9 @@ theorem legalize_nvidia_request_with_facts_sound
               apply WP.spec_bind hptx
               rintro ⟨i4, i5⟩ _
               have hwg : (match fam with
-                  | (.MmaSync false) => ok 32#u32
+                  | .MmaSync _ => ok 32#u32
                   | .Wgmma => ok 128#u32
-                  | .Tcgen05 => ok 32#u32
-                  | (.MmaSync true) => ok 32#u32) ⦃ _ => True ⦄ := by
+                  | .Tcgen05 => ok 32#u32) ⦃ _ => True ⦄ := by
                 cases fam <;> simp [WP.spec_ok]
               apply WP.spec_bind hwg
               intro wg _
@@ -848,7 +848,7 @@ theorem legalize_nvidia_request_with_facts_sound
               cases req.target_sm <;> simp [rime_facts.TargetSm.emission_floor,
                 rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
                 rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.supports_fp8,
-                rime_facts.TargetSm.compute_capability, WP.spec_ok]
+                rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
             apply WP.spec_bind hfeat
             rintro ⟨a, b⟩ _
             exact htail a b
