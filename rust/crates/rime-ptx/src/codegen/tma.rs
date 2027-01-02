@@ -996,10 +996,7 @@ pub(crate) fn check_tma_swizzle_row(
         );
     }
     if swizzle == crate::codegen::ir::SwizzleMode::None {
-        let uses_wgmma_or_tcgen05 = matches!(
-            target_sm,
-            TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a
-        );
+        let uses_wgmma_or_tcgen05 = target_sm.supports_wgmma() || target_sm.supports_tcgen05();
         if uses_wgmma_or_tcgen05 && row_bytes > 16 {
             return Err(
                 crate::codegen::legalize::IsaLegalityError::TileAlignmentInvalid {
@@ -1091,7 +1088,7 @@ pub(crate) const fn row_bank_bits(row_bytes: u32) -> (u32, u32) {
 /// Applies the row-major bank-conflict-free XOR swizzle (`row_bank_bits`) to byte offset `offset` for row `row_reg`.
 /// `tmp` is overwritten; `offset` stays strictly inside row `row_reg`'s `[0 .. row_bytes)`.
 pub(crate) fn emit_row_bank_swizzle(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     offset: &str,
     row_reg: &str,
     tmp: &str,
@@ -1131,7 +1128,7 @@ pub(crate) const fn row_bank_swizzle(row_bytes: u32) -> rime_cute::Swizzle {
 /// Applies any CuTe `Swizzle<bits, base, shift>` (`off ^ ((off >> shift) & mask)`) to tile-relative
 /// byte offset `offset`. `tmp` is overwritten.
 pub(crate) fn emit_swizzle(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     offset: &str,
     tmp: &str,
     swizzle: rime_cute::Swizzle,
@@ -1151,7 +1148,7 @@ pub(crate) fn emit_swizzle(
 
 /// Swizzles `offset`, a register with the byte of a tile that starts at a multiple of 1024, as TMA does when it writes the
 /// tile. `tmp` is overwritten.
-pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, swizzle: crate::codegen::ir::SwizzleMode) {
+pub(crate) fn emit_tma_swizzle(body: &mut impl EmitPtx, offset: &str, tmp: &str, swizzle: crate::codegen::ir::SwizzleMode) {
     emit_swizzle(body, offset, tmp, swizzle.swizzle());
 }
 
@@ -1160,7 +1157,7 @@ pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, 
 /// bank-conflict-free row-major CuTe swizzle (`row_bank_swizzle`) when `!uses_tma`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_smem_ld_addr(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dst_reg: &str,
     base_reg: &str,
     row_reg: &str,
@@ -1238,7 +1235,7 @@ pub enum TmaCopy<'a> {
 /// complete CTA 0's mbarrier directly.
 #[cfg(not(rime_auditor))]
 pub fn emit_tma_expect_tx_expr(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     bar_reg: &str,
     tx: crate::codegen::inst::Operand,
     paired: bool,
@@ -1260,7 +1257,7 @@ pub fn emit_tma_expect_tx_expr(
 /// Convenience wrapper over [`emit_tma_expect_tx_expr`] for compile-time per-CTA byte counts.
 #[cfg(not(rime_auditor))]
 pub fn emit_tma_expect_tx(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     bar_reg: &str,
     tx_bytes: u32,
     paired: bool,

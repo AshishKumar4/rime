@@ -88,7 +88,7 @@ pub const fn tcgen05_idesc(
 }
 
 /// Emits one Blackwell `tcgen05.mma` instruction lowered directly from [`TiledMma`] + [`Tcgen05Operands`].
-pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Operands<'_>) {
+pub fn emit_tcgen05_mma(body: &mut impl EmitPtx, tiled: TiledMma, ops: Tcgen05Operands<'_>) {
     let MmaAtomKind::Tcgen05 { cta_group, block_scaled } = tiled.atom.kind else {
         panic!("emit_tcgen05_mma requires MmaAtomKind::Tcgen05, got {:?}", tiled.atom.kind);
     };
@@ -119,7 +119,7 @@ pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Ope
 /// The two CTAs of a pair (`cta_group` 2) tell each other of their halves inside `tcgen05.alloc`. What is told to one
 /// that does not run yet is lost, and it then waits for it for good, so every thread of the pair meets at the
 /// cluster's barrier first.
-pub fn emit_tmem_alloc(body: &mut Vec<String>, cta_group: u32, warp: &str, label: &str, slot: impl Into<Addr>, columns: u32) {
+pub fn emit_tmem_alloc(body: &mut impl EmitPtx, cta_group: u32, warp: &str, label: &str, slot: impl Into<Addr>, columns: u32) {
     debug_assert!(matches!(cta_group, 1 | 2));
     if cta_group == 2 {
         super::sync::emit_cluster_barrier(body);
@@ -135,7 +135,7 @@ pub fn emit_tmem_alloc(body: &mut Vec<String>, cta_group: u32, warp: &str, label
 /// Emits one Blackwell `tcgen05.commit` arrival onto `mbar_addr` (1-CTA or 2-CTA, with optional
 /// cluster multicast mask register such as `%rh_mcast`).
 pub fn emit_tcgen05_commit(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     cta_group: u8,
     pred: Option<&str>,
     mbar_addr: impl Into<Addr>,
@@ -165,19 +165,19 @@ pub const fn wgmma_accum_regs(atom: MmaAtom) -> u32 {
 
 /// Emits `wgmma.fence.sync.aligned;`.
 #[inline]
-pub fn emit_wgmma_fence(body: &mut Vec<String>) {
+pub fn emit_wgmma_fence(body: &mut impl EmitPtx) {
     body.emit(Stmt::instruction(Inst::WgmmaFence));
 }
 
 /// Emits `wgmma.commit_group.sync.aligned;`.
 #[inline]
-pub fn emit_wgmma_commit(body: &mut Vec<String>) {
+pub fn emit_wgmma_commit(body: &mut impl EmitPtx) {
     body.emit(Stmt::instruction(Inst::WgmmaCommit));
 }
 
 /// Emits `wgmma.wait_group.sync.aligned {pending_groups};`.
 #[inline]
-pub fn emit_wgmma_wait(body: &mut Vec<String>, pending_groups: u32) {
+pub fn emit_wgmma_wait(body: &mut impl EmitPtx, pending_groups: u32) {
     body.emit(Stmt::instruction(Inst::WgmmaWait { pending: pending_groups }));
 }
 
@@ -186,7 +186,7 @@ pub fn emit_wgmma_wait(body: &mut Vec<String>, pending_groups: u32) {
 /// bank prefixes to prevent `C7511` register-aliasing serialization.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_wgmma_atom(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     atom: MmaAtom,
     dtype: MmaDType,
     a: WgmmaA<'_>,
@@ -226,7 +226,7 @@ pub enum MmaSyncScale<'a> {
 /// Emits one warp-synchronous `mma.sync.aligned.m16n8k{8,16,32,64}` instruction covering
 /// TF32, BF16, F16, FP8 (unscaled & SM120 `mxf8f6f4` `1X`), MXFP4 (`2X`), and NVFP4 (`4X`).
 pub fn emit_mma_sync_atom(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dtype: MmaDType,
     d: &[&str; 4],
     a: &[&str; 4],
@@ -301,7 +301,7 @@ pub(crate) fn emit_fragment_pipeline(
 }
 
 pub(crate) fn emit_fragment_product(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dtype: MmaDType,
     (prefix, offset): (&str, u32),
     a: [&str; 4],
@@ -331,7 +331,7 @@ pub struct MmaSyncCoordRegs<'a> {
 
 /// Derives warp grid, `m16n8` fragment row/column, and `ldmatrix.m8n8` lane coordinates once.
 pub fn emit_mma_sync_coords(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     lane_reg: &str,
     warp_reg: &str,
     warps_n: u32,

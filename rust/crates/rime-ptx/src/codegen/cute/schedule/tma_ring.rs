@@ -1422,7 +1422,7 @@ pub(super) fn emit_tma_bulk_wait(
 ) -> Result<(), ScheduleLowerError> {
     let done = format!("L_TMA_BW_DONE_{op_idx}");
     emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
-        b.emit(Line::instruction(Typed::BulkWait { read: true, pending: read_remaining }));
+        b.emit(Line::instruction(Typed::BulkWait { read: true, pending: read_remaining.into() }));
     });
     emit_role_sync(body, role_ctx)?;
     Ok(())

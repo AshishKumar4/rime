@@ -13,25 +13,25 @@ use crate::codegen::inst::{
 
 /// Emits a CTA-wide named barrier `bar.sync {barrier_id};`.
 #[inline]
-pub fn emit_bar_sync(body: &mut Vec<String>, barrier_id: u32) {
+pub fn emit_bar_sync(body: &mut impl EmitPtx, barrier_id: u32) {
     body.emit(Stmt::instruction(Inst::BarSync { id: barrier_id, threads: None, aligned: true }));
 }
 
 /// Emits a warp convergence barrier `bar.warp.sync 0x{mask:08x};`.
 #[inline]
-pub fn emit_warp_sync(body: &mut Vec<String>, mask: u32) {
+pub fn emit_warp_sync(body: &mut impl EmitPtx, mask: u32) {
     body.emit(Stmt::instruction(Inst::BarWarpSync { mask: Operand::Imm(Imm::Hex(mask.into())) }));
 }
 
 /// Emits a full cluster-wide barrier (`barrier.cluster.arrive.release.aligned` + `wait.acquire`).
 #[inline]
-pub fn emit_cluster_barrier(body: &mut Vec<String>) {
+pub fn emit_cluster_barrier(body: &mut impl EmitPtx) {
     body.emit_all([Stmt::instruction(Inst::ClusterArrive), Stmt::instruction(Inst::ClusterWait)]);
 }
 
 /// Emits warp leader election `elect.sync _|{pred}, 0xffffffff;`.
 #[inline]
-pub fn emit_elect_sync(body: &mut Vec<String>, pred: &str) {
+pub fn emit_elect_sync(body: &mut impl EmitPtx, pred: &str) {
     body.emit(Stmt::instruction(Inst::ElectSync {
         dst: None, pred: pred.into(), mask: Operand::Imm(Imm::Hex(u32::MAX.into())),
     }));
@@ -93,13 +93,13 @@ pub fn emit_mbar_inval(body: &mut Vec<String>, bar_reg: &str, pred: Option<&str>
 
 /// Emits `fence.mbarrier_init.release.cluster;` publishing initialized cluster mbarriers.
 #[inline]
-pub fn emit_fence_mbarrier_init_cluster(body: &mut Vec<String>) {
+pub fn emit_fence_mbarrier_init_cluster(body: &mut impl EmitPtx) {
     body.emit(Stmt::instruction(Inst::MbarInitFence));
 }
 
 /// Emits a scoped `mbarrier.arrive[.expect_tx].release.{cta,cluster}.shared::{cta,cluster}.b64`.
 pub fn emit_mbar_arrive(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     bar_reg: &str,
     scope: Scope,
     tx_bytes: Option<Operand>,
@@ -115,7 +115,7 @@ pub fn emit_mbar_arrive(
 }
 
 fn emit_cluster_peer_mbar_arrive_raw(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_bar_u32: &str,
     peer: Operand,
     peer_u64_tmp: &str,
@@ -135,7 +135,7 @@ fn emit_cluster_peer_mbar_arrive_raw(
 /// Remaps CTA-local mbarrier address `local_bar_u32` onto cluster peer `peer_cta_rank` via
 /// `mapa.shared::cluster.u64` and issues a cluster-scoped release arrival on the peer mbarrier.
 pub fn emit_cluster_peer_mbar_arrive(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_bar_u32: &str,
     peer_cta_rank: u32,
     peer_u64_tmp: &str,
@@ -147,7 +147,7 @@ pub fn emit_cluster_peer_mbar_arrive(
 /// ordered by `wgmma.wait_group`): avoids `.release.cluster`'s `MEMBAR.ALL.GPU` drain of
 /// in-flight producer TMA copies on every K-step.
 pub fn emit_cluster_peer_mbar_arrive_relaxed(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_bar_u32: &str,
     peer_cta_rank: u32,
     peer_u64_tmp: &str,
@@ -158,7 +158,7 @@ pub fn emit_cluster_peer_mbar_arrive_relaxed(
 /// Maps `local_bar_u32` onto the dynamic cluster CTA rank in `peer_rank_u32` and executes
 /// `mbarrier.arrive.release.cluster.shared::cluster.b64`.
 pub fn emit_cluster_peer_mbar_arrive_reg(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_bar_u32: &str,
     peer_rank_u32: &str,
     peer_u64_tmp: &str,
@@ -169,7 +169,7 @@ pub fn emit_cluster_peer_mbar_arrive_reg(
 /// Maps `local_bar_u32` onto the dynamic cluster CTA rank in `peer_rank_u32` and executes
 /// `mbarrier.arrive.relaxed.cluster.shared::cluster.b64` (zero `MEMBAR.ALL.GPU`).
 pub fn emit_cluster_peer_mbar_arrive_reg_relaxed(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_bar_u32: &str,
     peer_rank_u32: &str,
     peer_u64_tmp: &str,
@@ -181,7 +181,7 @@ pub fn emit_cluster_peer_mbar_arrive_reg_relaxed(
 /// every CTA rank `0..cluster_ctas` (`local_bar_u32`), avoiding full `MEMBAR.ALL.GPU` flushes on
 /// Blackwell clusters while crediting every waiting peer rank.
 pub fn emit_mbar_arrive_cluster_restricted(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     local_bar_u32: &str,
     peer_u64_tmp: &str,
     cluster_ctas: u32,
@@ -195,7 +195,7 @@ pub fn emit_mbar_arrive_cluster_restricted(
 /// Emits a parity spin-wait loop on a CTA-local mbarrier (`shared::cta`) with `cta` or `cluster`
 /// acquire semantics.
 pub fn emit_mbar_try_wait_spin(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     label: &str,
     wait_pred: &str,
     bar_reg: &str,
@@ -237,7 +237,7 @@ pub fn emit_proxy_fence(
 
 /// Emits Blackwell `tcgen05.dealloc.cta_group::{1,2}.sync.aligned.b32`.
 pub fn emit_tmem_dealloc(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     cta_group: u8,
     tmem_base_reg: &str,
     columns: u32,
@@ -252,7 +252,7 @@ pub fn emit_tmem_dealloc(
 
 /// Emits Blackwell `tcgen05.fence::before_thread_sync` + CTA/cluster sync +
 /// `tcgen05.fence::after_thread_sync` (PTX ISA §9.7.18.6.4.4).
-pub fn emit_tmem_sync_barrier(body: &mut Vec<String>, cta_group: u8) {
+pub fn emit_tmem_sync_barrier(body: &mut impl EmitPtx, cta_group: u8) {
     debug_assert!(matches!(cta_group, 1 | 2));
     body.emit(Stmt::instruction(Inst::Tcgen05Fence { after_sync: false }));
     if cta_group == 2 {
@@ -266,7 +266,7 @@ pub fn emit_tmem_sync_barrier(body: &mut Vec<String>, cta_group: u8) {
 /// Advances a ring slot index `stage_reg` in `0..stages`, wrapping back to `0` and flipping phase
 /// parity `parity_reg` via `wrap_pred` whenever a lap completes.
 pub fn emit_ring_advance(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     stage_reg: &str,
     parity_reg: &str,
     wrap_pred: &str,

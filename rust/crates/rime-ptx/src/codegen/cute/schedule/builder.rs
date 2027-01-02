@@ -248,24 +248,24 @@ impl KernelAbiBuilder {
     }
 }
 
-pub(crate) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
+pub(crate) fn emit_load_global_ptr(body: &mut impl crate::codegen::inst::EmitPtx, reg: &str, param: &str) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
     body.emit(Line::scalar(Alu::CvtaGlobalU64, reg, [vreg_op(reg)]));
 }
 
-pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
+pub(crate) fn emit_load_global_ptrs(body: &mut impl crate::codegen::inst::EmitPtx, pairs: &[(&str, &str)]) {
     for &(reg, param) in pairs {
         emit_load_global_ptr(body, reg, param);
     }
 }
 
-pub(crate) fn emit_load_tma_map(body: &mut Vec<String>, reg: &str, param: &str) {
+pub(crate) fn emit_load_tma_map(body: &mut impl crate::codegen::inst::EmitPtx, reg: &str, param: &str) {
     body.emit(Line::scalar(Alu::MovU64, reg, [ins::Operand::Symbol(param.to_string())]));
     body.emit(Line::scalar(Alu::CvtaParamU64, reg, [vreg_op(reg)]));
 }
 
 pub(crate) fn emit_load_tma_or_ptr(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     use_tma: bool,
     (tma_reg, tma_param): (&str, &str),
     (ptr_reg, ptr_param): (&str, &str),
@@ -277,14 +277,14 @@ pub(crate) fn emit_load_tma_or_ptr(
     }
 }
 
-pub(crate) fn emit_load_u32_params(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
+pub(crate) fn emit_load_u32_params(body: &mut impl crate::codegen::inst::EmitPtx, pairs: &[(&str, &str)]) {
     for &(reg, param) in pairs {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
     }
 }
 
 pub(crate) fn emit_kbytes_from_k(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     dtype: MmaDType,
     k_reg: &str,
     dst: &str,
@@ -306,7 +306,7 @@ pub(crate) fn emit_kbytes_from_k(
 }
 
 pub(crate) fn emit_stage_advance_parity(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     stages: u32,
     stage_reg: &str,
     par_reg: &str,
@@ -318,7 +318,7 @@ pub(crate) fn emit_stage_advance_parity(
 }
 
 pub(crate) fn emit_mbar_spin_wait(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     bar_reg: &str,
     parity_reg: &str,
     scope: ins::Scope,
@@ -328,7 +328,7 @@ pub(crate) fn emit_mbar_spin_wait(
 }
 
 /// Emits the standard PDL launch-dependents epilogue tail (with optional barrier instruction) before `ret;`.
-pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option<ins::PtxInst>) {
+pub(crate) fn emit_pdl_barrier_exit(body: &mut impl crate::codegen::inst::EmitPtx, uses_pdl: bool, sync: Option<ins::PtxInst>) {
     if uses_pdl {
         if let Some(bar) = sync {
             body.emit(Line::instruction(bar));
@@ -385,7 +385,7 @@ pub(crate) fn emit_tmem_probabilities_f32x2(
 }
 
 /// Emits packed `mul.rn.f32x2` TMEM `O` scaling for `step` (16 or 32) registers in `bank[base..]`.
-pub(crate) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u32, step: u32, scale2_reg: &str) {
+pub(crate) fn emit_f32x2_scale_regs(body: &mut impl crate::codegen::inst::EmitPtx, bank: &str, base: u32, step: u32, scale2_reg: &str) {
     debug_assert!(step.is_multiple_of(2));
     for p in 0..(step / 2) {
         let c = base + p * 2;
@@ -413,7 +413,7 @@ pub(crate) fn supports_two_row_stmatrix(
 
 /// Packs WGMMA Table-139 FP32 fragments into BF16/F16 and stores into TMA-swizzled SMEM via `stmatrix.m8n8.x4`.
 pub(crate) fn emit_two_row_stmatrix(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     (dtype, swizzle): (MmaDType, SwizzleMode),
     (rows, tile_cols): (u32, u32),
     (grid_cols, part): (u32, u32),
@@ -473,7 +473,7 @@ pub(crate) fn emit_two_row_stmatrix(
 
 /// Stage paired accumulator lanes directly in the swizzled TMA boxes.
 pub(crate) fn emit_panel_slice(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     (bank, dq_stage_base): (&str, &str),
     (block_q, col0, len, reg_g0): (u32, u32, u32, u32),
     (span, swizzle): (u32, SwizzleMode),

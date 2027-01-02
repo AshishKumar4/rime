@@ -94,7 +94,7 @@ pub fn composed_pitch(composed: &ComposedLayout) -> u32 {
 /// `dst`, `tmp_a`, and `tmp_b` may be overwritten (`tmp_a`/`tmp_b` must be distinct from `dst`,
 /// `base`, `row`, and `col_bytes` when `num_atoms > 1`).
 pub fn emit_composed_addr(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     composed: &ComposedLayout,
     (dst, base): (&str, &str),
     (row, col_bytes, tmp_a, tmp_b): (&str, &str, &str, &str),
@@ -145,7 +145,7 @@ pub fn emit_composed_addr(
 /// Applies the 16-byte row-bank XOR permutation derived from `rime-cute`'s row swizzle in place on
 /// a 128-byte-aligned shared address `dst` (keeps `base` dead before swizzle on tight-register GPUs).
 pub fn emit_row_swizzle(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dst: &str,
     row: &str,
     tmp: &str,

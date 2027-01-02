@@ -43,7 +43,7 @@ pub enum TmaCopyMode<'a> {
 
 /// Emits one TMA bulk tensor instruction (`2d`/`3d`/`4d`) covering Load, Gather4, Store, and ReduceAdd.
 pub fn emit_tma_copy(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     rank: u8,
     mode: TmaCopyMode<'_>,
     smem_addr: impl Into<Addr>,
@@ -73,7 +73,7 @@ pub fn emit_tma_copy(
 }
 
 /// Emits one `ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16` lowered from [`CopyAtom::LdMatrix`].
-pub fn emit_ldmatrix(body: &mut Vec<String>, atom: CopyAtom, dst: &[&str], smem_addr: &str) {
+pub fn emit_ldmatrix(body: &mut impl EmitPtx, atom: CopyAtom, dst: &[&str], smem_addr: &str) {
     let CopyAtom::LdMatrix { matrices, transpose } = atom else {
         panic!("emit_ldmatrix requires CopyAtom::LdMatrix, got {atom:?}");
     };
@@ -85,7 +85,7 @@ pub fn emit_ldmatrix(body: &mut Vec<String>, atom: CopyAtom, dst: &[&str], smem_
 }
 
 /// Emits one `stmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared.b16` lowered from [`CopyAtom::StMatrix`].
-pub fn emit_stmatrix(body: &mut Vec<String>, atom: CopyAtom, smem_addr: &str, src: &[&str]) {
+pub fn emit_stmatrix(body: &mut impl EmitPtx, atom: CopyAtom, smem_addr: &str, src: &[&str]) {
     let CopyAtom::StMatrix { matrices, transpose } = atom else {
         panic!("emit_stmatrix requires CopyAtom::StMatrix, got {atom:?}");
     };
@@ -99,7 +99,7 @@ pub fn emit_stmatrix(body: &mut Vec<String>, atom: CopyAtom, smem_addr: &str, sr
 /// Emits one `cp.async.{ca,cg}.shared.global` lowered from [`CopyAtom::CpAsync`], with optional
 /// zero-fill `src_size` register/immediate for masked or out-of-bounds tail rows.
 pub fn emit_cp_async(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     atom: CopyAtom,
     smem_addr: impl Into<Addr>,
     gmem_addr: &str,
@@ -117,19 +117,19 @@ pub fn emit_cp_async(
 
 /// Emits `cp.async.commit_group;`.
 #[inline]
-pub fn emit_cp_async_commit(body: &mut Vec<String>) {
+pub fn emit_cp_async_commit(body: &mut impl EmitPtx) {
     body.emit(Stmt::instruction(Inst::CpAsyncCommit));
 }
 
 /// Emits `cp.async.wait_group {pending};`.
 #[inline]
-pub fn emit_cp_async_wait(body: &mut Vec<String>, pending: u32) {
+pub fn emit_cp_async_wait(body: &mut impl EmitPtx, pending: u32) {
     body.emit(Stmt::instruction(Inst::CpAsyncWait { pending }));
 }
 
 /// Emits a vectorized (`v4.b32`/`v2.b32`/`b32`) global load lowered from [`CopyAtom::LdgVec`].
 pub fn emit_vec_global_load(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     atom: CopyAtom,
     dst: &[&str],
     gmem_addr: &str,
@@ -152,7 +152,7 @@ pub fn emit_vec_global_load(
 
 /// Emits a vectorized (`v4.b32`/`v2.b32`/`b32`) global store lowered from [`CopyAtom::StgVec`].
 pub fn emit_vec_global_store(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     atom: CopyAtom,
     gmem_addr: &str,
     src: &[&str],
@@ -177,7 +177,7 @@ pub fn emit_vec_global_store(
 /// directly through [`ComposedLayout`] (`emit_composed_addr`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_swizzled_smem_v4(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     load: bool,
     composed: &ComposedLayout,
     (dst_addr, base): (&str, &str),
@@ -202,7 +202,7 @@ pub fn emit_swizzled_smem_v4(
 /// Emits one Blackwell `tcgen05.ld.sync.aligned.{32x32b,16x256b}.x{rep}.b32` WITHOUT waiting so
 /// double-buffered TMEM drains can overlap; pair with [`emit_tcgen05_wait_ld`].
 pub fn emit_tcgen05_ld(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     shape: Tcgen05LdShape,
     dst_regs: &[&str],
     tmem_col_reg: &str,
@@ -225,7 +225,7 @@ pub fn emit_tcgen05_ld(
 /// Emits one Blackwell `tcgen05.st.sync.aligned.{32x32b,16x256b}.x{rep}.b32` WITHOUT waiting;
 /// pair with [`emit_tcgen05_wait_st`].
 pub fn emit_tcgen05_st(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     shape: Tcgen05LdShape,
     tmem_col_reg: &str,
     src_regs: &[&str],
@@ -247,19 +247,19 @@ pub fn emit_tcgen05_st(
 
 /// Emits `tcgen05.wait::ld.sync.aligned;`.
 #[inline]
-pub fn emit_tcgen05_wait_ld(body: &mut Vec<String>) {
+pub fn emit_tcgen05_wait_ld(body: &mut impl EmitPtx) {
     body.emit(Stmt::instruction(Inst::Tcgen05Wait { store: false }));
 }
 
 /// Emits `tcgen05.wait::st.sync.aligned;`.
 #[inline]
-pub fn emit_tcgen05_wait_st(body: &mut Vec<String>) {
+pub fn emit_tcgen05_wait_st(body: &mut impl EmitPtx) {
     body.emit(Stmt::instruction(Inst::Tcgen05Wait { store: true }));
 }
 
 /// Emits one Blackwell `tcgen05.cp.cta_group::{1,2}.32x128b.warpx4` for 512 B block-scale panels.
 pub fn emit_tcgen05_cp_32x128b(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     cta_group: u8,
     tmem_col_reg: &str,
     smem_desc_reg: &str,
@@ -282,7 +282,7 @@ pub const fn warp_transpose_f32_col_swz(col_bytes: u32) -> u32 {
 /// Emits the relative SMEM byte offset `dst = row * row_bytes + (col_bytes ^ (((row & 7) ^ ((col_bytes >> 7) & 1)) << 4))`
 /// matching [`warp_transpose_f32_col_swz`] for dynamic `(row, col_bytes)` warp-coalesced reads.
 pub fn emit_warp_transpose_f32_smem_off(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dst: &str,
     (row, col_bytes): (&str, &str),
     row_bytes: u32,
