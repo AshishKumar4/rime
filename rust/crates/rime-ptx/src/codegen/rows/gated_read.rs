@@ -791,7 +791,7 @@ pub fn emit_gated_read_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (plan, tiled) = gated_read_schedule(spec, hooks, facts)?;
     if let Some(tiled) = tiled {
-        return emit_tiled_row_program_kernel(&tiled, Emitter::GatedRead, facts);
+        return emit_tiled_row_program_kernel(&tiled, Emitter::GatedRead, facts, Some(plan.vec_elems));
     }
     let planned = plan_gated_read_inner(spec, hooks, facts, plan)?;
     let ways = spec.ways;

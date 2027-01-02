@@ -3585,7 +3585,6 @@ fn lower_tiled_schedule_impl(
                 ViewStorage::Smem { offset, .. } => Some((id, *offset)),
                 _ => None,
             }).collect(),
-            tmem: tmem.slices.iter().map(|(&i, s)| (i, s.start)).collect(),
             issuer: products.tcgen_issuer_tid,
         }));
     }

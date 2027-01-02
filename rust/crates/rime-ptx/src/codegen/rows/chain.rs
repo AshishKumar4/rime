@@ -686,7 +686,7 @@ pub fn emit_row_chain_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     if matches!(spec.reduce, RowChainReduce::None) {
         let tiled = build_row_chain_pointwise_tiled_program(spec, pre_ops, post_ops, facts)?;
-        return emit_tiled_row_program_kernel(&tiled, Emitter::RowChain, facts);
+        return emit_tiled_row_program_kernel(&tiled, Emitter::RowChain, facts, None);
     }
     let tiled = build_row_chain_reduce_tiled_program(spec, pre_ops, post_ops, facts)?;
     emit_tiled_row_reduce_program_kernel(&tiled, Emitter::RowChain, facts)

@@ -1182,6 +1182,5 @@ pub(crate) fn lane_layout(
 pub(crate) struct Placement {
     pub smem_bytes: u32,
     pub smem: BTreeMap<BufferId, u32>,
-    pub tmem: BTreeMap<usize, u32>,
     pub issuer: u32,
 }

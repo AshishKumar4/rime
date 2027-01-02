@@ -925,15 +925,17 @@ pub(crate) fn emit_tiled_row_program_kernel(
     prog: &TiledProgram,
     emitter: Emitter,
     facts: NvidiaTargetFacts,
+    packet: Option<u32>,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let active = verify_tiled_row_program(prog, facts)?;
-    emit_verified_row_program_kernel(active.as_ref(), emitter, facts)
+    emit_verified_row_program_kernel(active.as_ref(), emitter, facts, packet)
 }
 
 fn emit_verified_row_program_kernel(
     prog: &TiledProgram,
     emitter: Emitter,
     facts: NvidiaTargetFacts,
+    packet: Option<u32>,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let dec = decode_row_program(prog, facts)?;
     let planned = plan_decoded_row_program(&dec, facts)?;
@@ -942,8 +944,11 @@ fn emit_verified_row_program_kernel(
     let stride = dec.threads;
     let total_rowsums = dec.total_rowsums;
 
-    let price_opts = row_map_price_opts(program, outputs);
-    let (vlen, _) = row_map_vec_width_and_regs(price_opts, stride, facts);
+    // A producer with a priced stream layout already chose a legal
+    // packet. Generic element programs derive theirs from the graph.
+    let vlen = packet.unwrap_or_else(|| {
+        row_map_vec_width_and_regs(row_map_price_opts(program, outputs), stride, facts).0
+    });
     let vec_entries = if vlen > 1 {
         col_vector_entries(program, vlen)
     } else {
@@ -4337,7 +4342,7 @@ pub(super) fn lower_tiled_row_program(
         Some(TileOpAttachment::RowPersistentReduce { .. }) => {
             emit_verified_row_persistent_reduce_kernel(prog, Emitter::RowNormBackward, facts)
         }
-        _ => emit_verified_row_program_kernel(prog, Emitter::RowMap, facts),
+        _ => emit_verified_row_program_kernel(prog, Emitter::RowMap, facts, None),
     }
     .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
     Ok(LoweredSchedule::from_generated(generated, report))

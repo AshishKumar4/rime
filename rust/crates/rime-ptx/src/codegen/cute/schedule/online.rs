@@ -14,7 +14,7 @@ type Bind<'a> = Box<dyn FnOnce(&Pipeline) -> Result<Emission, ScheduleLowerError
 pub(crate) struct Launch<'a> {
     pub params: Vec<PtxParam>,
     pub abi: FormalKernelAbi,
-    pub samples: AuditSamples,
+    pub(in crate::codegen) samples: AuditSamples,
     pub cluster: u32,
     pub uses_pdl: bool,
     pub tmem_columns: u32,

@@ -474,7 +474,7 @@ pub fn emit_row_map_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let tiled = build_row_map_tiled_program(spec, program, outputs, facts)?;
-    emit_tiled_row_program_kernel(&tiled, Emitter::RowMap, facts)
+    emit_tiled_row_program_kernel(&tiled, Emitter::RowMap, facts, None)
 }
 
 #[cfg(test)]

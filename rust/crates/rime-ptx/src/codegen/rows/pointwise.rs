@@ -451,7 +451,7 @@ pub fn emit_swiglu_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let tiled = build_swiglu_tiled_program(spec, facts)?;
-    emit_tiled_row_program_kernel(&tiled, Emitter::Swiglu, facts)
+    emit_tiled_row_program_kernel(&tiled, Emitter::Swiglu, facts, None)
 }
 
 /// Emits fused LoopRes+/mHC collapsed-stream RMSNorm kernel (forward or backward):
@@ -1705,7 +1705,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     if mhc_stream_mix_uses_tiled(spec, opts, facts) {
         let tiled = build_mhc_stream_mix_tiled_program(spec, opts, facts)?;
-        return emit_tiled_row_program_kernel(&tiled, Emitter::MhcStreamMix, facts);
+        return emit_tiled_row_program_kernel(&tiled, Emitter::MhcStreamMix, facts, None);
     }
     let (launch, planned) = plan_mhc_stream_mix_inner(spec, opts, facts)?;
     let plan = launch.plan;
