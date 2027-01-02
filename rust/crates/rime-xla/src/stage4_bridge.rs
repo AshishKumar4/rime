@@ -2592,15 +2592,8 @@ mod tests {
         let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
         let facts = device_facts(TargetSm::Sm103a, 232_448, 148).unwrap();
         let planned = plan_row_kernel(
-            TargetSm::Sm103a,
-            ReductionIoDType::F32,
-            32,
-            1,
-            false,
-            facts,
-            vec![param("p_in"), param("p_scratch"), param("p_out")],
-            abi,
-            rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
+            TargetSm::Sm103a, ReductionIoDType::F32, 1, false, facts,
+            (vec![param("p_in"), param("p_scratch"), param("p_out")], abi), rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
         )
         .expect("plan scratch producer kernel");
         let body = "
@@ -2653,15 +2646,8 @@ mod tests {
         let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
         let facts = device_facts(TargetSm::Sm103a, 232_448, 148).unwrap();
         let planned = plan_row_kernel(
-            TargetSm::Sm103a,
-            ReductionIoDType::F32,
-            32,
-            1,
-            false,
-            facts,
-            vec![param("p_scratch"), param("p_out")],
-            abi,
-            rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
+            TargetSm::Sm103a, ReductionIoDType::F32, 1, false, facts,
+            (vec![param("p_scratch"), param("p_out")], abi), rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
         )
         .expect("plan scratch consumer kernel");
         let body = "

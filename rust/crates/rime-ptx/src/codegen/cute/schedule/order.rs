@@ -1,20 +1,9 @@
 //! Physical CTA order and logical tile ownership. The launch and a
 //! replay gate issue the same projection before touching tile storage.
 use crate::codegen::ir::{PtxRegDecl, PtxType};
-use rime_schedule::tile_graph::{GridAxis, SupportPlane};
+use rime_schedule::tile_graph::GridAxis;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum TileOrder {
-    Banded {
-        peers: u32,
-        copies: u32,
-        reverse: bool,
-        /// Scalar extent parameter, resident rows, copies per head, minimum band.
-        band: Option<(&'static str, u32, u32, u32)>,
-    },
-    Plane(SupportPlane),
-    Linear { axis: GridAxis, peers: u32, copies: u32, reverse: bool },
-}
+pub(crate) use crate::codegen::inst::TileOrder;
 
 impl TileOrder {
     pub(crate) fn emit(self, body: &mut Vec<String>, dst: &str, loaded: Option<&str>) {

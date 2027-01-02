@@ -151,14 +151,7 @@ fn plan_top_k_mask_inner(
         plan.min_cta_per_sm
     };
     let planned = plan_row_kernel(
-        spec.target_sm,
-        spec.io_dtype,
-        threads,
-        min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, spec.io_dtype, min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, planned))
@@ -1619,14 +1612,7 @@ fn plan_chunked_prefix_scan_inner(
         smem_bytes: plan.total_smem_bytes,
     });
     let planned = plan_row_kernel(
-        spec.target_sm,
-        ReductionIoDType::F32,
-        threads,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, ReductionIoDType::F32, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         super::primitives::RowDomain::Rows { operand: extent, axis: if channels_last { rime_schedule::tile_graph::GridAxis::Z } else { rime_schedule::tile_graph::GridAxis::X } },
     )?;
     Ok((plan, planned))

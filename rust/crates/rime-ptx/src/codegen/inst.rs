@@ -2427,6 +2427,21 @@ pub struct PtxBody {
     pub(super) samples: AuditSamples,
 }
 
+/// Logical tile ordering retained in the PTX module, including
+/// standalone audit builds which have no template emitters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TileOrder {
+    Banded {
+        peers: u32,
+        copies: u32,
+        reverse: bool,
+        /// Scalar extent parameter, resident rows, copies per head, minimum band.
+        band: Option<(&'static str, u32, u32, u32)>,
+    },
+    Plane(rime_schedule::tile_graph::SupportPlane),
+    Linear { axis: rime_schedule::tile_graph::GridAxis, peers: u32, copies: u32, reverse: bool },
+}
+
 /// Launch cases supplied by an emitter in addition to the ABI sweeps.
 /// Keep them with the audited body so cached certificates also agree on
 /// which parts of the launch space they exercised.
@@ -2438,7 +2453,7 @@ pub(super) struct AuditSamples {
     /// Position of the scalar logical extent that controls strided
     /// row or token iteration, independent of any storage argument.
     pub extent_operand: Option<(usize, rime_schedule::tile_graph::GridAxis)>,
-    pub tile_order: Option<crate::codegen::cute::schedule::order::TileOrder>,
+    pub tile_order: Option<TileOrder>,
     /// Blocks containing the boundaries of a cooperative fold.
     pub fold_blocks: Vec<u32>,
     /// Distinct roles on the innermost grid axis beyond its first.

@@ -1441,14 +1441,7 @@ fn plan_mhc_stream_mix_inner(
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.branch_dtype]);
     let extent = formal_abi.arg_specs.len() + formal_abi.ret_specs.len();
     let planned = plan_row_kernel(
-        spec.target_sm,
-        legalize_dtype,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, legalize_dtype, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((launch, planned))
@@ -2151,14 +2144,7 @@ fn plan_sinkhorn_inner(
     });
     let extent = formal_abi.arg_specs.len() + formal_abi.ret_specs.len();
     let planned = plan_row_kernel(
-        spec.target_sm,
-        spec.io_dtype,
-        threads,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, spec.io_dtype, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, planned))
@@ -3517,14 +3503,7 @@ fn plan_mixed_sources_inner(
         smem_bytes: plan.total_smem_bytes,
     });
     let planned = plan_row_kernel(
-        spec.target_sm,
-        spec.io_dtype,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, spec.io_dtype, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, layout, planned))

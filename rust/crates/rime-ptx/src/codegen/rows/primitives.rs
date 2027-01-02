@@ -1238,18 +1238,18 @@ pub enum RowDomain {
 /// Builds a [`PlannedRowKernel`] from a validated launch geometry and its lockstep PTX params
 /// and [`FormalKernelAbi`], running ISA legalization against `facts` without generating PTX text
 /// or auditing.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_row_kernel(
     target_sm: TargetSm,
     io_dtype: ReductionIoDType,
-    threads_per_block: u32,
     min_cta_per_sm: u32,
     uses_pdl: bool,
     facts: NvidiaTargetFacts,
-    params: Vec<PtxParam>,
-    formal_abi: FormalKernelAbi,
+    (params, formal_abi): (Vec<PtxParam>, FormalKernelAbi),
     domain: RowDomain,
 ) -> Result<PlannedRowKernel, RowSpecError> {
+    let [threads_per_block, 1, 1] = formal_abi.required_block else {
+        return Err(RowSpecError::InvalidChainConfig);
+    };
     match domain {
         RowDomain::Fixed if formal_abi.grid_rules.iter().any(|dim| !matches!(dim, GridDimRule::Fixed(_))) =>
             return Err(RowSpecError::InvalidChainConfig),
