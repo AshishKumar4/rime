@@ -17533,7 +17533,7 @@ mod tests {
         );
         let measure = |plan, surface| {
             let seconds = attention_plan_seconds_with_surface(&long_req, plan, (1, 1), surface, &sm103).unwrap().unwrap();
-            let key = attention_plan_rank_key_with_grid(&long_req, plan, (1, 1), surface, &sm103).unwrap().unwrap();
+            let (key, _) = attention_plan_rank_pair_with_grid(&long_req, plan, (1, 1), surface, &sm103).unwrap().unwrap();
             assert_eq!(seconds, key);
             let entries = attention_launch_entries_with_grid(&long_req, plan, (1, 1), surface, &sm103)
                 .unwrap().unwrap();
