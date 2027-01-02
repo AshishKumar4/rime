@@ -1695,13 +1695,13 @@ impl Products {
             }
             if !defer_cluster_sync {
                 emit_fence_mbarrier_init_cluster(body);
-                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish cluster barriers");
+                crate::codegen::inst::EmitPtx::emit(body, crate::codegen::inst::PtxStmt::instruction(crate::codegen::inst::PtxInst::ProxyFence { cluster: false }));
                 emit_cluster_barrier(body);
             }
         } else {
             body.push("mov.pred %p_mma, %p_tcwait;".into());
             emit_mbar_init(body, "%r_tcbar", "1", Some("%p_r0"));
-            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish completion barrier");
+            crate::codegen::inst::EmitPtx::emit(body, crate::codegen::inst::PtxStmt::instruction(crate::codegen::inst::PtxInst::ProxyFence { cluster: false }));
         }
     }
 }
@@ -1827,7 +1827,6 @@ pub(super) fn emit_tmem_drain_vec(
     store_quad: Option<StoreQuadFn<'_>>,
     store_oct: Option<StoreOctFn<'_>>,
 ) -> Result<Option<usize>, ScheduleLowerError> {
-    let is_fragmented = slice.is_some_and(|s| !s.gaps.is_empty());
     emit_role_local_tid(body, ctx.span, "%r_i");
 
     if release_before_store && n_cols > 128 {
@@ -1997,8 +1996,7 @@ pub(super) fn emit_tmem_drain_vec(
         Ok(())
     };
 
-    if is_fragmented {
-        let s = slice.expect("fragmented slice");
+    if let Some(s) = slice.filter(|s| !s.gaps.is_empty()) {
         s.emit_base(body, ctx.span);
         if release_before_store {
             // Load ALL fragmented columns into registers FIRST, release TMEM, THEN store.
@@ -2562,13 +2560,17 @@ impl Product {
         }
     }
 
+    fn shared_left(&self) -> Result<Matrix, ScheduleLowerError> {
+        self.a_smem.ok_or_else(|| ScheduleLowerError::Emit("missing shared left operand".into()))
+    }
+
     fn emit_mma_sync_drain(
         &self,
         body: &mut Vec<String>,
         ctx: RoleCtx,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
     ) -> Result<(), ScheduleLowerError> {
-        let (wm, wn) = self.ms_grid.expect("MmaSync requires warp grid");
+        let (wm, wn) = self.ms_grid.ok_or_else(|| ScheduleLowerError::Emit("missing warp grid".into()))?;
         let m_atoms = self.m / (wm * 16);
         let n_atoms = self.n / (wn * 8);
         let warp_m = m_atoms * 16;
@@ -2704,8 +2706,8 @@ impl Product {
         let b_col_div = u32::from(self.cta_group);
 
         if matches!(self.atom.kind, MmaAtomKind::MmaSync) {
-            let (wm, wn) = self.ms_grid.expect("MmaSync requires warp grid");
-            let a_mat = self.a_smem.expect("MmaSync requires SMEM A");
+            let (wm, wn) = self.ms_grid.ok_or_else(|| ScheduleLowerError::Emit("missing warp grid".into()))?;
+            let a_mat = self.shared_left()?;
             let b_mat = self.b;
             let m_atoms = self.m / (wm * 16);
             let n_atoms = self.n / (wn * 8);
@@ -2809,9 +2811,10 @@ impl Product {
             };
 
             let tile = TiledMma::new(self.atom, [wm, wn, 1], [m_atoms, n_atoms, k_subtiles])
-                .expect("validated warp grid");
+                .ok_or_else(|| ScheduleLowerError::Emit("empty warp product".into()))?;
             crate::codegen::cute::mma::emit_fragment_pipeline(
-                body, tile, std::num::NonZeroU32::new(n_atoms).expect("nonempty matrix tile"),
+                body, [n_atoms, k_subtiles], std::num::NonZeroU32::new(n_atoms)
+                    .ok_or_else(|| ScheduleLowerError::Emit("empty matrix panel".into()))?,
                 |body, step| emit_load_ks(body, step.k, step.a_bank as u32),
                 |body, step| {
                     let a: Vec<String> = (0..m_atoms * 4).map(|i| format!("%r_msa{}_{i}", step.a_bank)).collect();
@@ -2846,7 +2849,7 @@ impl Product {
             let n_atoms: Vec<_> = tcgen_n_atoms(self.n).collect();
             let defer_here = self.defer_wait && (self.tmem_dst.is_some() || in_fused_loop);
             let mcast = (self.cta_group == 2).then_some("%rh_mcast");
-            let tcgen_sub_spec = |column: u32, atom_n: u32| -> (TiledMma, u32, u32) {
+            let tcgen_sub_spec = |column: u32, atom_n: u32| -> Result<_, ScheduleLowerError> {
                 let sub_atom = MmaAtom::tcgen05(
                     mma_operand_type(self.dtype),
                     self.cta_group,
@@ -2856,9 +2859,9 @@ impl Product {
                     false,
                 );
                 let tiled = TiledMma::new(sub_atom, [1; 3], [1, 1, self.k / self.atom.k])
-                    .expect("whole K atoms");
+                    .ok_or_else(|| ScheduleLowerError::Emit("empty tensor memory product".into()))?;
                 let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
-                (tiled, idesc, self.tmem_dst.map_or(0, |start| start + column))
+                Ok((tiled, idesc, self.tmem_dst.map_or(0, |start| start + column)))
             };
             let emit_tcgen_tcd = |body: &mut Vec<String>, base_col: u32| {
                 if let Some(depth) = self.dyn_tmem_turn_depth {
@@ -2894,8 +2897,8 @@ impl Product {
                     },
                 );
             };
-            let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32, atom_n: u32| {
-                let (tiled, idesc, base_col) = tcgen_sub_spec(column, atom_n);
+            let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32, atom_n: u32| -> Result<(), ScheduleLowerError> {
+                let (tiled, idesc, base_col) = tcgen_sub_spec(column, atom_n)?;
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                 let b_col = column / b_col_div;
                 emit_tcgen_tcd(body, base_col);
@@ -2934,7 +2937,7 @@ impl Product {
                         );
                     });
                 } else {
-                    let a_mat = self.a_smem.expect("SS tcgen05 requires SMEM A");
+                    let a_mat = self.shared_left()?;
                     let offs: Vec<(u32, u32)> = (0..self.k)
                         .step_by(self.atom.k as usize)
                         .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
@@ -2964,7 +2967,7 @@ impl Product {
                             "setp.ne.u32 %p_kdone, %r_k, 0;".into(),
                             format!("@%p_kdone bra {loop_label};"),
                         ]);
-                        return;
+                        return Ok(());
                     }
                     emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
@@ -2973,6 +2976,7 @@ impl Product {
                         emit_tcgen_ss_mma(body, tiled, a, b);
                     });
                 }
+                Ok(())
             };
 
             if defer_here {
@@ -3004,7 +3008,7 @@ impl Product {
                     // Interleave K-subtiles outside N-atoms so Blackwell's A-collector buffer
                     // (`AFill -> AUse* -> ALastUse`) reuses each SMEM K-subtile of A across all
                     // N-atoms, halving A SMEM read bandwidth on wide-N `256×384` and `256×512`.
-                    let a_mat = self.a_smem.expect("SS tcgen05 requires SMEM A");
+                    let a_mat = self.shared_left()?;
                     let n_cnt = n_atoms.len();
                     let k_steps: Vec<u32> = (0..self.k).step_by(self.atom.k as usize).collect();
                     let mut offs = Vec::with_capacity(k_steps.len() * n_cnt);
@@ -3018,7 +3022,7 @@ impl Product {
                     let atom_specs: Vec<(TiledMma, u32, u32)> = n_atoms
                         .iter()
                         .map(|&(column, atom_n)| tcgen_sub_spec(column, atom_n))
-                        .collect();
+                        .collect::<Result<_, _>>()?;
                     let mut last_idesc: Option<u32> = None;
                     if let Some(depth) = self.native_accum_depth {
                         body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
@@ -3048,7 +3052,7 @@ impl Product {
                     );
                 } else {
                     for &(column, atom_n) in &n_atoms {
-                        emit_tcgen_col_issue(body, column, atom_n);
+                        emit_tcgen_col_issue(body, column, atom_n)?;
                     }
                 }
                 body.push(format!("{issue_done_lbl}:"));
@@ -3069,7 +3073,7 @@ impl Product {
                     }
                     let issue_done_lbl = format!("L_MMA_ISSUE_DONE_{tag}");
                     body.push(format!("@!%p_mma bra {issue_done_lbl};"));
-                    emit_tcgen_col_issue(body, column, atom_n);
+                    emit_tcgen_col_issue(body, column, atom_n)?;
                     emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                     body.push(format!("{issue_done_lbl}:"));
                     emit_tcgen_wait_flush(body, self.cta_group, ctx, &tag, false)?;
@@ -3142,7 +3146,7 @@ impl Product {
                                 b_col: u32,
                                 bank: &str,
                                 acc_off: u32,
-                                a_ex: Option<&str>| {
+                                a_ex: Option<&str>| -> Result<(), ScheduleLowerError> {
             emit_wgmma_fence(body);
             if let Some(ref a_reg_bank) = self.a_reg_bank {
                 let b_offs: Vec<(u32, u32)> = (0..self.k)
@@ -3169,7 +3173,7 @@ impl Product {
                     );
                 });
             } else {
-                let a_mat = self.a_smem.expect("WGMMA requires SMEM A");
+                let a_mat = self.shared_left()?;
                 let offs: Vec<(u32, u32)> = (0..self.k)
                     .step_by(self.atom.k as usize)
                     .map(|k| (a_base + a_mat.offset(am, row, k), b_base + self.b.offset(bm, b_col, k)))
@@ -3191,6 +3195,7 @@ impl Product {
                 });
             }
             emit_wgmma_commit(body);
+            Ok(())
         };
 
         let bank = self
@@ -3206,7 +3211,7 @@ impl Product {
         {
             let width = if split_b.is_some() { self.n / groups } else { self.n };
             for column in (0..width).step_by(self.atom.n as usize) {
-                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, column / 2, a_extra_reg);
+                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, column / 2, a_extra_reg)?;
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
@@ -3242,7 +3247,7 @@ impl Product {
             }
             for column in (0..self.n).step_by(self.atom.n as usize) {
                 let acc_off = if keep_in_rv_bank { column / 2 } else { 0 };
-                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, acc_off, Some("%r_row"));
+                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, acc_off, Some("%r_row"))?;
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
@@ -3260,7 +3265,7 @@ impl Product {
         }
         emit_wgmma_wg_groups(body, &slices, &format!("L_WG_DONE_{op_idx}"), |body, si, grp| {
             for (k_i, s) in grp.iter().enumerate() {
-                emit_wgmma_kloop(body, s.row, s.col / b_col_div, &bank, s.acc_off, a_extra_reg);
+                emit_wgmma_kloop(body, s.row, s.col / b_col_div, &bank, s.acc_off, a_extra_reg)?;
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)

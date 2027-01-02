@@ -3043,7 +3043,7 @@ fn build_stage4_mma_sync(
         if idx < cp_n_vecs_a {
             let v = idx;
             let off = v * cp_vec_stride;
-            let dst = if off == 0 { da_reg.to_string() } else { format!("{da_reg} + {off}") };
+            let dst = (da_reg, off);
             let partial = a_cp_rem > 0 && v + 1 == cp_n_vecs_a;
             if partial {
                 body.push(format!("@!%p_a_last bra L_CPA_SK_{tag}_{v};"));
@@ -3065,7 +3065,7 @@ fn build_stage4_mma_sync(
             }
             cute::emit_cp_async(
                 body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                &dst, &src, Some("%r_tmp"),
+                dst, &src, Some("%r_tmp"),
             );
             if q + 1 == a_fold {
                 body.push(format!("add.u64 %rd_acp{base}, %rd_acp{base}, {row_bytes};"));
@@ -3076,7 +3076,7 @@ fn build_stage4_mma_sync(
         } else {
             let v = idx - cp_n_vecs_a;
             let off = v * cp_vec_stride;
-            let dst = if off == 0 { db_reg.to_string() } else { format!("{db_reg} + {off}") };
+            let dst = (db_reg, off);
             let partial = b_cp_rem > 0 && v + 1 == cp_n_vecs_b;
             if partial {
                 body.push(format!("@!%p_b_last bra L_CPB_SK_{tag}_{v};"));
@@ -3113,7 +3113,7 @@ fn build_stage4_mma_sync(
                 body.push("selp.u32 %r_tmp, 16, 0, %p_k_in;".into());
                 cute::emit_cp_async(
                     body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                    &dst, &src, Some("%r_tmp"),
+                    dst, &src, Some("%r_tmp"),
                 );
                 if q + 1 == b_fold {
                     body.push(format!("add.u64 %rd_bcp{base}, %rd_bcp{base}, %rd_b_kstep;"));
@@ -3128,7 +3128,7 @@ fn build_stage4_mma_sync(
                 }
                 cute::emit_cp_async(
                     body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                    &dst, &src, Some("%r_tmp"),
+                    dst, &src, Some("%r_tmp"),
                 );
                 if q + 1 == b_fold {
                     body.push(format!("add.u64 %rd_bcp{base}, %rd_bcp{base}, {row_bytes};"));

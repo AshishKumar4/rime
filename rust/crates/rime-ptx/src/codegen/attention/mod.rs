@@ -11208,8 +11208,7 @@ fn emit_dense_cp_async_waves(
         let cp_atom = crate::codegen::cute::CopyAtom::CpAsync { bytes: 16, cache_global: true };
         if rows_per_wave.is_multiple_of(8) {
             let imm = w * wave_s_bytes;
-            let addr = if imm == 0 { dst.to_string() } else { format!("{dst} + {imm}") };
-            crate::codegen::cute::emit_cp_async(body, cp_atom, &addr, "%rd_use", Some(src_size));
+            crate::codegen::cute::emit_cp_async(body, cp_atom, (dst, imm), "%rd_use", Some(src_size));
         } else {
             let imm = w * wave_s_bytes;
             if imm == 0 {

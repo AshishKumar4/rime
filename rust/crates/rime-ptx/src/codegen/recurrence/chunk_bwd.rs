@@ -9,7 +9,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::cute::{
-    CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TiledMma, TmaCopy, WgmmaA,
+    CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TmaCopy, WgmmaA,
     emit_composed_addr, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
     emit_elected_tma_issue, emit_ldmatrix, emit_mma_sync_coords,
     emit_row_swizzle, emit_smem_desc_monotonic_step, emit_wgmma_atom,
@@ -742,33 +742,29 @@ pub(super) fn push_head_tma(
 
 /// Initializes `count` single-arrival CTA `mbarrier`s starting at `bars_reg` (8 bytes each).
 pub(super) fn emit_mbar_init(body: &mut Vec<String>, bars_reg: &str, count: u32) {
-    body.push("@!%p_t0 bra L_MBAR_INIT_DONE;".into());
-    for i in 0..count {
-        let off = i * 8;
-        let dst = if off == 0 { format!("[{bars_reg}]") } else { format!("[{bars_reg} + {off}]") };
-        body.push(format!("mbarrier.init.shared::cta.b64 {dst}, 1;"));
+    use crate::codegen::inst::{EmitPtx, PtxInst, PtxStmt, immediate};
+    body.emit(PtxStmt::guarded("%p_t0", true, PtxInst::Bra { target: "L_MBAR_INIT_DONE".into() }));
+    for index in 0..count {
+        body.emit(PtxStmt::instruction(PtxInst::MbarInit {
+            addr: (bars_reg, index * 8).into(), arrivals: immediate(1),
+        }));
     }
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("L_MBAR_INIT_DONE:".into());
-    body.push("bar.sync 0;".into());
+    body.emit_all([
+        PtxStmt::instruction(PtxInst::ProxyFence { cluster: false }),
+        PtxStmt::Label("L_MBAR_INIT_DONE".into()),
+        PtxStmt::instruction(PtxInst::BarSync { id: 0, threads: None, aligned: true }),
+    ]);
 }
 
-/// Credits `tx_bytes` expected TMA transaction bytes on CTA `mbarrier` at `bar_reg`.
 pub(super) fn emit_mbar_expect_tx(body: &mut Vec<String>, bar_reg: &str, tx_bytes: u32) {
-    body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_bytes};"));
+    use crate::codegen::inst::{EmitPtx, PtxInst, PtxStmt, Scope, immediate};
+    body.emit(PtxStmt::instruction(PtxInst::MbarArrive {
+        scope: Scope::Cta, relaxed: false, addr: bar_reg.into(), expect_tx: Some(immediate(tx_bytes.into())),
+    }));
 }
 
-/// Spins on CTA `mbarrier` at `bar_reg` for `parity` (`"0"` or a register like `"%r_dpar"`).
-pub(super) fn emit_mbar_wait(body: &mut Vec<String>, bar_reg: &str, parity: &str, label: &str) {
-    crate::codegen::cute::emit_mbar_try_wait_spin(
-        body,
-        label,
-        "%p_wait",
-        bar_reg,
-        parity,
-        rime_schedule::ir::Scope::Cta,
-    )
-    .expect("CTA mbarrier wait");
+pub(super) fn emit_mbar_wait(body: &mut Vec<String>, bar: &str, parity: crate::codegen::inst::Operand, label: &str) {
+    crate::codegen::cute::schedule::builder::emit_mbar_wait(body, label, "%p_wait", bar, parity, false);
 }
 
 /// Emits the shared chunk-kernel thread/grid/batch/chunk prologue (`griddepcontrol.wait`,
@@ -1762,11 +1758,10 @@ pub(super) fn emit_copy_rows(
         body.push(format!("cvt.u64.u32 %rd_off, {source};"));
         body.push(format!("mul.lo.u64 %rd_off, %rd_off, {stride_bytes};"));
         body.push("add.u64 %rd_off, %rd_ptr, %rd_off;".into());
-        let dst_expr = format!("%r_saddr + {}", pass * step_bytes);
         emit_cp_async(
             body,
             CopyAtom::CpAsync { bytes: 16, cache_global: true },
-            &dst_expr,
+            ("%r_saddr", pass * step_bytes),
             "%rd_off",
             src_size,
         );
@@ -1967,12 +1962,10 @@ pub(super) fn emit_chunk_product(
     match (family, dtype) {
         (ProductPath::Wgmma, MmaDType::Bf16 | MmaDType::F16) => {
             let atom = MmaAtom::wgmma(mma_operand_type(dtype), n, 16);
-            let tiled = TiledMma::new(atom, [1, 1, 1], [1, 1, k_steps])
-                .expect("valid Hopper recurrence TiledMma");
             if !follows {
                 emit_wgmma_fence(body);
             }
-            for ks in 0..tiled.val_reps[2] {
+            for ks in 0..k_steps {
                 descriptors(body, ks);
                 emit_wgmma_atom(
                     body,
@@ -2128,12 +2121,6 @@ pub(super) fn emit_chunk_product(
             } else {
                 1
             };
-            let tiled = TiledMma::new(
-                MmaAtom::mma_sync(mma_operand_type(dtype)),
-                [4, 1, 1],
-                [1, n_groups, k_steps / rolls],
-            )
-            .expect("valid warp mma.sync recurrence TiledMma");
             if !accumulate {
                 for i in 0..(n_groups * 4) {
                     body.push(format!("mov.f32 {}, 0f00000000;", register(i)));
@@ -2230,7 +2217,7 @@ pub(super) fn emit_chunk_product(
                 body.push(".pragma \"nounroll\";".into());
             }
             crate::codegen::cute::mma::emit_fragment_pipeline(
-                body, tiled, const { std::num::NonZeroU32::new(2).unwrap() },
+                body, [n_groups, k_steps / rolls], const { std::num::NonZeroU32::new(2).unwrap() },
                 |body, step| {
                     let (ks, g) = (step.k, step.first_n);
                     if g == 0 {
@@ -3750,7 +3737,7 @@ pub fn emit_scaled_query_adjoint(
                     };
                     emit_tma_4d_load(body, req.dtype, smem_cols, dest, tmap, col_base, "%r_h", "%r_tma_row0", "%r_b", "%r_dbar");
                 });
-                emit_mbar_wait(body, "%r_dbar", "%r_dpar", &format!("L_DW_{tag}"));
+                emit_mbar_wait(body, "%r_dbar", crate::codegen::inst::register("%r_dpar"), &format!("L_DW_{tag}"));
                 body.push("xor.b32 %r_dpar, %r_dpar, 1;".into());
                 return;
             }

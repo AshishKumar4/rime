@@ -22,8 +22,8 @@ transport used to deliver their operands. -/
 @[cases_eliminator]
 def productCases {motive : codegen.legalize.ProductPath → Sort u}
     (path : codegen.legalize.ProductPath)
-    (warp : motive ((.MmaSync false))) (group : motive .Wgmma)
-    (tensor : motive .Tcgen05) (bulk : motive ((.MmaSync true))) : motive path :=
+    (warp : motive (.MmaSync false)) (group : motive .Wgmma)
+    (tensor : motive .Tcgen05) (bulk : motive (.MmaSync true)) : motive path :=
   match path with
   | (.MmaSync false) => warp
   | .Wgmma => group
@@ -36,10 +36,10 @@ The accelerated paths require their own explicit code targets. -/
 theorem isa_family_for_spec (sm : rime_ptx.rime_facts.TargetSm) :
     codegen.legalize.isa_family_for sm ⦃ r =>
       match sm with
-      | .Sm80 | .Sm86 | .Sm87 | .Sm89 => r = .Ok ((.MmaSync false))
+      | .Sm80 | .Sm86 | .Sm87 | .Sm89 => r = .Ok (.MmaSync false)
       | .Sm90a => r = .Ok .Wgmma
       | .Sm100a | .Sm103a | .Sm110a => r = .Ok .Tcgen05
-      | .Sm90 | .Sm100 | .Sm103 | .Sm110 | .Sm120 | .Sm121 | .Sm120a | .Sm121a => r = .Ok ((.MmaSync true))
+      | .Sm90 | .Sm100 | .Sm103 | .Sm110 | .Sm120 | .Sm121 | .Sm120a | .Sm121a => r = .Ok (.MmaSync true)
       | .Sm75 | .TpuV2 | .TpuV3 | .TpuV4 | .TpuV5e | .TpuV5p | .TpuV6e | .Tpu7x =>
         r = .Err .NotCudaTarget ⦄ := by
   cases sm <;> simp [codegen.legalize.isa_family_for, rime_facts.TargetSm.supports_mma_sync,

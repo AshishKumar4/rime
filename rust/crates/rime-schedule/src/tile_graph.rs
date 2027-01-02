@@ -139,8 +139,12 @@ pub struct FragmentStep {
 }
 
 pub fn product_fragments(tile: rime_cute::TiledMma, panel: std::num::NonZeroU32) -> impl Iterator<Item = FragmentStep> {
-    let panel = panel.get();
     let [_, n, k] = tile.val_reps;
+    fragment_walk([n, k], panel)
+}
+
+pub fn fragment_walk([n, k]: [u32; 2], panel: std::num::NonZeroU32) -> impl Iterator<Item = FragmentStep> {
+    let panel = panel.get();
     (0..k).flat_map(move |step| {
         (0..n).step_by(panel as usize).map(move |first_n| (step, first_n))
     }).enumerate().map(move |(i, (step, first_n))| FragmentStep {

@@ -462,7 +462,9 @@ impl DeviceTarget<TargetSm> {
         spec: TargetSpec, mut architecture: Architecture, driver_isa: (u32, u32),
     ) -> Result<Self, FactsError> {
         if spec.shared_limit.is_none_or(|bytes| bytes <= 0)
-            || spec.multiprocessors.is_none() || architecture.multiprocessor.is_none()
+            || spec.multiprocessors.is_none() || architecture.multiprocessor.is_none_or(|mp|
+                mp.warp_threads != 32 || mp.thread_registers <= 0 || mp.block_registers <= 0
+                || mp.block_threads <= 0 || mp.resident_threads <= 0 || mp.resident_blocks <= 0)
         {
             return Err(FactsError::InvalidRate { rate: "device resources" });
         }
@@ -474,8 +476,9 @@ impl DeviceTarget<TargetSm> {
         isa.dependent_launch &= code.supports_tma();
         isa.block_scales &= code.supports_block_scale();
         if !code.supports_tcgen05() { isa.tmem_columns = None; }
+        let has_tensor_memory = isa.tmem_columns.is_some();
         isa.issuers.retain(|issuer| match issuer.as_str() {
-            "tcgen05" => code.supports_tcgen05() && isa.tmem_columns.is_some(),
+            "tcgen05" => code.supports_tcgen05() && has_tensor_memory,
             "wgmma" => code.supports_wgmma(),
             "mma.sync" => code.supports_mma_sync(),
             _ => false,
@@ -2511,7 +2514,16 @@ mod tests {
             assert!(spec.architecture().rates.tensor_rates.is_empty());
             spec.multiprocessors = NonZeroU32::new(79);
             spec.shared_limit = Some(65_536);
-            let device = DeviceTarget::from_driver(spec, arch_hopper(), (9, 0)).unwrap();
+            let probe = crate::online_cal::SiliconProbeReading {
+                sku: generation.into(), sm_clock_mhz: 1700.0,
+                dram_bytes_per_s: Some(1.25e12), l2_bytes_per_s: Some(4.6e12),
+                tensor16_flops_per_s: Some(3.5e14), launch_gap_seconds: Some(2.2e-6),
+            };
+            let device = DeviceTarget::from_driver(spec, arch_hopper(), (9, 0)).unwrap()
+                .calibrated(&probe).unwrap();
+            assert_eq!(device.spec.bf16_peak(), probe.tensor16_flops_per_s);
+            assert_eq!(device.spec.memory_rate(), probe.dram_bytes_per_s);
+            assert_eq!(device.spec.launch_seconds(), probe.launch_gap_seconds);
             assert_eq!(device.code.compute_capability(), Some(floor));
             assert!(!device.code.is_arch_accelerated());
             assert_eq!(device.spec.shared_limit, Some(65_536));

@@ -1179,7 +1179,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     }
     body.push("L_GB_DONE:".into());
     if uses_tma {
-        emit_mbar_wait(&mut body, "%r_bars", "0", "L_WU_TMAW");
+        emit_mbar_wait(&mut body, "%r_bars", crate::codegen::inst::immediate(0), "L_WU_TMAW");
         body.push("bar.sync 0;".into());
         if by_key {
             emit_g_tma_tail_fixup(&mut body, dk, THREADS, async_mma, "CFW");
@@ -1470,7 +1470,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         emit_scale_tile(&mut body, rows_addr, dk, dk_pad * 2, req.decay, documents_within(spec), "KS");
         publish_tiles(&mut body, async_mma);
         emit_wy_product(&mut body, ("%rd_w", "%rd_wc", "%r_k_addr", "W"), (dk, dk_pad), Some(true));
-        emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WU_TMAW_V");
+        emit_mbar_wait(&mut body, "%r_fbar", crate::codegen::inst::immediate(0), "L_WU_TMAW_V");
         emit_scale_tile(&mut body, "%r_v_addr", dv, dv * 2, DecayKind::None, false, "VS");
         publish_tiles(&mut body, async_mma);
         emit_wy_product(&mut body, ("%rd_u", "%rd_uc", "%r_v_addr", "U"), (dv, dv), Some(false));
@@ -3029,7 +3029,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         body.push("add.u64 %rd_out_v, %rd_out, %rd_tmp;".into());
     }
     if uses_tma {
-        emit_mbar_wait(&mut body, "%r_bars", "0", "L_O_TMA0W");
+        emit_mbar_wait(&mut body, "%r_bars", crate::codegen::inst::immediate(0), "L_O_TMA0W");
         if matches!(req.decay, DecayKind::PerHead) || spec.gated {
             body.push("bar.sync 0;".into());
         }
@@ -3325,7 +3325,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 );
             }
             if uses_tma {
-                emit_mbar_wait(&mut body, "%r_fbar", "0", "L_O_TMA1W");
+                emit_mbar_wait(&mut body, "%r_fbar", crate::codegen::inst::immediate(0), "L_O_TMA1W");
             }
             publish_tiles(&mut body, async_mma);
 
@@ -3810,7 +3810,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push(format!("add.u32 %r_g_addr, %r_vec_addr, {db_vec};"));
     }
     if uses_tma {
-        emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_INIT");
+        emit_mbar_wait(&mut body, "%r_fbar", crate::codegen::inst::immediate(0), "L_WUB_TMAW_INIT");
         body.push("bar.sync 0;".into());
     } else {
         publish_copies(&mut body, false);
@@ -3990,7 +3990,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("fence.proxy.async.shared::cta;".into());
             body.push("bar.sync 0;".into());
             tma_phase(body, 2, &[("p_a", "%r_t_addr", dtype, c, "%r_h")], "T");
-            emit_mbar_wait(body, "%r_fbar", "0", "L_WUB_TMAW_T");
+            emit_mbar_wait(body, "%r_fbar", crate::codegen::inst::immediate(0), "L_WUB_TMAW_T");
         } else {
             body.push("bar.sync 0;".into());
             replace_tokens(body, core_matrix, spec, ("%rd_a", "%r_t_addr"), c, token_stride(hv, c), "T");
@@ -4007,7 +4007,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // 3. F1 = dW (K 2^g)^T + dU V^T. Fold T .* F1 into the write
     // gates' gradient and leave dT in the next product's input layout.
     if overlap_vdu {
-        emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_VDU");
+        emit_mbar_wait(&mut body, "%r_fbar", crate::codegen::inst::immediate(0), "L_WUB_TMAW_VDU");
     }
     emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dv, "%r_du_addr", 0, c, dv * 2, false, "%r_v_addr", 0, c, dv * 2, RightOperand::KMajor, !by_head, false);
     emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), false);
@@ -4110,7 +4110,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("fence.proxy.async.shared::cta;".into());
             body.push("bar.sync 0;".into());
             tma_phase(&mut body, 3, &[("p_k", "%r_k_addr", dtype, dk_pad, "%r_hk")], "K");
-            emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_K");
+            emit_mbar_wait(&mut body, "%r_fbar", crate::codegen::inst::immediate(0), "L_WUB_TMAW_K");
         } else {
             keys(&mut body);
             publish_copies(&mut body, async_mma);

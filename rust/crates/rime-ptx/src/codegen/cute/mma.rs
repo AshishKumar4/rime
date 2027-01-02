@@ -291,12 +291,12 @@ pub fn emit_mma_sync_warp_tile<'a>(
 /// overwriting a live A bank at an N-panel boundary.
 pub(crate) fn emit_fragment_pipeline(
     body: &mut Vec<String>,
-    tile: TiledMma,
+    repetitions: [u32; 2],
     panel: std::num::NonZeroU32,
     load: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
     issue: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
 ) {
-    let mut steps = rime_schedule::tile_graph::product_fragments(tile, panel).peekable();
+    let mut steps = rime_schedule::tile_graph::fragment_walk(repetitions, panel).peekable();
     if let Some(&first) = steps.peek() {
         load(body, first);
     }

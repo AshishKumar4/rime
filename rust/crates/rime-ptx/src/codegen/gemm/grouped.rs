@@ -4305,7 +4305,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                         body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
                         body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
                         body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
-                        cute::emit_cp_async(body, atom_op, &dst_reg, "%rd_mc_off", Some("%r_mc_n"));
+                        cute::emit_cp_async(body, atom_op, dst_reg.as_str(), "%rd_mc_off", Some("%r_mc_n"));
                         if tile_k > step_rows || u + 1 < unroll {
                             body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
                             body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());

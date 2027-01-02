@@ -101,7 +101,7 @@ pub fn emit_stmatrix(body: &mut Vec<String>, atom: CopyAtom, smem_addr: &str, sr
 pub fn emit_cp_async(
     body: &mut Vec<String>,
     atom: CopyAtom,
-    smem_addr: &str,
+    smem_addr: impl Into<Addr>,
     gmem_addr: &str,
     src_size: Option<&str>,
 ) {
@@ -109,15 +109,10 @@ pub fn emit_cp_async(
         panic!("emit_cp_async requires CopyAtom::CpAsync, got {atom:?}");
     };
     debug_assert!(matches!(bytes, 4 | 8 | 16) && (!cache_global || bytes == 16));
-    let cache = if cache_global { "cg" } else { "ca" };
-    match src_size {
-        Some(sz) => body.push(format!(
-            "cp.async.{cache}.shared.global [{smem_addr}], [{gmem_addr}], {bytes}, {sz};"
-        )),
-        None => body.push(format!(
-            "cp.async.{cache}.shared.global [{smem_addr}], [{gmem_addr}], {bytes};"
-        )),
-    }
+    body.emit(Stmt::instruction(Inst::CpAsync {
+        dst: smem_addr.into(), src: gmem_addr.into(),
+        bytes: bytes.into(), cache_global, src_bytes: src_size.map(register),
+    }));
 }
 
 /// Emits `cp.async.commit_group;`.
@@ -191,13 +186,17 @@ pub fn emit_swizzled_smem_v4(
     pred: Option<&str>,
 ) {
     emit_composed_addr(body, composed, (dst_addr, base), (row, col_bytes, tmp_a, tmp_b));
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    let reg_list = regs.join(", ");
-    if load {
-        body.push(format!("{prefix}ld.shared.v4.b32 {{{reg_list}}}, [{dst_addr}];"));
+    let addr = dst_addr.into();
+    let ty = crate::codegen::ir::PtxType::B32;
+    let space = crate::codegen::inst::Space::Shared;
+    let inst = if load {
+        Inst::Load { space, ty, addr, dst: regs.map(Into::into).to_vec() }
     } else {
-        body.push(format!("{prefix}st.shared.v4.b32 [{dst_addr}], {{{reg_list}}};"));
-    }
+        Inst::Store { space, ty, addr, src: regs.map(register).to_vec() }
+    };
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }), inst,
+    });
 }
 
 /// Emits one Blackwell `tcgen05.ld.sync.aligned.{32x32b,16x256b}.x{rep}.b32` WITHOUT waiting so
@@ -290,13 +289,14 @@ pub fn emit_warp_transpose_f32_smem_off(
     (tmp_a, tmp_b): (&str, &str),
 ) {
     debug_assert!(row_bytes >= 128 && row_bytes.is_multiple_of(128));
-    body.extend([
-        format!("and.b32 {tmp_a}, {row}, 7;"),
-        format!("shr.u32 {tmp_b}, {col_bytes}, 7;"),
-        format!("and.b32 {tmp_b}, {tmp_b}, 1;"),
-        format!("xor.b32 {tmp_a}, {tmp_a}, {tmp_b};"),
-        format!("shl.b32 {tmp_a}, {tmp_a}, 4;"),
-        format!("xor.b32 {tmp_a}, {col_bytes}, {tmp_a};"),
-        format!("mad.lo.u32 {dst}, {row}, {row_bytes}, {tmp_a};"),
+    use crate::codegen::inst::{ScalarOp as S, immediate as n, register as r};
+    body.emit_all([
+        Stmt::scalar(S::AndB32, tmp_a, [r(row), n(7)]),
+        Stmt::scalar(S::ShrU32, tmp_b, [r(col_bytes), n(7)]),
+        Stmt::scalar(S::AndB32, tmp_b, [r(tmp_b), n(1)]),
+        Stmt::scalar(S::XorB32, tmp_a, [r(tmp_a), r(tmp_b)]),
+        Stmt::scalar(S::ShlB32, tmp_a, [r(tmp_a), n(4)]),
+        Stmt::scalar(S::XorB32, tmp_a, [r(col_bytes), r(tmp_a)]),
+        Stmt::scalar(S::MadLoU32, dst, [r(row), n(row_bytes.into()), r(tmp_a)]),
     ]);
 }
