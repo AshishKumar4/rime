@@ -27,7 +27,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::emit::{
-    ColumnSlots, ColumnWindow, Run, Site, col_vector_entries, defect, emit_side_addr,
+    ColumnSlots, ColumnWindow, Run, Site, col_vector_entries, emit_side_addr,
     emit_where_preloaded, held_over_with_invariant_lanes,
 };
 use crate::codegen::hooks::{
@@ -565,7 +565,7 @@ pub(crate) fn plan_tiled_row_program(
 }
 
 fn emit_program_preloaded_entries_row(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     program: &Program,
     site: RowHookSite<'_>,
     wanted: impl Fn(usize) -> bool,
@@ -586,11 +586,24 @@ fn emit_program_preloaded_entries_row(
         sides: &side_refs,
         accurate: site.accurate,
     };
-    match emit_where_preloaded(body, program, &hook_site, wanted, preloaded, elem_idx) {
+    emit_row_hook(body, program, &hook_site, wanted, preloaded, elem_idx)
+}
+
+fn emit_row_hook(
+    body: &mut ins::PtxBody,
+    program: &Program,
+    site: &Site<'_>,
+    wanted: impl Fn(usize) -> bool,
+    preloaded: &[ColumnWindow],
+    elem_idx: u32,
+) -> Vec<String> {
+    match emit_where_preloaded(body, program, site, wanted, preloaded, elem_idx) {
         Ok(outputs) => outputs,
-        Err(err) => {
-            defect(body, &err.to_string());
-            Vec::new()
+        Err(error) => {
+            // Preserve the first site error for certification. Output references
+            // are determined by the program independently of materialization.
+            body.record_defect(error.to_string());
+            program.outputs().iter().map(|out| crate::codegen::hooks::emit::register(program, out.value)).collect()
         }
     }
 }
@@ -645,7 +658,7 @@ fn push_pack_out_reg_decls_indexed(
     }
 }
 
-fn emit_col_elem_idx(body: &mut Vec<String>, e: u32) {
+fn emit_col_elem_idx(body: &mut ins::PtxBody, e: u32) {
     if e == 0 {
         body.emit(Line::scalar(Alu::MovU32, "%r_ce", [vreg_op("%r_col")]));
     } else {
@@ -655,7 +668,7 @@ fn emit_col_elem_idx(body: &mut Vec<String>, e: u32) {
 
 fn finish_row(
     emitter: Emitter, facts: NvidiaTargetFacts, planned: PlannedRowKernel, prog: &TiledProgram,
-    regs: Vec<PtxRegDecl>, body: Vec<String>,
+    regs: Vec<PtxRegDecl>, body: ins::PtxBody,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let symbol = (planned.formal_abi.smem_bytes > 0).then(|| "smem_row".into());
     finalize_planned_row_kernel(emitter, facts, planned, prog.schedule.name.clone(), symbol, regs, body)
@@ -677,7 +690,7 @@ fn preload_entries(program: &Program, width: u32, budget: usize) -> Vec<ColumnWi
 }
 
 fn run_hook_program_at(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     program: &Program,
     (sides, lanes): (&[&str], &[&str]),
     (row_reg, col_reg, accurate): (&str, &str, bool),
@@ -695,13 +708,7 @@ fn run_hook_program_at(
         sides,
         accurate,
     };
-    match emit_where_preloaded(body, program, &site, wanted, preloaded, elem_idx) {
-        Ok(outs) => outs,
-        Err(err) => {
-            defect(body, &err.to_string());
-            Vec::new()
-        }
-    }
+    emit_row_hook(body, program, &site, wanted, preloaded, elem_idx)
 }
 
 fn collect_unique_gmem_input_views<'a>(
@@ -827,7 +834,7 @@ struct VecSideHoist<'a> {
 }
 
 fn emit_hoist_vec_side_ptrs(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     cfg: VecSideHoist<'_>,
     uses_coff2: &mut bool,
     uses_coff4: &mut bool,
@@ -881,7 +888,7 @@ fn emit_hoist_vec_side_ptrs(
 }
 
 fn emit_preload_vec_chunk_at_elem(
-    body: &mut Vec<String>, plan: &VecSidePlan, reg_prefix: &str, e: u32,
+    body: &mut ins::PtxBody, plan: &VecSidePlan, reg_prefix: &str, e: u32,
 ) {
     for ep in &plan.entries {
         let eb = ep.window.dtype.bytes();
@@ -936,7 +943,7 @@ fn emit_verified_row_program_kernel(
     let held = row_held_over(program, 0, available, &vec_side_plan);
     let has_held = held.iter().any(|&h| h);
 
-    let mut body = Vec::with_capacity(256);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(256));
     if dec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1602,7 +1609,7 @@ fn decode_row_reduce_program(
 }
 
 fn emit_store_rowsum_outputs(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     rowsums: &[(usize, u16, Dtype)],
     lane_reg: &str,
     tag: &str,
@@ -1686,11 +1693,11 @@ struct RowChunkLoop {
 /// reduction order across alignment (`P1`/`P1B`), while `chunked_scalar = false` uses
 /// warp-coalesced `stride = row_stride` steps (`P2`, `coalesced-stores` clean).
 fn emit_row_reduce_chunks(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     tag: &str,
     cfg: RowChunkLoop,
     chunked_scalar: bool,
-    mut emit_body: impl FnMut(&mut Vec<String>, usize),
+    mut emit_body: impl FnMut(&mut ins::PtxBody, usize),
 ) {
     let RowChunkLoop { row_stride, lane_reg, vlen, uses_coff2, uses_coff4 } = cfg;
     let chunk_step = u64::from(row_stride) * u64::from(vlen);
@@ -1747,13 +1754,13 @@ fn emit_row_reduce_chunks(
     body.emit(Line::Label(format!("L_{tag}_END")));
 }
 
-fn emit_smem_stage_f32_io(body: &mut Vec<String>, lanes: usize, store: bool) {
+fn emit_smem_stage_f32_io(body: &mut ins::PtxBody, lanes: usize, store: bool) {
     let col_reg = if lanes == 1 { "%rd_col" } else { "%rd_c" };
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_soff", [vreg_op(&col_reg)]));
     body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_st_base"), vreg_op("%r_soff")]));
     let regs: Vec<_> = (0..lanes).map(|lane| format!("%f_v{lane}")).collect();
-    emit_f32_space_io(body, ins::Space::Shared, "%r_saddr", &regs, store);
+    crate::codegen::cute::copy::emit_word_vectors(body, ins::Space::Shared, "%r_saddr", &regs, PtxTy::F32, store);
 }
 
 /// Verifies `prog` (`RowReduceProgram`) against `rime-schedule` contracts and emits ONE certified,
@@ -1866,7 +1873,7 @@ fn emit_verified_row_reduce_program_kernel(
     let scalar_row_outs = dec.stat_outputs.count() + usize::from(dec.fp8_scale_output);
     let total_outs = dec.row_outputs.len() + scalar_row_outs;
 
-    let mut body = Vec::with_capacity(384);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(384));
     if dec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1982,7 +1989,7 @@ fn emit_verified_row_reduce_program_kernel(
         body.emit(Line::scalar(Alu::AddU32, "%r_st_base", [vreg_op("%r_smem_base"), imm(stage_off as u64)]));
     }
 
-    let run_prog = |body: &mut Vec<String>,
+    let run_prog = |body: &mut ins::PtxBody,
                     program: &Program,
                     sides: &[&str],
                     lanes: &[&str],
@@ -1997,21 +2004,21 @@ fn emit_verified_row_reduce_program_kernel(
         run_prog(&mut body, &dec.pre_prog, &pre_side_refs, &[], "0", &|i| pre_held[i], &[], 0);
     }
 
-    let emit_store_vec_outs = |body: &mut Vec<String>, outs: &[(usize, usize, ReductionIoDType)]| {
+    let emit_store_vec_outs = |body: &mut ins::PtxBody, outs: &[(usize, usize, ReductionIoDType)]| {
         for &(out_idx, _, dt) in outs {
             let coff = if dt.element_bytes() == 2 { "%rd_coff2" } else { "%rd_coff4" };
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), vreg_op(coff)]));
             emit_vec_store_b32(body, "%rd_ptr", &format!("%r_ho{out_idx}_"), vlen, dt);
         }
     };
-    let emit_row_reduce = |body: &mut Vec<String>, src: &str, dst: &str, op: ReduceOp, slot_off: u32, tag: &str| {
+    let emit_row_reduce = |body: &mut ins::PtxBody, src: &str, dst: &str, op: ReduceOp, slot_off: u32, tag: &str| {
         if dec.warp_per_row {
             emit_warp_reduce_f32(body, src, dst, op);
         } else {
             emit_block_reduce_f32(body, src, dst, op, warps, slot_off, tag);
         }
     };
-    let emit_inv_std = |body: &mut Vec<String>, sum_reg: &str, eps_bits: u32| {
+    let emit_inv_std = |body: &mut ins::PtxBody, sum_reg: &str, eps_bits: u32| {
         let eps_op = if dec.runtime_eps { vreg_op("%f_eps") } else { ins::Operand::Imm(ins::Imm::F32(eps_bits)) };
         if dec.accurate {
             body.emit(Line::scalar(Alu::DivF32, "%f_msq", [vreg_op(sum_reg), vreg_op("%f_cols")]));
@@ -2024,7 +2031,7 @@ fn emit_verified_row_reduce_program_kernel(
         }
     };
 
-    let emit_store_scalar_outs = |body: &mut Vec<String>, targets: &[(usize, usize, ReductionIoDType)], outs: &[String]| {
+    let emit_store_scalar_outs = |body: &mut ins::PtxBody, targets: &[(usize, usize, ReductionIoDType)], outs: &[String]| {
         for &(out_idx, p_idx, dt) in targets {
             emit_store_row_output(
                 body,
@@ -2039,7 +2046,7 @@ fn emit_verified_row_reduce_program_kernel(
     };
     let chunk_cfg = RowChunkLoop { row_stride, lane_reg, vlen, uses_coff2, uses_coff4 };
 
-    let emit_eval_pre = |body: &mut Vec<String>, lanes: usize, write_aux: bool, use_held: bool| {
+    let emit_eval_pre = |body: &mut ins::PtxBody, lanes: usize, write_aux: bool, use_held: bool| {
         let wanted_held = |i: usize| !pre_held[i];
         let wanted_all = |_: usize| true;
         let wanted: &dyn Fn(usize) -> bool = if use_held { &wanted_held } else { &wanted_all };
@@ -2083,7 +2090,7 @@ fn emit_verified_row_reduce_program_kernel(
         && !dec.fp8_scale_output
         && !matches!(dec.reduce, RowReduceMode::Softmax);
 
-    let emit_load_staged_or_reload = |body: &mut Vec<String>, pass_tag: &str, lanes: usize, use_held: bool| {
+    let emit_load_staged_or_reload = |body: &mut ins::PtxBody, pass_tag: &str, lanes: usize, use_held: bool| {
         if !need_stage {
             emit_eval_pre(body, lanes, false, use_held);
             return;
@@ -2122,7 +2129,7 @@ fn emit_verified_row_reduce_program_kernel(
         if is_fast_ln {
             body.emit(Line::scalar(Alu::MovF32, "%f_acc1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
-        let emit_reduce_lanes = |body: &mut Vec<String>, lanes: usize| {
+        let emit_reduce_lanes = |body: &mut ins::PtxBody, lanes: usize| {
             for e in 0..lanes {
                 match dec.reduce {
                     RowReduceMode::Sum | RowReduceMode::Mean => {
@@ -2311,7 +2318,7 @@ fn emit_verified_row_reduce_program_kernel(
     // Pass 2: compute normalized/reduced value + run `post_program` + store primary & post-aux
     // (skipped completely when `post_prog.is_none()` for `StatsOnly`).
     if let Some(post_prog) = &dec.post_prog {
-        let emit_normed_elem = |body: &mut Vec<String>, vreg: &str| {
+        let emit_normed_elem = |body: &mut ins::PtxBody, vreg: &str| {
             if !post_reads_nrm {
                 return;
             }
@@ -2335,7 +2342,7 @@ fn emit_verified_row_reduce_program_kernel(
             }
         };
         let post_lanes = usize::from(post_prog.lanes());
-        let eval_post_elem = |body: &mut Vec<String>, vreg: &str, col_reg: &str, preloaded: &[ColumnWindow], e: u32| -> Vec<String> {
+        let eval_post_elem = |body: &mut ins::PtxBody, vreg: &str, col_reg: &str, preloaded: &[ColumnWindow], e: u32| -> Vec<String> {
             emit_normed_elem(body, vreg);
             let lane_arr = ["%f_nrm", vreg, "%f_red0", "%f_inv_std", "%f_mean"];
             run_prog(
@@ -2441,7 +2448,7 @@ fn emit_verified_row_reduce_program_kernel(
                 }
             });
         } else {
-            let emit_post_vec = |body: &mut Vec<String>| {
+            let emit_post_vec = |body: &mut ins::PtxBody| {
                 for e in 0..vlen {
                     emit_col_elem_idx(body, e);
                     emit_preload_vec_chunk_at_elem(body, &post_vec_plan, "%rd_post_vr", e);
@@ -2906,23 +2913,7 @@ pub(crate) fn plan_tiled_row_persistent_reduce_program(
     plan_decoded_row_persistent_reduce(&dec, facts)
 }
 
-fn emit_f32_space_io(body: &mut impl crate::codegen::inst::EmitPtx, space: ins::Space, base: &str, regs: &[String], store: bool) {
-    let ty = PtxTy::F32;
-    let mut at = 0;
-    while at < regs.len() {
-        let left = regs.len() - at;
-        // Each native access is one, two or four 32-bit lanes.
-        let n = if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
-        let addr = (base, at as u32 * 4).into();
-        let values = &regs[at..at + n];
-        body.emit(Line::instruction(if store {
-            Typed::Store { space, ty, addr, src: values.iter().map(|name| vreg_op(name)).collect() }
-        } else {
-            Typed::Load { space, ty, addr, dst: values.iter().cloned().map(Into::into).collect() }
-        }));
-        at += n;
-    }
-}
+
 
 /// Returns which nodes of `prog` are reachable from outputs `0..out_limit`.
 fn nodes_needed_for_outputs(prog: &Program, out_limit: usize) -> Vec<bool> {
@@ -3164,7 +3155,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     }
 
-    let mut body = Vec::with_capacity(512);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(512));
     if dec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -3253,7 +3244,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             Line::scalar(Alu::AndPred, "%p_smem", [vreg_op("%p_smem"), vreg_op("%p_done")]),
         ]);
     }
-    let run_prog = |body: &mut Vec<String>,
+    let run_prog = |body: &mut ins::PtxBody,
                     program: &Program,
                     sides: &[&str],
                     lanes: &[&str],
@@ -3486,7 +3477,7 @@ fn emit_verified_row_persistent_reduce_kernel(
 
     let chunk_cfg = RowChunkLoop { row_stride, lane_reg, vlen, uses_coff2, uses_coff4 };
 
-    let single_row = |body: &mut Vec<String>, program: &Program, side_refs: &[&str], plan: &VecSidePlan, reg_prefix: &str| {
+    let single_row = |body: &mut ins::PtxBody, program: &Program, side_refs: &[&str], plan: &VecSidePlan, reg_prefix: &str| {
         if vlen > 1 {
             let (mut c2, mut c4) = (false, false);
             emit_hoist_vec_side_ptrs(body, VecSideHoist {
@@ -3505,7 +3496,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     };
 
-    let emit_drain_packed_at_elem = |body: &mut Vec<String>, e: u32, always_vec: bool, tag: &str| {
+    let emit_drain_packed_at_elem = |body: &mut ins::PtxBody, e: u32, always_vec: bool, tag: &str| {
         let mut cursor = 0usize;
         for (out_idx, &out) in dec.outputs.iter().enumerate() {
             match out {
@@ -3523,7 +3514,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                         if parts > 1 {
                             body.emit(Line::scalar(Alu::MulLoU64, "%rd_pstep", [vreg_op("%rd_cols"), imm(eb as u64)]));
                         }
-                        let emit_parts = |body: &mut Vec<String>, vec_store: bool| {
+                        let emit_parts = |body: &mut ins::PtxBody, vec_store: bool| {
                             for p in 0..usize::from(parts) {
                                 if p > 0 {
                                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_pstep")]));
@@ -3558,7 +3549,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     };
 
-    let emit_scalar_p2_outs = |body: &mut Vec<String>, out_regs: &[String], tag: &str| {
+    let emit_scalar_p2_outs = |body: &mut ins::PtxBody, out_regs: &[String], tag: &str| {
         for (&dest, hreg) in out_dests.iter().zip(out_regs) {
             match dest {
                 OutSlotDest::Packed { slot, .. } => {
@@ -3643,7 +3634,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.emit(Line::scalar(Alu::MovF32, &format!("%f_rs{slot}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
 
-    let reduce_batch = |body: &mut Vec<String>, tag: &str, registers: &[(String, String)]| {
+    let reduce_batch = |body: &mut ins::PtxBody, tag: &str, registers: &[(String, String)]| {
         if warp_reduce_only {
             for (value, result) in registers {
                 emit_warp_reduce_f32(body, value, result, ReduceOp::Sum);
@@ -3664,7 +3655,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         for (acc, _) in &accumulators {
             body.emit(Line::scalar(Alu::MovF32, &acc, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
-        let accumulate = |body: &mut Vec<String>, outputs: &[String]| {
+        let accumulate = |body: &mut ins::PtxBody, outputs: &[String]| {
             for ((acc, _), value) in accumulators.iter().zip(outputs) {
                 body.emit(Line::scalar(Alu::AddF32, &acc, [vreg_op(&acc), vreg_op(&value)]));
             }
@@ -3719,7 +3710,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.emit(Line::Label("L_P1_GEN".into()));
         }
 
-        let scalar_reduce = |body: &mut Vec<String>| {
+        let scalar_reduce = |body: &mut ins::PtxBody| {
             let outs = run_prog(body, p1_prog, &p1_side_refs, &["%f_cols", "%f_inv_cols"], "%r_row",
                 "%r_col", &|i| !p1_held[i] && p1_red_needed[i], &[], 0);
             accumulate(body, &outs);
@@ -3792,7 +3783,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         reduce_batch(&mut body, "pr_p1", &accumulators);
     }
 
-    let reuse_scalars = |body: &mut Vec<String>, program: &Program, args: &[usize], held: &[bool]| {
+    let reuse_scalars = |body: &mut ins::PtxBody, program: &Program, args: &[usize], held: &[bool]| {
         let mut evaluate = held.to_vec();
         for (i, needed) in evaluate.iter_mut().enumerate() {
             if *needed && let Some((arg, reg)) = shared_scalar(program, args, i)
@@ -3896,7 +3887,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             0,
         );
     }
-    let scalar_output = |body: &mut Vec<String>, tag: &str| {
+    let scalar_output = |body: &mut ins::PtxBody, tag: &str| {
         let values = run_prog(body, &dec.pass2_prog, &p2_side_refs, &p2_lanes, "%r_row", "%r_col", &|i| !p2_held[i], &[], 0);
         emit_scalar_p2_outs(body, &values, tag);
     };
@@ -4008,11 +3999,11 @@ fn emit_verified_row_persistent_reduce_kernel(
                         ]);
                         for p_idx in 0..dec.num_partials {
                             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_sbase{p_idx}")), vreg_op("%r_soff")]));
-                            emit_f32_space_io(body, ins::Space::Shared, "%r_saddr", &tmp_regs, false);
+                            crate::codegen::cute::copy::emit_word_vectors(body, ins::Space::Shared, "%r_saddr", &tmp_regs, PtxTy::F32, false);
                             for (e, reg) in tmp_regs.iter().enumerate() {
                                 body.emit(Line::scalar(Alu::AddF32, reg, [vreg_op(reg), vreg_op(&format!("%f_cpv{p_idx}_{e}"))]));
                             }
-                            emit_f32_space_io(body, ins::Space::Shared, "%r_saddr", &tmp_regs, true);
+                            crate::codegen::cute::copy::emit_word_vectors(body, ins::Space::Shared, "%r_saddr", &tmp_regs, PtxTy::F32, true);
                         }
                         body.emit_all([
                             Line::instruction(Typed::Bra { target: "L_p2v_cpd".into() }),
@@ -4022,13 +4013,13 @@ fn emit_verified_row_persistent_reduce_kernel(
                     for p_idx in 0..dec.num_partials {
                         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_cp_row{p_idx}")), vreg_op("%rd_coff4")]));
                         body.emit(Line::guarded("%p_direct", false, Typed::Bra { target: format!("L_P2_DIRECT_{p_idx}") }));
-                        emit_f32_space_io(body, ins::Space::Global, "%rd_ptr", &tmp_regs, false);
+                        crate::codegen::cute::copy::emit_word_vectors(body, ins::Space::Global, "%rd_ptr", &tmp_regs, PtxTy::F32, false);
                         let terms: Vec<_> = (0..vlen).map(|e| format!("%f_cpv{p_idx}_{e}")).collect();
                         for (value, prev) in terms.iter().zip(&tmp_regs) {
                             body.emit(Line::scalar(Alu::AddF32, &value, [vreg_op(&prev), vreg_op(&value)]));
                         }
                         body.emit(Line::Label(format!("L_P2_DIRECT_{p_idx}")));
-                        emit_f32_space_io(body, ins::Space::Global, "%rd_ptr", &terms, true);
+                        crate::codegen::cute::copy::emit_word_vectors(body, ins::Space::Global, "%rd_ptr", &terms, PtxTy::F32, true);
                     }
                     if stage_cap > 0 {
                         body.emit(Line::Label("L_p2v_cpd".into()));
@@ -4093,7 +4084,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             for p_idx in 0..dec.num_partials {
                 let cp_regs: Vec<String> = (0..vlen).map(|e| format!("%f_cp{p_idx}_{e}")).collect();
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_wbase{p_idx}")), vreg_op("%r_soff")]));
-                emit_f32_space_io(&mut body, ins::Space::Shared, "%r_saddr", &cp_regs, true);
+                crate::codegen::cute::copy::emit_word_vectors(&mut body, ins::Space::Shared, "%r_saddr", &cp_regs, PtxTy::F32, true);
             }
             body.emit_all([
                 Line::Label("L_fl_wpr_sync".into()),
@@ -4115,13 +4106,13 @@ fn emit_verified_row_persistent_reduce_kernel(
                         Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_sbase{p_idx}")), imm(w_off as u64)]),
                         Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_soff")]),
                     ]);
-                    emit_f32_space_io(&mut body, ins::Space::Shared, "%r_saddr", &tmp_regs, false);
+                    crate::codegen::cute::copy::emit_word_vectors(&mut body, ins::Space::Shared, "%r_saddr", &tmp_regs, PtxTy::F32, false);
                     for e in 0..vlen as usize {
                         body.emit(Line::scalar(Alu::AddF32, &cp_regs[e], [vreg_op(&cp_regs[e]), vreg_op(&tmp_regs[e])]));
                     }
                 }
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_cp_row{p_idx}")), vreg_op("%rd_coff4")]));
-                emit_f32_space_io(&mut body, ins::Space::Global, "%rd_ptr", &cp_regs, true);
+                crate::codegen::cute::copy::emit_word_vectors(&mut body, ins::Space::Global, "%rd_ptr", &cp_regs, PtxTy::F32, true);
             }
             body.emit_all([
                 Line::instruction(Typed::Bra { target: "L_exit".into() }),
@@ -4172,7 +4163,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 for p_idx in 0..dec.num_partials {
                     let cp_regs: Vec<String> = (0..vlen).map(|e| format!("%f_cp{p_idx}_{e}")).collect();
                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_cp_row{p_idx}")), vreg_op("%rd_coff4")]));
-                    emit_f32_space_io(&mut body, ins::Space::Global, "%rd_ptr", &cp_regs, true);
+                    crate::codegen::cute::copy::emit_word_vectors(&mut body, ins::Space::Global, "%rd_ptr", &cp_regs, PtxTy::F32, true);
                 }
                 body.emit_all([
                     Line::instruction(Typed::Bra { target: "L_exit".into() }),

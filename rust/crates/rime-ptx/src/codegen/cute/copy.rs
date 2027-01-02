@@ -199,6 +199,23 @@ pub fn emit_swizzled_smem_v4(
     });
 }
 
+pub(crate) fn emit_word_vectors(body: &mut impl crate::codegen::inst::EmitPtx, space: crate::codegen::inst::Space, base: &str, regs: &[String], ty: crate::codegen::ir::PtxType, store: bool) {
+    let mut at = 0;
+    while at < regs.len() {
+        let left = regs.len() - at;
+        // Each native access is one, two or four 32-bit lanes.
+        let n = if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
+        let addr = (base, at as u32 * 4).into();
+        let values = &regs[at..at + n];
+        body.emit(Stmt::instruction(if store {
+            Inst::Store { space, ty, addr, src: values.iter().map(|name| register(name)).collect() }
+        } else {
+            Inst::Load { space, ty, addr, dst: values.iter().cloned().map(Into::into).collect() }
+        }));
+        at += n;
+    }
+}
+
 /// Store a contiguous FP32 fragment, optionally using a global reduction.
 pub(crate) fn store_fragment(
     body: &mut impl EmitPtx, (base, offset): (&str, u32), (bank, first): (&str, u32),

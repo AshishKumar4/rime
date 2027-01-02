@@ -31,7 +31,7 @@ pub(crate) const fn persistent_reduce_scratch(
     }
 }
 
-use crate::codegen::inst::{PtxStmt as Line, ScalarOp as Alu, register as vreg_op, EmitPtx as _};
+use crate::codegen::inst::{self as ins, PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, register as vreg_op, immediate as imm};
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
@@ -328,28 +328,20 @@ pub(crate) fn declare_collapsed_cotangent_outputs(
 }
 
 /// Loads side pointer params for `role` once at kernel entry into `%hks*` or `%hka*`.
-pub(crate) fn emit_load_side_ptrs(body: &mut Vec<String>, side_count: usize, role: RowHookRole) {
-    let (param_prefix, reg_prefix) = role.prefixes();
-    for idx in 0..side_count {
-        body.push(format!(
-            "ld.param.u64 {reg_prefix}{idx}, [{param_prefix}{idx}];"
-        ));
-        body.push(format!(
-            "cvta.to.global.u64 {reg_prefix}{idx}, {reg_prefix}{idx};"
-        ));
+fn load_pointers(body: &mut impl ins::EmitPtx, count: usize, (param, reg): (&str, &str)) {
+    for idx in 0..count {
+        crate::codegen::cute::schedule::builder::emit_load_global_ptr(
+            body, &format!("{reg}{idx}"), &format!("{param}{idx}"),
+        );
     }
 }
 
-/// Loads extra output pointer params `p_hook_o0..` once at kernel entry into `%hko*`.
-pub(crate) fn emit_load_output_ptrs(body: &mut Vec<String>, output_count: usize) {
-    for idx in 0..output_count {
-        body.push(format!(
-            "ld.param.u64 {OUTPUT_REG}{idx}, [{OUTPUT_PARAM}{idx}];"
-        ));
-        body.push(format!(
-            "cvta.to.global.u64 {OUTPUT_REG}{idx}, {OUTPUT_REG}{idx};"
-        ));
-    }
+pub(crate) fn emit_load_side_ptrs(body: &mut impl ins::EmitPtx, side_count: usize, role: RowHookRole) {
+    load_pointers(body, side_count, role.prefixes());
+}
+
+pub(crate) fn emit_load_output_ptrs(body: &mut impl ins::EmitPtx, output_count: usize) {
+    load_pointers(body, output_count, (OUTPUT_PARAM, OUTPUT_REG));
 }
 
 /// Maps a floating-point `hooks::Dtype` eligible for 64/128-bit vector load/store packing to its
@@ -376,7 +368,7 @@ pub(crate) const fn target_thread_reg_budget(threads: u32, facts: NvidiaTargetFa
 /// (moving F32 directly, or staging even BF16/F16 elements in `%f_ho_ev{slot_idx}` and packing
 /// pairs on odd `e` via `cvt.rn.{bf16,f16}x2.f32`).
 pub(crate) fn emit_pack_hook_out_elem(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     slot_idx: usize,
     dt: ReductionIoDType,
     e: u32,
@@ -390,12 +382,10 @@ pub(crate) fn emit_pack_hook_out_elem(
             if e.is_multiple_of(2) {
                 body.emit(Line::scalar(Alu::MovF32, &format!("%f_ho_ev{slot_idx}"), [vreg_op(hreg)]));
             } else {
-                let pack = if matches!(dt, ReductionIoDType::Bf16) {
-                    "cvt.rn.bf16x2.f32"
-                } else {
-                    "cvt.rn.f16x2.f32"
-                };
-                body.push(format!("{pack} %r_ho{slot_idx}_{}, {hreg}, %f_ho_ev{slot_idx};", e / 2));
+                let pack = if matches!(dt, ReductionIoDType::Bf16) { Alu::CvtBf16x2F32 } else { Alu::CvtF16x2F32 };
+                body.emit(Line::scalar(pack, &format!("%r_ho{slot_idx}_{}", e / 2), [
+                    vreg_op(hreg), vreg_op(&format!("%f_ho_ev{slot_idx}")),
+                ]));
             }
         }
     }
@@ -404,47 +394,40 @@ pub(crate) fn emit_pack_hook_out_elem(
 /// Emits one 64-bit (`v2.b32`) or 128-bit (`v4.b32`) global store from packed registers
 /// `{pfx}0..` for `vec_elems` elements of `dt`.
 pub(crate) fn emit_vec_store_b32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     ptr: &str,
     pfx: &str,
     vec_elems: u32,
     dt: ReductionIoDType,
 ) {
-    match (vec_elems * dt.element_bytes()) / 4 {
-        8 => {
-            body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};"));
-            body.push(format!("st.global.v4.b32 [{ptr} + 16], {{{pfx}4, {pfx}5, {pfx}6, {pfx}7}};"));
-        }
-        4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
-        2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
-        1 => body.push(format!("st.global.b32 [{ptr}], {pfx}0;")),
-        other => unreachable!("unsupported row vector store word count: {other}"),
-    }
+    let words = vec_elems * dt.element_bytes() / 4;
+    let regs = (0..words).map(|lane| format!("{pfx}{lane}")).collect::<Vec<_>>();
+    crate::codegen::cute::copy::emit_word_vectors(body, ins::Space::Global, ptr, &regs, PtxType::B32, true);
 }
 
 /// Drains packed `{pfx}0..` registers (from [`emit_pack_hook_out_elem`]) via element-aligned
 /// scalar global stores (`st.global.b32` for `F32`, unpacked `st.global.b16` for `Bf16`/`F16`)
 /// when the destination buffer is not aligned for a vector store.
 pub(crate) fn emit_scalar_store_packed_b32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     ptr: &str,
     pfx: &str,
     vec_elems: u32,
     dt: ReductionIoDType,
 ) {
-    let addr = |off: u32| if off == 0 { format!("[{ptr}]") } else { format!("[{ptr} + {off}]") };
-    match dt {
-        ReductionIoDType::F32 => {
-            for w in 0..vec_elems {
-                body.push(format!("st.global.b32 {}, {pfx}{w};", addr(w * 4)));
-            }
-        }
-        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            for w in 0..(vec_elems / 2) {
-                body.push(format!("mov.b32 {{%h0, %h1}}, {pfx}{w};"));
-                body.push(format!("st.global.b16 {}, %h0;", addr(w * 4)));
-                body.push(format!("st.global.b16 {}, %h1;", addr(w * 4 + 2)));
-            }
+    let store = |off, ty, value| Line::instruction(Typed::Store {
+        space: ins::Space::Global, ty, addr: (ptr, off).into(), src: vec![value],
+    });
+    for word in 0..vec_elems * dt.element_bytes() / 4 {
+        let source = format!("{pfx}{word}");
+        if dt == ReductionIoDType::F32 {
+            body.emit(store(word * 4, PtxType::B32, ins::Operand::Reg(source.into())));
+        } else {
+            body.emit_all([
+                Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: source.into() }),
+                store(word * 4, PtxType::B16, vreg_op("%h0")),
+                store(word * 4 + 2, PtxType::B16, vreg_op("%h1")),
+            ]);
         }
     }
 }
@@ -557,7 +540,7 @@ pub(crate) fn emit_program_preloaded_at(
 
 /// Stores `value` as `dtype` to extra output `out_idx` at `(row, col)` in a `[_, cols]` buffer.
 pub(crate) fn emit_store_row_output(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -574,7 +557,7 @@ pub(crate) fn emit_store_row_output(
 /// `[_, streams * cols]` buffer in 64 bits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_store_parted_output(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -585,25 +568,25 @@ pub(crate) fn emit_store_parted_output(
     cols: &str,
 ) {
     let base = format!("{OUTPUT_REG}{out_idx}");
-    body.push(format!("mov.u32 %hkr0, {cols};"));
-    body.push(format!("cvt.u64.u32 %hkd0, {row};"));
+    body.emit(Line::scalar(Alu::MovU32, "%hkr0", [vreg_op(cols)]));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%hkd0", [vreg_op(row)]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%hkd1", [vreg_op("%hkr0")]));
-    body.push(format!("mul.lo.u64 %hkd2, %hkd1, {streams};"));
+    body.emit(Line::scalar(Alu::MulLoU64, "%hkd2", [vreg_op("%hkd1"), imm(streams as u64)]));
     body.emit(Line::scalar(Alu::MulLoU64, "%hkd0", [vreg_op("%hkd0"), vreg_op("%hkd2")]));
     if part_idx > 0 {
-        body.push(format!("mul.lo.u64 %hkd3, %hkd1, {part_idx};"));
+        body.emit(Line::scalar(Alu::MulLoU64, "%hkd3", [vreg_op("%hkd1"), imm(part_idx as u64)]));
         body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), vreg_op("%hkd3")]));
     }
-    body.push(format!("cvt.u64.u32 %hkd3, {col};"));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%hkd3", [vreg_op(col)]));
     body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), vreg_op("%hkd3")]));
-    body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
-    body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
+    body.emit(Line::scalar(Alu::MulLoU64, "%hkd0", [vreg_op("%hkd0"), imm(dtype.bytes().into())]));
+    body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), vreg_op(&base)]));
     emit_store(body, value, dtype, "%hkd0");
 }
 
 /// Stores scalar `value` as `dtype` to extra output `out_idx` at `(row, slot)` in a `[_, streams]` buffer.
 pub(crate) fn emit_store_rowsum_output(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -618,7 +601,7 @@ pub(crate) fn emit_store_rowsum_output(
 /// `[_, streams]` buffer, letting warp-0 lanes write up to 32 contiguous row-sums convergently.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_store_rowsum_lane(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -632,7 +615,7 @@ pub(crate) fn emit_store_rowsum_lane(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_store_rowsum_at(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -642,17 +625,17 @@ fn emit_store_rowsum_at(
     streams: u32,
 ) {
     let base = format!("{OUTPUT_REG}{out_idx}");
-    body.push(format!("cvt.u64.u32 %hkd0, {row};"));
-    body.push(format!("mul.lo.u64 %hkd0, %hkd0, {streams};"));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%hkd0", [vreg_op(row)]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%hkd0", [vreg_op("%hkd0"), imm(streams as u64)]));
     if slot > 0 {
-        body.push(format!("add.u64 %hkd0, %hkd0, {slot};"));
+        body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), imm(slot as u64)]));
     }
     if let Some(lane) = lane_reg {
-        body.push(format!("cvt.u64.u32 %hkd1, {lane};"));
+        body.emit(Line::scalar(Alu::CvtU64U32, "%hkd1", [vreg_op(&lane)]));
         body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), vreg_op("%hkd1")]));
     }
-    body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
-    body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
+    body.emit(Line::scalar(Alu::MulLoU64, "%hkd0", [vreg_op("%hkd0"), imm(dtype.bytes().into())]));
+    body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), vreg_op(&base)]));
     emit_store(body, value, dtype, "%hkd0");
 }
 

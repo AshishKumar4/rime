@@ -1240,7 +1240,7 @@ pub fn emit_tma_expect_tx_expr(
     tx: crate::codegen::inst::Operand,
     paired: bool,
 ) {
-    use crate::codegen::inst::{EmitPtx, Guard, PtxInst, PtxStmt, Scope, register, immediate};
+    use crate::codegen::inst::{Guard, PtxInst, PtxStmt, Scope, register, immediate};
     body.emit(PtxStmt::Op {
         guard: paired.then(|| Guard { pred: "%p_leader".into(), negated: false }),
         inst: PtxInst::MbarArrive {

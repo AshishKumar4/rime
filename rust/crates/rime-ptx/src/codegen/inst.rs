@@ -2757,7 +2757,25 @@ pub(super) struct WalkExtent {
     pub bits: Option<u8>,
 }
 
+impl EmitPtx for PtxBody {
+    fn position(&self) -> usize {
+        self.statements.as_ref().map_or(0, Vec::len)
+    }
+
+    fn emit(&mut self, op: PtxStmt) {
+        if let Ok(stmts) = &mut self.statements {
+            stmts.push(op);
+        }
+    }
+}
+
 impl PtxBody {
+    pub(crate) fn record_defect(&mut self, error: String) {
+        if self.statements.is_ok() {
+            self.statements = Err(error);
+        }
+    }
+
     /// A body refused for `defect`, which travels with the kernel as a parse defect does.
     pub(crate) fn refused(defect: String) -> Self {
         Self { statements: Err(defect), rings: Vec::new(), samples: AuditSamples::default() }

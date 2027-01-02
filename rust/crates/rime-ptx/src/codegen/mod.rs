@@ -52,11 +52,15 @@ pub mod typing;
 
 /// Emits murmur3's 32-bit finaliser of `word` in place (Dew's `dew._hashing.fmix32`), through `scratch`: every bit of the
 /// word reaches every bit of the result.
-pub(crate) fn emit_fmix32(body: &mut Vec<String>, word: &str, scratch: &str) {
-    for (shift, multiplier) in [(16, Some("0x85EBCA6B")), (13, Some("0xC2B2AE35")), (16, None)] {
-        body.extend([format!("shr.u32 {scratch}, {word}, {shift};"), format!("xor.b32 {word}, {word}, {scratch};")]);
+pub(crate) fn emit_fmix32(body: &mut impl inst::EmitPtx, word: &str, scratch: &str) {
+    use inst::{PtxStmt, ScalarOp, immediate, register};
+    for (shift, multiplier) in [(16, Some(0x85EBCA6B)), (13, Some(0xC2B2AE35)), (16, None)] {
+        body.emit_all([
+            PtxStmt::scalar(ScalarOp::ShrU32, scratch, [register(word), immediate(shift)]),
+            PtxStmt::scalar(ScalarOp::XorB32, word, [register(word), register(scratch)]),
+        ]);
         if let Some(multiplier) = multiplier {
-            body.push(format!("mul.lo.u32 {word}, {word}, {multiplier};"));
+            body.emit(PtxStmt::scalar(ScalarOp::MulLoU32, word, [register(word), immediate(multiplier)]));
         }
     }
 }

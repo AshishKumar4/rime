@@ -13,7 +13,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel_turning};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxRegDecl};
+use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxRegDecl, PtxType};
 use crate::codegen::legalize::{
     IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
@@ -250,7 +250,7 @@ pub fn emit_b32_global_store_from_f32(
 
 /// ORs `ptr_reg` into `dst_reg` shifted so that `(dst_reg & 15) == 0` enforces `req_align`-byte
 /// alignment (a power of two in `1..=16`). Uses `%rd_ptr` as scratch when `req_align < 16`.
-pub(crate) fn emit_or_aligned_ptr(body: &mut Vec<String>, dst_reg: &str, ptr_reg: &str, req_align: u32) {
+pub(crate) fn emit_or_aligned_ptr(body: &mut impl ins::EmitPtx, dst_reg: &str, ptr_reg: &str, req_align: u32) {
     debug_assert!(req_align.is_power_of_two() && req_align <= 16);
     if req_align <= 1 {
         return;
@@ -259,7 +259,7 @@ pub(crate) fn emit_or_aligned_ptr(body: &mut Vec<String>, dst_reg: &str, ptr_reg
     if shift == 0 {
         body.emit(Line::scalar(Alu::OrB64, dst_reg, [vreg_op(dst_reg), vreg_op(ptr_reg)]));
     } else {
-        body.push(format!("shl.b64 %rd_ptr, {ptr_reg}, {shift};"));
+        body.emit(Line::scalar(Alu::ShlB64, "%rd_ptr", [vreg_op(ptr_reg), imm(shift.into())]));
         body.emit(Line::scalar(Alu::OrB64, dst_reg, [vreg_op(dst_reg), vreg_op("%rd_ptr")]));
     }
 }
@@ -575,10 +575,21 @@ pub enum ReduceOp {
 }
 
 impl ReduceOp {
-    pub const fn inst(self) -> &'static str {
+    const fn scalar(self) -> Alu {
         match self {
-            Self::Sum => "add.f32",
-            Self::Max | Self::MaxNonNeg => "max.f32",
+            Self::Sum => Alu::AddF32,
+            Self::Max | Self::MaxNonNeg => Alu::MaxF32,
+        }
+    }
+
+    pub const fn inst(self) -> &'static str {
+        self.scalar().text()
+    }
+
+    const fn identity(self) -> f32 {
+        match self {
+            Self::Sum | Self::MaxNonNeg => 0.0,
+            Self::Max => f32::NEG_INFINITY,
         }
     }
 
@@ -590,25 +601,33 @@ impl ReduceOp {
     }
 }
 
-/// Emits 32-lane warp-butterfly reduction (`shfl.sync.bfly.b32`) of `val_reg` into `out_reg`.
+fn shuffle_word(body: &mut impl ins::EmitPtx, src: &str, dst: &str, mode: ins::ShflMode, lane: u32) {
+    body.emit_all([
+        Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(src)]),
+        Line::instruction(Typed::Shfl {
+            mode, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(),
+            lane: imm(lane.into()), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(u32::MAX.into())),
+        }),
+        Line::scalar(Alu::MovB32, dst, [vreg_op("%b_shfl_out")]),
+    ]);
+}
+
+fn butterfly(body: &mut impl ins::EmitPtx, reg: &str, tmp: &str, op: Alu, width: u32) {
+    let mut delta = width / 2;
+    while delta != 0 {
+        shuffle_word(body, reg, tmp, ins::ShflMode::Bfly, delta);
+        body.emit(Line::scalar(op, reg, [vreg_op(reg), vreg_op(tmp)]));
+        delta /= 2;
+    }
+}
+
 pub fn emit_warp_reduce_f32(
-    body: &mut Vec<String>,
-    val_reg: &str,
-    out_reg: &str,
-    op: ReduceOp,
+    body: &mut impl ins::EmitPtx, val_reg: &str, out_reg: &str, op: ReduceOp,
 ) {
-    let inst = op.inst();
     if out_reg != val_reg {
         body.emit(Line::scalar(Alu::MovF32, out_reg, [vreg_op(val_reg)]));
     }
-    for delta in [16u32, 8, 4, 2, 1] {
-        body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(out_reg)]));
-        body.push(format!(
-            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-        ));
-        body.emit(Line::scalar(Alu::MovB32, "%f_shfl", [vreg_op("%b_shfl_out")]));
-        body.push(format!("{inst} {out_reg}, {out_reg}, %f_shfl;"));
-    }
+    butterfly(body, out_reg, "%f_shfl", op.scalar(), 32);
 }
 
 /// Emits unsigned 32-bit max reduction across 32 lanes (`deltas = 16..1`) or 16 lanes (`deltas = 8..1`).
@@ -622,46 +641,22 @@ pub fn emit_subwarp_max_u32(
     if out_reg != val_reg {
         body.emit(Line::scalar(Alu::MovU32, out_reg, [vreg_op(val_reg)]));
     }
-    let deltas: &[u32] = if half_warp {
-        &[8, 4, 2, 1]
-    } else {
-        &[16, 8, 4, 2, 1]
-    };
-    for &delta in deltas {
-        body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(out_reg)]));
-        body.push(format!(
-            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-        ));
-        body.emit(Line::scalar(Alu::MovB32, "%r_shfl_u", [vreg_op("%b_shfl_out")]));
-        body.emit(Line::scalar(Alu::MaxU32, out_reg, [vreg_op(out_reg), vreg_op("%r_shfl_u")]));
-    }
+    butterfly(body, out_reg, "%r_shfl_u", Alu::MaxU32, if half_warp { 16 } else { 32 });
 }
 
 /// Reduces the first `warps` lanes of a warp via butterfly shuffle (`delta < warp_pow2`) and
 /// broadcasts lane 0's result to all 32 lanes (`shfl.sync.idx.b32`) when `warp_pow2 < 32`.
 pub(crate) fn emit_warp_prefix_reduce_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     val_reg: &str,
     out_reg: &str,
     op: ReduceOp,
     warps: u32,
 ) {
-    let op_inst = op.inst();
-    let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
-    for delta in [16u32, 8, 4, 2, 1] {
-        if delta < warp_pow2 {
-            body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(val_reg)]));
-            body.push(format!(
-                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-            ));
-            body.emit(Line::scalar(Alu::MovB32, "%f_shfl", [vreg_op("%b_shfl_out")]));
-            body.push(format!("{op_inst} {val_reg}, {val_reg}, %f_shfl;"));
-        }
-    }
-    if warp_pow2 < 32 {
-        body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(val_reg)]));
-        body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(0), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-        body.emit(Line::scalar(Alu::MovB32, out_reg, [vreg_op("%b_shfl_out")]));
+    let width = warps.next_power_of_two();
+    butterfly(body, val_reg, "%f_shfl", op.scalar(), width);
+    if width < 32 {
+        shuffle_word(body, val_reg, out_reg, ins::ShflMode::Idx, 0);
     } else if out_reg != val_reg {
         body.emit(Line::scalar(Alu::MovF32, out_reg, [vreg_op(val_reg)]));
     }
@@ -672,7 +667,7 @@ pub(crate) fn emit_warp_prefix_reduce_f32(
 /// warp-butterfly + warp-0 prefix reduction order (bit-exact with sequential calls). When
 /// `trailing_barrier` is false, callers must not overwrite those SMEM slots until another barrier.
 pub fn emit_block_reduce_f32_batch(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     pairs: &[(&str, &str)],
     op: ReduceOp,
     warps: u32,
@@ -683,32 +678,38 @@ pub fn emit_block_reduce_f32_batch(
     if pairs.is_empty() {
         return;
     }
-    let identity_hex = op.identity_hex();
+    let identity = ins::Imm::F32(op.identity().to_bits());
     for &(val_reg, out_reg) in pairs {
         emit_warp_reduce_f32(body, val_reg, out_reg, op);
     }
     if warps > 1 {
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_lane0", [vreg_op("%r_lane"), imm(0)]));
         body.emit(Line::guarded("%p_lane0", true, Typed::Bra { target: format!("L_{tag}_skip_sstore") }));
-        body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.emit_all([
+            Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_warp"), imm(2)]),
+            Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]),
+        ]);
         for (idx, &(_, out_reg)) in pairs.iter().enumerate() {
             let off = slot_offset + (idx as u32) * warps * 4;
-            let addr = if off == 0 { "[%r_saddr]".to_owned() } else { format!("[%r_saddr + {off}]") };
-            body.push(format!("st.shared.f32 {addr}, {out_reg};"));
+            body.emit(Line::instruction(Typed::Store {
+                space: ins::Space::Shared, ty: PtxType::F32, addr: ("%r_saddr", off).into(), src: vec![vreg_op(out_reg)],
+            }));
         }
         body.emit(Line::Label(format!("L_{tag}_skip_sstore")));
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
 
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_inw", [vreg_op("%r_lane"), imm(warps as u64)]));
-        body.push(
-            "selp.u32 %r_soff, %r_lane, 0, %p_inw; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;"
-                .into(),
-        );
+        body.emit_all([
+            Line::scalar(Alu::SelpU32, "%r_soff", [vreg_op("%r_lane"), imm(0), vreg_op("%p_inw")]),
+            Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]),
+            Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]),
+        ]);
         for (idx, &(_, out_reg)) in pairs.iter().enumerate() {
             let off = slot_offset + (idx as u32) * warps * 4;
-            let addr = if off == 0 { "[%r_saddr]".to_owned() } else { format!("[%r_saddr + {off}]") };
-            body.push(format!("mov.f32 %f_wacc, {identity_hex};"));
-            body.push(format!("@%p_inw ld.shared.f32 %f_wacc, {addr};"));
+            body.emit(Line::scalar(Alu::MovF32, "%f_wacc", [ins::Operand::Imm(identity)]));
+            body.emit(Line::guarded("%p_inw", false, Typed::Load {
+                space: ins::Space::Shared, ty: PtxType::F32, addr: ("%r_saddr", off).into(), dst: vec!["%f_wacc".into()],
+            }));
             emit_warp_prefix_reduce_f32(body, "%f_wacc", out_reg, op, warps);
         }
         if trailing_barrier {
@@ -724,7 +725,7 @@ pub fn emit_block_reduce_f32_batch(
 /// Emits a warp-level butterfly reduction followed by cross-warp reduction across all warps,
 /// ending with a barrier so callers may reuse `slot_offset` immediately.
 pub fn emit_block_reduce_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     val_reg: &str,
     out_reg: &str,
     op: ReduceOp,
@@ -1291,7 +1292,7 @@ pub fn plan_row_kernel(
 }
 
 /// Shared row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
-pub(crate) fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
+pub(crate) fn emit_row_exit(body: &mut impl ins::EmitPtx, uses_pdl: bool) {
     body.emit(Line::Label("L_exit".into()));
     crate::codegen::cute::schedule::builder::emit_pdl_barrier_exit(body, uses_pdl, Some(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true }));
 }
@@ -1306,7 +1307,7 @@ pub fn finalize_planned_row_kernel(
     kernel_name: String,
     extern_shared_sym: Option<String>,
     reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
+    body: impl Into<ins::PtxBody>,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     finalize_planned_row_kernel_turning(
         emitter,
@@ -1328,7 +1329,7 @@ pub fn finalize_planned_row_kernel_turning(
     kernel_name: String,
     extern_shared_sym: Option<String>,
     reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
+    body: impl Into<ins::PtxBody>,
     turns: u64,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     if facts.target_sm != planned.target_sm {

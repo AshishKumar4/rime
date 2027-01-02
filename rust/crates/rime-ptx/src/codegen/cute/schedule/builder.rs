@@ -1,6 +1,6 @@
 //! Typed launch parameters, view placement, and schedule construction.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm};
 use crate::codegen::ir::PtxType as PtxTy;
 use std::collections::BTreeMap;
 

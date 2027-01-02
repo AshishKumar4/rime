@@ -1755,7 +1755,7 @@ pub(crate) fn emit_tile_count<B: crate::codegen::inst::EmitPtx>(body: &mut B, sp
     // still execute the sparse ring's sentinel and release sequence.
     let parts = spec.bwd_gqa_splits();
     if spec.packed_heads > 1 && parts > 1 {
-        use crate::codegen::inst::{EmitPtx, PtxStmt, ScalarOp as S, immediate as n, register as r};
+        use crate::codegen::inst::{PtxStmt, ScalarOp as S, immediate as n, register as r};
         let parts = u64::from(parts);
         body.emit_all([
             PtxStmt::scalar(S::RemU32, "%r_part", [r("%r_dkv_head"), n(parts)]),
@@ -7415,7 +7415,7 @@ pub(crate) fn emit_two_row_matrix_write_regs<B: crate::codegen::inst::EmitPtx>(
     for (dr, first) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{lbl_prefix}_{dr}");
         body.emit_all([
-            Line::scalar(Alu::AddU32, "%r_row_cur", [vreg_op(&row0_tok_reg), vreg_op(&dr)]),
+            Line::scalar(Alu::AddU32, "%r_row_cur", [vreg_op(row0_tok_reg), imm(dr.into())]),
             Line::scalar(Alu::SetpLtU32, "%p_in_row", [vreg_op("%r_row_cur"), vreg_op(&seq_reg)]),
             Line::guarded("%p_in_row", true, Typed::Bra { target: lbl.to_string() }),
         ]);

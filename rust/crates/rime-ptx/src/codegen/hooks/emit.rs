@@ -694,7 +694,23 @@ pub(crate) fn emit_stored_address(
 }
 
 /// Stores `value` (an FP32 register, or a predicate register for `Dtype::Pred`) as `dtype` to `address`.
-pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, address: &str) {
+pub(crate) trait HookBody: EmitPtx {
+    fn invalid_output(&mut self, reason: &str);
+}
+
+impl HookBody for ins::PtxBody {
+    fn invalid_output(&mut self, reason: &str) {
+        self.record_defect(reason.to_owned());
+    }
+}
+
+impl HookBody for Vec<String> {
+    fn invalid_output(&mut self, reason: &str) {
+        defect(self, reason);
+    }
+}
+
+pub(crate) fn emit_store(body: &mut impl HookBody, value: &str, dtype: Dtype, address: &str) {
     match dtype {
         Dtype::F32 => body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::F32, src: vec![vreg_op(value)], addr: address.into() })),
         Dtype::Pred => {
@@ -720,7 +736,7 @@ pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, addr
             body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::U8, src: vec![vreg_op(&format!("{INDEX}3"))], addr: address.into() }));
         }
         Dtype::F8E8M0 | Dtype::U8 | Dtype::U32 => {
-            defect(body, "an unsigned or e8m0 hook output cannot be stored");
+            body.invalid_output("an unsigned or e8m0 hook output cannot be stored");
         }
     }
 }
