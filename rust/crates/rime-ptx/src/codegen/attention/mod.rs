@@ -1476,7 +1476,7 @@ pub fn plan_attention_with_facts(
             }
         })?;
     let (tile_n, tile_k) = match &execution {
-        programs::Execution::Online([_, values]) => (
+        programs::Execution::Online(programs::OnlineTile { products: [_, values], .. }) => (
             values.n,
             if plan.family.uses_tmem() { align_up(values.k, normalized_spec.dtype.tcgen05_k()) } else { values.k },
         ),
@@ -1546,7 +1546,7 @@ pub fn emit_attention_ptx_with_facts(
             ).map_err(|e| EmitError::Internal(e.to_string()))?.kernel
         }
         (Execution::Online(pair), ProductPath::Tcgen05) => build_blackwell_tcgen05_attn_kernel(
-            spec, *pair, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block,
+            spec, pair.products, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block,
         )?,
         (Execution::Online(pair), ProductPath::Wgmma) => build_hopper_wgmma_attn_kernel(spec, *pair, threads_per_block),
         (Execution::Online(pair), ProductPath::MmaSync(tma)) => build_mma_sync_attn_kernel(spec, *pair, threads_per_block, tma),
@@ -8696,26 +8696,13 @@ pub(crate) fn hopper_fwd_overlapped(
 /// (MN-major `V` with `imm-trans-b = 1`, zero SMEM `P` staging). Every 64 rows of queries have a warpgroup, and all of
 /// them share the keys and values the first warpgroup loads: while one computes its softmax, another multiplies.
 fn build_hopper_wgmma_attn_kernel(
-    spec: &AttentionCodegenSpec, [scores, values]: [ProductTile; 2], threads_per_block: u32,
+    spec: &AttentionCodegenSpec, tile: programs::OnlineTile, threads_per_block: u32,
 ) -> PtxKernel {
-    let raw_q_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.block_q * spec.head_cols())
-        .unwrap_or(0);
-    let q_tx_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.valid_q_rows() * spec.head_cols())
-        .unwrap_or(0);
-    let q_bytes = align_up(raw_q_bytes, 1024);
-    let kv_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.block_kv * spec.head_cols())
-        .unwrap_or(0);
-    // The CTA's part of the values (`value_parts`), a tile of its own unless it reads them from the keys' tile.
+    let programs::OnlineTile {
+        products: [scores, values], raw_q_bytes: _, q_tx_bytes, q_bytes, kv_tile_bytes,
+        v_tile_bytes, kv_stage_stride, shares,
+    } = tile;
     let part = values.n;
-    let shares = spec.values_share_keys();
-    let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * part).unwrap_or(0) };
-    let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
     // Values with a tile of their own that no cache of codes converts take a ring of their own at two stages
     // (`plan::hopper_values_ring`): each stage's values a full and an empty barrier beside its keys', `values_bars` past
     // them, so that its keys are free once scored and its values once multiplied. Barriers (`plan::ring_barrier_bytes` a
@@ -9649,7 +9636,7 @@ fn score_fragment(body: &mut impl ins::EmitPtx, group: u32) -> [String; 4] {
 /// `mma.sync` FlashAttention-2 (zero SMEM `P` staging, shared 2-row online softmax + `O`/`LSE` epilogue).
 fn build_mma_sync_attn_kernel(
     spec: &AttentionCodegenSpec,
-    [scores, values]: [ProductTile; 2],
+    tile: programs::OnlineTile,
     threads_per_block: u32,
     uses_tma: bool,
 ) -> PtxKernel {
@@ -9657,28 +9644,15 @@ fn build_mma_sync_attn_kernel(
         && let Some(m_frags) = spec.mma_sync_split_kv_frags(ProductPath::MmaSync(false))
         && threads_per_block == (spec.block_q / (16 * m_frags)) * 32
     {
-        return build_mma_sync_split_kv_fwd_kernel(spec, [scores, values], threads_per_block, m_frags);
+        return build_mma_sync_split_kv_fwd_kernel(spec, tile.products, threads_per_block, m_frags);
     }
     let mk = spec.dtype.mma_sync_k();
     let split = splits_products(spec);
-    let raw_q_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.block_q * spec.head_cols())
-        .unwrap_or(0);
-    let q_tx_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.valid_q_rows() * spec.head_cols())
-        .unwrap_or(0);
-    let q_bytes = align_up(raw_q_bytes, 1024);
-    let kv_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.block_kv * spec.head_cols())
-        .unwrap_or(0);
-    // The CTA's part of the values (`value_parts`), a tile of its own unless it reads them from the keys' tile.
+    let programs::OnlineTile {
+        products: [scores, values], raw_q_bytes, q_tx_bytes, q_bytes, kv_tile_bytes,
+        v_tile_bytes, kv_stage_stride, shares,
+    } = tile;
     let part = values.n;
-    let shares = spec.values_share_keys();
-    let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * part).unwrap_or(0) };
-    let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
     // Barriers, then 8 bytes a warp for the spans' reach.
     let slots_off = 8 + spec.stages * 16;
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
