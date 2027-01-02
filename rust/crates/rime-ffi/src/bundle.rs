@@ -547,7 +547,7 @@ fn exported<'a>(info: &'a rime_ptx::cubin::CubinInfo, symbol: &str) -> Result<&'
 impl LaunchRecord {
     fn verify_resources(&self, info: &rime_ptx::cubin::CubinInfo) -> Result<(), FfiError> {
         let kernel = exported(info, &self.entry_symbol)?;
-        let sm = info.elf_flags & 0xff;
+        let sm = info.elf_sm;
         if (sm != 0 || self.assembler.is_some()) && Some(sm) != self.target_sm.elf_sm_number() {
             return Err(FfiError::InvalidBundle("kernel target disagrees with ELF".into()));
         }
@@ -1518,6 +1518,20 @@ pub(crate) mod tests {
         push_shdr(&mut elf, shstr_name_off, 3, shstr_off, shstr.len() as u64);
         push_shdr(&mut elf, info_name_off, 0x7000_0000, info_off, info.len() as u64);
         elf
+    }
+
+    #[test]
+    fn imported_architecture_agrees_with_each_cuda_elf_abi() {
+        for (version, flags, sm) in [(7, 0x005a_055au32, TargetSm::Sm90a), (8, 0x0600_6702, TargetSm::Sm103a)] {
+            let mut bytes = minimal_elf_cubin_for_symbol("entry");
+            bytes[8] = version;
+            bytes[48..52].copy_from_slice(&flags.to_le_bytes());
+            let image = |target| ImageEntry::new(
+                bytes.clone(), [0; 32], target, "entry".into(), 0, PdlRoles::NONE, 0, 0, 0,
+            );
+            image(sm).verify().unwrap();
+            assert!(matches!(image(TargetSm::Sm86).verify(), Err(FfiError::InvalidBundle(_))));
+        }
     }
 
     #[test]

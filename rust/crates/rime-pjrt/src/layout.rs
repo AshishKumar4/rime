@@ -26,7 +26,7 @@ pub struct ActiveRuns {
     axes: Vec<Axis>,
     length: usize,
     next: Option<(usize, usize)>,
-    pub(crate) bytes: usize,
+    bytes: usize,
 }
 
 struct Axis {
@@ -191,7 +191,7 @@ impl Layout {
         if bits != full && (bits != shape.element.width() || bits >= 8 || !8u32.is_multiple_of(bits)) {
             return Err(Error::invalid(format!("{} cannot be stored in {bits} bits", shape.element)));
         }
-        if bits == full && align == 1 { return Ok(self); }
+        if bits == full && (align == 1 || bytes == 0) { return Ok(self); }
         let count = (self.bytes(shape) / bytes) as u64;
         let padded = count.checked_next_multiple_of(align)
             .and_then(|n| n.checked_mul(u64::from(bits)))

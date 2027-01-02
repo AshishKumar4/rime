@@ -1489,7 +1489,11 @@ fn emit_grid(
         return Err(LoopsError::Malformed("there is nothing to compute".into()).into());
     }
     let mut loops = loops.clone();
-    loops.parts.iter_mut().for_each(Part::simplify);
+    // A source tile refers to the original axes. Flattening an axis
+    // across its tile boundary would change which lanes may participate.
+    if tile.is_none() {
+        loops.parts.iter_mut().for_each(Part::simplify);
+    }
     let written = write::write_with_launch(&loops, &facts, parallel, launch, tile)?;
     let threads = threads(written.steps);
     let shared_bytes = written.shared_bytes;

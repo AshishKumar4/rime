@@ -296,8 +296,12 @@ fn token_and_empty_predicate_have_distinct_executable_and_buffer_types() {
     let mut outputs = [null_mut(); 2];
     let out = outputs.as_mut_ptr();
     let args = null();
+    // SAFETY: every optional callback and extension may be null.
+    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    options.struct_size = size_of::<PJRT_ExecuteOptions>();
     get!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
         executable: loaded, num_devices: 1, argument_lists: &raw const args, output_lists: &raw const out,
+        options: &raw mut options,
     }));
     for (index, buffer) in outputs.into_iter().enumerate() {
         assert_eq!(get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer })).type_, expected[index]);

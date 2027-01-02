@@ -203,8 +203,9 @@ impl Meshes {
         let axes = |mode: &Mode| (mode.shape > 1).then_some(Axis { size: mode.shape, stride: mode.stride })
             .into_iter().collect::<Vec<_>>();
         let dims = assignment[..rank].iter().map(|m| Dim { axes: axes(m), ..Dim::default() }).collect();
-        let replicated = assignment.get(rank).map(axes).unwrap_or_default();
-        Ok(Sharding { dims, devices, replicated, unreduced: Vec::new() })
+        // All data modes are closed. Shardy implicitly replicates every
+        // unused mesh axis, exactly the final GSPMD replication mode.
+        Ok(Sharding { dims, devices, ..Sharding::default() })
     }
 
     pub(crate) fn sharding(&self, module: &Module, attr: AttrId) -> Result<Sharding, Error> {

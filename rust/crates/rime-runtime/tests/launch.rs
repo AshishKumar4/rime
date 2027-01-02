@@ -2398,6 +2398,9 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     drop((next, allocated));
     driver.finish(handle);
     driver.finish(other_handle);
+    // End the allocation submission before draining the event pool.
+    // While it remains at the tail mark() returns the very same event.
+    other.synchronize().unwrap();
     drop(drained);
     stream.synchronize().unwrap();
     let got2: Vec<u8> = buf.to_host(&mut stream).unwrap();

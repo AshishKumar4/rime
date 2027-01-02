@@ -4587,6 +4587,31 @@ mod tests {
         assert_eq!(outs[0].unpadded_dims(), &[3, 64], "chained CUDA copy_active must preserve logical actual=3");
         assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
 
+        // A dynamic inner axis leaves a gap after every physical row.
+        // The stand-in executes the copies and fills, so every active
+        // word and every padding byte can be checked independently.
+        let matrix = "tensor<3x?xi32, #stablehlo.bounds<?, 5>>";
+        let copy = client.compile(format!(r#""builtin.module"() ({{
+          "func.func"() <{{function_type = ({matrix}) -> {matrix}, sym_name = "main"}}> ({{
+          ^bb0(%x: {matrix}):
+            "func.return"(%x) : ({matrix}) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#).as_bytes(), &[]).unwrap();
+        let bytes: Vec<_> = [1i32, 2, -1, 3, 4, -1, 5, 6, -1].into_iter().flat_map(i32::to_le_bytes).collect();
+        let tight = client.buffer_with_dynamic_dims(
+            0, Space::Device, Shape { element: Element::S32, dims: vec![3, 3] }, vec![3, 2], vec![1], &bytes,
+        ).unwrap();
+        let address = tight.address().unwrap();
+        let _ = read_journal();
+        let (outputs, copied) = copy.execute(&[&tight], &[], &[]).unwrap().pop().unwrap();
+        copied.wait().unwrap();
+        assert!(!read_journal().iter().any(|line| line.starts_with(&format!("download {address} "))));
+        let mut result = [0u8; 60];
+        outputs[0].read(0, &mut result).unwrap();
+        assert_eq!(outputs[0].unpadded_dims(), [3, 2]);
+        assert_eq!(result.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect::<Vec<_>>(),
+            [1, 2, 0, 0, 0, 3, 4, 0, 0, 0, 5, 6, 0, 0, 0]);
+
         // Derived-gate (`min(n, 32)`) fixed-buffer CUDA replay: verifies preallocated `StageTiles`
         // header/table storage + zero-alloc `eval_with_scratch` + `build_count == 1` + `rebind_count == 0`.
         let derived_mlir = r#""builtin.module"() ({
