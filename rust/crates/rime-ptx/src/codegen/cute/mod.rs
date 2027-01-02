@@ -53,6 +53,22 @@ mod tests {
     };
     use crate::codegen::machine::launch::{ParamVal, read_u32s, run_ptx_grid};
 
+    #[test]
+    fn shared_row_address_operands_round_trip_independently() {
+        use crate::codegen::inst::{PtxStmt, immediate, register};
+        for base in [immediate(0), register("%r_base")] {
+            for col in [immediate(0), register("%r_col")] {
+                let mut body = Vec::<PtxStmt>::new();
+                crate::codegen::tma::emit_smem_ld_addr(
+                    &mut body, "%r_swz", base.clone(), "%r_row", col,
+                    64, 128, 128, 0, true, SwizzleMode::B128, "%r_tmp",
+                );
+                let lines: Vec<_> = body.iter().map(ToString::to_string).collect();
+                assert_eq!(parse_ptx_body(&lines).unwrap(), body);
+            }
+        }
+    }
+
     /// Executes `emit_composed_addr` inside the PTX interpreter across 2-mode row-bank and 3-mode
     /// TMA-atom layouts (single-atom, power-of-2 multi-atom, non-power-of-2 multi-atom) and proves
     /// bit-for-bit equality with `rime_cute::ComposedLayout::crd2idx`.

@@ -1066,7 +1066,7 @@ pub(crate) fn emit_pair_64q_comp_setup<B: crate::codegen::inst::EmitPtx>(body: &
         ]);
     }
     emit_softcap_constants(body, spec);
-    emit_smem_ld_addr(body, "%r_row_swz", "0", "%r_local_row", "0", 64, 128, 128, 0, true, SwizzleMode::B128, "%r_swz");
+    emit_smem_ld_addr(body, "%r_row_swz", imm(0), "%r_local_row", imm(0), 64, 128, 128, 0, true, SwizzleMode::B128, "%r_swz");
     body.emit_all([
         Line::scalar(Alu::ShlB32, "%r_swz", [vreg_op("%r_half"), imm(6)]),
         Line::scalar(Alu::XorB32, "%r_row_swz", [vreg_op("%r_row_swz"), vreg_op("%r_swz")]),
@@ -2686,7 +2686,7 @@ fn emit_chunk_addr(
     let row_bytes = dtype.checked_tile_bytes(block_kv).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, block_kv);
     let byte_col = dtype.checked_tile_bytes(col_base).unwrap_or(0);
-    emit_smem_ld_addr(body, "%r_p_off", base_reg, row_reg, "0", rows, row_bytes, atom_bytes, byte_col, uses_tma, swizzle, "%r_swz");
+    emit_smem_ld_addr(body, "%r_p_off", vreg_op(base_reg), row_reg, imm(0), rows, row_bytes, atom_bytes, byte_col, uses_tma, swizzle, "%r_swz");
 }
 
 /// Emits the 8-element row chunk store of `%f_v0..%f_v7` into SMEM (`dst_base_reg`, row `row_reg`, column `col_base`
@@ -6357,9 +6357,9 @@ fn emit_two_row_smem_pair_addr(
         emit_smem_ld_addr(
             body,
             "%r_p_off",
-            base_reg,
+            vreg_op(base_reg),
             row_reg,
-            "%r_col_b",
+            vreg_op("%r_col_b"),
             rows,
             row_bytes,
             atom_bytes,
@@ -11079,7 +11079,7 @@ fn emit_mma_sync_gemm_on(
             emit_composed_place(body, &a_layout, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
         } else {
             emit_smem_ld_addr(
-                body, "%r_ld_a", a_base_reg, warp_arow_reg, "%r_lm_acol",
+                body, "%r_ld_a", vreg_op(a_base_reg), warp_arow_reg, vreg_op("%r_lm_acol"),
                 a_tile_rows, a_row_bytes, a_atom_bytes, k_byte_off, uses_tma, a_swizzle, "%r_swz",
             );
         }
@@ -11094,7 +11094,7 @@ fn emit_mma_sync_gemm_on(
         if b_mn_major {
             body.push(format!("add.u32 %r_row_ld, %r_lm_b_krow, {k_elem_off};"));
             emit_smem_ld_addr(
-                body, "%r_ld_b", b_base_reg, "%r_row_ld", "%r_lm_acol",
+                body, "%r_ld_b", vreg_op(b_base_reg), "%r_row_ld", vreg_op("%r_lm_acol"),
                 b_tile_rows, b_row_bytes, b_atom_bytes, n_byte_off, uses_tma, b_swizzle, "%r_swz",
             );
         } else {
@@ -11104,7 +11104,7 @@ fn emit_mma_sync_gemm_on(
                 body.push(format!("add.u32 %r_row_ld, %r_lm_b_row, {n_elem_off};"));
             }
             emit_smem_ld_addr(
-                body, "%r_ld_b", b_base_reg, "%r_row_ld", "%r_lm_bcol",
+                body, "%r_ld_b", vreg_op(b_base_reg), "%r_row_ld", vreg_op("%r_lm_bcol"),
                 b_tile_rows, b_row_bytes, b_atom_bytes, k_byte_off, uses_tma, b_swizzle, "%r_swz",
             );
         }
@@ -11243,14 +11243,14 @@ fn emit_mma_sync_gemm_on(
                 // MN-major B[k_dim, n_cols]: ldmatrix.x2.trans rows = k + (lane & 15), col = ng * 16B.
                 body.push(format!("add.u32 %r_row_ld, %r_lm_b_krow, {k_elem_off};"));
                 emit_smem_ld_addr(
-                    body, "%r_ld_b", b_base_reg, "%r_row_ld", "%r_zero",
+                    body, "%r_ld_b", vreg_op(b_base_reg), "%r_row_ld", vreg_op("%r_zero"),
                     b_tile_rows, b_row_bytes, b_atom_bytes, n_byte_off, uses_tma, b_swizzle, "%r_swz",
                 );
             } else {
                 // K-major B[n_cols, k_dim]
                 body.push(format!("add.u32 %r_row_ld, %r_lm_n_row, {n_elem_off};"));
                 emit_smem_ld_addr(
-                    body, "%r_ld_b", b_base_reg, "%r_row_ld", "%r_lm_bcol",
+                    body, "%r_ld_b", vreg_op(b_base_reg), "%r_row_ld", vreg_op("%r_lm_bcol"),
                     b_tile_rows, b_row_bytes, b_atom_bytes, k_byte_off, uses_tma, b_swizzle, "%r_swz",
                 );
             }
@@ -11505,9 +11505,9 @@ fn emit_mma_sync_gemm_2frag_q(
         emit_smem_ld_addr(
             body,
             "%r_ld_a",
-            a_base_reg,
+            vreg_op(a_base_reg),
             "%r_row_ld",
-            "%r_lm_acol",
+            vreg_op("%r_lm_acol"),
             block_q,
             a_row_bytes,
             a_row_bytes,
@@ -11531,9 +11531,9 @@ fn emit_mma_sync_gemm_2frag_q(
             emit_smem_ld_addr(
                 body,
                 "%r_ld_b",
-                b_base_reg,
+                vreg_op(b_base_reg),
                 "%r_row_ld",
-                "%r_col_base",
+                vreg_op("%r_col_base"),
                 k_dim,
                 b_row_bytes,
                 b_row_bytes,
@@ -11552,9 +11552,9 @@ fn emit_mma_sync_gemm_2frag_q(
             emit_smem_ld_addr(
                 body,
                 "%r_ld_b",
-                b_base_reg,
+                vreg_op(b_base_reg),
                 "%r_row_ld",
-                "%r_lm_bcol",
+                vreg_op("%r_lm_bcol"),
                 n_total,
                 b_row_bytes,
                 b_row_bytes,
@@ -11600,9 +11600,9 @@ fn emit_mma_sync_gemm_2frag_kv(
         emit_smem_ld_addr(
             body,
             "%r_ld_a",
-            a_base_reg,
+            vreg_op(a_base_reg),
             "%r_row_ld",
-            "%r_col_ld",
+            vreg_op("%r_col_ld"),
             block_q,
             a_row_bytes,
             a_row_bytes,
@@ -11625,9 +11625,9 @@ fn emit_mma_sync_gemm_2frag_kv(
         emit_smem_ld_addr(
             body,
             "%r_ld_b",
-            b_base_reg,
+            vreg_op(b_base_reg),
             "%r_row_ld",
-            "%r_lm_acol",
+            vreg_op("%r_lm_acol"),
             block_q,
             b_row_bytes,
             b_row_bytes,

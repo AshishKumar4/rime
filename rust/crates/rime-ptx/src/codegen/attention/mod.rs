@@ -10663,7 +10663,7 @@ fn build_mma_sync_attn_kernel(
                 ]);
             }
             let emit_qk_ld = |body: &mut Vec<String>, (dst, base, row, col): (&str, &str, &str, &str), (rows, byte_col): (u32, u32), regs: &[&str]| {
-                emit_smem_ld_addr(body, dst, base, row, col, rows, q_row_bytes, d_atom_bytes, byte_col, uses_tma, spec.swizzle, "%r_swz");
+                emit_smem_ld_addr(body, dst, vreg_op(base), row, vreg_op(col), rows, q_row_bytes, d_atom_bytes, byte_col, uses_tma, spec.swizzle, "%r_swz");
                 crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: regs.len() as u8, transpose: false }, regs, dst);
             };
             body.emit_all([
@@ -10696,15 +10696,15 @@ fn build_mma_sync_attn_kernel(
             let use_x4_b = spec.dtype != MmaDType::Tf32 && s_groups.is_multiple_of(2);
             for step in 0..qk_steps {
                 let k_byte = step * mk_bytes;
-                emit_smem_ld_addr(body, "%r_ld_a", "%r_q_addr", "%r_q_warp_row", "%r_lm_acol", spec.block_q, q_row_bytes, d_atom_bytes, k_byte, uses_tma, spec.swizzle, "%r_swz");
+                emit_smem_ld_addr(body, "%r_ld_a", vreg_op("%r_q_addr"), "%r_q_warp_row", vreg_op("%r_lm_acol"), spec.block_q, q_row_bytes, d_atom_bytes, k_byte, uses_tma, spec.swizzle, "%r_swz");
                 crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: false }, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_ld_a");
                 let emit_k_addr = |body: &mut Vec<String>, row_reg: &str| {
                     emit_smem_ld_addr(
                         body,
                         "%r_ld_b",
-                        "%r_k_addr",
+                        vreg_op("%r_k_addr"),
                         row_reg,
-                        "%r_lm_bcol",
+                        vreg_op("%r_lm_bcol"),
                         spec.block_kv,
                         q_row_bytes,
                         d_atom_bytes,
@@ -10837,7 +10837,7 @@ fn build_mma_sync_attn_kernel(
                         body.emit(Line::scalar(Alu::AddU32, "%r_v_colb", [vreg_op("%r_v_colb"), vreg_op("%r_v_lane")]));
                         emit_composed_place(body, &key_layout, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
                     } else {
-                        emit_smem_ld_addr(body, "%r_ld_b", "%r_v_addr", "%r_v_row", "%r_v_lane", spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
+                        emit_smem_ld_addr(body, "%r_ld_b", vreg_op("%r_v_addr"), "%r_v_row", vreg_op("%r_v_lane"), spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
                     }
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec![reg.into()], addr: ins::Addr::from("%r_ld_b") }));
                 }
@@ -10888,9 +10888,9 @@ fn build_mma_sync_attn_kernel(
                         emit_smem_ld_addr(
                             body,
                             "%r_ld_b",
-                            "%r_v_addr",
+                            vreg_op("%r_v_addr"),
                             "%r_v_row",
-                            "%r_lm_acol",
+                            vreg_op("%r_lm_acol"),
                             spec.block_kv,
                             v_row_bytes,
                             v_atom_bytes,
@@ -10948,7 +10948,7 @@ fn build_mma_sync_attn_kernel(
                                     body.emit(Line::scalar(Alu::AddU32, "%r_v_colb", [vreg_op("%r_v_colb"), vreg_op("%r_v_lane")]));
                                     emit_composed_place(body, &key_layout, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
                                 } else {
-                                    emit_smem_ld_addr(body, "%r_ld_b", "%r_v_addr", "%r_v_row", "%r_v_lane", spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
+                                    emit_smem_ld_addr(body, "%r_ld_b", vreg_op("%r_v_addr"), "%r_v_row", vreg_op("%r_v_lane"), spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
                                 }
                                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec![reg.into()], addr: ins::Addr::from("%r_ld_b") }));
                             }
@@ -10960,9 +10960,9 @@ fn build_mma_sync_attn_kernel(
                                 emit_smem_ld_addr(
                                     body,
                                     "%r_ld_b",
-                                    "%r_v_addr",
+                                    vreg_op("%r_v_addr"),
                                     "%r_v_row",
-                                    "0",
+                                    literal(0),
                                     spec.block_kv,
                                     v_row_bytes,
                                     v_atom_bytes,
@@ -11527,7 +11527,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             body.emit(Line::scalar(Alu::AddU32, "%r_k_row", [vreg_op("%r_q_warp_row"), literal(16)]));
             ("%r_k_row", ["%r_a4", "%r_a5", "%r_a6", "%r_a7"])
         };
-        emit_smem_ld_addr(body, "%r_ld_a", "%r_q_addr", row, "%r_lm_acol", block_q, q_row_bytes, q_row_bytes, k_byte, false, SwizzleMode::None, "%r_swz");
+        emit_smem_ld_addr(body, "%r_ld_a", vreg_op("%r_q_addr"), row, vreg_op("%r_lm_acol"), block_q, q_row_bytes, q_row_bytes, k_byte, false, SwizzleMode::None, "%r_swz");
         crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: false }, &regs, "%r_ld_a");
     };
     let emit_k_x4 = |body: &mut Vec<String>, ks: u32, pair: u32, bank: usize| {
@@ -11538,7 +11538,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
         } else {
             body.push(format!("add.u32 %r_k_row, %r_lm_b4row, {k_row_off};"));
         }
-        emit_smem_ld_addr(body, "%r_ld_b", "%r_k_addr", "%r_k_row", "%r_lm_bcol", block_kv, q_row_bytes, q_row_bytes, k_byte, false, SwizzleMode::None, "%r_swz");
+        emit_smem_ld_addr(body, "%r_ld_b", vreg_op("%r_k_addr"), "%r_k_row", vreg_op("%r_lm_bcol"), block_kv, q_row_bytes, q_row_bytes, k_byte, false, SwizzleMode::None, "%r_swz");
         let b = if bank == 0 { ["%r_b0", "%r_b1", "%r_b2", "%r_b3"] } else { ["%r_b4", "%r_b5", "%r_b6", "%r_b7"] };
         crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: false }, &b, "%r_ld_b");
     };
@@ -11879,7 +11879,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
         }
         let emit_v_x4 = |body: &mut Vec<String>, pair: u32, bank: usize| {
             let n_col_byte = pair * 2 * n8_bytes;
-            emit_smem_ld_addr(body, "%r_ld_b", "%r_v_addr", "%r_v_row", "%r_lm_acol", block_kv, v_row_bytes, v_row_bytes, n_col_byte, false, SwizzleMode::None, "%r_swz");
+            emit_smem_ld_addr(body, "%r_ld_b", vreg_op("%r_v_addr"), "%r_v_row", vreg_op("%r_lm_acol"), block_kv, v_row_bytes, v_row_bytes, n_col_byte, false, SwizzleMode::None, "%r_swz");
             let b = if bank == 0 { ["%r_b0", "%r_b1", "%r_b2", "%r_b3"] } else { ["%r_b4", "%r_b5", "%r_b6", "%r_b7"] };
             crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: true }, &b, "%r_ld_b");
         };
@@ -11985,9 +11985,9 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             emit_smem_ld_addr(
                 &mut body,
                 "%r_ld_a",
-                "%r_q_addr",
+                vreg_op("%r_q_addr"),
                 "%r_local_q",
-                "%r_col_base",
+                vreg_op("%r_col_base"),
                 block_q,
                 v_row_bytes,
                 v_row_bytes,

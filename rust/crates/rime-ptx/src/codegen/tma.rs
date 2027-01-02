@@ -1159,9 +1159,9 @@ pub(crate) fn emit_tma_swizzle(body: &mut impl EmitPtx, offset: &str, tmp: &str,
 pub(crate) fn emit_smem_ld_addr(
     body: &mut impl EmitPtx,
     dst_reg: &str,
-    base_reg: &str,
+    base: crate::codegen::inst::Operand,
     row_reg: &str,
-    col_off_reg: &str,
+    col_offset: crate::codegen::inst::Operand,
     rows_in_tile: u32,
     row_bytes: u32,
     atom_bytes: u32,
@@ -1178,7 +1178,7 @@ pub(crate) fn emit_smem_ld_addr(
     } else {
         (0, byte_col)
     };
-    body.emit(Line::scalar(Alu::MadLoU32, dst_reg, [vreg_op(row_reg), imm(stride.into()), vreg_op(col_off_reg)]));
+    body.emit(Line::scalar(Alu::MadLoU32, dst_reg, [vreg_op(row_reg), imm(stride.into()), col_offset]));
     if in_atom_col > 0 {
         body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), imm(in_atom_col.into())]));
     }
@@ -1190,7 +1190,7 @@ pub(crate) fn emit_smem_ld_addr(
     if atom_blk > 0 {
         body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), imm(atom_blk.into())]));
     }
-    body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op(base_reg)]));
+    body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), base]));
 }
 
 /// Physical TMA inner coordinate extent (in TMA tensor-map elements) for `logical_elems` of
