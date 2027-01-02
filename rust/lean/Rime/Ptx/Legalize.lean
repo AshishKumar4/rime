@@ -850,9 +850,8 @@ theorem legalize_nvidia_request_with_facts_sound
                 rime_facts.TargetSm.supports_block_scale, rime_facts.TargetSm.is_arch_accelerated,
                 rime_facts.TargetSm.supports_tma, rime_facts.TargetSm.supports_fp8,
                 rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
-              all_goals first
-                | exact (show ok (8#u32, 1#u32) ⦃ _ => True ⦄ from by simp only [WP.spec_ok])
-                | exact (show ok (7#u32, 8#u32) ⦃ _ => True ⦄ from by simp only [WP.spec_ok])
+              all_goals repeat' split
+              all_goals simp [WP.spec_ok]
             apply WP.spec_bind hfeat
             rintro ⟨a, b⟩ _
             exact htail a b
