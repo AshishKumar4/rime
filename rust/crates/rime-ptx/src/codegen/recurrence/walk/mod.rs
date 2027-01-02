@@ -1398,7 +1398,7 @@ impl WalkBody<'_> {
             return;
         }
         let width = u64::from(self.spec.width());
-        body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_k"), imm((width * self.layout.row_bytes()) as u64)]));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_k"), imm(width * self.layout.row_bytes())]));
         for (n, lanes) in cells.iter().enumerate() {
             self.emit_scratch_ptr(body, Scratch::Checkpoints, u64::from(turns) * width, n as u32, None);
             body.emit(Line::scalar(Alu::AddU64, "%rd_sp", [vreg_op("%rd_sp"), vreg_op("%rd_k")]));
@@ -1456,7 +1456,7 @@ impl WalkBody<'_> {
         let (xs, as_) = (self.turn_names("%f_x"), self.turn_names("%f_a"));
         let (decay, state) = (self.lane("%f_m"), self.lane("%f_h"));
         for (m, h) in decay.iter().zip(&state) {
-            body.emit(Line::scalar(Alu::MovF32, &m, [ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
+            body.emit(Line::scalar(Alu::MovF32, m, [ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
             body.push(format!("mov.f32 {h}, {ZERO};"));
         }
         self.emit_turns(body, "S", self.layout.turns, |body| {
@@ -1481,7 +1481,7 @@ impl WalkBody<'_> {
         let (as_, dys) = (self.turn_names("%f_a"), self.turn_names("%f_d"));
         let (decay, carry) = (self.lane("%f_m"), self.lane("%f_q"));
         for (m, c) in decay.iter().zip(&carry) {
-            body.emit(Line::scalar(Alu::MovF32, &m, [ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
+            body.emit(Line::scalar(Alu::MovF32, m, [ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
             body.push(format!("mov.f32 {c}, {ZERO};"));
         }
         self.emit_turns_back(body, "R", None, |body| {

@@ -15,7 +15,7 @@ use rime_schedule::tile_graph::{FragmentTurn, ProbabilityInput, ProbabilityStore
 
 fn emit_softcap_z(body: &mut Vec<Line>, spec: &Projected<'_>, sr: &str, z: &str) {
     let div = if spec.exact_softcap { Alu::DivF32 } else { Alu::DivApproxF32 };
-    body.emit(Line::scalar(div, &z, [vreg_op(sr), vreg_op("%f_cap")]));
+    body.emit(Line::scalar(div, z, [vreg_op(sr), vreg_op("%f_cap")]));
 }
 
 pub(super) fn emit_f32x2_scale_ex2_8(
@@ -41,7 +41,7 @@ pub(super) fn emit_f32x2_scale_ex2_8(
     }
     if let Some(lt) = lt {
         for (p, r) in lt.into_iter().enumerate() {
-            body.emit(Line::scalar(Alu::AddF32x2, &format!("%rd_v{p}"), [vreg_op(&format!("%rd_v{p}")), vreg_op(&r)]));
+            body.emit(Line::scalar(Alu::AddF32x2, &format!("%rd_v{p}"), [vreg_op(&format!("%rd_v{p}")), vreg_op(r)]));
         }
     }
     for p in 0..4u32 {
@@ -219,7 +219,7 @@ fn zero_singleton_gradient(body: &mut Vec<Line>, mask: TileMask, base: &str, col
         TileMask::Full => body.emit(Line::guarded("%p_any_sg", false, Typed::Scalar { op: Alu::MovF32, dst: grad.into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] })),
         TileMask::LowerTriangle => {
             let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
-            body.emit(Line::guarded(&pred, false, Typed::Scalar { op: Alu::MovF32, dst: grad.into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+            body.emit(Line::guarded(pred, false, Typed::Scalar { op: Alu::MovF32, dst: grad.into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
         }
         TileMask::LowerBand { width: 1 } => body.emit(Line::scalar(Alu::MovF32, grad, [ins::Operand::Imm(ins::Imm::F32(0x00000000))])),
         TileMask::LowerBand { .. } => body.emit_all([
@@ -430,7 +430,7 @@ fn emit_packed_store(
         if start == 0 {
             row
         } else {
-            body.emit(Line::scalar(Alu::AddU32, "%r_tmem_col", [vreg_op(&row), imm(start as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_tmem_col", [vreg_op(row), imm(start as u64)]));
             "%r_tmem_col"
         }
     } else {
@@ -467,7 +467,7 @@ pub(super) fn emit_softmax_gradient(
             let (static_off, rb) = info.unwrap_or((0, None));
             emit_ring_or_static_smem_addr(body, dst_reg, static_off, rb);
             if let Some(off_reg) = add_off {
-                body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op(&off_reg)]));
+                body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op(off_reg)]));
             }
         };
     let emit_stats_wg_addr = |body: &mut Vec<Line>, dst_reg: &str, info: StatAddress| {
@@ -571,9 +571,9 @@ pub(super) fn emit_softmax_gradient(
                         (r0 + 2, "%f_l0", "%f_lt0", "%r_kv_tok1", 0),
                         (r0 + 3, "%f_l1", "%f_lt1", "%r_kv_tok1", 1),
                     ] {
-                        body.emit(Line::scalar(Alu::FmaF32, &format!("{s_bank}{i}"), [vreg_op(&format!("{source}{i}")), vreg_op("%f_scale"), vreg_op(&lse_r)]));
+                        body.emit(Line::scalar(Alu::FmaF32, &format!("{s_bank}{i}"), [vreg_op(&format!("{source}{i}")), vreg_op("%f_scale"), vreg_op(lse_r)]));
                         if spec.residual {
-                            body.emit(Line::scalar(Alu::AddF32, &format!("{s_bank}{i}"), [vreg_op(&format!("{s_bank}{i}")), vreg_op(&lt_r)]));
+                            body.emit(Line::scalar(Alu::AddF32, &format!("{s_bank}{i}"), [vreg_op(&format!("{s_bank}{i}")), vreg_op(lt_r)]));
                         }
                         body.emit(Line::scalar(ex2, &format!("{s_bank}{i}"), [vreg_op(&format!("{s_bank}{i}"))]));
                         if masked {
@@ -581,20 +581,20 @@ pub(super) fn emit_softmax_gradient(
                                 Line::scalar(Alu::ShrU32, "%r_step_a", [vreg_op("%r_q_col_off"), imm(2)]),
                                 Line::scalar(Alu::AddU32, "%r_q_tok", [vreg_op("%r_q"), imm((g * 8 + col_d) as u64)]),
                                 Line::scalar(Alu::AddU32, "%r_q_tok", [vreg_op("%r_q_tok"), vreg_op("%r_step_a")]),
-                                Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op(&k_reg), vreg_op("%r_seq_kv")]),
+                                Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op(k_reg), vreg_op("%r_seq_kv")]),
                                 Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_q_tok"), vreg_op("%r_seq_q")]),
                                 Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]),
                             ]);
                             match spec.mask {
                                 TileMask::Full => {}
                                 TileMask::LowerTriangle => body.emit_all([
-                                    Line::scalar(Alu::SetpLeU32, "%p_m2", [vreg_op(&k_reg), vreg_op("%r_q_tok")]),
+                                    Line::scalar(Alu::SetpLeU32, "%p_m2", [vreg_op(k_reg), vreg_op("%r_q_tok")]),
                                     Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]),
                                 ]),
                                 TileMask::LowerBand { width: window_size } => body.emit_all([
-                                    Line::scalar(Alu::SetpLeU32, "%p_m2", [vreg_op(&k_reg), vreg_op("%r_q_tok")]),
+                                    Line::scalar(Alu::SetpLeU32, "%p_m2", [vreg_op(k_reg), vreg_op("%r_q_tok")]),
                                     Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]),
-                                    Line::scalar(Alu::SubU32, "%r_step_a", [vreg_op("%r_q_tok"), vreg_op(&k_reg)]),
+                                    Line::scalar(Alu::SubU32, "%r_step_a", [vreg_op("%r_q_tok"), vreg_op(k_reg)]),
                                     Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_step_a"), imm(window_size as u64)]),
                                     Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]),
                                 ]),
@@ -643,7 +643,7 @@ pub(super) fn emit_softmax_gradient(
                         ]);
                     }
                     for (i, d_r, p_reg, col_d) in [(i0, "%f_l0", "%f_lt0", 0u32), (i1, "%f_l1", "%f_lt1", 1u32)] {
-                        body.emit(Line::scalar(Alu::AddF32, &format!("{dp_bank}{i}"), [vreg_op(&format!("{dp_bank}{i}")), vreg_op(&d_r)]));
+                        body.emit(Line::scalar(Alu::AddF32, &format!("{dp_bank}{i}"), [vreg_op(&format!("{dp_bank}{i}")), vreg_op(d_r)]));
                         if spec.output_only {
                             let skip = format!("L_HP2_SG_{op_idx}_{g}_{i}");
                             body.emit(Line::guarded("%p_whole", false, Typed::Bra { target: skip.to_string() }));
@@ -819,7 +819,7 @@ pub(super) fn emit_softmax_gradient(
                 ]);
             }
             if !(turn == FragmentTurn::Alternating && sparse_bits) {
-                body.emit(Line::scalar(Alu::MadLoU32, "%r_q_half", [vreg_op("%r_half"), imm(32), vreg_op(&q_turn)]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_q_half", [vreg_op("%r_half"), imm(32), vreg_op(q_turn)]));
                 emit_column_mask(body, spec, "%r_q_half", 32);
             }
             emit_paired_chunks(
@@ -827,9 +827,9 @@ pub(super) fn emit_softmax_gradient(
                 |b| b.append(&mut publish_waits),
                 |b, swz_reg| {
                     b.emit_all([
-                        Line::scalar(Alu::AddU32, "%r_p_off", [vreg_op("%r_p_st_base"), vreg_op(&swz_reg)]),
+                        Line::scalar(Alu::AddU32, "%r_p_off", [vreg_op("%r_p_st_base"), vreg_op(swz_reg)]),
                         Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_p0"), vreg_op("%r_p1"), vreg_op("%r_p2"), vreg_op("%r_p3")], addr: ins::Addr::from("%r_p_off") }),
-                        Line::scalar(Alu::AddU32, "%r_p_off", [vreg_op("%r_ds_st_base"), vreg_op(&swz_reg)]),
+                        Line::scalar(Alu::AddU32, "%r_p_off", [vreg_op("%r_ds_st_base"), vreg_op(swz_reg)]),
                         Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_ds0"), vreg_op("%r_ds1"), vreg_op("%r_ds2"), vreg_op("%r_ds3")], addr: ins::Addr::from("%r_p_off") }),
                     ]);
                     if ds_dq_off.is_some() {

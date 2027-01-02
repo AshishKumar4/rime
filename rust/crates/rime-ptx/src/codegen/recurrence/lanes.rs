@@ -237,7 +237,7 @@ pub(super) fn emit_warp_load_steps_64_f32(
     hi_reg: &str,
 ) {
     body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_lane"), imm(2)]));
-    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&g_addr), vreg_op("%r_soff")]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(g_addr), vreg_op("%r_soff")]));
     if g_off > 0 {
         body.push(format!("add.u32 %r_saddr, %r_saddr, {g_off};"));
     }
@@ -330,7 +330,7 @@ pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: Re
 pub(super) fn emit_packed_lanes_fetch(body: &mut Vec<String>, words: &[&str], count: usize, pred: &str) {
     let held = &words[..count.div_ceil(2)];
     for word in held {
-        body.emit(Line::scalar(Alu::MovB32, &word, [imm(0)]));
+        body.emit(Line::scalar(Alu::MovB32, word, [imm(0)]));
     }
     match held {
         [word] if count == 1 => {
@@ -354,7 +354,7 @@ pub(super) fn emit_lanes_fetch(
 ) {
     if dtype == ReductionIoDType::F32 {
         for dst in dsts {
-            body.emit(Line::scalar(Alu::MovF32, &dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
         match dsts.len() {
             1 => body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0])),
@@ -398,13 +398,13 @@ pub(super) fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: 
         body.emit(Line::scalar(Alu::MovB32, low, [vreg_op("%b_t")]));
         if let Some(high) = high {
             body.push(format!("and.b32 %b_t, {word}, 0xffff0000;"));
-            body.emit(Line::scalar(Alu::MovB32, &high, [vreg_op("%b_t")]));
+            body.emit(Line::scalar(Alu::MovB32, high, [vreg_op("%b_t")]));
         }
     } else {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: word.into() }));
         body.emit(Line::scalar(Alu::CvtF32F16, low, [vreg_op("%h0")]));
         if let Some(high) = high {
-            body.emit(Line::scalar(Alu::CvtF32F16, &high, [vreg_op("%h1")]));
+            body.emit(Line::scalar(Alu::CvtF32F16, high, [vreg_op("%h1")]));
         }
     }
 }

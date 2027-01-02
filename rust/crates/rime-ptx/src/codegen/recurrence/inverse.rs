@@ -46,7 +46,7 @@ pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar:
     body.emit(Line::scalar(Alu::AddU32, "%r_inv_ptr", [vreg_op(a_addr), vreg_op("%r_inv_idx")]));
     for (k, value) in held.iter().enumerate() {
         body.push(format!("setp.eq.u32 %p_inv_test, %r_inv_k, {k};"));
-        body.emit(Line::scalar(Alu::SelpF32, &value, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_inv_test")]));
+        body.emit(Line::scalar(Alu::SelpF32, value, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_inv_test")]));
     }
     for r in 1..b {
         let mut k = 0u32;

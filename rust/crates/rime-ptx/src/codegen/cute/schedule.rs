@@ -515,7 +515,7 @@ fn emit_phys_elem_addr(
                     body.emit(Line::scalar(Alu::AddU32, dst_smem, [vreg_op(dst_smem), imm(base as u64)]));
                 }
                 if let Some(dr) = dyn_reg {
-                    body.emit(Line::scalar(Alu::AddU32, dst_smem, [vreg_op(dst_smem), vreg_op(&dr)]));
+                    body.emit(Line::scalar(Alu::AddU32, dst_smem, [vreg_op(dst_smem), vreg_op(dr)]));
                 }
                 body.emit(Line::scalar(Alu::AddU32, dst_smem, [vreg_op(dst_smem), vreg_op("%r_smem")]));
             }
@@ -584,8 +584,8 @@ fn emit_tile_axis_terms(
                     GridAxis::Y => "%r_by",
                     GridAxis::Z => "%r_bz",
                 };
-                body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(&breg)]));
-                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step as u64), vreg_op(dst_coord)]));
+                body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(breg)]));
+                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step), vreg_op(dst_coord)]));
             }
             TileIndexSource::GridDiv { axis, div } => {
                 let breg = match axis {
@@ -593,9 +593,9 @@ fn emit_tile_axis_terms(
                     GridAxis::Y => "%r_by",
                     GridAxis::Z => "%r_bz",
                 };
-                body.emit(Line::scalar(Alu::DivU32, "%r_tmp", [vreg_op(&breg), imm(div as u64)]));
+                body.emit(Line::scalar(Alu::DivU32, "%r_tmp", [vreg_op(breg), imm(div as u64)]));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op("%r_tmp")]));
-                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step as u64), vreg_op(dst_coord)]));
+                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step), vreg_op(dst_coord)]));
             }
             TileIndexSource::GridMod { axis, modulus } => {
                 let breg = match axis {
@@ -604,28 +604,28 @@ fn emit_tile_axis_terms(
                     GridAxis::Z => "%r_bz",
                 };
                 if modulus.is_power_of_two() {
-                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op(&breg), imm((modulus - 1) as u64)]));
+                    body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op(breg), imm((modulus - 1) as u64)]));
                 } else {
-                    body.emit(Line::scalar(Alu::RemU32, "%r_tmp", [vreg_op(&breg), imm(modulus as u64)]));
+                    body.emit(Line::scalar(Alu::RemU32, "%r_tmp", [vreg_op(breg), imm(modulus as u64)]));
                 }
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op("%r_tmp")]));
-                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step as u64), vreg_op(dst_coord)]));
+                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step), vreg_op(dst_coord)]));
             }
             TileIndexSource::Const => {
                 if m.step != 0 {
-                    body.emit(Line::scalar(Alu::AddU64, dst_coord, [vreg_op(dst_coord), imm(m.step as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, dst_coord, [vreg_op(dst_coord), imm(m.step)]));
                 }
             }
             TileIndexSource::Loop(depth) => {
-                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op(&format!("%rd_lp{depth}")), imm(m.step as u64), vreg_op(dst_coord)]));
+                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op(&format!("%rd_lp{depth}")), imm(m.step), vreg_op(dst_coord)]));
             }
             TileIndexSource::LoopReverse(depth) => {
                 let trips = active_loop_trips.get(depth as usize).copied().ok_or_else(|| {
                     ScheduleLowerError::Emit(format!("LoopReverse({depth}) outside enclosing loop"))
                 })?;
                 let last = trips.saturating_sub(1);
-                body.emit(Line::scalar(Alu::SubU64, "%rd_tmp", [imm(last as u64), vreg_op(&format!("%rd_lp{depth}"))]));
-                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step as u64), vreg_op(dst_coord)]));
+                body.emit(Line::scalar(Alu::SubU64, "%rd_tmp", [imm(last), vreg_op(&format!("%rd_lp{depth}"))]));
+                body.emit(Line::scalar(Alu::MadLoU64, dst_coord, [vreg_op("%rd_tmp"), imm(m.step), vreg_op(dst_coord)]));
             }
         }
     }
@@ -678,11 +678,11 @@ fn emit_view_elem_addr(
             emit_tile_axis_terms(body, tm, a, "%rd_lcoord", tiled.active_loop_trips)?;
             if needs_tail {
                 let gdim = tm.global_shape[a];
-                body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(gdim as u64)]));
+                body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(gdim)]));
                 body.emit(Line::scalar(Alu::AndPred, "%p_inb", [vreg_op("%p_inb"), vreg_op("%p_tchk")]));
             }
             if glob_phys_s[a] != 1 {
-                body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(glob_phys_s[a] as u64)]));
+                body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(glob_phys_s[a])]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_gidx", [vreg_op("%rd_gidx"), vreg_op("%rd_off")]));
             } else {
                 body.emit(Line::scalar(Alu::AddU64, "%rd_gidx", [vreg_op("%rd_gidx"), vreg_op("%rd_lcoord")]));
@@ -690,7 +690,7 @@ fn emit_view_elem_addr(
         }
         let eb = u64::from(scalar_elem_bytes(view.dtype));
         if eb != 1 {
-            body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_gidx"), imm(eb as u64)]));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_gidx"), imm(eb)]));
             body.emit(Line::scalar(Alu::AddU64, dst_gmem, [vreg_op(&format!("%rd_buf{param_reg_idx}")), vreg_op("%rd_off")]));
         } else {
             body.emit(Line::scalar(Alu::AddU64, dst_gmem, [vreg_op(&format!("%rd_buf{param_reg_idx}")), vreg_op("%rd_gidx")]));
@@ -847,10 +847,10 @@ fn emit_kv_col_pred_inner(
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_lcoord", [vreg_op(col_reg)]));
     emit_tile_axis_terms(body, kv_tm, kv_axis, "%rd_lcoord", active_loop_trips)?;
     if combine_existing {
-        body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(kv_gdim as u64)]));
+        body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(kv_gdim)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_inb", [vreg_op("%p_inb"), vreg_op("%p_tchk")]));
     } else {
-        body.emit(Line::scalar(Alu::SetpLtU64, "%p_inb", [vreg_op("%rd_lcoord"), imm(kv_gdim as u64)]));
+        body.emit(Line::scalar(Alu::SetpLtU64, "%p_inb", [vreg_op("%rd_lcoord"), imm(kv_gdim)]));
     }
     Ok(())
 }
@@ -1134,7 +1134,7 @@ fn emit_store_vec_f32(
         Typed::RedGlobal { op: ins::RedOp::AddF32, addr, src: regs.iter().copied().map(vreg_op).collect() }
     } else if matches!(dst.view.dtype, ScalarDType::Bf16 | ScalarDType::F16) {
         let cvt = if dst.view.dtype == ScalarDType::Bf16 { Alu::CvtBf16x2F32 } else { Alu::CvtF16x2F32 };
-        let src = regs.chunks_exact(2).enumerate().map(|(p, pair)| {
+        let src = regs.as_chunks::<2>().0.iter().enumerate().map(|(p, pair)| {
             let packed = format!("%b_pk{p}");
             body.emit(Line::scalar(cvt, &packed, [vreg_op(pair[1]), vreg_op(pair[0])]));
             ins::Operand::Reg(packed.into())
@@ -1305,8 +1305,8 @@ fn emit_mirrored_store(
     if let Some(index) = linear {
         let width = dst.shape[col];
         body.emit_all([
-            Line::scalar(Alu::DivU32, "%r_lcoord", [vreg_op(&index), imm(width as u64)]),
-            Line::scalar(Alu::RemU32, "%r_lrem", [vreg_op(&index), imm(width as u64)]),
+            Line::scalar(Alu::DivU32, "%r_lcoord", [vreg_op(index), imm(width)]),
+            Line::scalar(Alu::RemU32, "%r_lrem", [vreg_op(index), imm(width)]),
             Line::scalar(Alu::CvtU64U32, "%rd_lcoord", [vreg_op("%r_lcoord")]),
             Line::scalar(Alu::CvtU64U32, "%rd_gidx", [vreg_op("%r_lrem")]),
         ]);
@@ -1326,7 +1326,7 @@ fn emit_mirrored_store(
             (Alu::SetpLtU64, "%rd_gidx", "%rd_lcoord"),
         ] {
             body.emit(Line::scalar(pred, "%p_inb", [vreg_op("%rd_lcoord"), vreg_op("%rd_gidx")]));
-            body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op(&row), imm(side as u64), vreg_op(&column)]));
+            body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op(row), imm(side), vreg_op(column)]));
             body.emit(Line::scalar(Alu::MadLoU64, "%rd_a", [vreg_op("%rd_off"), imm(eb as u64), vreg_op(&format!("%rd_buf{param_reg_idx}"))]));
             emit_store_elem_f32(body, true, true, DrainMode::Store, "%rd_a", dst.dtype, value)?;
         }
@@ -1336,7 +1336,7 @@ fn emit_mirrored_store(
     body.emit_all([
         Line::scalar(Alu::SetpGtU64, "%p_tchk", [vreg_op("%rd_lcoord"), vreg_op("%rd_gidx")]),
         Line::guarded("%p_tchk", false, Typed::Bra { target: done.to_string() }),
-        Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op("%rd_gidx"), imm(side as u64)]),
+        Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op("%rd_gidx"), imm(side)]),
         Line::guarded("%p_tchk", false, Typed::Bra { target: done.to_string() }),
     ]);
     for (reflected, row, column) in [(false, "%rd_lcoord", "%rd_gidx"), (true, "%rd_gidx", "%rd_lcoord")] {
@@ -1344,11 +1344,11 @@ fn emit_mirrored_store(
             body.emit(Line::scalar(Alu::SetpEqU64, "%p_tchk", [vreg_op("%rd_lcoord"), vreg_op("%rd_gidx")]));
             body.emit(Line::guarded("%p_tchk", false, Typed::Bra { target: done.to_string() }));
         }
-        body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op(&row), imm(side as u64), vreg_op(&column)]));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op(row), imm(side), vreg_op(column)]));
         if col == 2 {
             body.emit(Line::scalar(Alu::MovU64, "%rd_a", [imm(0)]));
             emit_tile_axis_terms(body, map, 0, "%rd_a", tiled.active_loop_trips)?;
-            body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_a"), imm((side * side) as u64), vreg_op("%rd_off")]));
+            body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_a"), imm(side * side), vreg_op("%rd_off")]));
         }
         body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(eb as u64)]));
         let val = if let Some((v, input)) = prior {
@@ -1493,7 +1493,7 @@ fn emit_wgmma_2d_row_pair_stores(
     }
     emit_tile_axis_terms(body, tm, row_ax, "%rd_lcoord", active_loop_trips)?;
     if needs_tail {
-        body.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(g_rows as u64)]));
+        body.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(g_rows)]));
         body.emit(Line::guarded("%p_tchk", false, Typed::Bra { target: l_skip.to_string() }));
     }
     let _ = drain_mode;
@@ -1502,7 +1502,7 @@ fn emit_wgmma_2d_row_pair_stores(
         body.emit(Line::scalar(Alu::MovU64, "%rd_off", [imm(0)]));
         emit_tile_axis_terms(body, tm, b_ax, "%rd_off", active_loop_trips)?;
         if needs_tail {
-            body.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op("%rd_off"), imm(tm.global_shape[b_ax] as u64)]));
+            body.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op("%rd_off"), imm(tm.global_shape[b_ax])]));
             body.emit(Line::guarded("%p_tchk", false, Typed::Bra { target: l_skip.to_string() }));
         }
         body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(g_rows.saturating_mul(g_cols))]));
@@ -1516,24 +1516,24 @@ fn emit_wgmma_2d_row_pair_stores(
     }
     emit_tile_axis_terms(body, tm, col_ax, "%rd_gidx", active_loop_trips)?;
     if batch_plane_off {
-        body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(g_cols as u64), vreg_op("%rd_off")]));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(g_cols), vreg_op("%rd_off")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op("%rd_gidx")]));
     } else {
-        body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(g_cols as u64), vreg_op("%rd_gidx")]));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(g_cols), vreg_op("%rd_gidx")]));
     }
-    body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(eb as u64)]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(eb)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_a", [vreg_op(&format!("%rd_buf{param_reg_idx}")), vreg_op("%rd_off")]));
     let col_stride_bytes = 8 * eb;
     for (g, (r0, r1)) in pairs.iter().enumerate() {
         if g > 0 {
-            body.emit(Line::scalar(Alu::AddU64, "%rd_a", [vreg_op("%rd_a"), imm(col_stride_bytes as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_a", [vreg_op("%rd_a"), imm(col_stride_bytes)]));
         }
         if needs_tail {
             if g == 0 {
-                body.emit(Line::scalar(Alu::SetpLtU64, "%p_inb", [vreg_op("%rd_gidx"), imm(g_cols as u64)]));
+                body.emit(Line::scalar(Alu::SetpLtU64, "%p_inb", [vreg_op("%rd_gidx"), imm(g_cols)]));
             } else {
                 body.emit(Line::scalar(Alu::AddU64, "%rd_tmp", [vreg_op("%rd_gidx"), imm((g * 8) as u64)]));
-                body.emit(Line::scalar(Alu::SetpLtU64, "%p_inb", [vreg_op("%rd_tmp"), imm(g_cols as u64)]));
+                body.emit(Line::scalar(Alu::SetpLtU64, "%p_inb", [vreg_op("%rd_tmp"), imm(g_cols)]));
             }
         }
         emit_wgmma_pair_global_store(body, dst_v.dtype, needs_tail, "%rd_a", (r0, r1));
@@ -1724,16 +1724,16 @@ fn emit_product_hook_coords(
         if let Some(tm) = tm_opt {
             emit_tile_axis_terms(b, tm, axis, wide, active_loop_trips)?;
             if hook_guarded {
-                b.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op(&wide), imm(gshape[axis] as u64)]));
+                b.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op(wide), imm(gshape[axis])]));
                 b.emit(Line::guarded("%p_tchk", false, Typed::Bra { target: l_skip.to_string() }));
             }
         }
-        b.emit(Line::scalar(Alu::CvtU32U64, &dst_u32, [vreg_op(&wide)]));
+        b.emit(Line::scalar(Alu::CvtU32U64, dst_u32, [vreg_op(wide)]));
         if !is_col && !is_row {
             if axis + 3 == rank {
                 b.emit(Line::scalar(Alu::MovU32, "%r_group", [vreg_op("%r_tmp")]));
             } else {
-                b.emit(Line::scalar(Alu::MadLoU32, "%r_group", [vreg_op("%r_tmp"), imm(group_stride as u64), vreg_op("%r_group")]));
+                b.emit(Line::scalar(Alu::MadLoU32, "%r_group", [vreg_op("%r_tmp"), imm(group_stride), vreg_op("%r_group")]));
             }
             group_stride = group_stride.saturating_mul(gshape[axis]);
         }
@@ -4793,7 +4793,7 @@ fn lower_tiled_schedule_impl(
             body.emit(Line::scalar(Alu::CvtU32U64, "%r_rcur", [vreg_op(&format!("%rd_lp{}", p.depth))]));
             if p.outer_k > 0 {
                 body.emit(Line::scalar(Alu::CvtU32U64, "%r_rpar", [vreg_op("%rd_lp0")]));
-                body.emit(Line::scalar(Alu::MadLoU32, "%r_rcur", [vreg_op("%r_rpar"), imm(p.outer_k as u64), vreg_op("%r_rcur")]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_rcur", [vreg_op("%r_rpar"), imm(p.outer_k), vreg_op("%r_rcur")]));
             }
             body.emit(Line::scalar(Alu::SubU32, "%r_rcur", [vreg_op("%r_rcur"), imm(1)]));
             if p.stages.is_power_of_two() {
@@ -4869,7 +4869,7 @@ fn lower_tiled_schedule_impl(
                 for (gi, g) in wg_setmaxnreg_groups.iter().enumerate() {
                     body.emit(Line::Label(format!("L_WG_{gi}")));
                     if let Some((raise, regs)) = g.delta {
-                        body.emit(Line::instruction(Typed::SetMaxNReg { raise, count: regs.into() }));
+                        body.emit(Line::instruction(Typed::SetMaxNReg { raise, count: regs }));
                     }
                     if g.roles.len() == 1 {
                         body.emit(Line::instruction(Typed::Bra { target: format!("L_ROLE_{}", g.roles[0]) }));
@@ -7268,11 +7268,11 @@ fn lower_tiled_schedule_impl(
                                             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(d_base as u64)]));
                                         }
                                         if let Some(dr) = dst_dyn_reg {
-                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op(&dr)]));
+                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op(dr)]));
                                         }
                                         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_smem")]));
                                     }
-                                    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op(&src_reg)], addr: ins::Addr::from("%r_saddr") }));
+                                    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op(src_reg)], addr: ins::Addr::from("%r_saddr") }));
                                 } else {
                                     used_h_pair = true;
                                     body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_k"), imm(128), vreg_op("%r_i")]));
@@ -7348,7 +7348,7 @@ fn lower_tiled_schedule_impl(
                                 )
                             } else {
                                 if dst_col_major {
-                                    b.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_col"), imm(src_v.shape[0] as u64), vreg_op("%r_row")]));
+                                    b.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_col"), imm(src_v.shape[0]), vreg_op("%r_row")]));
                                 } else {
                                     b.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_row"), imm(n_cols as u64), vreg_op("%r_col")]));
                                 }
@@ -7382,20 +7382,20 @@ fn lower_tiled_schedule_impl(
                                 b.emit(Line::scalar(Alu::AddU64, "%rd_lcoord", [vreg_op("%rd_lcoord"), vreg_op("%rd_tmp")]));
                                 b.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op("%r_col")]));
                                 b.emit(Line::scalar(Alu::AddU64, "%rd_gidx", [vreg_op("%rd_gidx"), vreg_op("%rd_tmp")]));
-                                b.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(side as u64), vreg_op("%rd_gidx")]));
+                                b.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_lcoord"), imm(side), vreg_op("%rd_gidx")]));
                                 b.emit(Line::scalar(Alu::MadLoU64, "%rd_a", [vreg_op("%rd_off"), imm(4), vreg_op(&format!("%rd_buf{idx}"))]));
                                 b.emit(Line::guarded("%p_inb", false, Typed::Store {
                                     space: ins::Space::Global, ty: PtxTy::F32, addr: "%rd_a".into(),
                                     src: regs.iter().map(|v| vreg_op(v)).collect(),
                                 }));
                                 // Keep exactly one writer per cell on the diagonal tile.
-                                b.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_gidx"), imm(side as u64), vreg_op("%rd_lcoord")]));
+                                b.emit(Line::scalar(Alu::MadLoU64, "%rd_off", [vreg_op("%rd_gidx"), imm(side), vreg_op("%rd_lcoord")]));
                                 b.emit(Line::scalar(Alu::MadLoU64, "%rd_a", [vreg_op("%rd_off"), imm(4), vreg_op(&format!("%rd_buf{idx}"))]));
                                 for (lane, value) in regs.iter().enumerate() {
                                     if lane != 0 {
-                                        b.emit(Line::scalar(Alu::AddU64, "%rd_a", [vreg_op("%rd_a"), imm((4 * side) as u64)]));
+                                        b.emit(Line::scalar(Alu::AddU64, "%rd_a", [vreg_op("%rd_a"), imm(4 * side)]));
                                     }
-                                    b.emit(Line::guarded("%p_tchk", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&value)], addr: ins::Addr::from("%rd_a") }));
+                                    b.emit(Line::guarded("%p_tchk", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(value)], addr: ins::Addr::from("%rd_a") }));
                                 }
                                 Ok(())
                             } else {
@@ -7485,7 +7485,7 @@ fn lower_tiled_schedule_impl(
                                             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(s_base as u64)]));
                                         }
                                         if let Some(dr) = src_dyn_reg {
-                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op(&dr)]));
+                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op(dr)]));
                                         }
                                         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_smem")]));
                                     }
@@ -8639,7 +8639,7 @@ fn lower_tiled_schedule_impl(
                             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_lcoord", [vreg_op("%r_k")]));
                             emit_tile_axis_terms(body, kv_tm, kv_axis, "%rd_lcoord", tiled_ctx.active_loop_trips)?;
                             if need_tail {
-                                body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(kv_gdim as u64)]));
+                                body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_lcoord"), imm(kv_gdim)]));
                                 body.emit(Line::scalar(Alu::AndPred, "%p_vld", [vreg_op("%p_vld"), vreg_op("%p_tchk")]));
                             }
                         } else if need_kv_pos {
@@ -8701,7 +8701,7 @@ fn lower_tiled_schedule_impl(
                         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_qpos", [vreg_op("%r_row")]));
                         emit_tile_axis_terms(&mut body, q_tm, q_axis, "%rd_qpos", tiled_ctx.active_loop_trips)?;
                         if need_tail {
-                            body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_qpos"), imm(q_gdim as u64)]));
+                            body.emit(Line::scalar(Alu::SetpLtU64, "%p_tchk", [vreg_op("%rd_qpos"), imm(q_gdim)]));
                             body.emit(Line::scalar(Alu::AndPred, "%p_qok", [vreg_op("%p_qok"), vreg_op("%p_tchk")]));
                         }
                     } else if need_kv_pos {
@@ -9180,7 +9180,7 @@ fn lower_tiled_schedule_impl(
                             store(&mut body, *dst, "%r_idx", "%f_a", drain_mode)?;
                         } else {
                             let rhs = if x.is_some() { "%f_b" } else { "%f_a" };
-                            body.emit(Line::scalar(Alu::FmaF32, "%f_acc", [vreg_op("%f_a"), vreg_op(&rhs), vreg_op("%f_acc")]));
+                            body.emit(Line::scalar(Alu::FmaF32, "%f_acc", [vreg_op("%f_a"), vreg_op(rhs), vreg_op("%f_acc")]));
                         }
                         body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
                         body.emit(Line::instruction(Typed::Bra { target: start.to_string() }));
@@ -9785,7 +9785,7 @@ fn lower_tiled_schedule_impl(
                                 }
                                 ScalarDType::Bf16 | ScalarDType::F16 => {
                                     let cvt = if out_v.dtype == ScalarDType::Bf16 { Alu::CvtBf16x2F32 } else { Alu::CvtF16x2F32 };
-                                    for (p, pair) in out_regs.chunks_exact(2).enumerate() {
+                                    for (p, pair) in out_regs.as_chunks::<2>().0.iter().enumerate() {
                                         b.emit(Line::scalar(cvt, &format!("%hkw{p}"), [vreg_op(&pair[1]), vreg_op(&pair[0])]));
                                     }
                                     b.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op("%hkw0"), vreg_op("%hkw1"), vreg_op("%hkw2"), vreg_op("%hkw3")], addr: ins::Addr::from("%rd_a") }));
@@ -9866,24 +9866,24 @@ fn lower_tiled_schedule_impl(
                         } else {
                             ("%r_tmp", "%rd_group")
                         };
-                        body.emit(Line::scalar(Alu::RemU32, &local, [vreg_op("%r_lrem"), imm(dim as u64)]));
+                        body.emit(Line::scalar(Alu::RemU32, local, [vreg_op("%r_lrem"), imm(dim)]));
                         if axis != 0 {
-                            body.emit(Line::scalar(Alu::DivU32, "%r_lrem", [vreg_op("%r_lrem"), imm(dim as u64)]));
+                            body.emit(Line::scalar(Alu::DivU32, "%r_lrem", [vreg_op("%r_lrem"), imm(dim)]));
                         }
                         if let Some(&tm) = tile_map_by_id.get(output) {
-                            body.emit(Line::scalar(Alu::CvtU64U32, &wide, [vreg_op(&local)]));
+                            body.emit(Line::scalar(Alu::CvtU64U32, wide, [vreg_op(local)]));
                             emit_tile_axis_terms(&mut body, tm, axis, wide, tiled_ctx.active_loop_trips)?;
                             if hook_guarded {
                                 body.emit(Line::scalar(Alu::SetpGeU64, "%p_tchk", [vreg_op(wide), imm(gshape[axis] as u64)]));
                                 body.emit(Line::guarded("%p_tchk", false, Typed::Bra { target: l_ewn.to_string() }));
                             }
-                            body.emit(Line::scalar(Alu::CvtU32U64, &local, [vreg_op(&wide)]));
+                            body.emit(Line::scalar(Alu::CvtU32U64, local, [vreg_op(wide)]));
                         }
                         if !is_col && !is_row {
                             if axis + 3 == rank {
                                 body.emit(Line::scalar(Alu::MovU32, "%r_group", [vreg_op("%r_tmp")]));
                             } else {
-                                body.emit(Line::scalar(Alu::MadLoU32, "%r_group", [vreg_op("%r_tmp"), imm(group_stride as u64), vreg_op("%r_group")]));
+                                body.emit(Line::scalar(Alu::MadLoU32, "%r_group", [vreg_op("%r_tmp"), imm(group_stride), vreg_op("%r_group")]));
                             }
                             group_stride = group_stride.saturating_mul(gshape[axis]);
                         }
@@ -10191,7 +10191,7 @@ fn lower_tiled_schedule_impl(
                             && work::published_tiles(launch, schedule.cluster, work::group_width(launch.axis, schedule.cta_group)).is_some()
                         {
                             let coord = ["%r_bx", "%r_by", "%r_bz"][launch.axis.index()];
-                            body.emit(Line::scalar(Alu::SetpLtU32, "%p_work_store", [vreg_op(&coord), vreg_op("%r_work_publish")]));
+                            body.emit(Line::scalar(Alu::SetpLtU32, "%p_work_store", [vreg_op(coord), vreg_op("%r_work_publish")]));
                         }
                     }
                     active_loops.push((id, depth as u32, trips, async_kind, loop_dom));
@@ -10235,12 +10235,12 @@ fn lower_tiled_schedule_impl(
                     }
                     emit_cp_async_commit(&mut body);
                     body.emit(Line::Label(format!("L_LP_{id}")));
-                    body.emit(Line::scalar(Alu::SetpGeU64, "%p_done", [vreg_op(&format!("%rd_lp{depth}")), imm(acp.trips as u64)]));
+                    body.emit(Line::scalar(Alu::SetpGeU64, "%p_done", [vreg_op(&format!("%rd_lp{depth}")), imm(acp.trips)]));
                     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_LPE_{id}") }));
                     // Software-pipelined lookahead: issue K-step `lp + 1` into `stage[(lp + 1) & 1]`
                     // while keeping `wait_group 1` so `stage[lp & 1]` arrives with step `lp + 1` in flight.
                     body.emit(Line::scalar(Alu::AddU64, &format!("%rd_lp{depth}"), [vreg_op(&format!("%rd_lp{depth}")), imm(1)]));
-                    body.emit(Line::scalar(Alu::SetpGeU64, "%p_rskip", [vreg_op(&format!("%rd_lp{depth}")), imm(acp.trips as u64)]));
+                    body.emit(Line::scalar(Alu::SetpGeU64, "%p_rskip", [vreg_op(&format!("%rd_lp{depth}")), imm(acp.trips)]));
                     body.emit(Line::guarded("%p_rskip", false, Typed::Bra { target: format!("L_ACP_LAST_{id}") }));
                     for c in &acp.copies {
                         emit_role_local_tid(&mut body, span, "%r_i");

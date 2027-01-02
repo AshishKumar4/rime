@@ -717,7 +717,7 @@ fn replace_tokens(
 }
 
 fn chunk_start(body: &mut Vec<String>, src: &str, stride_bytes: u64) {
-    body.emit(Line::scalar(Alu::MulLoU64, "%rd_src", [vreg_op("%rd_row"), imm(stride_bytes as u64)]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_src", [vreg_op("%rd_row"), imm(stride_bytes)]));
     body.push(format!("add.u64 %rd_src, %rd_src, {src};"));
 }
 
@@ -1964,7 +1964,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     // with no store clears only its own unused slot. No CTA reads another CTA's output.
     let clear_slot = |body: &mut Vec<String>| {
         for value in QUAD {
-            body.emit(Line::scalar(Alu::MovF32, &value, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, value, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
         emit_each_quad(body, dk, bv, THREADS, "HZ", |body| {
             emit_slot_element(body, dv);
@@ -2007,7 +2007,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         carry.state(body, tag, Access::Write, |body, values, _| {
             let n = values.len();
             for value in values {
-                body.emit(Line::scalar(Alu::MovF32, &value, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, value, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             }
             if let Some(base) = source {
                 body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
@@ -2140,7 +2140,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         if matches!(req.decay, DecayKind::PerKeyDim) && !terminal_g {
             let stride_bytes = u64::from(hv) * u64::from(dk) * 4;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", layout.g_off));
-            body.emit(Line::scalar(Alu::MulLoU64, "%rd_load_src", [vreg_op("%rd_load"), imm(stride_bytes as u64)]));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_load_src", [vreg_op("%rd_load"), imm(stride_bytes)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_load_src", [vreg_op("%rd_load_src"), vreg_op("%rd_g")]));
             emit_copy_rows(
                 body, "%rd_load_src", "%r_load_dst", c, dk * 4, dk * 4, stride_bytes,
@@ -3920,7 +3920,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", beta.join(", ")));
         }
         for sum in sums {
-            body.emit(Line::scalar(Alu::MovF32, &sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
         body.emit(Line::Label(format!("L_CS_{tag}")));
         body.push(format!("mad.lo.u32 %r_idx, %r_lr, {c}, %r_lc;"));

@@ -288,7 +288,7 @@ fn off_diagonal(
         body.emit(Line::scalar(Alu::AddU32, "%r_quad_y", [vreg_op("%r_tile_y"), vreg_op("%r_bit")]));
         for panel in 0..max_panels {
             if panel == 2 && let Some(wp) = wide_pred {
-                body.emit(Line::guarded(&wp, true, Typed::Bra { target: "L_OUTER_DONE".into() }));
+                body.emit(Line::guarded(wp, true, Typed::Bra { target: "L_OUTER_DONE".into() }));
             }
             body.emit(Line::scalar(Alu::AddU32, "%r_quad_x", [vreg_op("%r_tile_x"), imm((panel * 8) as u64)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_quad_x", [vreg_op("%r_quad_x"), vreg_op("%r_part")]));

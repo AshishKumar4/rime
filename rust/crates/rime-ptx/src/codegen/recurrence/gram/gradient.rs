@@ -76,7 +76,7 @@ fn shfl_quad(body: &mut Vec<String>, src: Quad, dst: Quad, lane_reg: &str) {
     for (s, d) in src.into_iter().zip(dst) {
         body.push(format!("mov.b32 %b_shfl_in, {s};"));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: vreg_op(lane_reg), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-        body.emit(Line::scalar(Alu::MovB32, &d, [vreg_op("%b_shfl_out")]));
+        body.emit(Line::scalar(Alu::MovB32, d, [vreg_op("%b_shfl_out")]));
     }
 }
 
@@ -828,7 +828,7 @@ pub(in crate::codegen::recurrence) fn pull(
     }
     if use_tc_offdiag.is_some() {
         for r in ROW.into_iter().chain(COLUMN) {
-            body.emit(Line::scalar(Alu::MovF32, &r, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, r, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
     } else {
         block.product(body, false, right);

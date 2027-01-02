@@ -1405,13 +1405,13 @@ fn emit_scan_combine(
             body.emit(Line::scalar(Alu::Lg2F32, "%f_df", [vreg_op("%f_df")]));
             body.emit(Line::scalar(Alu::MulF32, "%f_df", [vreg_op("%f_df"), ins::Operand::Imm(ins::Imm::F32(0x3f317218))]));
             body.emit(Line::scalar(Alu::AddF32, "%f_df", [vreg_op("%f_mx"), vreg_op("%f_df")]));
-            body.emit(Line::scalar(Alu::SelpF32, &dst_b, [vreg_op("%f_mx"), vreg_op("%f_df"), vreg_op("%p_ninf")]));
+            body.emit(Line::scalar(Alu::SelpF32, dst_b, [vreg_op("%f_mx"), vreg_op("%f_df"), vreg_op("%p_ninf")]));
         }
         (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Affine) => {
             // `(lhs_a, lhs_b) ∘ (rhs_a, rhs_b) = (lhs_a * rhs_a, rhs_a * lhs_b + rhs_b)`
             body.push(format!("fma.rn.f32 %f_nb, {rhs_a}, {lhs_b}, {rhs_b};"));
             body.push(format!("mul.f32 {dst_a}, {lhs_a}, {rhs_a};"));
-            body.emit(Line::scalar(Alu::MovF32, &dst_b, [vreg_op("%f_nb")]));
+            body.emit(Line::scalar(Alu::MovF32, dst_b, [vreg_op("%f_nb")]));
         }
         _ => unreachable!("validated by validate_scan_mode"),
     }

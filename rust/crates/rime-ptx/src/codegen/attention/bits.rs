@@ -420,10 +420,10 @@ fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u
                 ));
                 if warp == 0 {
                     body.emit_all([
-                        Line::scalar(Alu::MovU32, &lo0, [vreg_op("%r_b0")]),
-                        Line::scalar(Alu::MovU32, &hi0, [vreg_op("%r_b1")]),
-                        Line::scalar(Alu::MovU32, &lo1, [vreg_op("%r_b2")]),
-                        Line::scalar(Alu::MovU32, &hi1, [vreg_op("%r_b3")]),
+                        Line::scalar(Alu::MovU32, lo0, [vreg_op("%r_b0")]),
+                        Line::scalar(Alu::MovU32, hi0, [vreg_op("%r_b1")]),
+                        Line::scalar(Alu::MovU32, lo1, [vreg_op("%r_b2")]),
+                        Line::scalar(Alu::MovU32, hi1, [vreg_op("%r_b3")]),
                     ]);
                 } else {
                     body.extend([
@@ -445,8 +445,8 @@ fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u
                 ));
                 if warp == 0 {
                     body.emit_all([
-                        Line::scalar(Alu::MovU32, &lo0, [vreg_op("%r_b0")]),
-                        Line::scalar(Alu::MovU32, &hi0, [vreg_op("%r_b1")]),
+                        Line::scalar(Alu::MovU32, lo0, [vreg_op("%r_b0")]),
+                        Line::scalar(Alu::MovU32, hi0, [vreg_op("%r_b1")]),
                     ]);
                 } else {
                     body.extend([format!("min.s32 {lo0}, {lo0}, %r_b0;"), format!("max.s32 {hi0}, {hi0}, %r_b1;")]);

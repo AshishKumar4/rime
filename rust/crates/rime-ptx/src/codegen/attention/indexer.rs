@@ -951,7 +951,7 @@ fn emit_stage_tile(
     let elem_bytes = if vec8 { 16u32 } else { 2u32 };
     let needs_loop = total > n_threads;
     let store_lbl = format!("L_{prefix}_ST");
-    body.emit(Line::scalar(Alu::MovU32, "%r_idx", [vreg_op(&tid_reg)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_idx", [vreg_op(tid_reg)]));
     if needs_loop {
         body.emit(Line::Label(format!("L_{prefix}")));
     }
@@ -1706,7 +1706,7 @@ fn emit_ws_producer(
         emit_prod_h_tail(body);
     } else {
         if q_tma {
-            body.emit(Line::scalar(Alu::SetpEqU32, "%p_p0", [vreg_op(&ptid_reg), imm(0)]));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%p_p0", [vreg_op(ptid_reg), imm(0)]));
         }
         body.emit_all([
             Line::scalar(Alu::MovU32, "%r_h", [imm(0)]),

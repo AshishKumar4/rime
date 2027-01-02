@@ -374,7 +374,7 @@ pub(crate) fn emit_tmem_probabilities_f32x2(
             let acc = if (p & 1) == 0 { "%rd_rsum0" } else { "%rd_rsum1" };
             body.emit_all([
                 Line::instruction(Typed::Pack { wide: true, dst: format!("%rd_v{p}").into(), srcs: vec![format!("%f_s{c}").into(), format!("%f_s{}", c + 1).into()] }),
-                Line::scalar(Alu::AddF32x2, &acc, [vreg_op(&acc), vreg_op(&format!("%rd_v{p}"))]),
+                Line::scalar(Alu::AddF32x2, acc, [vreg_op(acc), vreg_op(&format!("%rd_v{p}"))]),
                 Line::scalar(cvt, &format!("%r_p{}", g8 * 4 + p), [vreg_op(&format!("%f_s{}", c + 1)), vreg_op(&format!("%f_s{c}"))]),
             ]);
         }
@@ -434,12 +434,12 @@ pub(crate) fn emit_two_row_stmatrix(
     ]);
     if wcol_in_atom {
         body.emit(Line::scalar(Alu::MadLoU32, "%r_fs_atom", [vreg_op("%r_wcol"), imm(part_bytes as u64), vreg_op("%r_fs_atom")]));
-        body.emit(Line::scalar(Alu::MovU32, "%r_fs_col", [vreg_op(&dst_base_reg)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_fs_col", [vreg_op(dst_base_reg)]));
     } else if grid_cols > 1 {
         let wcol_box = (part_bytes / atom) * rows * atom;
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_fs_col", [vreg_op("%r_wcol"), imm(wcol_box as u64), vreg_op(&dst_base_reg)]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_fs_col", [vreg_op("%r_wcol"), imm(wcol_box as u64), vreg_op(dst_base_reg)]));
     } else {
-        body.emit(Line::scalar(Alu::MovU32, "%r_fs_col", [vreg_op(&dst_base_reg)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_fs_col", [vreg_op(dst_base_reg)]));
     }
     for q in 0..(part / 16) {
         let (br0, br1) = ((2 * q) * 4, (2 * q + 1) * 4);
@@ -485,7 +485,7 @@ pub(crate) fn emit_panel_slice(
         Line::scalar(Alu::AndB32, "%r_dq_y", [vreg_op("%r_dq_y"), imm(swizzle.tma_xor_mask() as u64)]),
         Line::scalar(Alu::ShlB32, "%r_dq_at", [vreg_op("%r_col_lane"), imm(3)]),
         Line::scalar(Alu::XorB32, "%r_dq_y", [vreg_op("%r_dq_y"), vreg_op("%r_dq_at")]),
-        Line::scalar(Alu::AddU32, "%r_dq_l0", [vreg_op("%r_dq_line0"), vreg_op(&dq_stage_base)]),
+        Line::scalar(Alu::AddU32, "%r_dq_l0", [vreg_op("%r_dq_line0"), vreg_op(dq_stage_base)]),
     ]);
     for g in 0..len / 8 {
         let at = 4 * (col0 + 8 * g);

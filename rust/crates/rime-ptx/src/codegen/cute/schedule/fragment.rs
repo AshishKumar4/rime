@@ -151,11 +151,11 @@ fn emit_window(
         let offset = window.offset[0] + panel * layout.rows;
         let mut row = origin;
         if offset != 0 {
-            body.emit(Line::scalar(Alu::AddU32, "%r_window_row", [vreg_op(&row), imm(offset as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_window_row", [vreg_op(row), imm(offset as u64)]));
             row = "%r_window_row";
         }
         if window.partition == Some(Partition::Rows) {
-            body.emit(Line::scalar(Alu::MadLoU32, "%r_window_row", [vreg_op("%r_rank"), imm(layout.rows as u64), vreg_op(&row)]));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_window_row", [vreg_op("%r_rank"), imm(layout.rows as u64), vreg_op(row)]));
             row = "%r_window_row";
         }
         let at = match window.rows {
@@ -1024,7 +1024,7 @@ pub(crate) fn emit_tmem_double_buf_drain_chunks<C, B: crate::codegen::inst::Emit
         return None;
     }
     if let Some(acc) = acc_pred {
-        body.emit(Line::guarded(&acc, true, Typed::Bra { target: format!("L_TMEM_SKIP_LD_{tag}") }));
+        body.emit(Line::guarded(acc, true, Typed::Bra { target: format!("L_TMEM_SKIP_LD_{tag}") }));
     }
     let double = chunks.len() >= 2;
     if double {
@@ -1047,7 +1047,7 @@ pub(crate) fn emit_tmem_double_buf_drain_chunks<C, B: crate::codegen::inst::Emit
     let drained = body.position();
     let done_lbl = format!("L_TMEM_DONE_{tag}");
     if let Some(acc) = acc_pred {
-        body.emit(Line::guarded(&acc, true, Typed::Bra { target: format!("L_TMEM_ZERO_{tag}") }));
+        body.emit(Line::guarded(acc, true, Typed::Bra { target: format!("L_TMEM_ZERO_{tag}") }));
     }
     if double {
         let penult = chunks.len() - 2;
@@ -1144,8 +1144,8 @@ pub(crate) fn emit_softcap_from_z_f32(
             body.emit(Line::scalar(Alu::AddF32, "%f_sc_den", [vreg_op("%f_sc_e"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))])); // 1 + e ∈ [1, 2]
             body.emit(Line::scalar(Alu::RcpFtzF32, "%f_tmp", [vreg_op("%f_sc_den")]));
             body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), vreg_op("%f_tmp")]));
-            body.emit(Line::scalar(Alu::MulF32, &dcap, [vreg_op("%f_sc_e"), ins::Operand::Imm(ins::Imm::F32(0x40800000))]));
-            body.emit(Line::scalar(Alu::MulF32, &dcap, [vreg_op(&dcap), vreg_op("%f_tmp")]));
+            body.emit(Line::scalar(Alu::MulF32, dcap, [vreg_op("%f_sc_e"), ins::Operand::Imm(ins::Imm::F32(0x40800000))]));
+            body.emit(Line::scalar(Alu::MulF32, dcap, [vreg_op(dcap), vreg_op("%f_tmp")]));
         }
     } else {
         let c1 = ((-1.0_f64 / 3.0_f64) as f32).to_bits();
@@ -1160,8 +1160,8 @@ pub(crate) fn emit_softcap_from_z_f32(
         body.emit(Line::scalar(Alu::DivF32, "%f_sc_den", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_sc_den")])); // 1 / (1 + e)
         if let Some(dcap) = dcap_out_reg {
             body.emit(Line::scalar(Alu::MulF32, "%f_t", [vreg_op("%f_sc_den"), vreg_op("%f_sc_den")]));
-            body.emit(Line::scalar(Alu::MulF32, &dcap, [vreg_op("%f_sc_e"), ins::Operand::Imm(ins::Imm::F32(0x40800000))]));
-            body.emit(Line::scalar(Alu::MulF32, &dcap, [vreg_op(&dcap), vreg_op("%f_t")]));
+            body.emit(Line::scalar(Alu::MulF32, dcap, [vreg_op("%f_sc_e"), ins::Operand::Imm(ins::Imm::F32(0x40800000))]));
+            body.emit(Line::scalar(Alu::MulF32, dcap, [vreg_op(dcap), vreg_op("%f_t")]));
         }
         body.emit(Line::scalar(Alu::SubF32, "%f_sc_e", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_sc_e")])); // 1 - e
         body.emit(Line::scalar(Alu::MulF32, "%f_t", [vreg_op("%f_sc_e"), vreg_op("%f_sc_den")])); // exp-branch tanh(|z|)
@@ -1187,8 +1187,8 @@ pub(crate) fn emit_softcap_from_z_f32(
 
 pub(crate) fn emit_stats_row_offset(body: &mut impl crate::codegen::inst::EmitPtx, (bh, tok): (&str, &str), tmp: &str) {
     body.emit_all([
-        Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(&bh), vreg_op("%r_seq_q")]),
-        Line::scalar(Alu::CvtU64U32, tmp, [vreg_op(&tok)]),
+        Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(bh), vreg_op("%r_seq_q")]),
+        Line::scalar(Alu::CvtU64U32, tmp, [vreg_op(tok)]),
         Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op(tmp)]),
         Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_off"), imm(2)]),
     ]);

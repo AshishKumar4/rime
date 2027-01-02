@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn a_printed_place_is_the_place() {
         let (rows, blocks, threads) = (260u32, 7u32, 8u32);
-        let mut body = Vec::new();
+        let mut body = Vec::<String>::new();
         emit_place(&mut body, "%rd2", ("%r1", "%r2", "%r3"), ["%r4", "%r5"], "%rd3");
         let ptx = format!(
             ".visible .entry place(.param .u64 out, .param .u32 blocks)\n{{\n\

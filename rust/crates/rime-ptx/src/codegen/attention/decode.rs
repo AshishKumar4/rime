@@ -656,7 +656,7 @@ fn emit_row(body: &mut Vec<String>, first: &str, within: &[(&str, &str)]) {
 
 /// Puts the address of row `%rd_row` of the buffer at `base` in `dst`.
 fn emit_row_address(body: &mut Vec<String>, dst: &str, base: &str, row_bytes: u64) {
-    body.emit(Line::scalar(Alu::MulLoU64, dst, [vreg_op("%rd_row"), imm(row_bytes as u64)]));
+    body.emit(Line::scalar(Alu::MulLoU64, dst, [vreg_op("%rd_row"), imm(row_bytes)]));
     body.push(format!("add.u64 {dst}, {base}, {dst};"));
 }
 
@@ -889,7 +889,7 @@ fn build_vec_gqa_decode_kernel(
             }
             let row_bytes = u64::from(bb.width) * if bb.bf16 { 2u64 } else { 4u64 };
             body.emit_all([
-                Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(row_bytes as u64)]),
+                Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(row_bytes)]),
                 Line::scalar(Alu::AddU64, &format!("%rd_brow{g}"), [vreg_op("%rd_bias"), vreg_op("%rd_off")]),
             ]);
         }
@@ -1503,7 +1503,7 @@ fn build_vec_gqa_decode_kernel(
                     "%r_warp"
                 };
                 body.emit_all([
-                    Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op(&slot_reg), imm((dv * 4) as u64), vreg_op("%r_q_base")]),
+                    Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op(slot_reg), imm((dv * 4) as u64), vreg_op("%r_q_base")]),
                     Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_soff")]),
                 ]);
             };
@@ -2304,7 +2304,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         Line::guarded("%p_ddone", false, Typed::Bra { target: "L_EXIT".into() }),
     ]);
     for sum in &sums[..width as usize] {
-        body.emit(Line::scalar(Alu::MovF32, &sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     body.emit_all([
         Line::scalar(Alu::MovU32, "%r_saddr", [vreg_op("%r_smem_base")]),

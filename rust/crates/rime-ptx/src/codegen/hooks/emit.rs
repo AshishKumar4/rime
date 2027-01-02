@@ -869,14 +869,14 @@ fn emit_unary(body: &mut impl EmitPtx, op: Unary, a: &str, dst: &str, accurate: 
         Unary::Abs => body.emit(PtxStmt::scalar(Alu::AbsF32, dst, [vreg_op(a)])),
         Unary::Exp => {
             body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(a), f32_bits(LOG2_E)]));
-            body.emit(PtxStmt::scalar(exp2, &dst, [vreg_op(&t0)]));
+            body.emit(PtxStmt::scalar(exp2, dst, [vreg_op(&t0)]));
         }
-        Unary::Exp2 => body.emit(PtxStmt::scalar(exp2, &dst, [vreg_op(a)])),
+        Unary::Exp2 => body.emit(PtxStmt::scalar(exp2, dst, [vreg_op(a)])),
         Unary::Log => {
             body.emit(PtxStmt::scalar(log2, &t0, [vreg_op(a)]));
             body.emit(PtxStmt::scalar(Alu::MulF32, dst, [vreg_op(&t0), f32_bits(LN_2)]));
         }
-        Unary::Log2 => body.emit(PtxStmt::scalar(log2, &dst, [vreg_op(a)])),
+        Unary::Log2 => body.emit(PtxStmt::scalar(log2, dst, [vreg_op(a)])),
         Unary::Sqrt => body.emit(PtxStmt::scalar(Alu::SqrtF32, dst, [vreg_op(a)])),
         Unary::Rsqrt if accurate => {
             body.emit(PtxStmt::scalar(Alu::SqrtF32, &t0, [vreg_op(a)]));

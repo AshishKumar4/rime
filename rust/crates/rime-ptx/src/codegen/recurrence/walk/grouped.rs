@@ -280,7 +280,7 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_z")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.push(format!("mul.lo.u64 %rd_el, %rd_el, {program_bytes};"));
-            body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_y"), imm(row_bytes as u64)]));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_y"), imm(row_bytes)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_x"), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));

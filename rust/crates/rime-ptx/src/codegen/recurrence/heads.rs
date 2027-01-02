@@ -714,7 +714,7 @@ pub(super) fn emit_row_address(
     element: u32,
 ) {
     body.push(format!("cvt.u64.u32 %rd_off, {row};"));
-    body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(row_bytes as u64)]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_off", [vreg_op("%rd_off"), imm(row_bytes)]));
     body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
     body.push(format!("mul.wide.u32 %rd_off, {col}, {element};"));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_off")]));

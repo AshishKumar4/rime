@@ -767,7 +767,7 @@ fn emit_streamed_preactivation(
     let req = spec.req;
     let (count, hist) = (req.conv_width, req.conv_width - 1);
     for a in pre {
-        body.emit(Line::scalar(Alu::MovF32, &a, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, a, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     if spec.has_documents {
         body.emit(Line::scalar(Alu::MovU32, "%r_dcur", [vreg_op("%r_dfirst")]));
@@ -1645,7 +1645,7 @@ fn emit_streamed_backward(
     body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_lane")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_slab", [vreg_op("%rd_slabs"), vreg_op("%rd_el")]));
     for name in lanes.bias_sums.iter().chain(lanes.bias_comps) {
-        body.emit(Line::scalar(Alu::MovF32, &name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     let token_of = |body: &mut Vec<String>| {
         body.emit(Line::scalar(Alu::AddU32, "%r_t", [vreg_op("%r_t0"), vreg_op("%r_r")]));
@@ -1694,7 +1694,7 @@ fn emit_streamed_backward(
         body.emit(Line::guarded("%p_tok", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_dcur".into()], addr: ins::Addr::from("%rd_ptr") }));
     }
     for d in lanes.dx {
-        body.emit(Line::scalar(Alu::MovF32, &d, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, d, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     body.emit(Line::scalar(Alu::MovU32, "%r_j", [imm(0)]));
     body.emit(Line::Label("L_DI".into()));
@@ -1740,7 +1740,7 @@ fn emit_streamed_backward(
     body.emit(Line::scalar(Alu::MovU32, "%r_j", [imm(0)]));
     body.emit(Line::Label("L_W".into()));
     for name in lanes.sums.iter().chain(lanes.sum_comps) {
-        body.emit(Line::scalar(Alu::MovF32, &name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     body.emit(Line::scalar(Alu::MovU32, "%r_r", [imm((tokens - 1) as u64)]));
     body.emit(Line::Label("L_WT".into()));
@@ -1772,7 +1772,7 @@ fn emit_streamed_backward(
             body.push(format!("sub.f32 {sum}, {sum}, {c};"));
         }
     }
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_j"), imm(row_bytes as u64)]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_j"), imm(row_bytes)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_sptr", [vreg_op("%rd_sums"), vreg_op("%rd_el")]));
     emit_scratch_lanes(body, true, "%rd_sptr", lanes.sums);
     body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_j"), imm(1)]));
@@ -1797,7 +1797,7 @@ fn emit_streamed_backward(
         body.emit(Line::scalar(Alu::MovU32, "%r_i", [imm(0)]));
         body.emit(Line::Label("L_S".into()));
         for d in lanes.dx {
-            body.emit(Line::scalar(Alu::MovF32, &d, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, d, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
         body.emit(Line::scalar(Alu::MovU32, "%r_t", [imm(0)]));
         body.emit(Line::Label("L_ST".into()));
@@ -2055,14 +2055,14 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         }
         for v in 0..vec as usize {
             for name in carry[v].iter().chain(&tap_sums[v]).chain(req.accurate.then_some(&tap_comps[v]).into_iter().flatten()) {
-                body.emit(Line::scalar(Alu::MovF32, &name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             }
             for name in [&bias_sums[v], &bias_comps[v]] {
-                body.emit(Line::scalar(Alu::MovF32, &name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             }
         }
         for doc in &carry_docs {
-            body.emit(Line::scalar(Alu::MovU32, &doc, [imm(0)]));
+            body.emit(Line::scalar(Alu::MovU32, doc, [imm(0)]));
         }
         body.emit(Line::scalar(Alu::MovU32, "%r_r", [imm((walked - 1) as u64)]));
         body.emit(Line::Label("L_T".into()));
@@ -2396,12 +2396,12 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     body.push(format!("mul.wide.u32 %rd_el, %r_blk, {slots};"));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_slot")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-    body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(row_bytes as u64)]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(row_bytes)]));
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_k", [vreg_op("%r_tid"), imm((vec * 4) as u64)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_sp", [vreg_op("%rd_scratch"), vreg_op("%rd_el")]));
     for name in totals.iter().flatten().chain(&comps) {
-        body.emit(Line::scalar(Alu::MovF32, &name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, name, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     let stride = u64::from(layout.blocks) * u64::from(slots) * row_bytes;
     let add = |body: &mut Vec<String>, lane: &[String]| {

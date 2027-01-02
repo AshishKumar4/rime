@@ -631,7 +631,7 @@ fn emit_store_rowsum_at(
         body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), imm(slot as u64)]));
     }
     if let Some(lane) = lane_reg {
-        body.emit(Line::scalar(Alu::CvtU64U32, "%hkd1", [vreg_op(&lane)]));
+        body.emit(Line::scalar(Alu::CvtU64U32, "%hkd1", [vreg_op(lane)]));
         body.emit(Line::scalar(Alu::AddU64, "%hkd0", [vreg_op("%hkd0"), vreg_op("%hkd1")]));
     }
     body.emit(Line::scalar(Alu::MulLoU64, "%hkd0", [vreg_op("%hkd0"), imm(dtype.bytes().into())]));

@@ -378,7 +378,7 @@ pub(crate) fn emit_strided_u32_loop(
     body.push(format!("mov.u32 {idx}, {init};"));
     body.emit(Line::Label(lbl.to_string()));
     body.push(format!("setp.ge.u32 {pred}, {idx}, {limit};"));
-    body.emit(Line::guarded(&pred, false, Typed::Bra { target: end_lbl.to_string() }));
+    body.emit(Line::guarded(pred, false, Typed::Bra { target: end_lbl.to_string() }));
     emit_body(body);
     body.push(format!("add.u32 {idx}, {idx}, {step};"));
     body.emit(Line::instruction(Typed::Bra { target: lbl.to_string() }));

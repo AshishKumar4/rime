@@ -538,7 +538,7 @@ impl StepStripe {
                     gmem_disp
                 };
                 for s in &states {
-                    body.emit(Line::scalar(Alu::MovF32, &s, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                    body.emit(Line::scalar(Alu::MovF32, s, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 }
                 let src = if pool { "%p_has_src" } else { "%p_column" };
                 if self.vec == 4 {
@@ -577,7 +577,7 @@ impl StepStripe {
                     if req.has_state_in {
                         body.push(format!("fma.rn.f32 {s}, %f_kv, %f_dv{c}, {s};"));
                     } else {
-                        body.emit(Line::scalar(Alu::MulF32, &s, [vreg_op("%f_kv"), vreg_op(&format!("%f_dv{c}"))]));
+                        body.emit(Line::scalar(Alu::MulF32, s, [vreg_op("%f_kv"), vreg_op(&format!("%f_dv{c}"))]));
                     }
                 }
                 if store {
@@ -1324,7 +1324,7 @@ fn emit_bwd_col_dot_loop(
                 &format!("{label}_ST"),
             );
         }
-        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm((row_bytes * 4) as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(row_bytes * 4)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(16)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(4)]));
     } else {
@@ -1346,7 +1346,7 @@ fn emit_bwd_col_dot_loop(
                 body.push(format!("st.global.f32 [%rd_ptr], {val_prefix};"));
             }
         }
-        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(row_bytes as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(row_bytes)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(1)]));
     }
@@ -2727,7 +2727,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             for j in 0..hist_len {
                 body.emit(Line::scalar(Alu::AddU32, "%r_soff", [vreg_op("%r_i"), imm((j * width) as u64)]));
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&held_smem_reg), vreg_op("%r_soff")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(held_smem_reg), vreg_op("%r_soff")]));
                 emit_shared_load_to_f32(&mut body, "%f_hv", "%r_saddr", spec.hist_dtype);
                 if spec.hist_dtype != spec.io_dtype {
                     emit_round_to_io_f32(&mut body, "%f_hv", spec.io_dtype);
@@ -2757,7 +2757,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 emit_gate_act_f32(&mut body, "%f_acc", "%f_acc", None, GateActivation::Silu, req.accurate);
             }
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&dst_smem_reg), vreg_op("%r_soff")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(dst_smem_reg), vreg_op("%r_soff")]));
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_acc")], addr: ins::Addr::from("%r_saddr") }));
 
             // Shift SMEM history `window[1..]` rounded to `hist_dtype` & write `held_out[t]`.
@@ -2765,14 +2765,14 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 if j + 1 < hist_len {
                     body.emit(Line::scalar(Alu::AddU32, "%r_soff", [vreg_op("%r_i"), imm(((j + 1) * width) as u64)]));
                     body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
-                    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&held_smem_reg), vreg_op("%r_soff")]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(held_smem_reg), vreg_op("%r_soff")]));
                     emit_shared_load_to_f32(&mut body, "%f_nh", "%r_saddr", spec.hist_dtype);
                 } else {
                     body.emit(Line::scalar(Alu::MovF32, "%f_nh", [vreg_op("%f_tok")]));
                 }
                 body.emit(Line::scalar(Alu::AddU32, "%r_soff", [vreg_op("%r_i"), imm((j * width) as u64)]));
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
-                body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&held_smem_reg), vreg_op("%r_soff")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(held_smem_reg), vreg_op("%r_soff")]));
                 emit_shared_store_from_f32(&mut body, "%f_nh", "%r_saddr", spec.hist_dtype);
                 if spec.last_only {
                     continue;

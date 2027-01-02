@@ -3144,20 +3144,20 @@ pub(crate) use crate::codegen::cute::schedule::fragment::lanes_of_four;
 /// Emits exact `(q_tok, kv_tok)` validity predicate `%p_mask` covering `seq_q`, `seq_kv`, Causal, and SlidingWindow.
 pub(super) fn emit_score_mask_pred<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, (q_tok, q_pos): (&str, &str), kv_tok: &str) {
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op(kv_tok), vreg_op("%r_seq_kv")]));
-    body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op(&q_tok), vreg_op("%r_seq_q")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op(q_tok), vreg_op("%r_seq_q")]));
     body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
     match spec.mask {
         AttentionMask::Full => {}
         AttentionMask::Causal => {
-            body.emit(Line::scalar(Alu::SetpLeS32, "%p_m2", [vreg_op(kv_tok), vreg_op(&q_pos)]));
+            body.emit(Line::scalar(Alu::SetpLeS32, "%p_m2", [vreg_op(kv_tok), vreg_op(q_pos)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
         }
         AttentionMask::SlidingWindow { window_size } => {
-            body.emit(Line::scalar(Alu::SetpLeS32, "%p_m2", [vreg_op(kv_tok), vreg_op(&q_pos)]));
+            body.emit(Line::scalar(Alu::SetpLeS32, "%p_m2", [vreg_op(kv_tok), vreg_op(q_pos)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
             // Since `kv_tok <= q_pos` is already gated into `%p_mask`, `q_pos - kv_tok` is non-negative
             // and wrap-free for every `window_size: u32` (including near `u32::MAX`).
-            body.emit(Line::scalar(Alu::SubU32, "%r_win_hi", [vreg_op(&q_pos), vreg_op(kv_tok)]));
+            body.emit(Line::scalar(Alu::SubU32, "%r_win_hi", [vreg_op(q_pos), vreg_op(kv_tok)]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_win_hi"), literal(window_size as u64)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
         }
@@ -3431,7 +3431,7 @@ fn emit_two_row_scores_cached(
                         surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
                         surface::emit_hide(body, spec, &sr, (q_reg, "%r_kv_tok"));
                     }
-                    body.emit(Line::scalar(Alu::MaxF32, &max_reg, [vreg_op(&max_reg), vreg_op(&format!("%f_s{s_idx}"))]));
+                    body.emit(Line::scalar(Alu::MaxF32, max_reg, [vreg_op(max_reg), vreg_op(&format!("%f_s{s_idx}"))]));
                 }
             }
         }
@@ -3556,7 +3556,7 @@ fn emit_two_row_softmax_cached(
         body.push(format!("setp.eq.f32 {all_masked_p}, {m_new}, 0fFF800000;"));
         body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
         if fused_scale {
-            body.emit(Line::scalar(Alu::MulF32, &alpha_reg, [vreg_op(&alpha_reg), vreg_op("%f_s_eff")]));
+            body.emit(Line::scalar(Alu::MulF32, alpha_reg, [vreg_op(alpha_reg), vreg_op("%f_s_eff")]));
         }
         body.push(format!(
             "selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"
@@ -7120,7 +7120,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     // The loader walks on the walk's coordinate `load_walk`, its tile's keys at `%r_load_kv`.
     body.emit_all([
-        Line::scalar(Alu::MovU32, &load_walk, [vreg_op("%r_kv")]),
+        Line::scalar(Alu::MovU32, load_walk, [vreg_op("%r_kv")]),
         Line::scalar(Alu::MovU32, "%r_stage", [literal(0)]),
         Line::scalar(Alu::MovU32, "%r_phase", [literal(0)]),
         Line::scalar(Alu::MovU32, "%r_loads", [literal(0)]),
@@ -11737,7 +11737,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             if multi_kv_tile {
                 body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
                 if fused_scale {
-                    body.emit(Line::scalar(Alu::MulF32, &alpha_reg, [vreg_op(&alpha_reg), vreg_op("%f_s_eff")]));
+                    body.emit(Line::scalar(Alu::MulF32, alpha_reg, [vreg_op(alpha_reg), vreg_op("%f_s_eff")]));
                 }
                 body.push(format!("selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"));
                 body.push(format!("{ex2} {alpha_reg}, {alpha_reg};"));
@@ -11834,15 +11834,15 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
                 Line::Label(skip_lbl.to_string()),
                 Line::instruction(Typed::Bra { target: done_l_lbl.to_string() }),
                 Line::Label(first_lbl.to_string()),
-                Line::scalar(Alu::MovF32, &l_a, [vreg_op("%f_row_sum0")]),
-                Line::scalar(Alu::MovF32, &l_b, [vreg_op("%f_row_sum1")]),
+                Line::scalar(Alu::MovF32, l_a, [vreg_op("%f_row_sum0")]),
+                Line::scalar(Alu::MovF32, l_b, [vreg_op("%f_row_sum1")]),
                 Line::Label(done_l_lbl.to_string()),
                 Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }),
             ]);
         } else {
             body.emit_all([
-                Line::scalar(Alu::MovF32, &l_a, [vreg_op("%f_row_sum0")]),
-                Line::scalar(Alu::MovF32, &l_b, [vreg_op("%f_row_sum1")]),
+                Line::scalar(Alu::MovF32, l_a, [vreg_op("%f_row_sum0")]),
+                Line::scalar(Alu::MovF32, l_b, [vreg_op("%f_row_sum1")]),
                 Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }),
             ]);
         }
@@ -15098,7 +15098,7 @@ pub(crate) mod tests {
                 ("2band_packed", [6, 2, 3], 1, 2, 8192, (24_576, 2, 0), CausalBandPartition::uniform(6)),
                 ("wave_floor_16x32", [32, 16, 1], 1, 1, 4096, (20_480, 1, 148), CausalBandPartition { hi_bands: 1, hi_copies: 6, lo_copies: 5 }),
             ] {
-                let mut rbody = vec![
+                let mut rbody: Vec<String> = vec![
                     "ld.param.u64 %rd_out, [ptr_out];".into(),
                     "cvta.to.global.u64 %rd_out, %rd_out;".into(),
                     "ld.param.u32 %r_seq_kv, [seq_kv];".into(),

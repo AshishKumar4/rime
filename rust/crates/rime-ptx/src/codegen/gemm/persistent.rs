@@ -903,7 +903,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.emit(Line::guarded("%p_leader", true, Typed::Bra { target: "L_MCAST_B_UP".into() }));
             for atom in 0..num_atoms {
                 if atom > 0 {
-                    body.emit(Line::scalar(Alu::AddU32, &b_k_reg, [vreg_op(&b_k_reg), imm(atom_elems as u64)]));
+                    body.emit(Line::scalar(Alu::AddU32, b_k_reg, [vreg_op(b_k_reg), imm(atom_elems as u64)]));
                 }
                 let dst = (b_base_reg, atom * b_atom_bytes);
                 cute::emit_tma_copy(body, 2, mc_mode, dst, "%rd_tmap_b", &[b_k_reg, n_reg]);
@@ -913,7 +913,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
             for atom in 0..num_atoms {
                 if atom > 0 {
-                    body.emit(Line::scalar(Alu::AddU32, &b_k_reg, [vreg_op(&b_k_reg), imm(atom_elems as u64)]));
+                    body.emit(Line::scalar(Alu::AddU32, b_k_reg, [vreg_op(b_k_reg), imm(atom_elems as u64)]));
                 }
                 let dst = (b_base_reg, atom * b_atom_bytes + half_b_bytes);
                 cute::emit_tma_copy(body, 2, mc_mode, dst, up_map, &[b_k_reg, "%r_bcol_u"]);
@@ -926,7 +926,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         body.push(format!("mad.lo.u32 %r_bbase_m, {rank}, {half_b_bytes}, {b_base_reg};"));
         for atom in 0..num_atoms {
             if atom > 0 {
-                body.emit(Line::scalar(Alu::AddU32, &b_k_reg, [vreg_op(&b_k_reg), imm(atom_elems as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, b_k_reg, [vreg_op(b_k_reg), imm(atom_elems as u64)]));
             }
             let dst = ("%r_bbase_m", atom * b_atom_bytes);
             cute::emit_tma_copy(body, 2, mc_mode, dst, "%rd_tmap_b", &[b_k_reg, "%r_bcol_m"]);
@@ -943,7 +943,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         if b_kn_swz.is_none() {
             for atom in 0..num_atoms {
                 if atom > 0 {
-                    body.emit(Line::scalar(Alu::AddU32, &b_k_reg, [vreg_op(&b_k_reg), imm(atom_elems as u64)]));
+                    body.emit(Line::scalar(Alu::AddU32, b_k_reg, [vreg_op(b_k_reg), imm(atom_elems as u64)]));
                 }
                 emit_b_atom(body, b_k_reg, atom, mc);
             }
@@ -3085,17 +3085,17 @@ fn build_stage4_mma_sync(
             let src = match q {
                 0 => format!("%rd_bcp{base}"),
                 1 => {
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_cp_src", [vreg_op(&format!("%rd_bcp{base}")), vreg_op(&b_half_reg)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_cp_src", [vreg_op(&format!("%rd_bcp{base}")), vreg_op(b_half_reg)]));
                     "%rd_cp_src".to_string()
                 }
                 2 => {
-                    body.emit(Line::scalar(Alu::ShlB64, "%rd_cp_src", [vreg_op(&b_half_reg), imm(1)]));
+                    body.emit(Line::scalar(Alu::ShlB64, "%rd_cp_src", [vreg_op(b_half_reg), imm(1)]));
                     body.emit(Line::scalar(Alu::AddU64, "%rd_cp_src", [vreg_op(&format!("%rd_bcp{base}")), vreg_op("%rd_cp_src")]));
                     "%rd_cp_src".to_string()
                 }
                 3 => {
-                    body.emit(Line::scalar(Alu::ShlB64, "%rd_cp_src", [vreg_op(&b_half_reg), imm(1)]));
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_cp_src", [vreg_op("%rd_cp_src"), vreg_op(&b_half_reg)]));
+                    body.emit(Line::scalar(Alu::ShlB64, "%rd_cp_src", [vreg_op(b_half_reg), imm(1)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_cp_src", [vreg_op("%rd_cp_src"), vreg_op(b_half_reg)]));
                     body.emit(Line::scalar(Alu::AddU64, "%rd_cp_src", [vreg_op(&format!("%rd_bcp{base}")), vreg_op("%rd_cp_src")]));
                     "%rd_cp_src".to_string()
                 }
@@ -3222,7 +3222,7 @@ fn build_stage4_mma_sync(
                         ("%r_gr0", "%f_rs0", format!("L_MR0_{mi}")),
                         ("%r_gr1", "%f_rs1", format!("L_MR1_{mi}")),
                     ] {
-                        body.emit(Line::scalar(Alu::MovF32, &sreg, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                        body.emit(Line::scalar(Alu::MovF32, sreg, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                         body.push(format!("setp.lt.u32 %p_r0_ok, {rreg}, %r_M;"));
                         body.emit(Line::guarded("%p_r0_ok", true, Typed::Bra { target: lbl.to_string() }));
                         body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, %r_M;"));
@@ -3289,7 +3289,7 @@ fn build_stage4_mma_sync(
                             if is_up_a {
                                 body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), vreg_op("%r_ldo")]));
                             }
-                            body.emit(Line::scalar(Alu::MovF32, &sreg, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                            body.emit(Line::scalar(Alu::MovF32, sreg, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                             body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op("%r_gcol"), vreg_op("%r_N")]));
                             body.emit(Line::guarded("%p_col_ok", true, Typed::Bra { target: lbl.to_string() }));
                             let col = emit_step_scale_column(body, "%r_gcol", spec.input_tiled_scales);
@@ -3740,7 +3740,7 @@ fn build_stage4_mma_sync(
         body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm(15)]));
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_v", [vreg_op("%r_tmp"), imm(0)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_k_in", [vreg_op("%p_k_in"), vreg_op("%p_v")]));
-        body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op(&ep_out_ptr)]));
+        body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op(ep_out_ptr)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm(15)]));
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_v", [vreg_op("%r_tmp"), imm(0)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_k_in", [vreg_op("%p_k_in"), vreg_op("%p_v")]));
@@ -3865,7 +3865,7 @@ fn build_stage4_mma_sync(
                     body.push(format!("shl.b64 %rd_out_off, %rd_out_off, {eb_shift};"));
                     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_out_ptr", [vreg_op("%r_st0")]));
                     body.emit(Line::scalar(Alu::AddU64, "%rd_out_off", [vreg_op("%rd_out_off"), vreg_op("%rd_out_ptr")]));
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_out_ptr", [vreg_op(&ep_out_ptr), vreg_op("%rd_out_off")]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_out_ptr", [vreg_op(ep_out_ptr), vreg_op("%rd_out_off")]));
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec!["%r_fb0".into(), "%r_fb1".into(), "%r_fb2".into(), "%r_fb3".into()], addr: ins::Addr::from("%r_off") }));
                     body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op("%r_fb0"), vreg_op("%r_fb1"), vreg_op("%r_fb2"), vreg_op("%r_fb3")], addr: ins::Addr::from("%rd_out_ptr") }));
                     body.emit(Line::Label(format!("L_EPV4_SK_{mi}_{p}")));

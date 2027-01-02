@@ -1261,7 +1261,7 @@ fn emit_tensor_gemv(
         body.push(format!("mul.wide.u32 %rd_koff, %r_kq, {eb};"));
         let load = |body: &mut Vec<String>, words: [String; 8], base: &str, row_ok: Option<String>| {
             for word in &words {
-                body.emit(Line::scalar(Alu::MovB32, &word, [imm(0)]));
+                body.emit(Line::scalar(Alu::MovB32, word, [imm(0)]));
             }
             body.push(format!("add.u64 %rd_ptr, {base}, %rd_koff;"));
             for (half, k_ok) in [(0u32, "%p_k0"), (1, "%p_k1")] {

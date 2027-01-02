@@ -215,7 +215,7 @@ pub(super) fn emit_code_gather(
                     emit_bytes(body);
                 } else {
                     let (unal, done) = (format!("L_CS_UNAL_{tag}_{what}"), format!("L_CS_ALDONE_{tag}_{what}"));
-                    body.emit(Line::guarded(&align_pred, true, Typed::Bra { target: unal.to_string() }));
+                    body.emit(Line::guarded(align_pred, true, Typed::Bra { target: unal.to_string() }));
                     match align {
                         8 => {
                             for off in (0..bytes).step_by(8) {

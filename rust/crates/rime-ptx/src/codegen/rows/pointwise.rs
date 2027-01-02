@@ -3636,7 +3636,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         } else {
             let eb = dt.element_bytes();
             for (e, &dst) in dsts.iter().enumerate() {
-                body.emit(Line::scalar(Alu::MovF32, &dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 body.emit(Line::guarded(&format!("%p_l{e}"), true, Typed::Bra { target: format!("L_{tag}_l{e}") }));
                 if e == 0 {
                     emit_scalar_load_to_f32(body, dst, ptr, dt);
@@ -3904,7 +3904,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                              by_source: bool,
                              vec_mode: bool| {
         for &dr in dsts {
-            body.emit(Line::scalar(Alu::MovF32, &dr, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, dr, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
         body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
         body.push(format!("L_{tag}_f4l: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_{tag}_f4dn;"));
@@ -4344,7 +4344,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                            by_source: bool,
                            vec_mode: bool| {
         let idx_reg = if k0_reg.is_some() { "%r_j" } else { "%r_k" };
-        body.emit(Line::scalar(Alu::MovU32, &idx_reg, [imm(0)]));
+        body.emit(Line::scalar(Alu::MovU32, idx_reg, [imm(0)]));
         body.push(format!("L_{tag}_dw4: setp.ge.u32 %p_jd, {idx_reg}, {len_expr}; @%p_jd bra L_{tag}_dw4e;"));
         if let Some(k0) = k0_reg {
             body.push(format!("add.u32 %r_k, {k0}, %r_j;"));
@@ -4405,11 +4405,11 @@ pub fn emit_mixed_sources_ptx_with_options(
         body.emit(Line::scalar(Alu::ShlB64, "%rd_fcoff", [vreg_op("%rd_col64"), imm(2)]));
         if !opts.backward {
             for &ar in &A0_VEC {
-                body.emit(Line::scalar(Alu::MovF32, &ar, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, ar, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             }
             if opts.emit_stream {
                 for &ar in &A1_VEC {
-                    body.emit(Line::scalar(Alu::MovF32, &ar, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                    body.emit(Line::scalar(Alu::MovF32, ar, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 }
             }
             body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
@@ -4464,7 +4464,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                 emit_load_4_mode(&mut body, &A1_VEC, "%rd_ptr", out_dt, vec_mode, &format!("b2ds_{m}"));
             }
             for &dr in &DQ_VEC {
-                body.emit(Line::scalar(Alu::MovF32, &dr, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, dr, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             }
             body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
             body.push(format!("L_ms_b2{m}: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_b2{m}e;"));
@@ -4607,7 +4607,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                     emit_load_4_mode(&mut body, &A0_VEC, "%rd_ptr", out_dt, vec_mode, &format!("dwt_do_{m}"));
                 }
                 for &dr in &DQ_VEC {
-                    body.emit(Line::scalar(Alu::MovF32, &dr, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                    body.emit(Line::scalar(Alu::MovF32, dr, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 }
                 body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
                 body.push(format!("L_dwt_s{m}: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_dwt_s{m}e;"));

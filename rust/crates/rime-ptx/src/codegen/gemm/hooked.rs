@@ -1097,8 +1097,8 @@ fn summed(
     }
     body.push(format!("@{stores} mul.wide.u32 %hkd1, %hkr0, {};", element.rows));
     body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
-    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
-    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
+    body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
+    body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
     body.push(format!("@{stores} add.u64 %hkd1, %hkd1, {base};"));
     body.push(format!("@{stores} st.global.f32 [%hkd1], {sum};"));
 }
