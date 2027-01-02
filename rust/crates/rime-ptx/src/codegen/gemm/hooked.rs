@@ -15,7 +15,7 @@ use crate::codegen::gemm::plan::{
     GemmScaleMode, RawOperand,
 };
 use crate::codegen::hooks::emit::{
-    KEPT, Run, SUM, Site, col_vector_sides, defect, load_column_windows, emit_store,
+    ColumnWindow, KEPT, Run, SUM, Site, col_vector_sides, defect, load_column_windows, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
 use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Value};
@@ -828,7 +828,7 @@ impl<'a> Hooked<'a> {
     }
 
     /// Contiguous column-aligned `Node::Side` operands eligible for 128-bit `v4` loads over `length` columns.
-    pub fn col_vector_sides(&self, length: u32) -> Vec<(u8, u32)> {
+    pub fn col_vector_sides(&self, length: u32) -> Vec<ColumnWindow> {
         col_vector_sides(self.program, length)
     }
 
@@ -838,7 +838,7 @@ impl<'a> Hooked<'a> {
         &self,
         body: &mut Vec<String>,
         element: Element<'_>,
-        vec_sides: &[(u8, u32)],
+        vec_sides: &[ColumnWindow],
         index: u32,
         tag: &str,
     ) {
@@ -858,7 +858,7 @@ impl<'a> Hooked<'a> {
         element: Element<'_>,
         accurate: bool,
         held: &[bool],
-        vec_sides: &[(u8, u32)],
+        vec_sides: &[ColumnWindow],
         elem_idx: u32,
         kept: Option<Kept>,
     ) -> String {
@@ -921,7 +921,7 @@ impl<'a> Hooked<'a> {
         accurate: bool,
         kept: Option<Kept>,
         wanted: impl Fn(usize) -> bool,
-        preloaded: &[(u8, u32)],
+        preloaded: &[ColumnWindow],
         elem_idx: u32,
     ) -> String {
         let made = self.at_site(lanes, element, accurate, |site| {

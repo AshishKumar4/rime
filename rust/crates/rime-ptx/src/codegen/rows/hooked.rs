@@ -10,7 +10,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::hooks::emit::{
-    Site, defect, load_column_windows, emit_store, emit_stored_address, emit_where_preloaded,
+    ColumnWindow, Site, defect, load_column_windows, emit_store, emit_stored_address, emit_where_preloaded,
 };
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -480,7 +480,7 @@ pub(crate) fn emit_program_where_preloaded(
     site: RowHookSite<'_>,
     lanes: &[&str],
     wanted: impl Fn(usize) -> bool,
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
 ) -> Vec<String> {
     let side_regs = site.side_regs(program);
@@ -501,7 +501,7 @@ pub(crate) fn emit_load_row_col_vector_sides(
     body: &mut Vec<String>,
     program: &Program,
     site: RowHookSite<'_>,
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
     tag: &str,
 ) {
@@ -521,7 +521,7 @@ pub(crate) fn emit_program_preloaded_at(
     program: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
     tag: &str,
 ) -> Vec<String> {

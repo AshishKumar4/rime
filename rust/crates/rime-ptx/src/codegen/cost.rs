@@ -1962,7 +1962,7 @@ impl HookReadProfile {
                         // load per `16 / side.dtype.bytes()` elements (e.g. 4 F32, 8 BF16) and
                         // unpack preloaded BF16 lanes with 1 bit-op (`shl.b32`/`and.b32`, 0 `cvt`).
                         let preloaded_vec =
-                            entry.is_none() && vectors.iter().any(|&(side, _)| side == *s);
+                            entry.is_none() && vectors.iter().any(|w| w.entry.0 == *s);
                         let l1_per_elem = if held[idx] {
                             per_element
                         } else if preloaded_vec {

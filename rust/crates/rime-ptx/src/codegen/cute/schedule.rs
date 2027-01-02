@@ -9887,11 +9887,11 @@ fn lower_tiled_schedule_impl(
                             let align = if reg.is_some() { if out_v.dtype == ScalarDType::F32 { 8 } else { 4 } } else { 16 };
                             *cur = (*cur).max(align);
                         }
-                        let preloaded_sides: Vec<(u8, u32)> = vec_len
+                        let preloaded_sides = vec_len
                             .map(|vl| crate::codegen::hooks::emit::col_vector_sides(&hprog, vl))
                             .unwrap_or_default();
-                        for &(side, _) in &preloaded_sides {
-                            if let ViewStorage::Gmem { slot_idx, .. } = view_storage[&inputs[1 + usize::from(side)]] {
+                        for window in &preloaded_sides {
+                            if let ViewStorage::Gmem { slot_idx, .. } = view_storage[&inputs[1 + usize::from(window.entry.0)]] {
                                 let alignment = &mut arg_starts[usize::from(slot_idx)];
                                 *alignment = (*alignment).max(16);
                             }
@@ -18477,6 +18477,50 @@ mod tests {
                             hgot[r * 384 + c]
                         );
                     }
+                }
+            }
+
+            // 5e. Each eight-column store crosses two independent F32
+            // windows, on both sides of the paired physical split.
+            for (dst, dtype) in [
+                (ScalarDType::Bf16, crate::codegen::hooks::Dtype::Bf16),
+                (ScalarDType::F16, crate::codegen::hooks::Dtype::F16),
+            ] {
+                use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
+                let mut hook = Builder::new(1);
+                let x = hook.lane(0).unwrap();
+                let bias = hook.side(Dtype::F32, Index::COL).unwrap();
+                let shift = hook.side(Dtype::F32, Index::COL).unwrap();
+                let y = hook.binary(Binary::Add, x, bias).unwrap();
+                let z = hook.binary(Binary::Add, y, shift).unwrap();
+                hook.output(z, dtype).unwrap();
+                let mut hooked = prog.clone();
+                hooked.op_attachments.insert(4, TileOpAttachment::Drain(DrainMode::Store));
+                hooked.schedule.views[2].dtype = dst;
+                let bytes = hooked.schedule.views[2].bytes();
+                let ScheduleOp::AsyncCopy { bytes: store_bytes, .. } = &mut hooked.schedule.ops[4] else {
+                    unreachable!()
+                };
+                *store_bytes = bytes;
+                for id in [6, 7] {
+                    hooked.schedule.views.push(TensorView::row_major(
+                        id, ScalarDType::F32, vec![384], &["n"], MemorySpace::Gmem, false,
+                    ));
+                }
+                let hooked = hooked.with_output_hook(2, &[6, 7], hook.finish().unwrap().canonical()).unwrap();
+                let lower = lower_tiled_schedule(&hooked, TargetSm::Sm103a).unwrap();
+                let bias: Vec<f32> = (0..384).map(|i| (i as f32 - 191.0) / 8.0).collect();
+                let shift: Vec<f32> = (0..384).map(|i| ((i * 7) % 11) as f32 / 16.0).collect();
+                let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    lower.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 128,
+                    lower.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
+                    vec![bf16_bytes(&a), bf16_bytes(&b), to_f32_bytes(&bias), to_f32_bytes(&shift), vec![0; 256 * 384 * 2]],
+                ).unwrap();
+                for (i, &bits) in run.buffers[4].as_chunks::<2>().0.iter().enumerate() {
+                    let col = i % 384;
+                    let value = got[i] + bias[col] + shift[col];
+                    let want = if dst == ScalarDType::Bf16 { f32_to_bf16(value) } else { f32_to_f16(value) };
+                    assert_eq!(u16::from_le_bytes(bits), want, "{dst:?} row {}, column {col}", i / 384);
                 }
             }
         }

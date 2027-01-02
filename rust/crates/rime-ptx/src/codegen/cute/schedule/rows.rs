@@ -25,8 +25,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::emit::{
-    Run, Site, col_vector_entries, defect, emit_load_col_entry_vec_aligned, emit_side_addr,
-    emit_where_preloaded_entries, held_over_with_invariant_lanes,
+    ColumnSlots, ColumnWindow, Run, Site, col_vector_entries, defect, emit_side_addr,
+    emit_where_preloaded, held_over_with_invariant_lanes,
 };
 use crate::codegen::hooks::{
     Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Side, buffer_dtype, operands,
@@ -563,7 +563,7 @@ fn emit_program_preloaded_entries_row(
     program: &Program,
     site: RowHookSite<'_>,
     wanted: impl Fn(usize) -> bool,
-    preloaded: &[PreloadedEntry],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
 ) -> Vec<String> {
     let side_regs: Vec<String> = (0..program.sides().len())
@@ -580,7 +580,7 @@ fn emit_program_preloaded_entries_row(
         sides: &side_refs,
         accurate: site.accurate,
     };
-    match emit_where_preloaded_entries(body, program, &hook_site, wanted, preloaded, elem_idx) {
+    match emit_where_preloaded(body, program, &hook_site, wanted, preloaded, elem_idx) {
         Ok(outputs) => outputs,
         Err(err) => {
             defect(body, &err.to_string());
@@ -655,8 +655,6 @@ fn finish_row(
     finalize_planned_row_kernel(emitter, facts, planned, prog.schedule.name.clone(), symbol, regs, body)
 }
 
-type PreloadedEntry = ((u8, u16), u32);
-
 /// Keep one vector of output values and one accumulator per row sum
 /// alongside the induction and reduction registers.
 fn vector_register_budget(threads: u32, facts: NvidiaTargetFacts, rows: usize, sums: usize) -> usize {
@@ -664,11 +662,10 @@ fn vector_register_budget(threads: u32, facts: NvidiaTargetFacts, rows: usize, s
     regs.saturating_sub(ROW_CONTROL_REGISTERS as usize + rows * 4 + sums)
 }
 
-fn preload_entries(program: &Program, width: u32, budget: usize) -> Vec<PreloadedEntry> {
+fn preload_entries(program: &Program, width: u32, budget: usize) -> Vec<ColumnWindow> {
     let mut words = 0;
-    col_vector_entries(program, width).into_iter().take_while(|&((side, _), _)| {
-        let bytes = program.sides()[usize::from(side)].dtype.bytes() * width;
-        words += 2 + bytes.min(16).div_ceil(4) as usize;
+    col_vector_entries(program, width).into_iter().take_while(|window| {
+        words += 2 + window.words() as usize;
         words <= budget
     }).collect()
 }
@@ -679,7 +676,7 @@ fn run_hook_program_at(
     (sides, lanes): (&[&str], &[&str]),
     (row_reg, col_reg, accurate): (&str, &str, bool),
     wanted: &dyn Fn(usize) -> bool,
-    preloaded: &[PreloadedEntry],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
 ) -> Vec<String> {
     let site = Site {
@@ -692,7 +689,7 @@ fn run_hook_program_at(
         sides,
         accurate,
     };
-    match emit_where_preloaded_entries(body, program, &site, wanted, preloaded, elem_idx) {
+    match emit_where_preloaded(body, program, &site, wanted, preloaded, elem_idx) {
         Ok(outs) => outs,
         Err(err) => {
             defect(body, &err.to_string());
@@ -748,8 +745,7 @@ fn finalize_bound_input_sides(
 }
 
 struct VecSideEntryPlan {
-    entry: (u8, u16),
-    base_slot: u32,
+    window: ColumnWindow,
     anchor_idx: usize,
     part_delta: u16,
 }
@@ -762,12 +758,13 @@ struct VecSidePlan {
 }
 
 impl VecSidePlan {
-    fn from_entries(program: &Program, vec_entries: &[PreloadedEntry]) -> Self {
+    fn from_entries(program: &Program, vec_entries: &[ColumnWindow]) -> Self {
         let mut anchors: Vec<(u8, u16)> = Vec::new();
         let mut side_anchor: std::collections::BTreeMap<u8, (usize, u16)> =
             std::collections::BTreeMap::new();
         let mut entries = Vec::with_capacity(vec_entries.len());
-        for &(entry, base_slot) in vec_entries {
+        for &window in vec_entries {
+            let entry = window.entry;
             let (side, part) = entry;
             let is_col_parts = matches!(program.sides()[usize::from(side)].index.col, Axis::Parts(_));
             let (anchor_idx, part_delta) = if is_col_parts {
@@ -784,7 +781,7 @@ impl VecSidePlan {
                 anchors.push(entry);
                 (a_idx, 0)
             };
-            entries.push(VecSideEntryPlan { entry, base_slot, anchor_idx, part_delta });
+            entries.push(VecSideEntryPlan { window, anchor_idx, part_delta });
         }
         Self { anchors, entries }
     }
@@ -798,7 +795,8 @@ fn row_held_over(
     let mut held = held_over_with_invariant_lanes(
         program, Run { along: Coordinate::Col, length: 0 }, invariant_lane_mask,
     );
-    let mut free = budget.saturating_sub(2 * vectors.anchors.len() + 4 * vectors.entries.len());
+    let words: usize = vectors.entries.iter().map(|ep| ep.window.words() as usize).sum();
+    let mut free = budget.saturating_sub(2 * vectors.anchors.len() + words);
     for (idx, node) in program.nodes().iter().enumerate() {
         if !held[idx] || operands(node).iter().any(|op| !held[op.index()]) {
             held[idx] = false;
@@ -868,7 +866,7 @@ fn emit_hoist_vec_side_ptrs(
     // Alignment is a power of two. The strongest constraint on the
     // shared row pitch implies every other anchor-relative offset.
     let pitch_align = cfg.plan.entries.iter().filter(|ep| ep.part_delta != 0).map(|ep| {
-        let eb = cfg.program.sides()[usize::from(ep.entry.0)].dtype.bytes();
+        let eb = ep.window.dtype.bytes();
         let align = (cfg.vlen * eb).min(16);
         let step = u32::from(ep.part_delta) * eb;
         align / (1u32 << step.trailing_zeros()).min(align)
@@ -877,18 +875,11 @@ fn emit_hoist_vec_side_ptrs(
 }
 
 fn emit_preload_vec_chunk_at_elem(
-    body: &mut Vec<String>,
-    program: &Program,
-    plan: &VecSidePlan,
-    reg_prefix: &str,
-    vlen: u32,
-    e: u32,
+    body: &mut Vec<String>, plan: &VecSidePlan, reg_prefix: &str, e: u32,
 ) {
     for ep in &plan.entries {
-        let dtype = program.sides()[usize::from(ep.entry.0)].dtype;
-        let eb = dtype.bytes();
-        let chunk = (16 / eb).min(vlen);
-        if e.is_multiple_of(chunk) {
+        let eb = ep.window.dtype.bytes();
+        if e.is_multiple_of(ep.window.chunk()) {
             let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
             if ep.part_delta == 0 {
                 body.push(format!("add.u64 %rd_ptr, {reg_prefix}{}, {coff};", ep.anchor_idx));
@@ -898,7 +889,7 @@ fn emit_preload_vec_chunk_at_elem(
                 body.push(format!("add.u64 %rd_ptr, {reg_prefix}{}, %rd_tmp;", ep.anchor_idx));
                 body.push(format!("add.u64 %rd_ptr, %rd_ptr, {coff};"));
             }
-            emit_load_col_entry_vec_aligned(body, dtype, "%rd_ptr", e * eb, chunk, ep.base_slot);
+            ep.window.load_aligned(body, "%rd_ptr", e * eb);
         }
     }
 }
@@ -1068,7 +1059,7 @@ fn emit_verified_row_program_kernel(
         }
         for e in 0..vlen {
             emit_col_elem_idx(&mut body, e);
-            emit_preload_vec_chunk_at_elem(&mut body, program, &vec_side_plan, "%rd_hkvr", vlen, e);
+            emit_preload_vec_chunk_at_elem(&mut body, &vec_side_plan, "%rd_hkvr", e);
             let vsite = RowHookSite::standard(RowHookRole::Cotangent, "%r_ce", dec.accurate);
             let out_regs = emit_program_preloaded_entries_row(
                 &mut body,
@@ -1933,7 +1924,7 @@ fn emit_verified_row_reduce_program_kernel(
                     lanes: &[&str],
                     col_reg: &str,
                     wanted: &dyn Fn(usize) -> bool,
-                    preloaded: &[PreloadedEntry],
+                    preloaded: &[ColumnWindow],
                     elem_idx: u32| {
         run_hook_program_at(body, program, (sides, lanes), ("%r_row", col_reg, dec.accurate), wanted, preloaded, elem_idx)
     };
@@ -2001,7 +1992,7 @@ fn emit_verified_row_reduce_program_kernel(
         } else {
             for e in 0..vlen {
                 emit_col_elem_idx(body, e);
-                emit_preload_vec_chunk_at_elem(body, &dec.pre_prog, &pre_vec_plan, "%rd_pre_vr", vlen, e);
+                emit_preload_vec_chunk_at_elem(body, &pre_vec_plan, "%rd_pre_vr", e);
                 let outs = run_prog(
                     body,
                     &dec.pre_prog,
@@ -2279,7 +2270,7 @@ fn emit_verified_row_reduce_program_kernel(
             }
         };
         let post_lanes = usize::from(post_prog.lanes());
-        let eval_post_elem = |body: &mut Vec<String>, vreg: &str, col_reg: &str, preloaded: &[PreloadedEntry], e: u32| -> Vec<String> {
+        let eval_post_elem = |body: &mut Vec<String>, vreg: &str, col_reg: &str, preloaded: &[ColumnWindow], e: u32| -> Vec<String> {
             emit_normed_elem(body, vreg);
             let lane_arr = ["%f_nrm", vreg, "%f_red0", "%f_inv_std", "%f_mean"];
             run_prog(
@@ -2307,7 +2298,7 @@ fn emit_verified_row_reduce_program_kernel(
                 } else {
                     for e in 0..vlen {
                         emit_col_elem_idx(body, e);
-                        emit_preload_vec_chunk_at_elem(body, post_prog, &post_vec_plan, "%rd_post_vr", vlen, e);
+                        emit_preload_vec_chunk_at_elem(body, &post_vec_plan, "%rd_post_vr", e);
                         let vreg = if need_pre_in_p2 { format!("%f_v{e}") } else { "%f_red0".to_string() };
                         let outs = eval_post_elem(body, &vreg, "%r_ce", &post_vec_entries, e);
                         body.push(format!("abs.f32 %f_aval, {}; max.f32 %f_absmax, %f_absmax, %f_aval;", outs[0]));
@@ -2344,7 +2335,7 @@ fn emit_verified_row_reduce_program_kernel(
                 } else {
                     for e in 0..vlen {
                         emit_col_elem_idx(body, e);
-                        emit_preload_vec_chunk_at_elem(body, post_prog, &post_vec_plan, "%rd_post_vr", vlen, e);
+                        emit_preload_vec_chunk_at_elem(body, &post_vec_plan, "%rd_post_vr", e);
                         let vreg = if need_pre_in_p2 { format!("%f_v{e}") } else { "%f_red0".to_string() };
                         let outs = eval_post_elem(body, &vreg, "%r_ce", &post_vec_entries, e);
                         body.push(format!("mul.f32 %f_v{e}, {}, %f_qscale;", outs[0]));
@@ -2371,7 +2362,7 @@ fn emit_verified_row_reduce_program_kernel(
             let emit_post_vec = |body: &mut Vec<String>| {
                 for e in 0..vlen {
                     emit_col_elem_idx(body, e);
-                    emit_preload_vec_chunk_at_elem(body, post_prog, &post_vec_plan, "%rd_post_vr", vlen, e);
+                    emit_preload_vec_chunk_at_elem(body, &post_vec_plan, "%rd_post_vr", e);
                     let vreg = if need_pre_in_p2 {
                         format!("%f_v{e}")
                     } else {
@@ -2910,9 +2901,8 @@ fn emit_verified_row_persistent_reduce_kernel(
     let stage_cap = dec.stage_smem_bytes;
     let bwd_sync = if warps > 1 { "bar.sync 0;" } else { "bar.warp.sync 0xffffffff;" };
 
-    let mut cta_hoist_args: Vec<(usize, Side, u32)> = Vec::new();
-    let mut cta_f32_slots = 0u32;
-    let mut cta_pair_slots = 0u32;
+    let mut cta_hoist_args = Vec::new();
+    let mut cta_slots = ColumnSlots::default();
     if use_single_reg && vlen > 1 {
         for (arg_idx, &side) in dec.input_sides.iter().enumerate() {
             let row_inv = side.index.row == Axis::Broadcast
@@ -2920,91 +2910,30 @@ fn emit_verified_row_persistent_reduce_kernel(
                     side.index.row,
                     Axis::Periodic(p) if dec.num_partials == 0 || dec.partial_period.is_multiple_of(u32::from(p))
                 );
-            let width_ok = (vlen * side.dtype.bytes()).is_multiple_of(16)
-                || (matches!(side.dtype, Dtype::Bf16 | Dtype::F16) && matches!(vlen, 2 | 4))
-                || (side.dtype == Dtype::F32 && vlen == 2);
-            if row_inv
-                && side.index.col == Axis::Block(1)
-                && matches!(side.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
-                && width_ok
-            {
-                let base = match side.dtype {
-                    Dtype::F32 => {
-                        let b = cta_f32_slots;
-                        cta_f32_slots += vlen;
-                        b
-                    }
-                    Dtype::Bf16 | Dtype::F16 => {
-                        let b = cta_pair_slots;
-                        cta_pair_slots += vlen / 2;
-                        b
-                    }
-                    _ => unreachable!(),
-                };
-                cta_hoist_args.push((arg_idx, side, base));
+            if row_inv && side.index.col == Axis::Block(1) && ColumnWindow::eligible(side.dtype, vlen) {
+                let window = cta_slots.reserve((arg_idx as u8, 0), side.dtype, vlen);
+                cta_hoist_args.push((arg_idx, side, window));
             }
         }
     }
-    let cta_slot_for_arg = |arg_idx: usize| -> Option<u32> {
-        cta_hoist_args.iter().find(|&&(a, _, _)| a == arg_idx).map(|&(_, _, slot)| slot)
-    };
-    let preloaded_at = |all_pre: &[PreloadedEntry], hprog: &Program, side_args: &[usize], e: u32| -> Vec<PreloadedEntry> {
-        all_pre
-            .iter()
-            .map(|&(entry, base)| {
-                let adj = if entry.1 == 0
-                    && cta_slot_for_arg(side_args[usize::from(entry.0)]).is_some()
-                    && hprog.sides()[usize::from(entry.0)].dtype == Dtype::F32
-                {
-                    base + (e / 4) * 4
-                } else {
-                    base
-                };
-                (entry, adj)
-            })
-            .collect()
-    };
 
-    let split_cta_hoisted = |hprog: &Program, side_args: &[usize]| -> (Vec<PreloadedEntry>, Vec<PreloadedEntry>) {
-        if vlen <= 1 {
-            return (Vec::new(), Vec::new());
-        }
-        let raw = preload_entries(hprog, vlen, available);
+    let split_cta_hoisted = |hprog: &Program, side_args: &[usize]| -> (Vec<ColumnWindow>, Vec<ColumnWindow>) {
         let mut per_row = Vec::new();
-        let mut all_pre = Vec::new();
-        let mut f32_off = cta_f32_slots;
-        let mut pair_off = cta_pair_slots;
-        for (entry, _) in raw {
-            let side = entry.0;
-            let arg_idx = side_args[usize::from(side)];
-            if entry.1 == 0
-                && let Some(cslot) = cta_slot_for_arg(arg_idx)
+        let mut slots = cta_slots;
+        let all = preload_entries(hprog, vlen, available).into_iter().map(|w| {
+            let arg = side_args[usize::from(w.entry.0)];
+            if w.entry.1 == 0
+                && let Some(&(_, _, mut held)) = cta_hoist_args.iter().find(|&&(a, _, _)| a == arg)
             {
-                all_pre.push((entry, cslot));
-                continue;
+                held.entry = w.entry;
+                held
+            } else {
+                let window = slots.reserve(w.entry, w.dtype, w.chunk());
+                per_row.push(window);
+                window
             }
-            let dt = hprog.sides()[usize::from(side)].dtype;
-            let slot = match dt {
-                Dtype::F32 => {
-                    let b = f32_off;
-                    f32_off += if vlen == 2 { 2 } else { 4 };
-                    b
-                }
-                Dtype::Bf16 | Dtype::F16 => {
-                    let b = pair_off;
-                    pair_off += match vlen {
-                        2 => 1,
-                        4 => 2,
-                        _ => 4,
-                    };
-                    b
-                }
-                _ => unreachable!(),
-            };
-            per_row.push((entry, slot));
-            all_pre.push((entry, slot));
-        }
-        (per_row, all_pre)
+        }).collect();
+        (per_row, all)
     };
 
     let p1_side_regs: Vec<String> = dec.pass1_side_args.iter().map(|i| format!("%hks{i}")).collect();
@@ -3221,7 +3150,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                     row_reg: &str,
                     col_reg: &str,
                     wanted: &dyn Fn(usize) -> bool,
-                    preloaded: &[PreloadedEntry],
+                    preloaded: &[ColumnWindow],
                     elem_idx: u32| {
         run_hook_program_at(body, program, (sides, lanes), (row_reg, col_reg, dec.accurate), wanted, preloaded, elem_idx)
     };
@@ -3282,9 +3211,8 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push("setp.lt.u64 %p_active, %rd_sr_c, %rd_cols;".into());
         if !cta_hoist_args.is_empty() {
             body.push("@!%p_active bra L_sr_hoist_skip;".into());
-            for &(arg_idx, side, base_slot) in &cta_hoist_args {
+            for &(arg_idx, side, window) in &cta_hoist_args {
                 let eb = side.dtype.bytes();
-                let chunk = (16 / eb).min(vlen);
                 let mut ptr_reg = format!("%hks{arg_idx}");
                 if let Axis::Periodic(period) = side.index.row {
                     if period.is_power_of_two() {
@@ -3298,17 +3226,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                     ptr_reg = "%rd_ptr".into();
                 }
                 body.push(format!("mul.lo.u64 %rd_tmp, %rd_sr_c, {eb}; add.u64 %rd_ptr, {ptr_reg}, %rd_tmp;"));
-                let mut e = 0u32;
-                let mut slot = base_slot;
-                while e < vlen {
-                    emit_load_col_entry_vec_aligned(&mut body, side.dtype, "%rd_ptr", e * eb, chunk, slot);
-                    e += chunk;
-                    slot += match side.dtype {
-                        Dtype::F32 => chunk,
-                        Dtype::Bf16 | Dtype::F16 => chunk / 2,
-                        _ => unreachable!(),
-                    };
-                }
+                window.load_aligned(&mut body, "%rd_ptr", 0);
             }
             body.push("L_sr_hoist_skip:".into());
         }
@@ -3377,19 +3295,12 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push("cvt.u64.u32 %rd_row_step, %r_ncta;".into());
     }
 
-    for (plan, prog_ref) in [
-        (&p1_vec_plan_gen, dec.pass1_prog.as_ref()),
-        (&p2_vec_plan_gen, Some(&dec.pass2_prog)),
-        (&p1_sr_plan, dec.pass1_prog.as_ref()),
-        (&sr_p2_plan, dec.sr_pass2_prog.as_ref()),
-    ] {
-        if let Some(p) = prog_ref {
-            for ep in &plan.entries {
-                if p.sides()[usize::from(ep.entry.0)].dtype.bytes() == 2 {
-                    uses_coff2 = true;
-                } else {
-                    uses_coff4 = true;
-                }
+    for plan in [&p1_vec_plan_gen, &p2_vec_plan_gen, &p1_sr_plan, &sr_p2_plan] {
+        for ep in &plan.entries {
+            if ep.window.dtype.bytes() == 2 {
+                uses_coff2 = true;
+            } else {
+                uses_coff4 = true;
             }
         }
     }
@@ -3562,9 +3473,8 @@ fn emit_verified_row_persistent_reduce_kernel(
             for e in 0..vlen {
                 emit_col_elem_idx(&mut body, e);
                 if vlen > 1 {
-                    emit_preload_vec_chunk_at_elem(&mut body, p1_prog, &p1_sr_plan, "%rd_p1sr_vr", vlen, e);
+                    emit_preload_vec_chunk_at_elem(&mut body, &p1_sr_plan, "%rd_p1sr_vr", e);
                 }
-                let pre_e = preloaded_at(&p1_sr_all_pre, p1_prog, &dec.pass1_side_args, e);
                 let outs = run_prog(
                     &mut body,
                     p1_prog,
@@ -3573,7 +3483,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                     "%r_row",
                     "%r_ce",
                     &|i| !p1_held[i],
-                    &pre_e,
+                    &p1_sr_all_pre,
                     e,
                 );
                 body.push(format!("add.f32 %f_acc0, %f_acc0, {};", outs[0]));
@@ -3623,7 +3533,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 } else {
                     for e in 0..vlen {
                         emit_col_elem_idx(body, e);
-                        emit_preload_vec_chunk_at_elem(body, p1_prog, &p1_vec_plan_gen, "%rd_p1_vr", vlen, e);
+                        emit_preload_vec_chunk_at_elem(body, &p1_vec_plan_gen, "%rd_p1_vr", e);
                         let outs = run_prog(
                             body,
                             p1_prog,
@@ -3718,7 +3628,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         for e in 0..vlen {
             emit_col_elem_idx(&mut body, e);
             if vlen > 1 {
-                emit_preload_vec_chunk_at_elem(&mut body, sr_p2, &sr_p2_plan, "%rd_p2sr_vr", vlen, e);
+                emit_preload_vec_chunk_at_elem(&mut body, &sr_p2_plan, "%rd_p2sr_vr", e);
             }
             let mut lanes: Vec<String> = vec![
                 "%f_sum0".into(), "%f_sum1".into(), "%f_cols".into(), "%f_inv_cols".into(),
@@ -3727,7 +3637,6 @@ fn emit_verified_row_persistent_reduce_kernel(
                 lanes.push(format!("%f_car{k}_{e}"));
             }
             let lane_refs: Vec<&str> = lanes.iter().map(String::as_str).collect();
-            let pre_e = preloaded_at(&sr_p2_all_pre, sr_p2, &dec.sr_pass2_side_args, e);
             let out_regs = run_prog(
                 &mut body,
                 sr_p2,
@@ -3736,7 +3645,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 "%r_row",
                 "%r_ce",
                 &|i| !sr_p2_held[i],
-                &pre_e,
+                &sr_p2_all_pre,
                 e,
             );
             for (&dest, hreg) in out_dests.iter().zip(&out_regs) {
@@ -3837,7 +3746,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             } else {
                 for e in 0..vlen {
                     emit_col_elem_idx(body, e);
-                    emit_preload_vec_chunk_at_elem(body, &dec.pass2_prog, &p2_vec_plan_gen, "%rd_p2_vr", vlen, e);
+                    emit_preload_vec_chunk_at_elem(body, &p2_vec_plan_gen, "%rd_p2_vr", e);
                     let out_regs = run_prog(
                         body,
                         &dec.pass2_prog,

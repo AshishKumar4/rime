@@ -19,6 +19,7 @@
 //!   and ending every slot with `epilogue::emit_slot_release`.
 
 use crate::codegen::cute::schedule::builder::block_kernel;
+use crate::codegen::hooks::emit::ColumnWindow;
 use rime_facts::TargetSm;
 
 use crate::codegen::cute::{
@@ -2046,9 +2047,7 @@ pub(crate) fn blackwell_2d_side_epilogue_smem(
 /// One 2D `Index::ELEMENT` epilogue side staged cooperatively into warp-local SMEM.
 #[derive(Clone, Copy)]
 pub(super) struct StagedSide {
-    side: u8,
-    base: u32,
-    dtype: crate::codegen::hooks::Dtype,
+    window: ColumnWindow,
     row_bytes: u32,
     smem_off: u32,
 }
@@ -2064,22 +2063,16 @@ pub(super) struct Blackwell2DSidePlan {
 
 pub(super) fn plan_blackwell_2d_side_staging(
     program: &crate::codegen::hooks::Program,
-    vec_sides: &[(u8, u32)],
+    vec_sides: &[ColumnWindow],
     chunk: u32,
     vlen: u32,
     rows_per_warp: u32,
     avail_smem: u32,
     tma_sub_bytes: Option<u32>,
 ) -> Option<Blackwell2DSidePlan> {
-    use crate::codegen::hooks::{Dtype, Index};
-    let candidates: Vec<(u8, u32, Dtype)> = vec_sides
-        .iter()
-        .copied()
-        .filter_map(|(side, base)| {
-            let laid = program.sides()[usize::from(side)];
-            (laid.index == Index::ELEMENT && matches!(laid.dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16))
-                .then_some((side, base, laid.dtype))
-        })
+    use crate::codegen::hooks::Index;
+    let candidates: Vec<_> = vec_sides.iter().copied()
+        .filter(|w| program.sides()[usize::from(w.entry.0)].index == Index::ELEMENT)
         .collect();
     if candidates.is_empty() || avail_smem < 4 * rows_per_warp * 32 {
         return None;
@@ -2092,14 +2085,14 @@ pub(super) fn plan_blackwell_2d_side_staging(
         }
         let mut off = 0u32;
         let mut staged = Vec::new();
-        for &(side, base, dtype) in &candidates {
-            let row_bytes = stage_cols * dtype.bytes();
+        for &window in &candidates {
+            let row_bytes = stage_cols * window.dtype.bytes();
             if !matches!(row_bytes, 32 | 64 | 128) {
                 continue;
             }
             let need = rows_per_warp * row_bytes;
             if off + need <= warp_avail {
-                staged.push(StagedSide { side, base, dtype, row_bytes, smem_off: off });
+                staged.push(StagedSide { window, row_bytes, smem_off: off });
                 off += need;
             }
         }
@@ -2154,7 +2147,7 @@ fn emit_blackwell_2d_side_stage_window(
     body.push(format!("@!%p_col_ok bra {fall_lbl};"));
     let mut checked_eb = [false; 5];
     for s in &side_plan.sides {
-        let eb = s.dtype.bytes() as usize;
+        let eb = s.window.dtype.bytes() as usize;
         if !checked_eb[eb] {
             checked_eb[eb] = true;
             body.push(format!("mul.lo.u32 %r_tmp, %r_ldo, {eb};"));
@@ -2168,7 +2161,7 @@ fn emit_blackwell_2d_side_stage_window(
         }
     }
     for s in &side_plan.sides {
-        body.push(format!("cvt.u32.u64 %r_ep_al, %hks{};", s.side));
+        body.push(format!("cvt.u32.u64 %r_ep_al, %hks{};", s.window.entry.0));
         body.push("and.b32 %r_ep_al, %r_ep_al, 15;".into());
         body.push("setp.eq.u32 %p_col_ok, %r_ep_al, 0;".into());
         body.push(format!("@!%p_col_ok bra {fall_lbl};"));
@@ -2181,7 +2174,7 @@ fn emit_blackwell_2d_side_stage_window(
         body.push(format!("mad.lo.u32 %r_ep_rb, %r_warp, {rows_per_warp}, %r_arow;"));
     }
     for s in &side_plan.sides {
-        let (side, dtype, rb, smem_off) = (s.side, s.dtype, s.row_bytes, s.smem_off);
+        let (side, dtype, rb, smem_off) = (s.window.entry.0, s.window.dtype, s.row_bytes, s.smem_off);
         let eb_shift = dtype.bytes().trailing_zeros();
         let swz = blackwell_epilogue_swizzle(rb);
         let row_shift = swz.bytes().trailing_zeros();
@@ -2267,7 +2260,7 @@ fn emit_blackwell_2d_side_load_from_smem(
         .sides
         .iter()
         .copied()
-        .filter(|s| e.is_multiple_of(16 / s.dtype.bytes()))
+        .filter(|s| e.is_multiple_of(s.window.chunk()))
         .collect();
     if due.is_empty() {
         return;
@@ -2282,7 +2275,7 @@ fn emit_blackwell_2d_side_load_from_smem(
         "%r_lane"
     };
     for s in &due {
-        let (base, dtype, rb, smem_off) = (s.base, s.dtype, s.row_bytes, s.smem_off);
+        let (base, dtype, rb, smem_off) = (s.window.base, s.window.dtype, s.row_bytes, s.smem_off);
         let side_len = 16 / dtype.bytes();
         let vec_idx = ((sub - win) + e) / side_len;
         let swz = blackwell_epilogue_swizzle(rb);
@@ -2312,7 +2305,7 @@ fn emit_blackwell_2d_side_load_from_smem(
     }
     body.push(format!("bra {ok_lbl};"));
     body.push(format!("{fb_lbl}:"));
-    let fallback_sides: Vec<(u8, u32)> = due.iter().map(|s| (s.side, s.base)).collect();
+    let fallback_sides: Vec<ColumnWindow> = due.iter().map(|s| s.window).collect();
     hooked.load_col_vector_sides(body, element, &fallback_sides, e, &format!("EPF{sub}"));
     body.push(format!("{ok_lbl}:"));
 }
@@ -3921,10 +3914,10 @@ where
                     body.push(format!("L_EPSUB_{sub}:"));
                 };
                 if let Some(side_plan) = side_plan {
-                    let unstaged_vec_sides: Vec<(u8, u32)> = vec_sides
+                    let unstaged_vec_sides: Vec<ColumnWindow> = vec_sides
                         .iter()
                         .copied()
-                        .filter(|&(s, _)| !side_plan.sides.iter().any(|st| st.side == s))
+                        .filter(|w| !side_plan.sides.iter().any(|st| st.window.entry == w.entry))
                         .collect();
                     if let Some(ep) = tma_ep {
                         let wait_n = if side_plan.uses_full_tma_pool { 0 } else { ep.bufs - 1 };

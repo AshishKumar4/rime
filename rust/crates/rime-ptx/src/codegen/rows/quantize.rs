@@ -6,7 +6,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::hooks::emit::col_vector_sides;
+use crate::codegen::hooks::emit::{ColumnWindow, col_vector_sides};
 use crate::codegen::hooks::{Extent, Kind, Program};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
@@ -381,7 +381,7 @@ fn emit_bq_eval_prologue_lane(
     prog: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     (i, tag, dst): (usize, &str, &str),
 ) {
     for (p, &lreg) in lanes.iter().enumerate() {
