@@ -888,12 +888,12 @@ fn emit_preload_vec_chunk_at_elem(
         if e.is_multiple_of(ep.window.chunk()) {
             let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
             if ep.part_delta == 0 {
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("{reg_prefix}{}", ep.anchor_idx)), imm(coff as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("{reg_prefix}{}", ep.anchor_idx)), vreg_op(coff)]));
             } else {
                 let step_bytes = u64::from(ep.part_delta) * u64::from(eb);
                 body.emit(Line::scalar(Alu::MulLoU64, "%rd_tmp", [vreg_op("%rd_cols"), imm(step_bytes as u64)]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("{reg_prefix}{}", ep.anchor_idx)), vreg_op("%rd_tmp")]));
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(coff as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op(coff)]));
             }
             ep.window.load_aligned(body, "%rd_ptr", e * eb);
         }
@@ -1092,7 +1092,7 @@ fn emit_verified_row_program_kernel(
                 RowMapOut::Row(d) => {
                     let dt = hook_out_io_dtype(d).ok_or(RowSpecError::InvalidChainConfig)?;
                     let coff = if dt.element_bytes() == 2 { "%rd_coff2" } else { "%rd_coff4" };
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), imm(coff as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), vreg_op(coff)]));
                     emit_vec_store_b32(&mut body, "%rd_ptr", &format!("%r_ho{cursor}_"), vlen, dt);
                     cursor += 1;
                 }
@@ -1100,7 +1100,7 @@ fn emit_verified_row_program_kernel(
                     let dt = hook_out_io_dtype(dtype).ok_or(RowSpecError::InvalidChainConfig)?;
                     let eb = dt.element_bytes();
                     let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), imm(coff as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), vreg_op(coff)]));
                     if parts > 1 {
                         body.emit(Line::scalar(Alu::MulLoU64, "%rd_pstep", [vreg_op("%rd_cols"), imm(eb as u64)]));
                     }
@@ -1700,24 +1700,8 @@ fn emit_smem_stage_f32_io(body: &mut Vec<String>, lanes: usize, store: bool) {
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_soff", [vreg_op(&col_reg)]));
     body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_st_base"), vreg_op("%r_soff")]));
-    let transfer = |body: &mut Vec<String>, ty: &str, regs: &str| {
-        if store {
-            body.push(format!("st.shared.{ty} [%r_saddr], {regs};"));
-        } else {
-            body.push(format!("ld.shared.{ty} {regs}, [%r_saddr];"));
-        }
-    };
-    match lanes {
-        1 => transfer(body, "f32", "%f_v0"),
-        2 => transfer(body, "v2.f32", "{%f_v0, %f_v1}"),
-        4 => transfer(body, "v4.f32", "{%f_v0, %f_v1, %f_v2, %f_v3}"),
-        8 => {
-            transfer(body, "v4.f32", "{%f_v0, %f_v1, %f_v2, %f_v3}");
-            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(16)]));
-            transfer(body, "v4.f32", "{%f_v4, %f_v5, %f_v6, %f_v7}");
-        }
-        other => unreachable!("unsupported SMEM stage vector width: {other}"),
-    }
+    let regs: Vec<_> = (0..lanes).map(|lane| format!("%f_v{lane}")).collect();
+    emit_f32_space_io(body, ins::Space::Shared, "%r_saddr", &regs, store);
 }
 
 /// Verifies `prog` (`RowReduceProgram`) against `rime-schedule` contracts and emits ONE certified,
@@ -1936,7 +1920,7 @@ fn emit_verified_row_reduce_program_kernel(
     let emit_store_vec_outs = |body: &mut Vec<String>, outs: &[(usize, usize, ReductionIoDType)]| {
         for &(out_idx, _, dt) in outs {
             let coff = if dt.element_bytes() == 2 { "%rd_coff2" } else { "%rd_coff4" };
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), imm(coff as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), vreg_op(coff)]));
             emit_vec_store_b32(body, "%rd_ptr", &format!("%r_ho{out_idx}_"), vlen, dt);
         }
     };
@@ -2824,25 +2808,21 @@ pub(crate) fn plan_tiled_row_persistent_reduce_program(
     plan_decoded_row_persistent_reduce(&dec, facts)
 }
 
-fn emit_f32_space_io(body: &mut Vec<String>, space: &str, addr_reg: &str, regs: &[String], store: bool) {
-    let op = if store { "st" } else { "ld" };
-    let emit_one = |body: &mut Vec<String>, ty: &str, off: u32, r: &str| {
-        let a = if off == 0 { format!("[{addr_reg}]") } else { format!("[{addr_reg} + {off}]") };
-        if store {
-            body.push(format!("{op}.{space}.{ty} {a}, {r};"));
+fn emit_f32_space_io(body: &mut impl crate::codegen::inst::EmitPtx, space: ins::Space, base: &str, regs: &[String], store: bool) {
+    let ty = PtxTy::F32;
+    let mut at = 0;
+    while at < regs.len() {
+        let left = regs.len() - at;
+        // Each native access is one, two or four 32-bit lanes.
+        let n = if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
+        let addr = (base, at as u32 * 4).into();
+        let values = &regs[at..at + n];
+        body.emit(Line::instruction(if store {
+            Typed::Store { space, ty, addr, src: values.iter().map(|name| vreg_op(name)).collect() }
         } else {
-            body.push(format!("{op}.{space}.{ty} {r}, {a};"));
-        }
-    };
-    match regs.len() {
-        1 => emit_one(body, "f32", 0, &regs[0]),
-        2 => emit_one(body, "v2.f32", 0, &format!("{{{}, {}}}", regs[0], regs[1])),
-        4 => emit_one(body, "v4.f32", 0, &format!("{{{}, {}, {}, {}}}", regs[0], regs[1], regs[2], regs[3])),
-        8 => {
-            emit_one(body, "v4.f32", 0, &format!("{{{}, {}, {}, {}}}", regs[0], regs[1], regs[2], regs[3]));
-            emit_one(body, "v4.f32", 16, &format!("{{{}, {}, {}, {}}}", regs[4], regs[5], regs[6], regs[7]));
-        }
-        other => unreachable!("unsupported f32 {space} io count: {other}"),
+            Typed::Load { space, ty, addr, dst: values.iter().cloned().map(Into::into).collect() }
+        }));
+        at += n;
     }
 }
 
@@ -3344,7 +3324,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                         let eb = info.dt.element_bytes();
                         let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
                         let off = (e + 1 - info.drain_elems) * eb;
-                        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), imm(coff as u64)]));
+                        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_hkor{out_idx}")), vreg_op(coff)]));
                         if off > 0 {
                             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(off as u64)]));
                         }
@@ -3588,7 +3568,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             if *needed && let Some((arg, reg)) = shared_scalar(program, args, i)
                 && let Some(slot) = saved.iter().position(|&a| a == arg)
             {
-                body.emit(Line::scalar(Alu::MovF32, reg, [vreg_op(&format!("%f_saved{slot}"))]));
+                body.emit(Line::scalar(Alu::MovF32, &reg, [vreg_op(&format!("%f_saved{slot}"))]));
                 *needed = false;
             }
         }
@@ -3781,24 +3761,24 @@ fn emit_verified_row_persistent_reduce_kernel(
                         body.push("cvt.u32.u64 %r_soff, %rd_c; shl.b32 %r_soff, %r_soff, 2;".into());
                         for p_idx in 0..dec.num_partials {
                             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_sbase{p_idx}")), vreg_op("%r_soff")]));
-                            emit_f32_space_io(body, "shared", "%r_saddr", &tmp_regs, false);
+                            emit_f32_space_io(body, ins::Space::Shared, "%r_saddr", &tmp_regs, false);
                             for (e, reg) in tmp_regs.iter().enumerate() {
                                 body.emit(Line::scalar(Alu::AddF32, reg, [vreg_op(reg), vreg_op(&format!("%f_cpv{p_idx}_{e}"))]));
                             }
-                            emit_f32_space_io(body, "shared", "%r_saddr", &tmp_regs, true);
+                            emit_f32_space_io(body, ins::Space::Shared, "%r_saddr", &tmp_regs, true);
                         }
                         body.push("bra L_p2v_cpd; L_p2v_cpg:".into());
                     }
                     for p_idx in 0..dec.num_partials {
                         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_cp_row{p_idx}")), vreg_op("%rd_coff4")]));
                         body.emit(Line::guarded("%p_direct", false, Typed::Bra { target: format!("L_P2_DIRECT_{p_idx}") }));
-                        emit_f32_space_io(body, "global", "%rd_ptr", &tmp_regs, false);
+                        emit_f32_space_io(body, ins::Space::Global, "%rd_ptr", &tmp_regs, false);
                         let terms: Vec<_> = (0..vlen).map(|e| format!("%f_cpv{p_idx}_{e}")).collect();
                         for (value, prev) in terms.iter().zip(&tmp_regs) {
                             body.push(format!("add.f32 {value}, {prev}, {value};"));
                         }
                         body.emit(Line::Label(format!("L_P2_DIRECT_{p_idx}")));
-                        emit_f32_space_io(body, "global", "%rd_ptr", &terms, true);
+                        emit_f32_space_io(body, ins::Space::Global, "%rd_ptr", &terms, true);
                     }
                     if stage_cap > 0 {
                         body.emit(Line::Label("L_p2v_cpd".into()));
@@ -3850,7 +3830,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             for p_idx in 0..dec.num_partials {
                 let cp_regs: Vec<String> = (0..vlen).map(|e| format!("%f_cp{p_idx}_{e}")).collect();
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_wbase{p_idx}")), vreg_op("%r_soff")]));
-                emit_f32_space_io(&mut body, "shared", "%r_saddr", &cp_regs, true);
+                emit_f32_space_io(&mut body, ins::Space::Shared, "%r_saddr", &cp_regs, true);
             }
             body.push("L_fl_wpr_sync: bar.sync 0;".into());
             body.emit(Line::guarded("%p_smem", true, Typed::Bra { target: "L_exit".into() }));
@@ -3865,13 +3845,13 @@ fn emit_verified_row_persistent_reduce_kernel(
                     body.push(format!(
                         "add.u32 %r_saddr, %r_cp_sbase{p_idx}, {w_off}; add.u32 %r_saddr, %r_saddr, %r_soff;"
                     ));
-                    emit_f32_space_io(&mut body, "shared", "%r_saddr", &tmp_regs, false);
+                    emit_f32_space_io(&mut body, ins::Space::Shared, "%r_saddr", &tmp_regs, false);
                     for e in 0..vlen as usize {
                         body.emit(Line::scalar(Alu::AddF32, &cp_regs[e], [vreg_op(&cp_regs[e]), vreg_op(&tmp_regs[e])]));
                     }
                 }
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_cp_row{p_idx}")), vreg_op("%rd_coff4")]));
-                emit_f32_space_io(&mut body, "global", "%rd_ptr", &cp_regs, true);
+                emit_f32_space_io(&mut body, ins::Space::Global, "%rd_ptr", &cp_regs, true);
             }
             body.push("bra L_exit; L_fl_wpr_sc:".into());
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_col", [vreg_op("%r_lane")]));
@@ -3899,7 +3879,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 for p_idx in 0..dec.num_partials {
                     let cp_regs: Vec<String> = (0..vlen).map(|e| format!("%f_cp{p_idx}_{e}")).collect();
                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&format!("%rd_cp_row{p_idx}")), vreg_op("%rd_coff4")]));
-                    emit_f32_space_io(&mut body, "global", "%rd_ptr", &cp_regs, true);
+                    emit_f32_space_io(&mut body, ins::Space::Global, "%rd_ptr", &cp_regs, true);
                 }
                 body.push("bra L_exit; L_fl_gen:".into());
             }

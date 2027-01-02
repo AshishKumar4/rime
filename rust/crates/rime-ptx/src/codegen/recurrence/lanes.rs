@@ -180,7 +180,7 @@ pub(super) fn emit_span_quad_16_f32(
             body.push(format!("add.u32 %r_idx, {lc_reg}, {i};"));
             body.push(format!("setp.le.u32 %p_in, %r_idx, {q_row};"));
         }
-        body.emit(Line::guarded("%p_in", true, Typed::Scalar { op: Alu::MovF32, dst: reg.into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
+        body.emit(Line::guarded("%p_in", true, Typed::Scalar { op: Alu::MovF32, dst: (*reg).into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
     }
     body.push(format!("add.f32 {scratch}, {}, {};", out[0], out[1]));
     body.push(format!("add.f32 %f_tmp, {}, {};", out[2], out[3]));

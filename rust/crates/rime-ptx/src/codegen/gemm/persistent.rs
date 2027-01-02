@@ -3021,7 +3021,7 @@ fn build_stage4_mma_sync(
             .saturating_add(interleave_extra_regs)
             <= hoist_reg_budget;
     let emit_cp_fast_setup = |body: &mut Vec<String>, k_step: &str, psbase: &str, da_reg: &str, db_reg: &str| {
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [imm(k_step as u64), imm(row_bytes as u64)]));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(k_step), imm(row_bytes as u64)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_koff"), vreg_op("%r_cp_lc0")]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_lc"), vreg_op("%r_kbytes")]));
         body.emit(Line::scalar(Alu::SubU32, "%r_remk", [vreg_op("%r_kbytes"), vreg_op("%r_lc")]));
@@ -3139,7 +3139,7 @@ fn build_stage4_mma_sync(
         }
     };
     let emit_cp_slow_stage = |body: &mut Vec<String>, k_step: &str, psbase: &str, itag: &str| {
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [imm(k_step as u64), imm(row_bytes as u64)]));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(k_step), imm(row_bytes as u64)]));
         crate::codegen::gemm::epilogue::emit_stage_rows(
             body, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block,
             (psbase, 0), "%rd_a", ("%r_kbytes", "%r_koff"), a_row_src, a_row_swz.0,
@@ -3416,7 +3416,7 @@ fn build_stage4_mma_sync(
                     let sub_off = inner * k_sub_stride_bytes;
                     let b_blk_off = atom * b_swz_atom_bytes;
                     if is_block_scaled_in {
-                        body.emit(Line::scalar(Alu::MulLoU32, "%r_kblk", [imm(k_step as u64), imm((plan.tile_k / blk_size) as u64)]));
+                        body.emit(Line::scalar(Alu::MulLoU32, "%r_kblk", [vreg_op(k_step), imm((plan.tile_k / blk_size) as u64)]));
                         if ks > 0 {
                             body.emit(Line::scalar(Alu::AddU32, "%r_kblk", [vreg_op("%r_kblk"), imm((ks * scale_vec) as u64)]));
                         }
@@ -3596,7 +3596,7 @@ fn build_stage4_mma_sync(
                     emit_cp_hoisted_stage(body, k_step, psbase, "%r_dst", itag);
                     return;
                 }
-                body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [imm(k_step as u64), imm(row_bytes as u64)]));
+                body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(k_step), imm(row_bytes as u64)]));
                 // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
                 if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {k_step}, {};", plan.tile_k));

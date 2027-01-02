@@ -528,74 +528,12 @@ fn emit_phys_elem_addr(
     }
 }
 
-fn emit_load_as_f32(
-    body: &mut Vec<String>,
-    is_global: bool,
-    addr_reg: &str,
-    dtype: ScalarDType,
-    dst_f32: &str,
-) -> Result<(), ScheduleLowerError> {
-    let space = if is_global { "global" } else { "shared" };
-    match dtype {
-        ScalarDType::F32 => body.push(format!("ld.{space}.f32 {dst_f32}, [{addr_reg}];")),
-        ScalarDType::Bf16 => {
-            body.push(format!("ld.{space}.b16 %h_tmp, [{addr_reg}];"));
-            body.emit(Line::scalar(Alu::CvtF32Bf16, dst_f32, [vreg_op("%h_tmp")]));
-        }
-        ScalarDType::F16 => {
-            body.push(format!("ld.{space}.b16 %h_tmp, [{addr_reg}];"));
-            body.emit(Line::scalar(Alu::CvtF32F16, dst_f32, [vreg_op("%h_tmp")]));
-        }
-        ScalarDType::F8E4M3 => {
-            crate::codegen::hooks::emit::emit_load_in(
-                body, space, crate::codegen::hooks::Dtype::F8E4M3, addr_reg, dst_f32,
-            );
-        }
-        ScalarDType::F8E5M2 => {
-            crate::codegen::hooks::emit::emit_load_in(
-                body, space, crate::codegen::hooks::Dtype::F8E5M2, addr_reg, dst_f32,
-            );
-        }
-        other => {
-            return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                "numeric compute load does not support {other:?}"
-            )));
-        }
-    }
-    Ok(())
+fn address_space(global: bool) -> ins::Space {
+    if global { ins::Space::Global } else { ins::Space::Shared }
 }
 
-fn emit_store_from_f32(
-    body: &mut Vec<String>,
-    is_global: bool,
-    addr_reg: &str,
-    dtype: ScalarDType,
-    src_f32: &str,
-) -> Result<(), ScheduleLowerError> {
-    let space = if is_global { "global" } else { "shared" };
-    match dtype {
-        ScalarDType::F32 => body.push(format!("st.{space}.f32 [{addr_reg}], {src_f32};")),
-        ScalarDType::Bf16 => {
-            body.emit(Line::scalar(Alu::CvtBf16F32, "%h_tmp", [vreg_op(src_f32)]));
-            body.push(format!("st.{space}.b16 [{addr_reg}], %h_tmp;"));
-        }
-        ScalarDType::F16 => {
-            body.emit(Line::scalar(Alu::CvtF16F32, "%h_tmp", [vreg_op(src_f32)]));
-            body.push(format!("st.{space}.b16 [{addr_reg}], %h_tmp;"));
-        }
-        ScalarDType::F8E4M3 => {
-            body.emit(Line::scalar(Alu::CvtE4m3x2F32, "%h_tmp", [vreg_op(src_f32), vreg_op(src_f32)]));
-            body.emit(Line::instruction(Typed::Pack { wide: false, dst: "%hkw0".into(), srcs: vec!["%h_tmp".into(), "%h_tmp".into()] }));
-            body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%hkw0"), imm(255)]));
-            body.push(format!("st.{space}.u8 [{addr_reg}], %r_tmp;"));
-        }
-        other => {
-            return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                "numeric compute store does not support {other:?}"
-            )));
-        }
-    }
-    Ok(())
+fn tile_access(body: &mut impl EmitPtx, predicated: bool, inst: Typed) {
+    body.emit(if predicated { Line::guarded("%p_inb", false, inst) } else { Line::instruction(inst) });
 }
 
 struct TiledAddrCtx<'a> {
@@ -769,7 +707,7 @@ fn emit_load_elem_f32(
     dtype: ScalarDType,
     dst_f32: &str,
 ) -> Result<(), ScheduleLowerError> {
-    emit_load_elem_f32_default(body, is_global, has_pred, addr_reg, dtype, dst_f32, "0f00000000")
+    emit_load_elem_f32_default(body, is_global, has_pred, addr_reg, dtype, dst_f32, 0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -781,7 +719,7 @@ fn emit_view_load_f32_default(
     tiled: &TiledAddrCtx<'_>,
     logical_idx_reg: &str,
     dst_f32: &str,
-    default_f32_lit: &str,
+    default_f32_lit: f32,
 ) -> Result<bool, ScheduleLowerError> {
     let (is_glob, has_pred) = emit_view_elem_addr(
         body, view, storage, ring_slot_override, tiled, logical_idx_reg, "%rd_a", "%r_saddr",
@@ -805,50 +743,46 @@ fn emit_load_elem_f32_default(
     addr_reg: &str,
     dtype: ScalarDType,
     dst_f32: &str,
-    default_f32_lit: &str,
+    default_f32_lit: f32,
 ) -> Result<(), ScheduleLowerError> {
-    if !has_pred {
-        return emit_load_as_f32(body, is_global, addr_reg, dtype, dst_f32);
-    }
-    let space = if is_global { "global" } else { "shared" };
+    let default = ins::Operand::Imm(ins::Imm::F32(default_f32_lit.to_bits()));
+    let load = |ty, dst: &str| Typed::Load {
+        space: address_space(is_global), ty, dst: vec![dst.into()], addr: addr_reg.into(),
+    };
     match dtype {
         ScalarDType::F32 => {
-            body.push(format!("mov.f32 {dst_f32}, {default_f32_lit};"));
-            body.push(format!("@%p_inb ld.{space}.f32 {dst_f32}, [{addr_reg}];"));
-        }
-        ScalarDType::Bf16 => {
-            body.emit(Line::scalar(Alu::MovB16, "%h_tmp", [imm(0)]));
-            body.push(format!("@%p_inb ld.{space}.b16 %h_tmp, [{addr_reg}];"));
-            body.emit(Line::scalar(Alu::CvtF32Bf16, dst_f32, [vreg_op("%h_tmp")]));
-            if default_f32_lit != "0f00000000" {
-                body.push(format!("@!%p_inb mov.f32 {dst_f32}, {default_f32_lit};"));
+            if has_pred {
+                body.emit(Line::scalar(Alu::MovF32, dst_f32, [default]));
             }
+            tile_access(body, has_pred, load(PtxTy::F32, dst_f32));
         }
-        ScalarDType::F16 => {
-            body.emit(Line::scalar(Alu::MovB16, "%h_tmp", [imm(0)]));
-            body.push(format!("@%p_inb ld.{space}.b16 %h_tmp, [{addr_reg}];"));
-            body.emit(Line::scalar(Alu::CvtF32F16, dst_f32, [vreg_op("%h_tmp")]));
-            if default_f32_lit != "0f00000000" {
-                body.push(format!("@!%p_inb mov.f32 {dst_f32}, {default_f32_lit};"));
+        ScalarDType::Bf16 | ScalarDType::F16 => {
+            if has_pred {
+                body.emit(Line::scalar(Alu::MovB16, "%h_tmp", [imm(0)]));
+            }
+            tile_access(body, has_pred, load(PtxTy::B16, "%h_tmp"));
+            let cvt = if dtype == ScalarDType::Bf16 { Alu::CvtF32Bf16 } else { Alu::CvtF32F16 };
+            body.emit(Line::scalar(cvt, dst_f32, [vreg_op("%h_tmp")]));
+            if has_pred && default_f32_lit != 0.0 {
+                body.emit(Line::guarded("%p_inb", true, Typed::Scalar {
+                    op: Alu::MovF32, dst: dst_f32.into(), srcs: vec![default],
+                }));
             }
         }
         ScalarDType::F8E4M3 | ScalarDType::F8E5M2 => {
-            let hdt = if dtype == ScalarDType::F8E4M3 {
-                crate::codegen::hooks::Dtype::F8E4M3
-            } else {
-                crate::codegen::hooks::Dtype::F8E5M2
-            };
-            let l_sk = format!("L_FP8_LD_{}", body.len());
-            body.push(format!("mov.f32 {dst_f32}, {default_f32_lit};"));
-            body.emit(Line::guarded("%p_inb", true, Typed::Bra { target: l_sk.to_string() }));
-            crate::codegen::hooks::emit::emit_load_in(body, space, hdt, addr_reg, dst_f32);
-            body.emit(Line::Label(l_sk.to_string()));
+            use crate::codegen::hooks::{Dtype, emit::emit_load_in};
+            let done = has_pred.then(|| format!("L_FP8_LD_{}", body.len()));
+            if let Some(label) = &done {
+                body.emit(Line::scalar(Alu::MovF32, dst_f32, [default]));
+                body.emit(Line::guarded("%p_inb", true, Typed::Bra { target: label.clone() }));
+            }
+            let kind = if dtype == ScalarDType::F8E4M3 { Dtype::F8E4M3 } else { Dtype::F8E5M2 };
+            emit_load_in(body, if is_global { "global" } else { "shared" }, kind, addr_reg, dst_f32);
+            if let Some(label) = done {
+                body.emit(Line::Label(label));
+            }
         }
-        other => {
-            return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                "tiled guarded load does not support {other:?}"
-            )));
-        }
+        other => return Err(ScheduleLowerError::UnsupportedFeature(format!("numeric load of {other:?}"))),
     }
     Ok(())
 }
@@ -862,42 +796,32 @@ fn emit_store_elem_f32(
     dtype: ScalarDType,
     src_f32: &str,
 ) -> Result<(), ScheduleLowerError> {
-    let pfx = if has_pred { "@%p_inb " } else { "" };
-    if drain == DrainMode::ReduceAdd {
+    let addr = addr_reg.into();
+    let store = if drain == DrainMode::ReduceAdd {
         if !is_global || dtype != ScalarDType::F32 {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "DrainMode::ReduceAdd requires GMEM F32 destination, got global={is_global} dtype={dtype:?}"
             )));
         }
-        body.push(format!("{pfx}red.global.add.f32 [{addr_reg}], {src_f32};"));
-        return Ok(());
-    }
-    if !has_pred {
-        return emit_store_from_f32(body, is_global, addr_reg, dtype, src_f32);
-    }
-    let space = if is_global { "global" } else { "shared" };
-    match dtype {
-        ScalarDType::F32 => body.push(format!("{pfx}st.{space}.f32 [{addr_reg}], {src_f32};")),
-        ScalarDType::Bf16 => {
-            body.emit(Line::scalar(Alu::CvtBf16F32, "%h_tmp", [vreg_op(src_f32)]));
-            body.push(format!("{pfx}st.{space}.b16 [{addr_reg}], %h_tmp;"));
-        }
-        ScalarDType::F16 => {
-            body.emit(Line::scalar(Alu::CvtF16F32, "%h_tmp", [vreg_op(src_f32)]));
-            body.push(format!("{pfx}st.{space}.b16 [{addr_reg}], %h_tmp;"));
-        }
-        ScalarDType::F8E4M3 => {
-            body.emit(Line::scalar(Alu::CvtE4m3x2F32, "%h_tmp", [vreg_op(src_f32), vreg_op(src_f32)]));
-            body.emit(Line::instruction(Typed::Pack { wide: false, dst: "%hkw0".into(), srcs: vec!["%h_tmp".into(), "%h_tmp".into()] }));
-            body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%hkw0"), imm(255)]));
-            body.push(format!("{pfx}st.{space}.u8 [{addr_reg}], %r_tmp;"));
-        }
-        other => {
-            return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                "tiled guarded store does not support {other:?}"
-            )));
-        }
-    }
+        Typed::RedGlobal { op: ins::RedOp::AddF32, addr, src: vec![vreg_op(src_f32)] }
+    } else {
+        let (ty, value) = match dtype {
+            ScalarDType::F32 => (PtxTy::F32, src_f32),
+            ScalarDType::Bf16 | ScalarDType::F16 => {
+                let cvt = if dtype == ScalarDType::Bf16 { Alu::CvtBf16F32 } else { Alu::CvtF16F32 };
+                body.emit(Line::scalar(cvt, "%h_tmp", [vreg_op(src_f32)]));
+                (PtxTy::B16, "%h_tmp")
+            }
+            ScalarDType::F8E4M3 => {
+                body.emit(Line::scalar(Alu::CvtE4m3x2F32, "%h_tmp", [vreg_op(src_f32), vreg_op(src_f32)]));
+                body.emit(Line::scalar(Alu::CvtU32U16, "%r_tmp", [vreg_op("%h_tmp")]));
+                (PtxTy::U8, "%r_tmp")
+            }
+            other => return Err(ScheduleLowerError::UnsupportedFeature(format!("numeric store of {other:?}"))),
+        };
+        Typed::Store { space: address_space(is_global), ty, addr, src: vec![vreg_op(value)] }
+    };
+    tile_access(body, has_pred, store);
     Ok(())
 }
 
@@ -1187,45 +1111,29 @@ fn emit_store_vec_f32(
     tiled_ctx: &TiledAddrCtx<'_>,
     regs: &[&str],
 ) -> Result<(), ScheduleLowerError> {
-    body.push(format!("mad.lo.u32 %r_idx, {}, {}, %r_col;", dst.row_reg, dst.n_cols));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op(dst.row_reg), imm(dst.n_cols.into()), vreg_op("%r_col")]));
     let (dg, dp) = if dst.mapped {
         emit_view_elem_addr(body, dst.view, dst.storage, dst.ring_override, tiled_ctx, "%r_idx", "%rd_a", "%r_saddr")?
     } else {
         let g = emit_phys_elem_addr(body, dst.view, dst.storage, dst.ring_override, "%r_idx", "%rd_a", "%r_saddr")?;
         (g, false)
     };
-    let pfx = if dp { "@%p_inb " } else { "" };
-    let space = if dg { "global" } else { "shared" };
-    let addr = if dg { "%rd_a" } else { "%r_saddr" };
-    if dst.drain_mode == DrainMode::ReduceAdd {
-        debug_assert!(dg && regs.len() == 4, "ReduceAdd v4 requires global destination");
-        body.push(format!(
-            "{pfx}red.global.add.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
-            regs[0], regs[1], regs[2], regs[3]
-        ));
+    let space = address_space(dg);
+    let addr = if dg { "%rd_a" } else { "%r_saddr" }.into();
+    let op = if dst.drain_mode == DrainMode::ReduceAdd {
+        Typed::RedGlobal { op: ins::RedOp::AddF32, addr, src: regs.iter().copied().map(vreg_op).collect() }
     } else if matches!(dst.view.dtype, ScalarDType::Bf16 | ScalarDType::F16) {
-        let cvt = if dst.view.dtype == ScalarDType::Bf16 {
-            "cvt.rn.bf16x2.f32"
-        } else {
-            "cvt.rn.f16x2.f32"
-        };
-        let pairs = regs.len() / 2;
-        for p in 0..pairs {
-            body.push(format!("{cvt} %b_pk{p}, {}, {};", regs[2 * p + 1], regs[2 * p]));
-        }
-        if pairs == 4 {
-            body.push(format!(
-                "{pfx}st.{space}.v4.b32 [{addr}], {{%b_pk0, %b_pk1, %b_pk2, %b_pk3}};"
-            ));
-        } else {
-            body.push(format!("{pfx}st.{space}.v2.b32 [{addr}], {{%b_pk0, %b_pk1}};"));
-        }
+        let cvt = if dst.view.dtype == ScalarDType::Bf16 { Alu::CvtBf16x2F32 } else { Alu::CvtF16x2F32 };
+        let src = regs.chunks_exact(2).enumerate().map(|(p, pair)| {
+            let packed = format!("%b_pk{p}");
+            body.emit(Line::scalar(cvt, &packed, [vreg_op(pair[1]), vreg_op(pair[0])]));
+            ins::Operand::Reg(packed.into())
+        }).collect();
+        Typed::Store { space, ty: PtxTy::B32, addr, src }
     } else {
-        body.push(format!(
-            "{pfx}st.{space}.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
-            regs[0], regs[1], regs[2], regs[3]
-        ));
-    }
+        Typed::Store { space, ty: PtxTy::F32, addr, src: regs.iter().copied().map(vreg_op).collect() }
+    };
+    tile_access(body, dp, op);
     Ok(())
 }
 
@@ -1445,7 +1353,7 @@ fn emit_mirrored_store(
             value
         };
         body.emit(Line::scalar(Alu::AddU64, "%rd_a", [vreg_op(&format!("%rd_buf{param_reg_idx}")), vreg_op("%rd_off")]));
-        emit_store_from_f32(body, true, "%rd_a", dst.dtype, val)?;
+        emit_store_elem_f32(body, true, false, DrainMode::Store, "%rd_a", dst.dtype, val)?;
     }
     body.emit(Line::Label(done.to_string()));
     Ok(())
@@ -1503,7 +1411,7 @@ fn emit_product_elem_store(
         } else {
             value
         };
-        emit_store_from_f32(body, global, addr, dst_v.dtype, store_val)
+        emit_store_elem_f32(body, global, false, DrainMode::Store, addr, dst_v.dtype, store_val)
     }
 }
 
@@ -7469,8 +7377,8 @@ fn lower_tiled_schedule_impl(
                                 let d_glob = emit_phys_elem_addr(
                                     b, dst_v, dst_st, dst_ring_override, "%r_idx", "%rd_a", "%r_saddr",
                                 )?;
-                                emit_store_from_f32(
-                                    b, d_glob, if d_glob { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, reg,
+                                emit_store_elem_f32(
+                                    b, d_glob, false, DrainMode::Store, if d_glob { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, reg,
                                 )
                             }
                         };
@@ -7902,7 +7810,7 @@ fn lower_tiled_schedule_impl(
                             let a_glob = emit_phys_elem_addr(
                                 body, lhs_v, lhs_st, lhs_ring, "%r_idx", "%rd_a", "%r_saddr",
                             )?;
-                            emit_load_as_f32(body, a_glob, if a_glob { "%rd_a" } else { "%r_saddr" }, lhs_v.dtype, "%f_a")?;
+                            emit_load_elem_f32(body, a_glob, false, if a_glob { "%rd_a" } else { "%r_saddr" }, lhs_v.dtype, "%f_a")?;
                         }
                         if rhs_mapped {
                             if transpose_rhs {
@@ -7923,7 +7831,7 @@ fn lower_tiled_schedule_impl(
                             let b_glob = emit_phys_elem_addr(
                                 body, rhs_v, rhs_st, rhs_ring, "%r_idx", "%rd_a", "%r_saddr",
                             )?;
-                            emit_load_as_f32(body, b_glob, if b_glob { "%rd_a" } else { "%r_saddr" }, rhs_v.dtype, "%f_b")?;
+                            emit_load_elem_f32(body, b_glob, false, if b_glob { "%rd_a" } else { "%r_saddr" }, rhs_v.dtype, "%f_b")?;
                         }
                         body.emit(Line::scalar(Alu::FmaF32, "%f_acc", [vreg_op("%f_a"), vreg_op("%f_b"), vreg_op("%f_acc")]));
                         body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
@@ -8865,7 +8773,7 @@ fn lower_tiled_schedule_impl(
                             &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                         )?;
                         emit_load_elem_f32_default(
-                            &mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a", "0fFF800000",
+                            &mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a", f32::NEG_INFINITY,
                         )?;
                         let (lg, lp) = emit_view_elem_addr(
                             &mut body, l_v, l_st, consumer_ring_view_off.get(&sum_view).copied(),
@@ -9019,7 +8927,7 @@ fn lower_tiled_schedule_impl(
                         &mut body, lse_v, lse_st, lse_ring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                     )?;
                     emit_load_elem_f32_default(
-                        &mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, lse_v.dtype, "%f_l", "0fFF800000",
+                        &mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, lse_v.dtype, "%f_l", f32::NEG_INFINITY,
                     )?;
                     // `%p_first` holds `lse[row].is_finite()` (false for ±inf / NaN -> zero P & dS).
                     body.emit(Line::scalar(Alu::AbsF32, "%f_alpha", [vreg_op("%f_l")]));
@@ -9541,8 +9449,8 @@ fn lower_tiled_schedule_impl(
                 let l_r = format!("L_RR_{op_idx}");
                 let l_re = format!("L_RRE_{op_idx}");
                 let (init_lit, combine_op) = match red_kind {
-                    ReduceKind::Max => ("0fFF800000", "max.f32"),
-                    _ => ("0f00000000", "add.f32"),
+                    ReduceKind::Max => (f32::NEG_INFINITY, Alu::MaxF32),
+                    _ => (0.0_f32, Alu::AddF32),
                 };
                 body.emit(Line::Label(l_o.to_string()));
                 body.push(format!("setp.ge.u32 %p_done, %r_i, {dst_elems};"));
@@ -9553,7 +9461,7 @@ fn lower_tiled_schedule_impl(
                     ScheduleLowerError::UnsupportedFeature("Reduce outer stride overflows u32".into())
                 })?;
                 body.push(format!("mad.lo.u32 %r_off, %r_row, {outer_stride}, %r_col;"));
-                body.push(format!("mov.f32 %f_acc, {init_lit};"));
+                body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(init_lit.to_bits()))]));
                 body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
                 body.emit(Line::Label(l_r.to_string()));
                 body.push(format!("setp.ge.u32 %p_kdone, %r_k, {reduce_len};"));
@@ -9562,7 +9470,7 @@ fn lower_tiled_schedule_impl(
                 let _ = emit_view_load_f32_default(
                     &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%f_a", init_lit,
                 )?;
-                body.push(format!("{combine_op} %f_acc, %f_acc, %f_a;"));
+                body.emit(Line::scalar(combine_op, "%f_acc", [vreg_op("%f_acc"), vreg_op("%f_a")]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
                 body.emit(Line::instruction(Typed::Bra { target: l_r.to_string() }));
                 body.emit(Line::Label(l_re.to_string()));

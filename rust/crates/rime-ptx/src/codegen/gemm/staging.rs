@@ -1890,7 +1890,7 @@ pub(crate) fn emit_read_fragment(
     }
     body.emit(Line::scalar(Alu::AndB32, "%r_fr_g", [vreg_op("%r_tid"), imm(31)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_fr_t", [vreg_op("%r_fr_g"), imm(3)]));
-    body.emit(Line::scalar(Alu::MulLoU32, "%r_fr_t", [vreg_op("%r_fr_t"), vreg_op(&per_reg)]));
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_fr_t", [vreg_op("%r_fr_t"), imm(per_reg.into())]));
     body.emit(Line::scalar(Alu::ShrU32, "%r_fr_g", [vreg_op("%r_fr_g"), imm(2)]));
     if let (true, Stored::Packed(packing)) = (fixed, read.stored) {
         for (p, plane) in packing.planes().enumerate() {

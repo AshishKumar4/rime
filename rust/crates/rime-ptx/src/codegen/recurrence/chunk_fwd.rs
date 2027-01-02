@@ -149,10 +149,10 @@ pub(super) fn emit_scale_v4_packed(
     for p in 0..4usize {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: format!("%r_pk{p}").into() }));
         emit_unpack_16_to_f32(body, "%f_tmp", dtype);
-        body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), imm((scale_reg(2 * p)) as u64)]));
+        body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), vreg_op(scale_reg(2 * p))]));
         body.emit(Line::scalar(Alu::MovB16, "%h0", [vreg_op("%h1")]));
         emit_unpack_16_to_f32(body, "%f_old", dtype);
-        body.emit(Line::scalar(Alu::MulF32, "%f_old", [vreg_op("%f_old"), imm((scale_reg(2 * p + 1)) as u64)]));
+        body.emit(Line::scalar(Alu::MulF32, "%f_old", [vreg_op("%f_old"), vreg_op(scale_reg(2 * p + 1))]));
         body.push(format!("{pack} %r_pk{p}, %f_old, %f_tmp;"));
     }
 }
