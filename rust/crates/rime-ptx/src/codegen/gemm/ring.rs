@@ -982,7 +982,7 @@ fn emit_gated_element(
         }
         Some(hooked) => {
             emit_col(body);
-            body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [imm((element.col) as u64), imm((element.cols) as u64)]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op(element.col), vreg_op(element.cols)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_store", [vreg_op("%p_row_ok"), vreg_op("%p_col_ok")]));
             body.emit(Line::guarded("%p_store", true, Typed::Bra { target: skip.to_string() }));
             let out = hooked.element_kept(body, &[gate, up], element, req.accurate, Some(kept));
@@ -7098,7 +7098,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 body.emit(Line::scalar(Alu::SelpU32, "%r_bar", [vreg_op("%r_tmp"), vreg_op("%r_bar"), vreg_op("%p_k_in")]));
             } else {
                 let dst_bars = if tma_direct_full { "%r_full_bars" } else { "%r_tmad_bars" };
-                body.emit(Line::scalar(Alu::AddU32, "%r_bar", [imm(dst_bars as u64), vreg_op("%r_boff")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op(dst_bars), vreg_op("%r_boff")]));
             }
             let tma_cluster = if direct_2cta_tma {
                 TmaLoadCluster::Paired2Cta

@@ -133,16 +133,11 @@ fn emit_safe_exp_diff_f32(
     m: &str,
     accurate: bool,
 ) {
-    let ex2 = if accurate {
-        "ex2.approx.f32"
-    } else {
-        "ex2.approx.ftz.f32"
-    };
     body.emit(Line::scalar(Alu::SubF32, "%f_diff", [vreg_op(val), vreg_op(m)]));
     body.emit(Line::scalar(Alu::SetpEqF32, "%p_ninf", [vreg_op(m), ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
     body.emit(Line::scalar(Alu::SelpF32, "%f_diff", [ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%f_diff"), vreg_op("%p_ninf")]));
     body.emit(Line::scalar(Alu::MulF32, "%f_diff", [vreg_op("%f_diff"), ins::Operand::Imm(ins::Imm::F32(0x3FB8AA3B))])); // log2(e)
-    body.push(format!("{ex2} {dst}, %f_diff;"));
+    body.emit(Line::scalar(Alu::ex2(accurate), dst, [vreg_op("%f_diff")]));
 }
 
 /// Emits 2-step 4-lane warp butterfly reduction (`delta = 2, 1`) for `(m_reg, best_reg)`.
@@ -197,23 +192,21 @@ fn emit_logit_post_f32(
 /// Emits the store of logit `z_reg` (FP32, as the softmax reads it) at `out_z[row * V + col]` in the input
 /// dtype `dtype` (`LinearCeSpec::store_logits`), rounded once where narrower (a rounded logit exactly).
 fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg: &str, dtype: MmaDType) {
-    let (bytes_log2, convert, store) = match dtype {
-        MmaDType::Bf16 => (1, Some("cvt.rn.bf16.f32"), "st.global.b16"),
-        MmaDType::F16 => (1, Some("cvt.rn.f16.f32"), "st.global.b16"),
-        _ => (2, None, "st.global.f32"),
+    let ty = match dtype {
+        MmaDType::Bf16 => ReductionIoDType::Bf16,
+        MmaDType::F16 => ReductionIoDType::F16,
+        _ => ReductionIoDType::F32,
     };
+    emit_logit_address(body, row_reg, col_reg, ty.element_bytes().trailing_zeros());
+    crate::codegen::rows::primitives::emit_scalar_store_from_f32(body, "%rd_ep_ptr", z_reg, ty);
+}
+
+fn emit_logit_address(body: &mut Vec<String>, row_reg: &str, col_reg: &str, shift: u32) {
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), vreg_op("%r_V")]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op(col_reg)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
-    body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(bytes_log2 as u64)]));
+    body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(shift.into())]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_out_z"), vreg_op("%rd_ep_off")]));
-    match convert {
-        Some(cvt) => {
-            body.push(format!("{cvt} %h0, {z_reg};"));
-            body.push(format!("{store} [%rd_ep_ptr], %h0;"));
-        }
-        None => body.push(format!("{store} [%rd_ep_ptr], {z_reg};")),
-    }
 }
 
 /// Emits the store of a tcgen05 thread's chunk of `count` logits (`%f0`..`%f{count-1}`, `count` a multiple
@@ -226,36 +219,26 @@ fn emit_store_logit_chunk(body: &mut Vec<String>, dtype: MmaDType, count: u32, k
         body.emit(Line::scalar(Alu::AndB32, "%r_zal", [vreg_op("%r_V"), imm(7)]));
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_zv", [vreg_op("%r_zal"), imm(0)]));
         body.emit(Line::guarded("%p_zv", true, Typed::Bra { target: format!("L_Z_SCALAR_{tag}") }));
-        let narrow = match dtype {
-            MmaDType::Bf16 => Some("cvt.rn.bf16x2.f32"),
-            MmaDType::F16 => Some("cvt.rn.f16x2.f32"),
-            _ => None,
-        };
-        let bytes_log2 = if narrow.is_some() { 1 } else { 2 };
-        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_grow"), vreg_op("%r_V")]));
-        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op("%r_zcol")]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
-        body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(bytes_log2 as u64)]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_out_z"), vreg_op("%rd_ep_off")]));
-        for g in 0..count / 8 {
-            let base = g * 8;
-            match narrow {
-                Some(cvt) => {
-                    for pair in 0..4u32 {
-                        body.push(format!("{cvt} %r_zp{pair}, %f{}, %f{};", base + 2 * pair + 1, base + 2 * pair));
-                    }
-                    let boff = g * 16;
-                    let addr = if boff == 0 { "[%rd_ep_ptr]".into() } else { format!("[%rd_ep_ptr + {boff}]") };
-                    body.push(format!("st.global.v4.b32 {addr}, {{%r_zp0, %r_zp1, %r_zp2, %r_zp3}};"));
+        let narrow = matches!(dtype, MmaDType::Bf16 | MmaDType::F16);
+        emit_logit_address(body, "%r_grow", "%r_zcol", if narrow { 1 } else { 2 });
+        let elems = if narrow { 8 } else { 4 };
+        for packet in 0..count / elems {
+            let base = packet * elems;
+            let addr = ("%rd_ep_ptr", packet * 16);
+            let store = if narrow {
+                let packed = ["%r_zp0", "%r_zp1", "%r_zp2", "%r_zp3"];
+                for (i, dst) in packed.iter().enumerate() {
+                    let lo = base + 2 * i as u32;
+                    body.emit(Line::scalar(Alu::pack_16x2(dtype == MmaDType::Bf16), dst, [
+                        vreg_op(&format!("%f{}", lo + 1)), vreg_op(&format!("%f{lo}")),
+                    ]));
                 }
-                None => {
-                    let boff = g * 32;
-                    let a0 = if boff == 0 { "[%rd_ep_ptr]".into() } else { format!("[%rd_ep_ptr + {boff}]") };
-                    let a1 = format!("[%rd_ep_ptr + {}]", boff + 16);
-                    body.push(format!("st.global.v4.f32 {a0}, {{%f{}, %f{}, %f{}, %f{}}};", base, base + 1, base + 2, base + 3));
-                    body.push(format!("st.global.v4.f32 {a1}, {{%f{}, %f{}, %f{}, %f{}}};", base + 4, base + 5, base + 6, base + 7));
-                }
-            }
+                Typed::write(ins::Space::Global, PtxTy::B32, addr, &packed)
+            } else {
+                let src: [String; 4] = std::array::from_fn(|i| format!("%f{}", base + i as u32));
+                Typed::write(ins::Space::Global, PtxTy::F32, addr, &src)
+            };
+            body.emit(Line::instruction(store));
         }
         body.emit(Line::instruction(Typed::Bra { target: format!("L_Z_DONE_{tag}") }));
         body.emit(Line::Label(format!("L_Z_SCALAR_{tag}")));
@@ -502,7 +485,7 @@ fn emit_lce_quadlane_row_online_softmax(
     body.emit(Line::scalar(Alu::MovF32, "%f_l", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::MovF32, "%f_t", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::MovF32, "%f_r", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-    body.push(format!("mov.u32 %r_best, {best_init};"));
+    body.emit(Line::scalar(Alu::MovU32, "%r_best", [vreg_op(best_init)]));
     for g in 0..n_groups {
         let fb = reg_base + g * 4;
         for sub in 0..2u32 {
@@ -918,7 +901,7 @@ fn build_linear_ce_hopper(
     staging.begin_producer(&mut body, stages, loaded, consumer_wgs);
 
     // Producer warpgroup: dec regs collectively, retire non-leader lanes immediately.
-    body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
+    body.emit(Line::instruction(Typed::SetMaxNReg { raise: false, count: prod_dec_regs }));
     let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let mut rings: Vec<Ring> = Vec::new();
     rings.extend(emit_producer(&mut body, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
@@ -1077,7 +1060,6 @@ fn build_linear_ce_mma_sync(
     let half_stride_bytes = plan.tile_m * 20;
 
     let mut body = Vec::with_capacity(440);
-    body.push("// Stage 4 Ampere/Ada/SM120 mma.sync + 4-lane shuffle + SMEM merge vocab-tiled LinearCe".into());
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1566,7 +1548,6 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     let threads = planned.threads_per_block;
 
     let mut body = Vec::with_capacity(140);
-    body.push("// Stage 4 deterministic LinearCe vocab-tile summary merge".into());
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1652,12 +1633,8 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     // Compute per-row cross-entropy loss (`0.0` for out-of-range targets when `!keep_oob_logsumexp`,
     // else `peak + log(mass)` since `tsum == 0.0` for out-of-range targets).
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_row"), imm(4)]));
-    let lg2 = if req.accurate {
-        "lg2.approx.f32"
-    } else {
-        "lg2.approx.ftz.f32"
-    };
-    body.push(format!("{lg2} %f_logl, %f_ltot;"));
+    let log = if req.accurate { Alu::Lg2F32 } else { Alu::Lg2FtzF32 };
+    body.emit(Line::scalar(log, "%f_logl", [vreg_op("%f_ltot")]));
     body.emit(Line::scalar(Alu::MulF32, "%f_logl", [vreg_op("%f_logl"), ins::Operand::Imm(ins::Imm::F32(0x3F317218))])); // ln(2)
     body.emit(Line::scalar(Alu::SubF32, "%f_loss", [vreg_op("%f_peak"), vreg_op("%f_tsum")]));
     body.emit(Line::scalar(Alu::AddF32, "%f_loss", [vreg_op("%f_loss"), vreg_op("%f_logl")]));

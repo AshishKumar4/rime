@@ -3858,12 +3858,12 @@ fn emit_query_prologue_fast(
     for (idx, &(base_a, base_b, adjacent, _)) in lane_pairs.iter().enumerate() {
         let (wa, wb) = (format!("%f_pl_w{}", 2 * idx), format!("%f_pl_w{}", 2 * idx + 1));
         if adjacent {
-            body.emit(Line::scalar(Alu::MadLoU32, "%r_pl_c", [vreg_op("%r_pl_l"), imm(2), vreg_op(&base_a)]));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_pl_c", [vreg_op("%r_pl_l"), imm(2), imm(base_a as u64)]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_pl_ptr", [vreg_op("%r_pl_c"), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_pl_ptr", [vreg_op("%rd_pl_ptr"), vreg_op("%rd_pl_w")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![wa.to_string().into(), wb.to_string().into()], addr: ins::Addr::from("%rd_pl_ptr") }));
         } else {
-            body.emit(Line::scalar(Alu::AddU32, "%r_pl_c", [vreg_op("%r_pl_l"), vreg_op(&base_a)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_pl_c", [vreg_op("%r_pl_l"), imm(base_a as u64)]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_pl_ptr", [vreg_op("%r_pl_c"), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_pl_ptr", [vreg_op("%rd_pl_ptr"), vreg_op("%rd_pl_w")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![wa.to_string().into()], addr: ins::Addr::from("%rd_pl_ptr") }));
@@ -3891,12 +3891,12 @@ fn emit_query_prologue_fast(
             let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
             let (aa, ab) = (format!("%r_pl_a{}", 2 * idx), format!("%r_pl_a{}", 2 * idx + 1));
             if adjacent {
-                body.emit(Line::scalar(Alu::MadLoU32, "%r_pl_ca", [vreg_op("%r_pl_l"), imm(2), vreg_op(&base_a)]));
+                body.emit(Line::scalar(Alu::MadLoU32, "%r_pl_ca", [vreg_op("%r_pl_l"), imm(2), imm(base_a as u64)]));
                 emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_ca"), &aa);
                 emit_load_query_pair(body, spec, &aa, (&xa, &xb));
             } else {
-                body.emit(Line::scalar(Alu::AddU32, "%r_pl_ca", [vreg_op("%r_pl_l"), vreg_op(&base_a)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_pl_cb", [vreg_op("%r_pl_l"), vreg_op(&base_b)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_pl_ca", [vreg_op("%r_pl_l"), imm(base_a as u64)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_pl_cb", [vreg_op("%r_pl_l"), imm(base_b as u64)]));
                 emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_ca"), &aa);
                 emit_half_rope_partner_addr(body, spec, (tile, layout), (&aa, &ab, "%r_pl_cb"), (2, pairs, first));
                 emit_load_query_element(body, spec, &aa, &xa);

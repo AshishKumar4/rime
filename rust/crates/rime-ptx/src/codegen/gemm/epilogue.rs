@@ -4671,7 +4671,7 @@ pub(crate) fn emit_hopper_step_scale_promote(
         } else {
             row
         };
-        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(&step_reg), imm(sfa_stride as u64)]));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(&step_reg), vreg_op(sfa_stride)]));
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {src_row};"));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
         body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(2)]));
@@ -4702,7 +4702,7 @@ pub(crate) fn emit_hopper_step_scale_promote(
         let col = emit_step_scale_column(body, col_reg, tiled && !matches!(mode, StepPromoteMode::Tgmm));
         if let Some(sfb_k) = sfb_row_base {
             body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [imm(sfb_k as u64), vreg_op("%rd_ep_off")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(sfb_k), vreg_op("%rd_ep_off")]));
         } else {
             body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(tiled)));
             body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));

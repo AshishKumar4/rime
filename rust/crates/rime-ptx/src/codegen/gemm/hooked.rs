@@ -769,21 +769,15 @@ impl<'a> Hooked<'a> {
 
     /// Each side's and further output's address, loaded once where the kernel loads its own.
     pub fn loads(&self, body: &mut Vec<String>) {
-        let (param, register) = self.role.sides();
-        for side in 0..self.program.sides().len() {
-            body.push(format!("ld.param.u64 {register}{side}, [{param}{side}];"));
-            body.push(format!(
-                "cvta.to.global.u64 {register}{side}, {register}{side};"
-            ));
-        }
-        let (param, register) = OUTPUT;
-        for output in 1..self.program.outputs().len() {
-            body.push(format!(
-                "ld.param.u64 {register}{output}, [{param}{output}];"
-            ));
-            body.push(format!(
-                "cvta.to.global.u64 {register}{output}, {register}{output};"
-            ));
+        for ((param, register), indices) in [
+            (self.role.sides(), 0..self.program.sides().len()),
+            (OUTPUT, 1..self.program.outputs().len()),
+        ] {
+            for index in indices {
+                crate::codegen::cute::schedule::builder::emit_load_global_ptr(
+                    body, &format!("{register}{index}"), &format!("{param}{index}"),
+                );
+            }
         }
     }
 
@@ -952,10 +946,8 @@ impl<'a> Hooked<'a> {
             let base = format!("{}{output}", OUTPUT.1);
             match (made.summed, kept, row_stored(made.dtype)) {
                 (Some(span), _, _) => summed(body, output, u32::from(span), &outputs[output], &base, element, kept),
-                (None, Some(kept), Some(_)) => body.push(format!(
-                    "mov.f32 {KEPT}{}, {};",
-                    kept_index(output, kept.width, kept.column),
-                    outputs[output]
+                (None, Some(kept), Some(_)) => body.emit(Line::scalar(
+                    Alu::MovF32, &format!("{KEPT}{}", kept_index(output, kept.width, kept.column)), [vreg_op(&outputs[output])],
                 )),
                 (None, _, _) => store(body, &outputs[output], made.dtype, &base, element),
             }
@@ -1060,7 +1052,7 @@ fn summed(
         }
         _ => (None, None),
     };
-    body.emit(Line::scalar(Alu::SetpLtU32, "%hkq0", [vreg_op(&col), imm(cols as u64)]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%hkq0", [vreg_op(&col), vreg_op(cols)]));
     match starts {
         Some(true) => body.emit(Line::scalar(Alu::MovF32, &sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))])),
         Some(false) => {}
@@ -1097,7 +1089,7 @@ fn summed(
         body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::DivU32, dst: ins::Reg::from("%hkr0"), srcs: vec![vreg_op(&col), imm(span as u64)] }));
     }
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::MulWideU32, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkr0"), vreg_op(element.rows)] }));
-    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::CvtU64U32, dst: ins::Reg::from("%hkd2"), srcs: vec![imm((element.stored) as u64)] }));
+    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::CvtU64U32, dst: ins::Reg::from("%hkd2"), srcs: vec![vreg_op(element.stored)] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op(base)] }));
