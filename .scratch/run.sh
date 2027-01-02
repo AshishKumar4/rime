@@ -1,37 +1,36 @@
 #!/bin/bash
 set -euo pipefail
-root=$PWD
-export REPORT=$PWD/.scratch/out
-mkdir -p "$REPORT"
-work=$RUNNER_TEMP
-base=4dbdcdf73bec7ea48b596fdbfd31939d16095f0d
-head=7c041ef780129f1afe67306d4983a876bba4e27e
-git fetch --depth=1 origin "$base" "$head"
-uv venv -p 3.12 "$work/cuda"
-uv pip install --python "$work/cuda/bin/python" --no-deps \
-    nvidia-cuda-runtime==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-curand==10.4.4.72 \
-    nvidia-cuda-nvcc==13.4.92 nvidia-cuda-nvdisasm==13.4.92 nvidia-nccl-cu13==2.32.7 libclang==18.1.1
-site=$("$work/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-export CUDA_TOOLKIT_PATH="$site/nvidia/cu13" DEW_PTXAS="$site/nvidia/cu13/bin/ptxas" DEW_REQUIRE_PTXAS=1
-export LIBCLANG_PATH="$site/clang/native" NCCL_PATH="$site/nvidia/nccl" PATH="$site/nvidia/cu13/bin:$PATH"
-export BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
-fetch_simulator() {
-    curl -fsSL -o "$work/bundle.tar.gz" https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-d023d0bb7290/nvgpu-lean-bundle.tar.gz
-    echo "987555cb3c26e4f740f520c3dd78081b8e5108177f9fa6cbe795e67905a2803c  $work/bundle.tar.gz" | sha256sum -c -
-    tar xzf "$work/bundle.tar.gz" -C "$work"
-}
-fetch_simulator
-. "$work/nvgpu-lean/env.sh"
-export NVGPU_LEAN_GPU=b300 NVGPU_LEAN_RACES=1 NVGPU_LEAN_WORKERS=1 NVGPU_LEAN_TIMED=1 NVGPU_LEAN_VERBOSE=1
-export CASE=gdn_wub
-for side in base head; do
-    git worktree add -q --detach "$work/$side" "${!side}"
-    (
-      cd "$work/$side"
-      cp "$root/.scratch/bench.rs" rust/crates/rime-runtime/tests/probe.rs
-      OUT="$REPORT/$side" sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --locked --release -p rime-runtime --test probe -- --nocapture
-    ) > "$REPORT/$side.log" 2>&1 || { tail -24 "$REPORT/$side.log"; exit 1; }
-    grep -E 'races|hazard|device cycles|test result' "$REPORT/$side.log" | tail -12
-    sha256sum "$REPORT/$side.raw"
-done
-cmp "$REPORT/base.raw" "$REPORT/head.raw"
+out=$PWD/.scratch/out
+mkdir -p "$out"
+sha=7c041ef780129f1afe67306d4983a876bba4e27e
+git fetch -q --depth=1 origin "$sha"
+git worktree add -q --detach "$RUNNER_TEMP/candidate" "$sha"
+cd "$RUNNER_TEMP/candidate"
+python3 - <<'PY'
+from pathlib import Path
+p=Path('rust/crates/rime-ptx/src/codegen/opt')
+def insert(name,needle,code):
+    path=p/(name+'.rs');s=path.read_text();assert s.count(needle)==1,needle
+    path.write_text(s.replace(needle,code+'\n'+needle))
+for name,needle,event in [
+    ('gvn','return Some(Op::scalar(shift,','paired'),('gvn','let product = regs.fresh(ty);','quotients'),
+    ('gvn','if s.reads.iter().any(|&r| copy(r).is_some()) {','seen'),
+    ('addresses','return Some(end);','thread_last'),('addresses','return Some(if diff == 0 {','sum_sharer'),('addresses','addr.offset = offset;','fold_offset'),
+    ('arith','return Some(Op::scalar(S::SelpU16,','half_select'),('arith','replace(if same { S::MovPred','boolean'),
+    ('arith','let reciprocal =','exact_reciprocal'),('arith','return Some(Op::scalar(mov(regs.ty[*dst])?','packs'),
+    ('placement','pre.push(s);','hoisted'),('placement','let acc = regs.fresh(ty);','stride'),
+    ('convergence','let prefix: Vec<_>','branch_prefix'),('convergence','let comparison =','test_ahead'),
+    ('coalesce','rename.insert(r, name);','coalesced'),('memory','return Some(Op::scalar(op,','load_reuse'),
+    ('analysis','if s.copy(&code.regs)','visited')]:
+    if event not in ('seen','visited'):insert(name,needle,'eprintln!("EFFECT '+event+'");')
+insert('memory','std::mem::take(&mut busy)', 'if !busy && !(cuts == 0 && enters_loop) {eprintln!("EFFECT idle_barrier");}')
+insert('coalesce','*prev = Op::map(', 'eprintln!("EFFECT {}",if half {"half_load"} else {"share_output"});')
+insert('placement','slot = consumer;', 'eprintln!("EFFECT {}",if code.regs.descriptors.contains(dst) {"descriptor_sink"} else {"address_sink"});')
+insert('gvn','return Some(Op::scalar(mov(ty)?, *dst, vec![Arg::Reg(previous.0)]));','eprintln!("EFFECT gvn_{op:?}");')
+insert('gvn','*s = Op::scalar(copy, dst, vec![Arg::Reg(source)]);','eprintln!("EFFECT cross_{op:?}");')
+insert('mod','code.lower(&mut kernel);','eprintln!("EFFECT total_kernels");')
+PY
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --lib --no-fail-fast -- --nocapture --skip codegen::opt::tests:: > "$RUNNER_TEMP/firings.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/firings.txt"; exit 1; }
+grep 'EFFECT ' "$RUNNER_TEMP/firings.txt" | sed 's/^.*EFFECT //' | sort | uniq -c | sort -rn > "$out/fires.txt"
+grep 'test result:' "$RUNNER_TEMP/firings.txt" >> "$out/fires.txt"
+cat "$out/fires.txt"
