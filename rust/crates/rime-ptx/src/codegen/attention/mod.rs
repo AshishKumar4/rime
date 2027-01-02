@@ -3214,6 +3214,21 @@ fn two_row_two_way_ilp(spec: &AttentionCodegenSpec, s_groups: u32) -> bool {
             || spec.surface.spans.is_some_and(|s| s.bits || s.runs > 1)))
 }
 
+fn emit_row_maxima(body: &mut impl ins::EmitPtx, two_way: bool) {
+    if two_way {
+        body.emit(Line::scalar(Alu::MaxF32, "%f_row_max0", [vreg_op("%f_row_max0"), vreg_op("%f_m0_new")]));
+        body.emit(Line::scalar(Alu::MaxF32, "%f_row_max1", [vreg_op("%f_row_max1"), vreg_op("%f_m1_new")]));
+    }
+    for row_max in ["%f_row_max0", "%f_row_max1"] {
+        for delta in [2u32, 1u32] {
+            body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(row_max)]));
+            body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
+            body.emit(Line::scalar(Alu::MovB32, "%f_shfl", [vreg_op("%b_shfl_out")]));
+            body.emit(Line::scalar(Alu::MaxF32, row_max, [vreg_op(row_max), vreg_op("%f_shfl")]));
+        }
+    }
+}
+
 fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_groups: u32) {
     emit_two_row_scores_cached(body, spec, s_groups, None);
 }
@@ -3346,18 +3361,7 @@ fn emit_two_row_scores_cached(
     } else {
         score(body, true);
     }
-    if two_way {
-        body.emit(Line::scalar(Alu::MaxF32, "%f_row_max0", [vreg_op("%f_row_max0"), vreg_op("%f_m0_new")]));
-        body.emit(Line::scalar(Alu::MaxF32, "%f_row_max1", [vreg_op("%f_row_max1"), vreg_op("%f_m1_new")]));
-    }
-    for row_max in ["%f_row_max0", "%f_row_max1"] {
-        for delta in [2u32, 1u32] {
-            body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(row_max)]));
-            body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-            body.emit(Line::scalar(Alu::MovB32, "%f_shfl", [vreg_op("%b_shfl_out")]));
-            body.emit(Line::scalar(Alu::MaxF32, row_max, [vreg_op(row_max), vreg_op("%f_shfl")]));
-        }
-    }
+    emit_row_maxima(body, two_way);
 }
 
 /// The first walk of a call that rounds its probabilities, in the 2-row layout: each row's peak (`%f_peak{0,1}`) takes
@@ -10895,16 +10899,7 @@ fn build_mma_sync_split_kv_fwd_kernel(
         body.emit(Line::Label(masked_lbl.to_string()));
         emit_frag_score_max(&mut body, true);
         body.emit(Line::Label(scored_lbl.to_string()));
-        body.emit(Line::scalar(Alu::MaxF32, "%f_row_max0", [vreg_op("%f_row_max0"), vreg_op("%f_m0_new")]));
-        body.emit(Line::scalar(Alu::MaxF32, "%f_row_max1", [vreg_op("%f_row_max1"), vreg_op("%f_m1_new")]));
-        for row_max in ["%f_row_max0", "%f_row_max1"] {
-            for delta in [2u32, 1u32] {
-                body.emit(Line::scalar(Alu::MovB32, "%b_shfl_in", [vreg_op(row_max)]));
-                body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%b_shfl_out".into(), src: "%b_shfl_in".into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
-                body.emit(Line::scalar(Alu::MovB32, "%f_shfl", [vreg_op("%b_shfl_out")]));
-                body.emit(Line::scalar(Alu::MaxF32, row_max, [vreg_op(row_max), vreg_op("%f_shfl")]));
-            }
-        }
+        emit_row_maxima(&mut body, true);
         body.extend([
             format!("max.f32 %f_m0_new, {m_a}, %f_row_max0;"),
             format!("max.f32 %f_m1_new, {m_b}, %f_row_max1;"),

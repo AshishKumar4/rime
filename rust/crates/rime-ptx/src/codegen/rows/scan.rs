@@ -165,6 +165,31 @@ pub fn plan_top_k_mask_with_facts(
     plan_top_k_mask_inner(spec, facts).map(|(_, planned)| planned)
 }
 
+fn emit_topk_inputs(body: &mut Vec<Line>, spec: TopKMaskSpec, radix: bool) {
+    if spec.uses_pdl { body.emit(Line::instruction(Typed::DependencyWait)); }
+    for (enabled, reg, input) in [
+        (true, "%rd_in", "p_logits"), (spec.has_keep, "%rd_keep", "p_keep"),
+        (true, "%rd_out", "p_masked"), (spec.emit_indices, "%rd_idx", "p_indices"),
+        (spec.emit_values, "%rd_val", "p_values"),
+    ] {
+        if enabled { emit_load_global_ptr(body, reg, input); }
+    }
+    let top_k = spec.top_k;
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_rows".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_rows".into()), offset: 0 } }));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_cols".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_cols".into()), offset: 0 } }));
+    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
+    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_oob", [vreg_op("%r_cols"), imm(top_k as u64)]));
+    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
+    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_lane", [vreg_op("%r_tid"), imm(31)]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
+    if radix { body.emit(Line::scalar(Alu::SetpEqU32, "%p_w0", [vreg_op("%r_warp"), imm(0)])); }
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_lane0", [vreg_op("%r_lane"), imm(0)]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
+}
+
 fn scan_row_addresses(body: &mut impl ins::EmitPtx, spec: TopKMaskSpec) {
     let bytes = spec.io_dtype.element_bytes();
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_row_el", [vreg_op("%r_row"), vreg_op("%r_cols")]));
@@ -229,39 +254,8 @@ pub fn emit_top_k_mask_ptx_with_facts(
         &spec_key,
     );
 
-    let mut body = Vec::with_capacity(280);
-    if spec.uses_pdl {
-        body.emit(Line::instruction(Typed::DependencyWait));
-    }
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_in".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_logits".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_in", [vreg_op("%rd_in")]));
-    if spec.has_keep {
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_keep".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_keep".into()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_keep", [vreg_op("%rd_keep")]));
-    }
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_out".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_masked".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_out", [vreg_op("%rd_out")]));
-    if spec.emit_indices {
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_idx".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_indices".into()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_idx", [vreg_op("%rd_idx")]));
-    }
-    if spec.emit_values {
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_val".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_values".into()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_val", [vreg_op("%rd_val")]));
-    }
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_rows".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_rows".into()), offset: 0 } }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_cols".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_cols".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
-    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
-    body.emit(Line::scalar(Alu::SetpLtU32, "%p_oob", [vreg_op("%r_cols"), imm(top_k as u64)]));
-    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
-    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_lane", [vreg_op("%r_tid"), imm(31)]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_lane0", [vreg_op("%r_lane"), imm(0)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
-
+    let mut body = Vec::<Line>::with_capacity(280);
+    emit_topk_inputs(&mut body, spec, false);
     scan_row_addresses(&mut body, spec);
 
     body.emit(Line::scalar(Alu::MovU64, "%rd_smem", [ins::Operand::Symbol("smem_row".into())]));
@@ -580,29 +574,8 @@ fn emit_top_k_mask_radix_ptx(
         &spec_key,
     );
 
-    let mut body = Vec::with_capacity(420);
-    if spec.uses_pdl {
-        body.emit(Line::instruction(Typed::DependencyWait));
-    }
-    emit_load_global_ptr(&mut body, "%rd_in", "p_logits");
-    if spec.has_keep {
-        emit_load_global_ptr(&mut body, "%rd_keep", "p_keep");
-    }
-    emit_load_global_ptr(&mut body, "%rd_out", "p_masked");
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_rows".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_rows".into()), offset: 0 } }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_cols".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_cols".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
-    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
-    body.emit(Line::scalar(Alu::SetpLtU32, "%p_oob", [vreg_op("%r_cols"), imm(top_k as u64)]));
-    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
-    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_lane", [vreg_op("%r_tid"), imm(31)]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_w0", [vreg_op("%r_warp"), imm(0)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_lane0", [vreg_op("%r_lane"), imm(0)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
-
+    let mut body = Vec::<Line>::with_capacity(420);
+    emit_topk_inputs(&mut body, spec, true);
     scan_row_addresses(&mut body, spec);
 
     body.emit(Line::scalar(Alu::MovU64, "%rd_smem", [ins::Operand::Symbol("smem_row".into())]));
@@ -2038,7 +2011,7 @@ pub fn emit_channel_scan_with_mode(
     let affine = spec.op == PrefixScanOp::Affine;
     let fields = if affine { &["a", "b"][..] } else { &["b"][..] };
     let loads: u32 = if affine { 2 } else { 4 };
-    let mut body = Vec::new();
+    let mut body = Vec::<Line>::new();
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -2174,7 +2147,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     let (id_a, id_b) = (ins::Imm::F32(1.0f32.to_bits()), ptx.identity);
     let kernel_name = scan_symbol(spec, mode, tile_elems, "");
 
-    let mut body = Vec::with_capacity(320);
+    let mut body = Vec::<Line>::with_capacity(320);
     if spec.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }

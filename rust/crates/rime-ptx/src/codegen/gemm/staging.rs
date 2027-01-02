@@ -248,6 +248,17 @@ pub(crate) fn at(register: &str, offset: u32) -> String {
 }
 
 impl StagedRows<'_> {
+    fn emit_atom_base(&self, body: &mut impl ins::EmitPtx, stage: &str, place: Place, atom: u32) {
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_sg_place", [
+            vreg_op("%r_sg_row"), imm(place.atom_bytes.into()), vreg_op(stage),
+        ]));
+        let offset = self.at + atom * place.rows * place.atom_bytes;
+        if offset > 0 {
+            body.emit(Line::scalar(Alu::AddU32, "%r_sg_place", [vreg_op("%r_sg_place"), imm(offset.into())]));
+        }
+        emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+    }
+
     /// The 64-bit register holding the address of row 0 of the buffer a fetched row lies in (`emit_which_row`
     /// sets it): the operand's, or a gated pair's values' own buffer where the row is a value's there
     /// (`TileRowSource::SwigluHalves::up`).
@@ -572,12 +583,7 @@ impl StagedRows<'_> {
     ) {
         self.emit_each_row(body, stage, thread);
         for atom in 0..self.row_bytes / place.atom_bytes {
-            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
-            let offset = self.at + atom * place.rows * place.atom_bytes;
-            if offset > 0 {
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_place", [vreg_op("%r_sg_place"), imm(offset as u64)]));
-            }
-            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+            self.emit_atom_base(body, stage, place, atom);
             for column in (0..place.atom_bytes).step_by(16) {
                 for w in 1..5 {
                     let from = self.raw + atom * place.atom_bytes + column + 4 * w;
@@ -797,12 +803,7 @@ impl StagedRows<'_> {
         // (`Hooked::held`); along N a column starts where the B tile's half does.
         let held = (self.along == Along::K).then(|| read.hooked.held(Run { along: Coordinate::Col, length: elements as u16 }));
         for atom in 0..self.placed_bytes / place.atom_bytes {
-            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
-            let offset = self.at + atom * place.rows * place.atom_bytes;
-            if offset > 0 {
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_place", [vreg_op("%r_sg_place"), imm(offset as u64)]));
-            }
-            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+            self.emit_atom_base(body, stage, place, atom);
             for column in (0..place.atom_bytes).step_by(16) {
                 let first = (atom * place.atom_bytes + column) / placed_bytes;
                 for w in 1..=words {
@@ -1025,12 +1026,7 @@ impl StagedRows<'_> {
         self.emit_row_place(body, coords.step, k);
         let mut words = std::collections::BTreeSet::new();
         for atom in 0..self.placed_bytes / place.atom_bytes {
-            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
-            let offset = self.at + atom * place.rows * place.atom_bytes;
-            if offset > 0 {
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_place", [vreg_op("%r_sg_place"), imm(offset as u64)]));
-            }
-            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+            self.emit_atom_base(body, stage, place, atom);
             for column in (0..place.atom_bytes).step_by(16) {
                 let first = (atom * place.atom_bytes + column) / placed_bytes;
                 let at_group_start = !reuse_group || first.is_multiple_of(group);

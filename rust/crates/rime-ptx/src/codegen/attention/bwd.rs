@@ -250,6 +250,18 @@ use crate::codegen::tma::{
 };
 
 
+fn tensor_role_entry(uses_pdl: bool) -> Vec<String> {
+    let mut body: Vec<String> = Vec::with_capacity(256);
+    if uses_pdl {
+        body.emit(Line::instruction(Typed::DependencyWait));
+    }
+    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_w0", [vreg_op("%r_tid"), imm(0)]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_alloc", [vreg_op("%r_warp"), imm(0)]));
+    body
+}
+
 /// Materializes one 64-bit TMA descriptor pointer inside an elected loader branch so it does not occupy
 /// 2 uniform registers across softmax/MMA mainloops on SM100.
 pub(crate) use crate::codegen::cute::schedule::builder::emit_load_tma_map as emit_tma_desc;
@@ -3664,14 +3676,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let dp_tmem_off = if separate_dp { spec.block_kv } else { 0 };
     let causal_remap = can_causal_bwd_grid_remap(spec);
 
-    let mut body: Vec<String> = Vec::with_capacity(256);
-    if spec.uses_pdl {
-        body.emit(Line::instruction(Typed::DependencyWait));
-    }
-    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_w0", [vreg_op("%r_tid"), imm(0)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_alloc", [vreg_op("%r_warp"), imm(0)]));
+    let mut body = tensor_role_entry(spec.uses_pdl);
     body.emit(Line::scalar(Alu::MovU64, "%rd_smem", [ins::Operand::Symbol("smem_buf".into())]));
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem32", [vreg_op("%rd_smem")]));
     body.emit(Line::scalar(Alu::AddU32, "%r_q_slots", [vreg_op("%r_smem32"), imm(q_off as u64)]));
@@ -5308,14 +5313,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     };
     let dp_tmem_off = s_tmem_off + spec.block_kv;
 
-    let mut body: Vec<String> = Vec::with_capacity(256);
-    if spec.uses_pdl {
-        body.emit(Line::instruction(Typed::DependencyWait));
-    }
-    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_w0", [vreg_op("%r_tid"), imm(0)]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_alloc", [vreg_op("%r_warp"), imm(0)]));
+    let mut body = tensor_role_entry(spec.uses_pdl);
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_mma", [vreg_op("%r_tid"), imm(32)]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_acc_zero", [vreg_op("%r_tid"), imm(0)]));
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_acc_one", [vreg_op("%r_tid"), vreg_op("%r_tid")]));
@@ -11573,12 +11571,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
         body.push(format!("mad.lo.u32 {kv_warp_arow}, {kv_wrow}, 16, %r_lm_arow;"));
     }
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_w0", [vreg_op("%r_tid"), imm(0)]));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_seq_q".into()], addr: ins::Addr { base: ins::Operand::Symbol("seq_q".into()), offset: 0 } }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_seq_kv".into()], addr: ins::Addr { base: ins::Operand::Symbol("seq_kv".into()), offset: 0 } }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::F32, dst: vec!["%f_scale".into()], addr: ins::Addr { base: ins::Operand::Symbol("scale_log2e".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::MulF32, "%f_scale_ln", [vreg_op("%f_scale"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LN_2.to_bits()))]));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_lse_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_lse".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_lse_base", [vreg_op("%rd_lse_base")]));
+    emit_bwd_tma_params(&mut body);
     if !keys_walk {
         emit_dq_base(&mut body, spec);
     }

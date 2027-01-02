@@ -613,21 +613,6 @@ pub fn emit_block_reduce_f32(
     emit_block_reduce_f32_batch(body, &[(val_reg, out_reg)], op, warps, slot_offset, tag, true);
 }
 
-/// One-barrier variant of `emit_block_reduce_f32` when the caller's next shared-memory write
-/// targets a disjoint slot.
-pub fn emit_block_reduce_f32_disjoint(
-    body: &mut impl ins::EmitPtx,
-    val_reg: &str,
-    out_reg: &str,
-    op: ReduceOp,
-    warps: u32,
-    slot_offset: u32,
-    tag: &str,
-) {
-    emit_block_reduce_f32_batch(body, &[(val_reg, out_reg)], op, warps, slot_offset, tag, false);
-}
-
-
 /// Single-source-of-truth OCP MXFP8 E8M0 block scale & inverse multiplier from unsigned magnitude
 /// bit-peak `peak_u32` (shared by `rows::quantize` and `gemm::epilogue`).
 #[allow(clippy::too_many_arguments)]

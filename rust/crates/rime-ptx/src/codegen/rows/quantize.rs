@@ -27,7 +27,7 @@ use crate::codegen::rows::plan::{
     validate_block_quant_spec, validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
+    PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_batch,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
     emit_nvfp4_accurate_block, emit_nvfp4_accurate_quotient_peak_entry,
     emit_nvfp4_accurate_scale_from_peak, emit_nvfp4_accurate_scale_lane,
@@ -4006,28 +4006,23 @@ pub fn emit_router_ptx_with_options(
                     body.emit(Line::scalar(Alu::MovU32, &format!("%r_gs{g}"), [vreg_op("%r_bk")]));
                 }
                 RouterGroupScore::Top2 => {
+                    let best_lane = |body: &mut ins::PtxBody| {
+                        body.emit(Line::scalar(Alu::MovU32, "%r_bi", [vreg_op("%r_lane")]));
+                        body.emit(Line::scalar(Alu::MovF32, "%f_bv", [vreg_op("%f_sel")]));
+                        emit_warp_argmax_key_idx_val(
+                            body,
+                            ("%r_bk", "%r_bi", "%f_bv"),
+                            ("%r_ok", "%r_oi", "%f_ov"),
+                            &[16, 8, 4, 2, 1],
+                            false,
+                        );
+                    };
                     body.emit(Line::scalar(Alu::MovU32, "%r_bk", [vreg_op(&format!("%r_ck{g}"))]));
-                    body.emit(Line::scalar(Alu::MovU32, "%r_bi", [vreg_op("%r_lane")]));
-                    body.emit(Line::scalar(Alu::MovF32, "%f_bv", [vreg_op("%f_sel")]));
-                    emit_warp_argmax_key_idx_val(
-                        &mut body,
-                        ("%r_bk", "%r_bi", "%f_bv"),
-                        ("%r_ok", "%r_oi", "%f_ov"),
-                        &[16, 8, 4, 2, 1],
-                        false,
-                    );
+                    best_lane(&mut body);
                     body.emit(Line::scalar(Alu::MovF32, "%f_wacc", [vreg_op("%f_bv")]));
                     body.emit(Line::scalar(Alu::SetpNeU32, "%p_eq", [vreg_op("%r_lane"), vreg_op("%r_bi")]));
                     body.emit(Line::scalar(Alu::SelpU32, "%r_bk", [vreg_op(&format!("%r_ck{g}")), imm(0), vreg_op("%p_eq")]));
-                    body.emit(Line::scalar(Alu::MovU32, "%r_bi", [vreg_op("%r_lane")]));
-                    body.emit(Line::scalar(Alu::MovF32, "%f_bv", [vreg_op("%f_sel")]));
-                    emit_warp_argmax_key_idx_val(
-                        &mut body,
-                        ("%r_bk", "%r_bi", "%f_bv"),
-                        ("%r_ok", "%r_oi", "%f_ov"),
-                        &[16, 8, 4, 2, 1],
-                        false,
-                    );
+                    best_lane(&mut body);
                     body.emit(Line::scalar(Alu::AddF32, "%f_v", [vreg_op("%f_wacc"), vreg_op("%f_bv")]));
                     emit_f32_order_key_u32(&mut body, &format!("%r_gs{g}"), "%f_v");
                 }
@@ -4166,7 +4161,7 @@ pub fn emit_router_ptx_with_options(
         body.emit(Line::scalar(Alu::AddU32, "%r_e", [vreg_op("%r_e"), imm(stride as u64)]));
         body.emit(Line::instruction(Typed::Bra { target: "L_rmax".into() }));
         body.emit(Line::Label("L_rmaxe".into()));
-        emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rmax", ReduceOp::Max, warps, 0, "rt_max");
+        emit_block_reduce_f32_batch(&mut body, &[("%f_acc", "%f_rmax")], ReduceOp::Max, warps, 0, "rt_max", false);
 
         // Pass 2: exp sum (keeps raw logits intact in `%f_c{i}` when softmax-renormalizing).
         body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
@@ -4196,7 +4191,7 @@ pub fn emit_router_ptx_with_options(
         body.emit(Line::scalar(Alu::AddU32, "%r_e", [vreg_op("%r_e"), imm(stride as u64)]));
         body.emit(Line::instruction(Typed::Bra { target: "L_rsum".into() }));
         body.emit(Line::Label("L_rsume".into()));
-        emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rsum", ReduceOp::Sum, warps, warps * 4, "rt_sum");
+        emit_block_reduce_f32_batch(&mut body, &[("%f_acc", "%f_rsum")], ReduceOp::Sum, warps, warps * 4, "rt_sum", false);
         if !spec.accurate {
             body.emit(Line::scalar(Alu::RcpFtzF32, "%f_inv", [vreg_op("%f_rsum")]));
         }
@@ -4640,6 +4635,8 @@ pub fn emit_router_ptx_with_options(
             body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
             body.emit(Line::instruction(Typed::Bra { target: "L_km".into() }));
             body.emit(Line::Label("L_kme".into()));
+        }
+        if renormalize_from_logits || renormalize_linear {
             body.emit(Line::scalar(Alu::MovF32, "%f_rsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
             body.emit(Line::Label("L_ke".into()));
@@ -4648,33 +4645,21 @@ pub fn emit_router_ptx_with_options(
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_k"), imm(2)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_cv_base"), vreg_op("%r_soff")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%r_saddr") }));
-            emit_shifted_exp(&mut body, ex2, "%f_v", "%f_v", "%f_rmax", "%f_v");
-            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_v")], addr: ins::Addr::from("%r_saddr") }));
+            if renormalize_from_logits {
+                emit_shifted_exp(&mut body, ex2, "%f_v", "%f_v", "%f_rmax", "%f_v");
+                body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_v")], addr: ins::Addr::from("%r_saddr") }));
+            }
             body.emit(Line::scalar(Alu::AddF32, "%f_rsum", [vreg_op("%f_rsum"), vreg_op("%f_v")]));
             body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
             body.emit(Line::instruction(Typed::Bra { target: "L_ke".into() }));
             body.emit(Line::Label("L_kee".into()));
-            if !spec.accurate {
-                body.emit(Line::scalar(Alu::RcpFtzF32, "%f_inv", [vreg_op("%f_rsum")]));
-            }
-        } else if renormalize_linear {
-            body.emit(Line::scalar(Alu::MovF32, "%f_rsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-            body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
-            body.emit(Line::Label("L_ke".into()));
-            body.emit(Line::scalar(Alu::SetpGeU32, "%p_d", [vreg_op("%r_k"), imm(top_k as u64)]));
-            body.emit(Line::guarded("%p_d", false, Typed::Bra { target: "L_kee".into() }));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_k"), imm(2)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_cv_base"), vreg_op("%r_soff")]));
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%r_saddr") }));
-            body.emit(Line::scalar(Alu::AddF32, "%f_rsum", [vreg_op("%f_rsum"), vreg_op("%f_v")]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-            body.emit(Line::instruction(Typed::Bra { target: "L_ke".into() }));
-            body.emit(Line::Label("L_kee".into()));
-            if weps != 0.0 {
-                body.emit(Line::scalar(Alu::AddF32, "%f_rsum", [vreg_op("%f_rsum"), ins::Operand::Imm(ins::Imm::F32(opts.weight_sum_epsilon_bits))]));
-            }
-            if wmin != 0.0 {
-                body.emit(Line::scalar(Alu::MaxF32, "%f_rsum", [vreg_op("%f_rsum"), ins::Operand::Imm(ins::Imm::F32(opts.weight_sum_min_bits))]));
+            if renormalize_linear {
+                if weps != 0.0 {
+                    body.emit(Line::scalar(Alu::AddF32, "%f_rsum", [vreg_op("%f_rsum"), ins::Operand::Imm(ins::Imm::F32(opts.weight_sum_epsilon_bits))]));
+                }
+                if wmin != 0.0 {
+                    body.emit(Line::scalar(Alu::MaxF32, "%f_rsum", [vreg_op("%f_rsum"), ins::Operand::Imm(ins::Imm::F32(opts.weight_sum_min_bits))]));
+                }
             }
             if !spec.accurate {
                 body.emit(Line::scalar(Alu::RcpFtzF32, "%f_inv", [vreg_op("%f_rsum")]));
@@ -5403,7 +5388,7 @@ pub fn emit_gather_row_ptx_with_facts(
         body.emit(Line::scalar(Alu::MulLoU64, "%rd_ag_row", [vreg_op("%rd_ag_row"), vreg_op("%rd_d_bytes")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ag_row", [vreg_op("%rd_ag"), vreg_op("%rd_ag_row")]));
         let emit_dot_scalar_chunks =
-            |body: &mut ins::PtxBody, emit_elem: &mut dyn FnMut(&mut Vec<String>)| {
+            |body: &mut ins::PtxBody, emit_elem: &mut dyn FnMut(&mut ins::PtxBody)| {
                 body.emit(Line::Label("L_dc".into()));
                 body.emit(Line::scalar(Alu::SetpGeU64, "%p_done", [vreg_op("%rd_coff"), vreg_op("%rd_d_bytes")]));
                 body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_dce".into() }));
