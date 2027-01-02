@@ -3350,11 +3350,23 @@ fn lower_tiled_schedule_impl(
         })
         .collect();
 
-    // Coalesce adjacent `TcgenCommit` pairs targeting barriers with identical scope, arrival count
-    // (1), slot count, multicast mask, and `(dyn_depth, stages)` (cutting redundant `UTCBAR` ops).
+    let runtime = prog.op_attachments.values().find_map(|a| match a.unwrap_wrappers() {
+        Some(TileOpAttachment::LoopDomain(d)) if d.runtime_bounded => Some(*d),
+        _ => None,
+    });
+    let sparse = runtime.and_then(|d| d.sparse);
+    let handoff = sparse.and_then(|s| s.completion.map(|bars| (s.ring, bars)));
+
+    // Adjacent commits retire the same work. Each waiter owns its
+    // parity even when another waiter advances a single-slot ring
+    // from the same completion. Only the physical signal is shared.
     let mut coalesced_tcgen_bar: BTreeMap<u32, u32> = BTreeMap::new();
     if supports_tmem_ops(target) {
         let mut arrive_count: BTreeMap<u32, u32> = BTreeMap::new();
+        // The index handoff also signals ready from the publisher.
+        if let Some((_, [ready, _])) = handoff {
+            arrive_count.insert(ready, 1);
+        }
         let mut role_tc_ops: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (oi, op) in schedule.ops.iter().enumerate() {
             if let ScheduleOp::BarrierArrive { barrier, .. } = *op {
@@ -3374,7 +3386,9 @@ fn lower_tiled_schedule_impl(
                 .or_else(|| ping_pong_turn_bars.get(&bid).map(|&d| (d, 2u32)))
         };
         for ops in role_tc_ops.values() {
-            for win in ops.windows(2) {
+            // Visit the last signal first so aliases point directly to
+            // the survivor even for a longer chain of commits.
+            for win in ops.windows(2).rev() {
                 let (oi1, oi2) = (win[0], win[1]);
                 if let (
                     ScheduleOp::BarrierArrive { barrier: b1, scope: s1, slot: 0, tx_bytes: 0, .. },
@@ -3395,34 +3409,17 @@ fn lower_tiled_schedule_impl(
                     && barrier_specs[b1].expected_arrivals == 1
                     && barrier_specs[b2].expected_arrivals == 1
                     && barrier_slots.get(b1) == barrier_slots.get(b2)
-                    && !static_wait_bars.iter().any(|&(b, _)| b == *b1)
                     && !tma_ring::ring_for_barrier(schedule, *b1)
                         .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some())
                     && !tma_ring::ring_for_barrier(schedule, *b2)
                         .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some())
-                    && let Some(c1) = tc_dyn_cycle(oi1, *b1)
-                    && tc_dyn_cycle(oi2, *b2) == Some(c1)
-                    && !coalesced_tcgen_bar.contains_key(b1)
-                    && !coalesced_tcgen_bar.contains_key(b2)
+                    && ((barrier_slots[b1] == 1 && oi2 == oi1 + 1)
+                        || tc_dyn_cycle(oi1, *b1).is_some_and(|cycle| tc_dyn_cycle(oi2, *b2) == Some(cycle)))
                 {
-                    coalesced_tcgen_bar.insert(*b1, *b2);
+                    let survivor = coalesced_tcgen_bar.get(b2).copied().unwrap_or(*b2);
+                    coalesced_tcgen_bar.insert(*b1, survivor);
                 }
             }
-        }
-        // Path-compress multi-hop coalescing chains (`b1 -> b2 -> b3` => `b1 -> b3, b2 -> b3`)
-        // so every victim maps directly to an allocated surviving barrier.
-        let keys: Vec<u32> = coalesced_tcgen_bar.keys().copied().collect();
-        for k in keys {
-            let mut root = coalesced_tcgen_bar[&k];
-            let mut hops = 0usize;
-            while let Some(&next) = coalesced_tcgen_bar.get(&root) {
-                hops += 1;
-                if next == k || hops > coalesced_tcgen_bar.len() {
-                    break;
-                }
-                root = next;
-            }
-            coalesced_tcgen_bar.insert(k, root);
         }
     }
 
@@ -3430,17 +3427,16 @@ fn lower_tiled_schedule_impl(
     let mut barrier_parity_reg: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut total_bar_slots = 0u32;
     for bar in &schedule.barriers {
-        if coalesced_tcgen_bar.contains_key(&bar.id) {
-            continue;
-        }
-        let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
+        let slots = barrier_slots[&bar.id];
         for s in 0..slots {
             if static_wait_bars.contains(&(bar.id, s)) {
                 let pidx = barrier_parity_reg.len();
                 barrier_parity_reg.insert((bar.id, s), pidx);
             }
         }
-        total_bar_slots = total_bar_slots.saturating_add(slots);
+        if !coalesced_tcgen_bar.contains_key(&bar.id) {
+            total_bar_slots += slots;
+        }
     }
     // Reserve 1024B-aligned chunked staging for `Tmem -> Gmem` TMA stores (2× double-buffered
     // when multi-atom and SMEM allows, else 1× single-chunk e.g. 16 KiB for B128).
@@ -4321,15 +4317,9 @@ fn lower_tiled_schedule_impl(
     };
     let peer_view = prog.op_attachments.values().filter_map(saved).find_map(|store| store.peer);
     let has_peer_cluster_stores = peer_view.is_some();
-    let runtime = prog.op_attachments.values().find_map(|a| match a.unwrap_wrappers() {
-        Some(TileOpAttachment::LoopDomain(d)) if d.runtime_bounded => Some(*d),
-        _ => None,
-    });
     if runtime.is_some() && domain.is_none() {
         return Err(ScheduleLowerError::Emit("runtime iteration domain has no coordinate bindings".into()));
     }
-    let sparse = runtime.and_then(|d| d.sparse);
-    let handoff = sparse.and_then(|s| s.completion.map(|bars| (s.ring, bars)));
     let sparse_k_ring = handoff.map(|(ring, _)| ring);
     let sparse_s_dp_bars = handoff.map(|(_, [a, b])| (a, b));
     let ping_pong_sparse_dom = sparse.filter(|s| s.completion.is_none()).map(|s| {
@@ -5640,22 +5630,22 @@ fn lower_tiled_schedule_impl(
                     }
                     continue;
                 }
-                if coalesced_tcgen_bar.contains_key(barrier) {
-                    continue;
-                }
-                let bar_spec = barrier_specs[barrier];
-                let base_off = barrier_offsets[barrier];
-                let slots = barrier_slots.get(barrier).copied().unwrap_or(1);
-                let mcast_ring = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
-                    tma_plan
-                        .ring_multicast_issuer(rid)
-                        .map(|iss| (iss, is_full, tma_plan.peer_sliced_mcast_rings.contains(&rid)))
-                });
+                let slots = barrier_slots[barrier];
                 for s in 0..slots {
                     if let Some(&pidx) = barrier_parity_reg.get(&(*barrier, s)) {
                         body.push(format!("mov.u32 %r_bpar{pidx}, 0;"));
                     }
                 }
+                if coalesced_tcgen_bar.contains_key(barrier) {
+                    continue;
+                }
+                let bar_spec = barrier_specs[barrier];
+                let base_off = barrier_offsets[barrier];
+                let mcast_ring = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
+                    tma_plan
+                        .ring_multicast_issuer(rid)
+                        .map(|iss| (iss, is_full, tma_plan.peer_sliced_mcast_rings.contains(&rid)))
+                });
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                 body.push(format!("@!%p_r0 bra {skip};"));
                 let is_paired_tmem_empty = schedule.cta_group == 2
@@ -17307,10 +17297,12 @@ mod tests {
             let stmts_512 = low_512.kernel.body.stmts().unwrap();
             assert!(stmts_512.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: false, count: 80 }, .. })));
             assert!(stmts_512.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, count: 144 }, .. })));
+            // Barrier 5 requires acknowledgments from both waiters
+            // before deallocation, even with one physical commit.
             assert_eq!(
                 stmts_512.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Commit { .. }, .. })).count(),
-                2,
-                "detached 32t MMA issuer must emit 2 explicit TcgenCommit ops for multi-WG fan-out"
+                1,
+                "both consumer warpgroups retire the same product"
             );
             let a_in: Vec<f32> = (0..(m * k) as usize).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let b_in: Vec<f32> = (0..(k * n) as usize).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
@@ -17323,8 +17315,8 @@ mod tests {
                 vec![bf16_bytes(&a_in), bf16_bytes(&b_in), vec![0u8; cb as usize]],
             ).expect("execute 512t detached 32t MMA + multi-WG fan-out");
             let got_512 = read_f32s(&run_512.buffers[2]);
-            for r in [0usize, 63, 127] {
-                for c in [0usize, 31, 63] {
+            for r in 0..m as usize {
+                for c in 0..n as usize {
                     let want: f32 = (0..64).map(|kk| a_in[r * 64 + kk] * b_in[kk * 64 + c]).sum();
                     assert_eq!(got_512[r * 64 + c], want, "512t detached 32t MMA ({r},{c})");
                 }
