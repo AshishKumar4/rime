@@ -28,7 +28,7 @@ use rime_ptx::codegen::gemm::plan::{
 };
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::{
-    Binary as HookBinary, Builder as HookBuilder, Program as HookProgram, Unary as HookUnary,
+    Binary as HookBinary, Builder as HookBuilder, Index as HookIndex, Program as HookProgram, Unary as HookUnary,
 };
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -47,7 +47,7 @@ use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, ExistingCommonAttrs, GemmControls, GemmLaunchOptions,
     PrologueCapture, match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm,
     owned_prologue_reads, parse_b_layout_str, plan_gemm_launch,
-    resolve_existing_prologues_and_dtype, wire_to_gemm_out_dtype,
+    private_storage_root, resolve_existing_prologues_and_dtype, storage_root_of, wire_to_gemm_out_dtype, zero_copy_view_source,
 };
 use crate::{RewriteOptions, saved_kernel_dram_seconds};
 
@@ -91,7 +91,7 @@ enum WalkDir {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SwigluMatchLayout {
+pub(crate) enum SwigluMatchLayout {
     Packed,
     Apart,
 }
@@ -258,12 +258,166 @@ pub fn fuse_post_boundaries(
     admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     run_composite_boundary_pass(graph, admit, claimed, |node_id, name, attrs, claimed| match name {
+        "rime.gemm" | "rime.grouped_gmm" | "rime.row_norm_bwd" | "rime.gated_read"
+        | "rime.mhc_collapsed_norm" => {
+            retain_outputs(graph, index, claimed, node_id, name, attrs)?.finish(index, target, name)
+        }
         "rime.block_quantize" => {
             try_fuse_swiglu_into_block_quantize(graph, index, target, options, claimed, node_id, attrs)
                 .or_else(|| try_fuse_block_quantize_prologue(graph, index, target, options, claimed, node_id, attrs))
         }
         _ => None,
     })
+}
+
+/// A private, single-writer source adjoint. The result at `slot` is
+/// rounded to its storage type before summing with `prior`. Slots are
+/// ABI indices, independent of machine word size and source count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSum {
+    pub slot: usize,
+    pub prior: ValueId,
+    pub result: ValueId,
+    pub absorbed: Vec<NodeId>,
+}
+
+/// Recover private residual additions for any set of source slots. The
+/// previous adjoint is a read, never an alias promise or an atomic update.
+pub fn source_sums(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    producer: NodeId,
+    slots: std::ops::Range<usize>,
+) -> Vec<SourceSum> {
+    let node = graph.node(producer);
+    let mut roots: HashSet<_> = node.operands.iter()
+        .map(|&v| storage_root_of(graph, index, v)).collect();
+    let mut pairs = Vec::new();
+    for (slot, &value) in node.results.iter().enumerate().filter(|(i, _)| slots.contains(i)) {
+        let (read, mut path) = walk_view_chain(graph, index, claimed, value, WalkDir::Forward);
+        let &[id] = index.users_of(read) else { continue };
+        let add = graph.node(id);
+        let ([lhs, rhs], [result]) = (add.operands.as_slice(), add.results.as_slice()) else { continue };
+        let prior = if *lhs == read { *rhs } else { *lhs };
+        let shape = graph.value_shape(read);
+        if !matches!(add.op, Op::Binary(BinaryOp::Add))
+            || !matches!(shape.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
+            || claimed.contains(&id) || index.is_graph_output(read) || read == prior
+            || graph.value_shape(prior) != shape || graph.value_shape(*result) != shape
+            || !is_region_cycle_free(graph, index, &[producer], [prior])
+        { continue; }
+        // A different shape can still be an escaping alias of the same source.
+        let Some(root) = private_storage_root(graph, index, prior, &HashSet::from([id])) else { continue };
+        if !roots.insert(root) { continue; }
+        path.push(id);
+        pairs.push(SourceSum { slot, prior, result: *result, absorbed: path });
+    }
+    pairs
+}
+
+/// Gather dead aliases along with a dead output. No surviving consumer
+/// may keep a reference to the removed producer slot.
+fn unused_views(graph: &Graph, index: &GraphIndex, claimed: &HashSet<NodeId>, value: ValueId) -> Option<Vec<NodeId>> {
+    let mut pending = vec![value];
+    let mut aliases = Vec::new();
+    while let Some(v) = pending.pop() {
+        if index.is_graph_output(v) { return None; }
+        for &id in index.users_of(v) {
+            let view = graph.node(id);
+            if claimed.contains(&id) || zero_copy_view_source(graph, view) != Some(v) { return None; }
+            aliases.push(id);
+            pending.extend(&view.results);
+        }
+    }
+    Some(aliases)
+}
+
+/// Project both sides of the hook ABI in one operation. Inlining keeps
+/// intermediate narrowing in the graph even when a sum follows a narrow
+/// output. A checkpoint and its replay have separate graph values.
+fn retain_outputs(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    id: NodeId,
+    name: &str,
+    attrs: &[(String, AttrVal)],
+) -> Option<BoundaryBuilder> {
+    if has_duplicate_attrs(attrs) || attr_bool(attrs, "scatter") == Some(true) { return None; }
+    let program = HookProgram::parse(attr_str(attrs, "hook")?).ok()?;
+    if program.sums_rows() { return None; }
+    let product = matches!(name, "rime.gemm" | "rime.grouped_gmm");
+    let node = graph.node(id);
+    let start = node.results.len().checked_sub(program.outputs().len())?;
+    if product && start != 0 { return None; }
+    let mut trailing = usize::from(attr_bool(attrs, "first") == Some(true));
+    for key in ["prologue_a", "prologue_b", "epilogue_hook"] {
+        if let Some(s) = attr_str(attrs, key) && !s.is_empty() && s != "none" {
+            trailing += HookProgram::parse(s).ok()?.sides().len();
+        }
+    }
+    let side_end = node.operands.len().checked_sub(trailing)?;
+    let side_start = side_end.checked_sub(program.sides().len())?;
+    let mut rep = BoundaryBuilder::new(graph, id, attrs);
+    let mut sides = rep.operands[side_start..side_end].to_vec();
+    let mut builder = HookBuilder::with_lanes(&(0..program.lanes())
+        .map(|i| program.lane_kind(i)).collect::<Vec<_>>()).ok()?;
+    let lanes = (0..program.lanes()).map(|i| builder.lane(i))
+        .collect::<Result<Vec<_>, _>>().ok()?;
+    let remap = program.sides().iter()
+        .map(|s| builder.declare(s.dtype, s.index).map(|i| (i, None)))
+        .collect::<Result<Vec<_>, _>>().ok()?;
+    let values = builder.inline_program(&program, &lanes, &remap).ok()?;
+    let sums = source_sums(graph, index, claimed, id, start..node.results.len());
+    let mut retained = Vec::new();
+    let primary_alias = attr_bool(attrs, "accumulate") == Some(true)
+        || attr_bool(attrs, "inplace") == Some(true) || find_attr(attrs, "inplace_side").is_some();
+    for (i, (&value, output)) in values.iter().zip(program.outputs()).enumerate() {
+        let slot = start + i;
+        let original = node.results[slot];
+        let shape = graph.value_shape(original);
+        if shape.dtype.to_hook_dtype()? != output.dtype { return None; }
+        if !(primary_alias && i == 0)
+            && let Some(views) = unused_views(graph, index, claimed, original)
+        {
+            rep.replaced_nodes.extend(views);
+            rep.changed = true;
+            rep.saved_bytes += shape.byte_size()?;
+            continue;
+        }
+        if product && retained.is_empty() && output.dtype != program.outputs()[0].dtype { return None; }
+        let mut binding = rep.results[slot].clone();
+        let mut emitted = value;
+        if let Some(sum) = sums.iter().find(|s| s.slot == slot)
+            && !(primary_alias && i == 0)
+            && shape.rank() == 2
+        {
+            let side = builder.side(output.dtype, HookIndex::ELEMENT).ok()?;
+            emitted = builder.binary(HookBinary::Add, value, side).ok()?;
+            sides.push(SlotShape::bound(sum.prior, shape.dtype, shape.dims.clone()));
+            binding.value = Some(sum.result);
+            rep.replaced_nodes.extend(&sum.absorbed);
+            rep.saved_bytes += 2 * shape.byte_size()?;
+            rep.saved_launches += 1;
+            rep.changed = true;
+        }
+        builder.output(emitted, output.dtype).ok()?;
+        retained.push(binding);
+    }
+    if !rep.changed || retained.is_empty() { return None; }
+    let mut bindings: Vec<_> = (0..sides.len()).collect();
+    let projected = builder.finish_projected(&mut bindings).ok()?;
+    if let Some(AttrVal::I64(side)) = find_attr(attrs, "inplace_side") {
+        let ordinal = usize::try_from(*side).ok()?;
+        let new = bindings.iter().position(|&i| i == ordinal)?;
+        set_attr(&mut rep.attrs, "inplace_side", AttrVal::I64(i64::try_from(new).ok()?));
+    }
+    rep.operands.splice(side_start..side_end, bindings.iter().map(|&i| sides[i].clone()));
+    rep.results.splice(start.., retained);
+    set_attr(&mut rep.attrs, "hook", AttrVal::Str(projected.canonical()));
+    is_region_cycle_free(graph, index, &rep.replaced_nodes, rep.operands.iter().filter_map(|s| s.value))
+        .then_some(rep)
 }
 
 /// Parses row-kernel control attrs shared by `rime.swiglu` and `rime.row_norm_fwd`.
@@ -314,7 +468,7 @@ fn is_empty_slices(v: &AttrVal) -> bool {
 
 /// Typed attribute parser for forward `rime.swiglu` (`packed` or `apart`, strict allow-list against `SWIGLU_ATTRS`).
 /// Returns `(accurate, uses_pdl)`.
-fn parse_fwd_swiglu_attrs(
+pub(crate) fn parse_fwd_swiglu_attrs(
     attrs: &[(String, AttrVal)],
     expected: SwigluMatchLayout,
 ) -> Option<(bool, bool)> {
@@ -4323,7 +4477,7 @@ fn try_fuse_decode_merge(
 /// Builds the 2-lane `hooks::Program` reproducing packed `rime.swiglu` (`round(silu(lane0)) * lane1`
 /// rounded to `io_dtype`), used when fusing `rime.swiglu` into NVFP4 / `per_row_46_mae`
 /// `rime.block_quantize`.
-fn build_swiglu_hook_program(io_dtype: Dtype) -> Option<HookProgram> {
+pub(crate) fn build_swiglu_hook_program(io_dtype: Dtype) -> Option<HookProgram> {
     let hdt = io_dtype.to_hook_dtype()?;
     let mut b = HookBuilder::new(2);
     let g = b.lane(0).ok()?;
@@ -4620,6 +4774,90 @@ mod tests {
 
     fn b300_facts() -> NvidiaTargetFacts {
         NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts")
+    }
+
+    #[test]
+    fn paired_checkpoint_projects_dead_aliases_and_side_bindings() {
+        use rime_schedule::hook_ir::{Dtype as H, Index};
+        let mut g = Graph::default();
+        let shape = Shape::new(Dtype::Bf16, [32, 32]);
+        let inputs: Vec<_> = (0..4).map(|i| g.add_param(i, shape.clone())).collect();
+        let mut b = HookBuilder::new(2);
+        let gate = b.lane(0).unwrap();
+        let up = b.lane(1).unwrap();
+        let discarded = b.side(H::Bf16, Index::ELEMENT).unwrap();
+        let extra = b.side(H::Bf16, Index::ELEMENT).unwrap();
+        let x = b.binary(HookBinary::Add, gate, discarded).unwrap();
+        let y = b.binary(HookBinary::Mul, gate, up).unwrap();
+        let kept = b.binary(HookBinary::Add, y, extra).unwrap();
+        b.output(x, H::Bf16).unwrap();
+        b.output(up, H::Bf16).unwrap();
+        b.output(kept, H::Bf16).unwrap();
+        let hook = b.finish().unwrap().canonical();
+        let attrs = vec![("hook".into(), AttrVal::Str(hook.clone()))];
+        let op = Op::Composite { name: "rime.gemm".into(), version: 1, attrs };
+        let first = g.add_node(op.clone(), inputs.clone(), vec![shape.clone(); 3]);
+        let (alias, _) = g.push_node(Op::Reshape, vec![first[0]], vec![Shape::new(Dtype::Bf16, [1024])]);
+        let replay = g.add_node(op, inputs.clone(), vec![shape; 3]);
+        g.outputs = vec![first[2], replay[0], replay[1], replay[2]];
+        let rewrites = fuse_post_boundaries(&g, &GraphIndex::build(&g), b300_facts(),
+            &RewriteOptions::default(), &|_| true, &mut HashSet::new());
+        let [rep] = rewrites.as_slice() else { panic!("only the checkpoint needs projection: {rewrites:?}") };
+        assert!(rep.replaced_nodes.contains(&alias));
+        assert_eq!(rep.results, g.bound_slots(&[first[2]]));
+        assert_eq!(rep.operands, g.bound_slots(&[inputs[0], inputs[1], inputs[3]]));
+        let p = HookProgram::parse(attr_str(&rep.attrs, "hook").unwrap()).unwrap();
+        assert_eq!((p.lanes(), p.sides().len(), p.outputs().len()), (2, 1, 1));
+    }
+
+    #[test]
+    fn residual_adjoint_rounds_before_a_private_add_and_respects_aliases() {
+        use rime_schedule::hook_ir::{Dtype as H, Node};
+        let mut g = Graph::default();
+        let shape = Shape::new(Dtype::Bf16, [16,32]);
+        let src = g.add_param(0, shape.clone());
+        let prior = g.add_param(1, shape.clone());
+        let prior_view = g.add_node(Op::Reshape, vec![prior], vec![Shape::new(Dtype::Bf16, [512])])[0];
+        let mut b = HookBuilder::new(1);
+        let x = b.lane(0).unwrap();
+        b.output(x, H::Bf16).unwrap();
+        let attrs = vec![("hook".into(), AttrVal::Str(b.finish().unwrap().canonical()))];
+        let y = g.add_node(Op::Composite { name: "rime.row_norm_bwd".into(), version: 1, attrs },
+            vec![src], vec![shape.clone(), shape]);
+        let view = g.add_node(Op::Reshape, vec![y[1]], vec![Shape::new(Dtype::Bf16, [512])])[0];
+        let sum = g.add_node(Op::Binary(BinaryOp::Add), vec![view, prior_view], vec![Shape::new(Dtype::Bf16, [512])])[0];
+        g.outputs = vec![sum, y[0]];
+        let rewrite = |g: &Graph| fuse_post_boundaries(g, &GraphIndex::build(g), b300_facts(),
+            &RewriteOptions::default(), &|_| true, &mut HashSet::new());
+        let reps = rewrite(&g);
+        let [rep] = reps.as_slice() else { panic!("private adjoint was not folded: {reps:?}") };
+        assert_eq!(rep.operands[1].value, Some(prior_view));
+        assert_eq!(rep.results[0].value, Some(y[0]));
+        assert_eq!(rep.results[1].value, Some(sum));
+        let p = HookProgram::parse(attr_str(&rep.attrs, "hook").unwrap()).unwrap();
+        let Node::Binary(HookBinary::Add, a, b) = p.nodes()[p.outputs()[0].value.index()] else { panic!("missing sum") };
+        assert!(matches!((p.nodes()[a.index()], p.nodes()[b.index()]),
+            (Node::Round(H::Bf16,_), Node::Side(0)) | (Node::Side(0), Node::Round(H::Bf16,_))));
+        g.outputs.push(prior);
+        assert!(rewrite(&g).is_empty());
+        g.outputs.pop();
+        g.outputs.push(y[1]);
+        assert!(rewrite(&g).is_empty());
+    }
+
+    #[test]
+    fn source_sum_slots_are_not_word_sized_masks() {
+        let mut g = Graph::default();
+        let shape = Shape::new(Dtype::F16, [8,8]);
+        let prior = g.add_param(0, shape.clone());
+        let (id, values) = g.push_node(Op::Composite { name: "rime.mixed_sources".into(), version: 1, attrs: vec![] },
+            vec![], vec![shape.clone(); 67]);
+        let (add, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![values[65], prior], vec![shape]);
+        g.outputs = sum.clone();
+        let index = GraphIndex::build(&g);
+        assert_eq!(source_sums(&g, &index, &HashSet::new(), id, 0..values.len()),
+            [SourceSum { slot: 65, prior, result: sum[0], absorbed: vec![add] }]);
+        assert!(source_sums(&g, &index, &HashSet::from([add]), id, 0..values.len()).is_empty());
     }
 
     fn attr_i64(attrs: &[(String, AttrVal)], key: &str) -> Option<i64> {

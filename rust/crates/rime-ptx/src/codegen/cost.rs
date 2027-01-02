@@ -46,7 +46,8 @@ use crate::codegen::gemm::staging::{
 use crate::codegen::hooks::emit::Run;
 use crate::codegen::hooks::{Axis, Binary, Coordinate, Dtype as HookDtype, Node, Unary};
 use crate::codegen::ir::{MmaDType, SwizzleMode};
-use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaLegalityError, NvidiaTargetFacts};
+use crate::codegen::attention::plan::halves_tiled;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
     GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
@@ -110,6 +111,47 @@ pub fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedT
 
 type LaunchGeometry = (i64, i64, u32, u32);
 type ScoredLaunchEntry = (Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>, f64);
+/// Where this product consumes operands and leaves its accumulator.
+/// Register-input products also run on bulk-copy devices. A target's
+/// maximum TMEM capacity alone cannot describe an issued product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProductStorage {
+    Registers,
+    SharedToRegisters,
+    TensorMemory,
+}
+
+impl ProductStorage {
+    fn from_layout(columns: u32, shared_inputs: bool) -> Self {
+        if columns > 0 { Self::TensorMemory }
+        else if shared_inputs { Self::SharedToRegisters }
+        else { Self::Registers }
+    }
+
+    fn gemm(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Self {
+        Self::from_layout(plan.tmem_columns,
+            !req.scale_mode.is_weight_only() && halves_tiled(plan.exec_family()))
+    }
+
+    fn attention(plan: &AttentionLaunchPlan) -> Self {
+        Self::from_layout(plan.tmem_columns, halves_tiled(plan.family))
+    }
+
+    fn available(facts: &NvidiaTargetFacts) -> Self {
+        Self::from_layout(facts.max_tmem_columns, halves_tiled(facts.family))
+    }
+}
+
+/// Both spill work and residency count the very same live fragment.
+fn fragment_registers(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: GemmReads) -> (u32,u32) {
+    let consumers = plan.warpgroups.max(1).saturating_mul(128);
+    let overhead = if reads.a.is_some() || reads.b.is_some() || !matches!(req.scale_mode, GemmScaleMode::None) {
+        96
+    } else { 60 };
+    let registers = (plan.tile_m.saturating_mul(plan.tile_n) / consumers).saturating_add(overhead);
+    (consumers, registers)
+}
+
 
 /// Chip-wide simultaneous CTA slots when Blackwell cluster GPC limits sit below `sms * resident`
 /// (e.g. 33 4-CTA clusters = 132 CTAs on a 148-SM B200/B300); `None` when all SMs are available.
@@ -118,7 +160,7 @@ fn blackwell_wave_ctas(
     facts: &NvidiaTargetFacts,
     resident: i64,
 ) -> Option<i64> {
-    if plan.cluster_ctas > 1 && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if plan.cluster_ctas > 1 && plan.tmem_columns > 0 {
         let slots = i64::from(
             crate::codegen::gemm::plan::blackwell_max_active_clusters(
                 facts.multiprocessors,
@@ -165,6 +207,24 @@ type LaunchScoreEntry = (
     Option<i64>,
 );
 
+fn launch_features(
+    work: &Work,
+    (_, resident, threads, shared): LaunchGeometry,
+    live_regs: u32,
+    programs: i64,
+    wave_slots: Option<i64>,
+) -> LaunchFeatureInput {
+    LaunchFeatureInput {
+        work: work.clone(),
+        programs: programs.unsigned_abs(),
+        resident: resident.unsigned_abs(),
+        warps: f64::from(threads) / 32.0,
+        live_regs: f64::from(live_regs),
+        shared_bytes_cta: shared.into(),
+        wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
+    }
+}
+
 fn score_launches_with_slots<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
@@ -181,16 +241,7 @@ where
     for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial, issue_ilp, wave_slots) in entries {
         let warps = f64::from(*threads) / 32.0;
         analytic += launch_seconds_with_slots(work, *programs, &target, *resident, warps * *issue_ilp, *serial, *wave_slots);
-        let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
-        launches.push(LaunchFeatureInput {
-            work: work.clone(),
-            programs,
-            resident,
-            warps,
-            live_regs: f64::from(*live_regs),
-            shared_bytes_cta: (*shared).into(),
-            wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
-        });
+        launches.push(launch_features(work, (*programs, *resident, *threads, *shared), *live_regs, *feature_programs, *wave_slots));
     }
     scorer(sku, family, &launches, analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
 }
@@ -380,8 +431,44 @@ pub fn calibrated_launch_seconds(
             entries.push(zero_fill_launch(bytes as f64, facts));
         }
     }
+    let mut work = work;
+    charge_capacity(&mut work, facts)?;
     entries.push((work, geometry, 0));
     score_launches(facts, family, &entries, quote)
+}
+
+/// Bytes of L2 sectors requested by a mapped rectangular copy. Adjacent
+/// rows join one run only while every more minor axis is contiguous.
+pub fn tiled_transfer_bytes(
+    view: &rime_schedule::ir::TensorView,
+    global: &[u64],
+) -> Option<u64> {
+    let mut elems = 1u64;
+    for &axis in view.major_to_minor.iter().rev() {
+        let axis = axis as usize;
+        let width = *view.shape.get(axis)?;
+        elems = elems.checked_mul(width)?;
+        if width != *global.get(axis)? { break; }
+    }
+    let sector = crate::codegen::machine::SECTOR_BYTES;
+    let runs = view.checked_elements()?.checked_div(elems)?;
+    let sectors = view.dtype.checked_byte_size_of(elems)?.div_ceil(sector);
+    runs.checked_mul(sectors)?.checked_mul(sector)
+}
+
+/// With no independently rated L2 service, the capacity misses of
+/// tiled rereads still consume DRAM. Use the same working set while
+/// ranking a candidate and quoting its selected launch.
+fn charge_capacity(work: &mut Work, facts: &NvidiaTargetFacts) -> Result<(), IsaLegalityError> {
+    let target = priced_target(facts)?;
+    if target.spec().l2_rate().is_none()
+        && let Some(bytes) = target.spec().l2_bytes
+        && work.device_bytes > bytes as f64 && work.l2_bytes > work.device_bytes
+    {
+        let spill = 1.0 - bytes as f64 / work.device_bytes;
+        work.device_bytes += (work.l2_bytes - work.device_bytes) * spill;
+    }
+    Ok(())
 }
 
 /// Hardware work summary for one generic vectorized pointwise/elementwise launch priced via
@@ -529,7 +616,7 @@ fn cta_ring_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan, k_steps: u32) ->
 /// `k_steps` so a persistent 1-K-step tile with `stages >= 2` still buffers the next tile in slot 1).
 fn ring_eff_stages(req: &GemmPlanRequest, plan: &GemmLaunchPlan, k_steps: u32) -> u32 {
     let cta_wraps = cta_ring_steps(req, plan, k_steps) > u64::from(plan.stages);
-    if matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) && cta_wraps {
+    if plan.tmem_columns > 0 && cta_wraps {
         plan.stages.saturating_sub(1).min(k_steps)
     } else {
         plan.stages.min(k_steps)
@@ -676,9 +763,8 @@ impl DrainMode {
 fn hopper_drains_each_step(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
-    family: NvidiaIsaFamily,
 ) -> bool {
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    ProductStorage::gemm(req, plan) == ProductStorage::SharedToRegisters
         && (plan.stages < 3 || req.scale_mode.is_per_step())
 }
 
@@ -697,10 +783,9 @@ enum BlackwellDrainKind {
 fn blackwell_drain_kind(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
-    family: NvidiaIsaFamily,
     drain: DrainMode,
 ) -> Option<BlackwellDrainKind> {
-    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if plan.tmem_columns == 0
         || !matches!(
             req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
@@ -743,7 +828,7 @@ fn blackwell_drain_kind(
     if let Some(ep) = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
         *req,
         *plan,
-        family,
+        plan.exec_family(),
         drain.elem_ops,
         drain.is_pair(),
         drain.inline_stores,
@@ -852,12 +937,11 @@ enum ProducerRole {
 fn gemm_chains(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
-    family: NvidiaIsaFamily,
     reads: GemmReads,
     drain: DrainMode,
     store_priced: bool,
 ) -> Option<Vec<Chain>> {
-    gemm_chains_with_decode(req, plan, family, reads, drain, store_priced, None, 0.0, None, 1)
+    gemm_chains_with_decode(req, plan, reads, drain, store_priced, None, 0.0, None, 1)
 }
 
 /// Execution chains for one tile launch of `req` under `plan`, routing optional producer/inline
@@ -866,7 +950,6 @@ fn gemm_chains(
 fn gemm_chains_with_decode(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
-    family: NvidiaIsaFamily,
     reads: GemmReads,
     drain: DrainMode,
     store_priced: bool,
@@ -875,6 +958,8 @@ fn gemm_chains_with_decode(
     wave_clusters: Option<u64>,
     residual_slices: u8,
 ) -> Option<Vec<Chain>> {
+    let family = plan.exec_family();
+    let storage = ProductStorage::gemm(req, plan);
     let slice_ops_mult = f64::from(residual_slices.max(1));
     let slice_mma_mult = if residual_slices == 2 { 3.0 } else { 1.0 };
     let k_steps = gemm_cta_k_steps(req, plan);
@@ -932,7 +1017,7 @@ fn gemm_chains_with_decode(
     // while this tile drains, leaving only `1 / tiles_per_cta` of the drain exposed on the CTA's
     // critical chain; 1-WG and cooperative 2-WG stall on the drain between every tile.
     let (ep_stores, ep_store_bytes, ep_tma_fences, ep_tma_fence_bytes, ep_tma_barriers) =
-        if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        if storage == ProductStorage::SharedToRegisters
             && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
             && !req.output_dtype.is_block_quant()
         {
@@ -997,7 +1082,7 @@ fn gemm_chains_with_decode(
                     0.0,
                 )
             }
-        } else if let Some(bw_drain) = blackwell_drain_kind(req, plan, family, drain) {
+        } else if let Some(bw_drain) = blackwell_drain_kind(req, plan, drain) {
             let local_m = plan.tile_m / cta_div;
             let out_tile_n = if req.epilogue.is_gated_packed() {
                 plan.tile_n / 2
@@ -1090,8 +1175,8 @@ fn gemm_chains_with_decode(
         Some((fenced, settles))
     };
     let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
-    let waited = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+    let waited = match storage {
+        ProductStorage::TensorMemory => {
             // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
             // Warp 1's `tcgen05.mma` across multi-stage rings, serializing only at `stages == 1`.
             // Plain TMA dense products have `fenced == 0 && !settles`.
@@ -1218,7 +1303,7 @@ fn gemm_chains_with_decode(
                 ..Chain::default()
             }
         }
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductStorage::SharedToRegisters => {
             // Cooperative `128×N` issues `warpgroups` `m64nN` WGMMAs per K-step; ping-pong
             // (`plan.pingpong`) runs 1 consumer warpgroup per `64×N` tile while the peer drains.
             let wgs_per_tile = f64::from(if plan.pingpong { 1 } else { plan.warpgroups.max(1) });
@@ -1250,7 +1335,7 @@ fn gemm_chains_with_decode(
             } else {
                 stage_settle(local_a_rows, plan.tile_n)?
             };
-            let drain_barriers = if hopper_drains_each_step(req, plan, family) { steps } else { 0.0 };
+            let drain_barriers = if hopper_drains_each_step(req, plan) { steps } else { 0.0 };
             let mcast_barriers = if hopper_mcast { steps } else { 0.0 };
             if settles {
                 // `WsRing::settle_staged` (`ring.rs:640-685`) runs on the producer settle warps
@@ -1283,7 +1368,7 @@ fn gemm_chains_with_decode(
                 ..Chain::default()
             }
         }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => Chain {
+        ProductStorage::Registers => Chain {
             mma_products: steps,
             mma_columns: columns,
             ..Chain::default()
@@ -1293,15 +1378,14 @@ fn gemm_chains_with_decode(
     // and with one stage waits for each step in turn. Non-TMA Ampere `cp.async` holds one slot
     // open for the current MMA (`wait_group (stages - 2)`), so only `stages - 1` copies overlap
     // (`stages == 2` issues `wait_group 0` and exposes full L2 copy latency per K-step).
-    if family == NvidiaIsaFamily::BlackwellTcgen05Tmem && blackwell_tgmm_handoff(req, plan, reads) {
+    if storage == ProductStorage::TensorMemory && blackwell_tgmm_handoff(req, plan, reads) {
         producers.push((
             Chain { barriers: steps, copy_bytes: staged, ..Chain::default() },
             ProducerRole::TmaZero,
         ));
     }
-    let ampere_cp_async = !plan.uses_tma
-        && !req.scale_mode.is_weight_only()
-        && matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync);
+    let ampere_cp_async = storage == ProductStorage::Registers
+        && !req.scale_mode.is_weight_only() && !plan.uses_tma;
     let ring_depth = if ampere_cp_async && plan.stages == 2 {
         1
     } else {
@@ -1345,7 +1429,7 @@ fn gemm_chains_with_decode(
             }
         }
     }
-    let direct_lsu_ring = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let direct_lsu_ring = storage == ProductStorage::TensorMemory
         && crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
     let mut out: Vec<Chain> = Vec::with_capacity(producers.len() + 2);
     if let Some(stages) = NonZeroU32::new(ring_depth).filter(|s| s.get() > 1) {
@@ -2038,36 +2122,19 @@ impl HookReadProfile {
     }
 }
 
-/// Sourced NVIDIA per-SM unified L1/SMEM SRAM capacity in bytes by compute capability
-/// (Ampere `sm_80`: 192 KiB; Ampere consumer `sm_86`/`sm_87` & Ada `sm_89`: 128 KiB;
-/// Hopper `sm_90` & Blackwell datacenter `sm_100`/`sm_103`: 256 KiB;
-/// Blackwell consumer `sm_120`/`sm_121`: 128 KiB). Returns `None` for unlisted targets.
-const fn sm_unified_sram_bytes(target: rime_facts::TargetSm) -> Option<u64> {
-    match target.compute_capability() {
-        Some((8, 0)) => Some(192 * 1024),
-        Some((8, 6 | 7 | 9)) => Some(128 * 1024),
-        Some((9, 0) | (10, 0 | 3)) => Some(256 * 1024),
-        Some((12, 0 | 1)) => Some(128 * 1024),
-        _ => None,
-    }
-}
-
-/// Remaining SM L1 SRAM capacity in bytes after reserving dynamic + hardware-reserved SMEM for
-/// all `resident` CTAs on the SM, derived from sourced unified SRAM capacity and `facts`.
-/// Hardware-allocated shared-memory carveout per SM (`NVIDIA Hopper Tuning Guide §1.4.2.4`:
-/// `sm_90` quantizes SMEM carveout to discrete steps up to `228 KiB`, so any launch exceeding
-/// `196 KiB` occupies the identical `228 KiB` carveout and `28 KiB` L1 budget).
-fn sm_allocated_smem_bytes(sm: rime_facts::TargetSm, used_smem: u64, unified_sram: u64) -> u64 {
-    if matches!(sm.compute_capability(), Some((9, 0))) {
-        const HOPPER_CARVEOUTS_KIB: [u64; 10] = [0, 8, 16, 32, 64, 100, 132, 164, 196, 228];
-        HOPPER_CARVEOUTS_KIB
-            .iter()
-            .map(|&k| k * 1024)
-            .find(|&c| c >= used_smem)
-            .unwrap_or(unified_sram)
+/// A CUDA SM's maximum configurable shared partition leaves 28 KiB
+/// for L1 (100/128, 164/192 and 228/256 KiB). In a warp-specialized
+/// register pipeline the carveout is selected in banks, not per byte.
+/// The 4 KiB offset above 64 KiB is included in the first large bank.
+fn shared_partition(facts: &NvidiaTargetFacts, used: u64) -> u64 {
+    if used == 0 { return 0; }
+    let kib = used.div_ceil(1024);
+    let charged = if kib <= 64 {
+        kib.next_power_of_two().max(8)
     } else {
-        used_smem
-    }
+        100 + kib.saturating_sub(100).div_ceil(32) * 32
+    };
+    (charged * 1024).min(u64::from(facts.smem_per_sm))
 }
 
 fn remaining_sm_l1_bytes(
@@ -2075,10 +2142,10 @@ fn remaining_sm_l1_bytes(
     plan: &GemmLaunchPlan,
     resident: i64,
 ) -> Option<u64> {
-    let unified_sram = sm_unified_sram_bytes(facts.target_sm)?;
+    let unified_sram = u64::from(facts.smem_per_sm) + 28 * 1024;
     let per_cta = u64::from(plan.smem_bytes).checked_add(u64::from(facts.reserved_smem_per_cta))?;
     let used_smem = u64::try_from(resident.max(1)).ok()?.checked_mul(per_cta)?;
-    let allocated_smem = sm_allocated_smem_bytes(facts.target_sm, used_smem, unified_sram);
+    let allocated_smem = shared_partition(facts, used_smem);
     Some(unified_sram.saturating_sub(allocated_smem))
 }
 
@@ -2969,7 +3036,8 @@ fn gemm_work_slices(
     let weights = req.scale_mode.is_weight_only();
     let tcgen05_weights = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
     let tcgen05_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
-    let family = if weights && !tcgen05_weights { NvidiaIsaFamily::AmpereAdaMmaSync } else { plan.exec_family() };
+    let family = plan.exec_family();
+    let storage = ProductStorage::gemm(req, plan);
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let row = |raw: Option<RawOperand>, depth: u32| {
@@ -3068,7 +3136,7 @@ fn gemm_work_slices(
     let wasa_acct = tcgen05_wasa
         .then(|| was_a_scale_accounting(req, plan, tiles_m, tiles_n, drain.b_tiled_scales));
     let l1_cap_bytes = remaining_sm_l1_bytes(facts, plan, resident);
-    let bs_acct = (matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && bs_in && !tcgen05_wasa)
+    let bs_acct = (storage == ProductStorage::TensorMemory && bs_in && !tcgen05_wasa)
         .then(|| {
             block_scale_staging_accounting(
                 req,
@@ -3168,19 +3236,13 @@ fn gemm_work_slices(
     let mut moved = 0.0;
     let mut extra_l2_bytes = 0.0;
     let mut extra_l1_bytes = 0.0;
-    if matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+    if storage == ProductStorage::Registers {
         // Consumer warps (`warpgroups * 128` threads) hold `tile_m * tile_n / cons_threads` FP32
         // accumulators plus fragment/stage/loop registers (~60 plain, ~96 hooked/block-scaled);
         // exceeding 255 regs spills to local memory each K-step (8 B/reg/step across L1 and L2).
-        let cons_threads = plan.warpgroups.max(1).saturating_mul(128);
-        let base_regs = if reads.a.is_some() || reads.b.is_some() || !matches!(req.scale_mode, GemmScaleMode::None) {
-            96
-        } else {
-            60
-        };
-        let raw_cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / cons_threads).saturating_add(base_regs);
-        if raw_cons_regs > 255 {
-            let spill_bytes = steps * f64::from(cons_threads) * f64::from((raw_cons_regs - 255) * 8);
+        let (cons_threads, raw_cons_regs) = fragment_registers(req, plan, reads);
+        if raw_cons_regs > facts.thread_registers {
+            let spill_bytes = steps * f64::from(cons_threads) * f64::from((raw_cons_regs - facts.thread_registers) * 8);
             extra_l2_bytes += spill_bytes;
             extra_l1_bytes += spill_bytes;
         }
@@ -3523,15 +3585,12 @@ fn gemm_work_slices(
             + f64::from(u8::from(reads.b.is_some())) * valid_b;
         match TgmmLoads::planned(*req, *plan, reads) {
             TgmmLoads::Transposed => {
-                let core_matrix = matches!(
-                    family,
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-                );
-                copier_threads = match family {
+                let core_matrix = storage != ProductStorage::Registers;
+                copier_threads = match storage {
                     // Blackwell `ring.rs` runs transpose staging on warps 6..7 (64 threads);
                     // Hopper uses its 128-thread producer warpgroup.
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 64,
-                    NvidiaIsaFamily::HopperWgmmaTma => 128,
+                    ProductStorage::TensorMemory => 64,
+                    ProductStorage::SharedToRegisters => 128,
                     _ => 0,
                 };
                 // `emit_tgmm_transpose_stage` computes transpose indices and writes zero/value SMEM on every
@@ -3576,10 +3635,9 @@ fn gemm_work_slices(
                 // 32-thread producer chain (even when the peer is gathered without a hook).
                 // On Hopper, the 128-thread producer warpgroup assigns 64 threads when one operand uses TMA
                 // and 128 threads when both are copied.
-                let bw_per_operand = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-                copier_threads = match family {
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 0,
-                    NvidiaIsaFamily::HopperWgmmaTma => if a.tma || b.tma { 64 } else { 128 },
+                let bw_per_operand = storage == ProductStorage::TensorMemory;
+                copier_threads = match storage {
+                    ProductStorage::SharedToRegisters => if a.tma || b.tma { 64 } else { 128 },
                     _ => 0,
                 };
                 let mut copied_op_bytes = 0.0;
@@ -3692,7 +3750,7 @@ fn gemm_work_slices(
     // issued split in `product_price` using the exact same `blackwell_drain_kind`).
     let reduced = plan.splits > 1 && (req.kind.is_dense() || req.kind.is_tgmm());
     if !reduced
-        && let Some(bw_drain) = blackwell_drain_kind(req, plan, family, drain)
+        && let Some(bw_drain) = blackwell_drain_kind(req, plan, drain)
     {
         let out_tile_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
             plan.tile_n / 2
@@ -3784,7 +3842,6 @@ fn gemm_work_slices(
     let mut chains = gemm_chains_with_decode(
         req,
         plan,
-        family,
         reads,
         drain,
         store_priced,
@@ -3793,7 +3850,7 @@ fn gemm_work_slices(
         Some(wave_clusters),
         residual_slices,
     )?;
-    if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    if storage == ProductStorage::SharedToRegisters
         && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)
         && (!plan.uses_tma || !plan.b_uses_tma)
         && let Ok(t) = priced_target(facts)
@@ -3817,7 +3874,7 @@ fn gemm_work_slices(
     }
     if !plan.uses_tma
         && !req.scale_mode.is_weight_only()
-        && matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && (storage == ProductStorage::Registers && !plan.uses_tma)
         && plan.stages < 3
         && let cta_steps = gemm_cta_k_steps(req, plan)
         && cta_steps > plan.stages
@@ -3834,7 +3891,7 @@ fn gemm_work_slices(
             chain.exposed += exposed;
         }
     }
-    if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    if storage == ProductStorage::SharedToRegisters
         && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)
         && plan.uses_tma
         && plan.b_uses_tma
@@ -3852,7 +3909,7 @@ fn gemm_work_slices(
             consumer.exposed += extra;
         }
     }
-    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if storage == ProductStorage::TensorMemory
         && plan.blackwell_a_mcast_peers() > 1
         && let Ok(t) = priced_target(facts)
         && let Some(pf) = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
@@ -4030,8 +4087,7 @@ fn tma_ring_service_slices(
 ) -> Option<TmaRingService> {
     let slice_ops_u64 = u64::from(residual_slices.max(1));
     let slice_mma_u64: u64 = if residual_slices == 2 { 3 } else { 1 };
-    let exec_family = plan.exec_family();
-    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    if plan.tmem_columns == 0
         || !matches!(
             req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
@@ -4375,7 +4431,7 @@ fn gemm_resident_ctas(
     let by_memory = u64::from(facts.smem_per_sm)
         .checked_div(cta_smem)
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
-    let (by_regs, by_tmem) = match facts.family {
+    let (by_regs, by_tmem) = match ProductStorage::gemm(req, plan) {
         _ if req.scale_mode.is_weight_only() => (
             weight_only_cta_occupancy(*facts, plan.smem_bytes, plan.threads_per_block),
             u32::MAX,
@@ -4388,7 +4444,7 @@ fn gemm_resident_ctas(
             ),
             u32::MAX,
         ),
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductStorage::SharedToRegisters => {
             let (prod_regs, cons_regs) =
                 crate::codegen::gemm::persistent::hopper_gemm_setmaxnreg_budgets(
                     plan.warpgroups,
@@ -4401,20 +4457,13 @@ fn gemm_resident_ctas(
                 .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
             (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
         }
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        ProductStorage::TensorMemory => {
             let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
             (u32::MAX, by_tmem)
         }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            let cons_threads = plan.warpgroups.max(1).saturating_mul(128);
-            let base_regs = if reads.a.is_some() || reads.b.is_some() || !matches!(req.scale_mode, GemmScaleMode::None) {
-                96
-            } else {
-                60
-            };
-            let cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / cons_threads)
-                .saturating_add(base_regs)
-                .min(255);
+        ProductStorage::Registers => {
+            let (cons_threads, live) = fragment_registers(req, plan, reads);
+            let cons_regs = live.min(facts.thread_registers);
             let prod_threads = plan.threads_per_block.saturating_sub(cons_threads);
             let cta_regs = cons_threads
                 .saturating_mul(cons_regs)
@@ -4429,7 +4478,7 @@ fn gemm_resident_ctas(
     } else {
         u32::MAX
     };
-    i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).max(1))
+    i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).min(facts.resident_blocks).max(1))
 }
 
 #[cfg(test)]
@@ -4472,35 +4521,26 @@ fn gemm_launch_geometry_slices(
     // (`epilogue.rs:848-861`) expands multi-subtile epilogue staging across legal buffer counts
     // (`HopperTmaEpilogue::smaller_legal_bufs`). When a strictly smaller realizable buffer count
     // and `plan.smem_bytes` (each plus `reserved_smem_per_cta`) land in the exact same hardware
-    // SMEM carveout (`sm_allocated_smem_bytes`), those extra buffers cost zero occupancy and zero
+    // SMEM carveout (`shared_partition`), those extra buffers cost zero occupancy and zero
     // L1 SRAM — score that smallest same-carveout legal baseline as `shared_bytes_cta`, while
     // retaining exact `plan.smem_bytes` for single-subtile, 2-subtile single-shot, cross-carveout
     // expansion, and `drain.is_pair()` (`Launch::Sums` scratch).
     let feature_smem = if !drain.is_pair()
         && req.kind.is_dense()
         && resident == 1
-        && matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
+        && halves_tiled(plan.exec_family()) && plan.tmem_columns == 0
         && (plan.uses_tma || plan.b_uses_tma)
         && let Some(ep) =
             crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, plan.exec_family())
-        && let Some(unified_sram) = sm_unified_sram_bytes(facts.target_sm)
     {
         let reserved = u64::from(facts.reserved_smem_per_cta);
-        let full_alloc = sm_allocated_smem_bytes(
-            facts.target_sm,
-            u64::from(plan.smem_bytes).saturating_add(reserved),
-            unified_sram,
-        );
+        let full_alloc = shared_partition(facts, u64::from(plan.smem_bytes) + reserved);
         let bank_bytes = plan.warpgroups.saturating_mul(ep.sub_bytes);
         ep.smaller_legal_bufs()
             .map(|b| ep.base_offset.saturating_add(bank_bytes.saturating_mul(b)))
             .find(|&smem| {
                 smem < plan.smem_bytes
-                    && sm_allocated_smem_bytes(
-                        facts.target_sm,
-                        u64::from(smem).saturating_add(reserved),
-                        unified_sram,
-                    ) == full_alloc
+                    && shared_partition(facts, u64::from(smem) + reserved) == full_alloc
             })
             .unwrap_or(plan.smem_bytes)
     } else {
@@ -4653,9 +4693,9 @@ fn gemm_drain_signature(
 ) -> GemmDrainSignature {
     let prod = if drain.is_pair() { req.fp32_sums() } else { *req };
     let fam = plan.exec_family();
-    match fam {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            match blackwell_drain_kind(&prod, plan, fam, drain) {
+    match ProductStorage::gemm(req, plan) {
+        ProductStorage::TensorMemory => {
+            match blackwell_drain_kind(&prod, plan, drain) {
                 Some(BlackwellDrainKind::TmaStore(b)) => GemmDrainSignature::BlackwellTma(
                     b.box_rows, b.atom_bytes, b.cols, b.bufs, b.sub_bytes, b.swizzle,
                 ),
@@ -4670,7 +4710,7 @@ fn gemm_drain_signature(
                 None => GemmDrainSignature::BlackwellNone,
             }
         }
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductStorage::SharedToRegisters => {
             match crate::codegen::gemm::persistent::hopper_smem_epilogue(prod, *plan, fam) {
                 Some(b) => GemmDrainSignature::HopperSmem(
                     b.atom_bytes, b.cols, b.subtiles, b.bufs, b.sub_bytes, b.swizzle,
@@ -4685,7 +4725,7 @@ fn gemm_drain_signature(
                 ),
             }
         }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+        ProductStorage::Registers => {
             GemmDrainSignature::MmaSync(
                 crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
                     prod,
@@ -4740,14 +4780,13 @@ pub fn gemm_product_timing(
     let drain = DrainMode::from_epilogue(epilogue_scales, launch.hooks, launch.mode)
         .with_tiled_scales(input_tiled_scales, b_tiled_scales);
     let (mut launch_a, mut launch_q) = (0.0, 0.0);
-    let Some(total_q) = product_price_inner(
+    let Some(total_q) = product_price(
         launch.req,
         launch.plan,
         facts,
         launch.b_kn,
         (launch.hooks.reads(), launch.hooks),
         drain,
-        false,
         |sku, fam, launches, analytic| {
             launch_a = analytic;
             quote(sku, fam, launches, analytic).inspect(|&q| launch_q = q)
@@ -4807,9 +4846,9 @@ pub fn gemm_product_delta_seconds(
     let fused_drain = DrainMode::from_epilogue(epilogue_scales, fused.hooks, fused.mode);
     if gemm_delta_shares_residual(bare, fused, bare_drain, fused_drain, epilogue_scales) {
         let (mut bare_launch_a, mut bare_launch_q) = (0.0, 0.0);
-        let Some(bare_total_q) = product_price_inner(
+        let Some(bare_total_q) = product_price(
             bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
-            bare_drain, false, |sku, fam, launches, analytic| {
+            bare_drain, |sku, fam, launches, analytic| {
                 bare_launch_a = analytic;
                 quote(sku, fam, launches, analytic).inspect(|&q| bare_launch_q = q)
             },
@@ -4817,9 +4856,9 @@ pub fn gemm_product_delta_seconds(
             return Ok(None);
         };
         let mut fused_launch_a = 0.0;
-        let Some(fused_total_a) = product_price_inner(
+        let Some(fused_total_a) = product_price(
             fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
-            fused_drain, false, |_: &str, _: &str, _: &[LaunchFeatureInput], analytic: f64| {
+            fused_drain, |_: &str, _: &str, _: &[LaunchFeatureInput], analytic: f64| {
                 fused_launch_a = analytic;
                 Ok::<f64, ()>(analytic)
             },
@@ -4835,15 +4874,15 @@ pub fn gemm_product_delta_seconds(
         };
         return Ok(Some(scale * (fused_launch_a - bare_launch_a) + (fused_aux - bare_aux)));
     }
-    let Some(fused_q) = product_price_inner(
+    let Some(fused_q) = product_price(
         fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
-        fused_drain, false, quote,
+        fused_drain, quote,
     )? else {
         return Ok(None);
     };
-    let Some(bare_q) = product_price_inner(
+    let Some(bare_q) = product_price(
         bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
-        bare_drain, false, quote,
+        bare_drain, quote,
     )? else {
         return Ok(None);
     };
@@ -4867,36 +4906,20 @@ pub fn gemm_residual2_seconds(
         (false, 2),
         (hooks.reads(), hooks),
         drain,
-        false,
         quote,
     )
 }
 
-#[cfg(test)]
 fn product_price<E>(
-    req: &GemmPlanRequest,
-    plan: &GemmLaunchPlan,
-    facts: &NvidiaTargetFacts,
-    b_kn: bool,
-    reads_hooks: (GemmReads, Hooks<'_>),
-    drain: DrainMode,
-    scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
-) -> Result<Option<f64>, GemmPlanError> {
-    product_price_inner(req, plan, facts, b_kn, reads_hooks, drain, false, scorer)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn product_price_inner<E>(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
     drain: DrainMode,
-    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, is_ranking, scorer)
+    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, scorer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4907,7 +4930,6 @@ fn product_price_slices<E>(
     (b_kn, residual_slices): (bool, u8),
     (reads, hooks): (GemmReads, Hooks<'_>),
     drain: DrainMode,
-    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let mode = drain.pair;
@@ -4953,7 +4975,7 @@ fn product_price_slices<E>(
     if !pair
         && !reduced
         && let Some(program) = hooks.epilogue
-        && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && plan.tmem_columns > 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
         && !req.output_dtype.is_block_quant()
         && !crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan)
@@ -5129,7 +5151,7 @@ fn product_price_slices<E>(
             };
             auxiliary += extra_launch + finish_read + (output + extra) / rate;
         } else {
-            let bw_drain = blackwell_drain_kind(&product, plan, family, drain);
+            let bw_drain = blackwell_drain_kind(&product, plan, drain);
             let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
             let add_direct_reduction = |work: &mut Work, u: f64, s: f64, vec_bytes: Option<u32>| {
                 if let Some(v) = vec_bytes {
@@ -5277,23 +5299,7 @@ fn product_price_slices<E>(
             auxiliary += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
     }
-    if is_ranking
-        && sku_of(facts.target_sm)
-            .and_then(rime_facts::catalog::pinned_facts_for)
-            .is_none()
-        && let Ok(target) = priced_target(facts)
-        && target.spec().l2_rate().is_none()
-        && let Some(l2_cap) = target.spec().l2_bytes.map(|b| b as f64)
-        && l2_cap > 0.0
-        && work.device_bytes > l2_cap
-        && work.l2_bytes > work.device_bytes
-    {
-        // On unpinned targets with uncalibrated L2 bandwidth (e.g. A10, 6 MiB L2), tiled re-reads
-        // above L2 capacity spill to DRAM; account for that LRU overflow during tile ranking so
-        // narrow tiles that thrash L2/HBM never beat wider operand-reusing tiles on minor wave tails.
-        let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
-        work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
-    }
+    charge_capacity(&mut work, facts).map_err(GemmPlanError::Legalize)?;
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
         facts,
@@ -5318,7 +5324,7 @@ pub fn gemm_plan_rank_key_hooked(
     // The split count differs by tile. Rank with the same reduction, clear, and CTA L2 demand
     // included in the selected launch's quote (`rank_key == quote` on every pinned SKU).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    product_price_inner(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), true, rank_key)
+    product_price(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), rank_key)
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.
@@ -5564,10 +5570,7 @@ fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Resul
     let splits = plan.splits.max(1);
     let max_steps = k_tiles.div_ceil(splits).max(1);
     if plan.persistent
-        && (matches!(
-            plan.exec_family(),
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-        ) || (matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellConsumerMmaTma) && plan.uses_tma))
+        && (halves_tiled(plan.exec_family()) || plan.uses_tma)
     {
         let tiles_m = req.m.div_ceil(plan.tile_m);
         let tiles_n = req.n.div_ceil(plan.tile_n.saturating_mul(plan.blackwell_a_mcast_peers()));
@@ -5645,16 +5648,13 @@ fn rank_dense_gemm_tiles_pass(
         req.k
     };
     let is_mn_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm) && !req.scale_mode.is_block_scaled();
-    let hopper_or_blackwell = !req.scale_mode.is_weight_only()
-        && matches!(
-            facts.family,
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-        );
+    let storage = ProductStorage::available(facts);
+    let shared_operands = !req.scale_mode.is_weight_only() && storage != ProductStorage::Registers;
     let dtype = req.dtype;
-    let step_k = match facts.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => dtype.tcgen05_k(),
-        NvidiaIsaFamily::HopperWgmmaTma => dtype.wgmma_k(),
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+    let step_k = match storage {
+        ProductStorage::TensorMemory => dtype.tcgen05_k(),
+        ProductStorage::SharedToRegisters => dtype.wgmma_k(),
+        ProductStorage::Registers => {
             dtype.mma_sync_k()
         }
     };
@@ -5686,14 +5686,14 @@ fn rank_dense_gemm_tiles_pass(
         let gathered_copied = matches!(req.kind, GemmKernelKind::GroupedGmm)
             && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
             && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(req, *plan);
-        matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        plan.tmem_columns > 0
             && (plan.cluster_ctas == 1 || gathered_copied)
             && (plan.uses_tma || plan.b_uses_tma)
             && plan.stages < 3
             && cta_ring_steps(&req, plan, gemm_cta_k_steps(&req, plan)) > u64::from(plan.stages)
     };
     let ampere_clean = !req.scale_mode.is_weight_only()
-        && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && !facts.supports_tma
         && matches!(
             req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
@@ -5732,13 +5732,13 @@ fn rank_dense_gemm_tiles_pass(
         // tiles (e.g. `tile_n = 96` on `K = 768`: 96 tiles vs 72 for `tile_n = 128`) fill more SMs
         // in one wave without bank conflicts.
         let local_m = if plan.uses_cta_group_2 { plan.tile_m / 2 } else { plan.tile_m };
-        let swz_cap = if matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        let swz_cap = if plan.tmem_columns > 0
             && local_m == 64
         {
             let k_for_cap = if red_k >= row_k { plan.tile_k.max(row_k) } else { plan.tile_k };
             crate::codegen::gemm::plan::derive_tcgen05_halves_swizzle(req.dtype, k_for_cap).bytes()
         } else if req.kind.is_tgmm()
-            && matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
+            && halves_tiled(plan.exec_family()) && plan.tmem_columns == 0
             && plan.tile_n >= row_k
             && gemm_tiles(&req, plan)
                 .is_some_and(|t| t <= u64::try_from(gemm_wave_ctas(plan, facts, 1)).unwrap_or(1))
@@ -5758,7 +5758,7 @@ fn rank_dense_gemm_tiles_pass(
         }
     };
     let hopper_ring_starved = |plan: &GemmLaunchPlan| {
-        matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
+        halves_tiled(plan.exec_family()) && plan.tmem_columns == 0
             && !req.scale_mode.is_per_step()
             && plan.stages < 3
             && gemm_cta_k_steps(&req, plan) > plan.stages
@@ -5767,7 +5767,7 @@ fn rank_dense_gemm_tiles_pass(
         !plan.uses_tma
             && !req.scale_mode.is_weight_only()
             && !req.kind.is_tgmm()
-            && matches!(plan.exec_family(), NvidiaIsaFamily::AmpereAdaMmaSync)
+            && (!halves_tiled(plan.exec_family()) && !plan.uses_tma)
             && plan.stages < 3
             && gemm_cta_k_steps(&req, plan) > plan.stages
     };
@@ -5778,7 +5778,7 @@ fn rank_dense_gemm_tiles_pass(
     // product rounds up its M tile count per group and needs the full
     // range of N widths to fill a wave. The grouped test below accounts
     // for both its group boundaries and the number of SMs.
-    let clean_dense_n64 = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let clean_dense_n64 = facts.max_tmem_columns > 0
         && matches!(req.kind, GemmKernelKind::Dense)
         && req.requested_tile_n == 0
         && reads.a.is_none()
@@ -5794,7 +5794,7 @@ fn rank_dense_gemm_tiles_pass(
         if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, *plan) {
             return false;
         }
-        if !hopper_or_blackwell {
+        if !shared_operands {
             if req.scale_mode.is_weight_only() {
                 let narrow_n = wo_prefer_n64 && plan.tile_n < 64;
                 let dead_m = req.requested_tile_m == 0
@@ -5872,7 +5872,7 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             64
         };
-        let hopper_unaligned_ep_n = matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
+        let hopper_unaligned_ep_n = halves_tiled(plan.exec_family()) && plan.tmem_columns == 0
             && !req.output_dtype.is_block_quant()
             && out_row_bytes >= 64
             && !out_tile_bytes.is_multiple_of(hopper_ep_align);
@@ -5905,7 +5905,7 @@ fn rank_dense_gemm_tiles_pass(
                 && plan.tile_m > 64
                 && tile_rows <= 64
                 && grouped_m_tiles(&req, plan.tile_m) >= grouped_m_tiles(&req, 64)
-                && (!matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && (plan.tmem_columns == 0
                     || crate::codegen::gemm::plan::derive_tcgen05_halves_swizzle(req.dtype, out_n)
                         != SwizzleMode::None))
             || (req.requested_stages == 0 && (bw_c1_ring_starved(plan) || hopper_ring_starved(plan)))
@@ -5976,7 +5976,7 @@ fn rank_dense_gemm_tiles_pass(
                 )
                 .is_some_and(|svc| svc.ring_starved));
         let ampere_ring_starved = ampere_ring_starved_fn(plan);
-        let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
+        let ring_starved = hopper_drains_each_step(&req, plan)
             || bw_ring_starved
             || ampere_ring_starved;
         let eff_stages = ring_eff_stages(&req, plan, k_steps);
@@ -6001,14 +6001,13 @@ fn rank_dense_gemm_tiles_pass(
     };
     let finish_req = finish.map(|(r, _)| r);
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    let price = |tile: &GemmLaunchPlan| product_price_inner(
+    let price = |tile: &GemmLaunchPlan| product_price(
         finish_req.as_ref().unwrap_or(&req),
         tile,
         facts,
         b_layout.0,
         (reads, hooks),
         drain,
-        true,
         rank_key,
     );
     let derive = |asked: GemmPlanRequest, cl: u32| -> Result<(GemmLaunchPlan, Option<SwizzleMode>, u32), GemmPlanError> {
@@ -6045,18 +6044,18 @@ fn rank_dense_gemm_tiles_pass(
         Err(err) => (Some(err), (false, false)),
     };
 
-    let swapped_ab_eligible = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let swapped_ab_eligible = facts.max_tmem_columns > 0
         && reads.a.is_none()
         && reads.b.is_none()
         && !drain.elem_ops
         && crate::codegen::gemm::plan::blackwell_dense_swapped_ab_eligible(req, *facts, b_layout.1)
         && req.m <= 64;
-    let wide_n_supported = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let wide_n_supported = facts.max_tmem_columns > 0
         && reads.a.is_none()
         && reads.b.is_none()
         && crate::codegen::gemm::plan::blackwell_dense_wide_n_eligible(req, *facts, b_layout.1);
     let wide_n_auto = wide_n_supported && !drain.elem_ops && req.m >= 256 && req.n >= 384;
-    let wasa_eligible = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let wasa_eligible = facts.max_tmem_columns > 0
         && reads.a.is_none()
         && reads.b.is_none()
         && crate::codegen::gemm::plan::block_scaled_was_a_eligible(
@@ -6080,7 +6079,7 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             128
         };
-        if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        if facts.max_tmem_columns > 0 {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
             // width; cap `tile_m` at the smallest power-of-two covering `m_per_g` so sparse
@@ -6101,8 +6100,8 @@ fn rank_dense_gemm_tiles_pass(
             (vec![16, 32, 64], n_step, n_cap, 128 * 128, 8)
         }
     } else {
-        match facts.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+        match storage {
+        ProductStorage::TensorMemory => {
             let mut ms = if wasa_eligible {
                 vec![8, 16, 32, 64, 128]
             } else if swapped_ab_eligible {
@@ -6126,7 +6125,7 @@ fn rank_dense_gemm_tiles_pass(
             };
             (ms, n_step, 256, 256 * 256, 16)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => {
+        ProductStorage::SharedToRegisters => {
             let can_cluster =
                 crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, 256) > 1;
             let mut ms = if matches!(req.kind, GemmKernelKind::Dense)
@@ -6147,13 +6146,13 @@ fn rank_dense_gemm_tiles_pass(
             }
             (ms, 8, 256, 256 * 256, 8)
         }
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+        ProductStorage::Registers => {
             let dense_wg2 = ampere_dense_clean;
             let area = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
                 64 * 64
             } else if dense_wg2 {
                 128 * 256
-            } else if matches!(facts.family, NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+            } else if facts.supports_tma {
                 192 * 128
             } else {
                 128 * 128
@@ -6208,7 +6207,7 @@ fn rank_dense_gemm_tiles_pass(
     let (k_step, ampere_pow2_k) = if req.scale_mode.is_weight_only() {
         (32, false)
     } else if !part_rows_only
-        && hopper_or_blackwell
+        && shared_operands
         && req.requested_tile_k == 0
         && red_k >= row_k
     {
@@ -6228,7 +6227,7 @@ fn rank_dense_gemm_tiles_pass(
     };
     for tile_m in m_sides {
         let eff_m = if tile_m == 0 { 64 } else { tile_m };
-        let local_m = if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
+        let local_m = if facts.supports_pingpong {
             eff_m / crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, eff_m)
         } else {
             eff_m
@@ -6250,17 +6249,17 @@ fn rank_dense_gemm_tiles_pass(
                 &[1, 2, 4]
             }
         } else if swapped_ab_m64
-            || (matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            || (facts.max_tmem_columns > 0
                 && tile_m == 128
                 && matches!(req.kind, GemmKernelKind::Dense))
         {
             &[0, 2, 4]
-        } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        } else if facts.max_tmem_columns > 0
             && tile_m == 256
             && matches!(req.kind, GemmKernelKind::Dense)
         {
             &[0, 4]
-        } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        } else if facts.max_tmem_columns > 0
             && tile_m == 128
             && matches!(req.kind, GemmKernelKind::GroupedGmm)
             && reads.a.is_none()
@@ -6312,7 +6311,7 @@ fn rank_dense_gemm_tiles_pass(
                 if swapped_ab_m64 && cl == 2 && tile_n != 256 {
                     continue;
                 }
-                let is_bw_2cta = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                let is_bw_2cta = facts.max_tmem_columns > 0
                     && (cl >= 2 || eff_m == 256);
                 let (smem_m, smem_n) = if is_bw_2cta {
                     (eff_m / 2, tile_n / 2)
@@ -6320,12 +6319,12 @@ fn rank_dense_gemm_tiles_pass(
                     (local_m, tile_n)
                 };
                 let max_k = if req.scale_mode.is_weight_only() {
-                    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 128 } else { 64 }
+                    if facts.max_tmem_columns > 0 { 128 } else { 64 }
                 } else {
                     deepest(smem_m, smem_n)
                 };
                 let k_iter: Vec<u32> = if req.scale_mode.is_weight_only()
-                    && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    && facts.max_tmem_columns > 0
                 {
                     // `weight_only_tcgen05_pick_k` jointly selects `(tile_k, stages, ep_rows,
                     // packed_stages)` for SMEM residency; keep `requested_tile_k` verbatim (`0` = auto).
@@ -6815,7 +6814,7 @@ fn mma_sync_live_regs_and_cap(
     threads: u32,
     facts: &NvidiaTargetFacts,
 ) -> (u32, u32) {
-    if !matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+    if halves_tiled(plan.family) {
         return (0, u32::MAX);
     }
     let warps = (threads / 32).max(1);
@@ -6870,7 +6869,7 @@ pub fn attention_cta_resident(
         .checked_div(cta_smem)
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let by_tmem = facts.max_tmem_columns.checked_div(tmem_columns).unwrap_or(u32::MAX);
-    by_threads.min(by_memory).min(by_tmem).max(1)
+    by_threads.min(by_memory).min(by_tmem).min(facts.resident_blocks).max(1)
 }
 
 fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> u32 {
@@ -6887,14 +6886,14 @@ fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) ->
 /// Total 32-bit registers consumed by one Hopper `setmaxnreg` warp-specialized CTA
 /// (`1` producer WG + `total_wgs - 1` consumer WGs, clamped to `[2, 8]` WGs).
 pub(crate) fn hopper_setmaxnreg_cta_regs(total_wgs: u32) -> u64 {
-    let n_wgs = total_wgs.clamp(2, 8);
+    let n_wgs = total_wgs.max(2);
     let (prod_r, cons_r) = crate::codegen::ir::hopper_setmaxnreg_budgets(n_wgs, 1);
     128u64 * (u64::from(prod_r) + u64::from(n_wgs - 1) * u64::from(cons_r))
 }
 
 /// Register-file residency cap for Hopper `setmaxnreg` warp-specialized attention CTAs.
 fn hopper_setmaxnreg_resident_cap(facts: &NvidiaTargetFacts, threads: u32) -> u32 {
-    if !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
+    if !facts.supports_pingpong || !halves_tiled(facts.family) {
         return u32::MAX;
     }
     let cta_regs = hopper_setmaxnreg_cta_regs(threads / 128);
@@ -6911,7 +6910,7 @@ fn blackwell_fwd_reg_resident_cap(
     threads: u32,
     smem_bytes: u32,
 ) -> u32 {
-    if !matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if plan.tmem_columns == 0 {
         return u32::MAX;
     }
     // 2-CTA pairs (`uses_cta_group_2`) and unpromoted 192-thread CTAs emit `.minnctapersm 1` (1 CTA/SM). Only `setmaxnreg`-budgeted 256-thread CTAs
@@ -7364,7 +7363,7 @@ fn attention_work_with_grid_waves(
     };
     let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
     let (parts, raw_part) = (value_parts(false, value_cols), value_part(false, value_cols));
-    let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let blackwell = plan.tmem_columns != 0;
     let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).ok()?;
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let n_pv_u32 = crate::codegen::attention::plan::pair_value_cols(req.dtype, raw_part, plan.uses_cta_group_2)?;
@@ -7445,10 +7444,7 @@ fn attention_work_with_grid_waves(
     let staged = part_ctas * (walked * stage_bytes * heads + q_staged);
     let mma_split_frags = mma_sync_fwd_split_kv_frags(req, plan, surface);
     let mma_split_kv = mma_split_frags.is_some();
-    let eff_mma_threads = if matches!(
-        plan.family,
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
-    ) && plan.block_q == 128
+    let eff_mma_threads = if !halves_tiled(plan.family) && plan.block_q == 128
         && plan.stages == 1
         && mma_split_frags != Some(2)
     {
@@ -7456,12 +7452,12 @@ fn attention_work_with_grid_waves(
     } else {
         plan.threads_per_block
     };
-    let consumers = f64::from(match plan.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+    let consumers = f64::from(match ProductStorage::attention(plan) {
+        ProductStorage::TensorMemory => {
             blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
         }
-        NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => (eff_mma_threads / 32).max(1),
+        ProductStorage::SharedToRegisters => (plan.block_q / 64).max(1),
+        ProductStorage::Registers => (eff_mma_threads / 32).max(1),
     });
     let partials = matches!(req.kind, AttentionScheduleKind::DecodeSplitKv);
     let out_narrow = !partials
@@ -7501,11 +7497,11 @@ fn attention_work_with_grid_waves(
         + sparse_ops
         + not_in_regs_ops;
     work.conversions = scores / 2.0 + if out_narrow { rows * f64::from(req.value_dim) / 2.0 } else { 0.0 };
-    if matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+    if !facts.supports_tma {
         work.shuffles = 8.0 * part_ctas * walked * block_q * heads;
         let bar_mult = if mma_split_kv { 3.0 } else { 2.0 };
         work.control = bar_mult * part_ctas * walked * f64::from(eff_mma_threads) * heads;
-    } else if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
+    } else if ProductStorage::attention(plan) == ProductStorage::SharedToRegisters {
         // Charge per-tile WGMMA/mbarrier control so narrow `block_kv = 32` tiles pay their 2–4× higher
         // synchronization overhead relative to `64`/`128`.
         work.control = 2.0 * part_ctas * walked * f64::from(plan.threads_per_block) * heads;
@@ -7550,7 +7546,7 @@ fn attention_work_with_grid_waves(
         plan.stages,
     );
     let hopper_consumer_wgs = crate::codegen::attention::hopper_value_warpgroups(
-        plan.family == NvidiaIsaFamily::HopperWgmmaTma,
+        ProductStorage::attention(plan) == ProductStorage::SharedToRegisters,
         shares,
         req.dtype,
         plan.block_q,
@@ -7587,7 +7583,7 @@ fn attention_work_with_grid_waves(
     // 2 independent softmax WGs on Blackwell (`block_q == 256` 1-CTA) and 3 independent consumer WGs on Hopper
     // (`block_q == 192`) overlap one WG's tensor-core products against peer WGs' softmax even when a single WG
     // does not self-overlap `QK_t` with `PV_{t-1}`.
-    let hopper_multi_wg = plan.family == NvidiaIsaFamily::HopperWgmmaTma && plan.block_q >= 192;
+    let hopper_multi_wg = ProductStorage::attention(plan) == ProductStorage::SharedToRegisters && plan.block_q >= 192;
     let overlapped =
         (hopper_overlapped || hopper_multi_wg || blackwell_lookahead >= 2 || blackwell_consumers >= 2) && longest >= 1.0;
     let not_in_regs_waits = if blackwell_not_in_regs { 2.0 * (block_kv / 16.0) } else { 0.0 };
@@ -7631,10 +7627,7 @@ fn attention_work_with_grid_waves(
                 columns: longest * (block_kv + part),
                 barriers: if mma_split_kv {
                     3.0 * longest
-                } else if matches!(
-                    plan.family,
-                    NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
-                ) {
+                } else if !facts.supports_tma || ProductStorage::attention(plan) == ProductStorage::SharedToRegisters {
                     2.0 * longest
                 } else {
                     longest * (1.0 + not_in_regs_waits)
@@ -7730,12 +7723,10 @@ enum BwdGlobalReduction {
     Scalar,
 }
 
-fn default_bwd_global_reduction(family: NvidiaIsaFamily) -> BwdGlobalReduction {
-    match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => BwdGlobalReduction::Quad,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellConsumerMmaTma => BwdGlobalReduction::Pair,
-        NvidiaIsaFamily::AmpereAdaMmaSync => BwdGlobalReduction::Scalar,
-    }
+fn default_bwd_global_reduction(plan: &AttentionLaunchPlan, bulk: bool) -> BwdGlobalReduction {
+    if plan.tmem_columns != 0 { BwdGlobalReduction::Quad }
+    else if bulk { BwdGlobalReduction::Pair }
+    else { BwdGlobalReduction::Scalar }
 }
 
 fn charge_bwd_global_reduction(work: &mut Work, route: BwdGlobalReduction, bytes: f64) {
@@ -7760,7 +7751,7 @@ fn is_hopper_fa3_d256_bwd(
     surface: AttentionCostSurface,
 ) -> bool {
     !walks_keys
-        && plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && ProductStorage::attention(plan) == ProductStorage::SharedToRegisters
         && plan.block_q == 64
         && plan.block_kv == 64
         && plan.head_dim == 256
@@ -7844,6 +7835,7 @@ fn backward_attention_work_with_grid_waves(
     bw_ws_dq: bool,
     uncalibrated_l2: Option<(f64, u64)>,
 ) -> Option<(Work, f64, Option<f64>)> {
+    let bulk = target_for_sm(target_sm).ok()?.architecture().legality.tma;
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
     let packed = plan.gqa_group_tile.max(1);
@@ -7862,7 +7854,7 @@ fn backward_attention_work_with_grid_waves(
     let gqa_raw = u64::from(gqa_raw_u32);
     let gqa = (gqa_raw / gqa_splits).max(1);
     let walked = (tiles.iter().sum::<u64>() * gqa_raw) as f64;
-    let is_bw = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let is_bw = plan.tmem_columns != 0;
     let blackwell_split = !walks_keys
         && is_bw
         && !plan.uses_cta_group_2
@@ -7872,7 +7864,7 @@ fn backward_attention_work_with_grid_waves(
             plan.value_dim,
             makes.key_grads,
         );
-    let bwd_group_x: u64 = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+    let bwd_group_x: u64 = if halves_tiled(plan.family)
         && !walks_keys
         && (plan.uses_cta_group_2 || blackwell_split)
     {
@@ -7880,13 +7872,10 @@ fn backward_attention_work_with_grid_waves(
     } else {
         1
     };
-    let bwd_bands = if matches!(
-        plan.family,
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
-    ) && !walks_keys
+    let bwd_bands = if !halves_tiled(plan.family) && !walks_keys
     {
         CausalBandPartition::uniform(ampere_bwd_causal_band_heads(tiles.len() as u64, copies_per_tile))
-    } else if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma) {
+    } else if halves_tiled(plan.family) {
         if walks_keys {
             crate::codegen::attention::fwd_causal_l2_bands(
                 crate::codegen::attention::fwd_causal_l2_band_params(
@@ -7963,7 +7952,7 @@ fn backward_attention_work_with_grid_waves(
     let dq_asym = bwd_dq_asym_staged(req, plan, walks_keys);
     let hopper_fa3_d256 = is_hopper_fa3_d256_bwd(req, plan, walks_keys, surface);
     let hopper_two_walk = !walks_keys && !hopper_fa3_d256
-        && plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && ProductStorage::attention(plan) == ProductStorage::SharedToRegisters
         && crate::codegen::attention::hopper_bwd_two_walk_wide(
             req.dtype,
             false,
@@ -8184,7 +8173,7 @@ fn backward_attention_work_with_grid_waves(
             work.device_bytes += (clean_q_reuse + dirty_dq_reuse) * overflow_frac;
         }
     }
-    let base_red = default_bwd_global_reduction(plan.family);
+    let base_red = default_bwd_global_reduction(plan, bulk);
     if !walks_keys && makes.query_grads && makes.adds_query_grads {
         let dq_route = if dq_bulk { BwdGlobalReduction::Bulk } else { base_red };
         charge_bwd_global_reduction(&mut work, dq_route, dq_l2_bytes);
@@ -8210,10 +8199,10 @@ fn backward_attention_work_with_grid_waves(
     } else {
         0.0
     };
-    if matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+    if !halves_tiled(plan.family) {
         let warps = (plan.threads_per_block / 32).max(1);
         let kv_2frag = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
-            !matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync),
+            bulk,
             walks_keys,
             makes.key_grads,
             req.dtype,
@@ -8284,7 +8273,7 @@ fn backward_attention_work_with_grid_waves(
         let dv_do_read = block_q * eff_dv_cols * grad_elem;
         let dq_k_read = block_kv * eff_dq_cols * element;
         let v_stage = block_kv * value_cols * element;
-        let per_tile_shared = if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
+        let per_tile_shared = if ProductStorage::attention(plan) == ProductStorage::SharedToRegisters {
             let consumers = f64::from(crate::codegen::attention::plan::hopper_bwd_consumers(
                 walks_keys,
                 wide,
@@ -8333,12 +8322,7 @@ fn backward_attention_work_with_grid_waves(
         };
         work.shared_bytes = walked * per_tile_shared * active_heads + held_bytes * gqa_split_f;
     }
-    if matches!(
-        plan.family,
-        NvidiaIsaFamily::AmpereAdaMmaSync
-            | NvidiaIsaFamily::BlackwellConsumerMmaTma
-            | NvidiaIsaFamily::HopperWgmmaTma
-    ) {
+    if plan.tmem_columns == 0 {
         work.control += 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
     }
     work.kernels = 1.0;
@@ -8377,7 +8361,7 @@ fn backward_attention_work_with_grid_waves(
         (0.0, 0.0, 0.0, 0.0)
     };
     let bwd_bar_mult = if (blackwell_pair && !pair_ws_3wg && !bw_pair_keys64)
-        || matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        || !halves_tiled(plan.family)
     {
         2.0
     } else {
@@ -8480,6 +8464,7 @@ struct AttentionLaunches {
     tail_imbalance: Option<f64>,
 }
 
+#[cfg(test)]
 fn attention_launch_entries_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -8545,14 +8530,14 @@ fn attention_launch_entries_with_grid_and_balance(
                     * part_ctas_i64;
                 let feature_programs = base_mult * i64::from(req.batch);
                 let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
-                let consumers = match eff_plan.family {
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                let consumers = match ProductStorage::attention(&eff_plan) {
+                    ProductStorage::TensorMemory => {
                         blackwell_prefill_consumers(eff_plan.block_q / if eff_plan.uses_cta_group_2 { 2 } else { 1 })
                     }
-                    NvidiaIsaFamily::HopperWgmmaTma => (eff_plan.block_q / 64).max(1),
+                    ProductStorage::SharedToRegisters => (eff_plan.block_q / 64).max(1),
                     _ => 1,
                 };
-                let blackwell = eff_plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+                let blackwell = eff_plan.tmem_columns != 0;
                 let cta_div = if eff_plan.uses_cta_group_2 { 2 } else { 1 };
                 let raw_part = value_part(false, eff_plan.value_dim);
                 let shares = prefill_pv_k(blackwell, false, req.dtype, eff_plan.block_kv)
@@ -8596,10 +8581,7 @@ fn attention_launch_entries_with_grid_and_balance(
                 let mma_split_frags = mma_sync_fwd_split_kv_frags(req, &eff_plan, surface);
                 let base_threads = if blackwell && !eff_plan.uses_cta_group_2 && consumers == 1 {
                     192
-                } else if matches!(
-                    eff_plan.family,
-                    NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
-                ) && eff_plan.block_q == 128
+                } else if !halves_tiled(eff_plan.family) && eff_plan.block_q == 128
                     && eff_plan.stages == 1
                     && mma_split_frags != Some(2)
                 {
@@ -8640,7 +8622,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     && p_ctas == 0
                     && req.mask == AttentionMask::Causal
                     && !surface.has_fill
-                    && !(matches!(eff_plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) && surface.has_rounds);
+                    && (facts.supports_tma || !surface.has_rounds);
                 let wave_slots = if fwd_remaps {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
@@ -8699,7 +8681,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     plan.block_kv,
                     heads,
                 );
-                let single_visit = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                let single_visit = if plan.tmem_columns != 0
                     && !req.makes.adds_query_grads
                     && req.makes.query_grads
                 {
@@ -8766,7 +8748,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     })
                     .flatten();
                 let bw_pair_3wg = bw_pk64_smem.is_none()
-                    && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && plan.tmem_columns != 0
                     && !walks_keys
                     && crate::codegen::attention::bwd::blackwell_pair_bwd_ws_3wg_cfg(
                         plan.uses_cta_group_2,
@@ -8861,7 +8843,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     let n = i64::from(req.seq_q.div_ceil(tile_tokens));
                     (n, n * i64::from(req.batch) * head_programs)
                 } else {
-                    let split_ctas = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    let split_ctas = if plan.tmem_columns != 0
                         && !plan.uses_cta_group_2
                         && crate::codegen::attention::plan::splits_key_tile(
                             plan.block_kv,
@@ -8894,10 +8876,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     && !surface.has_fill
                     && !surface.has_spans
                     && if walks_keys {
-                        matches!(
-                            plan.family,
-                            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-                        )
+                        halves_tiled(plan.family)
                     } else {
                         !surface.has_deterministic && !req.makes.ordered_band
                     };
@@ -8946,8 +8925,7 @@ fn attention_launch_entries_with_grid_and_balance(
             }
             _ => return Ok(None),
         };
-    let _ = live_regs;
-    let main_launch = (work, (programs, resident, threads_override, smem_bytes), 0, feature_programs, serial, issue_ilp);
+    let main_launch = (work, (programs, resident, threads_override, smem_bytes), live_regs, feature_programs, serial, issue_ilp);
     let entries = if zero_dkv_bytes > 0.0 {
         let (zero_work, zero_geom, zero_regs) = zero_fill_launch(zero_dkv_bytes, facts);
         vec![(zero_work, zero_geom, zero_regs, zero_geom.0, None, 1.0), main_launch]
@@ -8966,14 +8944,7 @@ pub fn attention_plan_seconds_with_surface(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    if attention_uses_analytic_ranking(req.kind, plan.family, surface.has_spans) {
-        return attention_analytic_seconds_with_grid(req, plan, grid_z, surface, facts);
-    }
-    let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
-        return Ok(None);
-    };
-    score_launches_with_features(facts, "attention", &entries, quote)
-        .map(Some).map_err(AttentionPlanError::Legalize)
+    Ok(attention_plan_rank_pair_with_grid(req, plan, grid_z, surface, facts)?.map(|(seconds, _)| seconds))
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
@@ -9012,7 +8983,8 @@ fn analytic_seconds_of_entries(
 ) -> Result<f64, AttentionPlanError> {
     let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
     let sms = u64::from(facts.multiprocessors.max(1));
-    let launch_ov = target.spec().launch_seconds().unwrap_or(0.0);
+    // Match work::launch_seconds when a device has no separate launch term.
+    let launch_ov = target.spec().launch_seconds().unwrap_or_default();
     let mut analytic = 0.0;
     for (idx, (work, (programs, resident, threads, _), _, _, serial, issue_ilp)) in entries.iter().enumerate() {
         let eff_warps = (f64::from(*threads) / 32.0) * *issue_ilp;
@@ -9039,22 +9011,6 @@ fn analytic_seconds_of_entries(
     Ok(analytic)
 }
 
-/// Single source of truth for whether an attention schedule ranks candidates by pure hardware physics
-/// (`attention_analytic_seconds_with_grid`) rather than legacy GBDT residuals: prefill forward on Ampere/Hopper/
-/// Blackwell and dense (`!has_spans`) prefill backward on Ampere/Hopper/Blackwell.
-pub fn attention_uses_analytic_ranking(
-    kind: AttentionScheduleKind,
-    family: NvidiaIsaFamily,
-    has_spans: bool,
-) -> bool {
-    matches!(
-        family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem
-            | NvidiaIsaFamily::HopperWgmmaTma
-            | NvidiaIsaFamily::AmpereAdaMmaSync
-    ) && (kind == AttentionScheduleKind::PrefillForward
-        || (kind == AttentionScheduleKind::PrefillBackward && !has_spans))
-}
 
 fn attention_plan_rank_pair_with_grid(
     req: &AttentionPlanRequest,
@@ -9069,12 +9025,13 @@ fn attention_plan_rank_pair_with_grid(
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
-    let key = if attention_uses_analytic_ranking(req.kind, plan.family, surface.has_spans) {
-        analytic_seconds_of_entries(&launches, facts, tail_imbalance)?
-    } else {
-        score_launches_with_features(facts, "attention", &launches, rank_key)
-            .map_err(AttentionPlanError::Legalize)?
-    };
+    let analytic = analytic_seconds_of_entries(&launches, facts, tail_imbalance)?;
+    let sku = sku_of(facts.target_sm).ok_or(AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
+    let features: Vec<_> = launches.iter().map(|(work, (programs, resident, threads, smem), regs, shown, _, _)| {
+        launch_features(work, (*programs, *resident, *threads, *smem), *regs, *shown, None)
+    }).collect();
+    let key = quote(sku, "attention", &features, analytic)
+        .map_err(|_| AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
     Ok(Some((key, on_chip)))
 }
 
@@ -9220,7 +9177,7 @@ fn rank_prefill_attention_tiles(
             if !is_bwd
                 && req.requested_stages == 0
                 && !surface.has_mma_sync_surface_extras
-                && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+                && !facts.supports_tma
                 && ((block_q == 128 && matches!(block_kv, 64 | 128) && block_kv.saturating_add(req.value_dim) <= 192)
                     || (matches!(block_q, 64 | 128) && matches!(block_kv, 64 | 96) && req.head_dim == 256 && req.value_dim == 256))
             {
@@ -9303,9 +9260,7 @@ pub fn cheapest_attention_request_with_admit(
     cheapest_attention_request_with_surface_admit(req, grid_z, AttentionCostSurface::default(), facts, admit)
 }
 
-/// Pure physics (`launch_seconds`) runtime estimate for a prefill or decode attention plan,
-/// bypassing the 1-CTA prefill GBDT residual where candidates sit outside its training regime
-/// (e.g., 2-CTA/SM half-SMEM decode and `cta_group::2` `225 KiB` Blackwell forward pairs).
+/// Return the analytic component of a prefill or decode quote for reporting.
 pub fn attention_analytic_seconds_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -9321,10 +9276,8 @@ pub fn attention_analytic_seconds_with_grid(
     analytic_seconds_of_entries(&entries, facts, tail_imbalance).map(Some)
 }
 
-/// Ranks legal tensor-core decode candidates (`block_q ∈ {64, 128, 256}` × page-aligned `block_kv` ×
-/// `stages ∈ {2, 3, 4}`) by device-facts physics (`launch_seconds`), honoring any caller-pinned tile extents.
-/// (Uses analytic `launch_seconds` directly rather than the prefill-trained attention GBDT residual, which has
-/// zero 2-CTA/SM half-SMEM decode receipts and mispenalizes `smem_pressure ~ 0.99` by `+60%`.)
+/// Rank page-aligned tensor-core decode candidates by the same physical
+/// launch quote as prefill, honoring all caller-pinned tile extents.
 pub fn cheapest_decode_attention_plan(
     req: AttentionPlanRequest,
     surface: AttentionCostSurface,
@@ -9340,7 +9293,7 @@ pub fn cheapest_decode_attention_plan(
         return Ok(base);
     }
     let mut best = (
-        attention_analytic_seconds_with_grid(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
+        attention_plan_rank_key_with_grid(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
         base,
     );
     let q_cands: &[u32] = if req.requested_block_q > 0 {
@@ -9383,7 +9336,7 @@ pub fn cheapest_decode_attention_plan(
                 }
                 let cand_p = persistent_decode_batch_ctas(&cand, &plan_raw, surface.persistent_decode, facts) > 0;
                 let Ok(plan) = normalized_decode_plan(&cand, &plan_raw, cand_p, *facts) else { continue };
-                if let Some(key) = attention_analytic_seconds_with_grid(&cand, &plan, (1, 1), surface, facts)?
+                if let Some(key) = attention_plan_rank_key_with_grid(&cand, &plan, (1, 1), surface, facts)?
                     && key < best.0
                 {
                     best = (key, plan);
@@ -11152,6 +11105,7 @@ mod tests {
         GemmEpilogue, GemmGatherMode, GemmOutputDType, derive_gemm_plan,
     };
     use rime_facts::TargetSm;
+    use crate::codegen::legalize::NvidiaIsaFamily;
 
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
         GemmPlanRequest {
@@ -11332,7 +11286,7 @@ mod tests {
             ..request(512, 256, 1024)
         };
         let plan = derive_gemm_plan(req, facts).unwrap();
-        let chain = |req, plan| gemm_chains(&req, &plan, facts.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let chain = |req, plan| gemm_chains(&req, &plan, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
         let gathered = chain(req, plan);
         let direct = chain(GemmPlanRequest { gather_mode: GemmGatherMode::None, ..req }, plan);
         assert_eq!(gathered.fence_bytes - direct.fence_bytes, f64::from(plan.tile_m * req.k * 2));
@@ -11343,7 +11297,7 @@ mod tests {
             requested_tile_k: 64, n: 64, k: 64, ..req
         };
         let plan = derive_gemm_plan(grad, facts).unwrap();
-        let paths = gemm_chains(&grad, &plan, facts.family, GemmReads::NONE, DrainMode::default(), true).unwrap();
+        let paths = gemm_chains(&grad, &plan, GemmReads::NONE, DrainMode::default(), true).unwrap();
         assert_eq!(paths.len(), 3);
         assert!(paths[0].barriers > 0.0 && paths[1].barriers == 0.0);
         let mut work = Work { chains: paths, ..Work::default() };
@@ -11634,6 +11588,39 @@ mod tests {
     }
 
     #[test]
+    fn attention_price_matches_the_calibrated_physical_launch() {
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for mask in [AttentionMask::Full, AttentionMask::Causal] {
+                let req = prefill(1024, 64, mask);
+                let plan = derive_attention_plan(req, facts).unwrap();
+                let surface = AttentionCostSurface::default();
+                let priced = attention_launch_entries_with_grid_and_balance(&req, &plan, (1,1), surface, &facts)
+                    .unwrap().unwrap();
+                let analytic = analytic_seconds_of_entries(&priced.entries, &facts, priced.tail_imbalance).unwrap();
+                let inputs: Vec<_> = priced.entries.iter().map(|(work, (_,resident,threads,shared),regs,programs,_,_)| {
+                    LaunchFeatureInput { work: work.clone(), programs: programs.unsigned_abs(),
+                        resident: resident.unsigned_abs(), warps: f64::from(*threads) / 32.0,
+                        live_regs: f64::from(*regs), shared_bytes_cta: (*shared).into(), wave_slots: None }
+                }).collect();
+                let expected = quote(sku_of(sm).unwrap(), "attention", &inputs, analytic).unwrap();
+                assert_eq!(attention_plan_seconds(&req, &plan, &facts).unwrap(), Some(expected));
+                assert_eq!(attention_plan_rank_key(&req, &plan, &facts).unwrap(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn physical_transfer_distinguishes_contiguous_and_strided_rectangles() {
+        use rime_schedule::ir::{MemorySpace, ScalarDType, TensorView};
+        let mut view = TensorView::row_major(0, ScalarDType::Bf16, vec![4,8], &["m","n"], MemorySpace::Gmem, false);
+        assert_eq!(tiled_transfer_bytes(&view, &[4,8]), Some(64));
+        assert_eq!(tiled_transfer_bytes(&view, &[4,128]), Some(128));
+        view.major_to_minor.reverse();
+        assert_eq!(tiled_transfer_bytes(&view, &[128,8]), Some(256));
+    }
+
+    #[test]
     fn no_legal_attention_tile_is_cheaper_than_the_cheapest() {
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -11684,7 +11671,7 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
             let work = attention_work(&req, &plan).unwrap();
-            let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+            let blackwell = plan.tmem_columns != 0;
             let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap();
             let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
             let macs = forward_macs(16, 1024, 1024, bq, bkv, pv_k.into(), 576, 208, 2);
@@ -11710,7 +11697,7 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
             let work = attention_work(&req, &plan).unwrap();
-            let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+            let blackwell = plan.tmem_columns != 0;
             let pv_k = u64::from(prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap());
             let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
             let tiles = 1024u64.div_ceil(bq) * 1024u64.div_ceil(bkv);
@@ -13999,7 +13986,7 @@ mod tests {
             "non-TMA plan must preserve physical A tile_m rows"
         );
         let work = gemm_work(&req, &plan, &sm86, (GemmReads::NONE, OperandReadHooks::NONE), false, DrainMode::default(), [1, 1]).unwrap();
-        let chain = gemm_chains(&req, &plan, sm86.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let chain = gemm_chains(&req, &plan, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
         let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
         let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
         let steps = tiles_m * tiles_n * f64::from(req.k / plan.tile_k);
@@ -14040,7 +14027,7 @@ mod tests {
         let split_plan = derive_gemm_plan(split_req, b200).unwrap();
         assert_eq!(split_plan.splits, 4);
         assert!(split_plan.stages > 1);
-        let split_chain = gemm_chains(&split_req, &split_plan, b200.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let split_chain = gemm_chains(&split_req, &split_plan, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
         assert_eq!(split_chain.products, 1.0);
         assert_eq!(split_chain.copies, 0.0);
         assert_eq!(split_chain.whole_copies, 1.0);
@@ -14497,8 +14484,8 @@ mod tests {
             let req = spec.req;
             let bare = plan_stage4_gemm_hooked(spec, b300, Hooks::default()).unwrap().launch_plan.unwrap();
             let fused = plan_stage4_gemm_hooked(spec, b300, rms_hooks).unwrap().launch_plan.unwrap();
-            let c_bare = gemm_chains(&req, &bare, b300.family, GemmReads::NONE, DrainMode::default(), false).unwrap();
-            let c_fused = gemm_chains(&req, &fused, b300.family, rms_hooks.reads(), DrainMode::default(), false).unwrap();
+            let c_bare = gemm_chains(&req, &bare, GemmReads::NONE, DrainMode::default(), false).unwrap();
+            let c_fused = gemm_chains(&req, &fused, rms_hooks.reads(), DrainMode::default(), false).unwrap();
             // Bare TMA GEMM carries only the consumer chain (with amortized <= 1.0 TMA store drain);
             // staged RMSNorm adds a dedicated producer settle chain charging per-step fences/barriers.
             assert_eq!(c_bare.len(), 1);
@@ -14549,8 +14536,8 @@ mod tests {
         let r128 = GemmPlanRequest { requested_tile_k: 128, ..r64 };
         let p64 = crate::codegen::gemm::plan::derive_gemm_plan(r64, h100).unwrap();
         let p128 = crate::codegen::gemm::plan::derive_gemm_plan(r128, h100).unwrap();
-        let c64 = gemm_chains(&r64, &p64, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
-        let c128 = gemm_chains(&r128, &p128, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let c64 = gemm_chains(&r64, &p64, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let c128 = gemm_chains(&r128, &p128, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
         assert_eq!(c64.products, c128.products);
         assert_eq!(c64.columns, c128.columns);
         let h_st3 = GemmPlanRequest {
@@ -14563,9 +14550,9 @@ mod tests {
         let p_st3 = crate::codegen::gemm::plan::derive_gemm_plan(h_st3, h100).unwrap();
         let p_st2 = crate::codegen::gemm::plan::derive_gemm_plan(h_st2, h100).unwrap();
         let p_mc = crate::codegen::gemm::plan::derive_gemm_plan(h_mc, h100).unwrap();
-        let ch_st3_k = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
-        let ch_st2_k = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
-        let ch_mc_k = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_st3_k = gemm_chains(&h_st3, &p_st3, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_st2_k = gemm_chains(&h_st2, &p_st2, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_mc_k = gemm_chains(&h_mc, &p_mc, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
         assert_eq!((ch_st2_k.barriers - ch_st3_k.barriers).round(), 64.0);
         assert!(ch_mc_k.barriers - ch_st3_k.barriers >= 64.0);
         // With `store_priced = true`, narrow/single-buffered Hopper TMA epilogues serialize per
@@ -14575,9 +14562,9 @@ mod tests {
         // 1 exposed barrier / 1 fence.
         let h_st4 = GemmPlanRequest { requested_stages: 4, ..h_st3 };
         let p_st4 = crate::codegen::gemm::plan::derive_gemm_plan(h_st4, h100).unwrap();
-        let ch_st2 = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        let ch_st3 = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        let ch_st4 = gemm_chains(&h_st4, &p_st4, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st2 = gemm_chains(&h_st2, &p_st2, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st3 = gemm_chains(&h_st3, &p_st3, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st4 = gemm_chains(&h_st4, &p_st4, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
         assert_eq!((ch_st2.barriers.round(), ch_st2.fences.round()), (72.0, 4.0));
         assert_eq!((ch_st3.barriers.round(), ch_st3.fences.round()), (4.0, 2.0));
         assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (1.0, 1.0));
@@ -14589,8 +14576,8 @@ mod tests {
         let fp8_step = GemmPlanRequest { scale_mode: GemmScaleMode::StepScales1x128, ..fp8_plain };
         let pf_plain = crate::codegen::gemm::plan::derive_gemm_plan(fp8_plain, h100).unwrap();
         let pf_step = crate::codegen::gemm::plan::derive_gemm_plan(fp8_step, h100).unwrap();
-        let cf_plain = gemm_chains(&fp8_plain, &pf_plain, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        let cf_step = gemm_chains(&fp8_step, &pf_step, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let cf_plain = gemm_chains(&fp8_plain, &pf_plain, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let cf_step = gemm_chains(&fp8_step, &pf_step, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
         assert_eq!((cf_step.barriers - cf_plain.barriers).round(), 32.0);
         let tg_st1 = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm, groups: 1, persistent: true, uses_pdl: false,
@@ -14598,7 +14585,7 @@ mod tests {
             ..request(256, 64, 64)
         };
         let pt_st1 = crate::codegen::gemm::plan::derive_gemm_plan(tg_st1, h100).unwrap();
-        let ct_st1 = gemm_chains(&tg_st1, &pt_st1, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap();
+        let ct_st1 = gemm_chains(&tg_st1, &pt_st1, GemmReads::NONE, DrainMode::default(), true).unwrap();
         assert!(ct_st1[0].barriers >= 12.0, "1-stage producer merge must retain consumer drains: {:?}", ct_st1[0]);
         for m_cl2 in [128u32, 256] {
             let cl2_req = GemmPlanRequest {
@@ -14836,7 +14823,7 @@ mod tests {
             requested_splits: 4, ..request(8192, 320, 32768)
         };
         let (_, dw_plan, _) = cheapest_gemm_request_for_layout(dw_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
-        let dw_drain = blackwell_drain_kind(&dw_req, &dw_plan, b300.family, DrainMode::default());
+        let dw_drain = blackwell_drain_kind(&dw_req, &dw_plan, DrainMode::default());
         assert!(
             dw_plan.splits > 1 && matches!(dw_drain, Some(BlackwellDrainKind::TmaStore(_))),
             "F32 split-K dW must keep splits > 1 and TmaStore drain, got plan={dw_plan:?} drain={dw_drain:?}",
@@ -14850,7 +14837,7 @@ mod tests {
             requested_tile_k: 64, requested_splits: 4, ..request(4096, 128, 128)
         };
         let tg_split_plan = crate::codegen::gemm::plan::derive_gemm_plan(tg_split_req, b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&tg_split_req, &tg_split_plan, b300.family, DrainMode::default()), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
+        assert!(matches!(blackwell_drain_kind(&tg_split_req, &tg_split_plan, DrainMode::default()), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
         let tg_expected_staged = 2.0 * f64::from((4096u32 / 2) / 64) * f64::from((128 + 128) * 64 * 2);
         let tg_out_bytes = 2.0 * 128.0 * 128.0 * 4.0;
         assert_eq!(priced_work(&tg_split_req, &tg_split_plan, &b300, false).shared_bytes, tg_expected_staged + 8.0 * tg_out_bytes);
@@ -14966,7 +14953,7 @@ mod tests {
             ..request(512, 260, 8192)
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { pair: PairMode::Atomic, ..DrainMode::default() }), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
+        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, DrainMode { pair: PairMode::Atomic, ..DrainMode::default() }), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
         // Narrow BF16 coalesced accumulate stages FP32 (4 B) in SMEM: `sub_bytes >= 64` batches
         // two 16 B FP32 SMEM loads into 16 B global `v4.b32` vectors (matching plain store counts
         // while doubling staged SMEM bytes); `sub_bytes == 32` (`tile_n = 16`) uses 8 B `v2.b32`,
@@ -14996,13 +14983,13 @@ mod tests {
         };
         let bf16_acc_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_acc_req, b300).unwrap();
         assert_eq!(
-            blackwell_drain_kind(&bf16_acc_req, &bf16_acc_plan, b300.family, DrainMode::default()),
+            blackwell_drain_kind(&bf16_acc_req, &bf16_acc_plan, DrainMode::default()),
             Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 4, vec_bytes: 16 })
         );
         let bf16_plain_req = GemmPlanRequest { accumulate: false, ..bf16_acc_req };
         let bf16_plain_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_plain_req, b300).unwrap();
         assert_eq!(
-            blackwell_drain_kind(&bf16_plain_req, &bf16_plain_plan, b300.family, DrainMode::default()),
+            blackwell_drain_kind(&bf16_plain_req, &bf16_plain_plan, DrainMode::default()),
             Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 })
         );
         let acc_w = priced_work(&bf16_acc_req, &bf16_acc_plan, &b300, false);
@@ -15020,7 +15007,7 @@ mod tests {
         let bf16_plain_narrow_plan =
             crate::codegen::gemm::plan::derive_gemm_plan(bf16_plain_narrow_req, b300).unwrap();
         assert_eq!(
-            blackwell_drain_kind(&bf16_acc_narrow_req, &bf16_acc_narrow_plan, b300.family, DrainMode::default()),
+            blackwell_drain_kind(&bf16_acc_narrow_req, &bf16_acc_narrow_plan, DrainMode::default()),
             Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 32, stage_elem_bytes: 4, vec_bytes: 8 })
         );
         let narrow_acc_stores: f64 =
@@ -15178,7 +15165,7 @@ mod tests {
         };
         let wo_mx_plan = crate::codegen::gemm::plan::derive_gemm_plan(wo_mx_req, b300).unwrap();
         assert!(crate::codegen::gemm::plan::is_weight_only_tcgen05(wo_mx_req, wo_mx_plan) && wo_mx_plan.stages > 1);
-        let wo_chains = gemm_chains(&wo_mx_req, &wo_mx_plan, b300.family, GemmReads::NONE, DrainMode::default(), false).unwrap();
+        let wo_chains = gemm_chains(&wo_mx_req, &wo_mx_plan, GemmReads::NONE, DrainMode::default(), false).unwrap();
         let wo_prod = wo_chains.iter().find(|c| c.products > 0.0).unwrap();
         assert!(wo_prod.products <= 1.0, "pipelined tcgen05 weight_only must drain once per tile, got products={}", wo_prod.products);
 
@@ -15247,7 +15234,7 @@ mod tests {
         ).unwrap();
         assert_eq!((p_f256_k64.stages, p_f256_k128.stages, p_b128_k64.stages), (6, 3, 8));
         let cols_of = |p: &GemmLaunchPlan| {
-            gemm_chains(&req_4k, p, b300.family, GemmReads::NONE, DrainMode::default(), false)
+            gemm_chains(&req_4k, p, GemmReads::NONE, DrainMode::default(), false)
                 .unwrap()
                 .into_iter()
                 .find(|c| c.columns > 0.0)
@@ -17594,7 +17581,7 @@ mod tests {
                 !blackwell_relays_2cta_peer(&pinned_2cta, &p2, GemmReads::NONE),
                 "plain MN-major 2-CTA TGMM now uses direct paired interior TMA (zero per-step relay)",
             );
-            let chains_plain = gemm_chains(&pinned_2cta, &p2, p2.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+            let chains_plain = gemm_chains(&pinned_2cta, &p2, GemmReads::NONE, DrainMode::default(), true).unwrap();
             let want_tail_bar = if m.is_multiple_of(p2.tile_k) { 0.0 } else { 1.0 };
             assert_eq!(
                 chains_plain[0].barriers, want_tail_bar,
@@ -17603,7 +17590,7 @@ mod tests {
             let hooked_reads = GemmReads { a: Some(RawOperand::Elements(MmaDType::Bf16)), b: None };
             let (p2_hook, _) = derive_gemm_plan_for_layout(pinned_2cta, b300, (false, 1), hooked_reads).unwrap();
             assert!(blackwell_relays_2cta_peer(&pinned_2cta, &p2_hook, hooked_reads));
-            let chains = gemm_chains(&pinned_2cta, &p2_hook, p2_hook.exec_family(), hooked_reads, DrainMode::default(), true).unwrap();
+            let chains = gemm_chains(&pinned_2cta, &p2_hook, hooked_reads, DrainMode::default(), true).unwrap();
             let steps = f64::from(gemm_cta_k_steps(&pinned_2cta, &p2_hook));
             assert!(chains[0].barriers >= steps, "relayed hooked 2-CTA TGMM must bill peer relay barriers: {chains:?}");
         }
@@ -17626,8 +17613,8 @@ mod tests {
         let (p_255, _) = derive_gemm_plan_for_layout(req_255, b300, (false, 1), GemmReads::NONE).unwrap();
         let (p_256, _) = derive_gemm_plan_for_layout(req_256, b300, (false, 1), GemmReads::NONE).unwrap();
         assert_eq!((p_255.splits, p_255.tile_k, p_256.splits, p_256.tile_k), (2, 64, 2, 64));
-        let ch_255 = gemm_chains(&req_255, &p_255, p_255.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
-        let ch_256 = gemm_chains(&req_256, &p_256, p_256.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+        let ch_255 = gemm_chains(&req_255, &p_255, GemmReads::NONE, DrainMode::default(), true).unwrap();
+        let ch_256 = gemm_chains(&req_256, &p_256, GemmReads::NONE, DrainMode::default(), true).unwrap();
         assert_eq!(ch_255[0].barriers, 1.0, "uneven final split 128+127 must bill 1 tail relay barrier: {ch_255:?}");
         assert_eq!(ch_256[0].barriers, 0.0, "aligned split 128+128 must bill 0 tail relay barriers: {ch_256:?}");
         let progs_255 = i64::try_from(gemm_tiles(&req_255, &p_255).unwrap() * u64::from(p_255.cluster_ctas)).unwrap();
@@ -18050,7 +18037,7 @@ mod tests {
         let bs_dense_plan = crate::codegen::gemm::plan::derive_gemm_plan(bs_dense_req, b300).unwrap();
         assert!(bs_dense_plan.uses_cta_group_2);
         assert!(blackwell_relays_2cta_peer(&bs_dense_req, &bs_dense_plan, GemmReads::NONE));
-        let bs_chains = gemm_chains(&bs_dense_req, &bs_dense_plan, bs_dense_plan.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+        let bs_chains = gemm_chains(&bs_dense_req, &bs_dense_plan, GemmReads::NONE, DrainMode::default(), true).unwrap();
         assert!(bs_chains[0].barriers >= f64::from(gemm_cta_k_steps(&bs_dense_req, &bs_dense_plan)));
         let near_max_n = GemmPlanRequest {
             persistent: true,
@@ -18198,7 +18185,7 @@ mod tests {
             let tma_192_lp = crate::codegen::gemm::plan::derive_gemm_plan(tma_192_req, b300).unwrap();
             assert_eq!(tma_192_lp.stages, 3);
             let Some(BlackwellDrainKind::TmaStore(plain_tma)) =
-                blackwell_drain_kind(&tma_192_req, &tma_192_lp, b300.family, DrainMode::default())
+                blackwell_drain_kind(&tma_192_req, &tma_192_lp, DrainMode::default())
             else {
                 panic!("expected Blackwell TmaStore on 256x192x128 Plain BF16");
             };
@@ -18206,7 +18193,7 @@ mod tests {
             let tma_192_bias = GemmPlanRequest { epilogue: GemmEpilogue::Bias, ..tma_192_req };
             assert_eq!(crate::codegen::gemm::plan::derive_gemm_plan(tma_192_bias, b300).unwrap(), tma_192_lp);
             let Some(BlackwellDrainKind::TmaStore(bias_tma)) =
-                blackwell_drain_kind(&tma_192_bias, &tma_192_lp, b300.family, DrainMode::default())
+                blackwell_drain_kind(&tma_192_bias, &tma_192_lp, DrainMode::default())
             else {
                 panic!("expected Blackwell TmaStore on 256x192x128 Bias BF16");
             };
@@ -18251,9 +18238,9 @@ mod tests {
             let gmm_d_elem2 = DrainMode::from_epilogue(no_scales, elem_hooks2, PairMode::Whole);
             assert!(matches!(
                 (
-                    blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, DrainMode::default()),
-                    blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, gmm_d_elem),
-                    blackwell_drain_kind(&gmm_res, &b300_bf16, b300.family, DrainMode::default()),
+                    blackwell_drain_kind(&gmm_base, &b300_bf16, DrainMode::default()),
+                    blackwell_drain_kind(&gmm_base, &b300_bf16, gmm_d_elem),
+                    blackwell_drain_kind(&gmm_res, &b300_bf16, DrainMode::default()),
                 ),
                 (
                     Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 2, vec_bytes: 16 }),
@@ -18828,7 +18815,6 @@ mod tests {
             let swab_chains = gemm_chains(
                 &swab_2cta_req,
                 &swab_2cta_lp,
-                b300.family,
                 GemmReads::NONE,
                 DrainMode::default(),
                 true,

@@ -1117,7 +1117,7 @@ fn produces_fresh_writable_buffer(op: &Op) -> bool {
 /// If `node` can lower as a zero-copy buffer alias of one operand (`Reshape`, `Bitcast`,
 /// same-dtype `Convert`, `Concatenate` with a single non-empty operand, or a `Transpose` keeping
 /// all non-unit axes in ascending order), returns that operand.
-fn zero_copy_view_source(graph: &Graph, node: &crate::ir::Node) -> Option<ValueId> {
+pub(crate) fn zero_copy_view_source(graph: &Graph, node: &crate::ir::Node) -> Option<ValueId> {
     if node.results.len() != 1 {
         return None;
     }
@@ -1157,7 +1157,7 @@ fn zero_copy_view_source(graph: &Graph, node: &crate::ir::Node) -> Option<ValueI
 }
 
 /// Strips zero-copy view ops (`zero_copy_view_source`) to find the underlying storage root of `val`.
-fn storage_root_of(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> ValueId {
+pub(crate) fn storage_root_of(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> ValueId {
     let mut seen = HashSet::new();
     while seen.insert(val)
         && let Some((pid, _)) = index.producer_of(val)
@@ -1183,25 +1183,27 @@ fn is_dead_non_param_acc(
         .filter_map(|s| s.value)
         .map(|v| storage_root_of(graph, index, v))
         .collect();
-    let mut dead_nodes = rep_set.clone();
-    let mut cur = val;
-    let mut seen = HashSet::new();
-    while seen.insert(cur) {
-        if index.escapes(cur, &dead_nodes) {
-            return false;
-        }
-        let Some((pid, _)) = index.producer_of(cur) else {
-            return false;
-        };
-        let node = graph.node(pid);
-        if let Some(src) = zero_copy_view_source(graph, node) {
-            dead_nodes.insert(pid);
-            cur = src;
-        } else {
-            return produces_fresh_writable_buffer(&node.op) && !other_roots.contains(&cur);
-        }
+    private_storage_root(graph, index, val, rep_set).is_some_and(|root|
+        !other_roots.contains(&root) && index.producer_of(root).is_some_and(|(id, _)|
+            produces_fresh_writable_buffer(&graph.node(id).op)))
+}
+
+/// A storage value is private only when every alias along the path
+/// to its owning allocation is consumed entirely inside this region.
+pub(crate) fn private_storage_root(
+    graph: &Graph,
+    index: &GraphIndex,
+    mut value: ValueId,
+    region: &HashSet<NodeId>,
+) -> Option<ValueId> {
+    let mut owners = region.clone();
+    loop {
+        if index.escapes(value, &owners) { return None; }
+        let (parent, _) = index.producer_of(value)?;
+        let Some(src) = zero_copy_view_source(graph, graph.node(parent)) else { return Some(value) };
+        owners.insert(parent);
+        value = src;
     }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]

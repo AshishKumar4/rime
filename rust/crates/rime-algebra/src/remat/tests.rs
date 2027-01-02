@@ -272,6 +272,30 @@ impl MilpOracle for AdversarialOracle {
 }
 
 #[test]
+fn staggered_sibling_replays_preserve_the_earlier_live_result() {
+    // Result 1 is restored for the first backward call. Result 2
+    // remains in forward use until the next step. Its later replay
+    // produces a fresh temporary 1 alongside the already restored 1.
+    let ops = [
+        DagOp { inputs: vec![0], outputs: vec![1, 2], is_backward: false },
+        DagOp { inputs: vec![1], outputs: vec![3], is_backward: true },
+        DagOp { inputs: vec![2], outputs: vec![4], is_backward: false },
+        DagOp { inputs: vec![2, 1, 3, 4], outputs: vec![5], is_backward: true },
+    ];
+    let bytes = [10, 80, 90, 200, 10, 1];
+    let scratch = BTreeMap::from([(1, 5), (2, 7)]);
+    let costs = [(1, 1.0, Some(5)), (2, 1.0, Some(7))];
+    let (compact, units) = build_dag_remat_problem(&ops, &bytes, &[5], &costs, 500).unwrap();
+    for dropped in [BTreeSet::new(), BTreeSet::from([1]), BTreeSet::from([2]), BTreeSet::from([1, 2])] {
+        let selection: Vec<_> = units.iter().map(|tid| dropped.contains(tid)).collect();
+        let modeled = evaluate_peak(&compact, &selection).unwrap();
+        let replay = replay_dag_remat_peak(&ops, &bytes, &[5], &dropped, &scratch).unwrap();
+        if dropped.len() == 2 { assert_eq!(replay, (482, 3)); }
+        assert_eq!(modeled.peak_bytes, replay.0, "dropped={dropped:?}");
+    }
+}
+
+#[test]
 fn interleaved_backward_reads_release_at_the_last_forward_consumer() {
     let ops = [
         (0, false), (1, true), (1, false), (3, false), (4, true), (1, true),

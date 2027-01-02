@@ -1,21 +1,15 @@
 //! Arbitrary cross-template Tile-Graph fusion (`rime.tiled_fused`, `#![forbid(unsafe_code)]`).
 //!
-//! Recognizes adjacent producer -> [optional elementwise] -> consumer template chains across
-//! Stage 5 (`rime-xla`) and Stage 6 (`rime-pjrt`):
-//! - `Gemm -> [Elementwise] -> Gemm` (Blackwell TS TMEM or Hopper/Ampere SMEM handoff, optional
-//!   intermediate materialization when escaping for backward)
-//! - `RowReduce(RmsNorm) -> Gemm` (keeping normalized rows strictly on-chip)
-//! - `Attention -> Gemm` (production rank-4 BHSD/BSHD multi-head/GQA/causal/sliding-window
-//!   `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)` via `FlashSoftmaxFinalize`)
-//! - `Recurrence -> Gemm` (production `schema.rs` `rime.recurrence_chunk_o -> Reshape -> Gemm(W_o)`
-//!   on `[q, k, v_new, h_chunks, decay?, W_o] -> [Y, scores?, qg?]`)
+//! Connected producers share a typed stage per graph value. Consumers can
+//! demand independent windows, and each escaping value owns a distinct drain.
+//! Head projections retain their physical batch, head and sequence domains.
 //!
 //! Every candidate is validated against `rime_schedule::fused_dag::build_tiled_fused_program`
 //! (one single hardware/schedule source of truth) before entering the unified global MILP.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -34,7 +28,7 @@ use crate::ir::{AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, Slot
 /// Canonical composite name for unified cross-template Tile-Graph fusions.
 pub const COMPOSITE_TILED_FUSED_NAME: &str = "rime.tiled_fused";
 
-/// Encodes a canonical [`TiledFusedDag`] (`"RTFD"` v1) as deterministic lowercase hex for
+/// Encodes a canonical [`TiledFusedDag`] (`"RTFD"`) as deterministic lowercase hex for
 /// StableHLO/wire `String` attributes.
 pub fn encode_dag_hex(dag: &TiledFusedDag) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -65,9 +59,7 @@ pub fn decode_dag_hex(hex: &str) -> Result<TiledFusedDag, String> {
     for &[hi, lo] in raw.as_chunks::<2>().0 {
         bytes.push((nibble(hi)? << 4) | nibble(lo)?);
     }
-    let dag = TiledFusedDag::decode(&bytes)?;
-    dag.validate().map_err(|e| format!("{e:?}"))?;
-    Ok(dag)
+    TiledFusedDag::decode(&bytes)
 }
 
 /// Derives schedule [`TargetCapabilities`] from catalog + per-device [`NvidiaTargetFacts`].
@@ -236,43 +228,37 @@ fn is_bridge_pointwise(op: &Op) -> bool {
     matches!(op, Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp | Op::Convert | Op::Constant(_) | Op::Broadcast { .. })
 }
 
-/// Whether folding `Convert(src -> dst)` directly into an F32-accumulating producer's output
-/// rounding (`F32 -> dst`) is bit-identical to emitting `src` and converting to `dst`:
-/// holds strictly for identity (`src == dst`) or single narrowing from unrounded `F32`.
-const fn is_lossless_f32_accum_convert(src: Dtype, dst: Dtype) -> bool {
-    matches!((src, dst), (Dtype::F32, Dtype::Bf16 | Dtype::F16))
-        || (src as u8 == dst as u8)
-}
-
-/// Whether collapsing a chain of `Op::Convert` dtypes `[d_0, d_1, ..., d_k]` from an
-/// F32-accumulating producer (`d_0`) to a consumer (`d_k`) directly into producer output `d_k`
-/// preserves exact rounding:
-/// - If `d_0 != F32` (already narrowed), every dtype in the chain must equal `d_0`.
-/// - If `d_0 == F32`, dtypes must remain `F32` until at most one narrowing transition to `d_k`
-///   (`Bf16` or `F16`) and stay `d_k` thereafter (never widening back or crossing half types).
-fn is_lossless_f32_accum_convert_chain(dtypes_from_prod: &[Dtype]) -> bool {
-    let (Some(&first), Some(&last)) = (dtypes_from_prod.first(), dtypes_from_prod.last()) else {
-        return false;
+/// Restore the original output type at the head boundary. Keep any
+/// intermediate narrowing as a typed expression on that tile. The
+/// projection's own input edge performs the last storage conversion.
+fn projection_conversions(mut dag: TiledFusedDag, types: &[Dtype]) -> Option<TiledFusedDag> {
+    use rime_schedule::hook_ir::Builder;
+    let first = *types.first()?;
+    let source = fusion_to_scalar_dtype(first)?;
+    dag.stages[0].result_dtypes[0] = source;
+    if types.len() <= 2 { return Some(dag); }
+    let mut builder = Builder::new(1);
+    let mut lane = builder.lane(0).ok()?;
+    for &dt in &types[1..types.len()-1] {
+        lane = builder.round(dt.to_hook_dtype()?, lane).ok()?;
+    }
+    let result = types.last()?.to_hook_dtype()?;
+    builder.output(lane, result).ok()?;
+    let stage = FusedStage {
+        kind: FusedStageKind::Elementwise { hook_program: builder.finish().ok()?.canonical() },
+        operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }],
+        result_dtypes: vec![dag.bridges[0].handoff_dtype],
+        result_shapes: vec![dag.stages[0].result_shapes[0].clone()],
     };
-    if !is_lossless_f32_accum_convert(first, last) {
-        return false;
+    dag.stages.insert(1, stage);
+    dag.stages[2].operands[0] = FusedValueRef::StageOutput { stage: 1, output: 0 };
+    dag.bridges[0].producer_stage = 1;
+    dag.bridges[0].consumer_stage = 2;
+    dag.bridges.insert(0, fused_bridge(0, 1, source, BridgePlacement::OnChipOnly, BridgeSpace::Smem));
+    for output in &mut dag.outputs {
+        if let FusedValueRef::StageOutput { stage: id, .. } = &mut output.source && *id == 1 { *id = 2; }
     }
-    let mut narrowed = false;
-    for &dt in dtypes_from_prod {
-        if !narrowed {
-            if dt == first {
-                continue;
-            }
-            if first == Dtype::F32 && dt == last {
-                narrowed = true;
-            } else {
-                return false;
-            }
-        } else if dt != last {
-            return false;
-        }
-    }
-    true
+    Some(dag)
 }
 
 /// Collects a maximal single-root-input elementwise chain strictly between `prod_out` and
@@ -284,16 +270,13 @@ fn collect_bridge_elementwise(
     prod_out: ValueId,
     cons_in: ValueId,
     claimed: &HashSet<NodeId>,
-) -> Option<(Vec<NodeId>, Option<String>)> {
-    if prod_out == cons_in {
-        return Some((Vec::new(), None));
-    }
+) -> Option<(Vec<NodeId>, String)> {
     let sh_prod = graph.value_shape(prod_out);
     let sh_cons = graph.value_shape(cons_in);
     if sh_prod.dims != sh_cons.dims {
         return None;
     }
-    let mut visited: BTreeSet<NodeId> = BTreeSet::new();
+    let mut visited = HashSet::new();
     let mut stack = vec![cons_in];
     let mut touched_prod = false;
     while let Some(v) = stack.pop() {
@@ -321,20 +304,9 @@ fn collect_bridge_elementwise(
         if rv == cons_in {
             continue;
         }
-        if index.graph_outputs.contains(&rv)
-            || index.users[rv.0 as usize].iter().any(|u| !visited.contains(u))
+        if index.escapes(rv, &visited)
         {
             return None;
-        }
-    }
-    if visited.len() == 1 {
-        let only = *visited.iter().next()?;
-        let n = graph.node(only);
-        if matches!(n.op, Op::Convert)
-            && n.operands.as_slice() == [prod_out]
-            && is_lossless_f32_accum_convert(sh_prod.dtype, sh_cons.dtype)
-        {
-            return Some((vec![only], None));
         }
     }
     let mut ordered: Vec<NodeId> = visited.into_iter().collect();
@@ -344,7 +316,7 @@ fn collect_bridge_elementwise(
     if !compiled.sides.is_empty() {
         return None;
     }
-    Some((ordered, Some(compiled.program.canonical())))
+    Some((ordered, compiled.program.canonical()))
 }
 
 /// Validates `dag` against `build_tiled_fused_program`, constructs the `rime.tiled_fused`
@@ -362,7 +334,9 @@ fn finalize_tiled_fused_candidate(
         return None;
     }
     let prog = build_tiled_fused_program("probe", &dag, ctx.caps).ok()?;
-    let gmem_in = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && !v.is_output).count();
+    let backing = prog.shared_backing_map().ok()?;
+    let gmem_in = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && !v.is_output
+        && !backing.contains_key(&v.id)).count();
     let gmem_out = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count();
     if gmem_in != operand_vals.len() || gmem_out != result_vals.len() {
         return None;
@@ -376,17 +350,23 @@ fn finalize_tiled_fused_candidate(
             if exported.contains(&rv) {
                 continue;
             }
-            if ctx.index.graph_outputs.contains(&rv)
-                || ctx.index.users[rv.0 as usize].iter().any(|u| !replaced_set.contains(u))
+            if ctx.index.escapes(rv, &replaced_set)
             {
                 return None;
             }
         }
     }
-    let to_slot = |&v: &ValueId| {
-        let sh = ctx.graph.value_shape(v);
-        SlotShape::bound(v, sh.dtype, sh.dims.clone())
+    if !crate::hook_build::is_region_cycle_free(ctx.graph, ctx.index, &replaced_nodes, operand_vals.iter().copied()) {
+        return None;
+    }
+    let bind = |v, shape: &[u64], dtype| {
+        let original = ctx.graph.value_shape(v);
+        let elements = shape.iter().try_fold(1u64, |p, &d| p.checked_mul(d))?;
+        (original.num_elements()? == elements && fusion_to_scalar_dtype(original.dtype)? == dtype)
+            .then(|| SlotShape::bound(v, original.dtype, shape.to_vec()))
     };
+    let operands = operand_vals.iter().zip(&dag.inputs).map(|(&v,s)| bind(v, &s.shape, s.dtype)).collect::<Option<_>>()?;
+    let results = result_vals.iter().zip(&dag.outputs).map(|(&v,s)| bind(v, &s.shape, s.dtype)).collect::<Option<_>>()?;
     let mut attrs = vec![("dag_hex".into(), AttrVal::Str(encode_dag_hex(&dag)))];
     if dag.accurate {
         attrs.push(("accurate".into(), AttrVal::Bool(true)));
@@ -399,8 +379,8 @@ fn finalize_tiled_fused_candidate(
         replaced_nodes,
         COMPOSITE_TILED_FUSED_NAME,
         attrs,
-        operand_vals.iter().map(to_slot).collect(),
-        result_vals.iter().map(to_slot).collect(),
+        operands,
+        results,
         0.0,
     );
     let saved = crate::candidate_saved_seconds(ctx.graph, ctx.index, ctx.target, &[&rep], &[]);
@@ -411,254 +391,209 @@ fn finalize_tiled_fused_candidate(
     (ctx.admit)(&rep).then_some(rep)
 }
 
-/// Pattern 1: `Gemm1 -> [optional Elementwise] -> Gemm2` with optional intermediate materialization.
-fn try_fuse_gemm_chain(
-    ctx: &TiledFusedCtx<'_>,
-    claimed: &HashSet<NodeId>,
-    g2: &PlainGemm2d,
-) -> Option<Replacement> {
-    let (graph, index) = (ctx.graph, ctx.index);
-    let mut cur = g2.lhs;
-    let mut g1_nid = None;
-    let mut seen = HashSet::new();
-    let mut work = vec![cur];
-    while let Some(v) = work.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
-        let Some((nid, _)) = index.producer_of(v) else {
-            continue;
-        };
-        if claimed.contains(&nid) {
-            continue;
-        }
-        if parse_plain_gemm_2d(graph, nid).is_some() {
-            if g1_nid.is_some() && g1_nid != Some(nid) {
-                return None;
-            }
-            g1_nid = Some(nid);
-            cur = v;
-        } else if is_bridge_pointwise(&graph.node(nid).op) {
-            work.extend(graph.node(nid).operands.iter().copied());
-        } else {
-            return None;
-        }
-    }
-    let g1 = parse_plain_gemm_2d(graph, g1_nid?)?;
-    if g1.node_id == g2.node_id || g1.m != g2.m || g1.n != g2.k || g1.out != cur {
-        return None;
-    }
-    if graph.value_shape(g1.lhs).dtype != graph.value_shape(g1.rhs).dtype
-        || graph.value_shape(g2.lhs).dtype != graph.value_shape(g2.rhs).dtype
-    {
-        return None;
-    }
-    let (ew_nodes, hook_text) =
-        collect_bridge_elementwise(graph, index, g1.out, g2.lhs, claimed)?;
-    let mut replaced = Vec::with_capacity(2 + ew_nodes.len());
-    replaced.push(g1.node_id);
-    replaced.extend(ew_nodes.iter().copied());
-    replaced.push(g2.node_id);
-    let replaced_set: HashSet<NodeId> = replaced.iter().copied().collect();
-
-    let mid_escapes = index.graph_outputs.contains(&g2.lhs)
-        || index.users[g2.lhs.0 as usize].iter().any(|u| !replaced_set.contains(u));
-    if g1.out != g2.lhs
-        && (index.graph_outputs.contains(&g1.out)
-            || index.users[g1.out.0 as usize].iter().any(|u| !replaced_set.contains(u)))
-    {
-        return None;
-    }
-
-    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(g2.lhs).dtype)?;
-    let inputs = vec![
-        slot_from_value(graph, g1.lhs)?,
-        slot_from_value(graph, g1.rhs)?,
-        slot_from_value(graph, g2.rhs)?,
-    ];
-    let g1_stage = gemm_stage(
-        &g1,
-        FusedValueRef::ExternalInput(0),
-        FusedValueRef::ExternalInput(1),
-        if hook_text.is_none() { handoff_dtype } else { g1.out_dtype },
-    );
-    let placement = if mid_escapes {
-        BridgePlacement::OnChipAndMaterialize
-    } else {
-        BridgePlacement::OnChipOnly
-    };
-    let (stages, bridges, mid_src, out_stage_idx) = if let Some(hook) = hook_text {
-        let ew_stage = FusedStage {
-            kind: FusedStageKind::Elementwise { hook_program: hook },
-            operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }],
-            result_dtypes: vec![handoff_dtype],
-            result_shapes: vec![vec![g1.m, g1.n]],
-        };
-        let g2_stage = gemm_stage(
-            g2,
-            FusedValueRef::StageOutput { stage: 1, output: 0 },
-            FusedValueRef::ExternalInput(2),
-            g2.out_dtype,
-        );
-        (
-            vec![g1_stage, ew_stage, g2_stage],
-            vec![
-                fused_bridge(0, 1, g1.out_dtype, BridgePlacement::OnChipOnly, BridgeSpace::Smem),
-                fused_bridge(1, 2, handoff_dtype, placement, BridgeSpace::Auto),
-            ],
-            FusedValueRef::StageOutput { stage: 1, output: 0 },
-            2u32,
-        )
-    } else {
-        let g2_stage = gemm_stage(
-            g2,
-            FusedValueRef::StageOutput { stage: 0, output: 0 },
-            FusedValueRef::ExternalInput(2),
-            g2.out_dtype,
-        );
-        (
-            vec![g1_stage, g2_stage],
-            vec![fused_bridge(0, 1, handoff_dtype, placement, BridgeSpace::Auto)],
-            FusedValueRef::StageOutput { stage: 0, output: 0 },
-            1u32,
-        )
-    };
-
-    let mut outputs = vec![FusedOutputSlot {
-        source: FusedValueRef::StageOutput { stage: out_stage_idx, output: 0 },
-        dtype: g2.out_dtype,
-        shape: vec![g2.m, g2.n],
-        escapes: true,
-    }];
-    let mut result_vals = vec![g2.out];
-    if mid_escapes {
-        outputs.push(FusedOutputSlot {
-            source: mid_src,
-            dtype: handoff_dtype,
-            shape: vec![g1.m, g1.n],
-            escapes: true,
-        });
-        result_vals.push(g2.lhs);
-    }
-    let dag = TiledFusedDag {
-        version: TILED_FUSED_DAG_VERSION,
-        inputs,
-        outputs,
-        stages,
-        bridges,
-        accurate: ctx.options.accurate,
-    };
-    finalize_tiled_fused_candidate(
-        ctx,
-        g2.node_id,
-        replaced,
-        &[g1.lhs, g1.rhs, g2.rhs],
-        &result_vals,
-        dag,
-        ctx.options.deterministic,
-    )
+/// Bind graph values just once. A value shared by two consumers creates
+/// two edges, with the same typed producer and independent tile demands.
+struct RegionGraph<'a, 'g> {
+    ctx: &'a TiledFusedCtx<'g>,
+    claimed: &'a HashSet<NodeId>,
+    units: Vec<(ValueId, FusedStage)>,
+    bindings: HashMap<ValueId, FusedValueRef>,
+    inputs: Vec<ValueId>,
+    absorbed: HashSet<NodeId>,
+    accurate: bool,
+    boundary: Option<usize>,
 }
 
-/// Pattern 2: `RowReduce(RmsNorm) -> Gemm` keeping normalized rows strictly on-chip.
-fn try_fuse_rmsnorm_gemm(
-    ctx: &TiledFusedCtx<'_>,
-    claimed: &HashSet<NodeId>,
-    gemm: &PlainGemm2d,
-) -> Option<Replacement> {
-    let (graph, index) = (ctx.graph, ctx.index);
-    let MatchedComposite { id: norm_id, node: norm, attrs } =
-        match_composite_slot0(graph, index, claimed, gemm.lhs, "rime.row_norm_fwd")?;
-    // Strict allow-list parser shared with `boundary_fusion`: rejects `weight_offset=true`
-    // (Gemma/Qwen4 `1+w`), `has_bias=true` (bias-only), gated/residual/non-plain norms,
-    // `inverse_rounded`, `weight_first`, `weight_period!=1`, `after_cast`, `emit_msq`, and hooks.
-    let parsed = crate::boundary_fusion::parse_rmsnorm_fwd_attrs(attrs, false, true)?;
-    if parsed.uses_pdl {
-        return None;
-    }
-    let eps = parsed.eps as f32;
-    let (x_val, gamma_opt) = match (parsed.has_weight, norm.operands.as_slice()) {
-        (false, [x]) => (*x, None),
-        (true, [x, g]) => (*x, Some(*g)),
-        _ => return None,
-    };
-    let rep_set: HashSet<NodeId> = [norm_id, gemm.node_id].into_iter().collect();
-    if norm.results.iter().skip(1).any(|&res| value_escapes(index, res, &rep_set)) {
-        return None;
-    }
-    let x_sh = graph.value_shape(x_val);
-    if x_sh.dims.as_slice() != [gemm.m, gemm.k]
-        || graph.value_shape(gemm.rhs).dtype != graph.value_shape(gemm.lhs).dtype
-    {
-        return None;
-    }
-    if let Some(g_val) = gamma_opt {
-        let g_sh = graph.value_shape(g_val);
-        if g_sh.dims.as_slice() != [gemm.k] || g_sh.dtype != x_sh.dtype {
+impl<'a, 'g> RegionGraph<'a, 'g> {
+    fn build(ctx: &'a TiledFusedCtx<'g>, claimed: &'a HashSet<NodeId>, root: ValueId, boundary: Option<usize>) -> Option<Replacement> {
+        let mut region = Self {
+            ctx, claimed, boundary, units: Vec::new(), bindings: HashMap::new(),
+            inputs: Vec::new(), absorbed: HashSet::new(), accurate: ctx.options.accurate,
+        };
+        let FusedValueRef::StageOutput { stage, .. } = region.read(root)? else { return None };
+        if stage == 0 || !region.units.iter().any(|(_, s)| matches!(s.kind, FusedStageKind::Gemm { .. })) {
             return None;
         }
+        let mut outputs = Vec::new();
+        let mut results = Vec::new();
+        let mut bridges = Vec::new();
+        for (index, (value, op)) in region.units.iter().enumerate().rev() {
+            if *value == root || ctx.index.escapes(*value, &region.absorbed) {
+                outputs.push(FusedOutputSlot {
+                    source: region.bindings[value], dtype: op.result_dtypes[0],
+                    shape: op.result_shapes[0].clone(), escapes: true,
+                });
+                results.push(*value);
+            }
+            for (operand, source) in op.operands.iter().enumerate() {
+                if let FusedValueRef::StageOutput { stage: producer, .. } = *source {
+                    let (v, p) = &region.units[producer as usize];
+                    let placement = if ctx.index.escapes(*v, &region.absorbed) {
+                        BridgePlacement::OnChipAndMaterialize
+                    } else { BridgePlacement::OnChipOnly };
+                    bridges.push(FusedBridge {
+                        consumer_operand: operand as u32,
+                        ..fused_bridge(producer, index as u32, p.result_dtypes[0], placement, BridgeSpace::Auto)
+                    });
+                }
+            }
+        }
+        bridges.sort_by_key(|edge| (edge.consumer_stage, edge.consumer_operand));
+        let dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: region.inputs.iter().map(|&v| slot_from_value(ctx.graph, v)).collect::<Option<_>>()?,
+            stages: region.units.into_iter().map(|(_, stage)| stage).collect(),
+            outputs, bridges, accurate: region.accurate,
+        };
+        let (anchor, _) = ctx.index.producer_of(root)?;
+        finalize_tiled_fused_candidate(ctx, anchor, region.absorbed.into_iter().collect(),
+            &region.inputs, &results, dag, ctx.options.deterministic)
     }
-    let norm_dt = fusion_to_scalar_dtype(graph.value_shape(gemm.lhs).dtype)?;
-    let mut operand_vals = vec![x_val];
-    let mut stage0_ops = vec![FusedValueRef::ExternalInput(0)];
-    if let Some(g_val) = gamma_opt {
-        operand_vals.push(g_val);
-        stage0_ops.push(FusedValueRef::ExternalInput(1));
-    }
-    let w_ext_idx = operand_vals.len() as u32;
-    operand_vals.push(gemm.rhs);
 
-    let inputs: Vec<FusedTensorSlot> = operand_vals
-        .iter()
-        .map(|&v| slot_from_value(graph, v))
-        .collect::<Option<_>>()?;
-    let dag = two_stage_dag(
-        inputs,
-        vec![FusedOutputSlot {
-            source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-            dtype: gemm.out_dtype,
-            shape: vec![gemm.m, gemm.n],
-            escapes: true,
-        }],
-        [
+    fn bind(&mut self, value: ValueId, op: FusedStage) -> FusedValueRef {
+        let source = FusedValueRef::StageOutput { stage: self.units.len() as u32, output: 0 };
+        self.bindings.insert(value, source);
+        self.units.push((value, op));
+        source
+    }
+
+    fn external(&mut self, value: ValueId) -> FusedValueRef {
+        *self.bindings.entry(value).or_insert_with(|| {
+            let id = self.inputs.len() as u32;
+            self.inputs.push(value);
+            FusedValueRef::ExternalInput(id)
+        })
+    }
+
+    fn producer(&self, value: ValueId) -> Option<NodeId> {
+        let (node, output) = self.ctx.index.producer_of(value)?;
+        (output == 0 && !self.claimed.contains(&node)
+            && self.boundary.is_none_or(|b| self.ctx.index.topo_pos[&node] >= b)).then_some(node)
+    }
+
+    fn read(&mut self, value: ValueId) -> Option<FusedValueRef> {
+        if let Some(bound) = self.bindings.get(&value) { return Some(*bound); }
+        let Some(id) = self.producer(value) else { return Some(self.external(value)); };
+        let graph = self.ctx.graph;
+        let node = graph.node(id);
+        let shape = graph.value_shape(value);
+        let stage = if let Some(mm) = parse_plain_gemm_2d(graph, id) {
+            if graph.value_shape(mm.lhs).dtype != graph.value_shape(mm.rhs).dtype { return None; }
+            let lhs = self.read(mm.lhs)?;
+            let rhs = self.read(mm.rhs)?;
+            gemm_stage(&mm, lhs, rhs, mm.out_dtype)
+        } else if let Op::Composite { name, version: 1, attrs } = &node.op
+            && name == "rime.row_norm_fwd" && shape.rank() == 2
+        {
+            let norm = crate::boundary_fusion::parse_rmsnorm_fwd_attrs(attrs, false, true)?;
+            if norm.uses_pdl || node.operands.len() != 1 + usize::from(norm.has_weight) { return None; }
+            let x = node.operands[0];
+            let input = graph.value_shape(x);
+            if input.dims != shape.dims { return None; }
+            let mut operands = vec![self.read(x)?];
+            if norm.has_weight {
+                let w = node.operands[1];
+                if graph.value_shape(w).dims != [shape.dims[1]] || graph.value_shape(w).dtype != input.dtype { return None; }
+                operands.push(self.external(w));
+            }
+            self.accurate |= norm.accurate;
             FusedStage {
                 kind: FusedStageKind::RowReduce {
-                    mode: RowReduceMode::RmsNorm { eps_bits: eps.to_bits() },
-                    has_weight: gamma_opt.is_some(),
+                    mode: RowReduceMode::RmsNorm { eps_bits: (norm.eps as f32).to_bits() },
+                    has_weight: norm.has_weight,
                 },
-                operands: stage0_ops,
-                result_dtypes: vec![norm_dt],
-                result_shapes: vec![vec![gemm.m, gemm.k]],
-            },
-            gemm_stage(
-                gemm,
-                FusedValueRef::StageOutput { stage: 0, output: 0 },
-                FusedValueRef::ExternalInput(w_ext_idx),
-                gemm.out_dtype,
-            ),
-        ],
-        (norm_dt, BridgePlacement::OnChipOnly, BridgeSpace::Smem),
-        ctx.options.accurate || parsed.accurate,
-    );
-    finalize_tiled_fused_candidate(
-        ctx,
-        gemm.node_id,
-        vec![norm_id, gemm.node_id],
-        &operand_vals,
-        &[gemm.out],
-        dag,
-        ctx.options.deterministic,
-    )
+                operands, result_dtypes: vec![fusion_to_scalar_dtype(shape.dtype)?],
+                result_shapes: vec![shape.dims.clone()],
+            }
+        } else if let Op::Composite { name, version: 1, attrs } = &node.op
+            && name == "rime.swiglu" && shape.rank() == 2
+        {
+            use crate::boundary_fusion::{SwigluMatchLayout, build_swiglu_hook_program, parse_fwd_swiglu_attrs};
+            if crate::ir::has_duplicate_attrs(attrs) { return None; }
+            let layout = match node.operands.as_slice() {
+                [v] if graph.value_shape(*v).dims == [shape.dims[0], shape.dims[1].checked_mul(2)?]
+                    && graph.value_shape(*v).dtype == shape.dtype => SwigluMatchLayout::Packed,
+                [gate, up] if graph.value_shape(*gate) == shape && graph.value_shape(*up) == shape => SwigluMatchLayout::Apart,
+                _ => return None,
+            };
+            let (accurate, pdl) = parse_fwd_swiglu_attrs(attrs, layout)?;
+            if pdl || attrs.iter().any(|(k,v)| matches!(k.as_str(), "threads_per_block" | "row_width_hint")
+                && *v != AttrVal::I64(0)) { return None; }
+            self.accurate |= accurate;
+            FusedStage {
+                kind: FusedStageKind::Elementwise { hook_program: build_swiglu_hook_program(shape.dtype)?.canonical() },
+                operands: node.operands.iter().map(|&v| self.read(v)).collect::<Option<_>>()?,
+                result_dtypes: vec![fusion_to_scalar_dtype(shape.dtype)?], result_shapes: vec![shape.dims.clone()],
+            }
+        } else if is_bridge_pointwise(&node.op) && shape.rank() == 2 {
+            let mut frontier = vec![value];
+            let mut seeds = BTreeSet::new();
+            let mut visited = HashSet::new();
+            while let Some(v) = frontier.pop() {
+                if !visited.insert(v) { continue; }
+                if let Some(parent) = self.producer(v)
+                    && is_bridge_pointwise(&graph.node(parent).op)
+                {
+                    frontier.extend(graph.node(parent).operands.iter().copied());
+                } else { seeds.insert(v); }
+            }
+            let (operands, hook_program) = if let Some(&seed) = seeds.first()
+                && seeds.len() == 1
+                && let Some((nodes, hook)) = collect_bridge_elementwise(
+                    graph, self.ctx.index, seed, value, self.claimed)
+            {
+                self.absorbed.extend(nodes);
+                (vec![self.read(seed)?], hook)
+            } else {
+                use crate::ir::BinaryOp;
+                use rime_schedule::hook_ir::{Binary, Builder};
+                let ([left,right], Op::Binary(op)) = (node.operands.as_slice(), &node.op) else {
+                    let [input] = node.operands.as_slice() else { return None };
+                    let grid = TileGrid::from_shape(shape)?;
+                    let hook = compile_hook_subgraph(graph, self.ctx.index, &grid, &[*input], &[id], &[value], true)?;
+                    if !hook.sides.is_empty() { return None; }
+                    let source = self.read(*input)?;
+                    self.absorbed.insert(id);
+                    return Some(self.bind(value, FusedStage {
+                        kind: FusedStageKind::Elementwise { hook_program: hook.program.canonical() },
+                        operands: vec![source], result_dtypes: vec![fusion_to_scalar_dtype(shape.dtype)?],
+                        result_shapes: vec![shape.dims.clone()],
+                    }));
+                };
+                if graph.value_shape(*left) != shape || graph.value_shape(*right) != shape { return None; }
+                let mut b = Builder::new(2);
+                let lhs = b.lane(0).ok()?;
+                let rhs = b.lane(1).ok()?;
+                let op = match op {
+                    BinaryOp::Add => Binary::Add,
+                    BinaryOp::Sub => Binary::Sub,
+                    BinaryOp::Mul => Binary::Mul,
+                    _ => return None,
+                };
+                let result = b.binary(op, lhs, rhs).ok()?;
+                b.output(result, shape.dtype.to_hook_dtype()?).ok()?;
+                (vec![self.read(*left)?, self.read(*right)?], b.finish().ok()?.canonical())
+            };
+            FusedStage {
+                kind: FusedStageKind::Elementwise { hook_program },
+                operands, result_dtypes: vec![fusion_to_scalar_dtype(shape.dtype)?],
+                result_shapes: vec![shape.dims.clone()],
+            }
+        } else { return Some(self.external(value)); };
+        self.absorbed.insert(id);
+        Some(self.bind(value, stage))
+    }
 }
 
 fn strip_opt_convert_tracked(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
-    val: ValueId,
+    mut val: ValueId,
     replaced: &mut Vec<NodeId>,
     dtypes_rev: &mut Vec<Dtype>,
 ) -> ValueId {
-    if let Some((cnid, _)) = index.producer_of(val)
+    while let Some((cnid, _)) = index.producer_of(val)
         && !claimed.contains(&cnid)
         && matches!(graph.node(cnid).op, Op::Convert)
         && graph.node(cnid).operands.len() == 1
@@ -666,19 +601,14 @@ fn strip_opt_convert_tracked(
         replaced.push(cnid);
         let src = graph.node(cnid).operands[0];
         dtypes_rev.push(graph.value_shape(src).dtype);
-        return src;
+        val = src;
     }
     val
 }
 
-fn value_escapes(index: &GraphIndex, val: ValueId, rep_set: &HashSet<NodeId>) -> bool {
-    index.graph_outputs.contains(&val)
-        || index.users[val.0 as usize].iter().any(|u| !rep_set.contains(u))
-}
-
 /// Unwraps `[Convert?] -> Reshape -> [Convert?]` feeding `wo_gemm.lhs`, recording absorbed nodes
 /// and the reversed dtype sequence walked toward the producer so callers can verify exact
-/// rounding preservation via [`is_lossless_f32_accum_convert_chain`].
+/// rounding preservation via [`projection_conversions`].
 fn unwrap_proj_reshape(
     graph: &Graph,
     index: &GraphIndex,
@@ -738,6 +668,7 @@ struct ParsedAttentionAttrs {
     window_left: Option<u32>,
     softcap_bits: u32,
     heads_attr: u32,
+    gqa_ratio: u32,
     head_dim_attr: u32,
     value_dim_attr: u32,
     output_dtype: Option<Dtype>,
@@ -750,6 +681,7 @@ struct ParsedAttentionAttrs {
 /// pinned tile/stage/CTA overrides, `uses_pdl`, or unknown attributes, while forwarding per-op
 /// `accurate` and `deterministic` controls.
 fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<ParsedAttentionAttrs> {
+    if crate::ir::has_duplicate_attrs(attrs) { return None; }
     let mut dir_ok = false;
     let mut bshd = false;
     let mut mask: Option<&str> = None;
@@ -758,6 +690,7 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
     let mut softcap = false;
     let mut softcap_val: Option<f32> = None;
     let mut heads_attr = 0u32;
+    let mut gqa_ratio = 0u32;
     let mut head_dim_attr = 0u32;
     let mut value_dim_attr = 0u32;
     let mut output_dtype: Option<Dtype> = None;
@@ -836,7 +769,11 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
                     return None;
                 }
             }
-            "block_q" | "block_kv" | "stages" | "gqa_ratio" | "rotary_dim" => {
+            "gqa_ratio" => match v {
+                AttrVal::I64(ratio) => gqa_ratio = u32::try_from(*ratio).ok()?,
+                _ => return None,
+            },
+            "block_q" | "block_kv" | "stages" | "rotary_dim" => {
                 if *v != AttrVal::I64(0) {
                     return None;
                 }
@@ -913,6 +850,7 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
         window_left,
         softcap_bits,
         heads_attr,
+        gqa_ratio,
         head_dim_attr,
         value_dim_attr,
         output_dtype,
@@ -921,7 +859,7 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
     })
 }
 
-/// Pattern 3: production rank-4 BHSD or BSHD `rime.attention` (`direction="forward"|"fwd"`,
+/// Project rank-3 and rank-4 BHSD or BSHD `rime.attention` (`direction="forward"|"fwd"`,
 /// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, optionally escaping base-2 `lse`)
 /// feeding `[Convert?] -> [Transpose(0,2,1,3)?] -> Reshape([B*Sq, Hq*Dv]) -> [Convert?] -> Gemm(W_o)`.
 fn try_fuse_attention_gemm(
@@ -933,15 +871,11 @@ fn try_fuse_attention_gemm(
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
     let (mut cur, handoff_dtype, mut dtypes_rev) =
         unwrap_proj_reshape(graph, index, claimed, wo_gemm, &mut replaced)?;
-    if graph.value_shape(cur).rank() != 4 {
-        return None;
-    }
-
     // Optional `Transpose { perm: [0, 2, 1, 3] }` converting BHSD `[B, Hq, Sq, Dv]` -> BSHD `[B, Sq, Hq, Dv]`.
-    let mut had_bhsd_transpose = false;
+    let mut head_axes = None;
     if let Some((tid, _)) = index.producer_of(cur)
         && !claimed.contains(&tid)
-        && matches!(&graph.node(tid).op, Op::Transpose { perm } if perm.as_slice() == [0, 2, 1, 3])
+        && matches!(&graph.node(tid).op, Op::Transpose { perm } if matches!(perm.as_slice(), [0, 2, 1, 3] | [1, 0, 2]))
     {
         replaced.push(tid);
         cur = strip_opt_convert_tracked(
@@ -952,7 +886,19 @@ fn try_fuse_attention_gemm(
             &mut replaced,
             &mut dtypes_rev,
         );
-        had_bhsd_transpose = true;
+        head_axes = Some(graph.value_shape(cur).dims.clone());
+    }
+    // BHSD may arrive flattened as [B*H,S,D]. A reshape exposing
+    // its head axis before the transpose is a view, not a new layout.
+    if head_axes.is_some() && let Some((id, _)) = index.producer_of(cur)
+        && !claimed.contains(&id) && matches!(graph.node(id).op, Op::Reshape)
+        && let [input] = graph.node(id).operands.as_slice()
+        && let ([b, h, s, d], [bh, seq, width]) =
+            (graph.value_shape(cur).dims.as_slice(), graph.value_shape(*input).dims.as_slice())
+        && b.checked_mul(*h) == Some(*bh) && s == seq && d == width
+    {
+        replaced.push(id);
+        cur = strip_opt_convert_tracked(graph, index, claimed, *input, &mut replaced, &mut dtypes_rev);
     }
 
     let MatchedComposite { id: att_id, node: att, attrs } =
@@ -961,9 +907,6 @@ fn try_fuse_attention_gemm(
         return None;
     }
     dtypes_rev.reverse();
-    if !is_lossless_f32_accum_convert_chain(&dtypes_rev) {
-        return None;
-    }
     let parsed = parse_attention_for_tiled_fused(attrs)?;
     if let Some(odt) = parsed.output_dtype
         && odt != graph.value_shape(att.results[0]).dtype
@@ -977,47 +920,38 @@ fn try_fuse_attention_gemm(
         graph.value_shape(k_val),
         graph.value_shape(v_val),
     );
-    if q_sh.rank() != 4 || k_sh.rank() != 4 || v_sh.rank() != 4 {
+    if q_sh.dtype != k_sh.dtype || q_sh.dtype != v_sh.dtype
+        || graph.value_shape(wo_gemm.rhs).dtype != graph.value_shape(wo_gemm.lhs).dtype {
         return None;
     }
-    if q_sh.dtype != k_sh.dtype
-        || q_sh.dtype != v_sh.dtype
-        || graph.value_shape(wo_gemm.rhs).dtype != graph.value_shape(wo_gemm.lhs).dtype
-    {
-        return None;
-    }
-    let (batch, heads_q, heads_kv, seq_q, seq_kv, head_dim, value_dim) = if bshd {
-        if had_bhsd_transpose {
-            return None;
+    let (batch, heads_q, heads_kv, seq_q, seq_kv, head_dim, value_dim) = match
+        (q_sh.dims.as_slice(), k_sh.dims.as_slice(), v_sh.dims.as_slice()) {
+        ([b,h,s,d], [bk,hk,sk,dk], [bv,hv,sv,dv]) if !bshd && b == bk && b == bv
+            && hk == hv && sk == sv && d == dk => (*b,*h,*hk,*s,*sk,*d,*dv),
+        ([b,s,h,d], [bk,sk,hk,dk], [bv,sv,hv,dv]) if bshd && b == bk && b == bv
+            && hk == hv && sk == sv && d == dk => (*b,*h,*hk,*s,*sk,*d,*dv),
+        ([bh,s,d], [bkh,sk,dk], [bvh,sv,dv]) if !bshd && bkh == bvh && sk == sv
+            && d == dk && *s != 0 && wo_gemm.m.is_multiple_of(*s) => {
+            let b = wo_gemm.m / s;
+            if b == 0 || !bh.is_multiple_of(b) || !bkh.is_multiple_of(b) { return None; }
+            (b,bh / b,bkh / b,*s,*sk,*d,*dv)
         }
-        (
-            q_sh.dims[0], q_sh.dims[2], k_sh.dims[2], q_sh.dims[1], k_sh.dims[1],
-            q_sh.dims[3], v_sh.dims[3],
-        )
-    } else {
-        let hq = q_sh.dims[1];
-        if hq > 1 && !had_bhsd_transpose {
-            return None;
-        }
-        (
-            q_sh.dims[0], hq, k_sh.dims[1], q_sh.dims[2], k_sh.dims[2],
-            q_sh.dims[3], v_sh.dims[3],
-        )
+        _ => return None,
     };
-    if k_sh.dims[0] != batch
-        || v_sh.dims[0] != batch
-        || heads_kv == 0
-        || !heads_q.is_multiple_of(heads_kv)
+    let valid_axes = match head_axes.as_deref() {
+        Some([b,h,s,d]) => !bshd && [*b,*h,*s,*d] == [batch,heads_q,seq_q,value_dim],
+        Some([h,s,d]) => !bshd && batch == 1 && [*h,*s,*d] == [heads_q,seq_q,value_dim],
+        None => bshd || heads_q == 1 || seq_q == 1,
+        _ => false,
+    };
+    if !valid_axes
+        || heads_kv == 0 || !heads_q.is_multiple_of(heads_kv)
+        || (parsed.gqa_ratio != 0 && u64::from(parsed.gqa_ratio) != heads_q / heads_kv)
         || (parsed.heads_attr != 0 && u64::from(parsed.heads_attr) != heads_q)
         || (parsed.head_dim_attr != 0 && u64::from(parsed.head_dim_attr) != head_dim)
         || (parsed.value_dim_attr != 0 && u64::from(parsed.value_dim_attr) != value_dim)
-        || (if bshd { v_sh.dims[1] != seq_kv || v_sh.dims[2] != heads_kv } else { v_sh.dims[1] != heads_kv || v_sh.dims[2] != seq_kv })
-        || k_sh.dims[3] != head_dim
-        || batch.checked_mul(seq_q) != Some(wo_gemm.m)
-        || heads_q.checked_mul(value_dim) != Some(wo_gemm.k)
-    {
-        return None;
-    }
+        || batch.checked_mul(seq_q) != Some(wo_gemm.m) || heads_q.checked_mul(value_dim) != Some(wo_gemm.k)
+    { return None; }
     let scale_f32 = parsed
         .scale_f32
         .unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
@@ -1032,28 +966,38 @@ fn try_fuse_attention_gemm(
     // An escaping LSE (a training step keeps it for the backward pass) is a second output, written as
     // `rime.attention` exports it: base 2 (`lse_log2`), `[B, Hq, Sq]` in both layouts. Any other
     // escaping auxiliary result declines.
-    if att.results.iter().skip(2).any(|&res| value_escapes(index, res, &rep_set)) {
+    if att.results.iter().skip(2).any(|&res| index.escapes(res, &rep_set)) {
         return None;
     }
-    let lse = att.results.get(1).copied().filter(|&res| value_escapes(index, res, &rep_set));
+    let lse = att.results.get(1).copied().filter(|&res| index.escapes(res, &rep_set));
     let lse_shape = vec![batch, heads_q, seq_q];
     if let Some(lse) = lse {
         let sh = graph.value_shape(lse);
-        if sh.dtype != Dtype::F32 || sh.dims.iter().product::<u64>() != lse_shape.iter().product::<u64>() {
+        if sh.dtype != Dtype::F32
+            || (sh.dims != lse_shape && sh.dims != [batch.checked_mul(heads_q)?, seq_q]) {
             return None;
         }
     }
 
     let operand_vals = [q_val, k_val, v_val, wo_gemm.rhs];
-    let inputs: Vec<FusedTensorSlot> = operand_vals
-        .iter()
-        .map(|&v| slot_from_value(graph, v))
-        .collect::<Option<_>>()?;
+    let mut inputs: Vec<FusedTensorSlot> = operand_vals.iter()
+        .map(|&v| slot_from_value(graph, v)).collect::<Option<_>>()?;
+    if q_sh.rank() == 3 {
+        for (slot, (heads, seq, d)) in inputs.iter_mut().zip([
+            (heads_q,seq_q,head_dim), (heads_kv,seq_kv,head_dim), (heads_kv,seq_kv,value_dim),
+        ]) {
+            slot.shape = vec![batch, heads, seq, d];
+        }
+    }
     let out_shape_4d = if bshd {
         vec![batch, seq_q, heads_q, value_dim]
     } else {
         vec![batch, heads_q, seq_q, value_dim]
     };
+    let actual = &graph.value_shape(cur).dims;
+    if actual != &out_shape_4d && !(q_sh.rank() == 3 && actual.as_slice() == [batch.checked_mul(heads_q)?,seq_q,value_dim]) {
+        return None;
+    }
     let placement = if heads_q > 1 {
         // Multi-head `ReduceAcrossGrid` accumulates heads via unordered `red.global.add.f32`;
         // refuse under global or per-op `deterministic` so runs stay bit-identical.
@@ -1076,7 +1020,7 @@ fn try_fuse_attention_gemm(
         outputs.push(FusedOutputSlot {
             source: FusedValueRef::StageOutput { stage: 0, output: 1 },
             dtype: ScalarDType::F32,
-            shape: graph.value_shape(lse).dims.clone(),
+            shape: lse_shape.clone(),
             escapes: true,
         });
         result_vals.push(lse);
@@ -1129,7 +1073,7 @@ fn try_fuse_attention_gemm(
         replaced,
         &operand_vals,
         &result_vals,
-        dag,
+        projection_conversions(dag, &dtypes_rev)?,
         eff_deterministic,
     )
 }
@@ -1244,7 +1188,7 @@ fn parse_chunk_o_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<ParsedCh
     })
 }
 
-/// Pattern 4: production `schema.rs` `rime.recurrence_chunk_o`
+/// Project `schema.rs` `rime.recurrence_chunk_o`
 /// (`[q, k, v_new, h_chunks, decay?] -> [out, scores?, qg?]`) feeding
 /// `[Convert?] -> Reshape([B, T, Hv, Dv] -> [B*T, Hv*Dv]) -> [Convert?] -> Gemm(W_o)`.
 fn try_fuse_recurrence_gemm(
@@ -1259,9 +1203,6 @@ fn try_fuse_recurrence_gemm(
     let MatchedComposite { id: rec_id, node: rec, attrs } =
         match_composite_slot0(graph, index, claimed, cur, "rime.recurrence_chunk_o")?;
     dtypes_rev.reverse();
-    if !is_lossless_f32_accum_convert_chain(&dtypes_rev) {
-        return None;
-    }
     let parsed = parse_chunk_o_for_tiled_fused(attrs)?;
     let decay = parsed.decay;
     let readout = parsed.readout;
@@ -1353,7 +1294,7 @@ fn try_fuse_recurrence_gemm(
     if attr_score_tape {
         let sc_val = rec.results[res_cursor];
         res_cursor += 1;
-        if value_escapes(index, sc_val, &rep_set) {
+        if index.escapes(sc_val, &rep_set) {
             let sc_sh = graph.value_shape(sc_val);
             let sc_dt = fusion_to_scalar_dtype(sc_sh.dtype)?;
             let want_sc_dt = if whole { ScalarDType::F32 } else { io_dt };
@@ -1376,7 +1317,7 @@ fn try_fuse_recurrence_gemm(
     let mut dag_query_tape = false;
     if attr_query_tape {
         let qg_val = rec.results[res_cursor];
-        if value_escapes(index, qg_val, &rep_set) {
+        if index.escapes(qg_val, &rep_set) {
             let qg_sh = graph.value_shape(qg_val);
             let qg_dt = fusion_to_scalar_dtype(qg_sh.dtype)?;
             if qg_dt != io_dt || qg_sh.dims != [batch, seq_len, heads_v, head_dim] {
@@ -1461,9 +1402,127 @@ fn try_fuse_recurrence_gemm(
         replaced,
         &operand_vals,
         &result_vals,
-        dag,
+        projection_conversions(dag, &dtypes_rev)?,
         ctx.options.deterministic,
     )
+}
+
+/// Terminal ownership for a rank-two producer. The product and all its
+/// hooks use the source extent. Only the final write uses the destination
+/// extent. The scatter table contains *flat* route ids, not token ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionDrain {
+    IndexedAdd { ids: ValueId, divisor: u32, destination: ValueId },
+    BlockQuantize { block: u32, codes: ValueId, scales: ValueId, tiled: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrainPlan {
+    pub source: ValueId,
+    pub absorbed: Vec<NodeId>,
+    pub drain: RegionDrain,
+}
+
+impl DrainPlan {
+    /// The producer has already been priced. These are the marginal
+    /// traffic, arithmetic, and required pre-launch zero fills of its drain.
+    pub fn work(&self, graph: &Graph) -> Option<(rime_facts::work::Work, Vec<u64>)> {
+        let mut work = rime_facts::work::Work::default();
+        let mut clears = Vec::new();
+        let shape = graph.value_shape(self.source);
+        let &[rows, cols] = shape.dims.as_slice() else { return None };
+        let elements = shape.num_elements()? as f64;
+        match self.drain {
+            RegionDrain::IndexedAdd { ids, divisor, destination } => {
+                let id_bytes = graph.value_shape(ids).byte_size()?;
+                let dst_bytes = graph.value_shape(destination).byte_size()?;
+                clears.push(dst_bytes);
+                work.device_bytes = id_bytes as f64 + 2.0 * dst_bytes as f64;
+                work.l2_bytes = id_bytes as f64 + elements * 8.0;
+                work.global_reductions = (rows as f64) * (cols.div_ceil(32) as f64);
+                work.integer_operations = rows as f64 * (1.0 + f64::from(u8::from(divisor > 1)));
+            }
+            RegionDrain::BlockQuantize { block, codes, scales, .. } => {
+                work.device_bytes = graph.value_shape(codes).byte_size()?.checked_add(graph.value_shape(scales).byte_size()?)? as f64;
+                work.l2_bytes = work.device_bytes;
+                let groups = elements / f64::from(block);
+                work.shuffles = groups * f64::from(block.ilog2());
+                work.operations = elements * 2.0 + groups;
+                work.conversions = elements + groups;
+            }
+        }
+        work.compulsory_l2_bytes = work.device_bytes;
+        Some((work, clears))
+    }
+}
+
+/// Recognize typed, private terminal edges independently of the device
+/// instruction selected for the drain. A weighted mixture is not an
+/// unweighted token sum. Do not invert a gather table into a scatter.
+pub fn plan_region_drain(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    producer: NodeId,
+    options: &RewriteOptions,
+) -> Option<DrainPlan> {
+    use crate::boundary_fusion::{attr_bool, attr_str, parse_block_quantize_attrs};
+    use crate::ir::{ReduceKind, has_duplicate_attrs};
+    use rime_ptx::codegen::rows::BlockQuantFormat;
+    let op = graph.node(producer);
+    let &[source] = op.results.as_slice() else { return None };
+    let shape = graph.value_shape(source);
+    let &[rows, cols] = shape.dims.as_slice() else { return None };
+    if rows == 0 || cols == 0 || claimed.contains(&producer) { return None; }
+    let next = |v| {
+        let &[n] = index.users_of(v) else { return None };
+        (!claimed.contains(&n) && !index.is_graph_output(v)).then_some(graph.node(n))
+    };
+    let edge = next(source)?;
+    if let Op::Composite { name, attrs, version: 1 } = &edge.op
+        && name == "rime.block_quantize"
+    {
+        let config = parse_block_quantize_attrs(attrs)?;
+        let &[codes, scales] = edge.results.as_slice() else { return None };
+        if config.format != BlockQuantFormat::MxFp8 || config.transpose || config.batched || config.has_live
+            || config.dynamic_tensor_scale || config.scale_group_blocks != 1 || config.per_row_46_mae
+            || config.ceil_pow2_scale || config.tiled_scales_col || config.threads_per_block != 0
+            || config.uses_pdl || config.accurate || config.decoded_dtype.is_some() || config.kept_dtype.is_some()
+            || edge.operands != [source] || !cols.is_multiple_of(32)
+            || !matches!(shape.dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
+            || graph.value_shape(codes).dtype != Dtype::F8E4M3Fn || graph.value_shape(codes).dims != shape.dims
+        { return None; }
+        let tiled = config.tiled_scales;
+        let blocks = cols / 32;
+        let scale = graph.value_shape(scales);
+        let dims = if tiled { vec![rows.div_ceil(128), blocks.div_ceil(4), 32, 16] } else { vec![rows, blocks] };
+        if scale.dims != dims || !matches!(scale.dtype, Dtype::F8E8M0Fnu | Dtype::S8) { return None; }
+        return Some(DrainPlan { source, absorbed: vec![edge.id],
+            drain: RegionDrain::BlockQuantize { block: 32, codes, scales, tiled } });
+    }
+    let Op::Composite { name, version: 1, attrs } = &op.op else { return None };
+    if name != "rime.grouped_gmm" || options.deterministic || has_duplicate_attrs(attrs)
+        || attr_bool(attrs, "scatter") != Some(true)
+        || ["deterministic", "inplace", "accumulate"].iter().any(|k| attr_bool(attrs, k) == Some(true))
+        || attrs.iter().any(|(k,_)| k == "inplace_side")
+        || attr_str(attrs, "hook").is_some_and(|s| !rime_schedule::hook_ir::Program::parse(s)
+            .is_ok_and(|p| !p.sums_rows() && p.outputs().len() == 1))
+        || shape.dtype != Dtype::F32 || !matches!(edge.op, Op::Reshape)
+    { return None; }
+    let ids = *op.operands.last()?;
+    let &[view] = edge.results.as_slice() else { return None };
+    let exposed = graph.value_shape(view);
+    let &[tokens, routes, width] = exposed.dims.as_slice() else { return None };
+    let sum = next(view)?;
+    let &[destination] = sum.results.as_slice() else { return None };
+    if !matches!(&sum.op, Op::Reduce { kind: ReduceKind::Sum, dims } if dims == &[1])
+        || rows != tokens.checked_mul(routes)? || routes <= 1 || cols != width
+        || graph.value_shape(ids).dtype != Dtype::S32 || graph.value_shape(ids).dims != [rows]
+        || graph.value_shape(destination).dims != [tokens, cols] || graph.value_shape(destination).dtype != Dtype::F32
+        || exposed.dtype != Dtype::F32
+    { return None; }
+    Some(DrainPlan { source, absorbed: vec![edge.id, sum.id],
+        drain: RegionDrain::IndexedAdd { ids, divisor: u32::try_from(routes).ok()?, destination } })
 }
 
 /// Proposes cross-template `rime.tiled_fused` candidates across `graph`, returning every
@@ -1487,16 +1546,32 @@ pub fn fuse_tiled_regions(
         if claimed.contains(&node.id) {
             continue;
         }
-        let Some(gemm) = parse_plain_gemm_2d(graph, node.id) else {
+        let [root] = node.results.as_slice() else { continue };
+        let gemm = parse_plain_gemm_2d(graph, node.id);
+        if let Some(mm) = &gemm {
+            // Head and sequence domains own their physical projection
+            // maps. The remaining domains compose on contraction axes.
+            out.extend(try_fuse_attention_gemm(&ctx, claimed, mm));
+            out.extend(try_fuse_recurrence_gemm(&ctx, claimed, mm));
+        } else if !(is_bridge_pointwise(&node.op)
+            || matches!(&node.op, Op::Composite { name, .. } if name == "rime.swiglu"))
+            || index.users_of(*root).iter().any(|&u| !claimed.contains(&u)
+                && (is_bridge_pointwise(&graph.node(u).op) || parse_plain_gemm_2d(graph, u).is_some()))
+        {
             continue;
-        };
-        let matched = try_fuse_attention_gemm(&ctx, claimed, &gemm)
-            .or_else(|| try_fuse_recurrence_gemm(&ctx, claimed, &gemm))
-            .or_else(|| try_fuse_rmsnorm_gemm(&ctx, claimed, &gemm))
-            .or_else(|| try_fuse_gemm_chain(&ctx, claimed, &gemm));
-        if let Some(rep) = matched {
-            out.push(rep);
         }
+        let Some(full) = RegionGraph::build(&ctx, claimed, *root, None) else { continue };
+        // Let the partitioner compare overlapping regions too, including
+        // prefix/suffix cuts when replaying an ancestor would be costly.
+        let cuts = full.replaced_nodes.iter().filter(|&&n| n != node.id
+            && parse_plain_gemm_2d(graph, n).is_some()).skip(1);
+        for id in cuts {
+            let start = index.topo_pos[id];
+            if let Some(piece) = RegionGraph::build(&ctx, claimed, *root, Some(start)) {
+                out.push(piece);
+            }
+        }
+        out.push(full);
     }
     out
 }
@@ -1512,6 +1587,116 @@ mod tests {
 
     fn b300_facts() -> NvidiaTargetFacts {
         NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap()
+    }
+
+    #[test]
+    fn connected_norm_gate_and_product_keep_one_logical_abi() {
+        let facts = b300_facts();
+        for packed in [false, true] {
+            let mut g = Graph::default();
+            let m = 128;
+            let k = 64;
+            let n = 4096;
+            let sh = |cols| Shape::new(Dtype::Bf16, [m,cols]);
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![sh(k)]);
+            let (_, gamma) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [k])]);
+            let (_, norm) = g.push_node(Op::Composite { name: "rime.row_norm_fwd".into(), version: 1,
+                attrs: vec![("kind".into(), AttrVal::Str("rmsnorm".into())), ("has_weight".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1.0e-6))] }, vec![x[0], gamma[0]], vec![sh(k)]);
+            let dot = Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] });
+            let mut args = Vec::new();
+            for i in 0..if packed { 1 } else { 2 } {
+                let cols = if packed { 2*n } else { n };
+                let (_, w) = g.push_node(Op::Parameter(2+i), vec![], vec![Shape::new(Dtype::Bf16, [k, cols])]);
+                let (_, h) = g.push_node(dot.clone(), vec![norm[0], w[0]], vec![sh(cols)]);
+                args.push(h[0]);
+            }
+            let layout = if packed { "packed" } else { "apart" };
+            let (_, act) = g.push_node(Op::Composite { name: "rime.swiglu".into(), version: 1,
+                attrs: vec![("layout".into(), AttrVal::Str(layout.into()))] }, args, vec![sh(n)]);
+            let (_, w) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16,[n,k])]);
+            let (_, y) = g.push_node(dot, vec![act[0], w[0]], vec![Shape::new(Dtype::F32, [m,k])]);
+            g.outputs = y;
+            let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+            let regions = fuse_tiled_regions(&g, &GraphIndex::build(&g), facts, &opts, &|_| true, &HashSet::new());
+            let plan = regions.iter().find(|r| r.results[0].value == Some(g.outputs[0])
+                && r.operands.iter().any(|s| s.value == Some(x[0]))).expect("norm and final projection in one region");
+            let dag = decode_dag_hex(attr_str(&plan.attrs, "dag_hex").unwrap()).unwrap();
+            assert_eq!(dag.stages.len(), if packed { 4 } else { 5 });
+            assert_eq!(plan.operands.len(), if packed { 4 } else { 5 });
+            let caps = target_capabilities_for(facts).unwrap();
+            let prog = build_tiled_fused_program("gated", &dag, &caps).unwrap();
+            assert!(prog.schedule.checked_total_smem_bytes().unwrap() <= caps.max_smem_bytes);
+            assert!(prog.schedule.ops.iter().any(|op| matches!(op, rime_schedule::ir::ScheduleOp::ScanStep { .. })));
+        }
+    }
+
+    #[test]
+    fn flattened_gqa_keeps_live_normalizer_and_prunes_private_tail() {
+        let mut graph = Graph::default();
+        let mut inputs = Vec::new();
+        for (i, h) in [8, 4, 4].into_iter().enumerate() {
+            let (_, x) = graph.push_node(Op::Parameter(i as u32), vec![], vec![Shape::new(Dtype::Bf16, [h, 64, 64])]);
+            inputs.push(x[0]);
+        }
+        let attrs = vec![("direction".into(), AttrVal::Str("forward".into())),
+            ("mask".into(), AttrVal::Str("full".into())), ("gqa_ratio".into(), AttrVal::I64(2))];
+        let (_, att) = graph.push_node(Op::Composite { name: "rime.attention".into(), version: 1, attrs }, inputs,
+            vec![Shape::new(Dtype::F32,[8,64,64]), Shape::new(Dtype::F32,[8,64]), Shape::new(Dtype::F32,[8,64])]);
+        let (_, heads) = graph.push_node(Op::Reshape, vec![att[0]], vec![Shape::new(Dtype::F32, [2,4,64,64])]);
+        let (_, seq) = graph.push_node(Op::Transpose { perm: vec![0,2,1,3] }, heads, vec![Shape::new(Dtype::F32, [2,64,4,64])]);
+        let (_, x) = graph.push_node(Op::Reshape, seq, vec![Shape::new(Dtype::F32,[128,256])]);
+        let (_, lhs) = graph.push_node(Op::Convert, x, vec![Shape::new(Dtype::Bf16,[128,256])]);
+        let (_, w) = graph.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16,[256,64])]);
+        let (_, y) = graph.push_node(Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+            vec![lhs[0], w[0]], vec![Shape::new(Dtype::F32,[128,64])]);
+        graph.outputs = vec![y[0], att[1]];
+        let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+        let proposals = fuse_tiled_regions(&graph, &GraphIndex::build(&graph), b300_facts(), &opts, &|_| true, &HashSet::new());
+        let p = proposals.iter().find(|r| r.results.iter().any(|s| s.value == Some(att[1]))).unwrap();
+        assert_eq!(p.operands[0].composite_dims, [2,4,64,64]);
+        assert_eq!(p.operands[2].composite_dims, [2,2,64,64]);
+        assert_eq!(p.results[1].composite_dims, [2,4,64]);
+        let dag = decode_dag_hex(attr_str(&p.attrs,"dag_hex").unwrap()).unwrap();
+        assert_eq!(dag.outputs.len(), 2);
+        assert_eq!(dag.stages[0].result_dtypes, [ScalarDType::F32, ScalarDType::F32]);
+        assert_eq!(dag.bridges[0].handoff_dtype, ScalarDType::Bf16);
+    }
+
+    #[test]
+    fn routed_token_domain_and_quantized_scale_layout_have_separate_extents() {
+        let mut g = Graph::default();
+        let mut params = Vec::new();
+        for (i, s) in [Shape::new(Dtype::Bf16,[48,64]), Shape::new(Dtype::Bf16,[4,128,64]),
+            Shape::new(Dtype::S32,[5]), Shape::new(Dtype::S32,[48])].into_iter().enumerate() {
+            params.push(g.push_node(Op::Parameter(i as u32),vec![],vec![s]).1[0]);
+        }
+        let (producer, slots) = g.push_node(Op::Composite { name: "rime.grouped_gmm".into(), version: 1,
+            attrs: vec![("scatter".into(), AttrVal::Bool(true))] }, params.clone(), vec![Shape::new(Dtype::F32, [48,128])]);
+        let (_, exposed) = g.push_node(Op::Reshape, slots.clone(), vec![Shape::new(Dtype::F32,[12,4,128])]);
+        let (_, tokens) = g.push_node(Op::Reduce { dims: vec![1], kind: crate::ir::ReduceKind::Sum },
+            exposed, vec![Shape::new(Dtype::F32,[12,128])]);
+        g.outputs = tokens.clone();
+        let opts = RewriteOptions { deterministic: false, ..RewriteOptions::default() };
+        let pick = |g: &Graph, opts: &RewriteOptions| plan_region_drain(g, &GraphIndex::build(g), &HashSet::new(), producer, opts);
+        let plan = pick(&g, &opts).unwrap();
+        assert_eq!(plan.drain, RegionDrain::IndexedAdd { ids: params[3], divisor: 4, destination: tokens[0] });
+        let (work, clears) = plan.work(&g).unwrap();
+        assert_eq!(clears, [12*128*4]);
+        assert_eq!(work.l2_bytes, (48*4 + 48*128*8) as f64);
+        assert!(pick(&g, &RewriteOptions { deterministic: true, ..opts.clone() }).is_none());
+        g.outputs.push(slots[0]);
+        assert!(pick(&g, &opts).is_none());
+
+        let (activation, vals) = g.push_node(Op::Unary(UnaryOp::Silu), tokens, vec![Shape::new(Dtype::F32,[12,128])]);
+        let (_, quantized) = g.push_node(Op::Composite { name: "rime.block_quantize".into(), version: 1,
+            attrs: vec![("format".into(), AttrVal::Str("mxfp8".into())), ("tiled_scales".into(), AttrVal::Bool(true))] },
+            vals, vec![Shape::new(Dtype::F8E4M3Fn,[12,128]), Shape::new(Dtype::F8E8M0Fnu,[1,1,32,16])]);
+        let q = plan_region_drain(&g, &GraphIndex::build(&g), &HashSet::new(), activation, &opts).unwrap();
+        assert_eq!(q.drain, RegionDrain::BlockQuantize { block: 32, codes: quantized[0], scales: quantized[1], tiled: true });
+        let (work, clears) = q.work(&g).unwrap();
+        assert_eq!(work.device_bytes, (12*128+512) as f64);
+        assert!(clears.is_empty());
     }
 
     #[test]
@@ -1905,8 +2090,12 @@ mod tests {
             g.outputs = vec![y[0]];
             let idx = GraphIndex::build(&g);
             let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &HashSet::new());
-            let anchors: Vec<NodeId> = reps.iter().map(|r| r.anchor).collect();
-            assert_eq!(anchors, vec![g2_id, g3_id], "G1->G2->G3 must propose both overlapping chains: {reps:?}");
+            let regions: HashSet<_> = reps.iter().map(|r| (r.anchor, r.replaced_nodes.clone())).collect();
+            let g1_id = idx.producer_of(h1[0]).unwrap().0;
+            assert_eq!(regions, HashSet::from([
+                (g2_id, vec![g1_id, g2_id]), (g3_id, vec![g2_id, g3_id]),
+                (g3_id, vec![g1_id, g2_id, g3_id]),
+            ]));
         }
     }
 }

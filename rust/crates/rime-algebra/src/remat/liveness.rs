@@ -203,13 +203,13 @@ pub fn compute_dag_liveness(
 ///
 /// Only outputs belonging to `missing` are marked materialized (kept siblings outside `missing`
 /// keep their existing forward storage intact).
-pub(crate) fn collect_canonical_remat_ops(
+fn collect_canonical_remat_ops(
     tid: u32,
     ops: &[DagOp],
     def_op: &[Option<usize>],
     missing: &BTreeSet<u32>,
     materialized: &mut BTreeSet<u32>,
-    out_prod_ops: &mut Vec<usize>,
+    out_prod_ops: &mut Vec<ReplayOccurrence>,
 ) -> Result<(), RematError> {
     if !missing.contains(&tid) || materialized.contains(&tid) {
         return Ok(());
@@ -225,18 +225,25 @@ pub(crate) fn collect_canonical_remat_ops(
     if materialized.contains(&tid) {
         return Ok(());
     }
-    for &out in &ops[op_idx].outputs {
-        if missing.contains(&out) {
-            materialized.insert(out);
-        }
-    }
-    out_prod_ops.push(op_idx);
+    let outputs = ops[op_idx].outputs.iter().map(|&out| {
+        let restored = missing.contains(&out) && materialized.insert(out);
+        (out, restored)
+    }).collect();
+    out_prod_ops.push(ReplayOccurrence { producer: op_idx, outputs });
     Ok(())
+}
+
+/// One execution, including dead sibling outputs. A later execution
+/// of the same op can restore a different subset of its results.
+#[derive(Clone)]
+struct ReplayOccurrence {
+    producer: usize,
+    outputs: Vec<(u32, bool)>,
 }
 
 #[derive(Default, Clone)]
 struct ReplayStep {
-    producers: Vec<usize>,
+    producers: Vec<ReplayOccurrence>,
     release: Vec<u32>,
 }
 
@@ -296,23 +303,23 @@ pub(crate) fn build_dag_remat_problem_analyzed(
         }
     }
 
-    // Assign compact dense `u32` event slots in ONE canonical `ops[b].inputs` DFS execution order
-    // (total slots <= ops.len() + droppable_producers; zero N^2 overflow past 65,536 ops).
-    let mut remat_slot_by_prod: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut op_slot: Vec<u32> = Vec::with_capacity(ops.len());
-    let mut next_slot: u32 = 0;
-
+    // Output releases are unique, producer executions are not.
+    // The same occurrence supplies all siblings it actually restores.
+    let mut restored_at = vec![None; analyzed.def_op.len()];
+    let mut op_slot = Vec::with_capacity(ops.len());
+    let mut next_slot = 0u32;
+    let advance = |slot: u32| slot.checked_add(1).ok_or_else(|| {
+        RematError::InvalidInput("dense DAG event timeline exceeds u32::MAX".into())
+    });
     for event in replay_steps(analyzed, ops, &droppable_set)? {
-        for producer in event.producers {
-            remat_slot_by_prod.insert(producer, next_slot);
-            next_slot = next_slot.checked_add(1).ok_or_else(|| {
-                RematError::InvalidInput("dense DAG event timeline exceeds u32::MAX".into())
-            })?;
+        for occurrence in event.producers {
+            for (output, restored) in occurrence.outputs {
+                if restored { restored_at[output as usize] = Some(next_slot); }
+            }
+            next_slot = advance(next_slot)?;
         }
         op_slot.push(next_slot);
-        next_slot = next_slot.checked_add(1).ok_or_else(|| {
-            RematError::InvalidInput("dense DAG event timeline exceeds u32::MAX".into())
-        })?;
+        next_slot = advance(next_slot)?;
     }
     let sched_end_slot = next_slot.max(1);
 
@@ -339,29 +346,24 @@ pub(crate) fn build_dag_remat_problem_analyzed(
             slot_end(lt)
         }
     };
-    let slot_rec_start = |tid: u32, lt: &TensorLifetime| -> u32 {
-        if let Some(op_idx) = analyzed.def_op[tid as usize]
-            && let Some(&r_slot) = remat_slot_by_prod.get(&op_idx)
-        {
-            return r_slot.max(slot_fwd_end(lt)).min(slot_end(lt));
-        }
-        slot_end(lt)
+    let slot_rec_start = |tid: u32, lt: &TensorLifetime| {
+        restored_at[tid as usize].map_or(slot_end(lt), |slot| slot.min(slot_end(lt)))
     };
 
     let mut tensor_to_unit: BTreeMap<u32, u32> = BTreeMap::new();
     let mut units: Vec<RematUnit> = Vec::new();
     let mut unit_tensors: Vec<u32> = Vec::new();
-    // For multi-output producers, every regenerated output `out` gets one canonical storage group
-    // `num_tensors + out`: distinct from any kept forward allocation `sg = out`, yet shared across
-    // all triggering siblings of the same producer so dropping multiple siblings counts each
-    // regenerated output once (never doubled).
-    let num_tensors_u32 = u32::try_from(analyzed.def_op.len())
-        .map_err(|_| RematError::InvalidInput("DAG tensor count exceeds u32::MAX".into()))?;
-    let remat_sg_of = |t: u32| -> Result<u32, RematError> {
-        num_tensors_u32.checked_add(t).ok_or_else(|| {
-            RematError::InvalidInput("regenerated sibling storage group id exceeds u32::MAX".into())
-        })
+    // The live regenerated result of an earlier replay can overlap
+    // its ephemeral duplicate from a later one. Alias only identical
+    // (execution, output) pairs. None denotes the execution's scratch.
+    let mut allocations = BTreeMap::new();
+    let mut remat_sg_of = |slot: u32, output: Option<u32>| -> Result<u32, RematError> {
+        let id = analyzed.def_op.len() + allocations.len();
+        let ordinal = *allocations.entry((slot, output)).or_insert(id);
+        u32::try_from(ordinal).map_err(|_| RematError::InvalidInput("DAG replay storage id exceeds u32::MAX".into()))
     };
+    let scratch_by_output: BTreeMap<_, _> = remat_tensor_costs.iter()
+        .filter_map(|&(tid, _, scratch)| scratch.map(|bytes| (tid, bytes))).collect();
     let is_multi_output_producer = |tid: u32| -> bool {
         analyzed.def_op[tid as usize].is_some_and(|op_idx| ops[op_idx].outputs.len() > 1)
     };
@@ -371,30 +373,28 @@ pub(crate) fn build_dag_remat_problem_analyzed(
         let rec_start = slot_rec_start(tid, lt);
         let s_end = slot_end(lt);
         let rec_phase_end = rec_start.saturating_add(1).min(s_end);
-        let recompute_scratch = scratch_opt
-            .filter(|&b| b > 0 && rec_start < rec_phase_end)
-            .map(|b| (rec_start, rec_phase_end, b));
-
-        let mut required_when_dropped: Vec<(u32, u32, u32, u64)> = Vec::new();
-        if is_multi_output_producer(tid)
-            && let Some(op_idx) = analyzed.def_op[tid as usize]
-        {
-            if rec_start < s_end && lt.bytes > 0 {
-                required_when_dropped.push((remat_sg_of(tid)?, rec_start, s_end, lt.bytes));
-            }
-            for &sib in &ops[op_idx].outputs {
-                if sib != tid
-                    && let Some(&sib_lt) = lifetime_by_tensor.get(&sib)
-                    && rec_start < rec_phase_end
-                    && sib_lt.bytes > 0
-                {
-                    required_when_dropped.push((
-                        remat_sg_of(sib)?,
-                        rec_start,
-                        rec_phase_end,
-                        sib_lt.bytes,
-                    ));
+        let mut required_when_dropped = Vec::new();
+        let mut recompute_scratch = None;
+        if rec_start < s_end && let Some(op_idx) = analyzed.def_op[tid as usize] {
+            if is_multi_output_producer(tid) {
+                let mut scratch = 0u64;
+                for &output in &ops[op_idx].outputs {
+                    let bytes = lifetime_by_tensor[&output].bytes;
+                    let stop = if output == tid { s_end } else { rec_phase_end };
+                    if bytes > 0 {
+                        required_when_dropped.push((remat_sg_of(rec_start, Some(output))?, rec_start, stop, bytes));
+                    }
+                    if let Some(&extra) = scratch_by_output.get(&output) {
+                        scratch = scratch.checked_add(extra).ok_or_else(|| {
+                            RematError::InvalidInput("DAG replay scratch exceeds u64::MAX".into())
+                        })?;
+                    }
                 }
+                if scratch != 0 {
+                    required_when_dropped.push((remat_sg_of(rec_start, None)?, rec_start, rec_phase_end, scratch));
+                }
+            } else if let Some(bytes) = scratch_opt.filter(|&b| b > 0) {
+                recompute_scratch = Some((rec_start, rec_phase_end, bytes));
             }
         }
 
@@ -413,12 +413,13 @@ pub(crate) fn build_dag_remat_problem_analyzed(
                 continue;
             };
             let anc_end = slot_end(anc_lt);
-            if droppable_set.contains(&anc) {
-                let anc_rec_start = slot_rec_start(anc, anc_lt).min(rec_start);
+            if let Some(anc_rec_start) = restored_at[anc as usize]
+                && anc_rec_start <= rec_start
+            {
                 let keep_until = anc_end.max(rec_phase_end);
                 if anc_rec_start < keep_until && anc_lt.bytes > 0 {
                     let anc_sg = if is_multi_output_producer(anc) {
-                        remat_sg_of(anc)?
+                        remat_sg_of(anc_rec_start, Some(anc))?
                     } else {
                         anc
                     };
@@ -454,7 +455,7 @@ pub(crate) fn build_dag_remat_problem_analyzed(
         let s_start = slot_start(lt);
         let s_end = slot_end(lt);
         let s_fwd_end = slot_fwd_end(lt);
-        // For multi-output producers, the regenerated output lives in `remat_sg_of(tid)` via
+        // For multi-output producers, the regenerated output lives in its distinct replay allocation via
         // `required_when_dropped`, so the forward storage group `sg = tid` ends at `s_fwd_end`
         // when dropped (`recompute_start = s_end`).
         let s_rec_start = if remat_unit.is_some() && !is_multi_output_producer(lt.tensor) {
@@ -582,7 +583,7 @@ pub(crate) fn replay_dag_remat_peak_analyzed(
     let events = replay_steps(analyzed, ops, dropped_tensors)?;
     for (orig_step, (op, event)) in ops.iter().zip(events).enumerate() {
         let orig_u32 = orig_step as u32;
-        for prod_idx in event.producers {
+        for ReplayOccurrence { producer: prod_idx, outputs } in event.producers {
             let prod = &ops[prod_idx];
             let step_idx = expanded.len();
             let mut inp_vids = Vec::with_capacity(prod.inputs.len());
@@ -596,19 +597,20 @@ pub(crate) fn replay_dag_remat_peak_analyzed(
             }
             let mut out_vids = Vec::with_capacity(prod.outputs.len());
             let mut op_scratch: u64 = 0;
-            for &out in &prod.outputs {
+            for (out, restored) in outputs {
                 let vid = val_bytes.len();
                 val_bytes.push(tensor_bytes[out as usize]);
                 val_pinned.push(false);
                 val_def_step.push(step_idx);
                 // Only bind recomputed outputs for tensors that were actually dropped/freed;
                 // kept siblings retain their original forward storage intact.
-                if cur_val[out as usize].is_none() {
+                if restored {
                     cur_val[out as usize] = Some(vid);
                 }
                 out_vids.push(vid);
                 if let Some(&sb) = scratch_bytes.get(&out) {
-                    op_scratch = op_scratch.saturating_add(sb);
+                    op_scratch = op_scratch.checked_add(sb)
+                        .ok_or_else(|| RematError::InvalidInput("DAG replay scratch exceeds u64::MAX".into()))?;
                 }
             }
             expanded.push(ExpandedOp {

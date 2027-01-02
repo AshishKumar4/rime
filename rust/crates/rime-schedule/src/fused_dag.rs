@@ -2,11 +2,10 @@
 //! single-source `build_tiled_fused_program` lowering onto [`TiledProgram`].
 //!
 //! Shared across Stage 5 (`rime-xla` `rime.tiled_fused`) and Stage 6 (`rime-pjrt`):
-//! - Deterministic binary codec (`encode` / `decode`, magic `"RTFD"`, version `1`) with zero
-//!   `HashMap` iteration order dependencies so BLAKE3 cache keys are bit-exact across runs.
-//! - Lowers cross-template producer->consumer chains (`Gemm -> [Elementwise] -> Gemm` with SMEM
-//!   or Blackwell TS `MemorySpace::Tmem` handoffs, `RowReduce -> Gemm`, `Gemm -> Elementwise`,
-//!   and `Attention -> Elementwise / Gemm`) onto one verified [`TiledProgram`].
+//! - Deterministic binary codec (`RTFD`) with stable input and output order.
+//! - Bind each contraction's K loop to its producer windows. Repeated
+//!   operands can share a physical tile or alias one external allocation.
+//! - Specialize for direct tensor-memory handoffs and head projections.
 
 use std::collections::BTreeMap;
 
@@ -427,6 +426,21 @@ impl TiledFusedDag {
                 }
             }
         }
+        let mut live = vec![false; self.stages.len()];
+        for output in &self.outputs {
+            check_ref(output.source, self.stages.len())?;
+            if let FusedValueRef::StageOutput { stage, .. } = output.source {
+                live[stage as usize] = true;
+            }
+        }
+        for (stage, op) in self.stages.iter().enumerate().rev() {
+            if !live[stage] { return Err(bad_dag(format!("stage {stage} has no live result"))); }
+            for input in &op.operands {
+                if let FusedValueRef::StageOutput { stage: parent, .. } = *input {
+                    live[parent as usize] = true;
+                }
+            }
+        }
         let mut seen_bridge_dst = std::collections::BTreeSet::new();
         for (bi, b) in self.bridges.iter().enumerate() {
             let ps = b.producer_stage as usize;
@@ -446,12 +460,20 @@ impl TiledFusedDag {
                 stage: b.producer_stage,
                 output: b.producer_output,
             };
+            if self.outputs.iter().any(|o| o.source == expected)
+                != (b.placement == BridgePlacement::OnChipAndMaterialize) {
+                return Err(bad_dag("bridge materialization must agree with escaping outputs"));
+            }
+            if b.placement == BridgePlacement::ReduceAcrossGrid
+                && !self.outputs.iter().any(|o| matches!(o.source, FusedValueRef::StageOutput { stage, .. }
+                    if stage == b.consumer_stage) && o.dtype == ScalarDType::F32) {
+                return Err(bad_dag("a cross-grid sum must drain a final F32 value"));
+            }
             if self.stages[cs].operands[b.consumer_operand as usize] != expected {
                 return Err(bad_dag(format!("bridge {bi} does not match consumer operand ref")));
             }
         }
         for (oi, out) in self.outputs.iter().enumerate() {
-            check_ref(out.source, self.stages.len())?;
             if out.shape.is_empty() || out.shape.contains(&0) {
                 return Err(bad_dag(format!("output {oi} has empty or zero dimension")));
             }
@@ -797,43 +819,30 @@ pub fn build_tiled_fused_program(
 ) -> Result<TiledProgram, TiledProgramError> {
     dag.validate()?;
     let name = name.into();
-    let prog = match dag.stages.as_slice() {
-        [
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-        ] => build_gemm_chain_program(&name, dag, None, caps)?,
-        [
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-            FusedStage { kind: FusedStageKind::Elementwise { hook_program }, .. },
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-        ] => build_gemm_chain_program(&name, dag, Some(hook_program.as_str()), caps)?,
-        [
-            FusedStage { kind: FusedStageKind::RowReduce { mode, has_weight }, .. },
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-        ] => build_row_reduce_gemm_program(&name, dag, *mode, *has_weight, caps)?,
-        [
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-            FusedStage { kind: FusedStageKind::Elementwise { hook_program }, .. },
-        ] => build_gemm_epilogue_program(&name, dag, hook_program, caps)?,
-        [
-            FusedStage { kind: FusedStageKind::Attention { .. }, .. },
-            FusedStage { kind: FusedStageKind::Elementwise { hook_program }, .. },
-        ] => build_attention_post_program(&name, dag, hook_program, caps)?,
-        [
-            FusedStage { kind: FusedStageKind::Attention { .. }, .. },
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-        ] => build_attention_gemm_program(&name, dag, caps)?,
-        [
-            FusedStage { kind: FusedStageKind::Recurrence { .. }, .. },
-            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
-        ] => build_recurrence_gemm_program(&name, dag, caps)?,
+    let source = &dag.stages[0].kind;
+    let sink = &dag.stages[dag.stages.len()-1].kind;
+    let mut prog = match source {
+        FusedStageKind::Attention { .. } | FusedStageKind::Recurrence { .. } =>
+            head_region(&name, dag, caps)?,
+        FusedStageKind::RowReduce { mode, has_weight }
+            if dag.stages.len() == 2 && matches!(sink, FusedStageKind::Gemm { .. })
+                && !dag.accurate && dag.outputs.len() == 1
+                && dag.bridges.len() == 1 && dag.bridges[0].consumer_operand == 0
+                && dag.bridges[0].handoff_dtype == dag.stages[0].result_dtypes[0] =>
+            build_row_reduce_gemm_program(&name, dag, *mode, *has_weight, caps)?,
         _ => {
-            return Err(bad_dag(format!(
-                "unsupported TiledFusedDag stage topology ({} stages)",
-                dag.stages.len()
-            )));
+            let direct = dag.stages.len() == 2
+                && matches!(source, FusedStageKind::Gemm { .. })
+                && matches!(sink, FusedStageKind::Gemm { .. })
+                && dag.bridges.len() == 1;
+            if direct && eligible_tmem_chain(dag, caps) {
+                tmem_chain(&name, dag)?
+            } else {
+                streamed_region(&name, dag, caps)?
+            }
         }
     };
+    if dag.accurate { prog.schedule.precision = crate::ir::PrecisionMode::Accurate; }
     validate_tiled_program(&prog)?;
     Ok(prog)
 }
@@ -996,47 +1005,459 @@ fn match_declared_outputs(
     Ok(bindings)
 }
 
-/// Lowers `Gemm1(A[M,K1] @ W1[K1,N1]) -> [Elementwise(hook)] -> Gemm2(H[M,N1] @ W2[N1,N2])`
-/// with the intermediate `H[tm, N1]` kept strictly on-chip (Blackwell TS `Tmem` when eligible,
-/// else swizzled `Smem`), supporting `OnChipAndMaterialize` and `ReduceAcrossGrid`.
-fn build_gemm_chain_program(
-    name: &str,
-    dag: &TiledFusedDag,
-    mid_hook: Option<&str>,
-    caps: &TargetCapabilities,
-) -> Result<TiledProgram, TiledProgramError> {
-    let g1_idx = 0usize;
-    let g2_idx = if mid_hook.is_some() { 2usize } else { 1usize };
-    let (m, n1, k1, tb1) = resolve_gemm(&dag.stages[g1_idx], "GemmChain stage 0")?;
-    let (m2, n2, k2, tb2) = resolve_gemm(&dag.stages[g2_idx], "GemmChain stage 2")?;
-    if m != m2 || n1 != k2 {
-        return Err(bad_dag("Gemm chain requires matching M and N1 == K2"));
+/// A demand for one rectangular tile of a value. Sources name the
+/// owning grid or enclosing loop. A K strip on the consumer becomes
+/// the producer's N window, including on a transposed right operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Window {
+    size: [u64; 2],
+    index: [Option<TileIndexSource>; 2],
+    offset: [u64; 2],
+}
+
+impl Window {
+    fn transpose(mut self) -> Self {
+        self.size.reverse();
+        self.index.reverse();
+        self.offset.reverse();
+        self
     }
-    let (a_in, a_slot) = expect_ext(dag, dag.stages[g1_idx].operands[0], "Gemm1 A")?;
-    let (w1_in, w1_slot) = expect_ext(dag, dag.stages[g1_idx].operands[1], "Gemm1 W1")?;
-    let (w2_in, w2_slot) = expect_ext(dag, dag.stages[g2_idx].operands[1], "Gemm2 W2")?;
-    let (mid_src, ew_in_dt) = if mid_hook.is_some() {
-        let br_ew = expect_bridge(dag, 0, 0, 1, 0, "GemmChain G1->EW")?;
-        reject_tmem_bridge(br_ew, "GemmChain G1->EW")?;
-        if br_ew.placement != BridgePlacement::OnChipOnly {
-            return Err(bad_dag("GemmChain G1->EW requires OnChipOnly bridge"));
+
+    fn mapping(self, view_id: u32, global_shape: Vec<u64>) -> ViewTileMap {
+        let mut mappings: Vec<_> = self.index.into_iter().enumerate().filter_map(|(axis, source)| {
+            source.map(|source| TileDimMap { axis, source, step: self.size[axis] })
+        }).collect();
+        for (axis, step) in self.offset.into_iter().enumerate() {
+            if step != 0 { mappings.push(TileDimMap { axis, source: TileIndexSource::Const, step }); }
         }
-        if dag.stages[1].operands.len() != 1 {
-            return Err(bad_dag("GemmChain intermediate Elementwise currently supports 1 operand"));
+        ViewTileMap { view_id, global_shape, mappings }
+    }
+}
+
+/// Each external argument has a single ABI slot even when different
+/// consumers read it at different coordinates. Separate tile views are
+/// linked to that slot by the schedule's shared backing relation.
+struct Region<'a> {
+    dag: &'a TiledFusedDag,
+    views: Vec<TensorView>,
+    maps: Vec<ViewTileMap>,
+    ops: Vec<ScheduleOp>,
+    atts: BTreeMap<usize, TileOpAttachment>,
+    arguments: Vec<Option<u32>>,
+    aliases: Vec<(u32, u32)>,
+    outputs: Vec<(usize, u32)>,
+    width: u64,
+    // Cached views are scoped by the dynamic induction variables that
+    // produced them. Closing the loop invalidates that execution's tiles.
+    scopes: Vec<usize>,
+    ready: Vec<(FusedValueRef, Window, u32)>,
+}
+
+type Scheduled<T> = Result<T, TiledProgramError>;
+
+impl<'a> Region<'a> {
+    fn new(dag: &'a TiledFusedDag, width: u64) -> Self {
+        Self {
+            dag, width, scopes: Vec::new(), ready: Vec::new(), views: Vec::new(), maps: Vec::new(), ops: Vec::new(),
+            atts: BTreeMap::new(), arguments: vec![None; dag.inputs.len()],
+            aliases: Vec::new(), outputs: Vec::new(),
         }
-        (FusedValueRef::StageOutput { stage: 1, output: 0 }, Some(br_ew.handoff_dtype))
-    } else {
-        (FusedValueRef::StageOutput { stage: 0, output: 0 }, None)
+    }
+
+    fn view(&mut self, dtype: ScalarDType, shape: &[u64], space: MemorySpace, output: bool) -> u32 {
+        let id = self.views.len() as u32;
+        let axes = if shape.len() == 1 { &["i"][..] } else { &["i", "j"][..] };
+        self.views.push(TensorView::row_major(id, dtype, shape.to_vec(), axes, space, output));
+        id
+    }
+
+    fn local(&mut self, dtype: ScalarDType, tile: Window) -> u32 {
+        self.view(dtype, &tile.size, MemorySpace::Smem, false)
+    }
+
+    fn issue(&mut self, op: ScheduleOp, attachment: TileOpAttachment) {
+        self.atts.insert(self.ops.len(), attachment);
+        self.ops.push(op);
+    }
+
+    fn copy(&mut self, src: u32, dst: u32) {
+        let bytes = self.views[src as usize].bytes();
+        self.ops.push(ScheduleOp::AsyncCopy { src, dst, bytes, ring: None, slot: 0, role: 0, multicast_mask: 0 });
+    }
+
+    fn fence(&mut self) {
+        self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+    }
+
+    fn open(&mut self, trips: u64) -> Option<TileIndexSource> {
+        if trips == 1 { return None; }
+        let source = TileIndexSource::Loop(self.scopes.len() as u32);
+        self.scopes.push(self.ready.len());
+        self.ops.push(ScheduleOp::LoopStart { trip_count_hint: trips, role: 0 });
+        Some(source)
+    }
+
+    fn close(&mut self, source: Option<TileIndexSource>) {
+        if matches!(source, Some(TileIndexSource::Loop(_))) {
+            self.ready.truncate(self.scopes.pop().expect("balanced tile loop"));
+            self.ops.push(ScheduleOp::LoopEnd { role: 0 });
+        }
+    }
+
+    fn external(&mut self, input: usize, tile: Option<Window>) -> Scheduled<u32> {
+        let slot = &self.dag.inputs[input];
+        let shape = tile.as_ref().map_or(slot.shape.as_slice(), |t| &t.size);
+        if shape.len() != slot.shape.len() || shape.len() > 2 {
+            return Err(bad_dag("the input rank and the requested tile axes disagree"));
+        }
+        let id = self.view(slot.dtype, shape, MemorySpace::Gmem, false);
+        if let Some(t) = tile {
+            self.maps.push(t.mapping(id, slot.shape.clone()));
+        }
+        match self.arguments[input] {
+            Some(first) => self.aliases.push((id, first)),
+            None => self.arguments[input] = Some(id),
+        }
+        Ok(id)
+    }
+
+    fn cast(&mut self, value: u32, tile: Window, dtype: ScalarDType) -> u32 {
+        if self.views[value as usize].dtype == dtype { return value; }
+        let next = self.local(dtype, tile);
+        self.ops.push(ScheduleOp::elementwise(vec![value], next, 0));
+        next
+    }
+
+    fn publish(&mut self, source: FusedValueRef, value: u32, tile: Window) -> Scheduled<()> {
+        for (index, result) in self.dag.outputs.iter().enumerate().filter(|(_, o)| o.source == source) {
+            if result.shape.len() != 2 { return Err(bad_dag("matrix result must have two physical axes")); }
+            let id = self.view(result.dtype, &tile.size, MemorySpace::Gmem, true);
+            self.maps.push(tile.mapping(id, result.shape.clone()));
+            self.outputs.push((index, id));
+            let rounded = self.cast(value, tile, result.dtype);
+            self.fence();
+            if self.dag.bridges.iter().any(|b| b.placement == BridgePlacement::ReduceAcrossGrid
+                && matches!(source, FusedValueRef::StageOutput { stage, .. } if stage == b.consumer_stage)) {
+                self.atts.insert(self.ops.len(), TileOpAttachment::Drain(DrainMode::ReduceAdd));
+            }
+            self.copy(rounded, id);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, stage: usize, operand: usize, tile: Window) -> Scheduled<u32> {
+        let source = self.dag.stages[stage].operands[operand];
+        let bridge = match source {
+            FusedValueRef::StageOutput { stage: prev, output } => {
+                let edge = expect_bridge(self.dag, prev, output, stage as u32, operand as u32, "tile edge")?;
+                reject_tmem_bridge(edge, "streamed tile")?;
+                Some(edge)
+            }
+            FusedValueRef::ExternalInput(_) => None,
+        };
+        let hit = self.ready.iter().find(|&&(v, t, _)| v == source && t == tile).map(|&(_, _, id)| id);
+        let logical = if let Some(id) = hit { id } else {
+            let id = match source {
+                FusedValueRef::ExternalInput(i) => {
+                    let global = self.external(i as usize, Some(tile))?;
+                    let local = self.local(self.dag.inputs[i as usize].dtype, tile);
+                    self.copy(global, local);
+                    local
+                }
+                FusedValueRef::StageOutput { stage: prev, output } => {
+                    let value = self.produce(prev as usize, tile)?;
+                    self.cast(value, tile, self.dag.stages[prev as usize].result_dtypes[output as usize])
+                }
+            };
+            self.ready.push((source, tile, id));
+            id
+        };
+        Ok(bridge.map_or(logical, |b| self.cast(logical, tile, b.handoff_dtype)))
+    }
+
+    /// Multilane pointwise programs admit distinct inputs and packed
+    /// column partitions. Each lane reads its own origin before arithmetic.
+    fn lower_lanes(&mut self, stage: usize, tile: Window, program: &crate::hook_ir::Program) -> Scheduled<u32> {
+        use crate::hook_ir::{Binary, Builder, Dtype, Node};
+        use crate::tile_graph::ElementwiseBinOp;
+        let op = &self.dag.stages[stage];
+        let [rows, cols] = *op.result_shapes[0].as_slice() else { return Err(bad_dag("expected matrix hook")); };
+        let packed = op.operands.len() == 1;
+        let count = usize::from(program.lanes());
+        let width = if packed { cols.checked_mul(count as u64).ok_or_else(|| bad_dag("packed extent"))? } else { cols };
+        if (!packed && op.operands.len() != count) || !program.sides().is_empty()
+            || op.operands.iter().any(|&v| self.dag.shape(v) != [rows, width]) {
+            return Err(bad_dag("pointwise lane geometry does not match the bound operands"));
+        }
+        let mut values: Vec<u32> = Vec::with_capacity(program.nodes().len());
+        let invalid = |e| bad_dag(format!("invalid pointwise operation: {e}"));
+        for &node in program.nodes() {
+            let result = match node {
+                Node::Lane(lane) => {
+                    let mut window = tile;
+                    let operand = if packed {
+                        window.offset[1] += cols * u64::from(lane);
+                        0
+                    } else { usize::from(lane) };
+                    self.read(stage, operand, window)?
+                }
+                Node::Unary(_, x) | Node::Round(_, x) => {
+                    let mut builder = Builder::new(1);
+                    let input = builder.lane(0).map_err(invalid)?;
+                    let expr = match node {
+                        Node::Unary(op, _) => builder.unary(op, input),
+                        Node::Round(dtype, _) => builder.round(dtype, input),
+                        _ => return Err(bad_dag("unknown unary operation")),
+                    }.map_err(invalid)?;
+                    builder.output(expr, Dtype::F32).map_err(invalid)?;
+                    let result = self.local(ScalarDType::F32, tile);
+                    let hook = builder.finish().map_err(invalid)?;
+                    self.issue(ScheduleOp::elementwise(vec![values[x.index()]], result, 0),
+                        TileOpAttachment::Hook { program_canonical: hook.canonical() });
+                    result
+                }
+                Node::Binary(binary, a, b) => {
+                    let kind = match binary {
+                        Binary::Add => ElementwiseBinOp::Add,
+                        Binary::Sub => ElementwiseBinOp::Sub,
+                        Binary::Mul => ElementwiseBinOp::Mul,
+                        _ => return Err(bad_dag("no tile binary instruction for this operation")),
+                    };
+                    let result = self.local(ScalarDType::F32, tile);
+                    self.issue(ScheduleOp::elementwise(vec![values[a.index()], values[b.index()]], result, 0),
+                        TileOpAttachment::ElementwiseOp(kind));
+                    result
+                }
+                _ => return Err(bad_dag("expected lane, unary or binary tile instruction")),
+            };
+            values.push(result);
+        }
+        let output = values[program.outputs()[0].value.index()];
+        Ok(self.cast(output, tile, op.result_dtypes[0]))
+    }
+
+    fn produce(&mut self, stage: usize, tile: Window) -> Scheduled<u32> {
+        let op = &self.dag.stages[stage];
+        let dt = op.result_dtypes[0];
+        match &op.kind {
+            FusedStageKind::Gemm { .. } => {
+                let (m, n, k, transpose) = resolve_gemm(op, "region product")?;
+                let tr = |window: Window| if transpose { window.transpose() } else { window };
+                let lhs_shape = self.dag.shape(op.operands[0]);
+                let rhs_shape = self.dag.shape(op.operands[1]);
+                if lhs_shape != [m, k] || rhs_shape != tr(Window { size: [k,n], index: [None;2], offset: [0;2] }).size
+                    || op.result_shapes[0] != [m,n] {
+                    return Err(bad_dag("matrix dimensions must agree at each contraction"));
+                }
+                // Reduction strips must be exact: applying e.g. exp to
+                // a padded zero would manufacture nonzero K contributions.
+                let whole = matches!(op.operands[0], FusedValueRef::StageOutput { stage, .. }
+                    if matches!(self.dag.stages[stage as usize].kind, FusedStageKind::RowReduce { .. }));
+                let reduction = if whole { k } else { exact_strip(k, self.width) };
+                let trips = k / reduction;
+                let state = (trips > 1).then(|| {
+                    let id = self.local(ScalarDType::F32, tile);
+                    self.ops.push(ScheduleOp::GenericStore { dst: id, role: 0, space: MemorySpace::Smem });
+                    self.fence();
+                    id
+                });
+                let inner = self.open(trips);
+                let [rows, cols] = tile.size;
+                let lhs = self.read(stage, 0, Window { size: [rows, reduction], index: [tile.index[0], inner], offset: [tile.offset[0], 0] })?;
+                let rhs = self.read(stage, 1, tr(Window { size: [reduction, cols], index: [inner, tile.index[1]], offset: [0, tile.offset[1]] }))?;
+                if self.views[lhs as usize].dtype != self.views[rhs as usize].dtype {
+                    return Err(bad_dag("product inputs require an explicit common handoff type"));
+                }
+                self.fence();
+                let acc = self.local(ScalarDType::F32, tile);
+                self.issue(ScheduleOp::Product {
+                    lhs, rhs, acc, m: rows as u32, n: cols as u32, k: reduction as u32, cta_group: 1, role: 0,
+                }, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: transpose });
+                if let Some(state) = state {
+                    self.ops.push(ScheduleOp::ScanStep { state, input: acc, output: state, role: 0 });
+                }
+                self.close(inner);
+                Ok(state.unwrap_or(acc))
+            }
+            FusedStageKind::Elementwise { hook_program } => {
+                use crate::hook_ir::Program;
+                let hook = Program::parse(hook_program).map_err(|e| bad_dag(format!("invalid pointwise program: {e}")))?;
+                let [out] = hook.outputs() else { return Err(bad_dag("each tile has one pointwise result")); };
+                if out.summed.is_some() { return Err(bad_dag("row sums need a reduction domain")); }
+                if hook.lanes() > 1 {
+                    return self.lower_lanes(stage, tile, &hook);
+                }
+                if op.result_shapes[0] != self.dag.shape(op.operands[0])
+                    || hook.lanes() != 1 || hook.sides().len() + 1 != op.operands.len() {
+                    return Err(bad_dag("pointwise lane or side mismatch"));
+                }
+                let mut inputs = vec![self.read(stage, 0, tile)?];
+                for &side in &op.operands[1..] {
+                    let (i, _) = expect_ext(self.dag, side, "element side")?;
+                    inputs.push(self.external(i, None)?);
+                }
+                let result = self.local(dt, tile);
+                self.issue(ScheduleOp::elementwise(inputs, result, 0),
+                    TileOpAttachment::Hook { program_canonical: hook_program.clone() });
+                Ok(result)
+            }
+            FusedStageKind::RowReduce { mode: RowReduceMode::RmsNorm { eps_bits }, has_weight } => {
+                if op.result_shapes[0].get(1).copied() != Some(tile.size[1]) {
+                    return Err(bad_dag("normalization requires the complete row statistic"));
+                }
+                let src = self.read(stage, 0, tile)?;
+                let weight_view = if *has_weight {
+                    let (i, slot) = expect_ext(self.dag, op.operands[1], "weight")?;
+                    let global = self.external(i, None)?;
+                    let weight = self.view(slot.dtype, &slot.shape, MemorySpace::Smem, false);
+                    self.copy(global, weight);
+                    Some(weight)
+                } else { None };
+                let dst = self.local(dt, tile);
+                self.issue(ScheduleOp::Reduce { src, dst, axis: 1, role: 0 },
+                    TileOpAttachment::Reduce(ReduceKind::RmsNorm { weight_view, inv_view: None, eps_bits: *eps_bits }));
+                self.fence();
+                Ok(dst)
+            }
+            _ => Err(bad_dag("this producer requires its head or sequence domain")),
+        }
+    }
+
+    fn lower(mut self, name: &str, rows: u64, cols: u64, tile_rows: u64, tile_cols: u64) -> Scheduled<TiledProgram> {
+        // Every export has its own sweep. A broadcast producer may be
+        // replayed in several consumer windows, but only this sweep can
+        // write its storage. The column loop makes the row owner unique.
+        let owners = self.dag.outputs.len() > 1;
+        let count = cols / exact_strip(cols, tile_cols);
+        for (i, export) in self.dag.outputs.iter().enumerate() {
+            if self.dag.outputs[..i].iter().any(|prior| prior.source == export.source) { continue; }
+            let FusedValueRef::StageOutput { stage, output: 0 } = export.source else {
+                return Err(bad_dag("a streamed result needs a stage owner"));
+            };
+            let [m,n] = *export.shape.as_slice() else { return Err(bad_dag("matrix export axes")); };
+            if rows != m { return Err(bad_dag("all materialized results must share the grid's row axis")); }
+            let width = exact_strip(n, tile_cols);
+            let columns = if owners { self.open(n.div_ceil(width)) } else { Some(TileIndexSource::Grid(GridAxis::Y)) };
+            let tile = Window {
+                size: [tile_rows, width], index: [Some(TileIndexSource::Grid(GridAxis::X)), columns], offset: [0;2],
+            };
+            let result = self.produce(stage as usize, tile)?;
+            self.publish(export.source, result, tile)?;
+            self.close(columns);
+        }
+        let args = self.arguments.iter().enumerate().filter_map(|(i,id)| id.map(|id| (i,id))).collect::<Vec<_>>();
+        let mut aliases = Vec::new();
+        self.views.retain(|view| {
+            if self.aliases.iter().any(|&(id, _)| view.id == id) {
+                aliases.push(view.clone());
+                false
+            } else { true }
+        });
+        finish_gmem_order(&mut self.views, &self.maps, self.dag, &args, &self.outputs)?;
+        self.views.extend(aliases);
+        let gx = u32::try_from(rows.div_ceil(tile_rows)).map_err(|_| bad_dag("row grid overflow"))?;
+        let gy = if owners { 1 } else { u32::try_from(count).map_err(|_| bad_dag("column grid overflow"))? };
+        let schedule = KernelSchedule::uniform_single_role(
+            name, KernelFamily::Gemm, LaunchVariant::Main, [gx, gy, 1], 128, self.views, self.ops,
+        );
+        let mut program = TiledProgram {
+            schedule, grid_remap: GridRemap::Identity, tile_maps: self.maps,
+            op_attachments: self.atts, physical_layout: None,
+        };
+        for (alias, base) in self.aliases { program = program.with_shared_backing(alias, base); }
+        Ok(program)
+    }
+}
+
+impl TiledFusedDag {
+    fn shape(&self, source: FusedValueRef) -> &[u64] {
+        match source {
+            FusedValueRef::ExternalInput(i) => &self.inputs[i as usize].shape,
+            FusedValueRef::StageOutput { stage, output } => &self.stages[stage as usize].result_shapes[output as usize],
+        }
+    }
+}
+
+fn tile_extents(extent: u64, panel: u64, atom: u64) -> impl Iterator<Item = u64> {
+    std::iter::once(extent.min(panel)).chain(
+        std::iter::successors(Some(panel), move |&n| (n / 2 >= atom).then_some(n / 2))
+            .filter(move |&n| n < extent.min(panel)),
+    )
+}
+
+fn exact_strip(size: u64, width: u64) -> u64 {
+    (1..=width.min(size)).rev().find(|&n| size.is_multiple_of(n)).unwrap_or(1)
+}
+
+fn streamed_region(name: &str, dag: &TiledFusedDag, caps: &TargetCapabilities) -> Scheduled<TiledProgram> {
+    let [rows, cols] = *dag.stages.last().ok_or_else(|| bad_dag("missing root"))?.result_shapes[0].as_slice() else {
+        return Err(bad_dag("expected two axes at the contraction boundary"));
     };
-    let FusedValueRef::StageOutput { stage: mid_ps, output: mid_po } = mid_src else { unreachable!() };
-    let bridge_in_g2 = expect_bridge(dag, mid_ps, mid_po, g2_idx as u32, 0, "GemmChain -> G2 LHS")?;
-    let a_dt = a_slot.dtype;
-    if w1_slot.dtype != a_dt {
-        return Err(bad_dag("GemmChain W1 dtype must match A dtype"));
+    let mut shape = [rows, cols, dag.stages.iter().filter_map(|s| match s.kind {
+        FusedStageKind::Gemm { k, .. } => Some(k), _ => None,
+    }).max().unwrap_or(cols)];
+    // Each live accumulator costs at least one FP32 word per element.
+    // Start at a physically possible square and shrink by the currently
+    // largest axis until all aligned SMEM views fit simultaneously.
+    let side = (caps.max_smem_bytes / 4).isqrt().max(1).next_power_of_two();
+    for dim in &mut shape { *dim = (*dim).min(side); }
+    loop {
+        let [tm, tn, width] = shape;
+        let program = Region::new(dag, width).lower(name, rows, cols, tm, tn)?;
+        let sizes: Vec<_> = program.schedule.views.iter().filter(|v| v.space == MemorySpace::Smem)
+            .map(TensorView::bytes).collect();
+        let bytes = crate::plan::allocated_smem(&sizes) + crate::plan::SMEM_ALIGNMENT;
+        if bytes <= caps.max_smem_bytes { return Ok(program); }
+        let Some(axis) = shape.iter_mut().filter(|n| **n > 1).max_by_key(|n| **n) else {
+            return Err(bad_dag(format!("smallest live tile needs {bytes} shared bytes")));
+        };
+        *axis = axis.div_ceil(2);
     }
-    let h_dt = bridge_in_g2.handoff_dtype;
-    if w2_slot.dtype != h_dt {
-        return Err(bad_dag("GemmChain W2 dtype must match bridge handoff_dtype"));
+}
+
+/// Direct TS transfer is useful when both inputs fit in one issue.
+fn ts_panel(n: u64, bridge: &FusedBridge) -> u64 {
+    // 128-byte minor rows. A materialized intermediate has a unique
+    // CTA owner, so both halves of its 128-column drain can run together.
+    let lanes = crate::plan::SMEM_ALIGNMENT / bridge.handoff_dtype.byte_size_of(1);
+    let panels = if bridge.placement == BridgePlacement::OnChipAndMaterialize { 2 } else { 1 };
+    n.min(lanes * panels)
+}
+
+fn eligible_tmem_chain(dag: &TiledFusedDag, caps: &TargetCapabilities) -> bool {
+    let FusedStageKind::Gemm { m, n, k, .. } = dag.stages[0].kind else { return false };
+    let FusedStageKind::Gemm { n: out, .. } = dag.stages[1].kind else { return false };
+    let bridge = &dag.bridges[0];
+    let cols = ts_panel(out, bridge);
+    if dag.inputs.len() != 3 && bridge.space == BridgeSpace::Auto { return false; }
+    if caps.max_tmem_columns == 0 || !m.is_multiple_of(128)
+        || bridge.consumer_operand != 0 || k > 128 || !k.is_multiple_of(16) || n > 128 || !n.is_multiple_of(16)
+        || !cols.is_multiple_of(8) || bridge.space == BridgeSpace::Smem
+        || (bridge.placement == BridgePlacement::OnChipAndMaterialize && out != cols)
+        || !matches!(bridge.handoff_dtype, ScalarDType::F16 | ScalarDType::Bf16)
+        || dag.stages[0].result_dtypes[0] != bridge.handoff_dtype
+    { return false; }
+    let FusedValueRef::ExternalInput(i) = dag.stages[0].operands[0] else { return false };
+    let dt = dag.inputs[i as usize].dtype;
+    let used = crate::plan::allocated_smem(&[dt.byte_size_of(128*k), dt.byte_size_of(k*n),
+        4 * 128 * n, bridge.handoff_dtype.byte_size_of(128*n), bridge.handoff_dtype.byte_size_of(n*cols)]);
+    let tmem = checked_tmem_alloc_ncols((n/2 + cols).max(n) as u32);
+    used + crate::plan::SMEM_ALIGNMENT <= caps.max_smem_bytes && tmem.is_ok_and(|c| c <= caps.max_tmem_columns)
+}
+
+fn tmem_chain(name: &str, dag: &TiledFusedDag) -> Scheduled<TiledProgram> {
+    let g2_idx = 1;
+    let (m, n1, k1, tb1) = resolve_gemm(&dag.stages[0], "TS producer")?;
+    let (m2, n2, k2, tb2) = resolve_gemm(&dag.stages[g2_idx], "TS consumer")?;
+    if m != m2 || n1 != k2 { return Err(bad_dag("incompatible TS product shapes")); }
+    let (a_in, a_slot) = expect_ext(dag, dag.stages[0].operands[0], "A")?;
+    let (w1_in, w1_slot) = expect_ext(dag, dag.stages[0].operands[1], "W1")?;
+    let (w2_in, w2_slot) = expect_ext(dag, dag.stages[g2_idx].operands[1], "W2")?;
+    let mid_src = FusedValueRef::StageOutput { stage: 0, output: 0 };
+    let bridge_in_g2 = expect_bridge(dag, 0, 0, 1, 0, "TS handoff")?;
+    let (a_dt, h_dt) = (a_slot.dtype, bridge_in_g2.handoff_dtype);
+    if a_dt != w1_slot.dtype || h_dt != w2_slot.dtype {
+        return Err(bad_dag("incompatible TS operand types"));
     }
     let y_src = FusedValueRef::StageOutput { stage: g2_idx as u32, output: 0 };
     let out_slot = dag
@@ -1059,65 +1480,16 @@ fn build_gemm_chain_program(
         return Err(bad_dag("ReduceAcrossGrid requires F32 output dtype"));
     }
 
-    let tm: u64 = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) {
-        128
-    } else if m >= 64 && m.is_multiple_of(64) {
-        64
-    } else {
-        m.min(64)
-    };
-    let tn1 = n1;
+    let (tm, tn1, tk1, tn2) = (128, n1, k1, ts_panel(n2, bridge_in_g2));
     let materialize_mid = want_mid_out;
-    // When materializing `H`, keep one CTA per M-tile (`gy = 1`) so only one CTA writes `mid_g`
-    // (avoiding duplicate Y writers rejected by `tile_graph.rs`) and step `N2` inside the CTA.
-    let tn2 = if materialize_mid { n2.min(128) } else { n2.min(64) };
-    let tk1 = if caps.max_tmem_columns > 0 && k1 <= 128 && n1 <= 64 {
-        k1
-    } else {
-        k1.min(64)
-    };
-    if !n1.is_multiple_of(16) || !k1.is_multiple_of(16) || !n2.is_multiple_of(8) {
-        return Err(bad_dag("Gemm chain requires K1%16==0, N1%16==0, N2%8==0"));
-    }
-    let gx = u32::try_from(m.div_ceil(tm)).map_err(|_| bad_dag("grid X overflow"))?;
-    let n2_tiles = n2.div_ceil(tn2);
-    let n2_in_loop = materialize_mid && n2_tiles > 1;
-    let gy = if n2_in_loop {
-        1u32
-    } else {
-        u32::try_from(n2_tiles).map_err(|_| bad_dag("grid Y overflow"))?
-    };
+    let gx = u32::try_from(m / tm).map_err(|_| bad_dag("grid X overflow"))?;
+    let gy = u32::try_from(n2.div_ceil(tn2)).map_err(|_| bad_dag("grid Y overflow"))?;
     let threads = 128u32;
-
     let a_bytes = a_dt.byte_size_of(tm * tk1);
     let w1_bytes = a_dt.byte_size_of(tk1 * tn1);
     let w2_bytes = h_dt.byte_size_of(tn1 * tn2);
     let h_f32_bytes = ScalarDType::F32.byte_size_of(tm * tn1);
     let h_dt_bytes = h_dt.byte_size_of(tm * tn1);
-    let ew_pre_bytes = ew_in_dt
-        .filter(|&edt| edt != ScalarDType::F32)
-        .map_or(0u64, |edt| edt.byte_size_of(tm * tn1));
-    let ts_smem_est = a_bytes
-        + w1_bytes
-        + h_f32_bytes
-        + ew_pre_bytes
-        + h_dt_bytes
-        + w2_bytes
-        + 4096;
-
-    let use_tmem_ts = !n2_in_loop
-        && k1 == tk1
-        && caps.max_tmem_columns > 0
-        && tm == 128
-        && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16)
-        && matches!(bridge_in_g2.space, BridgeSpace::Auto | BridgeSpace::Tmem)
-        && n1 <= 128
-        && tn2 <= 128
-        && ts_smem_est <= caps.max_smem_bytes;
-    if bridge_in_g2.space == BridgeSpace::Tmem && !use_tmem_ts {
-        return Err(bad_dag("GemmChain: BridgeSpace::Tmem requested but shape/target/options cannot lower TS TMEM"));
-    }
-
     let (w1_shape, w1_gshape) = rhs_tile_and_global_shape(tb1, tk1, tn1, k1, n1);
     let (w2_shape, w2_gshape) = rhs_tile_and_global_shape(tb2, tn1, tn2, n1, n2);
     if a_slot.shape != [m, k1] || w1_slot.shape != w1_gshape || w2_slot.shape != w2_gshape {
@@ -1142,7 +1514,7 @@ fn build_gemm_chain_program(
         id
     });
 
-    if use_tmem_ts {
+    {
         let h_f32_s = views.len() as u32;
         views.push(TensorView::row_major(h_f32_s, ScalarDType::F32, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
         let h_cast_s = views.len() as u32;
@@ -1174,21 +1546,7 @@ fn build_gemm_chain_program(
         }
         ops.push(ScheduleOp::AsyncCopy { src: h_f32_tmem, dst: h_f32_s, ring: None, slot: 0, bytes: h_f32_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: cols_stage1, cta_group: 1, role: 0 });
-        let ew_src = if let Some(edt) = ew_in_dt
-            && edt != ScalarDType::F32
-        {
-            let h_pre_ew = views.len() as u32;
-            views.push(TensorView::row_major(h_pre_ew, edt, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
-            ops.push(ScheduleOp::elementwise(vec![h_f32_s], h_pre_ew, 0));
-            h_pre_ew
-        } else {
-            h_f32_s
-        };
-        let ew_op = ops.len();
-        ops.push(ScheduleOp::Elementwise { inputs: vec![ew_src], output: h_cast_s, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
-        if let Some(hook) = mid_hook {
-            atts.insert(ew_op, TileOpAttachment::Hook { program_canonical: hook.to_owned() });
-        }
+        ops.push(ScheduleOp::elementwise(vec![h_f32_s], h_cast_s, 0));
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
         if let Some(mg) = mid_g_id {
             ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
@@ -1216,91 +1574,13 @@ fn build_gemm_chain_program(
             atts.insert(drain_op, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
         }
         ops.push(ScheduleOp::TmemDealloc { alloc_id: 1, columns: cols_stage2, cta_group: 1, role: 0 });
-    } else {
-        let h_partial = views.len() as u32;
-        views.push(TensorView::row_major(h_partial, ScalarDType::F32, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
-        let h_state = views.len() as u32;
-        views.push(TensorView::row_major(h_state, ScalarDType::F32, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
-        let h_scan = views.len() as u32;
-        views.push(TensorView::row_major(h_scan, ScalarDType::F32, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
-        let h_mid = views.len() as u32;
-        views.push(TensorView::row_major(h_mid, h_dt, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
-        let w2_s = views.len() as u32;
-        views.push(TensorView::row_major(w2_s, h_dt, w2_shape, &["k", "n"], MemorySpace::Smem, false));
-        let o_s = views.len() as u32;
-        views.push(TensorView::row_major(o_s, ScalarDType::F32, vec![tm, tn2], &["m", "n"], MemorySpace::Smem, false));
-
-        let k1_tiles = k1.div_ceil(tk1);
-        ops.push(ScheduleOp::GenericStore { dst: h_state, space: MemorySpace::Smem, role: 0 });
-        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-        if !n2_in_loop {
-            ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
-        }
-        ops.push(ScheduleOp::LoopStart { trip_count_hint: k1_tiles, role: 0 });
-        ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-        ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: w1_bytes, role: 0, multicast_mask: 0 });
-        let p1_op = ops.len();
-        ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: h_partial, m: tm as u32, n: tn1 as u32, k: tk1 as u32, cta_group: 1, role: 0 });
-        if tb1 {
-            atts.insert(p1_op, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
-        }
-        ops.push(ScheduleOp::ScanStep { state: h_state, input: h_partial, output: h_scan, role: 0 });
-        ops.push(ScheduleOp::LoopEnd { role: 0 });
-
-        let ew_src = if let Some(edt) = ew_in_dt
-            && edt != ScalarDType::F32
-        {
-            let h_pre_ew = views.len() as u32;
-            views.push(TensorView::row_major(h_pre_ew, edt, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
-            ops.push(ScheduleOp::elementwise(vec![h_state], h_pre_ew, 0));
-            h_pre_ew
-        } else {
-            h_state
-        };
-        let ew_op = ops.len();
-        ops.push(ScheduleOp::Elementwise { inputs: vec![ew_src], output: h_mid, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
-        if let Some(hook) = mid_hook {
-            atts.insert(ew_op, TileOpAttachment::Hook { program_canonical: hook.to_owned() });
-        }
-        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-        if let Some(mg) = mid_g_id {
-            ops.push(ScheduleOp::AsyncCopy { src: h_mid, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
-        }
-        if n2_in_loop {
-            ops.push(ScheduleOp::LoopStart { trip_count_hint: n2_tiles, role: 0 });
-            ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
-        }
-        push_proj_product_and_drain(
-            &mut ops, &mut atts, (h_mid, w2_s, o_s, 3), (tm as u32, tn2 as u32, tn1 as u32), tb2, bridge_in_g2.placement, out_dt,
-        )?;
-        if n2_in_loop {
-            ops.push(ScheduleOp::LoopEnd { role: 0 });
-        }
     }
-
-    let n2_src = if n2_in_loop { TileIndexSource::Loop(0) } else { TileIndexSource::Grid(GridAxis::Y) };
+    let n2_src = TileIndexSource::Grid(GridAxis::Y);
     let mut tile_maps = vec![
-        ViewTileMap {
-            view_id: 0,
-            global_shape: vec![m, k1],
-            mappings: if use_tmem_ts {
-                vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm }]
-            } else {
-                vec![
-                    TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm },
-                    TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk1 },
-                ]
-            },
-        },
-        ViewTileMap {
-            view_id: 1,
-            global_shape: w1_gshape,
-            mappings: if use_tmem_ts {
-                vec![]
-            } else {
-                vec![TileDimMap { axis: usize::from(tb1), source: TileIndexSource::Loop(0), step: tk1 }]
-            },
-        },
+        ViewTileMap { view_id: 0, global_shape: vec![m, k1], mappings: vec![
+            TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm },
+        ] },
+        ViewTileMap { view_id: 1, global_shape: w1_gshape, mappings: Vec::new() },
         ViewTileMap {
             view_id: 2,
             global_shape: w2_gshape,
@@ -1327,12 +1607,9 @@ fn build_gemm_chain_program(
     let out_bindings = match_declared_outputs(dag, &produced)?;
     finish_gmem_order(&mut views, &tile_maps, dag, &[(a_in, 0), (w1_in, 1), (w2_in, 2)], &out_bindings)?;
 
-    let mut sched = KernelSchedule::uniform_single_role(
+    let sched = KernelSchedule::uniform_single_role(
         name, KernelFamily::Gemm, LaunchVariant::Main, [gx, gy, 1], threads, views, ops,
     );
-    if dag.accurate {
-        sched.precision = crate::ir::PrecisionMode::Accurate;
-    }
     Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None })
 }
 
@@ -1377,18 +1654,12 @@ fn build_row_reduce_gemm_program(
     has_weight: bool,
     caps: &TargetCapabilities,
 ) -> Result<TiledProgram, TiledProgramError> {
-    if dag.accurate {
-        return Err(bad_dag("RowReduce -> Gemm does not yet support accurate=true"));
-    }
     let RowReduceMode::RmsNorm { eps_bits } = mode else {
         return Err(bad_dag("RowReduce -> Gemm currently lowers RowReduceMode::RmsNorm"));
     };
     let (m, n, k, tb) = resolve_gemm(&dag.stages[1], "RowReduce -> Gemm stage 1")?;
     let bridge = expect_bridge(dag, 0, 0, 1, 0, "RowReduce -> Gemm")?;
     reject_tmem_bridge(bridge, "RowReduce -> Gemm")?;
-    if bridge.placement == BridgePlacement::OnChipAndMaterialize {
-        return Err(bad_dag("RowReduce -> Gemm does not support OnChipAndMaterialize"));
-    }
     let (x_in, x_slot) = expect_ext(dag, dag.stages[0].operands[0], "RowReduce X")?;
     let gamma_in = if has_weight {
         let (gi, gs) = expect_ext(dag, dag.stages[0].operands[1], "RowReduce gamma")?;
@@ -1433,33 +1704,16 @@ fn build_row_reduce_gemm_program(
         if n >= 128 && n.is_multiple_of(128) {
             tile_candidates.push((128, 128));
         }
-        for &cn_cap in &[64u64, 32, 16, 8] {
-            let cn = n.min(cn_cap);
-            if cn > 0 && !tile_candidates.contains(&(128, cn)) {
-                tile_candidates.push((128, cn));
-            }
+        for cn in tile_extents(n, 64, 8) {
+            tile_candidates.push((128, cn));
         }
     }
-    let mut m_choices: Vec<u64> = Vec::new();
-    for &cm_cap in &[64u64, 32, 16, 8, 4, 2, 1] {
-        let cm = m.min(cm_cap);
-        if cm > 0 && !m_choices.contains(&cm) {
-            m_choices.push(cm);
-        }
-    }
-    let mut n_choices: Vec<u64> = Vec::new();
-    for &cn_cap in &[64u64, 32, 16, 8, 4, 2, 1] {
-        let cn = n.min(cn_cap);
-        if cn > 0 && !n_choices.contains(&cn) {
-            n_choices.push(cn);
-        }
-    }
-    let mut smem_candidates: Vec<(u64, u64)> = Vec::with_capacity(m_choices.len() * n_choices.len());
-    for &cm in &m_choices {
-        for &cn in &n_choices {
-            smem_candidates.push((cm, cn));
-        }
-    }
+    // Each shared panel comprises one 128-byte sector group. Enumerate
+    // smaller partitions down to a single element for scalar products.
+    let panel = crate::plan::SMEM_ALIGNMENT / norm_dt.byte_size_of(1);
+    let mut smem_candidates: Vec<_> = tile_extents(m, panel, 1)
+        .flat_map(|cm| tile_extents(n, panel, 1).map(move |cn| (cm, cn)))
+        .collect();
     smem_candidates.sort_by(|&(am, an), &(bm, bn)| {
         let a_tc = am.is_multiple_of(16) && an.is_multiple_of(8);
         let b_tc = bm.is_multiple_of(16) && bn.is_multiple_of(8);
@@ -1610,82 +1864,79 @@ fn build_row_reduce_gemm_program(
     Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None })
 }
 
-/// Lowers `Gemm -> Elementwise(hook)` epilogue fusion on top of `build_tiled_gemm_program`.
-fn build_gemm_epilogue_program(
-    name: &str,
-    dag: &TiledFusedDag,
-    hook_program: &str,
-    caps: &TargetCapabilities,
-) -> Result<TiledProgram, TiledProgramError> {
-    let (m, n, k, tb) = resolve_gemm(&dag.stages[0], "Gemm -> Elementwise stage 0")?;
-    let bridge = expect_bridge(dag, 0, 0, 1, 0, "Gemm -> Elementwise")?;
-    reject_tmem_bridge(bridge, "Gemm -> Elementwise")?;
-    if bridge.placement != BridgePlacement::OnChipOnly {
-        return Err(bad_dag("Gemm -> Elementwise requires OnChipOnly bridge"));
-    }
-    if dag.stages[1].operands.len() != 1 {
-        return Err(bad_dag("Gemm -> Elementwise currently supports unary (0-side) hook epilogues"));
-    }
-    let (a_in, a_slot) = expect_ext(dag, dag.stages[0].operands[0], "Gemm A")?;
-    let (b_in, b_slot) = expect_ext(dag, dag.stages[0].operands[1], "Gemm B")?;
-    let a_dt = a_slot.dtype;
-    let (_, b_gshape) = rhs_tile_and_global_shape(tb, k.min(64), n.min(64), k, n);
-    if a_slot.shape != [m, k] || b_slot.dtype != a_dt || b_slot.shape != b_gshape {
-        return Err(bad_dag("Gemm -> Elementwise input shape/dtype mismatch"));
-    }
-    let y_src = FusedValueRef::StageOutput { stage: 1, output: 0 };
-    if dag.outputs.len() != 1 || dag.outputs[0].source != y_src || dag.outputs[0].shape != [m, n] {
-        return Err(bad_dag("Gemm -> Elementwise expects single [M, N] output from stage 1"));
-    }
-    let out_dt = dag.outputs[0].dtype;
-    let tm = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) } as u32;
-    let tn = n.min(64) as u32;
-    let tk = k.min(64) as u32;
-    let mut prog = crate::tile_graph::build_tiled_gemm_program(
-        name, (m, n, k), (tm, tn, tk), a_dt, MemorySpace::Smem, 128, GridRemap::Identity, 1,
-    )?;
-    if tb {
-        for v in prog.schedule.views.iter_mut().filter(|v| v.id == 1 || v.id == 4) {
-            v.shape.swap(0, 1);
-        }
-        if let Some(tm_b) = prog.tile_maps.iter_mut().find(|t| t.view_id == 1) {
-            tm_b.global_shape.swap(0, 1);
-            for d in &mut tm_b.mappings {
-                d.axis = 1 - d.axis;
-            }
-        }
-        if let Some(p_idx) = prog.schedule.ops.iter().position(|o| matches!(o, ScheduleOp::Product { .. })) {
-            prog.op_attachments.insert(p_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
-        }
-    }
-    if let Some(v) = prog.schedule.views.iter_mut().find(|v| v.id == 2) {
-        v.dtype = out_dt;
-    }
-    if let Some(&ScheduleOp::AsyncCopy { src, dst, .. }) = prog.schedule.ops.last() {
-        let last_idx = prog.schedule.ops.len() - 1;
-        // Honor declared `bridge.handoff_dtype` rounding before entering the epilogue hook.
-        let hook_in = if bridge.handoff_dtype != ScalarDType::F32 {
-            let round_id = prog.schedule.views.iter().map(|v| v.id).max().unwrap_or(0) + 1;
-            prog.schedule.views.push(TensorView::row_major(
-                round_id, bridge.handoff_dtype, vec![u64::from(tm), u64::from(tn)], &["m", "n"], MemorySpace::Smem, false,
-            ));
-            prog.schedule.ops[last_idx] = ScheduleOp::elementwise(vec![src], round_id, 0);
-            let hook_idx = prog.schedule.ops.len();
-            prog.schedule.ops.push(ScheduleOp::elementwise(vec![round_id], dst, 0));
-            prog.op_attachments.insert(hook_idx, TileOpAttachment::Hook { program_canonical: hook_program.to_owned() });
-            round_id
-        } else {
-            prog.schedule.ops[last_idx] = ScheduleOp::elementwise(vec![src], dst, 0);
-            prog.op_attachments.insert(last_idx, TileOpAttachment::Hook { program_canonical: hook_program.to_owned() });
-            src
+/// Pointwise chains before a projection round at every logical edge,
+/// including conversions between different narrow storage formats.
+fn head_hooks(dag: &TiledFusedDag, from: usize, to: usize, final_dt: ScalarDType) -> Scheduled<Option<String>> {
+    use crate::hook_ir::{Builder, Dtype, Program};
+    let dtype = |dt| match dt {
+        ScalarDType::F32 => Ok(Dtype::F32), ScalarDType::F16 => Ok(Dtype::F16),
+        ScalarDType::Bf16 => Ok(Dtype::Bf16), ScalarDType::F8E4M3 => Ok(Dtype::F8E4M3),
+        ScalarDType::F8E5M2 => Ok(Dtype::F8E5M2), _ => Err(bad_dag("expected floating point head value")),
+    };
+    let invalid = |e| bad_dag(format!("invalid projection hook: {e}"));
+    let mut b = Builder::new(1);
+    let mut v = b.lane(0).map_err(invalid)?;
+    let mut current = dag.stages[from].result_dtypes[0];
+    if to == from && (current == final_dt || current == ScalarDType::F32) { return Ok(None); }
+    v = b.round(dtype(current)?, v).map_err(invalid)?;
+    for i in from+1..=to {
+        let op = &dag.stages[i];
+        let edge = expect_bridge(dag, i as u32-1, 0, i as u32, 0, "head pointwise")?;
+        reject_tmem_bridge(edge, "head pointwise")?;
+        let FusedStageKind::Elementwise { hook_program } = &op.kind else {
+            return Err(bad_dag("a projected head chain requires pointwise operands"));
         };
-        let _ = hook_in;
+        if edge.placement != BridgePlacement::OnChipOnly || op.operands.len() != 1
+            || op.result_shapes[0] != dag.stages[i-1].result_shapes[0] {
+            return Err(bad_dag("head pointwise value must have a private, shape-preserving edge"));
+        }
+        let p = Program::parse(hook_program).map_err(invalid)?;
+        if !matches!(p.outputs(), [o] if o.dtype == dtype(op.result_dtypes[0])?)
+            || p.nodes().iter().any(|n| matches!(n, crate::hook_ir::Node::Coordinate(_) | crate::hook_ir::Node::Index(_))) {
+            return Err(bad_dag("invalid head pointwise output type or coordinates"));
+        }
+        if current != edge.handoff_dtype {
+            v = b.round(dtype(edge.handoff_dtype)?, v).map_err(invalid)?;
+        }
+        v = b.inline_program(&p, &[v], &[]).map_err(invalid)?[0];
+        current = op.result_dtypes[0];
     }
-    finish_gmem_order(&mut prog.schedule.views, &prog.tile_maps, dag, &[(a_in, 0), (b_in, 1)], &[(0, 2)])?;
-    if dag.accurate {
-        prog.schedule.precision = crate::ir::PrecisionMode::Accurate;
+    b.output(v, dtype(final_dt)?).map_err(invalid)?;
+    Ok(Some(b.finish().map_err(invalid)?.canonical()))
+}
+
+fn head_region(name: &str, dag: &TiledFusedDag, caps: &TargetCapabilities) -> Scheduled<TiledProgram> {
+    let last = dag.stages.len() - 1;
+    let projection = dag.stages.iter().position(|op| matches!(op.kind, FusedStageKind::Gemm { .. }));
+    let mut body = dag.clone();
+    for result in &mut body.outputs {
+        if let FusedValueRef::StageOutput { stage, output: 0 } = &mut result.source
+            && *stage as usize == last {
+            *stage = 1;
+        }
     }
-    Ok(prog)
+    let Some(index) = projection else {
+        let post = head_hooks(dag, 0, last, dag.stages[last].result_dtypes[0])?
+            .ok_or_else(|| bad_dag("missing consumer of head output"))?;
+        body.stages.truncate(2);
+        let bridge = body.bridges.first_mut().ok_or_else(|| bad_dag("missing head edge"))?;
+        bridge.handoff_dtype = ScalarDType::F32;
+        return build_attention_post_program(name, &body, &post, caps);
+    };
+    let mut edge = expect_bridge(dag, index as u32-1, 0, index as u32, 0, "head projection")?.clone();
+    let pre = head_hooks(dag, 0, index-1, edge.handoff_dtype)?;
+    let post = head_hooks(dag, index, last, dag.stages[last].result_dtypes[0])?;
+    edge.producer_stage = 0;
+    edge.consumer_stage = 1;
+    body.bridges = vec![edge];
+    body.stages = vec![dag.stages[0].clone(), dag.stages[index].clone()];
+    body.stages[1].operands[0] = FusedValueRef::StageOutput { stage: 0, output: 0 };
+    let hooks = (pre.as_deref(), post.as_deref());
+    if matches!(body.stages[0].kind, FusedStageKind::Attention { .. }) {
+        build_attention_gemm_program(name, &body, caps, hooks)
+    } else {
+        build_recurrence_gemm_program(name, &body, hooks)
+    }
 }
 
 /// Lowers `Attention -> Elementwise(hook)` keeping the attention output tile on-chip.
@@ -1695,9 +1946,6 @@ fn build_attention_post_program(
     hook_program: &str,
     _caps: &TargetCapabilities,
 ) -> Result<TiledProgram, TiledProgramError> {
-    if dag.accurate {
-        return Err(bad_dag("Attention -> Elementwise does not yet support accurate=true"));
-    }
     let FusedStageKind::Attention {
         heads_q, heads_kv, head_dim, value_dim, scale_bits, causal, softcap_bits,
         window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd: false,
@@ -1829,6 +2077,7 @@ fn push_head_proj_n_loop(
     reduce_heads: bool,
     w_preloaded: bool,
     out_dt: ScalarDType,
+    post: Option<&str>,
 ) -> Result<(), TiledProgramError> {
     let placement = if reduce_heads {
         BridgePlacement::ReduceAcrossGrid
@@ -1842,6 +2091,12 @@ fn push_head_proj_n_loop(
         ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: w_bytes, role: 0, multicast_mask: 0 });
     }
     push_proj_product_and_drain(ops, atts, (o_cast_s, w_s, y_s, y_g), (m_tile, tn, k_dim), transpose_b, placement, out_dt)?;
+    if let Some(program) = post {
+        if reduce_heads { return Err(bad_dag("a nonlinear projection consumer requires the completed head sum")); }
+        let drain = ops.len() - 1;
+        ops[drain] = ScheduleOp::elementwise(vec![y_s], y_g, 0);
+        atts.insert(drain, TileOpAttachment::Hook { program_canonical: program.to_owned() });
+    }
     if n_tiles > 1 {
         ops.push(ScheduleOp::LoopEnd { role: 0 });
     }
@@ -1906,16 +2161,14 @@ fn build_attention_gemm_program(
     name: &str,
     dag: &TiledFusedDag,
     caps: &TargetCapabilities,
+    (pre, post): (Option<&str>, Option<&str>),
 ) -> Result<TiledProgram, TiledProgramError> {
-    if dag.accurate {
-        return Err(bad_dag("Attention -> Gemm does not yet support accurate=true"));
-    }
     let FusedStageKind::Attention {
         heads_q, heads_kv, head_dim, value_dim, scale_bits, causal, softcap_bits,
         window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd, lse_log2,
     } = dag.stages[0].kind
     else {
-        unreachable!()
+        return Err(bad_dag("projection producer is not attention"));
     };
     let (m, n, k, tb) = resolve_gemm(&dag.stages[1], "Attention -> Gemm stage 1")?;
     let bridge = expect_bridge(dag, 0, 0, 1, 0, "Attention -> Gemm")?;
@@ -2022,44 +2275,19 @@ fn build_attention_gemm_program(
     // over-budget layout). Overlaying dead KV-loop views (`q_s`/`o_s`, `s_s`/`pv_s`/`y_s`, and
     // `acc_s`/`w_s`) lets `D=128, 128Q x 64K x 64N` fit in <= 232,448 B on Blackwell (`tcgen05`)
     // and `D=256` fit cleanly in <= 232,448 B without spilling.
-    let mut tn_cands: Vec<u32> = Vec::with_capacity(3);
-    for cap_n in [64u64, 32, 16] {
-        let cand_tn = n.min(cap_n) as u32;
-        if cand_tn > 0 && !tn_cands.contains(&cand_tn) {
-            tn_cands.push(cand_tn);
-        }
-    }
-    let mut qk_cands: Vec<(u32, u32)> = Vec::with_capacity(12);
-    let mut push_qk = |tq: u32, tkv: u32| {
-        if tq > 0 && tkv > 0 && !qk_cands.contains(&(tq, tkv)) {
-            qk_cands.push((tq, tkv));
-        }
-    };
-    if caps.max_tmem_columns > 0
-        && seq_q >= 128
-        && seq_q.is_multiple_of(128)
+    let panel = crate::plan::SMEM_ALIGNMENT / h_dt.byte_size_of(1);
+    let tn_cands: Vec<_> = tile_extents(n, panel, 8).map(|x| x as u32).collect();
+    let can_use_tmem = caps.max_tmem_columns != 0 && seq_q.is_multiple_of(128)
         && matches!(io_dt, ScalarDType::Bf16 | ScalarDType::F16)
-        && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16)
-        && d64.is_multiple_of(16)
-    {
-        for cap_kv in [64u64, 32, 16] {
-            push_qk(128, seq_kv.min(cap_kv) as u32);
-        }
-    }
-    for (cap_q, cap_kv) in [
-        (64u64, 64u64),
-        (64, 32),
-        (64, 16),
-        (32, 32),
-        (32, 16),
-        (16, 16),
-    ] {
-        push_qk(seq_q.min(cap_q) as u32, seq_kv.min(cap_kv) as u32);
-    }
+        && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16) && d64.is_multiple_of(16);
+    let q_panel = if can_use_tmem { 128 } else { panel };
+    let qk_cands = tile_extents(seq_q, q_panel, 16).flat_map(|q| {
+        tile_extents(seq_kv, q.min(panel), 16).map(move |kv| (q as u32, kv as u32))
+    });
 
     let mut chosen: Option<TiledProgram> = None;
     let mut smallest_smem: u64 = u64::MAX;
-    'cand: for &(cand_tq, cand_tkv) in &qk_cands {
+    'cand: for (cand_tq, cand_tkv) in qk_cands {
         for &cand_tn in &tn_cands {
             let tq64 = u64::from(cand_tq);
             let tn64 = u64::from(cand_tn);
@@ -2076,7 +2304,7 @@ fn build_attention_gemm_program(
                 tile_q: cand_tq,
                 tile_kv: cand_tkv,
                 io_dtype: io_dt,
-                out_dtype: h_dt,
+                out_dtype: if pre.is_some() { ScalarDType::F32 } else { h_dt },
                 scale_bits,
                 softcap_bits,
                 causal,
@@ -2232,10 +2460,18 @@ fn build_attention_gemm_program(
                 return Err(bad_dag("missing FlashAttention intermediate views for Attention -> Gemm"));
             };
             prog.schedule.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+            let operand = if let Some(program) = pre {
+                let next = y_s + 1;
+                prog.schedule.views.push(TensorView::row_major(next, h_dt, vec![tq64, d64], &["q","d"], MemorySpace::Smem, false));
+                prog.op_attachments.insert(prog.schedule.ops.len(), TileOpAttachment::Hook { program_canonical: program.to_owned() });
+                prog.schedule.ops.push(ScheduleOp::elementwise(vec![o_s], next, 0));
+                prog.schedule.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+                next
+            } else { o_s };
             push_head_proj_n_loop(
                 &mut prog.schedule.ops,
                 &mut prog.op_attachments,
-                (w_g, w_s, o_s, y_s, o_g),
+                (w_g, w_s, operand, y_s, o_g),
                 (cand_tq, cand_tn, head_dim),
                 n_tiles,
                 w_bytes,
@@ -2243,6 +2479,7 @@ fn build_attention_gemm_program(
                 heads_q > 1 || bridge.placement == BridgePlacement::ReduceAcrossGrid,
                 false,
                 y_out_slot.dtype,
+                post,
             )?;
 
             let mut in_bindings = vec![(q_in, gmem_ins[0]), (k_in, gmem_ins[1]), (v_in, gmem_ins[2]), (w_in, w_g)];
@@ -2325,11 +2562,8 @@ fn build_attention_gemm_program(
 fn build_recurrence_gemm_program(
     name: &str,
     dag: &TiledFusedDag,
-    _caps: &TargetCapabilities,
+    (pre, post): (Option<&str>, Option<&str>),
 ) -> Result<TiledProgram, TiledProgramError> {
-    if dag.accurate {
-        return Err(bad_dag("Recurrence(ChunkO) -> Gemm does not yet support accurate=true"));
-    }
     let FusedStageKind::Recurrence {
         kind: FusedRecurrenceKind::ChunkO,
         chunk_size,
@@ -2629,6 +2863,9 @@ fn build_recurrence_gemm_program(
         role: 0,
     });
     ops.push(ScheduleOp::elementwise(vec![o_inter_s, o_intra_s], o_s, 0));
+    if let Some(program) = pre {
+        atts.insert(ops.len(), TileOpAttachment::Hook { program_canonical: program.to_owned() });
+    }
     ops.push(ScheduleOp::elementwise(vec![o_s], o_cast_s, 0));
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
 
@@ -2643,6 +2880,7 @@ fn build_recurrence_gemm_program(
         heads_v > 1 || bridge.placement == BridgePlacement::ReduceAcrossGrid,
         w_preloaded,
         y_out_slot.dtype,
+        post,
     )?;
 
     let mut in_bindings = vec![(q_in, q_g), (k_in, k_g), (v_in, v_g), (h_in, h_g), (w_in, w_g)];
