@@ -285,11 +285,14 @@ fn staggered_sibling_replays_preserve_the_earlier_live_result() {
     let bytes = [10, 80, 90, 200, 10, 1];
     let scratch = BTreeMap::from([(1, 5), (2, 7)]);
     let costs = [(1, 1.0, Some(5)), (2, 1.0, Some(7))];
+    let analyzed = super::liveness::analyze_dag(&ops, &bytes, &[5]).unwrap();
     let (compact, units) = build_dag_remat_problem(&ops, &bytes, &[5], &costs, 500).unwrap();
     for dropped in [BTreeSet::new(), BTreeSet::from([1]), BTreeSet::from([2]), BTreeSet::from([1, 2])] {
         let selection: Vec<_> = units.iter().map(|tid| dropped.contains(tid)).collect();
         let modeled = evaluate_peak(&compact, &selection).unwrap();
-        let replay = replay_dag_remat_peak(&ops, &bytes, &[5], &dropped, &scratch).unwrap();
+        let replay = super::liveness::replay_dag_remat_peak_analyzed(
+            &analyzed, &ops, &bytes, &[5], &dropped, &scratch,
+        ).unwrap();
         if dropped.len() == 2 { assert_eq!(replay, (482, 3)); }
         assert_eq!(modeled.peak_bytes, replay.0, "dropped={dropped:?}");
     }

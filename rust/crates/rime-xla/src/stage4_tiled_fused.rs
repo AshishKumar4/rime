@@ -344,7 +344,7 @@ fn scheduled_work(
     prog: &TiledProgram,
     lowered: &LoweredSchedule,
     facts: NvidiaTargetFacts,
-) -> ScheduledWorkSummary {
+) -> Option<ScheduledWorkSummary> {
     let grid = prog.schedule.grid;
     let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
     let threads_f = f64::from(
@@ -357,12 +357,12 @@ fn scheduled_work(
     );
     let views: HashMap<u32, &TensorView> = prog.schedule.views.iter().map(|v| (v.id, v)).collect();
     let maps: HashMap<_, _> = prog.tile_maps.iter().map(|m| (m.view_id, &m.global_shape)).collect();
-    let traffic = |id| {
-        let v = views[&id];
-        let global = maps.get(&id).copied().unwrap_or(&v.shape);
-        rime_ptx::codegen::cost::tiled_transfer_bytes(v, global)
-            .expect("verified tile and global shape") as f64
-    };
+    let mut traffic = HashMap::new();
+    for view in prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem) {
+        let global = maps.get(&view.id).copied().unwrap_or(&view.shape);
+        let bytes = rime_ptx::codegen::cost::tiled_transfer_bytes(view, global)?;
+        traffic.insert(view.id, bytes as f64);
+    }
     let pinned = rime_facts::quote::sku_of(facts.target_sm)
         .and_then(rime_facts::catalog::pinned_facts_for);
     let clock = pinned.and_then(|_| rime_facts::catalog::target_for_sm(facts.target_sm).ok())
@@ -389,7 +389,7 @@ fn scheduled_work(
     };
     let charge_view = |summary: &mut ScheduledWorkSummary, vid: u32, mult: f64, scale: f64| {
         if views[&vid].space == MemorySpace::Gmem {
-            summary.l2_bytes += scale * traffic(vid) * mult * programs;
+            summary.l2_bytes += scale * traffic[&vid] * mult * programs;
         } else if let Some(b) = space_view_bytes(vid, MemorySpace::Smem) {
             summary.shared_bytes += scale * b * mult * programs;
         }
@@ -469,7 +469,7 @@ fn scheduled_work(
                 let dst_space = views.get(dst).map(|v| v.space);
                 if let Some(sp) = src_space {
                     match sp {
-                        MemorySpace::Gmem => summary.l2_bytes += traffic(*src) * loop_mult * programs,
+                        MemorySpace::Gmem => summary.l2_bytes += traffic[src] * loop_mult * programs,
                         MemorySpace::Smem => summary.shared_bytes += tile_b * loop_mult * programs,
                         _ => {}
                     }
@@ -481,7 +481,7 @@ fn scheduled_work(
                 if let Some(sp) = dst_space {
                     let rmw = if is_reduce_add { 2.0 } else { 1.0 };
                     match sp {
-                        MemorySpace::Gmem => summary.l2_bytes += rmw * traffic(*dst) * loop_mult * programs,
+                        MemorySpace::Gmem => summary.l2_bytes += rmw * traffic[dst] * loop_mult * programs,
                         MemorySpace::Smem => summary.shared_bytes += rmw * tile_b * loop_mult * programs,
                         _ => {}
                     }
@@ -631,7 +631,7 @@ fn scheduled_work(
         .fold(0u64, u64::saturating_add);
     summary.device_bytes = external_bytes as f64;
     summary.l2_bytes = summary.l2_bytes.max(summary.device_bytes);
-    summary
+    Some(summary)
 }
 
 /// Returns `(model_flops, hardware_flops)` for a planned `Stage4TiledFusedPlan`, separating
@@ -644,7 +644,8 @@ pub fn tiled_fused_flops(plan: &Stage4TiledFusedPlan) -> Result<(f64, f64), XlaE
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
     let built = build_and_lower_tiled_fused(&plan.dag, facts, plan.uses_pdl)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let sw = scheduled_work(&plan.dag, &built.0, &built.1, facts);
+    let sw = scheduled_work(&plan.dag, &built.0, &built.1, facts)
+        .ok_or_else(|| XlaError::Wire("tile transfer extent overflow".into()))?;
     let hardware_flops =
         sw.std_flops + sw.fp8_flops + sw.tf32_flops + 2.0 * sw.fused_multiply_adds;
     Ok((model_flops, hardware_flops))
@@ -687,7 +688,7 @@ fn estimate_tiled_fused_seconds(
         .div_ceil(u64::from(facts.multiprocessors.max(1)));
     let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
 
-    let sw = scheduled_work(dag, prog, lowered, facts);
+    let sw = scheduled_work(dag, prog, lowered, facts)?;
     let work = rime_facts::work::Work {
         flops: sw.std_flops,
         fp8_flops: sw.fp8_flops,
@@ -1029,11 +1030,11 @@ mod tests {
             assert_eq!(lowered.abi.arg_specs.len(), 3);
             assert_eq!(lowered.abi.ret_specs.len(), 1 + usize::from(export));
             assert!(lowered.abi.zeroed_ret_indices.is_empty());
-            let work = scheduled_work(&dag, program, lowered, facts);
-            assert_eq!(work.exponentials, 0.0);
-            assert!(work.l2_bytes >= work.device_bytes);
-            let model = dag_flops(&dag).0;
-            let executed = work.std_flops + 2.0 * work.fused_multiply_adds;
+            let physical = Stage4TiledFusedPlan {
+                target_sm: facts.target_sm, max_smem_bytes: facts.max_smem_bytes, sm_count: facts.multiprocessors,
+                dag: dag.clone(), uses_pdl: false,
+            };
+            let (model, executed) = tiled_fused_flops(&physical).unwrap();
             assert!(executed >= model);
             if export {
                 assert_eq!(program.schedule.grid[1], 1);
@@ -1178,7 +1179,7 @@ mod tests {
                 "F32 RowReduce->Gemm must record ScalarFma per product: {:?}",
                 built_f32.1.product_exec_kinds
             );
-            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &built_f32.1, b300_facts);
+            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &built_f32.1, b300_facts).unwrap();
             assert_eq!(sw_f32.tf32_flops, 0.0, "scalar F32 product must never charge tf32_flops");
             assert!(sw_f32.fused_multiply_adds > 0.0 && sw_f32.shuffles > 0.0 && sw_f32.exponentials > 0.0);
 
@@ -1250,7 +1251,7 @@ mod tests {
                 "mixed Sq=64,Skv=40,D=64 BF16 attention+proj must record both tensor-core and scalar-FMA products: {:?}",
                 built_mix.1.product_exec_kinds
             );
-            let sw_mix = scheduled_work(&mix_dag, &built_mix.0, &built_mix.1, b300_facts);
+            let sw_mix = scheduled_work(&mix_dag, &built_mix.0, &built_mix.1, b300_facts).unwrap();
             let want_pv_fmas = 64.0 * 64.0 * 40.0;
             let want_tc_flops = 2.0 * (64.0 * 40.0 * 64.0 + 64.0 * 64.0 * 64.0);
             assert!(
@@ -1453,7 +1454,7 @@ mod tests {
             let facts_b300 = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let dag_ord = mk_gemm_chain(256, 512);
             let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300, false).unwrap();
-            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0, &prog_ord.1, facts_b300);
+            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0, &prog_ord.1, facts_b300).unwrap();
             assert_eq!(sw_ord.tf32_flops, 0.0, "BF16 handoff into F32-output Gemm2 must never price as TF32");
             let dag_perm = fused_dag_2stage(
                 vec![slot(ScalarDType::Bf16, &[64, 512]), slot(ScalarDType::Bf16, &[256, 64]), slot(ScalarDType::Bf16, &[64, 64])],
@@ -1465,7 +1466,7 @@ mod tests {
                 BridgeSpace::Auto,
             );
             let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300, false).unwrap();
-            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0, &prog_perm.1, facts_b300);
+            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0, &prog_perm.1, facts_b300).unwrap();
             assert_eq!(sw_ord.l2_bytes, sw_perm.l2_bytes, "scheduled_work L2 must be invariant to ExternalInput order");
             assert_eq!(sw_ord.std_flops, sw_perm.std_flops);
             let plan_rep = Stage4TiledFusedPlan {

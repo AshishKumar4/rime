@@ -101,8 +101,8 @@ struct TiledFusedCtx<'a> {
     admit: &'a dyn Fn(&Replacement) -> bool,
 }
 
-/// Parsed plain 2D matrix product (`[M, K] @ [K, N]` or `[M, K] @ [N, K]`).
-struct PlainGemm2d {
+/// A product with contiguous batch dimensions and two contracting axes.
+struct MatrixProduct {
     node_id: NodeId,
     lhs: ValueId,
     rhs: ValueId,
@@ -110,12 +110,14 @@ struct PlainGemm2d {
     m: u64,
     n: u64,
     k: u64,
+    batch: Option<u64>,
+    transpose_a: bool,
     transpose_b: bool,
     out_dtype: ScalarDType,
 }
 
 fn gemm_stage(
-    g: &PlainGemm2d,
+    g: &MatrixProduct,
     lhs: FusedValueRef,
     rhs: FusedValueRef,
     result_dtype: ScalarDType,
@@ -125,15 +127,15 @@ fn gemm_stage(
             m: g.m,
             n: g.n,
             k: g.k,
-            batch: 1,
-            transpose_a: false,
+            batch: g.batch.unwrap_or(1),
+            transpose_a: g.transpose_a,
             transpose_b: g.transpose_b,
             accum_dtype: ScalarDType::F32,
             cta_group: 1,
         },
         operands: vec![lhs, rhs],
         result_dtypes: vec![result_dtype],
-        result_shapes: vec![vec![g.m, g.n]],
+        result_shapes: vec![g.batch.map_or_else(|| vec![g.m, g.n], |b| vec![b, g.m, g.n])],
     }
 }
 
@@ -155,22 +157,32 @@ fn fused_bridge(
     }
 }
 
-fn parse_plain_gemm_2d(graph: &Graph, nid: NodeId) -> Option<PlainGemm2d> {
+fn matrix_product(graph: &Graph, nid: NodeId) -> Option<MatrixProduct> {
     let node = graph.node(nid);
     if node.operands.len() != 2 || node.results.len() != 1 {
         return None;
     }
     let (lhs, rhs, out) = (node.operands[0], node.operands[1], node.results[0]);
     let (lsh, rsh, osh) = (graph.value_shape(lhs), graph.value_shape(rhs), graph.value_shape(out));
+    if let Op::Dot(dims) = &node.op && !dims.lhs_batch.is_empty() {
+        let mm = crate::product_fusion::match_batched_matmul(graph, nid, dims)?;
+        return Some(MatrixProduct {
+            node_id: nid, lhs: mm.a_val, rhs: mm.b_val, out: mm.out_val, batch: Some(mm.batch),
+            m: mm.m, k: mm.k, n: mm.n, transpose_a: mm.a_km, transpose_b: !mm.b_kn,
+            out_dtype: fusion_to_scalar_dtype(osh.dtype)?,
+        });
+    }
     if lsh.rank() != 2 || rsh.rank() != 2 || osh.rank() != 2 {
         return None;
     }
     let out_dtype = fusion_to_scalar_dtype(osh.dtype)?;
+    let mut transpose_a = false;
     let transpose_b = match &node.op {
         Op::Dot(d) => {
-            if !d.lhs_batch.is_empty() || !d.rhs_batch.is_empty() || d.lhs_contract.as_slice() != [1] {
-                return None;
-            }
+            if !d.rhs_batch.is_empty() { return None; }
+            transpose_a = match d.lhs_contract.as_slice() {
+                [0] => true, [1] => false, _ => return None,
+            };
             match d.rhs_contract.as_slice() {
                 [0] => false,
                 [1] => true,
@@ -196,14 +208,14 @@ fn parse_plain_gemm_2d(graph: &Graph, nid: NodeId) -> Option<PlainGemm2d> {
         }
         _ => return None,
     };
-    let m = lsh.dims[0];
-    let k = lsh.dims[1];
+    let m = lsh.dims[usize::from(transpose_a)];
+    let k = lsh.dims[usize::from(!transpose_a)];
     let n = if transpose_b { rsh.dims[0] } else { rsh.dims[1] };
     let rhs_k = if transpose_b { rsh.dims[1] } else { rsh.dims[0] };
     if rhs_k != k || osh.dims.as_slice() != [m, n] || m == 0 || n == 0 || k == 0 {
         return None;
     }
-    Some(PlainGemm2d { node_id: nid, lhs, rhs, out, m, n, k, transpose_b, out_dtype })
+    Some(MatrixProduct { node_id: nid, lhs, rhs, out, m, n, k, batch: None, transpose_a, transpose_b, out_dtype })
 }
 
 fn two_stage_dag(
@@ -439,9 +451,20 @@ impl<'a, 'g> RegionGraph<'a, 'g> {
             }
         }
         bridges.sort_by_key(|edge| (edge.consumer_stage, edge.consumer_operand));
+        // Flatten only contiguous leading batch axes into the physical
+        // grid's Z dimension. Stage slots keep the frontend value id.
+        let mut inputs = Vec::new();
+        for &v in &region.inputs {
+            let mut slot = slot_from_value(ctx.graph, v)?;
+            if let [batch @ .., m, n] = slot.shape.as_slice() && batch.len() > 1 {
+                let b = batch.iter().try_fold(1u64, |p, &d| p.checked_mul(d))?;
+                slot.shape = vec![b, *m, *n];
+            }
+            inputs.push(slot);
+        }
         let dag = TiledFusedDag {
             version: TILED_FUSED_DAG_VERSION,
-            inputs: region.inputs.iter().map(|&v| slot_from_value(ctx.graph, v)).collect::<Option<_>>()?,
+            inputs,
             stages: region.units.into_iter().map(|(_, stage)| stage).collect(),
             outputs, bridges, accurate: region.accurate,
         };
@@ -477,7 +500,7 @@ impl<'a, 'g> RegionGraph<'a, 'g> {
         let graph = self.ctx.graph;
         let node = graph.node(id);
         let shape = graph.value_shape(value);
-        let stage = if let Some(mm) = parse_plain_gemm_2d(graph, id) {
+        let stage = if let Some(mm) = matrix_product(graph, id) {
             if graph.value_shape(mm.lhs).dtype != graph.value_shape(mm.rhs).dtype { return None; }
             let lhs = self.read(mm.lhs)?;
             let rhs = self.read(mm.rhs)?;
@@ -613,7 +636,7 @@ fn unwrap_proj_reshape(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
-    wo_gemm: &PlainGemm2d,
+    wo_gemm: &MatrixProduct,
     replaced: &mut Vec<NodeId>,
 ) -> Option<(ValueId, ScalarDType, Vec<Dtype>)> {
     let lhs_dt = graph.value_shape(wo_gemm.lhs).dtype;
@@ -865,7 +888,7 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
 fn try_fuse_attention_gemm(
     ctx: &TiledFusedCtx<'_>,
     claimed: &HashSet<NodeId>,
-    wo_gemm: &PlainGemm2d,
+    wo_gemm: &MatrixProduct,
 ) -> Option<Replacement> {
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
@@ -1194,7 +1217,7 @@ fn parse_chunk_o_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<ParsedCh
 fn try_fuse_recurrence_gemm(
     ctx: &TiledFusedCtx<'_>,
     claimed: &HashSet<NodeId>,
-    wo_gemm: &PlainGemm2d,
+    wo_gemm: &MatrixProduct,
 ) -> Option<Replacement> {
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
@@ -1547,7 +1570,7 @@ pub fn fuse_tiled_regions(
             continue;
         }
         let [root] = node.results.as_slice() else { continue };
-        let gemm = parse_plain_gemm_2d(graph, node.id);
+        let gemm = matrix_product(graph, node.id);
         if let Some(mm) = &gemm {
             // Head and sequence domains own their physical projection
             // maps. The remaining domains compose on contraction axes.
@@ -1556,7 +1579,7 @@ pub fn fuse_tiled_regions(
         } else if !(is_bridge_pointwise(&node.op)
             || matches!(&node.op, Op::Composite { name, .. } if name == "rime.swiglu"))
             || index.users_of(*root).iter().any(|&u| !claimed.contains(&u)
-                && (is_bridge_pointwise(&graph.node(u).op) || parse_plain_gemm_2d(graph, u).is_some()))
+                && (is_bridge_pointwise(&graph.node(u).op) || matrix_product(graph, u).is_some()))
         {
             continue;
         }
@@ -1564,7 +1587,7 @@ pub fn fuse_tiled_regions(
         // Let the partitioner compare overlapping regions too, including
         // prefix/suffix cuts when replaying an ancestor would be costly.
         let cuts = full.replaced_nodes.iter().filter(|&&n| n != node.id
-            && parse_plain_gemm_2d(graph, n).is_some()).skip(1);
+            && matrix_product(graph, n).is_some()).skip(1);
         for id in cuts {
             let start = index.topo_pos[id];
             if let Some(piece) = RegionGraph::build(&ctx, claimed, *root, Some(start)) {
@@ -1587,6 +1610,29 @@ mod tests {
 
     fn b300_facts() -> NvidiaTargetFacts {
         NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap()
+    }
+
+    #[test]
+    fn transposed_batched_contractions_share_a_flattened_batch_axis() {
+        let mut g = Graph::default();
+        let shape = |m,n| Shape::new(Dtype::Bf16,[2,3,m,n]);
+        let (_, lhs) = g.push_node(Op::Parameter(0), vec![], vec![shape(32,64)]);
+        let (_, first) = g.push_node(Op::Parameter(1), vec![], vec![shape(128,32)]);
+        let (_, second) = g.push_node(Op::Parameter(2), vec![], vec![shape(128,64)]);
+        let dot = |i| Op::Dot(DotDims { lhs_batch: vec![0,1], rhs_batch: vec![0,1],
+            lhs_contract: vec![i], rhs_contract: vec![5-i] });
+        let (_, h) = g.push_node(dot(2),vec![lhs[0],first[0]],vec![shape(64,128)]);
+        let (_, y) = g.push_node(dot(3),vec![h[0],second[0]],vec![shape(64,64)]);
+        g.outputs = y;
+        let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+        let regions = fuse_tiled_regions(&g,&GraphIndex::build(&g),b300_facts(),&opts,&|_| true,&HashSet::new());
+        let [rep] = regions.as_slice() else { panic!("missing batched contraction: {regions:?}") };
+        let dag = decode_dag_hex(attr_str(&rep.attrs,"dag_hex").unwrap()).unwrap();
+        let program = build_tiled_fused_program("batch", &dag, &target_capabilities_for(b300_facts()).unwrap()).unwrap();
+        assert_eq!(program.schedule.grid[2], 6);
+        assert_eq!(rep.results[0].composite_dims, [6,64,64]);
+        assert_eq!(rep.operands[0].composite_dims, [6,32,64]);
+        assert!(matches!(dag.stages[0].kind, FusedStageKind::Gemm { transpose_a: true, transpose_b: true, .. }));
     }
 
     #[test]

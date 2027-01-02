@@ -335,17 +335,17 @@ impl DenseMatmul {
 }
 
 /// Parsed 3D batched matrix multiplication geometry extracted from a batched `Op::Dot`.
-struct BatchedMatmul {
-    a_val: ValueId,
-    b_val: ValueId,
-    out_val: ValueId,
-    b_rank: usize,
-    batch: u64,
-    m: u64,
-    n: u64,
-    k: u64,
-    a_km: bool,
-    b_kn: bool,
+pub(crate) struct BatchedMatmul {
+    pub(crate) a_val: ValueId,
+    pub(crate) b_val: ValueId,
+    pub(crate) out_val: ValueId,
+    pub(crate) b_rank: usize,
+    pub(crate) batch: u64,
+    pub(crate) m: u64,
+    pub(crate) n: u64,
+    pub(crate) k: u64,
+    pub(crate) a_km: bool,
+    pub(crate) b_kn: bool,
     mma_dtype: MmaDType,
 }
 
@@ -611,7 +611,7 @@ pub fn fuse_products(
     out
 }
 
-fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<BatchedMatmul> {
+pub(crate) fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<BatchedMatmul> {
     let node = graph.node(dot_id);
     if node.operands.len() != 2 || node.results.len() != 1 {
         return None;

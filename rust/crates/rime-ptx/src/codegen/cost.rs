@@ -8973,7 +8973,7 @@ pub fn attention_plan_rank_key(
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    attention_plan_rank_key_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), facts)
+    attention_plan_seconds_with_surface(req, plan, (1, 1), AttentionCostSurface::default(), facts)
 }
 
 fn analytic_seconds_of_entries(
@@ -9033,16 +9033,6 @@ fn attention_plan_rank_pair_with_grid(
     let key = quote(sku, "attention", &features, analytic)
         .map_err(|_| AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
     Ok(Some((key, on_chip)))
-}
-
-fn attention_plan_rank_key_with_grid(
-    req: &AttentionPlanRequest,
-    plan: &AttentionLaunchPlan,
-    grid_z: (u32, u32),
-    surface: AttentionCostSurface,
-    facts: &NvidiaTargetFacts,
-) -> Result<Option<f64>, AttentionPlanError> {
-    Ok(attention_plan_rank_pair_with_grid(req, plan, grid_z, surface, facts)?.map(|(k, _)| k))
 }
 
 type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), AttentionCostSurface);
@@ -9293,7 +9283,7 @@ pub fn cheapest_decode_attention_plan(
         return Ok(base);
     }
     let mut best = (
-        attention_plan_rank_key_with_grid(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
+        attention_plan_seconds_with_surface(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
         base,
     );
     let q_cands: &[u32] = if req.requested_block_q > 0 {
@@ -9336,7 +9326,7 @@ pub fn cheapest_decode_attention_plan(
                 }
                 let cand_p = persistent_decode_batch_ctas(&cand, &plan_raw, surface.persistent_decode, facts) > 0;
                 let Ok(plan) = normalized_decode_plan(&cand, &plan_raw, cand_p, *facts) else { continue };
-                if let Some(key) = attention_plan_rank_key_with_grid(&cand, &plan, (1, 1), surface, facts)?
+                if let Some(key) = attention_plan_seconds_with_surface(&cand, &plan, (1, 1), surface, facts)?
                     && key < best.0
                 {
                     best = (key, plan);
@@ -13874,8 +13864,8 @@ mod tests {
                     "BHSD vs BSHD plan mismatch for {:?} {mask:?} {makes:?}",
                     facts.target_sm
                 );
-                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), AttentionCostSurface::default(), &facts).unwrap().unwrap();
-                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), AttentionCostSurface::default(), &facts).unwrap().unwrap();
+                let k_bhsd = attention_plan_seconds_with_surface(&bhsd, &p_bhsd, (1, 1), AttentionCostSurface::default(), &facts).unwrap().unwrap();
+                let k_bshd = attention_plan_seconds_with_surface(&bshd, &p_bshd, (32, 8), AttentionCostSurface::default(), &facts).unwrap().unwrap();
                 assert_eq!(
                     k_bhsd.to_bits(),
                     k_bshd.to_bits(),

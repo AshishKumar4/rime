@@ -1023,12 +1023,24 @@ impl Window {
         self
     }
 
+    fn physical_shape(self, shape: &[u64]) -> Scheduled<Vec<u64>> {
+        match shape {
+            [_, _] => Ok(self.size.to_vec()),
+            [_, _, _] => Ok(vec![1, self.size[0], self.size[1]]),
+            _ => Err(bad_dag("a contraction has two axes and an optional batch domain")),
+        }
+    }
+
     fn mapping(self, view_id: u32, global_shape: Vec<u64>) -> ViewTileMap {
+        let batch = global_shape.len() - 2;
         let mut mappings: Vec<_> = self.index.into_iter().enumerate().filter_map(|(axis, source)| {
-            source.map(|source| TileDimMap { axis, source, step: self.size[axis] })
+            source.map(|source| TileDimMap { axis: batch + axis, source, step: self.size[axis] })
         }).collect();
+        if batch != 0 {
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 });
+        }
         for (axis, step) in self.offset.into_iter().enumerate() {
-            if step != 0 { mappings.push(TileDimMap { axis, source: TileIndexSource::Const, step }); }
+            if step != 0 { mappings.push(TileDimMap { axis: batch + axis, source: TileIndexSource::Const, step }); }
         }
         ViewTileMap { view_id, global_shape, mappings }
     }
@@ -1049,7 +1061,7 @@ struct Region<'a> {
     width: u64,
     // Cached views are scoped by the dynamic induction variables that
     // produced them. Closing the loop invalidates that execution's tiles.
-    scopes: Vec<usize>,
+    depth: u32,
     ready: Vec<(FusedValueRef, Window, u32)>,
 }
 
@@ -1058,7 +1070,7 @@ type Scheduled<T> = Result<T, TiledProgramError>;
 impl<'a> Region<'a> {
     fn new(dag: &'a TiledFusedDag, width: u64) -> Self {
         Self {
-            dag, width, scopes: Vec::new(), ready: Vec::new(), views: Vec::new(), maps: Vec::new(), ops: Vec::new(),
+            dag, width, depth: 0, ready: Vec::new(), views: Vec::new(), maps: Vec::new(), ops: Vec::new(),
             atts: BTreeMap::new(), arguments: vec![None; dag.inputs.len()],
             aliases: Vec::new(), outputs: Vec::new(),
         }
@@ -1066,7 +1078,7 @@ impl<'a> Region<'a> {
 
     fn view(&mut self, dtype: ScalarDType, shape: &[u64], space: MemorySpace, output: bool) -> u32 {
         let id = self.views.len() as u32;
-        let axes = if shape.len() == 1 { &["i"][..] } else { &["i", "j"][..] };
+        let axes = &["batch", "i", "j"][3 - shape.len()..];
         self.views.push(TensorView::row_major(id, dtype, shape.to_vec(), axes, space, output));
         id
     }
@@ -1089,28 +1101,32 @@ impl<'a> Region<'a> {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     }
 
-    fn open(&mut self, trips: u64) -> Option<TileIndexSource> {
-        if trips == 1 { return None; }
-        let source = TileIndexSource::Loop(self.scopes.len() as u32);
-        self.scopes.push(self.ready.len());
-        self.ops.push(ScheduleOp::LoopStart { trip_count_hint: trips, role: 0 });
-        Some(source)
+    fn open(&mut self, trips: u64) -> (Option<TileIndexSource>, usize) {
+        let source = (trips > 1).then(|| {
+            let index = TileIndexSource::Loop(self.depth);
+            self.depth += 1;
+            self.ops.push(ScheduleOp::LoopStart { trip_count_hint: trips, role: 0 });
+            index
+        });
+        (source, self.ready.len())
     }
 
-    fn close(&mut self, source: Option<TileIndexSource>) {
-        if matches!(source, Some(TileIndexSource::Loop(_))) {
-            self.ready.truncate(self.scopes.pop().expect("balanced tile loop"));
+    fn close(&mut self, (source, first): (Option<TileIndexSource>, usize)) {
+        if let Some(TileIndexSource::Loop(depth)) = source {
+            self.depth = depth;
+            self.ready.truncate(first);
             self.ops.push(ScheduleOp::LoopEnd { role: 0 });
         }
     }
 
     fn external(&mut self, input: usize, tile: Option<Window>) -> Scheduled<u32> {
         let slot = &self.dag.inputs[input];
-        let shape = tile.as_ref().map_or(slot.shape.as_slice(), |t| &t.size);
-        if shape.len() != slot.shape.len() || shape.len() > 2 {
-            return Err(bad_dag("the input rank and the requested tile axes disagree"));
-        }
-        let id = self.view(slot.dtype, shape, MemorySpace::Gmem, false);
+        let shape = match tile {
+            Some(window) => window.physical_shape(&slot.shape)?,
+            None if slot.shape.len() <= 3 => slot.shape.clone(),
+            None => return Err(bad_dag("unmapped tile side must be a vector or matrix")),
+        };
+        let id = self.view(slot.dtype, &shape, MemorySpace::Gmem, false);
         if let Some(t) = tile {
             self.maps.push(t.mapping(id, slot.shape.clone()));
         }
@@ -1130,8 +1146,8 @@ impl<'a> Region<'a> {
 
     fn publish(&mut self, source: FusedValueRef, value: u32, tile: Window) -> Scheduled<()> {
         for (index, result) in self.dag.outputs.iter().enumerate().filter(|(_, o)| o.source == source) {
-            if result.shape.len() != 2 { return Err(bad_dag("matrix result must have two physical axes")); }
-            let id = self.view(result.dtype, &tile.size, MemorySpace::Gmem, true);
+            let shape = tile.physical_shape(&result.shape)?;
+            let id = self.view(result.dtype, &shape, MemorySpace::Gmem, true);
             self.maps.push(tile.mapping(id, result.shape.clone()));
             self.outputs.push((index, id));
             let rounded = self.cast(value, tile, result.dtype);
@@ -1240,14 +1256,17 @@ impl<'a> Region<'a> {
         let op = &self.dag.stages[stage];
         let dt = op.result_dtypes[0];
         match &op.kind {
-            FusedStageKind::Gemm { .. } => {
-                let (m, n, k, transpose) = resolve_gemm(op, "region product")?;
-                let tr = |window: Window| if transpose { window.transpose() } else { window };
-                let lhs_shape = self.dag.shape(op.operands[0]);
-                let rhs_shape = self.dag.shape(op.operands[1]);
-                if lhs_shape != [m, k] || rhs_shape != tr(Window { size: [k,n], index: [None;2], offset: [0;2] }).size
-                    || op.result_shapes[0] != [m,n] {
-                    return Err(bad_dag("matrix dimensions must agree at each contraction"));
+            FusedStageKind::Gemm { m, n, k, batch, transpose_a, transpose_b, accum_dtype, cta_group } => {
+                let (m,n,k) = (*m,*n,*k);
+                let shape = |rows,cols| if op.result_shapes[0].len() == 3 {
+                    vec![*batch, rows, cols]
+                } else { vec![rows, cols] };
+                let lhs_shape = if *transpose_a { shape(k,m) } else { shape(m,k) };
+                let rhs_shape = if *transpose_b { shape(n,k) } else { shape(k,n) };
+                if self.dag.shape(op.operands[0]) != lhs_shape || self.dag.shape(op.operands[1]) != rhs_shape
+                    || op.result_shapes[0] != shape(m,n) || (*batch != 1 && op.result_shapes[0].len() != 3)
+                    || *cta_group != 1 || *accum_dtype != ScalarDType::F32 {
+                    return Err(bad_dag("inconsistent contraction geometry, owner or accumulation type"));
                 }
                 // Reduction strips must be exact: applying e.g. exp to
                 // a padded zero would manufacture nonzero K contributions.
@@ -1261,10 +1280,13 @@ impl<'a> Region<'a> {
                     self.fence();
                     id
                 });
-                let inner = self.open(trips);
+                let scope = self.open(trips);
+                let inner = scope.0;
                 let [rows, cols] = tile.size;
-                let lhs = self.read(stage, 0, Window { size: [rows, reduction], index: [tile.index[0], inner], offset: [tile.offset[0], 0] })?;
-                let rhs = self.read(stage, 1, tr(Window { size: [reduction, cols], index: [inner, tile.index[1]], offset: [0, tile.offset[1]] }))?;
+                let a = Window { size: [rows, reduction], index: [tile.index[0], inner], offset: [tile.offset[0],0] };
+                let b = Window { size: [reduction, cols], index: [inner, tile.index[1]], offset: [0,tile.offset[1]] };
+                let lhs = self.read(stage, 0, if *transpose_a { a.transpose() } else { a })?;
+                let rhs = self.read(stage, 1, if *transpose_b { b.transpose() } else { b })?;
                 if self.views[lhs as usize].dtype != self.views[rhs as usize].dtype {
                     return Err(bad_dag("product inputs require an explicit common handoff type"));
                 }
@@ -1272,11 +1294,11 @@ impl<'a> Region<'a> {
                 let acc = self.local(ScalarDType::F32, tile);
                 self.issue(ScheduleOp::Product {
                     lhs, rhs, acc, m: rows as u32, n: cols as u32, k: reduction as u32, cta_group: 1, role: 0,
-                }, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: transpose });
+                }, TileOpAttachment::Product { transpose_lhs: *transpose_a, transpose_rhs: *transpose_b });
                 if let Some(state) = state {
                     self.ops.push(ScheduleOp::ScanStep { state, input: acc, output: state, role: 0 });
                 }
-                self.close(inner);
+                self.close(scope);
                 Ok(state.unwrap_or(acc))
             }
             FusedStageKind::Elementwise { hook_program } => {
@@ -1328,22 +1350,24 @@ impl<'a> Region<'a> {
         // replayed in several consumer windows, but only this sweep can
         // write its storage. The column loop makes the row owner unique.
         let owners = self.dag.outputs.len() > 1;
+        let (batch,_,_) = matrix_axes(&self.dag.outputs[0].shape)?;
         let count = cols / exact_strip(cols, tile_cols);
         for (i, export) in self.dag.outputs.iter().enumerate() {
             if self.dag.outputs[..i].iter().any(|prior| prior.source == export.source) { continue; }
             let FusedValueRef::StageOutput { stage, output: 0 } = export.source else {
                 return Err(bad_dag("a streamed result needs a stage owner"));
             };
-            let [m,n] = *export.shape.as_slice() else { return Err(bad_dag("matrix export axes")); };
-            if rows != m { return Err(bad_dag("all materialized results must share the grid's row axis")); }
+            let (b,m,n) = matrix_axes(&export.shape)?;
+            if b != batch || rows != m { return Err(bad_dag("all materialized results must share the grid's row axis")); }
             let width = exact_strip(n, tile_cols);
-            let columns = if owners { self.open(n.div_ceil(width)) } else { Some(TileIndexSource::Grid(GridAxis::Y)) };
+            let scope = self.open(if owners { n / width } else { 1 });
+            let columns = if owners { scope.0 } else { Some(TileIndexSource::Grid(GridAxis::Y)) };
             let tile = Window {
                 size: [tile_rows, width], index: [Some(TileIndexSource::Grid(GridAxis::X)), columns], offset: [0;2],
             };
             let result = self.produce(stage as usize, tile)?;
             self.publish(export.source, result, tile)?;
-            self.close(columns);
+            self.close(scope);
         }
         let args = self.arguments.iter().enumerate().filter_map(|(i,id)| id.map(|id| (i,id))).collect::<Vec<_>>();
         let mut aliases = Vec::new();
@@ -1357,8 +1381,9 @@ impl<'a> Region<'a> {
         self.views.extend(aliases);
         let gx = u32::try_from(rows.div_ceil(tile_rows)).map_err(|_| bad_dag("row grid overflow"))?;
         let gy = if owners { 1 } else { u32::try_from(count).map_err(|_| bad_dag("column grid overflow"))? };
+        let gz = u32::try_from(batch).map_err(|_| bad_dag("batch grid overflow"))?;
         let schedule = KernelSchedule::uniform_single_role(
-            name, KernelFamily::Gemm, LaunchVariant::Main, [gx, gy, 1], 128, self.views, self.ops,
+            name, KernelFamily::Gemm, LaunchVariant::Main, [gx, gy, gz], 128, self.views, self.ops,
         );
         let mut program = TiledProgram {
             schedule, grid_remap: GridRemap::Identity, tile_maps: self.maps,
@@ -1389,10 +1414,16 @@ fn exact_strip(size: u64, width: u64) -> u64 {
     (1..=width.min(size)).rev().find(|&n| size.is_multiple_of(n)).unwrap_or(1)
 }
 
+fn matrix_axes(shape: &[u64]) -> Scheduled<(u64,u64,u64)> {
+    match *shape {
+        [m,n] => Ok((1,m,n)),
+        [b,m,n] => Ok((b,m,n)),
+        _ => Err(bad_dag("matrix must have two axes and an optional batch domain")),
+    }
+}
+
 fn streamed_region(name: &str, dag: &TiledFusedDag, caps: &TargetCapabilities) -> Scheduled<TiledProgram> {
-    let [rows, cols] = *dag.stages.last().ok_or_else(|| bad_dag("missing root"))?.result_shapes[0].as_slice() else {
-        return Err(bad_dag("expected two axes at the contraction boundary"));
-    };
+    let (_, rows, cols) = matrix_axes(&dag.stages.last().ok_or_else(|| bad_dag("missing root"))?.result_shapes[0])?;
     let mut shape = [rows, cols, dag.stages.iter().filter_map(|s| match s.kind {
         FusedStageKind::Gemm { k, .. } => Some(k), _ => None,
     }).max().unwrap_or(cols)];
@@ -1425,8 +1456,9 @@ fn ts_panel(n: u64, bridge: &FusedBridge) -> u64 {
 }
 
 fn eligible_tmem_chain(dag: &TiledFusedDag, caps: &TargetCapabilities) -> bool {
-    let FusedStageKind::Gemm { m, n, k, .. } = dag.stages[0].kind else { return false };
-    let FusedStageKind::Gemm { n: out, .. } = dag.stages[1].kind else { return false };
+    let FusedStageKind::Gemm { m, n, k, transpose_a: false, batch: 1, .. } = dag.stages[0].kind else { return false };
+    if dag.stages.iter().any(|s| s.result_shapes[0].len() != 2) { return false; }
+    let FusedStageKind::Gemm { n: out, transpose_a: false, batch: 1, .. } = dag.stages[1].kind else { return false };
     let bridge = &dag.bridges[0];
     let cols = ts_panel(out, bridge);
     if dag.inputs.len() != 3 && bridge.space == BridgeSpace::Auto { return false; }
