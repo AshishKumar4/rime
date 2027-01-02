@@ -27,6 +27,42 @@ use crate::codegen::tma::emit_swizzle;
 pub(super) type StoreWgmmaRowPairsFn<'a> =
     &'a dyn Fn(&mut Vec<Line>, u32, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
 
+use crate::codegen::cute::mma::Packing;
+
+/// One product in a rotating stage. The caller owns the slot's lifetime,
+/// including any wait deferred to overlap the following step.
+pub(crate) struct WarpgroupStage {
+    product: crate::codegen::cute::mma::WarpgroupProduct<'static>,
+    major: [bool; 2],
+    templates: (u64, u64),
+    offsets: Vec<(u32, u32)>,
+}
+
+impl WarpgroupStage {
+    pub(crate) fn plan(
+        dtype: MmaDType, [m, n, k]: [u32; 3], threads: u32,
+        packing: [Packing; 2], templates: (u64, u64), second: u32,
+    ) -> Result<Self, ScheduleLowerError> {
+        let [am, bm] = packing.map(|p| matches!(p, Packing::ContiguousOuter(_)));
+        let stage = StagedSum::plan("stage", [m, n], n, &[(k, [am, !bm])], dtype, threads)?;
+        let term = stage.products[0];
+        let atom = MmaAtom::wgmma(mma_operand_type(dtype), term.n, dtype.wgmma_k());
+        let offsets = (0..term.k / atom.k).map(|step| {
+            (packing[0].offset(term.m, step, atom), second + packing[1].offset(term.n, step, atom))
+        }).collect();
+        Ok(Self {
+            product: crate::codegen::cute::mma::WarpgroupProduct { dtype, atom, output: ("%f", 0), accumulate: true },
+            major: [term.options.transpose_lhs, !term.options.transpose_rhs], templates, offsets,
+        })
+    }
+
+    pub(crate) fn emit<B: ins::EmitPtx>(&self, body: &mut B, base: &str, extra: Option<&str>) {
+        emit_smem_desc_u32_step(body, base, extra, self.templates, &self.offsets, |body, i, a, b| {
+            self.product.issue(body, i, WgmmaA::SmemDesc(a), b, self.major);
+        });
+    }
+}
+
 /// A sum bound to already staged operands. The grid's N tiles are
 /// unrolled within one resident work item. The final tile may be shorter.
 pub(crate) struct StagedSum {

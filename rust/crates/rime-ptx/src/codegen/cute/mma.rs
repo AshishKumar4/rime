@@ -215,6 +215,27 @@ pub fn emit_wgmma_atom(
     }));
 }
 
+/// Physical packing of one staged matrix. A core matrix has eight
+/// 16-byte rows. TMA panels use their actual swizzle atom width.
+#[derive(Clone, Copy)]
+pub(crate) enum Packing {
+    Core,
+    ContiguousK(u32),
+    ContiguousOuter(u32),
+}
+
+impl Packing {
+    pub(crate) fn offset(self, rows: u32, step: u32, atom: MmaAtom) -> u32 {
+        let bytes = atom.k * atom.operand_type.elem_bits().bits() / 8;
+        let (pitch, width) = match self {
+            Self::Core => (8, 16),
+            Self::ContiguousK(width) => (rows, width),
+            Self::ContiguousOuter(width) => return step * atom.k * width,
+        };
+        crate::codegen::tma::tma_atom_subtile_offset(pitch, width, bytes, step)
+    }
+}
+
 /// A staged matrix as viewed by a contraction. The backing tile can be
 /// taller than the current slice or start inside a swizzle atom.
 #[derive(Clone, Copy)]
@@ -232,12 +253,12 @@ impl<'a> MatrixPanel<'a> {
     pub(crate) fn step(
         self, body: &mut impl EmitPtx, atom: MmaAtom, k: u32, first: u32, extra: u32,
     ) -> &'a str {
-        let offset = |step| self.origin.1 + if self.mn_major {
-            step * atom.k * self.atom_bytes
+        let packing = if self.mn_major {
+            Packing::ContiguousOuter(self.atom_bytes)
         } else {
-            let bytes = atom.k * atom.operand_type.elem_bits().bits() / 8;
-            crate::codegen::tma::tma_atom_subtile_offset(self.rows, self.atom_bytes, bytes, step)
+            Packing::ContiguousK(self.atom_bytes)
         };
+        let offset = |step| self.origin.1 + packing.offset(self.rows, step, atom);
         let (desc, address, packed) = self.registers;
         crate::codegen::ir::emit_smem_desc_step(
             body, (desc, self.template),

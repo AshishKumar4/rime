@@ -321,7 +321,7 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitErro
         tmem_columns,
         threads_per_block,
         uses_tma,
-    );
+    )?;
 
     let formal_abi = build_gemm_formal_abi(
         spec,

@@ -28,7 +28,8 @@ use crate::codegen::abi::{
     GridDimRule, ScalarParamRule, ScratchFactor, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
-use crate::codegen::cute::{self, CopyAtom, MmaAtom, TmaCopyMode, WgmmaA};
+use crate::codegen::cute::{self, CopyAtom, TmaCopyMode};
+use crate::codegen::cute::schedule::{Packing, WarpgroupStage};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmAbiBuilder, GemmEpilogueScales, HopperCoalescedStoreMode, NMinorB, PlannedGemmKernel,
@@ -79,7 +80,7 @@ use crate::codegen::ir::{
     SwizzleMode, core_matrix_lbo_sbo, encode_smem_matrix_desc, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
-use crate::codegen::tma::{BufferDType, emit_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_swizzle, tma_atom_bytes};
 
 /// Initializes per-warpgroup Hopper epilogue SMEM base and `stmatrix`/row offsets.
 fn emit_hopper_ep_smem_base(
@@ -1044,7 +1045,7 @@ fn build_gmm_hopper(
     kernel_name: String,
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
-) -> PtxKernel {
+) -> Result<PtxKernel, EmitError<GemmPlanError>> {
     let (bg, gw) = call.bank_group_reg();
     let (req, hooks, hooked) = (spec.req, call.hooks, call.hooks.epilogue());
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
@@ -1133,9 +1134,6 @@ fn build_gmm_hopper(
     } else {
         k_minor_desc(tile_m)
     };
-    let wk = req.dtype.wgmma_k();
-    let k_subtiles = (tile_k / wk).max(1);
-    let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, tile_k);
     let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
         let b_seg_n = if is_gated { tile_n / 2 } else { tile_n };
@@ -1320,7 +1318,12 @@ fn build_gmm_hopper(
         emit_hopper_ep_smem_base(&mut body, req.output_dtype, ep, consumer_wgs);
     }
 
-    let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), tile_n, wk);
+    let product = WarpgroupStage::plan(
+        req.dtype, [tile_m, tile_n, tile_k], plan.threads_per_block,
+        [if a_copied { Packing::Core } else { Packing::ContiguousK(atom_bytes) },
+            b_kn_atom_bytes.map_or(Packing::ContiguousK(atom_bytes), Packing::ContiguousOuter)],
+        (desc_a, desc_w), a_bytes,
+    ).map_err(|e| EmitError::Internal(e.to_string()))?;
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
@@ -1349,29 +1352,7 @@ fn build_gmm_hopper(
                 }
             }
             let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
-                let offsets: Vec<(u32, u32)> = (0..k_subtiles)
-                    .map(|ks| {
-                        let a_off = if a_copied {
-                            ks * (k_sub_stride_bytes / 16) * 128
-                        } else {
-                            tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
-                        };
-                        let b_off = a_bytes
-                            + if let Some(b_ab) = b_kn_atom_bytes {
-                                ks * wk * b_ab
-                            } else {
-                                tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
-                            };
-                        (a_off, b_off)
-                    })
-                    .collect();
-                crate::codegen::ir::emit_smem_desc_steps(
-                    body, sbase, a_cwg_reg, (desc_a, desc_w), &offsets, |body, _, da, db| {
-                        cute::emit_wgmma_atom(
-                            body, wgmma_atom, req.dtype, WgmmaA::SmemDesc(da), db, "%f", 0, true, false, b_kn_swz.is_some(),
-                        );
-                    },
-                );
+                product.emit(body, sbase, a_cwg_reg);
             };
             let promote = |body: &mut Vec<String>, _kidx: &str| {
                 if has_step_scales {
@@ -1598,11 +1579,11 @@ fn build_gmm_hopper(
     }
     let reg_decls = staging.with_registers(reg_decls);
 
-    block_kernel(
+    Ok(block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(1), None), Some("smem_pool".into()),
         reg_decls, crate::codegen::sync_check::checked(body, &rings),
-    )
+    ))
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` MoE grouped GEMM (`gmm`), supporting 3D TMA
@@ -3559,7 +3540,7 @@ pub fn emit_grouped_gmm_ptx_called(
             ProductPath::Tcgen05 => {
                 build_ws_tcgen05_gmm_kernel(spec, plan, b_kn_swz, kernel_name, params, call)
             }
-            ProductPath::Wgmma => build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, call),
+            ProductPath::Wgmma => build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, call)?,
             ProductPath::MmaSync(_) => {
                 build_gmm_mma_sync(spec, plan, kernel_name, params, call)
             }
@@ -4826,7 +4807,7 @@ fn build_tgmm_hopper(
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
-) -> PtxKernel {
+) -> Result<PtxKernel, EmitError<GemmPlanError>> {
     let req = spec.req;
     let hooked = hooks.epilogue();
     let gathers = tgmm_gathers(req.gather_mode);
@@ -4858,9 +4839,6 @@ fn build_tgmm_hopper(
     );
     let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
     let desc_core = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None);
-    let wk = req.dtype.wgmma_k();
-    let k_subtiles = (tile_k / wk).max(1);
-    let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let n_acc_regs = tile_n / 2;
     let n_groups = tile_n / 8;
     // Rows that lie MN-major: each operand's descriptor of its atoms, and the bytes of a row of an atom.
@@ -5007,7 +4985,7 @@ fn build_tgmm_hopper(
             .collect::<Vec<_>>();
         let raw = RawSlots { rows: "%r_tmad_bars", moved: None };
         walk(&mut body, "Z", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
-            let zero = |body: &mut Vec<String>, kidx: &str, _sbase: &str| {
+            let zero = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_t", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
                 emit_tgmm_rows_past_part(body, tile_k, &loaded, 32);
             };
@@ -5071,8 +5049,11 @@ fn build_tgmm_hopper(
         body.emit(Line::scalar(Alu::AndB32, "%r_lquad", [vreg_op("%r_ln"), imm(3)]));
         emit_hopper_ep_smem_base(&mut body, req.output_dtype, ep, consumer_wgs);
     }
-    let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), tile_n, wk);
-    let mn = mn_major.is_some();
+    let product = WarpgroupStage::plan(
+        req.dtype, [tile_m, tile_n, tile_k], plan.threads_per_block,
+        mn_atoms.map_or([Packing::Core; 2], |(a, b)| [Packing::ContiguousOuter(a), Packing::ContiguousOuter(b)]),
+        (desc_a, desc_b), a_bytes,
+    ).map_err(|e| EmitError::Internal(e.to_string()))?;
     walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut Vec<String>| {
         for fi in 0..n_acc_regs {
             body.emit(Line::scalar(Alu::MovF32, &format!("%f{fi}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
@@ -5083,22 +5064,7 @@ fn build_tgmm_hopper(
         // Each step's products of its stage, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
         let multiply = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_t", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
-            let offsets: Vec<(u32, u32)> = (0..k_subtiles)
-                .map(|ks| match mn_atoms {
-                    Some((atom_a, atom_b)) => (ks * wk * atom_a, a_bytes + ks * wk * atom_b),
-                    None => {
-                        let sub_off = ks * (k_sub_stride_bytes / 16) * 128;
-                        (sub_off, a_bytes + sub_off)
-                    }
-                })
-                .collect();
-            crate::codegen::ir::emit_smem_desc_steps(
-                body, sbase, a_cwg_reg, (desc_a, desc_b), &offsets, |body, _, da, db| {
-                    cute::emit_wgmma_atom(
-                        body, wgmma_atom, req.dtype, WgmmaA::SmemDesc(da), db, "%f", 0, true, mn, mn,
-                    );
-                },
-            );
+            product.emit(body, sbase, a_cwg_reg);
         };
         // Blockwise FP8: the step's products scaled into the sums, which the next step's start again from zero.
         let promote = |body: &mut Vec<String>, _kidx: &str| {
@@ -5287,11 +5253,11 @@ fn build_tgmm_hopper(
         ]);
     }
 
-    block_kernel(
+    Ok(block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(1), None), Some("smem_pool".into()),
         reg_decls, crate::codegen::sync_check::checked(body, &rings),
-    )
+    ))
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` split-K `tgmm`.
@@ -6095,7 +6061,7 @@ fn emit_tgmm_from_planned(
             planned.kernel_name,
             planned.params,
             hooks,
-        ),
+        )?,
         ProductPath::MmaSync(_) => {
             build_tgmm_mma_sync(spec, plan, planned.kernel_name, planned.params, hooks)
         }

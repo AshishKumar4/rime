@@ -14,7 +14,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer};
-use crate::codegen::cute::{self, CopyAtom, MmaAtom, TmaCopyMode, WgmmaA};
+use crate::codegen::cute::{self, CopyAtom, TmaCopyMode};
+use crate::codegen::cute::schedule::{Packing, WarpgroupStage};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::hooked::{Extents, Hooked, Hooks, Read, Role};
 use crate::codegen::hooks::Extent;
@@ -57,7 +58,7 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::tma::{
-    BufferDType, TmaDataType, emit_elected_tma_issue, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset,
+    BufferDType, TmaDataType, emit_elected_tma_issue, emit_tma_swizzle, tma_atom_bytes,
     tma_physical_inner_elems,
 };
 
@@ -1560,7 +1561,7 @@ fn build_stage4_hopper_wgmma(
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
-) -> PtxKernel {
+) -> Result<PtxKernel, EmitError<GemmPlanError>> {
     let hooked = hooks.epilogue();
     let req = spec.req;
     let mcast = super::plan::hopper_mcast_2x1(&plan);
@@ -1626,9 +1627,6 @@ fn build_stage4_hopper_wgmma(
     } else {
         k_minor_desc(plan.tile_n)
     };
-    let wk = req.dtype.wgmma_k();
-    let k_subtiles = (plan.tile_k / wk).max(1);
-    let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
     let legacy_params = mode == HopperDenseMode::Legacy;
@@ -2067,28 +2065,14 @@ fn build_stage4_hopper_wgmma(
         }
     }
 
-    let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), wgmma_n, wk);
+    let product = WarpgroupStage::plan(
+        req.dtype, [local_m, wgmma_n, plan.tile_k], plan.threads_per_block,
+        [Packing::ContiguousK(atom_bytes), b_kn_atom_bytes.map_or(Packing::ContiguousK(atom_bytes), Packing::ContiguousOuter)],
+        (desc_template, desc_b_template), a_bytes,
+    ).map_err(|e| EmitError::Internal(e.to_string()))?;
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
-    let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
-        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
-            .map(|ks| {
-                let a_sub_off = tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks);
-                let b_sub_off = a_bytes
-                    + if let Some(b_ab) = b_kn_atom_bytes {
-                        ks * wk * b_ab
-                    } else {
-                        tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks)
-                    };
-                (a_sub_off, b_sub_off)
-            })
-            .collect();
-        crate::codegen::ir::emit_smem_desc_steps(
-            body, "%r_sbase", a_cwg_reg, (desc_template, desc_b_template), &offsets, |body, _, da, db| {
-                cute::emit_wgmma_atom(
-                    body, wgmma_atom, req.dtype, WgmmaA::SmemDesc(da), db, "%f", 0, true, false, b_kn_swz.is_some(),
-                );
-            },
-        );
+    let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+        product.emit(body, sbase, a_cwg_reg);
     };
     let emit_wgmma_rows = |body: &mut Vec<String>, quad_reg: &str| {
         body.emit(Line::scalar(Alu::ShrU32, "%r_w4", [vreg_op("%r_twg"), imm(5)]));
@@ -2484,11 +2468,11 @@ fn build_stage4_hopper_wgmma(
     }
     let reg_decls = staging.with_registers(reg_decls);
 
-    block_kernel(
+    Ok(block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(1), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
         reg_decls, crate::codegen::sync_check::checked(body, &rings),
-    )
+    ))
 }
 
 /// Emits Stage 4 `2×2` warp-grid `mma.sync` persistent GEMM for Ampere (`sm_80`/`sm_86`),
@@ -4551,7 +4535,7 @@ fn emit_dense(
             } else {
                 HopperDenseMode::Standard
             };
-            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, mode, kernel_name, params, hooks)
+            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, mode, kernel_name, params, hooks)?
         }
         ProductPath::MmaSync(_) => {
             build_stage4_mma_sync(spec, Some(facts), plan, false, ordered_planes, kernel_name, params, hooks)
@@ -4587,7 +4571,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
     tmem_columns: u32,
     threads_per_block: u32,
     uses_tma: bool,
-) -> PtxKernel {
+) -> Result<PtxKernel, EmitError<GemmPlanError>> {
     let cta_div = if spec.uses_cta_group_2 { 2 } else { 1 };
     let a_bytes = spec.dtype.checked_tile_bytes((spec.tile_m / cta_div) * spec.tile_k).unwrap_or(0);
     let b_bytes = spec.dtype.checked_tile_bytes((spec.tile_n / cta_div) * spec.tile_k).unwrap_or(0);
@@ -4670,19 +4654,19 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
             PtxParam { name: "ld_out".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         ]
     };
-    match plan.family {
+    Ok(match plan.family {
         ProductPath::Tcgen05 => build_ws_tcgen05_dense_kernel(
             stage4, launch_plan, None, false, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
         ProductPath::Wgmma => build_stage4_hopper_wgmma(
             stage4, launch_plan, None, HopperDenseMode::Legacy, spec.symbol.clone(), params, Hooks::default(),
-        ),
+        )?,
         ProductPath::MmaSync(_) => {
             build_stage4_mma_sync(
                 stage4, None, launch_plan, true, false, spec.symbol.clone(), params, Hooks::default(),
             )
         }
-    }
+    })
 }
 
 /// A dense product whose depth its blocks split where its own kernel cannot add the parts (`split_sums`): `sums`, each

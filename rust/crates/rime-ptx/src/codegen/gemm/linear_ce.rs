@@ -24,9 +24,10 @@ use crate::codegen::abi::{
     ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cute::schedule::{Packing, WarpgroupStage};
 use crate::codegen::cute::{
-    self, CopyAtom, MmaAtom, Tcgen05A, Tcgen05LdShape, Tcgen05Operands, TmaClusterMode,
-    TmaCopyMode, WgmmaA,
+    self, CopyAtom, Tcgen05A, Tcgen05LdShape, Tcgen05Operands, TmaClusterMode,
+    TmaCopyMode,
 };
 use crate::codegen::prefetch::{
     Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
@@ -882,7 +883,7 @@ fn build_linear_ce_hopper(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
-) -> PtxKernel {
+) -> Result<PtxKernel, EmitError<GemmPlanError>> {
     let req = spec.req;
     let round_io = spec.round_logits.then(|| mma_to_round_io(req.dtype));
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
@@ -897,9 +898,6 @@ fn build_linear_ce_hopper(
         encode_smem_matrix_desc(0, lbo, sbo, 0, plan.swizzle)
     };
     let (desc_a, desc_b) = (desc(plan.tile_m), desc(plan.tile_n));
-    let wk = req.dtype.wgmma_k();
-    let k_subtiles = (plan.tile_k / wk).max(1);
-    let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
@@ -951,34 +949,14 @@ fn build_linear_ce_hopper(
     for fi in 0..n_acc_regs {
         body.emit(Line::scalar(Alu::MovF32, &format!("%f{fi}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
-    let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), plan.tile_n, wk);
+    let product = WarpgroupStage::plan(
+        req.dtype, [plan.tile_m, plan.tile_n, plan.tile_k], plan.threads_per_block,
+        [Packing::ContiguousK(atom_bytes); 2], (desc_a, desc_b), a_bytes,
+    ).map_err(|e| EmitError::Internal(e.to_string()))?;
     WsRing::start(&mut body);
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
-    let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
-        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
-            .map(|ks| {
-                (
-                    tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks),
-                    a_bytes + tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks),
-                )
-            })
-            .collect();
-        crate::codegen::ir::emit_smem_desc_steps(
-            body, "%r_sbase", a_cwg_reg, (desc_a, desc_b), &offsets, |body, _, da, db| {
-                cute::emit_wgmma_atom(
-                    body,
-                    wgmma_atom,
-                    req.dtype,
-                    WgmmaA::SmemDesc(da),
-                    db,
-                    "%f",
-                    0,
-                    true,
-                    false,
-                    false,
-                );
-            },
-        );
+    let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+        product.emit(body, sbase, a_cwg_reg);
     };
     rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
@@ -1065,11 +1043,11 @@ fn build_linear_ce_hopper(
         ),
     ];
 
-    block_kernel(
+    Ok(block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(1), None), Some("smem_pool".into()),
         staging.with_registers(reg_decls), crate::codegen::sync_check::checked(body, &rings),
-    )
+    ))
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` + 4-lane shuffle + SMEM two-half merge `LinearCe`.
@@ -1479,7 +1457,7 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
             build_linear_ce_blackwell(spec, plan, facts, planned.kernel_name, planned.params)
         }
         ProductPath::Wgmma => {
-            build_linear_ce_hopper(spec, plan, planned.kernel_name, planned.params)
+            build_linear_ce_hopper(spec, plan, planned.kernel_name, planned.params)?
         }
         ProductPath::MmaSync(_) => {
             build_linear_ce_mma_sync(spec, plan, planned.kernel_name, planned.params)

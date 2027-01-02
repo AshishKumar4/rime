@@ -16,7 +16,8 @@
 pub(crate) mod builder;
 pub(crate) mod order;
 mod product;
-pub(crate) use product::{StagedSum, tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
+pub(crate) use super::mma::Packing;
+pub(crate) use product::{StagedSum, WarpgroupStage, tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
 pub(crate) mod rows;
 pub(crate) mod fragment;
 mod softmax;
