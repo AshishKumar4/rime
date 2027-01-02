@@ -3,6 +3,8 @@ title: Canonical graphs and hardware pricing
 description: Content-addressed Merkle identity (SemanticKey vs TargetArtifactKey vs LocalExecKey), Tarjan SCC cycle canonicalization, sourced hardware catalogs, and verified CuTe layouts in Rust and Python.
 ---
 
+import ThreeKeys from '../../../components/diagrams/ThreeKeys.astro';
+
 Stage 1 (`rime-facts`, `rime-canon`) and `rime-cute` run on CPU with no CUDA driver, no `jaxlib`, and no `unsafe` Rust.
 
 ## Why compiler caches get poisoned without three separate keys
@@ -18,7 +20,7 @@ A naive tensor compiler hashes a graph string plus a few flags into one cache ke
 2. **`TargetArtifactKey` (what it compiles to on one target):** binds `SemanticKey` to an exact `TargetSm` code, `target_facts_digest`, `schedule_layout_digest`, `compiler_options_digest`, `abi_version`, `schema_version`, `rules_revision`, and `AssemblerFingerprint` (version tuple, build ID, `ptxas` binary BLAKE3, flags). `Rime.Canon.target_artifact_keys` proves two recipes hash identically if and only if every field matches.
 3. **`LocalExecKey` (this process's live handle):** a non-serializable monotonic handle (`LocalExecKey::fresh()`) pointing into the current process's loaded CUDA module table; it can never be written to disk or confused with a portable artifact key.
 
-<!-- ILLUSTRATION: Disjoint Three-Key Merkle Identity (SemanticKey, TargetArtifactKey, LocalExecKey) - Architecture diagram showing two differently-ordered graphs canonicalizing via Tarjan SCCs to the exact same SemanticKey, fanning out into distinct TargetArtifactKeys per (TargetSm, facts digest, ptxas fingerprint), and binding at runtime to non-serializable LocalExecKeys. -->
+<ThreeKeys />
 
 ## 1. Clone and test the workspace
 

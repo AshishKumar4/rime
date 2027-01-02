@@ -3,9 +3,11 @@ title: Driving Rime from scripts and agents
 description: Closed-loop CPU-first kernel development using content-addressed keys, typed errors, certify_kernel protocol audits, isolated ptxas/nvdisasm ELF inspection, and nvgpu-lean cycle and race checks.
 ---
 
+import VerifyLoop from '../../../components/diagrams/VerifyLoop.astro';
+
 Rime returns deterministic keys, typed Rust error enums, register and spill counts parsed from real ELF64 CUBINs, and happens-before protocol audit diagnostics with no GPU attached. Engineers and automated search scripts can close the entire compile-audit-profile loop on CPU before booking physical silicon.
 
-<!-- ILLUSTRATION: Automated CPU-First Compiler-Verification Loop - Closed loop diagram from candidate schedule keyed by TargetArtifactKey -> certify_kernel (SSA opt + protocol/overlap audit) -> isolated ptxas/nvdisasm ELF register/spill check -> bounds::select_candidates finalist pruning -> nvgpu-lean --races/--unwritten and C++ tsim cycle diff -> physical silicon calibration and verification. -->
+<VerifyLoop />
 
 ## 1. Deduplicate work with content-addressed keys
 

@@ -3,6 +3,8 @@ title: Crates, targets, and Python API
 description: Dependency architecture separating Rime's 9 #![forbid(unsafe_code)] compiler crates from narrow audited boundary crates, explicit TargetSm variants, Python _rime exports, and verification commands.
 ---
 
+import CrateGraph from '../../../components/diagrams/CrateGraph.astro';
+
 ## Safe-core vs audited-boundary crate graph
 
 Rime's 19 workspace crates (`rust/Cargo.toml`) enforce a strict architectural boundary between pure compiler logic and unsafe system interfaces:
@@ -10,7 +12,7 @@ Rime's 19 workspace crates (`rust/Cargo.toml`) enforce a strict architectural bo
 - **Safe compiler core (9 crates, `#![forbid(unsafe_code)]`):** `rime-cute`, `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-fusion`, `rime-graph`, `rime-ptx`, and `rime-mosaic-tpu`. None of these crates link CUDA, `jaxlib`, Python, or C++ solvers. Eight of them extract directly via Charon and Aeneas into Lean 4 (`tools/aeneas_lean.sh`), so proofs check the exact Rust that ships.
 - **Audited boundary and plugin layer (10 crates):** `rime-highs` (static MIT HiGHS C API, untrusted oracle), `rime-fs` (handle-relative no-follow POSIX I/O), `rime-ffi` (XLA FFI v0.5 & `.rimekb`), `rime-xla` (`librime_xla.so`), `rime-py` (PyO3 `abi3-py312`), `rime-pjrt`, `rime-pjrt-host`, `rime-pjrt-cuda`, `rime-pjrt-client`, and `rime-runtime` (CUDA 13 driver/NCCL graph engine). Every unsafe ABI boundary module is directly `#include`d into Verus Z3 SMT harnesses (`rust/verus/TRUST_SURFACE.json`, zero shadow models, zero `assume_specification`) and tested under Miri.
 
-<!-- ILLUSTRATION: Rime Workspace Dependency Graph (9 Safe Compiler Crates vs Audited Boundaries) - Layered crate dependency DAG separating the 9 #![forbid(unsafe_code)] Aeneas/Lean-verified crates (rime-cute, rime-facts, rime-canon, rime-algebra, rime-schedule, rime-fusion, rime-graph, rime-ptx, rime-mosaic-tpu) from the narrow Verus/Miri/Kani boundary crates (rime-highs, rime-fs, rime-ffi, rime-xla, rime-py, rime-pjrt*, rime-runtime), showing zero build-time CUDA linkage on the safe core. -->
+<CrateGraph />
 
 ## Workspace crates (`rust/Cargo.toml`)
 

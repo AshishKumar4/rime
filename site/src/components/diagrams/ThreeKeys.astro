@@ -1,0 +1,132 @@
+---
+// The same computation, built, compiled and loaded: turn one thing and see which key moves
+// (diagrams/keys.ts).
+import { ASSEMBLERS, BUILDS, START, TARGETS, view } from '../../diagrams/keys';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+import Picks from './Picks.astro';
+---
+
+<Diagram label="A small graph, relu of x times W plus b, whose nodes three builders allocate in different orders. Its SemanticKey hashes each node's kind with its children's keys, so it is the same for all three, while a hash of the nodes as allocated differs. The TargetArtifactKey adds the exact target, its facts and the assembler, and changes with any of them. The LocalExecKey is a counter for this process's loaded module and is never written to disk.">
+	<div class="three-keys" data-three-keys>
+		<div class="picks">
+			<Picks name="build" label="Builder" options={BUILDS} value={START.build} />
+			<Picks name="target" label="Target" options={TARGETS} value={START.target} />
+			<Picks name="assembler" label="Assembler" options={ASSEMBLERS} value={START.assembler} />
+			<Knob name="loads" label="Loads in this process" min={1} max={9} value={START.loads} tone="amber" />
+		</div>
+		<div data-stage set:html={view(START)} />
+	</div>
+</Diagram>
+
+<script>
+	import { view } from '../../diagrams/keys';
+	import { live } from '../../diagrams/live';
+	live('[data-three-keys]', view);
+</script>
+
+<style is:global>
+	.three-keys {
+		.picks {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 0.6rem 0.9rem;
+			margin-bottom: 1.2rem;
+		}
+		.picks .dg-tabs {
+			margin: 0;
+		}
+		.picks .knob {
+			flex: 1 1 11rem;
+		}
+		[data-stage] {
+			display: grid;
+			gap: 1.25rem 1.75rem;
+			@container (min-width: 38rem) {
+				grid-template-columns: 1fr 1.3fr;
+				align-items: center;
+			}
+		}
+		.graph {
+			position: relative;
+			height: 15rem;
+		}
+		.graph svg {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+		}
+		.graph .wire {
+			vector-effect: non-scaling-stroke;
+		}
+		.node {
+			position: absolute;
+			translate: -50% -50%;
+			display: inline-flex;
+			align-items: baseline;
+			gap: 0.4rem;
+			padding: 0.3rem 0.6rem;
+			border: 1px solid var(--ice);
+			border-radius: 0.45rem;
+			background: var(--ice-fill);
+		}
+		.node small {
+			color: var(--amber);
+			font-weight: 600;
+		}
+		.keys {
+			display: grid;
+			gap: 0.6rem;
+		}
+		.keys li {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) 7.5rem;
+			align-items: end;
+			gap: 0 0.9rem;
+			padding-left: 0.75rem;
+			border-left: 2px solid var(--tone, var(--edge));
+		}
+		.keys p {
+			display: grid;
+			grid-row: span 2;
+			align-self: center;
+		}
+		.keys p b {
+			color: var(--tone, var(--soft));
+		}
+		.keys p span {
+			color: var(--mute);
+			font-size: 0.76rem;
+		}
+		.keys code {
+			font-size: 0.66rem;
+			color: var(--soft);
+			background: none;
+			border: 0;
+			padding: 0;
+			white-space: nowrap;
+		}
+		.keys strong {
+			grid-row: span 2;
+			align-self: center;
+			color: var(--tone);
+			font-size: 1.4rem;
+		}
+		.bars {
+			display: flex;
+			align-items: end;
+			gap: 2px;
+			height: 1.5rem;
+		}
+		.bars i {
+			flex: 1;
+			border-radius: 1px;
+			background: var(--tone, var(--edge));
+			transition: height 320ms ease;
+		}
+		.naive {
+			opacity: 0.75;
+		}
+	}
+</style>

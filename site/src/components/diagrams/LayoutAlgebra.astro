@@ -1,0 +1,142 @@
+---
+// A matrix tiled by algebra alone (diagrams/layout.ts): the tiler, the gaps it leaves, and both
+// composed with the layout give each element's offset.
+import { LIMITS, STAGES, START, view } from '../../diagrams/layout';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+import Picks from './Picks.astro';
+---
+
+<Diagram label="A 4 by 8 row-major matrix, layout (4, 8) : (8, 1). The tiler T = (2, 2) : (1, 4) takes two rows and two columns. Its complement up to 32 elements, (2, 4) : (2, 8), steps over every gap T leaves, so the two together reach each index once. Composed with the layout they give (2, 2) : (8, 1) inside a tile and (2, 4) : (16, 2) from tile to tile, and an element's offset is the sum of the two.">
+	<div class="layout-algebra" data-layout-algebra>
+		<Picks name="stage" label="Step" options={STAGES} value={START.stage} />
+		<div class="knobs">
+			<Knob name="tile" label="Tile" min={0} max={LIMITS.tile} value={START.tile} play={1300} tone="violet" />
+			<Knob name="element" label="Element in the tile" min={0} max={LIMITS.element} value={START.element} />
+		</div>
+		<div data-stage set:html={view(START)} />
+	</div>
+</Diagram>
+
+<script>
+	import { view } from '../../diagrams/layout';
+	import { live } from '../../diagrams/live';
+	live('[data-layout-algebra]', view);
+</script>
+
+<style is:global>
+	.layout-algebra {
+		[data-stage] {
+			display: grid;
+			gap: 1.25rem 1.75rem;
+			@container (min-width: 38rem) {
+				grid-template-columns: 1.15fr 1fr;
+				align-items: center;
+			}
+		}
+		.cap {
+			margin-bottom: 0.35rem;
+			color: var(--mute);
+			font-size: 0.75rem;
+		}
+		.cap b {
+			color: var(--ink);
+		}
+		.cells {
+			display: grid;
+			grid-template-columns: repeat(8, minmax(0, 1fr));
+			gap: 3px;
+			margin-bottom: 0.9rem;
+		}
+		.cells i {
+			display: grid;
+			place-content: center;
+			height: 2.9rem;
+			border: 1px solid color-mix(in srgb, var(--edge) 50%, transparent);
+			border-radius: 0.3rem;
+			background: var(--card);
+			font-style: normal;
+			text-align: center;
+			line-height: 1.15;
+		}
+		.cells i,
+		.strip i {
+			transition: background 260ms ease, border-color 260ms ease;
+		}
+		.cells b {
+			font-size: 0.86rem;
+		}
+		.cells small {
+			color: var(--mute);
+			font-size: 0.66rem;
+		}
+		i.odd {
+			background: color-mix(in srgb, var(--edge) 22%, var(--card));
+		}
+		i.tiler,
+		i.tile {
+			border-color: var(--violet);
+			background: color-mix(in srgb, var(--violet) 30%, var(--card));
+		}
+		i.origin {
+			border-color: var(--amber);
+			background: color-mix(in srgb, var(--amber) 30%, var(--card));
+		}
+		i.here {
+			border-color: var(--ice);
+			background: var(--ice);
+			color: var(--rime-surface);
+		}
+		i.here small {
+			color: inherit;
+		}
+		.strip {
+			display: grid;
+			grid-template-columns: repeat(32, minmax(0, 1fr));
+			gap: 1.5px;
+		}
+		.strip i {
+			height: 1.3rem;
+			border-radius: 2px;
+		}
+		.strip i:not(.tiler, .tile, .origin, .here) {
+			background: color-mix(in srgb, var(--edge) 26%, transparent);
+		}
+		dl > div {
+			display: grid;
+			grid-template-columns: 1fr auto;
+			padding: 0.34rem 0.6rem;
+			border-left: 2px solid transparent;
+			opacity: 0.62;
+			transition: opacity 240ms ease, border-color 240ms ease;
+		}
+		dl .lit {
+			border-left-color: var(--ice);
+			opacity: 1;
+		}
+		dl dd {
+			font-weight: 600;
+		}
+		dl small {
+			grid-column: 1 / -1;
+			color: var(--mute);
+			font-size: 0.74rem;
+		}
+		.worked {
+			display: grid;
+			grid-template-columns: 1fr auto;
+			align-items: baseline;
+			gap: 0 0.6rem;
+			margin-top: 0.8rem;
+		}
+		.worked b {
+			color: var(--ice);
+			font-size: 1.1rem;
+			white-space: nowrap;
+		}
+		.worked small {
+			grid-column: 1 / -1;
+			color: var(--soft);
+		}
+	}
+</style>

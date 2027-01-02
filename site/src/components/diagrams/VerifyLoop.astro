@@ -1,0 +1,153 @@
+---
+// A round of search, check by check, until the few left are worth a GPU (diagrams/search.ts).
+import { START, STAGES, view } from '../../diagrams/search';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+---
+
+<Diagram label="A closed loop over 24 candidate schedules. Each is looked up by its TargetArtifactKey, so what was built before is reused. certify_kernel optimizes and audits the rest, ptxas and nvdisasm show registers and spills, select_candidates drops those a better one dominates, nvgpu-lean checks races and unwritten bytes on an emulated GPU, and tsim compares cycles with the parent. All of that runs on a CPU. The two left are timed on silicon, and the timings calibrate the next round.">
+	<div class="verify-loop" data-verify-loop>
+		<Knob name="stage" label="Check" min={0} max={STAGES.length - 1} value={START.stage} play={1400} />
+		<div data-stage set:html={view(START)} />
+		<p class="back"><span class="cpu">on a CPU</span><svg viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true"><path d="M99 1V10Q99 17 97 17H3Q1 17 1 10V3" /></svg><span class="again">timings calibrate the next round</span></p>
+	</div>
+</Diagram>
+
+<script>
+	import { live } from '../../diagrams/live';
+	import { view } from '../../diagrams/search';
+	live('[data-verify-loop]', view);
+</script>
+
+<style is:global>
+	.verify-loop {
+		[data-stage] {
+			display: grid;
+			gap: 1rem;
+			margin-top: 0.8rem;
+		}
+		.stations {
+			display: grid;
+			gap: 4px;
+			@container (min-width: 38rem) {
+				grid-template-columns: repeat(7, minmax(0, 1fr));
+			}
+		}
+		.stations li {
+			display: flex;
+			justify-content: space-between;
+			gap: 0.3rem;
+			padding: 0.4rem 0.55rem;
+			border: 1px solid color-mix(in srgb, var(--edge) 55%, transparent);
+			border-radius: 0.4rem;
+			background: var(--card);
+			color: var(--mute);
+			transition: background 260ms ease, border-color 260ms ease, color 260ms ease;
+			@container (min-width: 38rem) {
+				display: grid;
+				min-height: 4rem;
+				align-content: space-between;
+			}
+		}
+		.stations b {
+			font-size: 0.78rem;
+			font-weight: 500;
+		}
+		.stations span {
+			color: var(--ink);
+			font-weight: 650;
+		}
+		.stations .past {
+			border-color: color-mix(in srgb, var(--ice) 45%, transparent);
+			color: var(--soft);
+		}
+		.stations .now {
+			border-color: var(--ice);
+			background: var(--ice-fill);
+			color: var(--ink);
+		}
+		.stations .gpu.now {
+			border-color: var(--amber);
+			background: var(--amber-fill);
+		}
+		.batch {
+			display: grid;
+			gap: 1rem 1.5rem;
+			@container (min-width: 34rem) {
+				grid-template-columns: 1fr 1.3fr;
+				align-items: center;
+			}
+		}
+		.tiles {
+			display: grid;
+			grid-template-columns: repeat(8, 1fr);
+			gap: 5px;
+		}
+		.tiles i {
+			height: 1.7rem;
+			border: 1px solid var(--ice);
+			border-radius: 0.3rem;
+			background: color-mix(in srgb, var(--ice) 45%, var(--card));
+			transition: opacity 320ms ease, scale 320ms ease, background 320ms ease, border-color 320ms ease;
+		}
+		.tiles .stops {
+			border-color: var(--coral);
+			background: var(--coral-fill);
+		}
+		.tiles .gone {
+			scale: 0.55;
+			border-color: var(--edge);
+			background: none;
+			opacity: 0.4;
+		}
+		.batch .box {
+			display: grid;
+		}
+		.batch .box b {
+			color: var(--tone);
+			font-size: 0.95rem;
+		}
+		.batch .box span {
+			color: var(--soft);
+			min-height: 2.8em;
+		}
+		.batch .box small {
+			font-size: 0.8rem;
+		}
+		.back {
+			position: relative;
+			display: flex;
+			justify-content: space-between;
+			margin-top: 0.9rem;
+			padding-top: 1.7rem;
+			color: var(--mute);
+			font-size: 0.76rem;
+		}
+		.back svg {
+			position: absolute;
+			inset: 0 0 auto;
+			width: 100%;
+			height: 1.4rem;
+		}
+		.back path {
+			fill: none;
+			stroke: var(--amber);
+			stroke-width: 1.5;
+			stroke-dasharray: 5 5;
+			vector-effect: non-scaling-stroke;
+		}
+		.back .again {
+			color: var(--amber);
+		}
+	}
+	@media (prefers-reduced-motion: no-preference) {
+		.verify-loop .back path {
+			animation: verify-back 1.2s linear infinite;
+		}
+	}
+	@keyframes verify-back {
+		to {
+			stroke-dashoffset: -10;
+		}
+	}
+</style>

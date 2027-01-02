@@ -1,0 +1,25 @@
+---
+// A slider that drives a drawing (diagrams/live.ts). `play` moves it on its own, a step
+// every so many milliseconds, until someone takes it.
+interface Props {
+	name: string;
+	label: string;
+	min: number;
+	max: number;
+	step?: number;
+	value: number;
+	/** A base the value is the power of, and a unit after it. */
+	base?: number;
+	unit?: string;
+	play?: number;
+	tone?: string;
+}
+const { name, label, min, max, step = 1, value, base, unit = '', play, tone } = Astro.props;
+const Value = base ? 'sup' : 'span';
+---
+
+<label class:list={['knob', tone]}>
+	<span>{label}</span>
+	<output>{base}<Value data-value>{String(value).replace('-', '−')}</Value>{unit}</output>
+	<input type="range" data-knob={name} data-play={play} min={min} max={max} step={step} value={value} style={`--at: ${(100 * (value - min)) / (max - min)}%`} />
+</label>

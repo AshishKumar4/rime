@@ -3,6 +3,11 @@ title: CuTe layout algebra and TiledProgram
 description: "Mathematical foundation of rime-cute (IntTuple, Layout, compose, complement, logical_divide, B128 XOR swizzles, SmemStorage, 128x4 FP4/MXFP8 scales, 2-CTA tcgen05/TMEM) and multi-target TiledProgram lowering to NVIDIA PTX and Mosaic TPU MLIR."
 ---
 
+import LayoutAlgebra from '../../../components/diagrams/LayoutAlgebra.astro';
+import OneProgramTwoChips from '../../../components/diagrams/OneProgramTwoChips.astro';
+import StorageAndScales from '../../../components/diagrams/StorageAndScales.astro';
+import TwoCtaMma from '../../../components/diagrams/TwoCtaMma.astro';
+
 Writing GPU and TPU kernels by hand usually degrades into fragile index arithmetic: nested `row * ld + col` formulas patched with ad-hoc XOR bit-twiddles, special-case TMEM offsets, and duplicated shared-memory offset tables per kernel family. `rime-cute` and `rime-schedule` replace ad-hoc index math with one total, overflow-checked layout algebra in `#![forbid(unsafe_code)]` Rust, extracted directly to Lean 4 and shared across NVIDIA PTX (`sm_80` through `sm_120a`) and Google Cloud TPU Mosaic MLIR (`v5e` through `tpu7x`).
 
 ## 1. `IntTuple`, `FlatLayout`, and hierarchical `Layout`
@@ -48,7 +53,7 @@ Every tiling, partitioning, and register-fragment mapping in Rime is derived by 
   `zipped_divide` groups all inner tile modes into mode 0 and all outer grid/iteration modes into mode 1, producing shape `((tile_0..r-1), (rest_0..r-1))` so a CTA selects tile `(bx, by)` simply by slicing mode 1.
 - **`logical_product(L, T)`:** replicates a tile layout $L$ across a tiler $T$ via `(L, complement(L, |L| * |T|) ∘ T)` with proved disjoint tile offsets (`Rime.Cute.layout_logical_product_spec`).
 
-<!-- ILLUSTRATION: CuTe Layout Algebra (complement, compose, logical_divide) - Worked visual starting from a flat 4x8 matrix, applying a (2:1, 2:4) tiler via complement and compose to produce zipped_divide ((tile_m, tile_n), (rest_m, rest_n)) with explicit coordinate-to-offset tables. -->
+<LayoutAlgebra />
 
 ## 3. Conflict-free XOR swizzles (`Swizzle<B, M, S>`)
 
@@ -102,7 +107,7 @@ operands.overlay(epilogue)?;               // advances to alignUp(448, 128) = 51
 let barrier_off = operands.tile(1, 8, 2)?; // placed safely at 512, never aliasing either phase
 ```
 
-<!-- ILLUSTRATION: SmemStorage Disjoint-Lifetime Overlay & Blackwell 128x4 Block-Scale Permutation - Two-panel memory layout diagram: left shows 128B-aligned TMA operand ring and 16B-aligned epilogue buffer overlaid on shared base 0 with persistent mbarrier words safely past max(end); right shows logical (row, k_block) coordinates mapping bijectively into 512-byte Blackwell 128x4 scale tiles via ((32, 4, M/128), (4, K_sf/4)). -->
+<StorageAndScales />
 
 ### Sub-byte `PackedLayout` and Blackwell 128×4 block-scale layouts (`subbyte.rs`)
 
@@ -137,7 +142,7 @@ $$\text{tmem\_cols} = \text{atom.tmem\_accum\_columns}() \times \text{bands} \ti
 
 where $\text{bands} = \lceil g_m r_m / 2 \rceil$ when $M = 64$ (packing two 64-row bands into 128 TMEM lanes) and $g_m r_m$ otherwise. Notice why `val_reps[2]` (serial $K$ steps) does **not** multiply TMEM columns (serial $K$ steps accumulate into the same $D$ buffer), whereas `atom_grid[2]` (parallel $K$ groups) holds distinct partial sums. For example, a Blackwell 2-CTA $256 \times 256 \times 64$ BF16 `tcgen05` tile with double-buffered accumulators (`accum_buffers = 2`) uses $256 \times 1 \times 2 = 512$ TMEM columns per CTA while each CTA loads only half of $A$ and half of $B$ through TMA multicast.
 
-<!-- ILLUSTRATION: Blackwell 2-CTA cta_group::2 tcgen05 and TMEM Column Ownership - Architecture diagram of two cooperating CTAs in a cluster issuing one 2-CTA tcgen05.mma, splitting A/B TMA loads across peers and laying out 128-lane x 512-column double-buffered TMEM accumulators (contrasting M=128 n/2 lane-split vs M=256 full-lane vs M=64 two-band packing). -->
+<TwoCtaMma />
 
 ## 6. One `TiledProgram`, two backends: NVIDIA PTX and Mosaic TPU MLIR
 
@@ -156,7 +161,7 @@ Both hardware backends lower the exact same `TiledProgram`:
 | Loop & grid ownership | Persistent CTAs + `DynamicWorkHeader` + `certify_kernel` | Mosaic `BlockSpecDesc` + in-body `scf.for` loops (`[1, 1, 1]` `"arbitrary"` launch bounds) |
 | Booleans / predicates | `.pred` registers | `i1` inside body, `i32` across Mosaic HBM/VMEM boundary |
 
-<!-- ILLUSTRATION: Single TiledProgram Lowering to NVIDIA PTX and Mosaic TPU MLIR - Forking lowering diagram showing one GridRemap + ViewTileMap + TileOpAttachment TiledProgram IR targeting NVIDIA (SmemStorage + B128 TMA + tcgen05/TMEM -> certify_kernel) on the left and Google Cloud TPU (VMEM 8x128 VREG layout + 128x128/256x256 MXU + BlockSpec Mosaic MLIR) on the right. -->
+<OneProgramTwoChips />
 
 ## Next
 

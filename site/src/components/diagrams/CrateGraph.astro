@@ -1,0 +1,118 @@
+---
+// The workspace, each crate over what it links. Pick one to see everything under it
+// (diagrams/crates.ts).
+import { CRATES, START, view } from '../../diagrams/crates';
+import Diagram from './Diagram.astro';
+
+const safe = CRATES.filter((crate) => crate.safe).length;
+---
+
+<Diagram label={`Rime's ${CRATES.length} workspace crates, each drawn above the crates it depends on. ${safe} forbid unsafe code: cute, facts, schedule, canon, mosaic-tpu, ptx, algebra, graph and fusion, and none of them links CUDA, Python or a C++ solver. The other ${CRATES.length - safe} are audited boundaries: fs, ffi, highs, runtime, xla, pjrt and its host, client and CUDA plugins, and py. Only runtime and pjrt-cuda need CUDA's headers.`}>
+	<div class="crate-graph" data-crate-graph>
+		<p class="keys"><span class="ice"><i></i>{safe} safe crates, unsafe code forbidden</span><span class="amber"><i></i>{CRATES.length - safe} audited boundaries</span></p>
+		<div data-stage set:html={view(START)} />
+	</div>
+</Diagram>
+
+<script>
+	import { view } from '../../diagrams/crates';
+	import { live } from '../../diagrams/live';
+	live('[data-crate-graph]', view);
+</script>
+
+<style is:global>
+	.crate-graph {
+		.keys {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 0.3rem 1.3rem;
+			margin-bottom: 0.5rem;
+			color: var(--soft);
+		}
+		.keys span {
+			display: inline-flex;
+			align-items: center;
+			gap: 0.45rem;
+		}
+		.keys i {
+			width: 0.85rem;
+			height: 0.85rem;
+			border: 1px solid var(--tone);
+			border-radius: 0.25rem;
+			background: var(--fill);
+		}
+		.map {
+			position: relative;
+			height: 27rem;
+		}
+		.map svg {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+		}
+		.map path {
+			fill: none;
+			stroke: var(--edge);
+			stroke-width: 1;
+			opacity: 0.38;
+			vector-effect: non-scaling-stroke;
+			transition: stroke 240ms ease, opacity 240ms ease;
+		}
+		.map path.through {
+			stroke: var(--violet);
+			opacity: 0.75;
+		}
+		.map path.direct {
+			stroke: var(--ice);
+			stroke-width: 2;
+			opacity: 1;
+		}
+		.map button {
+			--tone: var(--ice);
+			--fill: var(--ice-fill);
+			position: absolute;
+			translate: -50% -50%;
+			min-height: 1.9rem;
+			padding: 0.2rem 0.5rem;
+			border: 1px solid color-mix(in srgb, var(--tone) 55%, transparent);
+			border-radius: 0.4rem;
+			background: var(--fill);
+			color: var(--ink);
+			font: 500 0.76rem var(--sl-font-mono);
+			letter-spacing: -0.02em;
+			white-space: nowrap;
+			cursor: pointer;
+			opacity: 0.55;
+			transition: opacity 240ms ease, box-shadow 240ms ease;
+		}
+		.map .edge {
+			--tone: var(--amber);
+			--fill: var(--amber-fill);
+		}
+		.map button:is(.self, .direct, .through, :hover) {
+			opacity: 1;
+		}
+		.map button.self {
+			box-shadow: 0 0 0 2px var(--tone);
+		}
+		.about {
+			display: grid;
+			margin-top: 0.6rem;
+		}
+		.about b {
+			color: var(--tone);
+			font-size: 0.95rem;
+		}
+		.about small {
+			color: var(--mute);
+			font-size: 0.76rem;
+		}
+		@container (max-width: 30rem) {
+			.map button {
+				padding-inline: 0.3rem;
+				font-size: 0.68rem;
+			}
+		}
+	}
+</style>
