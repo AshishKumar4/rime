@@ -83,7 +83,7 @@ pub(crate) struct Pair<'a> {
 pub(crate) type EmitLoad<'e, B> = &'e dyn Fn(&mut B, &str, &str);
 
 /// Issues a ring step's loads given the register that holds its step, the slot's base and the barrier they complete.
-pub(crate) type EmitIssue<'e> = &'e dyn Fn(&mut Vec<String>, &str, &str, &str);
+pub(crate) type EmitIssue<'e> = &'e dyn Fn(&mut ins::PtxBody, &str, &str, &str);
 
 /// A kernel's registers and those the loops add to them.
 pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
@@ -177,7 +177,7 @@ impl StepRing<'_> {
 /// `%r_sg_tid` 0 on. The barriers at `loaded` say that a stage is there, those at `freed` that the products have read
 /// it, and the loop leaves through `exit`.
 fn emit_settler(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     ring: StepRing<'_>,
     staging: &Staging<'_>,
     (loaded, freed): (&str, &str),
@@ -203,7 +203,7 @@ fn emit_settler(
 
 /// The barrier that says a loader may write the stage `%r_boff / 8` again: that at `freed`, or where rows are fetched
 /// that of their raw slot.
-fn emit_free_bar<'a>(body: &mut Vec<String>, staging: &Staging<'_>, freed: &'a str) -> &'a str {
+fn emit_free_bar<'a>(body: &mut ins::PtxBody, staging: &Staging<'_>, freed: &'a str) -> &'a str {
     if staging.waits_for_slots() {
         staging.emit_slot_bar(body);
         "%r_sg_bar"
@@ -217,20 +217,20 @@ fn emit_free_bar<'a>(body: &mut Vec<String>, staging: &Staging<'_>, freed: &'a s
 /// has seen the last product finish. Where TMA cannot load the operands, `staging` has them all: warp 0 fetches
 /// their rows in place of `load`, and warps 2 and 3 put them in their place.
 pub(crate) fn emit_split_ring(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     ring: StepRing<'_>,
     bars: SplitBarriers<'_>,
     staging: &Staging<'_>,
-    load: EmitLoad<'_, Vec<String>>,
-    product: &dyn Fn(&mut Vec<String>),
+    load: EmitLoad<'_, ins::PtxBody>,
+    product: &dyn Fn(&mut ins::PtxBody),
 ) {
-    let emit_stage = |body: &mut Vec<String>| {
+    let emit_stage = |body: &mut ins::PtxBody| {
         ring.emit_stage_address(body);
         body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_tma_bar", [vreg_op(bars.loaded), vreg_op("%r_boff")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_mma_bar", [vreg_op(bars.freed), vreg_op("%r_boff")]));
     };
-    let start = |body: &mut Vec<String>, parity: u32| {
+    let start = |body: &mut ins::PtxBody, parity: u32| {
         body.emit(Line::scalar(Alu::MovU32, "%r_stage", [imm(0)]));
         body.emit(Line::scalar(Alu::MovU32, "%r_par", [imm(parity.into())]));
         body.emit(Line::scalar(Alu::MovU32, "%r_kidx", [imm(0)]));
@@ -317,7 +317,7 @@ pub(crate) fn emit_split_ring(
 /// and warps 2 and 3 move them into the stages (`WsRing::settle_staged`). The sides it walked are returned for the ring
 /// check. Threads that are done leave through `L_PROD_EXIT`.
 pub(crate) fn emit_producer(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     staging: &Staging<'_>,
     (ws, bytes): (WsRing<'_>, u32),
     load: EmitIssue<'_>,
@@ -339,13 +339,13 @@ pub(crate) fn emit_producer(
     body.emit(Line::guarded("%p_wrap", false, Typed::Bra { target: "L_PROD_EXIT".into() }));
     body.emit(Line::scalar(Alu::SubU32, "%r_sg_tid", [vreg_op("%r_tid"), imm(64)]));
     WsRing::start(body);
-    let settle = ws.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_PROD_EXIT"), raw, |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+    let settle = ws.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_PROD_EXIT"), raw, |body: &mut ins::PtxBody, _kidx: &str, sbase: &str| {
         staging.emit_moves(body, sbase, "%r_sg_tid", None);
     });
     body.emit(Line::Label("L_PROD".into()));
     WsRing::start(body);
     let fetch = ws.fetch_staged(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), raw, Fetched::<EmitIssue<'_>>::Alone,
-        |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+        |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
             staging.emit_copies(body, kidx, ("0", "0"), sbase, "%r_tid");
         });
     vec![fetch, settle]
@@ -453,9 +453,15 @@ pub(crate) fn insert_tmem_free(
     w0: &str,
 ) {
     let mut free = Vec::new();
-    emit_tmem_sync_barrier(&mut free, cta_group as u8);
-    free.emit(Line::guarded(w0, true, Typed::Bra { target: "L_TMEM_FREED".into() }));
-    emit_tmem_dealloc(&mut free, cta_group as u8, tmem, columns, None);
-    free.emit(Line::Label("L_TMEM_FREED".into()));
+    emit_tmem_free(&mut free, (tmem, columns), cta_group, w0);
     body.splice(at..at, free);
+}
+
+pub(crate) fn emit_tmem_free(
+    free: &mut impl ins::EmitPtx, (tmem, columns): (&str, u32), cta_group: u32, w0: &str,
+) {
+    emit_tmem_sync_barrier(free, cta_group as u8);
+    free.emit(Line::guarded(w0, true, Typed::Bra { target: "L_TMEM_FREED".into() }));
+    emit_tmem_dealloc(free, cta_group as u8, tmem, columns, None);
+    free.emit(Line::Label("L_TMEM_FREED".into()));
 }

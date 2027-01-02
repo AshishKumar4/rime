@@ -85,7 +85,7 @@ impl GemmAbiBuilder {
 }
 
 pub(crate) fn emit_gmm_group_f32_row_ptr(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     group_reg: &str,
     width_reg: &str,
     base_all: &str,
@@ -97,7 +97,7 @@ pub(crate) fn emit_gmm_group_f32_row_ptr(
 }
 
 pub(crate) fn emit_gmm_group_strided_ptr(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     group_reg: &str,
     stride_reg: &str,
     base_reg: &str,
@@ -176,7 +176,7 @@ impl GemmEpilogueScales {
 /// kernel entry: `%f_ab_ts` (`a_ts * b_ts`), `%rd_b_col_s` (dense) / `%rd_b_col_all` (grouped),
 /// and `%f_otscale` (when `has_out_tensor_scale_buf` replaces static scalar `p_out_tscale`).
 pub fn emit_load_epilogue_scales(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     scales: GemmEpilogueScales,
     grouped: bool,
 ) {
@@ -209,7 +209,7 @@ pub fn emit_load_epilogue_scales(
 /// to FP32 register `val_f32` BEFORE bias, activation, residual, accumulate, or output cast.
 /// Caller guarantees `col_u32 < N` when `b_col_ptr` is `Some`.
 pub fn emit_apply_epilogue_input_scales_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     val_f32: &str,
     col_u32: &str,
     scales: GemmEpilogueScales,
@@ -231,7 +231,7 @@ pub fn emit_apply_epilogue_input_scales_f32(
 /// Caller guarantees `col_u32 < ldo_u32` (so `col_u32 + ldo_u32 < N`) when `b_col_ptr` is `Some`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_apply_gated_input_scales_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     gate_f32: &str,
     up_f32: &str,
     col_u32: &str,
@@ -274,7 +274,7 @@ pub const fn validate_gemm_round_pre_act(
 /// Uses `%f_ep_tmp` as intermediate scratch; `dst_reg` may alias `gate_reg` or `%f_ep_tmp`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_gated_pair_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     epilogue: GemmEpilogue,
     output_dtype: GemmOutputDType,
     gate_reg: &str,
@@ -319,7 +319,7 @@ pub(crate) use crate::codegen::cute::sync::emit_slot_release;
 
 /// Orders every warp's finished tensor-memory loads and stores before any warp's later tensor-memory
 /// instructions, across both CTAs of a pair (PTX ISA §9.7.18.6.4.4).
-pub(crate) fn emit_tmem_barrier(body: &mut Vec<String>, cta_group: u32) {
+pub(crate) fn emit_tmem_barrier(body: &mut ins::PtxBody, cta_group: u32) {
     body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: false }));
     if cta_group == 2 {
         cute::emit_cluster_barrier(body);
@@ -367,7 +367,7 @@ pub(super) fn scale_column(body: &mut impl ins::EmitPtx, index: u32, atoms: u32,
 ///   `byte_off = ((tile * 32 + (row % 32)) * 16) + ((row / 32) % 4) * 4 + (kblk % 4)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_load_block_scale_word(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     ptr_reg: &str,
     row_reg: &str,
     row_ok_pred: &str,
@@ -386,7 +386,7 @@ pub(crate) fn emit_load_block_scale_word(
     let ub = unit_byte as u32;
     let unit_word = u32::from_ne_bytes([unit_byte; 4]);
     let allow_fast_u32 = fast_u32_aligned && n_bytes == 4 && kblk_bounds.is_none();
-    let emit_fast_k_guard = |body: &mut Vec<String>, slow_lbl: &str| {
+    let emit_fast_k_guard = |body: &mut ins::PtxBody, slow_lbl: &str| {
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_kb_ok", [vreg_op(kblk_reg), vreg_op(kblks_reg)]));
         body.emit(Line::scalar(Alu::SubU32, "%r_sb_u", [vreg_op(kblks_reg), vreg_op(kblk_reg)]));
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_k_in", [vreg_op("%r_sb_u"), imm(4)]));
@@ -461,7 +461,7 @@ pub(crate) fn emit_load_block_scale_word(
 /// `full[stage]`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_stage_block_scales_to_smem(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     (a_tiled_scales, b_tiled_scales): (bool, bool),
     tile_n: u32,
@@ -494,7 +494,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
     // boundary/gathered/untiled panels fall back to the 2-pass word path across warps 6..7.
     let fast_tiled_a = a_tiled_scales && n_bytes == 4;
     let fast_tiled_b = b_tiled_scales && n_bytes == 4;
-    let emit_fast_tiled_512b = |body: &mut Vec<String>,
+    let emit_fast_tiled_512b = |body: &mut ins::PtxBody,
                                 ptr_reg: &str,
                                 base_reg: &str,
                                 lim_reg: &str,
@@ -727,7 +727,7 @@ pub(super) fn emit_matrix_byte_offsets(body: &mut impl ins::EmitPtx, [a_bytes, b
 
 /// Precomputes shared `mma.sync` / `ldmatrix` lane offsets (`%r_la`, `%r_lb`, `%r_ln`, `%r_grp`,
 /// `%r_lquad`, `%r_pr`) for dense `persistent.rs` and fused `linear_ce.rs` Ampere/Ada kernels.
-pub(crate) fn emit_mma_sync_lane_offsets(body: &mut Vec<String>, atom_bytes: u32) {
+pub(crate) fn emit_mma_sync_lane_offsets(body: &mut ins::PtxBody, atom_bytes: u32) {
     emit_matrix_byte_offsets(body, [atom_bytes; 2]);
     body.emit(Line::scalar(Alu::AndB32, "%r_ln", [vreg_op("%r_tid"), imm(31)]));
     body.emit(Line::scalar(Alu::ShrU32, "%r_grp", [vreg_op("%r_ln"), imm(2)]));
@@ -991,8 +991,8 @@ pub fn derive_gemm_plan_for_destination(
 /// per plane so tight 64-reg kernels avoid duplicate-loop code bloat.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_smem_mask_k_bounds(
-    body: &mut Vec<String>,
-    cold_body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
+    cold_body: &mut Vec<Line>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_k: u32,
@@ -1017,7 +1017,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.emit(Line::guarded("%p_k_in", false, Typed::Bra { target: format!("L_KMASK_COLD_{tag}") }));
     body.emit(Line::Label(format!("L_KMASK_DONE_{tag}")));
 
-    cold_body.push(format!("L_KMASK_COLD_{tag}:"));
+    cold_body.emit(Line::Label(format!("L_KMASK_COLD_{tag}")));
 
     let row_pow2 = row_bytes >= 16 && row_bytes.is_power_of_two();
     let atom_pow2 = atom_bytes >= 16 && atom_bytes.is_power_of_two();
@@ -1027,8 +1027,8 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         cold_body.emit(Line::scalar(Alu::OrB32, "%r_tmp", [vreg_op(&t_reg), vreg_op(&gstart_reg)]));
         cold_body.emit(Line::scalar(Alu::OrB32, "%r_tmp", [vreg_op("%r_tmp"), vreg_op(&gend_reg)]));
         cold_body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm(align_mask as u64)]));
-        cold_body.push("setp.eq.u32 %p_mz, %r_tmp, 0;".into());
-        cold_body.push("selp.u32 %r_mza, 16, 1, %p_mz;".into());
+        cold_body.emit(Line::scalar(Alu::SetpEqU32, "%p_mz", [vreg_op("%r_tmp"), imm(0)]));
+        cold_body.emit(Line::scalar(Alu::SelpU32, "%r_mza", [imm(16), imm(1), vreg_op("%p_mz")]));
         cold_body.emit(Line::scalar(Alu::SelpU32, "%r_mzero", [imm((threads * 16) as u64), imm(threads as u64), vreg_op("%p_mz")]));
     }
 
@@ -1042,14 +1042,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     for &(pfx, rows, base_off) in planes {
         let total_bytes = rows * row_bytes;
         if vec_ok {
-            cold_body.push("mul.lo.u32 %r_el, %r_tid, %r_mza;".into());
+            cold_body.emit(Line::scalar(Alu::MulLoU32, "%r_el", [vreg_op("%r_tid"), vreg_op("%r_mza")]));
         } else {
-            cold_body.push("mov.u32 %r_el, %r_tid;".into());
+            cold_body.emit(Line::scalar(Alu::MovU32, "%r_el", [vreg_op("%r_tid")]));
         }
-        cold_body.push(format!("L_KM_{tag}_{pfx}:"));
-        cold_body.push(".pragma \"nounroll\";".into());
+        cold_body.emit(Line::Label(format!("L_KM_{tag}_{pfx}")));
+        cold_body.emit(Line::instruction(Typed::NoUnroll));
         cold_body.emit(Line::scalar(Alu::SetpGeU32, "%p_v", [vreg_op("%r_el"), imm(total_bytes as u64)]));
-        cold_body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
+        cold_body.emit(Line::guarded("%p_v", false, Typed::Bra { target: format!("L_KME_{tag}_{pfx}") }));
         if row_pow2 {
             cold_body.emit(Line::scalar(Alu::ShrU32, "%r_lr", [vreg_op("%r_el"), imm((row_bytes.trailing_zeros()) as u64)]));
             cold_body.emit(Line::scalar(Alu::AndB32, "%r_lc", [vreg_op("%r_el"), imm((row_bytes - 1) as u64)]));
@@ -1058,33 +1058,33 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             cold_body.emit(Line::scalar(Alu::RemU32, "%r_lc", [vreg_op("%r_el"), imm(row_bytes as u64)]));
         }
         if is_fp4 {
-            cold_body.push("shl.b32 %r_gt, %r_lc, 1;".into());
+            cold_body.emit(Line::scalar(Alu::ShlB32, "%r_gt", [vreg_op("%r_lc"), imm(1)]));
             cold_body.emit(Line::scalar(Alu::AddU32, "%r_gt", [vreg_op(&t_reg), vreg_op("%r_gt")]));
             // `even_ok` in `%p_r_in`, `odd_ok` in `%p_k_in`.
             cold_body.emit(Line::scalar(Alu::SetpGeU32, "%p_r_in", [vreg_op("%r_gt"), vreg_op(&gstart_reg)]));
             cold_body.emit(Line::scalar(Alu::SetpLtU32, "%p_v", [vreg_op("%r_gt"), vreg_op(&gend_reg)]));
-            cold_body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
+            cold_body.emit(Line::scalar(Alu::AndPred, "%p_r_in", [vreg_op("%p_r_in"), vreg_op("%p_v")]));
             if vec_ok {
-                cold_body.push(format!("@%p_mz bra L_KM_F4V_{tag}_{pfx};"));
+                cold_body.emit(Line::guarded("%p_mz", false, Typed::Bra { target: format!("L_KM_F4V_{tag}_{pfx}") }));
             }
-            cold_body.push("add.u32 %r_tmp, %r_gt, 1;".into());
+            cold_body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op("%r_gt"), imm(1)]));
             cold_body.emit(Line::scalar(Alu::SetpGeU32, "%p_k_in", [vreg_op("%r_tmp"), vreg_op(&gstart_reg)]));
             cold_body.emit(Line::scalar(Alu::SetpLtU32, "%p_v", [vreg_op("%r_tmp"), vreg_op(&gend_reg)]));
-            cold_body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
-            cold_body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
-            cold_body.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
+            cold_body.emit(Line::scalar(Alu::AndPred, "%p_k_in", [vreg_op("%p_k_in"), vreg_op("%p_v")]));
+            cold_body.emit(Line::scalar(Alu::AndPred, "%p_v", [vreg_op("%p_r_in"), vreg_op("%p_k_in")]));
+            cold_body.emit(Line::guarded("%p_v", false, Typed::Bra { target: format!("L_KMN_{tag}_{pfx}") }));
             if vec_ok {
-                cold_body.push(format!("bra L_KM_ADR_{tag}_{pfx};"));
-                cold_body.push(format!("L_KM_F4V_{tag}_{pfx}:"));
-                cold_body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
-                cold_body.push(format!("L_KM_ADR_{tag}_{pfx}:"));
+                cold_body.emit(Line::instruction(Typed::Bra { target: format!("L_KM_ADR_{tag}_{pfx}") }));
+                cold_body.emit(Line::Label(format!("L_KM_F4V_{tag}_{pfx}")));
+                cold_body.emit(Line::guarded("%p_r_in", false, Typed::Bra { target: format!("L_KMN_{tag}_{pfx}") }));
+                cold_body.emit(Line::Label(format!("L_KM_ADR_{tag}_{pfx}")));
             }
         } else {
             cold_body.emit(Line::scalar(Alu::AddU32, "%r_gt", [vreg_op(&t_reg), vreg_op("%r_lc")]));
             cold_body.emit(Line::scalar(Alu::SetpGeU32, "%p_r_in", [vreg_op("%r_gt"), vreg_op(&gstart_reg)]));
             cold_body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_gt"), vreg_op(&gend_reg)]));
-            cold_body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            cold_body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+            cold_body.emit(Line::scalar(Alu::AndPred, "%p_r_in", [vreg_op("%p_r_in"), vreg_op("%p_k_in")]));
+            cold_body.emit(Line::guarded("%p_r_in", false, Typed::Bra { target: format!("L_KMN_{tag}_{pfx}") }));
         }
 
         if atom_bytes < row_bytes {
@@ -1097,7 +1097,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             }
             cold_body.emit(Line::scalar(Alu::MulLoU32, "%r_dst", [vreg_op("%r_soff"), imm((rows * atom_bytes) as u64)]));
             cold_body.emit(Line::scalar(Alu::MadLoU32, "%r_dst", [vreg_op("%r_lr"), imm(atom_bytes as u64), vreg_op("%r_dst")]));
-            cold_body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            cold_body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_tmp")]));
         } else {
             cold_body.emit(Line::scalar(Alu::MadLoU32, "%r_dst", [vreg_op("%r_lr"), imm(atom_bytes as u64), vreg_op("%r_lc")]));
         }
@@ -1108,35 +1108,35 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         emit_tma_swizzle(cold_body, "%r_dst", "%r_tmp", swizzle);
 
         if vec_ok {
-            cold_body.push(format!("@!%p_mz bra L_KM_SC_{tag}_{pfx};"));
-            cold_body.push("st.shared.u64 [%r_dst], 0;".into());
-            cold_body.push("st.shared.u64 [%r_dst + 8], 0;".into());
-            cold_body.push(format!("bra L_KMN_{tag}_{pfx};"));
-            cold_body.push(format!("L_KM_SC_{tag}_{pfx}:"));
+            cold_body.emit(Line::guarded("%p_mz", true, Typed::Bra { target: format!("L_KM_SC_{tag}_{pfx}") }));
+            cold_body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U64, src: vec![imm(0)], addr: ins::Addr::from("%r_dst") }));
+            cold_body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U64, src: vec![imm(0)], addr: ins::Addr { base: vreg_op("%r_dst"), offset: 8 } }));
+            cold_body.emit(Line::instruction(Typed::Bra { target: format!("L_KMN_{tag}_{pfx}") }));
+            cold_body.emit(Line::Label(format!("L_KM_SC_{tag}_{pfx}")));
         }
         if is_fp4 {
-            cold_body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
-            cold_body.push("mov.u32 %r_val, 0;".into());
-            cold_body.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
-            cold_body.push("ld.shared.u8 %r_val, [%r_dst];".into());
-            cold_body.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
-            cold_body.push("and.b32 %r_val, %r_val, %r_tmp;".into());
-            cold_body.push(format!("L_KMS_{tag}_{pfx}:"));
-            cold_body.push("st.shared.u8 [%r_dst], %r_val;".into());
+            cold_body.emit(Line::scalar(Alu::OrPred, "%p_v", [vreg_op("%p_r_in"), vreg_op("%p_k_in")]));
+            cold_body.emit(Line::scalar(Alu::MovU32, "%r_val", [imm(0)]));
+            cold_body.emit(Line::guarded("%p_v", true, Typed::Bra { target: format!("L_KMS_{tag}_{pfx}") }));
+            cold_body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U8, dst: vec!["%r_val".into()], addr: ins::Addr::from("%r_dst") }));
+            cold_body.emit(Line::scalar(Alu::SelpU32, "%r_tmp", [ins::Operand::Imm(ins::Imm::Hex(0x0F)), ins::Operand::Imm(ins::Imm::Hex(0xF0)), vreg_op("%p_r_in")]));
+            cold_body.emit(Line::scalar(Alu::AndB32, "%r_val", [vreg_op("%r_val"), vreg_op("%r_tmp")]));
+            cold_body.emit(Line::Label(format!("L_KMS_{tag}_{pfx}")));
+            cold_body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U8, src: vec![vreg_op("%r_val")], addr: ins::Addr::from("%r_dst") }));
         } else {
-            cold_body.push("st.shared.u8 [%r_dst], 0;".into());
+            cold_body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U8, src: vec![imm(0)], addr: ins::Addr::from("%r_dst") }));
         }
-        cold_body.push(format!("L_KMN_{tag}_{pfx}:"));
+        cold_body.emit(Line::Label(format!("L_KMN_{tag}_{pfx}")));
         if vec_ok {
-            cold_body.push("add.u32 %r_el, %r_el, %r_mzero;".into());
+            cold_body.emit(Line::scalar(Alu::AddU32, "%r_el", [vreg_op("%r_el"), vreg_op("%r_mzero")]));
         } else {
             cold_body.emit(Line::scalar(Alu::AddU32, "%r_el", [vreg_op("%r_el"), imm(threads as u64)]));
         }
-        cold_body.push(format!("bra L_KM_{tag}_{pfx};"));
-        cold_body.push(format!("L_KME_{tag}_{pfx}:"));
+        cold_body.emit(Line::instruction(Typed::Bra { target: format!("L_KM_{tag}_{pfx}") }));
+        cold_body.emit(Line::Label(format!("L_KME_{tag}_{pfx}")));
     }
 
-    cold_body.push(format!("bra L_KMASK_DONE_{tag};"));
+    cold_body.emit(Line::instruction(Typed::Bra { target: format!("L_KMASK_DONE_{tag}") }));
 }
 
 /// Cluster delivery mode for TMA bulk tensor loads (`cp.async.bulk.tensor`).
@@ -1243,7 +1243,7 @@ pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
 /// followed by `bar.warp.sync 0xffffffff`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_gather4_load_indices(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     rows: u32,
     base_row_offset: u32,
     (base_row, row_lim): (&str, &str),
@@ -1325,7 +1325,7 @@ pub(crate) fn emit_gather4_load_indices(
 /// `ld.shared.v4.u32` from `gbuf_reg`. Preserves `col_reg`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_gather4_atoms(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     inner_cols: u32,
@@ -1536,7 +1536,7 @@ impl KnTmaBAtoms {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_one(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         idx: u32,
         tmap_reg: &str,
         b_base_reg: &str,
@@ -1565,7 +1565,7 @@ impl KnTmaBAtoms {
 }
 
 fn emit_tma_kn_atom(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     mode: TmaCopyMode<'_>,
     base_reg: &str,
     off: u32,
@@ -1587,7 +1587,7 @@ fn emit_tma_kn_atom(
 /// values' own map where B lies in two parts).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_tma_kn_b_atoms(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     b_swz: SwizzleMode,
     tile_k: u32,
@@ -1604,7 +1604,7 @@ pub fn emit_tma_kn_b_atoms(
 ) {
     let kn = KnTmaBAtoms::new(dtype, b_swz, tile_k, rows_b, is_gated);
     let mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
-    let emit_atom = |body: &mut Vec<String>, base_reg: &str, off: u32, map: &str| {
+    let emit_atom = |body: &mut ins::PtxBody, base_reg: &str, off: u32, map: &str| {
         emit_tma_kn_atom(body, mode, base_reg, off, map, k_reg, g_reg);
     };
 
@@ -1873,7 +1873,7 @@ pub const fn epilogue_side_elem_bytes(out: GemmOutputDType) -> u32 {
 ///
 /// Scratch registers used for `F8E4M3`: `%r_cvt`, `%uh0`, `%h0`, `%h1`, `%b_qf16x2`.
 pub fn emit_epilogue_load_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dst_f32: &str,
     ptr_u64: &str,
     out_dtype: GemmOutputDType,
@@ -1906,7 +1906,7 @@ pub fn emit_epilogue_load_f32(
 /// Scratch registers used: `%r_ps0..%r_ps5`, `%p_ps0`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_planar_snake_coords(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     tile_idx: &str,
     tiles_m: &str,
     tiles_n: &str,
@@ -1975,7 +1975,7 @@ pub(crate) const fn step_scale_row(tiled: bool) -> &'static str {
 }
 
 /// Sets `%r_sfb_n` (`step_scale_row`) where B's step scales lie one each 128 columns, once `%r_N` holds N.
-pub(crate) fn emit_step_scale_row(body: &mut Vec<String>, tiled: bool) {
+pub(crate) fn emit_step_scale_row(body: &mut ins::PtxBody, tiled: bool) {
     if tiled {
         body.emit(Line::scalar(Alu::AddU32, "%r_sfb_n", [vreg_op("%r_N"), imm(127)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_sfb_n", [vreg_op("%r_sfb_n"), imm(7)]));
@@ -1984,7 +1984,7 @@ pub(crate) fn emit_step_scale_row(body: &mut Vec<String>, tiled: bool) {
 
 /// The register with output column `col`'s place in its row of B's step scales (`step_scale_row`): the column, or
 /// its block of 128 (`%r_sfb_c`) where they lie one each 128 columns.
-pub(crate) fn emit_step_scale_column(body: &mut Vec<String>, col: &str, tiled: bool) -> String {
+pub(crate) fn emit_step_scale_column(body: &mut ins::PtxBody, col: &str, tiled: bool) -> String {
     if !tiled {
         return col.to_string();
     }
@@ -2003,7 +2003,7 @@ pub(crate) fn step_scale_registers() -> PtxRegDecl {
 /// to a gated pair's values' own buffer where the row is a value's there (`TileRowSource::SwigluHalves::up`),
 /// which the caller reads the row from before it writes `%rd_ep_ptr` again.
 pub(crate) fn emit_resolve_tile_row<'a>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     row_src: TileRowSource<'_>,
     lr_reg: &str,
     mut base: &'a str,
@@ -2016,7 +2016,7 @@ pub(crate) fn emit_resolve_tile_row<'a>(
 /// `routed_rows` is true on `TileRowSource::Gathered`, validates `gather[slot] < m_src` into
 /// `%p_r_in` and returns the routed `slot` (`[0, M_out)`) in `lr_reg` instead of `gather[slot]`.
 pub(crate) fn emit_resolve_tile_row_for_read(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     row_src: TileRowSource<'_>,
     lr_reg: &str,
     routed_rows: bool,
@@ -2025,7 +2025,7 @@ pub(crate) fn emit_resolve_tile_row_for_read(
 }
 
 fn emit_resolve_tile_row_inner(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     row_src: TileRowSource<'_>,
     lr_reg: &str,
     base: Option<&mut &str>,
@@ -2143,7 +2143,7 @@ impl StageLayout {
 /// the copies, and for what the threads wrote themselves.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stage_rowmajor_tile_to_smem(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     tile_rows: u32,
     tile_k: u32,
@@ -2184,7 +2184,7 @@ pub(crate) const fn mma_sync_row_swizzle(row_bytes: u32) -> (StageLayout, u32) {
 /// TMA operands use [`emit_tma_swizzle`]; non-TMA `StageLayout::Swizzled` operands apply
 /// `offset ^= ((offset >> shift) & byte_mask)`.
 pub(crate) fn emit_mma_sync_row_swizzle(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     offset: &str,
     tmp: &str,
     uses_tma: bool,
@@ -2229,7 +2229,7 @@ fn core_matrix_address(body: &mut impl ins::EmitPtx, row_bytes: u32, sbase: &str
 /// [`emit_stage_rowmajor_tile_to_smem`], its pieces copied as `copies` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_stage_rows(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     (tile_rows, tile_k): (u32, u32),
     threads: u32,
@@ -2351,7 +2351,7 @@ pub(crate) fn emit_stage_rows(
 }
 
 fn emit_gathered_packet(
-    body: &mut Vec<String>, whole: bool, src: &str, dst_off: u32, dtype: MmaDType,
+    body: &mut ins::PtxBody, whole: bool, src: &str, dst_off: u32, dtype: MmaDType,
 ) {
     if whole {
         body.emit(Line::instruction(Typed::CpAsync {
@@ -2395,7 +2395,7 @@ pub(crate) struct GatheredStageSpec<'a> {
 /// atom layout directly matching `tcgen05.mma` `B128` descriptors (`row_bytes % 128 == 0`,
 /// `tile_rows % 8 == 0`, `threads % 64 == 0`). Eight lanes cooperate per row (`src_row` loaded once
 /// across all 128 B atoms); the XOR swizzle offset is invariant across the `threads / 8` row step.
-pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut Vec<String>, spec: GatheredStageSpec<'_>) {
+pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut ins::PtxBody, spec: GatheredStageSpec<'_>) {
     let GatheredStageSpec {
         dtype, tile_rows, tile_k, threads, sbase, gptr, k_bytes, k_off, rows, valid_bytes, aligned, tag,
     } = spec;
@@ -2506,7 +2506,7 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut Vec<String>, spec:
 /// `k_bytes` whole 16-byte pieces), else element by element. Only the first `valid_bytes` of the stage are written:
 /// whole groups of eight rows, the rest of the tile rows no output keeps, which the kernel zeroed once at its entry
 /// (each later tile's rows there those of an earlier one, read only into rows no output keeps).
-pub(crate) fn emit_stage_cached_gathered_rows(body: &mut Vec<String>, spec: GatheredStageSpec<'_>) {
+pub(crate) fn emit_stage_cached_gathered_rows(body: &mut ins::PtxBody, spec: GatheredStageSpec<'_>) {
     let GatheredStageSpec {
         dtype, tile_rows, tile_k, threads, sbase, gptr, k_bytes, k_off, rows, valid_bytes, aligned, tag,
     } = spec;
@@ -2626,7 +2626,7 @@ pub(crate) fn emit_stage_cached_gathered_rows(body: &mut Vec<String>, spec: Gath
 /// done reading the last tile's) and after.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_cache_gathered_rows(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (tile_rows, row_bytes): (u32, u32),
     (bar, threads): (u32, u32),
     (base_row, row_lim): (&str, &str),
@@ -2676,7 +2676,7 @@ pub(crate) fn emit_cache_gathered_rows(
 }
 
 /// Emits the consumer warpgroup exit (non-aligned `barrier.sync 1` + PDL launch when enabled, then `ret`).
-pub(crate) fn emit_pdl_consumer_exit(body: &mut Vec<String>, uses_pdl: bool, consumer_threads: u32) {
+pub(crate) fn emit_pdl_consumer_exit(body: &mut ins::PtxBody, uses_pdl: bool, consumer_threads: u32) {
     if uses_pdl {
         body.emit(Line::instruction(Typed::BarSync { id: 1, threads: Some(consumer_threads), aligned: false }));
         body.emit(Line::instruction(Typed::LaunchDependents));
@@ -2739,7 +2739,7 @@ impl NMinorB {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_copy(
         self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         dtype: MmaDType,
         tile_k: u32,
         threads: u32,
@@ -2766,7 +2766,7 @@ impl NMinorB {
         );
     }
 
-    fn emit_swz_from_lk(self, body: &mut Vec<String>) {
+    fn emit_swz_from_lk(self, body: &mut ins::PtxBody) {
         match self.layout() {
             StageLayout::Swizzled { row_shl, byte_mask } => {
                 let row_shift = 4 - row_shl;
@@ -2783,7 +2783,7 @@ impl NMinorB {
 
     /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
     /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
-    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
+    pub(crate) fn emit_lanes(self, body: &mut ins::PtxBody, warp_col: &str) {
         body.emit(Line::scalar(Alu::AndB32, "%r_nb_lk", [vreg_op("%r_tid"), imm(15)]));
         self.emit_swz_from_lk(body);
         body.emit(Line::scalar(Alu::MulLoU32, "%r_nb_lk", [vreg_op("%r_nb_lk"), imm((self.row_bytes()) as u64)]));
@@ -2793,7 +2793,7 @@ impl NMinorB {
     /// Like [`Self::emit_lanes`] for paired `ldmatrix.x4.trans` (`emit_mma_sync_dbl_k_subtiles_x4`):
     /// maps lanes `0..7` -> `(k 0..7, ni0)`, `8..15` -> `(k 0..7, ni1)`,
     /// `16..23` -> `(k 8..15, ni0)`, `24..31` -> `(k 8..15, ni1)`, folding `n_half` into `%r_nb_wp`.
-    pub(crate) fn emit_lanes_x4(self, body: &mut Vec<String>, warp_col: &str) {
+    pub(crate) fn emit_lanes_x4(self, body: &mut ins::PtxBody, warp_col: &str) {
         body.emit(Line::scalar(Alu::AndB32, "%r_nb_lk", [vreg_op("%r_tid"), imm(7)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_nb_p", [vreg_op("%r_tid"), imm(16)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_nb_p", [vreg_op("%r_nb_p"), imm(1)]));
@@ -2808,7 +2808,7 @@ impl NMinorB {
     /// Precomputes the K-step-invariant swizzled SMEM byte offset for paired `ldmatrix.x4.trans`
     /// columns `[16 p, 16 p + 16)` (`row_bank_bits` has period dividing 8, so `+ 16 * ks` rows
     /// preserves the XOR swizzle).
-    pub(crate) fn emit_swz_base_x4(self, body: &mut Vec<String>, p: u32, dst_reg: &str) {
+    pub(crate) fn emit_swz_base_x4(self, body: &mut ins::PtxBody, p: u32, dst_reg: &str) {
         if p == 0 {
             body.emit(Line::scalar(Alu::MovU32, dst_reg, [vreg_op("%r_nb_wp")]));
         } else {
@@ -2822,7 +2822,7 @@ impl NMinorB {
     /// Loads two adjacent `m16n8k16` B fragments via one hoisted `ldmatrix.x4.trans` at step `ks`.
     pub(crate) fn emit_load_hoisted_x4(
         self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         addr_reg: &str,
         swz_base: &str,
         sbase: &str,
@@ -2840,7 +2840,7 @@ impl NMinorB {
     /// Unhoisted `ldmatrix.x4.trans` fallback for `NMinorB` when register budget disables `%r_bswz`.
     pub(crate) fn emit_fragment_x4(
         self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         (sbase, b_off): (&str, u32),
         (ks, p): (u32, u32),
         regs: [&str; 4],
@@ -2858,7 +2858,7 @@ impl NMinorB {
     /// `[8 ni, 8 ni + 8)` from the stage at byte `b_off` of `sbase`.
     pub(crate) fn emit_fragment(
         self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         (sbase, b_off): (&str, u32),
         (ks, ni): (u32, u32),
         regs: [&str; 2],
@@ -2886,7 +2886,7 @@ impl NMinorB {
 /// or flat row-major) with exact OOB zero-fill.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stage_kn_b_tile_to_smem(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     tile_n: u32,
     tile_k: u32,
@@ -3008,7 +3008,7 @@ pub fn epilogue_program(
 /// `%rd_ep_ptr`, `%rd_ep_off`, `%uh0`, `%h0`, `%h1`, `%r_cvt`, `%b_qf16x2`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_epilogue_elem_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     val_f32: &str,
     epilogue: GemmEpilogue,
     out_dtype: GemmOutputDType,
@@ -3097,7 +3097,7 @@ pub(crate) struct PairRegs<'a> {
 /// column on odd or unaligned tails.
 #[allow(clippy::too_many_arguments)]
 fn emit_aligned_pair_op(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     out_dtype: GemmOutputDType,
     row_u32: &str,
     row_ok: &str,
@@ -3107,8 +3107,8 @@ fn emit_aligned_pair_op(
     secondary_ptr: Option<&str>,
     regs: PairRegs<'_>,
     tag: &str,
-    emit_pair: impl FnOnce(&mut Vec<String>),
-    mut emit_scalar: impl FnMut(&mut Vec<String>, usize, &str),
+    emit_pair: impl FnOnce(&mut ins::PtxBody),
+    mut emit_scalar: impl FnMut(&mut ins::PtxBody, usize, &str),
 ) {
     let eb = out_dtype.element_bytes();
     let pair_bytes = eb * 2;
@@ -3155,7 +3155,7 @@ fn emit_aligned_pair_op(
 }
 
 fn emit_load_add_pair_at(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     ptr_reg: &str,
     (val0, val1): (&str, &str),
     out_dtype: GemmOutputDType,
@@ -3180,7 +3180,7 @@ fn emit_load_add_pair_at(
 /// fallback on odd/unaligned edges.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_accumulated_pair(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (val0, val1): (&str, &str),
     out_dtype: GemmOutputDType,
     acc_in_ptr: &str,
@@ -3222,7 +3222,7 @@ pub(crate) fn emit_accumulated_pair(
 /// fallback, shared by Hopper raw `DeviceRet(0)` and `mma.sync` epilogues.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_plain_pair_acc_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (val0, val1): (&str, &str),
     out_dtype: GemmOutputDType,
     out_ptr: &str,
@@ -3291,7 +3291,7 @@ pub(crate) fn reg_quad(prefix: &str, base: u32) -> [String; 4] {
 /// `{acc_prefix}[acc_base..+4]`, with provided block scales `(%r_sfab{slot}, %r_sfb)` when
 /// `block_scaled`, or constant unit scales `(%r_sfa, %r_sfb)` for unscaled FP4 (`NvFp4`/`MxFp4`).
 pub(crate) fn emit_mma_sync_quad(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     acc_prefix: &str,
     acc_base: u32,
@@ -3318,7 +3318,7 @@ pub(crate) fn emit_mma_sync_quad(
 /// with optional TMA/XOR row swizzle and TF32 rounding (shared by dense and grouped `mma.sync`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_mma_sync_load_a_x4(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     sbase: &str,
     swz_reg: &str,
@@ -3362,7 +3362,7 @@ pub(crate) const fn mma_sync_fb_quad(bank: u32) -> [&'static str; 4] {
 /// row swizzle (shared by dense and grouped `mma.sync` paths).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_mma_sync_load_b_x2(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     sbase: &str,
     swz_reg: &str,
     (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
@@ -3383,7 +3383,7 @@ pub(crate) fn emit_mma_sync_load_b_x2(
 /// `[fb[1], fb[3]]`) via one `ldmatrix.sync.aligned.m8n8.x4` using the 16-row `%r_la` lane map.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_mma_sync_load_b_x4(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     sbase: &str,
     swz_reg: &str,
@@ -3407,7 +3407,7 @@ pub(crate) fn emit_mma_sync_load_b_x4(
 /// Emits one `ldmatrix.x4` from a hoisted XOR-swizzled base register (`%r_aswz*` / `%r_bswz*`):
 /// for power-of-two `row_bytes` and `sub_off = ks * 32`, `swizzle(base + sub_off) == swizzle(base) ^ sub_off`.
 pub(crate) fn emit_mma_sync_load_hoisted_x4(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     addr_reg: &str,
     swz_base: &str,
@@ -3431,14 +3431,14 @@ pub(crate) fn emit_mma_sync_load_hoisted_x4(
 /// `%r_fa8..15` and `B` ping-pong across `%r_fb0..1` / `%r_fb2..3`) hiding `ldmatrix` SMEM latency
 /// behind tensor-core issue across dense (`persistent.rs`) and grouped (`grouped.rs`) emitters.
 pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     (m_atoms, n_atoms, k_subtiles): (u32, u32, u32),
     mut load_a: FLoadA,
     mut load_b: FLoadB,
 ) where
-    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
-    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 2]),
+    FLoadA: FnMut(&mut ins::PtxBody, u32, u32, u32),
+    FLoadB: FnMut(&mut ins::PtxBody, u32, u32, [&str; 2]),
 {
     for mi in 0..m_atoms {
         load_a(body, 0, mi, mi);
@@ -3467,14 +3467,14 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
 /// address ALU by loading two `n_atoms` per `ldmatrix.x4` into ping-pong `%r_fb0..3` / `%r_fb4..7`
 /// banks, with optional A ping-pong across `ks` (`dbl_a`) when `m_atoms <= 2 && k_subtiles >= 2`.
 pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     dims: (u32, u32, u32, bool),
     load_a: FLoadA,
     load_b_x4: FLoadB,
 ) where
-    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
-    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
+    FLoadA: FnMut(&mut ins::PtxBody, u32, u32, u32),
+    FLoadB: FnMut(&mut ins::PtxBody, u32, u32, [&str; 4]),
 {
     emit_mma_sync_dbl_k_subtiles_x4_with_step(body, dtype, dims, load_a, load_b_x4, |_, _| {});
 }
@@ -3486,16 +3486,16 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
 /// HMMA pair except the final one so every `cp.async.cg` is followed by Tensor Core compute before
 /// `cp.async.commit_group`.
 pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4_with_step<FLoadA, FLoadB, FStep>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     (m_atoms, n_atoms, k_subtiles, dbl_a): (u32, u32, u32, bool),
     mut load_a: FLoadA,
     mut load_b_x4: FLoadB,
     mut on_step: FStep,
 ) where
-    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
-    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
-    FStep: FnMut(&mut Vec<String>, u32),
+    FLoadA: FnMut(&mut ins::PtxBody, u32, u32, u32),
+    FLoadB: FnMut(&mut ins::PtxBody, u32, u32, [&str; 4]),
+    FStep: FnMut(&mut ins::PtxBody, u32),
 {
     debug_assert!(n_atoms >= 2 && n_atoms.is_multiple_of(2));
     let n_pairs = n_atoms / 2;
@@ -3599,14 +3599,14 @@ pub(crate) fn mma_sync_smem_atomic_reduce_chunk(
 /// fragments. Shared by Ampere/Ada dense Split-K (`persistent.rs`) and TGMM Split-K (`grouped.rs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_mma_sync_smem_atomic_reduce_f32<FReduce>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (warp_m, warp_n, m_atoms, n_atoms, ep_chunk_n): (u32, u32, u32, u32, u32),
     (base_row, base_col, row_lim, col_lim): (&str, &str, &str, &str),
     (ep_base, ep_swz, slot): (&str, &str, &str),
     tag_prefix: &str,
     mut emit_reduce: FReduce,
 ) where
-    FReduce: FnMut(&mut Vec<String>, &str, &str, &str, &str),
+    FReduce: FnMut(&mut ins::PtxBody, &str, &str, &str, &str),
 {
     debug_assert!(matches!(ep_chunk_n, 16 | 32));
     let ep_warp_bytes = 16 * ep_chunk_n * 4;
@@ -3705,7 +3705,7 @@ pub(crate) fn emit_mma_sync_smem_atomic_reduce_f32<FReduce>(
 /// WGMMA / `mma.sync` atom (`Bf16`/`F16`/`F32`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_plain_pair_acc_store_rows(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     base_reg: u32,
     out_dtype: GemmOutputDType,
     out_ptr: &str,
@@ -3760,7 +3760,7 @@ pub(crate) fn hopper_plain_acc_pair_eligible(
 /// `g_start..g_start + ep_groups` WGMMA column groups (used by `grouped.rs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_hopper_plain_acc_subtile(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     g_start: u32,
     ep_groups: u32,
     out_dtype: GemmOutputDType,
@@ -3826,7 +3826,7 @@ pub(crate) enum HopperCoalescedStoreMode {
 /// partial tail columns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     ep: HopperTmaEpilogue,
     subtile: u32,
     consumer_wgs: u32,
@@ -3965,7 +3965,7 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
 
 /// `val_f32` plus the output it accumulates into (`acc_in_ptr`, of `out_dtype`) at `[row_u32, col_u32]`.
 pub fn emit_accumulated(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     val_f32: &str,
     out_dtype: GemmOutputDType,
     acc_in_ptr: &str,
@@ -3990,7 +3990,7 @@ pub fn emit_accumulated(
 /// input-staging address registers under static scratch provenance analysis.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_epilogue_store_f32_to(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     val_f32: &str,
     out_dtype: GemmOutputDType,
     out_ptr: &str,
@@ -4021,7 +4021,7 @@ pub(crate) fn emit_epilogue_store_f32_to(
 /// Stores one FP32 epilogue value to `out_ptr[row_u32, col_u32]` (`F32`, `Bf16`, `F16`, or `F8E4M3`).
 /// Caller must ensure `row_u32 < M && col_u32 < N` (via branch around this store).
 pub fn emit_epilogue_store_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     val_f32: &str,
     out_dtype: GemmOutputDType,
     out_ptr: &str,
@@ -4045,7 +4045,7 @@ pub fn emit_epilogue_store_f32(
 /// for row `row_u32` starting at column `col_base_u32`, storing packed codes to `out_ptr` and the
 /// block scale byte to `scales_ptr` (linear or Blackwell 128×4 tiled layout).
 fn emit_block_quantize_regs_peak(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     regs_f32: &[String],
     is_fp4: bool,
     accurate: bool,
@@ -4072,7 +4072,7 @@ fn emit_block_quantize_regs_peak(
 }
 
 fn emit_nvfp4_pair_pack_u8(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     even: &str,
     odd: &str,
     accurate: bool,
@@ -4095,7 +4095,7 @@ fn emit_nvfp4_pair_pack_u8(
     body.emit(Line::scalar(Alu::MovB32, "%r_cvt", [vreg_op("%b_qpair")]));
 }
 
-fn emit_nvfp4_scale_select(body: &mut Vec<String>, accurate: bool, tscale: &str) {
+fn emit_nvfp4_scale_select(body: &mut ins::PtxBody, accurate: bool, tscale: &str) {
     if accurate {
         emit_nvfp4_accurate_scale_from_peak(
             body, "%r_qpeak", tscale, "%r_qst", "%f_qdec", "%f_qden", "%f_qsc", "%f_qheld6",
@@ -4111,7 +4111,7 @@ fn emit_nvfp4_scale_select(body: &mut Vec<String>, accurate: bool, tscale: &str)
 }
 
 fn emit_block_scale_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     tiled_scales: bool,
     row_u32: &str,
     scales_ptr: &str,
@@ -4133,7 +4133,7 @@ fn emit_block_scale_store(
 }
 
 fn emit_nvfp4_pair_pack_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     even: &str,
     odd: &str,
     accurate: bool,
@@ -4145,7 +4145,7 @@ fn emit_nvfp4_pair_pack_store(
 
 #[allow(clippy::too_many_arguments)]
 pub fn emit_thread_block_quantize_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     regs_f32: &[String],
     out_dtype: GemmOutputDType,
     tiled_scales: bool,
@@ -4230,7 +4230,7 @@ pub fn emit_thread_block_quantize_store(
 /// its even lane. Lanes past `in_pred` hold zero and store nothing, every lane of the warp shuffling.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_warp_block_quantize_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     value: &str,
     out_dtype: GemmOutputDType,
     tiled_scales: bool,
@@ -4313,7 +4313,7 @@ pub(crate) fn emit_warp_block_quantize_store(
 /// Works identically for standard and `SwigluPacked` (`[gate | up]` concatenated halves) outputs.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_quadlane_block_quantize_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     regs_f32: &[String],
     out_dtype: GemmOutputDType,
     tiled_scales: bool,
@@ -4399,7 +4399,7 @@ pub fn emit_quadlane_block_quantize_store(
 /// `emit_epilogue_elem_f32` / `emit_epilogue_store_f32` scratch registers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_gmm_unrouted_tail_fill(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     req: super::plan::GemmPlanRequest,
     num_ctas: u32,
     local_tid_offset: u32,
@@ -4537,7 +4537,7 @@ const GELU_TWO_SQRT_2_OVER_PI: f32 = 2.0_f32 * GELU_SQRT_2_OVER_PI;
 /// Uses the exact identity `gelu(x) = x * sigmoid(2 * u)` where `u = sqrt(2/pi) * (x + 0.044715 * x^3)`,
 /// so `gelu'(x) = s + 2 * x * s * (1 - s) * sqrt(2/pi) * (1 + 3 * 0.044715 * x^2)`.
 pub fn emit_gelu_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     src: &str,
     dst: &str,
     slope_dst: Option<&str>,
@@ -4585,10 +4585,10 @@ pub(crate) enum StepPromoteMode<'a> {
 /// Shared Hopper WGMMA Table-139 `StepScales1x128` promotion (`%f*` -> `%f_s*`), replacing 3
 /// duplicated promotion loops across Dense (`persistent.rs`), GMM (`grouped.rs`), and TGMM (`grouped.rs`).
 pub(crate) fn emit_hopper_step_scale_promote(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     n_groups: u32,
     mode: StepPromoteMode<'_>,
-    setup_rows_and_cbase: impl FnOnce(&mut Vec<String>),
+    setup_rows_and_cbase: impl FnOnce(&mut ins::PtxBody),
     cbase_reg: &str,
 ) {
     setup_rows_and_cbase(body);
@@ -4639,7 +4639,7 @@ pub(crate) fn emit_hopper_step_scale_promote(
             Some("%rd_sfb_k")
         }
     };
-    let emit_load_col_scale = |body: &mut Vec<String>, col_reg: &str, lbl: &str| {
+    let emit_load_col_scale = |body: &mut ins::PtxBody, col_reg: &str, lbl: &str| {
         body.emit(Line::scalar(Alu::MovF32, "%f_cs", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op(&col_reg), vreg_op(&col_lim)]));
         body.emit(Line::guarded("%p_col_ok", true, Typed::Bra { target: lbl.to_string() }));
@@ -4731,7 +4731,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
     params: Vec<PtxParam>,
 ) -> PtxKernel {
     let hooked = hooks.epilogue();
-    let mut body: Vec<String> = Vec::with_capacity(128);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(128));
     let (
         req_opt,
         out_dtype,
@@ -4981,7 +4981,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
     if vec4 {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_g".into(), "%f_u".into(), "%f_ep_tmp".into(), "%f_ep_tmp2".into()], addr: ins::Addr::from("%rd_ptr") }));
         if ordered_splits > 1 {
-            let emit_v4_step = |body: &mut Vec<String>| {
+            let emit_v4_step = |body: &mut ins::PtxBody| {
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_plane_stride")]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v0".into(), "%f_v1".into(), "%f_v2".into(), "%f_v3".into()], addr: ins::Addr::from("%rd_ptr") }));
                 body.emit(Line::scalar(Alu::AddF32, "%f_g", [vreg_op("%f_g"), vreg_op("%f_v0")]));
@@ -5062,7 +5062,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
             &["%f_g", "%f_u"]
         } else {
             if ordered_splits > 1 {
-                let emit_s_step = |body: &mut Vec<String>| {
+                let emit_s_step = |body: &mut ins::PtxBody| {
                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_plane_stride")]));
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v0".into()], addr: ins::Addr::from("%rd_ptr") }));
                     body.emit(Line::scalar(Alu::AddF32, "%f_g", [vreg_op("%f_g"), vreg_op("%f_v0")]));
@@ -5194,7 +5194,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
 /// `mma.sync` (`m_idx = mi, stride = mi * n_atoms`), scaling both halves and running `emit_gated_pair_f32`
 /// in place when unhooked.
 pub(crate) fn emit_fragment_gated_prepass(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (req, scales, round_pre_act, unhooked): (GemmPlanRequest, GemmEpilogueScales, bool, bool),
     (base_group, eff_groups): (u32, u32),
     cbase_reg: &str,
@@ -5222,7 +5222,7 @@ pub(crate) fn emit_fragment_gated_prepass(
     }
 }
 
-pub(crate) fn keep_fragment_value(body: &mut Vec<String>, out: &str, reg: &str, _: &str, _: &str, _: &str) {
+pub(crate) fn keep_fragment_value(body: &mut ins::PtxBody, out: &str, reg: &str, _: &str, _: &str, _: &str) {
     if out != reg {
         body.emit(Line::scalar(Alu::MovF32, reg, [vreg_op(out)]));
     }
@@ -5233,7 +5233,7 @@ pub(crate) fn keep_fragment_value(body: &mut Vec<String>, out: &str, reg: &str, 
 /// rreg, sreg, &tag)` inside each valid element guard (`mov.f32 reg, out` for SMEM/TMA staging or
 /// global store/reduce for direct drains).
 pub(crate) fn emit_fragment_elem_quad<F>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (req, scales, round_pre_act, hooked): (GemmPlanRequest, GemmEpilogueScales, bool, Option<&Hooked<'_>>),
     (br, up_delta, g_col_base, gated_prepass_done): (u32, u32, u32, bool),
     (s0, s1, cbase_reg, col_lim_reg, rows_reg, cols_reg, group_reg): (
@@ -5254,7 +5254,7 @@ pub(crate) fn emit_fragment_elem_quad<F>(
     tag_prefix: &str,
     mut finish_elem: F,
 ) where
-    F: FnMut(&mut Vec<String>, &str, &str, &str, &str, &str),
+    F: FnMut(&mut ins::PtxBody, &str, &str, &str, &str, &str),
 {
     let is_gated = req.epilogue.is_gated_packed();
     for (rreg, sreg, rok, reg_i, coff, sub) in [
@@ -5302,7 +5302,7 @@ pub(crate) fn emit_fragment_elem_quad<F>(
 
 /// Shared quadlane MXFP8 / NVFP4 block-quantize fragment epilogue for Hopper WGMMA and `mma.sync`.
 pub(crate) fn emit_fragment_block_quant_epilogue(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (req, scales, round_pre_act, hooked): (GemmPlanRequest, GemmEpilogueScales, bool, Option<&Hooked<'_>>),
     (base_group, eff_groups): (u32, u32),
     cbase_tile_reg: &str,

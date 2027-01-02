@@ -17,7 +17,7 @@ use crate::codegen::gemm::plan::{
     GemmScaleMode, RawOperand,
 };
 use crate::codegen::hooks::emit::{
-    ColumnWindow, KEPT, Run, SUM, Site, col_vector_sides, defect, load_column_windows, emit_store,
+    ColumnWindow, KEPT, Run, SUM, Site, col_vector_sides, load_column_windows, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
 use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Value};
@@ -184,7 +184,7 @@ impl Packing {
     /// `dst` (a `.u32`), the bytes of a packed row the depths in `depth` start at or span: their whole groups'
     /// words, the depths divided by the group first so that no product of K overflows. The one statement of a
     /// packed row's strides and first bytes every kernel's copies read.
-    pub(crate) fn emit_bytes_of(&self, body: &mut Vec<String>, depth: &str, dst: &str) {
+    pub(crate) fn emit_bytes_of(&self, body: &mut ins::PtxBody, depth: &str, dst: &str) {
         body.emit(Line::scalar(Alu::DivU32, dst, [vreg_op(depth), imm(self.group as u64)]));
         body.emit(Line::scalar(Alu::MulLoU32, dst, [vreg_op(dst), imm((4 * self.words) as u64)]));
     }
@@ -370,13 +370,13 @@ impl<'a> Hooks<'a> {
 
     /// Each program's sides' addresses, and an epilogue's further outputs', loaded once where the kernel loads
     /// its own.
-    pub fn loads(&self, body: &mut Vec<String>) {
+    pub fn loads(&self, body: &mut ins::PtxBody) {
         self.loads_epilogue(body);
         self.loads_operands(body);
     }
 
     /// Operand-read (`Role::A` / `Role::B`) side buffer pointer loads, sinkable into the staging role.
-    pub fn loads_operands(&self, body: &mut Vec<String>) {
+    pub fn loads_operands(&self, body: &mut ins::PtxBody) {
         for (read, role) in [(self.a, Role::A), (self.b, Role::B)] {
             if let Some(read) = read {
                 Hooked::of(read.program, role).loads(body);
@@ -385,7 +385,7 @@ impl<'a> Hooks<'a> {
     }
 
     /// Epilogue side and extra-output pointer loads, sinkable into the epilogue role.
-    pub fn loads_epilogue(&self, body: &mut Vec<String>) {
+    pub fn loads_epilogue(&self, body: &mut ins::PtxBody) {
         if let Some(hooked) = self.epilogue() {
             hooked.loads(body);
         }
@@ -537,7 +537,7 @@ impl Read<'_> {
     /// `dst` (a `.u32`), the bytes of a row of the depths in `k` as the operand lies: its elements', or its groups'
     /// words. The stride between a grouped B's matrices is its rows' (a bank's too), whatever type the product
     /// multiplies.
-    pub(crate) fn emit_row_bytes(&self, body: &mut Vec<String>, k: &str, dst: &str) {
+    pub(crate) fn emit_row_bytes(&self, body: &mut ins::PtxBody, k: &str, dst: &str) {
         match self.stored {
             Stored::Elements(dtype) => {
                 let bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
@@ -768,7 +768,7 @@ impl<'a> Hooked<'a> {
     }
 
     /// Each side's and further output's address, loaded once where the kernel loads its own.
-    pub fn loads(&self, body: &mut Vec<String>) {
+    pub fn loads(&self, body: &mut ins::PtxBody) {
         for ((param, register), indices) in [
             (self.role.sides(), 0..self.program.sides().len()),
             (OUTPUT, 1..self.program.outputs().len()),
@@ -786,7 +786,7 @@ impl<'a> Hooked<'a> {
     /// returned for the kernel's own store. A program the element cannot run is the kernel's defect.
     pub fn element(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         lanes: &[&str],
         element: Element<'_>,
         accurate: bool,
@@ -798,7 +798,7 @@ impl<'a> Hooked<'a> {
     /// (`store_kept`), the rest stored at the element.
     pub fn element_kept(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         lanes: &[&str],
         element: Element<'_>,
         accurate: bool,
@@ -814,17 +814,17 @@ impl<'a> Hooked<'a> {
 
     /// The nodes `held` names (`Hooked::held`) at `element`, its run's first, run once: their registers keep
     /// them for `element_held` at each element of the run.
-    pub fn hold(&self, body: &mut Vec<String>, lanes: &[&str], element: Element<'_>, accurate: bool, held: &[bool]) {
+    pub fn hold(&self, body: &mut ins::PtxBody, lanes: &[&str], element: Element<'_>, accurate: bool, held: &[bool]) {
         let made = self.at_site(lanes, element, accurate, |site| emit_where(body, self.program, site, |at| held[at]));
         if let Err(error) = made {
-            defect(body, &error.to_string());
+            body.record_defect(error.to_string());
         }
     }
 
     /// `element` at an element of a run whose held nodes `hold` ran: the rest of the program, reading theirs.
     pub fn element_held(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         lanes: &[&str],
         element: Element<'_>,
         accurate: bool,
@@ -842,7 +842,7 @@ impl<'a> Hooked<'a> {
     /// `element` names the current column, before tail clamping.
     pub fn load_col_vector_sides(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         element: Element<'_>,
         vec_sides: &[ColumnWindow],
         index: u32,
@@ -859,7 +859,7 @@ impl<'a> Hooked<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn element_held_preloaded(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         lanes: &[&str],
         element: Element<'_>,
         accurate: bool,
@@ -908,7 +908,7 @@ impl<'a> Hooked<'a> {
     /// (`element_kept`), the first's register returned.
     fn made(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         lanes: &[&str],
         element: Element<'_>,
         accurate: bool,
@@ -921,7 +921,7 @@ impl<'a> Hooked<'a> {
     #[allow(clippy::too_many_arguments)]
     fn made_preloaded(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         lanes: &[&str],
         element: Element<'_>,
         accurate: bool,
@@ -936,7 +936,7 @@ impl<'a> Hooked<'a> {
         let outputs = match made {
             Ok(outputs) => outputs,
             Err(error) => {
-                defect(body, &error.to_string());
+                body.record_defect(error.to_string());
                 return lanes
                     .first()
                     .map_or_else(String::new, |lane| (*lane).to_string());
@@ -996,9 +996,9 @@ impl<'a> Hooked<'a> {
     /// kernel's own row store, given the row's registers, the type it writes and the output's address.
     pub fn store_kept(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         width: u32,
-        mut stores: impl FnMut(&mut Vec<String>, &[String], GemmOutputDType, &str),
+        mut stores: impl FnMut(&mut ins::PtxBody, &[String], GemmOutputDType, &str),
     ) {
         for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
             if let (None, Some(dtype)) = (made.summed, row_stored(made.dtype)) {
@@ -1018,7 +1018,7 @@ const fn kept_index(output: usize, width: u32, column: u32) -> u32 {
 }
 
 /// `value` stored as `dtype` at `element`'s place in a `[rows, cols]` buffer at `base`.
-fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element: Element<'_>) {
+fn store(body: &mut ins::PtxBody, value: &str, dtype: Dtype, base: &str, element: Element<'_>) {
     emit_stored_address(body, dtype, base, element.stored, element.col, element.cols);
     emit_store(body, value, dtype, "%hkd0");
 }
@@ -1032,7 +1032,7 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
 /// == 0`), else found at each column; each sum adds the run's values in column order, the same order every
 /// launch.
 fn summed(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     output: usize,
     span: u32,
     value: &str,
@@ -1101,7 +1101,7 @@ const fn gcd(a: u32, b: u32) -> u32 {
 }
 
 /// `col`'s place in its run of `span` columns (`col % span`) into `dst`.
-fn emit_run_place(body: &mut Vec<String>, dst: &str, col: &str, span: u32) {
+fn emit_run_place(body: &mut ins::PtxBody, dst: &str, col: &str, span: u32) {
     if span.is_power_of_two() {
         body.emit(Line::scalar(Alu::AndB32, dst, [vreg_op(col), imm((span - 1) as u64)]));
     } else {
@@ -1115,7 +1115,7 @@ fn emit_run_place(body: &mut Vec<String>, dst: &str, col: &str, span: u32) {
 /// register the kernel stores.
 #[allow(clippy::too_many_arguments)]
 pub fn epilogue_element(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     req: GemmPlanRequest,
     round_pre_act: bool,
     hook: Option<&Hooked<'_>>,

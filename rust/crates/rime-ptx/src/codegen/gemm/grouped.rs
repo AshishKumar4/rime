@@ -84,7 +84,7 @@ use crate::codegen::tma::{BufferDType, emit_swizzle, tma_atom_bytes};
 
 /// Initializes per-warpgroup Hopper epilogue SMEM base and `stmatrix`/row offsets.
 fn emit_hopper_ep_smem_base(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     output_dtype: GemmOutputDType,
     ep: crate::codegen::gemm::persistent::HopperTmaEpilogue,
     consumer_wgs: u32,
@@ -216,7 +216,7 @@ pub(crate) const fn bank_group(bg: BankGroup) -> &'static str {
 }
 
 /// Sets `%r_gw` at a group where the call's matrices are a bank's (`BankGroup::Offset`).
-pub(crate) fn emit_bank_group(body: &mut Vec<String>, bg: BankGroup) {
+pub(crate) fn emit_bank_group(body: &mut ins::PtxBody, bg: BankGroup) {
     if bg == BankGroup::Offset {
         body.emit(Line::scalar(Alu::AddU32, "%r_gw", [vreg_op("%r_g"), vreg_op("%r_first")]));
     }
@@ -243,7 +243,7 @@ pub(crate) fn extend_bank_group_registers(reg_decls: &mut Vec<PtxRegDecl>, bg: B
 
 /// Loads the bank's first matrix `%r_first` from `p_first` (`BankGroup::Offset`), or initializes
 /// `%r_gw = 0` once (`BankGroup::Shared`).
-pub(crate) fn emit_load_first(body: &mut Vec<String>, bg: BankGroup) {
+pub(crate) fn emit_load_first(body: &mut ins::PtxBody, bg: BankGroup) {
     match bg {
         BankGroup::PerGroup => {}
         BankGroup::Shared => {
@@ -274,7 +274,7 @@ pub(crate) fn scatter_registers() -> [PtxRegDecl; 3] {
 
 /// Loads the scatter's address `%rd_sct` from `p_scatter` where the call scatters its rows
 /// (`GroupedCall::scatter`).
-pub(crate) fn emit_load_scatter(body: &mut Vec<String>, scatter: bool) {
+pub(crate) fn emit_load_scatter(body: &mut ins::PtxBody, scatter: bool) {
     if scatter {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_sct".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_scatter".into()), offset: 0 } }));
         body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_sct", [vreg_op("%rd_sct")]));
@@ -286,7 +286,7 @@ pub(crate) fn emit_load_scatter(body: &mut Vec<String>, scatter: bool) {
 /// output does not have (a negative or past `%r_M_out`) clears `ok`, so that nothing is stored for it; with no
 /// `ok`, `%p_sct` says whether it has it.
 pub(crate) fn emit_scattered_row<'r>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     scatter: bool,
     row: &'r str,
     ok: Option<&str>,
@@ -323,7 +323,7 @@ fn grouped_output_mask(out: GemmOutputDType) -> u16 {
 /// (`emit_tma_2d_atoms_stage4`'s).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_gmm_tma_atoms(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_k: u32,
@@ -384,7 +384,7 @@ pub(crate) fn emit_gmm_tma_atoms(
         body.emit(Line::scalar(Alu::AddU32, "%r_bcol_g1", [vreg_op(n_reg), imm(q as u64)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), vreg_op(up_rows)]));
     }
-    let emit_atom_loads = |body: &mut Vec<String>, a_dst: crate::codegen::inst::Addr, b_dst: &str| {
+    let emit_atom_loads = |body: &mut ins::PtxBody, a_dst: crate::codegen::inst::Addr, b_dst: &str| {
         if load_a {
             cute::emit_tma_copy(body, 2, tma_mode, a_dst, a_map, &[k_reg, m_reg]);
         }
@@ -450,7 +450,7 @@ pub(crate) fn emit_gmm_tma_atoms(
 /// Ampere/SM120 (`build_gmm_mma_sync`).
 #[allow(clippy::too_many_arguments)]
 fn emit_local_gmm_tma_atoms(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile: (u32, u32, u32),
@@ -846,7 +846,7 @@ fn build_gmm_abi_and_params(
 /// empty, single primary output) across `build_gmm_hopper` and `build_tgmm_hopper`.
 #[allow(clippy::too_many_arguments)]
 fn emit_hopper_pure_single_subtile(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     hook: &Hooked<'_>,
     g_start: u32,
     ep_groups: u32,
@@ -897,7 +897,7 @@ fn emit_hopper_pure_single_subtile(
 /// Ampere/Ada/SM120 `mma.sync` grouped GEMM (`gmm`) producer, aux, and consumer roles.
 /// Emits labels `L_{p}G_LOOP`, `L_{p}T_LOOP`, `L_{p}T_NEXT`, `L_{p}G_ADV`, `L_{p}G_NEXT`.
 fn emit_gmm_group_tile_walk<FG, FT>(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     (prefix, exit_lbl): (&str, &str),
     (tile_m, out_tile_n, grid_block_n, active_ctas): (u32, u32, u32, u32),
     bg: BankGroup,
@@ -905,8 +905,8 @@ fn emit_gmm_group_tile_walk<FG, FT>(
     mut on_group: FG,
     mut on_tile: FT,
 ) where
-    FG: FnMut(&mut Vec<String>),
-    FT: FnMut(&mut Vec<String>),
+    FG: FnMut(&mut ins::PtxBody),
+    FT: FnMut(&mut ins::PtxBody),
 {
     body.emit(Line::scalar(Alu::MovU32, "%r_g", [imm(0)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_gtile_base", [imm(0)]));
@@ -966,7 +966,7 @@ fn emit_gmm_group_tile_walk<FG, FT>(
 }
 
 fn emit_group_inputs(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     spec: GroupedGemmSpec,
     call: GroupedCall<'_>,
     a_uses_tma: bool,
@@ -1013,7 +1013,7 @@ fn emit_group_inputs(
     emit_kbytes_from_k(body, req.dtype, "%r_K", "%r_kbytes");
 }
 
-fn emit_group_grad_inputs(body: &mut Vec<String>, spec: GroupedGemmSpec, hooks: Hooks<'_>, gathers: [bool; 2]) {
+fn emit_group_grad_inputs(body: &mut ins::PtxBody, spec: GroupedGemmSpec, hooks: Hooks<'_>, gathers: [bool; 2]) {
     emit_load_tgmm_gathers(body, gathers);
     emit_load_epilogue_scales(body, spec.epilogue_scales, true);
     if spec.req.accumulate {
@@ -1136,7 +1136,7 @@ fn build_gmm_hopper(
     let n_groups = tile_n / 8;
     let out_tile_n = if is_gated { tile_n / 2 } else { tile_n };
 
-    let mut body = Vec::with_capacity(480);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(480));
     emit_group_inputs(&mut body, spec, call, a_uses_tma, b_uses_tma);
     if !b_uses_tma {
         // Its matrices a W's rows apart as they lie, read through a program or not (a bank's alike).
@@ -1195,9 +1195,9 @@ fn build_gmm_hopper(
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every group and tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
     // `L_{p}T_NEXT`. `p` keeps the labels apart.
-    let walk = |body: &mut Vec<String>,
+    let walk = |body: &mut ins::PtxBody,
                 p: &str,
-                steps: &mut dyn FnMut(&mut Vec<String>)| {
+                steps: &mut dyn FnMut(&mut ins::PtxBody)| {
         emit_gmm_group_tile_walk(
             body,
             (p, "L_PROD_EXIT"),
@@ -1217,7 +1217,7 @@ fn build_gmm_hopper(
     };
     let tma_k_step = if req.dtype.is_block_scaled_fp4() { tile_k / 2 } else { tile_k };
     // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
-    let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
+    let load_tma = |body: &mut ins::PtxBody, kidx: &str, sbase: &str, bar: &str| {
         body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(kidx), imm(tma_k_step as u64)]));
         emit_local_gmm_tma_atoms(
             body,
@@ -1238,16 +1238,16 @@ fn build_gmm_hopper(
     // TMA load the stage's other operands beside them), the aux warps move them into the stage.
     let raw = staging.raw_slots();
     if staged {
-        walk(&mut body, "P", &mut |body: &mut Vec<String>| {
+        walk(&mut body, "P", &mut |body: &mut ins::PtxBody| {
             let fetched = if tx_bytes > 0 { Fetched::BesideTma { bytes: tx_bytes, load: load_tma } } else { Fetched::Alone };
             rings.push(ring.fetch_staged(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), raw, fetched,
-                |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+                |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
                     staging.emit_copies(body, kidx, ("%r_bcol", "%r_ldo"), sbase, "%r_tid");
                 }));
         });
     } else {
         // Unstaged, TMA loads B (staging takes it otherwise), so there are transactions to expect.
-        walk(&mut body, "P", &mut |body: &mut Vec<String>| {
+        walk(&mut body, "P", &mut |body: &mut ins::PtxBody| {
             rings.push(ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
         });
     }
@@ -1256,7 +1256,7 @@ fn build_gmm_hopper(
         body.emit(Line::scalar(Alu::SubU32, "%r_tid", [vreg_op("%r_tid"), imm(aux_base as u64)]));
         body.emit(Line::scalar(Alu::ShlB32, "%r_t16", [vreg_op("%r_tid"), imm(4)]));
         // Gathered rows copied right to their place in the slot at `sbase`, the K step's columns of each.
-        let copy_rows = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+        let copy_rows = |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
             body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(kidx), imm(row_bytes as u64)]));
             emit_stage_rowmajor_tile_to_smem(
                 body,
@@ -1283,17 +1283,17 @@ fn build_gmm_hopper(
             // The aux warps settle the fetched rows into the stage. Gathered rows copied right to their place need TMA to
             // load the rest, which then leaves nothing staged (`a_copied`).
             let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
-            walk(&mut body, "A", &mut |body: &mut Vec<String>| {
+            walk(&mut body, "A", &mut |body: &mut ins::PtxBody| {
                 rings.push(ring.settle_staged(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), raw,
-                    |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+                    |body: &mut ins::PtxBody, _kidx: &str, sbase: &str| {
                         staging.emit_moves(body, sbase, "%r_tid", Some(coords));
                     }));
             });
         } else {
             // Unstaged, the aux warps are there for the gathered rows alone.
             let arrival = Arrival::Copies { proxied: true };
-            walk(&mut body, "A", &mut |body: &mut Vec<String>| {
-                let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, _pbar: &str| copy_rows(body, kidx, psbase);
+            walk(&mut body, "A", &mut |body: &mut ins::PtxBody| {
+                let copy = |body: &mut ins::PtxBody, kidx: &str, psbase: &str, _pbar: &str| copy_rows(body, kidx, psbase);
                 rings.push(ring.produce(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), arrival, copy));
             });
         }
@@ -1343,10 +1343,10 @@ fn build_gmm_hopper(
                     body.emit(Line::scalar(Alu::MovF32, &format!("%f_s{fi}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 }
             }
-            let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+            let multiply = |body: &mut ins::PtxBody, _kidx: &str, sbase: &str| {
                 product.emit(body, sbase, a_cwg_reg);
             };
-            let promote = |body: &mut Vec<String>, _kidx: &str| {
+            let promote = |body: &mut ins::PtxBody, _kidx: &str| {
                 if has_step_scales {
                     emit_promote_step(body, n_groups, (is_gated, has_gather, bg, spec.input_tiled_scales));
                     for fi in 0..n_acc_regs {
@@ -1586,7 +1586,7 @@ fn build_gmm_hopper(
 /// group, gathered rows past the source's (a table's -1 or `M_src`, whose A the copies zero) and columns past N add
 /// nothing. `tiled`: the column scales one each 128 columns (`step_scale_row`).
 fn emit_promote_step(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     n_groups: u32,
     (is_gated, has_gather, bg, tiled): (bool, bool, BankGroup, bool),
 ) {
@@ -1696,7 +1696,7 @@ fn build_gmm_mma_sync(
     let warp_m_bytes = warp_m * atom_bytes_a;
     let warp_n_bytes = warp_n * atom_bytes_w;
 
-    let mut body = Vec::with_capacity(440);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(440));
     let mut rings = Vec::new();
     emit_group_inputs(&mut body, spec, call, a_uses_tma, w_uses_tma);
     if !w_uses_tma {
@@ -1789,7 +1789,7 @@ fn build_gmm_mma_sync(
         cluster_peer: None,
         turns: None,
     };
-    let mut issue_stage = |body: &mut Vec<String>, pk: &str, psbase: &str, _pbar: &str, itag: &str| {
+    let mut issue_stage = |body: &mut ins::PtxBody, pk: &str, psbase: &str, _pbar: &str, itag: &str| {
         body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(pk), imm(row_bytes as u64)]));
         if let (Some(read), Some(tile)) = (a_read, a_tile) {
             body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(pk), imm(tile_k as u64)]));
@@ -1869,7 +1869,7 @@ fn build_gmm_mma_sync(
             for fi in 0..n_acc_regs {
                 body.emit(Line::scalar(Alu::MovF32, &format!("%f{fi}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             }
-            let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+            let emit_compute_stage = |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
                 if a_read.is_some() || b_read.is_some() {
                     body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(kidx), imm(tile_k as u64)]));
                 }
@@ -1891,7 +1891,7 @@ fn build_gmm_mma_sync(
                     body.emit(Line::scalar(Alu::ShrU32, "%r_kblks", [vreg_op("%r_K"), imm(blk_shift as u64)]));
                 }
                 if dbl_a {
-                    let load_a = |body: &mut Vec<String>, ks: u32, mi: u32, slot: u32| {
+                    let load_a = |body: &mut ins::PtxBody, ks: u32, mi: u32, slot: u32| {
                         let a_in = mi * 16 * atom_bytes_a + (ks % subtiles_per_atom_a) * k_sub_stride_bytes;
                         let a_atom_off = (ks / subtiles_per_atom_a) * a_swz_atom_bytes;
                         crate::codegen::gemm::epilogue::emit_mma_sync_load_a_x4(
@@ -1903,7 +1903,7 @@ fn build_gmm_mma_sync(
                         && n_atoms >= 2
                         && n_atoms.is_multiple_of(2);
                     if use_gmm_b_x4 {
-                        let load_b_x4 = |body: &mut Vec<String>, ks: u32, p: u32, fb: [&str; 4]| {
+                        let load_b_x4 = |body: &mut ins::PtxBody, ks: u32, p: u32, fb: [&str; 4]| {
                             let b_atom_idx = ks / subtiles_per_atom_w;
                             let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
                             let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
@@ -1916,7 +1916,7 @@ fn build_gmm_mma_sync(
                             body, req.dtype, (m_atoms, n_atoms, k_subtiles, true), load_a, load_b_x4,
                         );
                     } else {
-                        let load_b = |body: &mut Vec<String>, ks: u32, ni: u32, fb: [&str; 2]| {
+                        let load_b = |body: &mut ins::PtxBody, ks: u32, ni: u32, fb: [&str; 2]| {
                             let b_atom_idx = ks / subtiles_per_atom_w;
                             let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
                             let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
@@ -2136,7 +2136,7 @@ fn build_gmm_mma_sync(
                 }
             },
             |body| {
-                let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| issue_stage(body, kidx, psbase, pbar, "CP");
+                let copy = |body: &mut ins::PtxBody, kidx: &str, psbase: &str, pbar: &str| issue_stage(body, kidx, psbase, pbar, "CP");
                 rings.push(ws_ring.produce(body, ("CP", "L_CPK_LOOP", "L_CPT_NEXT"), Arrival::Copies { proxied: false }, copy));
             },
         );
@@ -2161,7 +2161,7 @@ fn build_gmm_mma_sync(
             |_| {},
             |body| {
                 let tma_k_step = if req.dtype.is_block_scaled_fp4() { tile_k / 2 } else { tile_k };
-                let load_tma = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| {
+                let load_tma = |body: &mut ins::PtxBody, kidx: &str, psbase: &str, pbar: &str| {
                     body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(kidx), imm(tma_k_step as u64)]));
                     emit_local_gmm_tma_atoms(
                         body, req.dtype, plan.swizzle, (tile_m, tile_n, tile_k), (a_uses_tma, w_uses_tma),
@@ -2183,7 +2183,7 @@ fn build_gmm_mma_sync(
                 false,
                 |_| {},
                 |body| {
-                    let gathered = |body: &mut Vec<String>, kidx: &str, psbase: &str, _pbar: &str| {
+                    let gathered = |body: &mut ins::PtxBody, kidx: &str, psbase: &str, _pbar: &str| {
                         body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(kidx), imm(row_bytes as u64)]));
                         emit_stage_rowmajor_tile_to_smem(
                             body, req.dtype, tile_m, tile_k, 64, psbase, 0,
@@ -2300,7 +2300,7 @@ fn build_gmm_mma_sync(
 /// gate's), into `%f*`; rows past the group, gathered rows past the source's (a table's -1 or `M_src`, whose A the
 /// copies zero) and columns past N add nothing. `tiled`: the column scales one each 128 columns (`step_scale_row`).
 fn emit_promote_mma_sync_step(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     kidx: &str,
     (m_atoms, n_atoms): (u32, u32),
     (warp_m, warp_out_n): (u32, u32),
@@ -2466,7 +2466,7 @@ fn build_gmm_weight_only(
     let reuse_scales_4 = async_scales && stages == 2;
     let pack_op = Alu::pack_16x2(req.dtype == MmaDType::Bf16);
 
-    let mut body = Vec::with_capacity(512);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(512));
     let mut rings = Vec::new();
     emit_group_inputs(&mut body, spec, call, false, false);
     if is_nvfp4 {
@@ -3542,7 +3542,7 @@ pub fn emit_grouped_gmm_ptx_called(
 
 /// Loads a `tgmm`'s operands as `loads` reads them: the tensor map of each TMA loads (`tmap_a` of `dY` to
 /// `%rd_tmap_a`, `tmap_b` of `X` to `%rd_tmap_b`), the address of each other (`p_dy` to `%rd_dy`, `p_x` to `%rd_x`).
-pub(crate) fn emit_load_tgmm_operands_kind(body: &mut Vec<String>, loads: TgmmLoads, want_tma: Option<bool>) {
+pub(crate) fn emit_load_tgmm_operands_kind(body: &mut ins::PtxBody, loads: TgmmLoads, want_tma: Option<bool>) {
     let [a_tma, b_tma] = match loads {
         TgmmLoads::KMajor => [true; 2],
         TgmmLoads::MnMajor { a, b } => [a.tma, b.tma],
@@ -3562,7 +3562,7 @@ pub(crate) fn emit_load_tgmm_operands_kind(body: &mut Vec<String>, loads: TgmmLo
     }
 }
 
-pub(crate) fn emit_load_tgmm_operands(body: &mut Vec<String>, loads: TgmmLoads) {
+pub(crate) fn emit_load_tgmm_operands(body: &mut ins::PtxBody, loads: TgmmLoads) {
     emit_load_tgmm_operands_kind(body, loads, None);
 }
 
@@ -3623,7 +3623,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
 
 /// Loads a `tgmm`'s tables where it gathers (`tgmm_gathers`): `dY`'s (`p_gather_a` to `%rd_gath_a`, its own rows
 /// `p_m_a` to `%r_M_a`) and `X`'s (`p_gather` to `%rd_gath`, its rows `%r_M_src`).
-pub(crate) fn emit_load_tgmm_gathers(body: &mut Vec<String>, [gather_a, gather_b]: [bool; 2]) {
+pub(crate) fn emit_load_tgmm_gathers(body: &mut ins::PtxBody, [gather_a, gather_b]: [bool; 2]) {
     if gather_a {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_gath_a".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_gather_a".into()), offset: 0 } }));
         body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_gath_a", [vreg_op("%rd_gath_a")]));
@@ -3660,7 +3660,7 @@ pub(crate) fn tgmm_reads<'a>(
 
 /// The element a `tgmm` operand's program made (`made`, its FP32 register) rounded to the program's type, the
 /// product's (`Read::fits`), where the staging store reads it: `%uh0` for a 2-byte element, `%r_val` else.
-fn emit_tgmm_made_element(body: &mut Vec<String>, made_as: Dtype, made: &str) {
+fn emit_tgmm_made_element(body: &mut ins::PtxBody, made_as: Dtype, made: &str) {
     match made_as {
         Dtype::Bf16 | Dtype::F16 => {
             let to = if made_as == Dtype::Bf16 { Alu::CvtBf16F32 } else { Alu::CvtF16F32 };
@@ -3687,7 +3687,7 @@ fn emit_tgmm_made_element(body: &mut Vec<String>, made_as: Dtype, made: &str) {
 /// `wgmma`) or flat row-major SMEM (`core_matrix_layout = false`, for Ampere/Ada/SM120 `ldmatrix`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_transpose_stage(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     elem_bytes: u32,
     tile_m: u32,
     tile_n: u32,
@@ -3726,7 +3726,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
             1
         };
         let smem_col_stride: u32 = if core_matrix_layout { 16 } else { tile_k * elem_bytes };
-        let emit_smem_dst = |body: &mut Vec<String>| {
+        let emit_smem_dst = |body: &mut ins::PtxBody| {
             if core_matrix_layout {
                 // Core matrix (8 rows × 16B = 128B, LBO = 128, SBO = 8 * row_bytes).
                 body.emit(Line::scalar(Alu::MulLoU32, "%r_soff", [vreg_op("%r_lt"), imm(elem_bytes as u64)]));
@@ -4053,7 +4053,7 @@ pub(crate) const fn tgmm_mn_copy_vectorizes(product: MmaDType, stored: super::pl
 /// land on a barrier (`cp.async.mbarrier.arrive`); else a piece whole in the operand by one 16-byte load. Any other
 /// piece an element at a time. What it copies but by `cp.async` is in place when it returns.
 pub(crate) fn emit_tgmm_mn_rows_copy(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     op: MnCopy<'_>,
     (tile_k, threads): (u32, u32),
@@ -4308,7 +4308,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 cols: op.extent,
             };
             read.hooked.hold(body, &["%f_tg_e"], first_el, read.accurate, &held);
-            let emit_el = |body: &mut Vec<String>| {
+            let emit_el = |body: &mut ins::PtxBody| {
                 let element = Element {
                     row: "%r_mc_tok",
                     col: "%r_mc_n",
@@ -4319,7 +4319,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 };
                 read.hooked.element_held(body, &["%f_tg_e"], element, read.accurate, &held)
             };
-            let emit_el_pre = |body: &mut Vec<String>, idx: u32| {
+            let emit_el_pre = |body: &mut ins::PtxBody, idx: u32| {
                 let element = Element {
                     row: "%r_mc_tok",
                     col: "%r_mc_n",
@@ -4492,7 +4492,7 @@ pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 7] {
 /// operand). Each operand (`at`, `bytes`, `atom`) lies from byte `at` of the stage in atoms of `tile_k` MN-major rows
 /// of `atom` bytes; a swizzle moves a row's pieces within the row, so a row past the part is its `atom` bytes in
 /// each of its atoms. `threads` threads (`%r_tid` from 0) zero them 16 bytes at a time.
-pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, operands: &[(u32, u32, u32)], threads: u32) {
+pub(crate) fn emit_tgmm_rows_past_part(body: &mut ins::PtxBody, tile_k: u32, operands: &[(u32, u32, u32)], threads: u32) {
     body.emit(Line::scalar(Alu::SubU32, "%r_mvalid", [vreg_op("%r_send"), vreg_op("%r_t")]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_mz", [vreg_op("%r_mvalid"), imm(tile_k as u64)]));
     body.emit(Line::guarded("%p_mz", true, Typed::Bra { target: "L_AUX_ROWS_ZEROED".into() }));
@@ -4524,7 +4524,7 @@ pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, oper
 /// `extent` (`col + (vec_cols - 1) < extent`). Because `col` is a multiple of power-of-two
 /// `vec_cols`, `col + (vec_cols - 1)` never wraps in `u32` (at most `u32::MAX`).
 pub(crate) fn emit_aligned_vec_in_bounds(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     pred: &str,
     tmp: &str,
     col: &str,
@@ -4541,7 +4541,7 @@ pub(crate) fn emit_aligned_vec_in_bounds(
 }
 
 /// Shared `gmm` tile-count (`%r_tn`, `%r_kt`) and thread/CTA/shared-memory prologue setup.
-fn emit_gmm_tile_and_smem_setup(body: &mut Vec<String>, tile_n: u32, tile_k: u32) {
+fn emit_gmm_tile_and_smem_setup(body: &mut ins::PtxBody, tile_n: u32, tile_k: u32) {
     emit_pos_ceil_div_u32(body, "%r_tn", "%r_N", tile_n);
     emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
     body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
@@ -4553,7 +4553,7 @@ fn emit_gmm_tile_and_smem_setup(body: &mut Vec<String>, tile_n: u32, tile_k: u32
 
 /// Ceiling division `(src - 1) / tile + 1` in `u32` for positive extents (`src >= 1`),
 /// preventing `src + tile - 1` wrap-around when `src > u32::MAX - tile + 1`.
-pub(crate) fn emit_pos_ceil_div_u32(body: &mut Vec<String>, dst: &str, src: &str, tile: u32) {
+pub(crate) fn emit_pos_ceil_div_u32(body: &mut ins::PtxBody, dst: &str, src: &str, tile: u32) {
     if tile == 1 {
         if dst != src {
             body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op(src)]));
@@ -4572,7 +4572,7 @@ pub(crate) fn emit_pos_ceil_div_u32(body: &mut Vec<String>, dst: &str, src: &str
 /// Shared `tgmm` output stride and tile-grid setup (`%rd_dw_stride`, `%r_tm`, `%r_tn`,
 /// `%r_tiles_per_g`, `%r_tiles_per_sg`, `%r_total_tiles`) for positive `N, K >= 1`.
 pub(crate) fn emit_tgmm_grid_setup(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     out_eb: u32,
     tile_m: u32,
     tile_n: u32,
@@ -4595,7 +4595,7 @@ pub(crate) fn emit_tgmm_grid_setup(
 /// groups empty), splits whole tiles across `splits`, and computes scale-block bounds
 /// `[%r_kb_lo, %r_kb_hi)` so out-of-group scale blocks substitute the unit byte.
 pub(crate) fn emit_tgmm_tile_header(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     tile_m: u32,
     tile_n: u32,
     splits: u32,
@@ -4675,7 +4675,7 @@ pub(crate) fn emit_tgmm_tile_header(
 /// epilogue program's first output where it has one (`hooked`, its group `%r_g`, its sides over `[G, N, K]`,
 /// every further output stored at the element), else `reg` itself.
 pub(crate) fn tgmm_element(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     hooked: Option<&Hooked<'_>>,
     reg: &str,
     row: &str,
@@ -4697,7 +4697,7 @@ pub(crate) fn tgmm_element(
 /// - `splits == 1`: direct overwrite (`+ acc_in[g, n, k]` when `accumulate == true`).
 #[allow(clippy::too_many_arguments)]
 fn emit_tgmm_store_elem(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     reg: &str,
     row_reg: &str,
     col_reg: &str,
@@ -4836,7 +4836,7 @@ fn build_tgmm_hopper(
     let empty_bars = full_bars + stages * 8;
     let loaded_bars = empty_bars + stages * 8;
 
-    let mut body = Vec::with_capacity(640);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(640));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -4874,7 +4874,7 @@ fn build_tgmm_hopper(
 
     // Each side's walk of the CTA's tiles: a tile's group, split, rows and columns, and its steps, those of its part
     // (`%r_kt`, none where the part is empty), which `steps` walks and leaves to `L_<p>T_NEXT`; past the last, `done`.
-    let walk = |body: &mut Vec<String>, p: &str, done: &str, steps: &mut dyn FnMut(&mut Vec<String>)| {
+    let walk = |body: &mut ins::PtxBody, p: &str, done: &str, steps: &mut dyn FnMut(&mut ins::PtxBody)| {
         body.emit(Line::scalar(Alu::MovU32, "%r_tile_idx", [vreg_op("%r_cx")]));
         WsRing::start(body);
         body.emit(Line::Label(format!("L_{p}T_LOOP")));
@@ -4906,8 +4906,8 @@ fn build_tgmm_hopper(
         body.emit(Line::instruction(Typed::ElectSync { dst: None, pred: "%p_wrap".into(), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::guarded("%p_wrap", true, Typed::Bra { target: "L_PROD_EXIT".into() }));
         let loads_ring = WsRing::acquiring(stages, stage_stride, "%r_tmad_bars", "%r_empty_bars");
-        walk(&mut body, "P", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
-            let load = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
+        walk(&mut body, "P", "L_PROD_EXIT", &mut |body: &mut ins::PtxBody| {
+            let load = |body: &mut ins::PtxBody, kidx: &str, sbase: &str, bar: &str| {
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_tld", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
                 if a.tma {
                     emit_tma_kn_b_atoms(
@@ -4934,8 +4934,8 @@ fn build_tgmm_hopper(
             .filter_map(|(rows, operand)| rows.tma.then_some(operand))
             .collect::<Vec<_>>();
         let raw = RawSlots { rows: "%r_tmad_bars", moved: None };
-        walk(&mut body, "Z", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
-            let zero = |body: &mut Vec<String>, kidx: &str, _sbase: &str| {
+        walk(&mut body, "Z", "L_PROD_EXIT", &mut |body: &mut ins::PtxBody| {
+            let zero = |body: &mut ins::PtxBody, kidx: &str, _sbase: &str| {
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_t", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
                 emit_tgmm_rows_past_part(body, tile_k, &loaded, 32);
             };
@@ -4950,8 +4950,8 @@ fn build_tgmm_hopper(
             body.emit(Line::scalar(Alu::SubU32, "%r_tid", [vreg_op("%r_tid"), imm(64)]));
         }
         let arrival = Arrival::Copies { proxied: true };
-        walk(&mut body, "A", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
-            let copy = |body: &mut Vec<String>, kidx: &str, sbase: &str, _bar: &str| {
+        walk(&mut body, "A", "L_PROD_EXIT", &mut |body: &mut ins::PtxBody| {
+            let copy = |body: &mut ins::PtxBody, kidx: &str, sbase: &str, _bar: &str| {
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_t", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
                 if mn_major.is_some() {
                     for (copy, tag) in &copied {
@@ -5004,7 +5004,7 @@ fn build_tgmm_hopper(
         mn_atoms.map_or([Packing::Core; 2], |(a, b)| [Packing::ContiguousOuter(a), Packing::ContiguousOuter(b)]),
         (desc_a, desc_b), a_bytes,
     ).map_err(|e| EmitError::Internal(e.to_string()))?;
-    walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut Vec<String>| {
+    walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut ins::PtxBody| {
         for fi in 0..n_acc_regs {
             body.emit(Line::scalar(Alu::MovF32, &format!("%f{fi}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             if has_step_scales {
@@ -5012,12 +5012,12 @@ fn build_tgmm_hopper(
             }
         }
         // Each step's products of its stage, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
-        let multiply = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+        let multiply = |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_t", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
             product.emit(body, sbase, a_cwg_reg);
         };
         // Blockwise FP8: the step's products scaled into the sums, which the next step's start again from zero.
-        let promote = |body: &mut Vec<String>, _kidx: &str| {
+        let promote = |body: &mut ins::PtxBody, _kidx: &str| {
             if has_step_scales {
                 emit_promote_tgmm_step(body, n_groups);
                 for fi in 0..n_acc_regs {
@@ -5215,7 +5215,7 @@ fn build_tgmm_hopper(
 /// from `%r_kbase`) times its row's scale of the step (`sfa[step][row]`, `[M / 128, N]`) and its column's
 /// (`sfb[step][col]`, `[M / 128, K]`), the step the one holding the stage's first row (`%r_t / 128`, each group's rows
 /// whole steps); rows past N and columns past K add nothing.
-fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
+fn emit_promote_tgmm_step(body: &mut ins::PtxBody, n_groups: u32) {
     emit_hopper_step_scale_promote(
         body,
         n_groups,
@@ -5251,7 +5251,7 @@ fn emit_tgmm_lane_origin(body: &mut impl ins::EmitPtx, warp_m: u32, warp_n: u32)
 /// `%r_kbase`) times its row's scale of the step (`sfa[step][row]`, `[M / 128, N]`) and its column's
 /// (`sfb[step][col]`, `[M / 128, K]`), the step the one holding the stage's first row (`%r_t / 128`); rows past N and
 /// columns past K add nothing.
-fn emit_promote_tgmm_mma_sync_step(body: &mut Vec<String>, (m_atoms, n_atoms): (u32, u32), (warp_m, warp_n): (u32, u32)) {
+fn emit_promote_tgmm_mma_sync_step(body: &mut ins::PtxBody, (m_atoms, n_atoms): (u32, u32), (warp_m, warp_n): (u32, u32)) {
     body.emit(Line::scalar(Alu::ShrU32, "%r_step", [vreg_op("%r_t"), imm(7)]));
     emit_tgmm_lane_origin(body, warp_m, warp_n);
     for (base, extent, at) in [("%rd_sfa", "%r_N", "%rd_sfa_s"), ("%rd_sfb", "%r_K", "%rd_sfb_k")] {
@@ -5260,7 +5260,7 @@ fn emit_promote_tgmm_mma_sync_step(body: &mut Vec<String>, (m_atoms, n_atoms): (
         body.emit(Line::scalar(Alu::AddU64, at, [vreg_op(base), vreg_op("%rd_ep_off")]));
     }
     // The scale at `index` of the step's `[extent]` scales at `at`, zero past the extent.
-    let scale = |body: &mut Vec<String>, reg: &str, index: &str, extent: &str, at: &str, label: String| {
+    let scale = |body: &mut ins::PtxBody, reg: &str, index: &str, extent: &str, at: &str, label: String| {
         body.emit(Line::scalar(Alu::MovF32, reg, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_m_ok", [vreg_op(index), vreg_op(extent)]));
         body.emit(Line::guarded("%p_m_ok", true, Typed::Bra { target: label.to_string() }));
@@ -5324,7 +5324,7 @@ fn build_tgmm_mma_sync(
     let warp_m_bytes = warp_m * row_bytes;
     let warp_n_bytes = warp_n * row_bytes;
 
-    let mut body = Vec::with_capacity(420);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(420));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -5576,7 +5576,7 @@ fn build_tgmm_mma_sync(
     block_kernel(
         kernel_name, params, [threads_per_block, 1, 1],
         (Some(1), None), Some("smem_pool".into()),
-        reg_decls, body.into(),
+        reg_decls, body,
     )
 }
 

@@ -31,7 +31,7 @@ use crate::codegen::cute::{
 };
 use crate::codegen::prefetch::{
     Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
-    insert_tmem_free, one_tile, with_ring_registers,
+    emit_tmem_free, one_tile, with_ring_registers,
 };
 use crate::codegen::gemm::ring::{
     BlackwellWarpSmem, WsRing, emit_blackwell_smem_coalesced_stores,
@@ -95,7 +95,7 @@ fn mma_to_round_io(dtype: MmaDType) -> ReductionIoDType {
 /// `%p_bnan`.
 #[allow(clippy::too_many_arguments)]
 fn emit_nan_first_max_update(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     val_reg: &str,
     col_reg: &str,
     m_reg: &str,
@@ -127,7 +127,7 @@ fn emit_nan_first_max_update(
 
 /// Emits `dst = exp(val - m)` with exact `-inf - (-inf) -> 0` guard (preserving NaN propagation).
 fn emit_safe_exp_diff_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dst: &str,
     val: &str,
     m: &str,
@@ -142,7 +142,7 @@ fn emit_safe_exp_diff_f32(
 
 /// Emits 2-step 4-lane warp butterfly reduction (`delta = 2, 1`) for `(m_reg, best_reg)`.
 fn emit_quadlane_max_reduce(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     m_reg: &str,
     best_reg: &str,
     track_best: bool,
@@ -161,7 +161,7 @@ fn emit_quadlane_max_reduce(
 }
 
 /// Emits 2-step 4-lane warp butterfly sum (`delta = 2, 1`) on FP32 register `reg`.
-fn emit_quadlane_sum_f32(body: &mut Vec<String>, reg: &str) {
+fn emit_quadlane_sum_f32(body: &mut ins::PtxBody, reg: &str) {
     for delta in [2u32, 1] {
         body.emit(Line::scalar(Alu::MovB32, "%b_si", [vreg_op(reg)]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%b_so".into(), src: "%b_si".into(), lane: imm(delta as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
@@ -172,7 +172,7 @@ fn emit_quadlane_sum_f32(body: &mut Vec<String>, reg: &str) {
 
 /// Emits optional `round_logits` + optional `bias[col]` onto `z_reg` (caller guarantees `col < V`).
 fn emit_logit_post_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     z_reg: &str,
     col_reg: &str,
     round_io: Option<ReductionIoDType>,
@@ -191,7 +191,7 @@ fn emit_logit_post_f32(
 
 /// Emits the store of logit `z_reg` (FP32, as the softmax reads it) at `out_z[row * V + col]` in the input
 /// dtype `dtype` (`LinearCeSpec::store_logits`), rounded once where narrower (a rounded logit exactly).
-fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg: &str, dtype: MmaDType) {
+fn emit_store_logit(body: &mut ins::PtxBody, z_reg: &str, row_reg: &str, col_reg: &str, dtype: MmaDType) {
     let ty = match dtype {
         MmaDType::Bf16 => ReductionIoDType::Bf16,
         MmaDType::F16 => ReductionIoDType::F16,
@@ -201,7 +201,7 @@ fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg:
     crate::codegen::rows::primitives::emit_scalar_store_from_f32(body, "%rd_ep_ptr", z_reg, ty);
 }
 
-fn emit_logit_address(body: &mut Vec<String>, row_reg: &str, col_reg: &str, shift: u32) {
+fn emit_logit_address(body: &mut ins::PtxBody, row_reg: &str, col_reg: &str, shift: u32) {
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), vreg_op("%r_V")]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op(col_reg)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
@@ -213,7 +213,7 @@ fn emit_logit_address(body: &mut Vec<String>, row_reg: &str, col_reg: &str, shif
 /// of 8, its row `%r_grow`'s columns `%r_bcol + %r_off` on, `LinearCeSpec::store_logits`): contiguous 16-byte
 /// vector stores where the whole chunk lies within `V` and every row starts on 16 bytes (`V` a multiple of 8),
 /// else each column within `V` alone.
-fn emit_store_logit_chunk(body: &mut Vec<String>, dtype: MmaDType, count: u32, known_full: bool, tag: &str) {
+fn emit_store_logit_chunk(body: &mut ins::PtxBody, dtype: MmaDType, count: u32, known_full: bool, tag: &str) {
     body.emit(Line::scalar(Alu::AddU32, "%r_zcol", [vreg_op("%r_bcol"), vreg_op("%r_ch_off")]));
     if known_full {
         body.emit(Line::scalar(Alu::AndB32, "%r_zal", [vreg_op("%r_V"), imm(7)]));
@@ -336,7 +336,7 @@ fn build_linear_ce_fwd_abi(
 /// Swizzles 2D launch coordinates `(ctaid.x = vocab tile, ctaid.y = row tile)` into 16-row
 /// M-fastest horizontal bands so concurrent CTAs share each `W_vocab` tile in L2 (cutting
 /// `[V, K]` HBM reads up to 16× without changing `FormalKernelAbi::grid_rules`).
-fn emit_lce_swizzled_tile_coords(body: &mut Vec<String>) {
+fn emit_lce_swizzled_tile_coords(body: &mut ins::PtxBody) {
     body.emit(Line::scalar(Alu::MovU32, "%r_nt", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
     body.emit(Line::scalar(Alu::MovU32, "%r_mt", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::Y))]));
     body.emit(Line::scalar(Alu::MovU32, "%r_arow", [ins::Operand::Special(ins::SpecialReg::Nctaid(ins::Axis::X))]));
@@ -355,7 +355,7 @@ fn emit_lce_swizzled_tile_coords(body: &mut Vec<String>) {
 
 /// Emits 2D TMA loads for A `[rows_a, tile_k]` and W `[rows_b, tile_k]` in `LinearCe`.
 fn emit_lce_tma_2d(
-    body: &mut Vec<String>, plan: GemmLaunchPlan, dtype: MmaDType, step: &str,
+    body: &mut ins::PtxBody, plan: GemmLaunchPlan, dtype: MmaDType, step: &str,
     a_base_reg: &str, (bar_reg, expected): (&str, Option<u32>), a_bytes: u32,
 ) {
     let (tile_k, rows_a, rows_b) = (plan.tile_k, plan.tile_m, plan.tile_n);
@@ -388,7 +388,7 @@ fn emit_lce_tma_2d(
 /// Emits store of `(m, l, t, r[, best])` at summary slot `nt * M + row`.
 #[allow(clippy::too_many_arguments)]
 fn emit_store_summary(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     nt_reg: &str,
     row_reg: &str,
     m_reg: &str,
@@ -417,9 +417,9 @@ fn emit_store_summary(
 }
 
 /// Blackwell DC (`sm_100a`/`sm_103a`) `tcgen05` + TMEM zero-shuffle 1-thread-per-row `LinearCe`.
-fn lce_tiled_prologue(staging: &Staging<'_>, spec: LinearCeSpec, plan: GemmLaunchPlan) -> Vec<String> {
+fn lce_tiled_prologue(staging: &Staging<'_>, spec: LinearCeSpec, plan: GemmLaunchPlan) -> ins::PtxBody {
     let req = spec.req;
-    let mut body = Vec::with_capacity(420);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(420));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -432,7 +432,7 @@ fn lce_tiled_prologue(staging: &Staging<'_>, spec: LinearCeSpec, plan: GemmLaunc
     body
 }
 
-fn emit_lce_common_params(body: &mut Vec<String>, spec: LinearCeSpec, tile_k: u32) {
+fn emit_lce_common_params(body: &mut ins::PtxBody, spec: LinearCeSpec, tile_k: u32) {
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_tgt".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_targets".into()), offset: 0 } }));
     body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_tgt", [vreg_op("%rd_tgt")]));
     if spec.req.epilogue.has_bias() {
@@ -467,7 +467,7 @@ fn emit_lce_common_params(body: &mut Vec<String>, spec: LinearCeSpec, tile_k: u3
 /// columns (`n_groups` groups of 2 elems at `reg_base + g * 4 + sub`) used by both Hopper WGMMA
 /// and Ampere/Ada/SM120 `mma.sync` `LinearCe`.
 fn emit_lce_quadlane_row_online_softmax(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     spec: LinearCeSpec,
     round_io: Option<ReductionIoDType>,
     (row_reg, rok_pred, best_init): (&str, &str, &str),
@@ -583,10 +583,10 @@ fn build_linear_ce_blackwell(
     let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
     let bars =
         SplitBarriers { loaded: "%r_tma_bars", freed: "%r_mma_bars", done: "%r_done", pair: None };
-    let load = |body: &mut Vec<String>, step: &str, _: &str| {
+    let load = |body: &mut ins::PtxBody, step: &str, _: &str| {
         emit_lce_tma_2d(body, plan, req.dtype, step, "%r_sbase", ("%r_tma_bar", Some(tx_bytes)), a_bytes);
     };
-    let product = |body: &mut Vec<String>| {
+    let product = |body: &mut ins::PtxBody| {
         body.emit(Line::scalar(Alu::MovU32, "%r_idesc", [imm(idesc as u64)]));
         let offsets: Vec<(u32, u32)> = (0..k_subtiles)
             .map(|ks| (subtile_off(plan.tile_m, ks), a_bytes + subtile_off(plan.tile_n, ks)))
@@ -660,8 +660,8 @@ fn build_linear_ce_blackwell(
     }
     let drain_regs: Vec<String> = (0..drain).map(|i| format!("%f{i}")).collect();
     let drain_refs: Vec<&str> = drain_regs.iter().map(String::as_str).collect();
-    let emit_chunk_body = |body: &mut Vec<String>, tag: &str, next_lbl: &str| {
-        let emit_chunk_half = |body: &mut Vec<String>, full: bool| {
+    let emit_chunk_body = |body: &mut ins::PtxBody, tag: &str, next_lbl: &str| {
+        let emit_chunk_half = |body: &mut ins::PtxBody, full: bool| {
             let ptag = if full { format!("F_{tag}") } else { format!("E_{tag}") };
             if full && smem_ep.is_some() {
                 body.emit(Line::guarded("%p_row_ok", true, Typed::Bra { target: format!("L_P1_F_POST_SKIP_{tag}") }));
@@ -769,7 +769,7 @@ fn build_linear_ce_blackwell(
     body.emit(Line::scalar(Alu::AddU32, "%r_tcol", [vreg_op("%r_wbase"), vreg_op("%r_ch_off")]));
     cute::emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &drain_refs, "%r_tcol");
     cute::emit_tcgen05_wait_ld(&mut body);
-    let drained = body.len();
+    emit_tmem_free(&mut body, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     emit_chunk_body(&mut body, "T", "L_P1_TAIL_DONE");
 
     body.emit(Line::guarded("%p_row_ok", true, Typed::Bra { target: "L_STORE_DONE".into() }));
@@ -786,7 +786,6 @@ fn build_linear_ce_blackwell(
     );
     body.emit(Line::Label("L_STORE_DONE".into()));
 
-    insert_tmem_free(&mut body, drained, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     body.emit(Line::Label("L_EXIT".into()));
     emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true }));
 
@@ -842,7 +841,7 @@ fn build_linear_ce_blackwell(
     block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(min_cta), None), Some("smem_pool".into()),
-        staging.with_registers(reg_decls), body.into(),
+        staging.with_registers(reg_decls), body,
     )
 }
 
@@ -924,7 +923,7 @@ fn build_linear_ce_hopper(
     ).map_err(|e| EmitError::Internal(e.to_string()))?;
     WsRing::start(&mut body);
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
-    let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+    let multiply = |body: &mut ins::PtxBody, _kidx: &str, sbase: &str| {
         product.emit(body, sbase, a_cwg_reg);
     };
     rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
@@ -1059,7 +1058,7 @@ fn build_linear_ce_mma_sync(
     // 20 bytes (`m, l, t, r, best`) per `(local_row ∈ [0..tile_m), wni ∈ {0, 1})` = `tile_m * 40` B.
     let half_stride_bytes = plan.tile_m * 20;
 
-    let mut body = Vec::with_capacity(440);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(440));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1103,7 +1102,7 @@ fn build_linear_ce_mma_sync(
     } else {
         Copies::CpAsync { tensor_cores: false }
     };
-    let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
+    let load = |body: &mut ins::PtxBody, step: &str, suffix: &str| {
         if uses_tma {
             emit_lce_tma_2d(body, plan, req.dtype, step, "%r_sbase", ("%r_fbar", Some(tx_bytes)), a_bytes);
         } else {
@@ -1140,7 +1139,7 @@ fn build_linear_ce_mma_sync(
             );
         }
     };
-    let step = |body: &mut Vec<String>| {
+    let step = |body: &mut ins::PtxBody| {
         for ks in 0..k_subtiles {
             let atom_idx = ks / subtiles_per_atom;
             let sub_in_atom = (ks % subtiles_per_atom) * k_sub_stride_bytes;
@@ -1335,7 +1334,7 @@ fn build_linear_ce_mma_sync(
     block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(1), None), Some("smem_pool".into()),
-        reg_decls, body.into(),
+        reg_decls, body,
     )
 }
 
@@ -1547,7 +1546,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     let req = spec.req;
     let threads = planned.threads_per_block;
 
-    let mut body = Vec::with_capacity(140);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(140));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1692,7 +1691,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     let kernel = block_kernel(
         planned.kernel_name, planned.params, [threads, 1, 1],
         (Some(1), None), None,
-        reg_decls, body.into(),
+        reg_decls, body,
     );
     certify_kernel(
         Emitter::LinearCeMerge,

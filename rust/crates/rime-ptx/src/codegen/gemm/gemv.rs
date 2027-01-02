@@ -71,7 +71,7 @@ fn gemv_output_mask(out: GemmOutputDType) -> u16 {
 
 /// FMAs `vec_elems` (`8` BF16/F16 or `4` F32) elements of the 16 bytes of W in `w` (loaded beforehand, so a thread's
 /// loads of all its columns are in flight at once) by X's in `%b_x0..3` into FP32 accumulator `acc_reg`.
-fn emit_v4_dot_acc(body: &mut Vec<String>, io_dtype: ReductionIoDType, w: &[String], acc_reg: &str) {
+fn emit_v4_dot_acc(body: &mut ins::PtxBody, io_dtype: ReductionIoDType, w: &[String], acc_reg: &str) {
     for (i, word) in w.iter().enumerate() {
         for (source, lo, hi) in [(format!("%b_x{i}"), "%f_x0", "%f_x1"), (word.clone(), "%f_w0", "%f_w1")] {
             match io_dtype {
@@ -99,7 +99,7 @@ fn emit_v4_dot_acc(body: &mut Vec<String>, io_dtype: ReductionIoDType, w: &[Stri
 /// Align the encoded fraction with FP32's. This preserves both normal
 /// and subnormal significands. An exact power of two then restores the
 /// exponent bias. The multiply must preserve subnormals and signed zero.
-fn expand_code(body: &mut Vec<String>, code: &str, out: &str, bits: u32, fraction: u32) {
+fn expand_code(body: &mut ins::PtxBody, code: &str, out: &str, bits: u32, fraction: u32) {
     let sign = 1u32 << (bits - 1);
     let bias = (sign >> (fraction + 1)) - 1;
     let factor = (127 + 127 - bias) << 23;
@@ -113,7 +113,7 @@ fn expand_code(body: &mut Vec<String>, code: &str, out: &str, bits: u32, fractio
 }
 
 /// E4M3FN reserves its largest magnitude for NaN of either sign.
-pub(crate) fn emit_e4m3_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) {
+pub(crate) fn emit_e4m3_byte_to_f32(body: &mut ins::PtxBody, byte_u32: &str, dst_f32: &str) {
     expand_code(body, byte_u32, dst_f32, 8, 3);
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_n0", [vreg_op("%r_nmag"), imm(127)]));
     body.emit(Line::scalar(Alu::SelpF32, dst_f32, [ins::Operand::Imm(ins::Imm::F32(0x7FC00000)), vreg_op(dst_f32), vreg_op("%p_n0")]));
@@ -121,7 +121,7 @@ pub(crate) fn emit_e4m3_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_
 
 /// Decodes one OCP MXFP8 UE8M0 scale byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`,
 /// mapping `0xFF` to canonical quiet NaN (`0x7FC0_0000`) to match hardware UE8M0 semantics.
-pub(crate) fn emit_ue8m0_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) {
+pub(crate) fn emit_ue8m0_byte_to_f32(body: &mut ins::PtxBody, byte_u32: &str, dst_f32: &str) {
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_n0", [vreg_op(byte_u32), imm(0)]));
     body.emit(Line::scalar(Alu::ShlB32, "%r_nbits", [vreg_op(byte_u32), imm(23)]));
     body.emit(Line::scalar(Alu::SelpU32, "%r_nbits", [ins::Operand::Imm(ins::Imm::Hex(0x00400000)), vreg_op("%r_nbits"), vreg_op("%p_n0")]));
@@ -132,12 +132,12 @@ pub(crate) fn emit_ue8m0_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst
 
 /// Decodes one 4-bit E2M1 nibble in `nib_u32` (`0..=15`) into exact FP32 `dst_f32` without
 /// branches or lookup tables (`{±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}`).
-pub(crate) fn emit_e2m1_nib_to_f32(body: &mut Vec<String>, nib_u32: &str, dst_f32: &str) {
+pub(crate) fn emit_e2m1_nib_to_f32(body: &mut ins::PtxBody, nib_u32: &str, dst_f32: &str) {
     expand_code(body, nib_u32, dst_f32, 4, 1);
 }
 
 /// Loads 8 contiguous activation elements (`BF16`/`F16`/`F32`) from `x_ptr_reg` into `%f_x0..%f_x7`.
-fn emit_load_8_x_f32(body: &mut Vec<String>, io_dtype: ReductionIoDType, x_ptr_reg: &str) {
+fn emit_load_8_x_f32(body: &mut ins::PtxBody, io_dtype: ReductionIoDType, x_ptr_reg: &str) {
     match io_dtype {
         ReductionIoDType::Bf16 => {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%b_x0".into(), "%b_x1".into(), "%b_x2".into(), "%b_x3".into()], addr: ins::Addr { base: vreg_op(x_ptr_reg), offset: 0 } }));
@@ -172,7 +172,7 @@ fn emit_load_8_x_f32(body: &mut Vec<String>, io_dtype: ReductionIoDType, x_ptr_r
 /// Decodes 4 MXFP8 E4M3FN weight bytes packed in `.b32` register `wreg` to FP32 and FMAs against
 /// `%f_x{base}..%f_x{base+3}` into `acc_reg`.
 fn emit_mxfp8_word_dot_acc(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     wreg: &str,
     base: usize,
     acc_reg: &str,
@@ -210,7 +210,7 @@ fn emit_mxfp8_word_dot_acc(
 /// Decodes 8 packed NVFP4 E2M1 nibbles in `.b32` register `wreg` to FP32 (using hardware Blackwell
 /// `cvt.rn.f16x2.e2m1x2` when `use_hw_e2m1_cvt` is true) and FMAs against `%f_x0..%f_x7` into `acc_reg`.
 fn emit_nvfp4_word_dot_acc(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     wreg: &str,
     acc_reg: &str,
     use_hw_e2m1_cvt: bool,
@@ -243,7 +243,7 @@ fn emit_nvfp4_word_dot_acc(
 /// Decodes one E4M3FN byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`, using hardware
 /// `cvt.rn.f16x2.e4m3x2` on `sm_89+` (`use_hw_e4m3_cvt`) or software bit-extraction on `sm_80`/`sm_86`.
 fn emit_e4m3_scale_byte_to_f32(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     byte_u32: &str,
     dst_f32: &str,
     use_hw_e4m3_cvt: bool,
@@ -552,7 +552,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
     let use_hw_e4m3_scale = is_nvfp4_w && facts.supports_fp8;
     let use_hw_e2m1_cvt = is_nvfp4_w && facts.supports_fp4;
 
-    let mut body = Vec::with_capacity(288);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(288));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -789,7 +789,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         };
         let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
         let group = has_routes.then_some("%r_exp_safe");
-        let weighed = |body: &mut Vec<String>, row: &str, acc: &str| {
+        let weighed = |body: &mut ins::PtxBody, row: &str, acc: &str| {
             emit_read_lanes(body, read.stored, "%rd_wg", (row, "%r_K"), "%r_k", &lanes);
             let element = Element { row, col: "%r_k", stored: row, group, rows: "%r_N", cols: "%r_K" };
             let made = hooked.element(body, &lanes, element, req.accurate);
@@ -1107,7 +1107,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
     let kernel = block_kernel(
         planned.kernel_name, planned.params, [threads, 1, 1],
         (Some(resident), None), None,
-        reg_decls, body.into(),
+        reg_decls, body,
     );
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
@@ -1142,7 +1142,7 @@ fn emit_tensor_gemv(
     let w_word = |s: u32, a: u32, w: u32| format!("%b_wb{}", (s * atoms + a) * 8 + w);
     let sum = |i: u32, a: u32, r: u32| format!("%f_c{}", (i * atoms + a) * 4 + r);
 
-    let mut body: Vec<String> = Vec::with_capacity(512);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(512));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1226,7 +1226,7 @@ fn emit_tensor_gemv(
         body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op("%r_kq"), imm(32)]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_k1", [vreg_op("%r_tmp"), vreg_op("%r_ke")]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_koff", [vreg_op("%r_kq"), imm(eb as u64)]));
-        let load = |body: &mut Vec<String>, words: [String; 8], base: &str, row_ok: Option<String>| {
+        let load = |body: &mut ins::PtxBody, words: [String; 8], base: &str, row_ok: Option<String>| {
             for word in &words {
                 body.emit(Line::scalar(Alu::MovB32, word, [imm(0)]));
             }
@@ -1375,14 +1375,14 @@ fn emit_tensor_gemv(
     let kernel = block_kernel(
         planned.kernel_name, planned.params, [plan.threads_per_block, 1, 1],
         (Some(resident), None), None,
-        reg_decls, body.into(),
+        reg_decls, body,
     );
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 
 /// The steps `[%r_ks, %r_ke)` of part `%r_sp` of `splits`, in elements, of `%r_K` in steps of `block_k`: the first
 /// `ksteps % splits` parts take one more step than the others, the last ends at K.
-fn emit_part_bounds(body: &mut Vec<String>, block_k: u32, splits: u32) {
+fn emit_part_bounds(body: &mut ins::PtxBody, block_k: u32, splits: u32) {
     body.emit(Line::scalar(Alu::AddU32, "%r_ksteps", [vreg_op("%r_K"), imm((block_k - 1) as u64)]));
     body.emit(Line::scalar(Alu::DivU32, "%r_ksteps", [vreg_op("%r_ksteps"), imm(block_k as u64)]));
     if splits == 1 {
@@ -1405,7 +1405,7 @@ fn emit_part_bounds(body: &mut Vec<String>, block_k: u32, splits: u32) {
 
 /// `%rd_ptr` at part `%r_sp`'s result for `row` and `column`: the `splits` parts lie side by side as FP32,
 /// `[M_out, splits, N]` (a gated pair's halves `N/2` apart in each).
-fn emit_part_at(body: &mut Vec<String>, splits: u32, row: &str, column: &str) {
+fn emit_part_at(body: &mut ins::PtxBody, splits: u32, row: &str, column: &str) {
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(row), imm(splits as u64)]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ptr", [vreg_op("%r_sp")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op("%rd_ptr")]));
@@ -1419,7 +1419,7 @@ fn emit_part_at(body: &mut Vec<String>, splits: u32, row: &str, column: &str) {
 
 /// A gated pair's output at `[%r_m, %r_col]`: its gate's activation (SiLU, or GELU) times its up, each rounded to the
 /// rows' type first where `round_pre_act` asks, stored as the output's type.
-fn emit_gated_store(body: &mut Vec<String>, spec: SplitKGemvSpec, gate: &str, up: &str) {
+fn emit_gated_store(body: &mut ins::PtxBody, spec: SplitKGemvSpec, gate: &str, up: &str) {
     let req = spec.req;
     if spec.round_pre_act {
         emit_round_to_io_f32(body, gate, spec.io_dtype);
@@ -1563,7 +1563,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     let splits = plan.splits;
     let threads = plan.threads_per_block; // 128
 
-    let mut body = Vec::with_capacity(144);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(144));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1624,7 +1624,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     body.emit(Line::scalar(Alu::ShlB64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(2)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_part"), vreg_op("%rd_ptr")]));
     body.emit(Line::scalar(Alu::ShlB64, "%rd_row", [vreg_op("%rd_row"), imm(2)]));
-    let add_parts = |body: &mut Vec<String>, parts: u32| {
+    let add_parts = |body: &mut ins::PtxBody, parts: u32| {
         for i in 0..parts * halves {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![format!("%f_v{i}").into()], addr: ins::Addr::from("%rd_ptr") }));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_row")]));
@@ -1725,7 +1725,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     let kernel = block_kernel(
         planned.kernel_name, planned.params, [threads, 1, 1],
         (Some(2), None), None,
-        reg_decls, body.into(),
+        reg_decls, body,
     );
     certify_kernel(
         Emitter::SplitKGemvMerge,

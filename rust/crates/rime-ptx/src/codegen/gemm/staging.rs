@@ -270,7 +270,7 @@ impl StagedRows<'_> {
     }
 
     /// Starts loading the numbers of the rows a gathered operand is of, all before the first is needed.
-    fn emit_row_numbers(&self, body: &mut Vec<String>, lane: &str) {
+    fn emit_row_numbers(&self, body: &mut ins::PtxBody, lane: &str) {
         let TileRowSource::Gathered { base_row, row_lim, gather_ptr, .. } = self.from.rows else { return };
         for i in 0..self.rows.div_ceil(FETCH_LANES) {
             body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op(base_row), vreg_op(lane)]));
@@ -287,7 +287,7 @@ impl StagedRows<'_> {
 
     /// Puts the operand's row that row `%r_sg_row` of the tile is, the lane's `i`th, in `%r_sg_src`, and whether
     /// there is one in `%p_sg_in`.
-    fn emit_which_row(&self, body: &mut Vec<String>, i: u32) {
+    fn emit_which_row(&self, body: &mut ins::PtxBody, i: u32) {
         match self.from.rows {
             TileRowSource::Direct { base_row, row_lim } => {
                 body.emit(Line::scalar(Alu::AddU32, "%r_sg_src", [vreg_op(base_row), vreg_op("%r_sg_row")]));
@@ -332,7 +332,7 @@ impl StagedRows<'_> {
 
     /// Computes aligned global pointer `%rd_sg_at`, lead offset `%r_sg_start`, valid byte count
     /// `%r_sg_left`, and raw stage slot address `%r_sg_slot` for `%r_sg_src` / `%r_sg_row`.
-    fn emit_aligned_row_window(&self, body: &mut Vec<String>, stride: &str, stage: &str, raw_stride: u32) {
+    fn emit_aligned_row_window(&self, body: &mut ins::PtxBody, stride: &str, stage: &str, raw_stride: u32) {
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_ok", [vreg_op(self.from.first), vreg_op(stride)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_sg_in", [vreg_op("%p_sg_in"), vreg_op("%p_sg_ok")]));
         body.emit(Line::scalar(Alu::SubU32, "%r_sg_left", [vreg_op(stride), vreg_op(self.from.first)]));
@@ -351,7 +351,7 @@ impl StagedRows<'_> {
     }
 
     /// Starts copying the rows to the raw slot of the stage at `stage`, `lane` of the fetching warp each its share.
-    pub(crate) fn emit_fetch(&self, body: &mut Vec<String>, stage: &str, lane: &str) {
+    pub(crate) fn emit_fetch(&self, body: &mut ins::PtxBody, stage: &str, lane: &str) {
         let (tag, stride) = (self.tag, self.from.stride);
         // Unified coalesced path for `Along::K` direct rows (both 16B-aligned and unaligned):
         // `lanes_per_row` consecutive lanes copy contiguous 16B chunks across the same row (4x fewer
@@ -462,7 +462,7 @@ impl StagedRows<'_> {
     /// Fetches the piece a row starts in, by `copy` unless the operand itself starts within it: what lies before is not
     /// the operand's to read, so its bytes are loaded one at a time. The piece is at `%rd_sg_at`, the row starts at its
     /// byte `%r_sg_start`, and what there is of it ends at `%r_sg_n`.
-    fn emit_first_piece(&self, body: &mut Vec<String>, i: u32, src: &str, copy: Typed) {
+    fn emit_first_piece(&self, body: &mut ins::PtxBody, i: u32, src: &str, copy: Typed) {
         let tag = self.tag;
         body.emit(Line::scalar(Alu::SetpLtU64, "%p_sg_ok", [vreg_op(src), vreg_op(self.row_base())]));
         body.emit(Line::guarded("%p_sg_ok", true, copy));
@@ -493,7 +493,7 @@ impl StagedRows<'_> {
         body.emit(Line::scalar(Alu::AddU32, "%r_sg_slot", [vreg_op("%r_sg_slot"), vreg_op("%r_sg_tmp")]));
     }
 
-    fn emit_each_row(&self, body: &mut Vec<String>, stage: &str, thread: &str) {
+    fn emit_each_row(&self, body: &mut ins::PtxBody, stage: &str, thread: &str) {
         let tag = self.tag;
         body.emit(Line::scalar(Alu::MovU32, "%r_sg_row", [vreg_op(thread)]));
         body.emit(Line::Label(format!("L_SETTLE_{tag}")));
@@ -505,7 +505,7 @@ impl StagedRows<'_> {
         body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::B32, ("%r_sg_slot", self.raw), &["%r_sg_w0"])));
     }
 
-    fn emit_row_done(&self, body: &mut Vec<String>, settle_threads: u32) {
+    fn emit_row_done(&self, body: &mut ins::PtxBody, settle_threads: u32) {
         let tag = self.tag;
         body.emit(Line::scalar(Alu::AddU32, "%r_sg_row", [vreg_op("%r_sg_row"), imm(settle_threads as u64)]));
         body.emit(Line::instruction(Typed::Bra { target: format!("L_SETTLE_{tag}") }));
@@ -517,7 +517,7 @@ impl StagedRows<'_> {
     /// `place.atom_bytes`) and each TMA atom holds `atom_pieces = place.atom_bytes / piece_bytes`.
     fn emit_swizzled_piece_addr(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         stage: &str,
         place: Place,
         pieces_per_row: u32,
@@ -550,7 +550,7 @@ impl StagedRows<'_> {
     /// share.
     pub(crate) fn emit_settle(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         stage: &str,
         thread: &str,
         place: Place,
@@ -591,7 +591,7 @@ impl StagedRows<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_settle_read(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         stage: &str,
         thread: &str,
         place: Place,
@@ -801,7 +801,7 @@ impl StagedRows<'_> {
     /// fused `emit_scaled_e2m1_codes` path or general per-element hook evaluation from `base_k_reg`.
     #[allow(clippy::too_many_arguments)]
     fn emit_fixed_packed_piece(
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         col_codes: &[Vec<(String, u32)>],
         read: StagedRead<'_>,
         packing: Packing,
@@ -846,7 +846,7 @@ impl StagedRows<'_> {
     #[allow(clippy::too_many_arguments)]
     fn emit_settle_packed(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         stage: &str,
         thread: &str,
         place: Place,
@@ -1039,7 +1039,7 @@ impl StagedRows<'_> {
 
     /// The place of row `%r_sg_row` in the operand, clamped within it, in `%r_sg_rrow`, and whether the operand
     /// has it in `%p_sg_rin`: one of its own rows (`Along::K`), as it was fetched; or of K at step `step`.
-    fn emit_row_place(&self, body: &mut Vec<String>, step: &str, k: &str) {
+    fn emit_row_place(&self, body: &mut ins::PtxBody, step: &str, k: &str) {
         match (self.along, self.from.rows) {
             (Along::N { .. }, _) => {
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_sg_rrow", [vreg_op(step), imm(self.rows as u64), vreg_op("%r_sg_row")]));
@@ -1083,7 +1083,7 @@ impl StagedRows<'_> {
     /// `(row, column)` goes to row `column` of `place`.
     pub(crate) fn emit_transpose(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         stage: &str,
         thread: &str,
         place: Place,
@@ -1165,7 +1165,7 @@ pub(crate) fn with_tile_read_registers(kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDe
 /// registers; `base` the operand's address, `.u64`): its element widened to FP32 (`lanes[0]`), or each stream's
 /// code of its packed words (`Packing`), one lane each.
 pub(crate) fn emit_read_lanes(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     stored: Stored,
     base: &str,
     (row, k): (&str, &str),
@@ -1217,7 +1217,7 @@ pub(crate) fn emit_read_lanes(
 /// `lane`, the code of `plane` (`hooked::Plane`) at depth `%r_sg_in` of its group, whose first word is `%r_sg_gw`:
 /// its word's index in `%r_sg_wi` (`offset + (in / block) * words + in % words`), which `load` loads into `lane`,
 /// then the code `(in % block) / words` of it.
-fn emit_plane_code(body: &mut Vec<String>, plane: Plane, lane: &str, load: impl FnOnce(&mut Vec<String>)) {
+fn emit_plane_code(body: &mut ins::PtxBody, plane: Plane, lane: &str, load: impl FnOnce(&mut ins::PtxBody)) {
     let (block, words) = (plane.block(), u32::from(plane.words));
     body.emit(Line::scalar(Alu::DivU32, "%r_sg_wi", [vreg_op("%r_sg_in"), imm(block as u64)]));
     body.emit(Line::scalar(Alu::MadLoU32, "%r_sg_wi", [vreg_op("%r_sg_wi"), imm(words as u64), vreg_op("%r_sg_gw")]));
@@ -1345,7 +1345,7 @@ fn scaled_e2m1(program: &Program, packing: Packing, held: &[bool], supports_hw_e
 
 /// The BF16 pair `emit_scaled_e2m1` lifts by once a kernel where the scale cannot absorb `2^112`
 /// (`scaled.hw`) or `2^126` directly (`%r_sg_pz` is selected per group with `%r_sg_ps`).
-fn emit_e2m1_constants(body: &mut Vec<String>, scaled: ScaledE2m1) {
+fn emit_e2m1_constants(body: &mut ins::PtxBody, scaled: ScaledE2m1) {
     if !scaled.raised {
         let k_const = if scaled.hw { 0x77807780 } else { 0x7E807E80 };
         body.emit(Line::scalar(Alu::MovB32, "%r_sg_pk", [ins::Operand::Imm(ins::Imm::Hex(k_const))]));
@@ -1355,7 +1355,7 @@ fn emit_e2m1_constants(body: &mut Vec<String>, scaled: ScaledE2m1) {
 /// Preloads `%r_sg_ps` (packed BF16x2 scale, zeroed when `!%p_sg_kin`) and `%r_sg_pz` (`-0.0` when
 /// `%p_sg_kin` to preserve signed zero, `+0.0` otherwise so `fma.rn.bf16x2(finite, +0.0, +0.0) == +0.0`
 /// bit-exactly with zero per-pair `selp.b32`).
-fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, scaled: ScaledE2m1) {
+fn emit_scaled_e2m1_scale(body: &mut ins::PtxBody, scale: &str, scaled: ScaledE2m1) {
     if scaled.raised {
         let lift = if scaled.hw { 0x77800000 } else { 0x7E800000 };
         body.emit(Line::scalar(Alu::MulF32, "%f_sg_e0", [vreg_op(scale), ins::Operand::Imm(ins::Imm::F32(lift))]));
@@ -1367,7 +1367,7 @@ fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, scaled: ScaledE2m
     body.emit(Line::scalar(Alu::SelpB32, "%r_sg_pz", [ins::Operand::Imm(ins::Imm::Hex(0x80008000)), imm(0), vreg_op("%p_sg_kin")]));
 }
 
-fn emit_scaled_e2m1_fma(body: &mut Vec<String>, dst: &str, src: &str, scaled: ScaledE2m1) {
+fn emit_scaled_e2m1_fma(body: &mut ins::PtxBody, dst: &str, src: &str, scaled: ScaledE2m1) {
     if scaled.raised {
         body.emit(Line::scalar(Alu::FmaBf16x2, dst, [vreg_op(src), vreg_op("%r_sg_ps"), vreg_op("%r_sg_pz")]));
     } else {
@@ -1382,7 +1382,7 @@ fn emit_scaled_e2m1_fma(body: &mut Vec<String>, dst: &str, src: &str, scaled: Sc
 /// decodes 16-bit-strided pairs `(n0,n4),(n1,n5)` and `(n2,n6),(n3,n7)` in parallel and de-interleaves
 /// with four `prmt.b32` (`0x5410`/`0x7632`), cutting 47 serial ops/word to 27 parallel ops/word.
 fn emit_scaled_e2m1_codes(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     codes: &[(String, u32)],
     scaled: ScaledE2m1,
     outs: &[String],
@@ -1491,7 +1491,7 @@ impl ReadTile {
 /// in `k0` (`.u32` registers). A packed operand's rows are its words, the step's from its first group's on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_issue_read_tile(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     stored: Stored,
     tile: ReadTile,
     rows: u32,
@@ -1532,7 +1532,7 @@ pub(crate) fn emit_issue_read_tile(
 /// past its row's bytes or where the operand has no such row (`row_src`), so a piece never spans two rows.
 #[allow(clippy::too_many_arguments)]
 fn emit_copy_rows(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     rows: u32,
     (row_bytes, unit): (u32, u32),
     threads: u32,
@@ -1541,7 +1541,7 @@ fn emit_copy_rows(
     row_src: TileRowSource<'_>,
     tag: &str,
 ) {
-    let pieces = |body: &mut Vec<String>, piece: u32| {
+    let pieces = |body: &mut ins::PtxBody, piece: u32| {
         let total = rows * row_bytes;
         let per = threads * piece;
         for v in 0..total.div_ceil(per) {
@@ -1698,7 +1698,7 @@ pub(crate) fn fragment_read_group_hoist(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_read_fragment(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     read: StagedRead<'_>,
     tile: ReadTile,
     placed: MmaDType,
@@ -1874,7 +1874,7 @@ pub(crate) fn emit_read_fragment(
 }
 
 /// The element of `stored` at byte `offset` of the raw words `%r_sg_ro*`, widened to FP32 in `dst`.
-fn emit_widen(body: &mut Vec<String>, stored: StoredElem, offset: u32, dst: &str) {
+fn emit_widen(body: &mut ins::PtxBody, stored: StoredElem, offset: u32, dst: &str) {
     let word = format!("%r_sg_ro{}", offset / 4);
     let shift = 8 * (offset % 4);
     let stored = match stored {
@@ -1930,7 +1930,7 @@ fn emit_widen(body: &mut Vec<String>, stored: StoredElem, offset: u32, dst: &str
 }
 
 /// The `elements` FP32 elements `%f_sg_e*` narrowed to `placed`, as the four words `%r_sg_o*` of a column.
-fn emit_narrow(body: &mut Vec<String>, placed: MmaDType, elements: u32) {
+fn emit_narrow(body: &mut ins::PtxBody, placed: MmaDType, elements: u32) {
     let per_word = elements / 4;
     for j in 0..4 {
         emit_narrow_word(body, placed, j * per_word, &format!("%r_sg_o{j}"));
@@ -1950,7 +1950,7 @@ fn emit_settled_packet(body: &mut impl ins::EmitPtx, column: u32) {
     ])));
 }
 
-fn emit_narrow_word(body: &mut Vec<String>, placed: MmaDType, first: u32, out: &str) {
+fn emit_narrow_word(body: &mut ins::PtxBody, placed: MmaDType, first: u32, out: &str) {
     let e = |i: u32| format!("%f_sg_e{}", first + i);
     match placed {
         // Round FP32 to nearest TF32 (RNA) before tensor cores truncate the low 13 bits.
@@ -2076,7 +2076,7 @@ impl<'a> Staging<'a> {
 
     /// Loads parameter `tmap_{name}` to `%rd_tmap_{name}`, or where the operand is staged, as the `i`th, its address
     /// `p_{name}` to `%rd_sg_base{i}`.
-    pub(crate) fn emit_operand(&self, body: &mut Vec<String>, i: usize, name: &str) {
+    pub(crate) fn emit_operand(&self, body: &mut ins::PtxBody, i: usize, name: &str) {
         if self.is_empty() {
             body.emit(Line::scalar(Alu::MovU64, &format!("%rd_tmap_{name}"), [ins::Operand::Symbol(format!("tmap_{name}"))]));
             body.emit(Line::scalar(Alu::CvtaParamU64, &format!("%rd_tmap_{name}"), [vreg_op(&format!("%rd_tmap_{name}"))]));
@@ -2094,7 +2094,7 @@ impl<'a> Staging<'a> {
 
     /// Puts the address of the raw slots' barriers, `offset` bytes from `smem`, in `%r_raw_bars`, and those that say
     /// their rows have moved on, where the fetching warp waits for them, in `%r_moved_bars`.
-    pub(crate) fn emit_bars(&self, body: &mut Vec<String>, smem: &str, offset: u32) {
+    pub(crate) fn emit_bars(&self, body: &mut ins::PtxBody, smem: &str, offset: u32) {
         if !self.is_empty() {
             body.emit(Line::scalar(Alu::AddU32, "%r_raw_bars", [vreg_op(smem), imm(offset as u64)]));
         }
@@ -2111,7 +2111,7 @@ impl<'a> Staging<'a> {
     /// The start of a single-tile Blackwell ring: past its stages in shared memory lie a barrier each that its operands
     /// came and that they were read, where its tensor memory begins, and the barrier of its last product, then the raw
     /// slots'. Warp 0 allocates the tensor memory and thread 0 initializes the barriers.
-    pub(crate) fn emit_ring_start(&self, body: &mut Vec<String>, plan: GemmLaunchPlan) {
+    pub(crate) fn emit_ring_start(&self, body: &mut ins::PtxBody, plan: GemmLaunchPlan) {
         let stages = plan.stages;
         let tma_bars = plan.stage_stride_bytes * stages;
         let mma_bars = tma_bars + stages * 8;
@@ -2140,7 +2140,7 @@ impl<'a> Staging<'a> {
     }
 
     /// Initializes the barriers of raw slot `stage`: that its rows have come, and that they have moved on.
-    pub(crate) fn begin_producer(&self, body: &mut Vec<String>, slots: u32, loaded: u32, readers: u32) {
+    pub(crate) fn begin_producer(&self, body: &mut ins::PtxBody, slots: u32, loaded: u32, readers: u32) {
         for slot in 0..slots {
             for (base, arrivals) in [("%r_full_bars", loaded), ("%r_empty_bars", readers)] {
                 body.emit(Line::instruction(Typed::MbarInit {
@@ -2155,7 +2155,7 @@ impl<'a> Staging<'a> {
         body.emit(Line::guarded("%p_prod", true, Typed::Bra { target: "L_CONSUMER".into() }));
     }
 
-    pub(crate) fn emit_bar_init(&self, body: &mut Vec<String>, stage: u32) {
+    pub(crate) fn emit_bar_init(&self, body: &mut ins::PtxBody, stage: u32) {
         if !self.is_empty() {
             body.emit(Line::instruction(Typed::MbarInit { addr: ins::Addr { base: vreg_op("%r_raw_bars"), offset: (8 * stage) as i64 }, arrivals: imm(FETCH_ARRIVALS as u64) }));
         }
@@ -2176,7 +2176,7 @@ impl<'a> Staging<'a> {
     }
 
     /// Puts the barrier that says that the rows of the stage `%r_boff / 8` have moved on in `%r_sg_bar`.
-    pub(crate) fn emit_slot_bar(&self, body: &mut Vec<String>) {
+    pub(crate) fn emit_slot_bar(&self, body: &mut ins::PtxBody) {
         body.emit(Line::scalar(Alu::AddU32, "%r_sg_bar", [vreg_op("%r_moved_bars"), vreg_op("%r_boff")]));
     }
 
@@ -2323,7 +2323,7 @@ impl<'a> Staging<'a> {
 
     /// Works out what does not change between steps. K, M (where staged M-minor), and N (where
     /// staged N-minor) must be in their registers.
-    pub(crate) fn emit_setup(&self, body: &mut Vec<String>) {
+    pub(crate) fn emit_setup(&self, body: &mut ins::PtxBody) {
         if self.is_empty() {
             return;
         }
@@ -2348,7 +2348,7 @@ impl<'a> Staging<'a> {
     /// `%r_boff`, and arrives on the raw slot's barrier as the copies land, then once for the notes (`emit_copies`).
     pub(crate) fn emit_fetch(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         step: &str,
         columns: (&str, &str),
         stage: &str,
@@ -2365,7 +2365,7 @@ impl<'a> Staging<'a> {
     /// its other half is.
     pub(crate) fn emit_copies(
         &self,
-        body: &mut Vec<String>,
+        body: &mut ins::PtxBody,
         step: &str,
         (b_col, half): (&str, &str),
         stage: &str,
@@ -2414,8 +2414,8 @@ impl<'a> Staging<'a> {
     /// In [`SETTLE_THREADS`]: waits until the rows for a stage have come and the products have read it. The stage's number
     /// times 8 is in `%r_boff`, `parity` is that of the ring's laps from 0 on, and `read` has the address of the first
     /// barrier that says a stage has been read, by all of `scope`.
-    pub(crate) fn emit_await(&self, body: &mut Vec<String>, parity: &str, read: &str, cluster: bool) {
-        let spin = |body: &mut Vec<String>, label: &str, parity: &str, cluster| {
+    pub(crate) fn emit_await(&self, body: &mut ins::PtxBody, parity: &str, read: &str, cluster: bool) {
+        let spin = |body: &mut ins::PtxBody, label: &str, parity: &str, cluster| {
             crate::codegen::cute::schedule::builder::emit_mbar_wait(
                 body, label, "%p_sg_ok", "%r_sg_bar", vreg_op(parity), cluster,
             );
@@ -2436,7 +2436,7 @@ impl<'a> Staging<'a> {
     /// the rows to their place, through their programs where read through one (at `coords`), shows them to the tensor
     /// cores, and gives the raw slot back. The stage's number times 8 is in `%r_boff`. The caller then arrives at the
     /// stage's barrier, each thread.
-    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
+    pub(crate) fn emit_settle(&self, body: &mut ins::PtxBody, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         self.emit_moves(body, stage, thread, coords);
         body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
         if self.waits_for_slots() {
@@ -2447,7 +2447,7 @@ impl<'a> Staging<'a> {
 
     /// In [`SETTLE_THREADS`]: moves the rows in the raw slot of the stage at `stage` to their place, through their
     /// programs where read through one (at `coords`), synchronizing with nothing.
-    pub(crate) fn emit_moves(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
+    pub(crate) fn emit_moves(&self, body: &mut ins::PtxBody, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         for (rows, settle) in &self.operands {
             match (*settle, rows.read, coords) {
                 (Settle::Rows(place), None, _) => {
@@ -2579,7 +2579,7 @@ mod tests {
         rows: &[i32],
         (k, before): (u32, usize),
     ) -> Vec<u8> {
-        let mut body: Vec<String> = Vec::new();
+        let mut body = ins::PtxBody::from(Vec::<Line>::new());
         for (register, name) in [("%rd_op", "p_op"), ("%rd_rows", "p_rows"), ("%rd_out", "p_out")] {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![register.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(name.to_string()), offset: 0 } }));
             body.emit(Line::scalar(Alu::CvtaGlobalU64, &register, [vreg_op(&register)]));
@@ -2652,7 +2652,7 @@ mod tests {
             directives: KernelDirectives { reqntid: Some([128, 1, 1]), ..KernelDirectives::default() },
             extern_shared_sym: Some("smem_pool".into()),
             reg_decls: staging.with_registers(registers),
-            body: body.into(),
+            body,
         };
         // The registers an operand's program writes (`hooks::emit::declared`).
         let kernel = crate::codegen::hooks::emit::declared(kernel).unwrap();

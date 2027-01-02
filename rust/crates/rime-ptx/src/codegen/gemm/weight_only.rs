@@ -177,7 +177,7 @@ impl WeightOnlyCuteLayout {
 /// `fma.rn.bf16x2 dst, %b_t, ps_reg, %b_pz` with pre-hoisted `bf16x2(scale * 2^112)` yields
 /// bit-exact `e2m1 * scale` across every finite E4M3FN scale (`2^-9..448`) and preserves NaN / ±0.
 pub(crate) fn emit_nvfp4_hw_bf16x2_pair(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     byte_reg: &str,
     ps_reg: &str,
     dst_reg: &str,
@@ -195,7 +195,7 @@ use super::epilogue::emit_clamped_group_bounds;
 /// Waits for `empty_bars[stage]` at inverted parity with acquire scope `sync_scope` (`"cta"` or `"cluster"`)
 /// and bridges async proxy before producer refill.
 fn emit_wo_stage_wait_empty_scoped(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     role: &str,
     stage_stride: u32,
     sync_scope: ins::Scope,
@@ -211,12 +211,12 @@ fn emit_wo_stage_wait_empty_scoped(
 }
 
 /// Waits for `empty_bars[stage]` at inverted parity (CTA scope) and bridges async proxy before producer refill.
-fn emit_wo_stage_wait_empty(body: &mut Vec<String>, role: &str, stage_stride: u32) {
+fn emit_wo_stage_wait_empty(body: &mut ins::PtxBody, role: &str, stage_stride: u32) {
     emit_wo_stage_wait_empty_scoped(body, role, stage_stride, ins::Scope::Cta);
 }
 
 /// Advances `%r_stage`/`%r_par`/`%r_kidx` and jumps back to `loop_lbl` (arriving on `full_bars` when `arrive_full`).
-fn emit_wo_stage_advance(body: &mut Vec<String>, stages: u32, loop_lbl: &str, arrive_full: bool) {
+fn emit_wo_stage_advance(body: &mut ins::PtxBody, stages: u32, loop_lbl: &str, arrive_full: bool) {
     if arrive_full {
         body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
         body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_full_bars"), vreg_op("%r_boff")]));
@@ -233,7 +233,7 @@ fn emit_wo_stage_advance(body: &mut Vec<String>, stages: u32, loop_lbl: &str, ar
 /// Applies epilogue scales, gated/plain hook, and global store for one element at `[%r_dst]` (`%r_grow`, `%r_gcol`, `srow`).
 #[allow(clippy::too_many_arguments)]
 fn emit_wo_epilogue_elem(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     spec: GroupedGemmSpec,
     hooked: Option<&crate::codegen::gemm::hooked::Hooked<'_>>,
     is_gated: bool,
@@ -279,7 +279,7 @@ fn emit_wo_epilogue_elem(
 /// and loads `%r_total_tiles = prefix[G]` into every thread after a single CTA barrier.
 /// Assumes `%r_smem`, `%r_tid`, `%r_warp`, `%r_lane`, `%r_G`, `%r_M_out`, `%r_tn`, `%rd_off` are set.
 pub(crate) fn emit_expert_prefix_smem(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     tile_m: u32,
     threads_per_block: u32,
     prefix_off: u32,
@@ -347,7 +347,7 @@ pub(crate) fn emit_expert_prefix_smem(
 /// Branch-free `ceil(log2(G))`-step SMEM binary search mapping `%r_my_tile < %r_total_tiles` to its
 /// unique non-empty expert `%r_g` and base tile `%r_gtile_base = prefix[%r_g]`, then loads clamped
 /// `(%r_gstart, %r_gend)` from `%rd_off` once.
-pub(crate) fn emit_expert_bsearch_smem(body: &mut Vec<String>, groups: u32) {
+pub(crate) fn emit_expert_bsearch_smem(body: &mut ins::PtxBody, groups: u32) {
     let steps = prefix_bsearch_steps(groups);
     body.emit(Line::scalar(Alu::MovU32, "%r_bs_lo", [imm(0)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_bs_hi", [vreg_op("%r_G")]));
@@ -373,7 +373,7 @@ pub(crate) fn emit_expert_bsearch_smem(body: &mut Vec<String>, groups: u32) {
 /// `%r_gend`, `%r_arow`, `%r_bcol` (or tile bounds only for `"MMA"`).
 #[allow(clippy::too_many_arguments)]
 fn emit_role_tile_enter(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     role: &str,
     done_lbl: &str,
     groups: u32,
@@ -448,20 +448,20 @@ fn emit_role_tile_enter(
 }
 
 /// Emits the unified tile-walk footer for `role`.
-fn emit_role_tile_exit(body: &mut Vec<String>, role: &str, active_ctas: u32) {
+fn emit_role_tile_exit(body: &mut ins::PtxBody, role: &str, active_ctas: u32) {
     body.emit(Line::scalar(Alu::AddU32, "%r_my_tile", [vreg_op("%r_my_tile"), imm(active_ctas as u64)]));
     body.emit(Line::instruction(Typed::Bra { target: format!("L_{role}_PTILE") }));
 }
 
 /// Emits wrap-free `u32` tile counts `%r_tn = ceil(%r_ldo / out_tile_n)` and `%r_kt = ceil(%r_K / tile_k)`.
-pub(crate) fn emit_wo_tile_counts(body: &mut Vec<String>, out_tile_n: u32, tile_k: u32) {
+pub(crate) fn emit_wo_tile_counts(body: &mut impl ins::EmitPtx, out_tile_n: u32, tile_k: u32) {
     emit_pos_ceil_div_u32(body, "%r_tn", "%r_ldo", out_tile_n);
     emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
 }
 
 /// Emits wrap-free full-tile `out_tile_n` bounds guard branching to `fallback_label` on partial tail tiles.
 pub(crate) fn emit_wo_v4_tile_in_bounds(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     out_tile_n: u32,
     fallback_label: &str,
 ) {
@@ -497,7 +497,7 @@ struct WasAPrologueCfg<'a> {
     rest_label: &'a str,
 }
 
-fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>) {
+fn emit_was_a_prologue_and_init(body: &mut ins::PtxBody, cfg: WasAPrologueCfg<'_>) {
     let cta_group = cfg.cta_group;
     let ep_arrivals = 4 * cta_group;
     if cfg.uses_pdl {
@@ -578,7 +578,7 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
 
 /// Loads one bounds-checked gather row index at `idx_reg` into `%r_gath_base + idx_reg * 4`
 /// (`0xFFFFFFFF` sentinel when out of group/source bounds or negative).
-fn emit_was_a_gather_row_load_store(body: &mut Vec<String>, idx_reg: &str) {
+fn emit_was_a_gather_row_load_store(body: &mut ins::PtxBody, idx_reg: &str) {
     body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op("%r_arow"), vreg_op(idx_reg)]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_r_in", [vreg_op("%r_tmp"), vreg_op("%r_gend")]));
     body.emit(Line::scalar(Alu::MovU32, "%r_src_row", [ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
@@ -596,7 +596,7 @@ fn emit_was_a_gather_row_load_store(body: &mut Vec<String>, idx_reg: &str) {
 }
 
 /// Caches `tile_m` bounds-checked gather row indices in Warp 4's private SMEM buffer.
-fn emit_was_a_x_gather_cache(body: &mut Vec<String>, tile_m: u32, gath_off: u32, tag: &str) {
+fn emit_was_a_x_gather_cache(body: &mut ins::PtxBody, tile_m: u32, gath_off: u32, tag: &str) {
     body.emit(Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
     body.emit(Line::scalar(Alu::AddU32, "%r_gath_base", [vreg_op("%r_smem"), imm(gath_off as u64)]));
     for gr_pass in 0..tile_m.div_ceil(32) {
@@ -619,7 +619,7 @@ fn emit_was_a_x_gather_cache(body: &mut Vec<String>, tile_m: u32, gath_off: u32,
 }
 
 /// Sets up Role-X 16B chunk/row lane coordinates and returns `rows_per_iter`.
-fn emit_was_a_x_coords(body: &mut Vec<String>, row_or_atom_bytes: u32) -> u32 {
+fn emit_was_a_x_coords(body: &mut ins::PtxBody, row_or_atom_bytes: u32) -> u32 {
     let chunks = row_or_atom_bytes / 16; // 8 for B128, 4 for B64
     let shift = chunks.trailing_zeros();
     body.emit(Line::scalar(Alu::AndB32, "%r_x_chk", [vreg_op("%r_lane"), imm((chunks - 1) as u64)]));
@@ -631,7 +631,7 @@ fn emit_was_a_x_coords(body: &mut Vec<String>, row_or_atom_bytes: u32) -> u32 {
 /// Emits batched 16B `ld.global.v4.b32` + swizzled SMEM `st.shared.v4.b32` for `local_m` X rows.
 #[allow(clippy::too_many_arguments)]
 fn emit_was_a_x_load_batches(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     local_m: u32,
     rows_per_iter: u32,
     row_stride_bytes: u32,
@@ -730,7 +730,7 @@ struct WasAMmaCfg {
     const_idesc: Option<u32>,
 }
 
-fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
+fn emit_was_a_mma_begin(body: &mut ins::PtxBody, cfg: &WasAMmaCfg) {
     let cta_group = cfg.cta_group;
     let sync_scope = super::epilogue::tensor_scope(cta_group);
     body.emit(Line::Label("L_ROLE_MMA".into()));
@@ -782,7 +782,7 @@ fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
 }
 
 /// Emits the shared Role-MMA stage/turn commits, persistent tile advance, and TMEM drain loop.
-fn emit_was_a_mma_end_and_drain(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
+fn emit_was_a_mma_end_and_drain(body: &mut ins::PtxBody, cfg: &WasAMmaCfg) {
     let turns = cfg.turns;
     let cta_group = cfg.cta_group;
     let sync_scope = super::epilogue::tensor_scope(cta_group);
@@ -854,7 +854,7 @@ fn finish_was_a_kernel(
     ctas_per_sm: u32,
     call: GroupedCall<'_>,
     mut reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
+    body: ins::PtxBody,
 ) -> PtxKernel {
     extend_bank_group_registers(&mut reg_decls, call.bank_group());
     if call.scatter {
@@ -863,7 +863,7 @@ fn finish_was_a_kernel(
     block_kernel(
         kernel_name, params, [plan.threads_per_block, 1, 1],
         (Some(ctas_per_sm), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
-        reg_decls, body.into(),
+        reg_decls, body,
     )
 }
 
@@ -911,7 +911,7 @@ pub(crate) fn build_tcgen05_weight_only(
     let w_warps = (plan.threads_per_block - 192) / 32;
     let full_arrivals = 32 + w_warps * 32;
 
-    let mut body = Vec::with_capacity(1024);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(1024));
     emit_was_a_prologue_and_init(
         &mut body,
         WasAPrologueCfg {
@@ -1052,7 +1052,7 @@ pub(crate) fn build_tcgen05_weight_only(
     let default_sc = if is_nvfp4 { 0u32 } else { 127u32 };
     let col_byte_shift = (chunks_per_sub * 16).trailing_zeros();
 
-    let emit_wo_arrive_and_step_stage = |body: &mut Vec<String>, stages: u32| {
+    let emit_wo_arrive_and_step_stage = |body: &mut ins::PtxBody, stages: u32| {
         body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
         body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_full_bars"), vreg_op("%r_boff")]));
         body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr::from("%r_bar"), expect_tx: None }));
@@ -1066,7 +1066,7 @@ pub(crate) fn build_tcgen05_weight_only(
         && row_passes == 2;
     // Shared NVFP4 hardware-decode helper: converts 1 packed 32-bit word (8 E2M1 codes) into
     // `%b_out0..%b_out3` (BF16x2 via `%b_ps`, or F16x2 via `sc_reg`).
-    let emit_nvfp4_decode_word = |body: &mut Vec<String>, code_reg: &str, sc_reg: &str| {
+    let emit_nvfp4_decode_word = |body: &mut ins::PtxBody, code_reg: &str, sc_reg: &str| {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%b8_0".into(), "%b8_1".into(), "%b8_2".into(), "%b8_3".into()], src: code_reg.into() }));
         for j in 0..4u32 {
             let out_reg = format!("%b_out{j}");
@@ -1084,7 +1084,7 @@ pub(crate) fn build_tcgen05_weight_only(
         }
     };
     // Shared 32-element dual-scale NVFP4 decoder storing 2 swizzled 16 B halves (`wst0`/`wst1` + `^16`).
-    let emit_nvfp4_decode_32 = |body: &mut Vec<String>,
+    let emit_nvfp4_decode_32 = |body: &mut ins::PtxBody,
                                 wb_reg: &str,
                                 codes: [&str; 4],
                                 wst0: &str,
@@ -1131,7 +1131,7 @@ pub(crate) fn build_tcgen05_weight_only(
         }
     };
     // Shared row-pointer & swizzled-SMEM-offset hoist for 1-pass K=64 and 2-pass K=128 NVFP4 paths.
-    let emit_hoist_nvfp4_k128 = |body: &mut Vec<String>| {
+    let emit_hoist_nvfp4_k128 = |body: &mut ins::PtxBody| {
         for pass in 0..2u32 {
             let lrow_off = pass * rows_per_pass;
             let use_part1 = is_gated && parted && pass == 1;
@@ -1245,7 +1245,7 @@ pub(crate) fn build_tcgen05_weight_only(
         body.emit(Line::scalar(Alu::AddU32, "%r_ps_toff", [vreg_op("%r_ps_toff"), vreg_op("%r_tmp")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_ps_toff", [vreg_op("%r_ps_toff"), imm(scale_off as u64)]));
 
-        let emit_async_issue_and_advance = |body: &mut Vec<String>, skip_lbl: &str| {
+        let emit_async_issue_and_advance = |body: &mut ins::PtxBody, skip_lbl: &str| {
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_v", [vreg_op("%r_pk"), vreg_op("%r_kt")]));
             body.emit(Line::guarded("%p_v", true, Typed::Bra { target: skip_lbl.to_string() }));
             body.emit(Line::scalar(Alu::MadLoU32, "%r_pslot_base", [vreg_op("%r_pslot_w"), imm(p_slot_bytes as u64), vreg_op("%r_pbase")]));
@@ -1349,7 +1349,7 @@ pub(crate) fn build_tcgen05_weight_only(
     } else if fast_nvfp4_k128 {
         // Cross-K-step double-buffered 128-bit W loader + hoisted dual-scale hardware NVFP4 K=128 decoder.
         emit_hoist_nvfp4_k128(&mut body);
-        let emit_load_slot = |body: &mut Vec<String>, slot: u32, kbase_reg: &str| {
+        let emit_load_slot = |body: &mut ins::PtxBody, slot: u32, kbase_reg: &str| {
             let reg_off = slot * 2;
             let xl_off = slot * 8;
             body.emit(Line::scalar(Alu::MadLoU32, "%r_kcol", [vreg_op("%r_wsub"), imm(32), vreg_op(kbase_reg)]));
@@ -1372,7 +1372,7 @@ pub(crate) fn build_tcgen05_weight_only(
             body.emit(Line::scalar(Alu::AddU64, &format!("%rd_sfptr{slot}"), [vreg_op(&format!("%rd_sfptr{slot}")), imm(8)]));
             body.emit(Line::scalar(Alu::AddU64, &format!("%rd_wptr{slot}"), [vreg_op(&format!("%rd_wptr{slot}")), imm(64)]));
         };
-        let emit_decode_slot = |body: &mut Vec<String>, slot: u32| {
+        let emit_decode_slot = |body: &mut ins::PtxBody, slot: u32| {
             let wb_reg = format!("%r_wb{}", slot * 2);
             let xl_off = slot * 8;
             let (c0, c1, c2, c3) = (
@@ -1543,7 +1543,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 for b in 0..cur_batch {
                     let lr_reg = format!("%r_xdst{b}");
                     let wb_reg = format!("%r_wb{b}");
-                    let emit_store_chunk = |body: &mut Vec<String>, ch: u32| {
+                    let emit_store_chunk = |body: &mut ins::PtxBody, ch: u32| {
                         body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [vreg_op("%r_wsub"), imm(col_byte_shift as u64)]));
                         if ch > 0 {
                             body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op("%r_tmp"), imm((ch * 16) as u64)]));
@@ -1783,7 +1783,7 @@ pub(crate) fn was_a_epilogue_supports_vec16(
 /// Shared Role 4 (`L_ROLE_EP`) + Rejoin/Dealloc/Unrouted-Tail emitter for BOTH Blackwell `tcgen05`
 /// transposed `W`-as-`A` grouped GEMMs (`build_tcgen05_weight_only` and `build_tcgen05_block_scaled_was_a`).
 fn emit_tcgen05_was_a_epilogue_and_tail(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
     call: GroupedCall<'_>,
@@ -2287,7 +2287,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     // Emits vectorized flat-scale loads (`v4.b32` per 4-slot chunk when 16B-aligned, `v2.b32` when
     // 8B-aligned, falling back cleanly to `emit_load_block_scale_word` on partial K tails, unaligned
     // rows, or tiled `a_tiled_scales`) and writes `sf_slots` words into SMEM panels spaced by 512 B.
-    let emit_stage_scale_slots = |body: &mut Vec<String>,
+    let emit_stage_scale_slots = |body: &mut ins::PtxBody,
                                   is_tiled: bool,
                                   ptr_reg: &str,
                                   row_reg: &str,
@@ -2296,7 +2296,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                                   q_off: u32,
                                   tag: &str| {
         let smem_q_off = panel_base_off + q_off;
-        let emit_slot_word = |body: &mut Vec<String>, k_off: u32, slot: u32, tiled: bool, dst: &str, stag: &str| {
+        let emit_slot_word = |body: &mut ins::PtxBody, k_off: u32, slot: u32, tiled: bool, dst: &str, stag: &str| {
             let s_k = k_off + slot * 4;
             if s_k == 0 {
                 body.emit(Line::scalar(Alu::MovU32, "%r_kblk_cur", [vreg_op("%r_kblk")]));
@@ -2373,7 +2373,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         }
     };
 
-    let emit_sfb_quarter = |body: &mut Vec<String>, q: u32| {
+    let emit_sfb_quarter = |body: &mut ins::PtxBody, q: u32| {
         if q == 0 {
             body.emit(Line::scalar(Alu::MovU32, "%r_lr", [vreg_op("%r_lane")]));
         } else {
@@ -2404,7 +2404,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         );
     };
 
-    let mut body = Vec::with_capacity(1400);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(1400));
     emit_was_a_prologue_and_init(
         &mut body,
         WasAPrologueCfg {
@@ -2466,7 +2466,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.emit(Line::scalar(Alu::ShlB32, "%r_sf_r16", [vreg_op("%r_lane"), imm(4)]));
     // Hoist static out-of-range `sfb` quarter unit-scale fills (`q >= q_x_active`) out of `L_X_K`,
     // split across Warp 4 (`q = 2`) and Warp 5 (`q = 1` when `q_x_active == 1`, and `q = 3`).
-    let emit_hoist_sfb = |body: &mut Vec<String>, q: u32| {
+    let emit_hoist_sfb = |body: &mut ins::PtxBody, q: u32| {
         for s in 0..stages {
             body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_smem"), imm((s * stage_stride + sfb_off + q * 4) as u64)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_sf_r16")]));
@@ -2624,7 +2624,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             body.emit(Line::scalar(Alu::ShlB32, "%r_kblk_cur", [vreg_op("%r_full_pan"), imm(2)]));
             body.emit(Line::scalar(Alu::ShlB32, "%r_pan_off", [vreg_op("%r_vpan"), imm(9)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_pan_off", [vreg_op("%r_pan_off"), imm(sfa_off as u64)]));
-            let emit_partial_q = |body: &mut Vec<String>, qs: [u32; 2]| {
+            let emit_partial_q = |body: &mut ins::PtxBody, qs: [u32; 2]| {
                 for q in qs {
                     if q == 0 {
                         body.emit(Line::scalar(Alu::MovU32, "%r_lr", [vreg_op("%r_lane")]));

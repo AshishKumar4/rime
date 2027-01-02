@@ -376,7 +376,7 @@ fn blackwell_tma_epilogue_inner(
 }
 
 /// Emits a 128-thread warpgroup-local barrier (`barrier.sync 2, 128` for consumer WG 0, `barrier.sync 3, 128` for WG 1).
-pub(crate) fn emit_wg_bar_sync(body: &mut Vec<String>, consumer_wgs: u32, tag: &str) {
+pub(crate) fn emit_wg_bar_sync(body: &mut ins::PtxBody, consumer_wgs: u32, tag: &str) {
     if consumer_wgs <= 1 {
         body.emit(Line::instruction(Typed::BarSync { id: 2, threads: Some(128), aligned: false }));
     } else {
@@ -393,7 +393,7 @@ pub(crate) fn emit_wg_bar_sync(body: &mut Vec<String>, consumer_wgs: u32, tag: &
 /// into the swizzled SMEM staging box at `smem_dst_reg` (`stmatrix.m8n8.x{2,4}` for BF16/F16,
 /// swizzled `st.shared.v2.f32` for F32, `st.shared.b16` for F8E4M3).
 pub(crate) fn emit_hopper_smem_store_subtile(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     output_dtype: GemmOutputDType,
     ep: HopperTmaEpilogue,
     subtile: u32,
@@ -646,7 +646,7 @@ pub(crate) const fn tma_up(b_parts: u8, map: &'static str, parted: &'static str)
 /// Loads B's second part where it lies in two (`b_parts == 2`, a gated pair's values apart from its gates):
 /// its TMA map `tmap_{name}1` into `%rd_tmap_{name}1`, else its address `p_{name}1` into `%rd_{name}1`
 /// (`name` B's: `b`, or a grouped call's `w`).
-pub(crate) fn emit_load_b_part(body: &mut Vec<String>, b_parts: u8, tma: bool, name: &str) {
+pub(crate) fn emit_load_b_part(body: &mut ins::PtxBody, b_parts: u8, tma: bool, name: &str) {
     if b_parts != 2 {
         return;
     }
@@ -705,7 +705,7 @@ pub(crate) fn plain_parted_bs_admitted(
 /// Sets `%r_ldo`, the output's columns, from `%r_N`, the product's: half of them for a gated pair (`gated`), all
 /// else. Where B lies in two parts (`b_parts == 2`), `p_n` is one part's rows (`I`), so `%r_N` becomes `2 * I`,
 /// while `%r_ldo` is `I` for a gated pair and `2 * I` for a plain two-part product.
-pub(crate) fn emit_gated_rows(body: &mut Vec<String>, gated: bool, b_parts: u8) {
+pub(crate) fn emit_gated_rows(body: &mut ins::PtxBody, gated: bool, b_parts: u8) {
     if b_parts == 2 {
         if gated {
             body.emit(Line::scalar(Alu::MovU32, "%r_ldo", [vreg_op("%r_N")]));
@@ -749,7 +749,7 @@ pub(crate) fn dense_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> 
 /// one after another, `atom_bytes` each (its swizzle moves pieces within a row only), so they are bytes `[rows,
 /// tile_m)` of each atom's rows. The consumers' `threads` share them in 16-byte stores, fence them to the tensor
 /// cores' proxy and wait for one another before their first product; the producer's boxes write the rows before them.
-fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes: u32, atoms: u32, rows: u32, threads: u32) {
+fn emit_zeroed_a_rows(body: &mut ins::PtxBody, plan: &GemmLaunchPlan, atom_bytes: u32, atoms: u32, rows: u32, threads: u32) {
     let chunks = (plan.tile_m - rows) * atom_bytes / 16;
     body.emit(Line::scalar(Alu::SubU32, "%r_z", [vreg_op("%r_tid"), imm(128)]));
     body.emit(Line::Label("L_ZERO_A".into()));
@@ -781,7 +781,7 @@ fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes:
 ///   `warp0 gate`, `warp0 up`, `warp1 gate`, `warp1 up` inside every swizzle atom).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_2d_atoms_stage4(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_k: u32,
@@ -815,7 +815,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         _ => TmaLoadCluster::Local,
     };
     let a_tma_mode = TmaCopyMode::Load { bar: bar_reg, cluster: a_cluster.to_cute() };
-    let emit_a_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32| {
+    let emit_a_atom = |body: &mut ins::PtxBody, k_cur: &str, atom: u32| {
         if let TmaLoadCluster::Paired2CtaPeerSlicedA { npeer, .. } = cluster {
             let half_a = rows_a / 2;
             let half_a_bytes = half_a * atom_bytes;
@@ -830,7 +830,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             cute::emit_tma_copy(body, 2, a_tma_mode, a_dst, "%rd_tmap_a", &[k_cur, m_reg]);
         }
     };
-    let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, cl: TmaLoadCluster<'_>| {
+    let emit_b_atom = |body: &mut ins::PtxBody, k_cur: &str, atom: u32, cl: TmaLoadCluster<'_>| {
         let b_mode = TmaCopyMode::Load { bar: bar_reg, cluster: cl.to_cute() };
         let b_off = atom * b_atom_bytes;
         let segs: &[(u32, &str, &str)] = match swiglu_b_segments {
@@ -848,7 +848,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             cute::emit_tma_copy(body, 2, b_mode, dst, map, &[k_cur, row_r]);
         }
     };
-    let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, cl: TmaLoadCluster<'_>| {
+    let emit_b_setup = |body: &mut ins::PtxBody, k_cur: &str, cl: TmaLoadCluster<'_>| {
         if let Some(b_swz) = b_kn_swz {
             emit_tma_kn_b_atoms(
                 body, dtype, b_swz, tile_k, rows_b, b_map, b_base_reg, n_reg, k_cur,
@@ -863,7 +863,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), vreg_op(up_rows)]));
         }
     };
-    let emit_mcast_a = |body: &mut Vec<String>| -> &str {
+    let emit_mcast_a = |body: &mut ins::PtxBody| -> &str {
         let b_k_reg = if load_a && num_atoms > 1 {
             body.emit(Line::scalar(Alu::MovU32, "%r_kcoord_b", [vreg_op(k_reg)]));
             "%r_kcoord_b"
@@ -1468,7 +1468,7 @@ fn build_stage4_gemm_abi_and_params(
 /// Loads dense `(M, N, K)` dimensions from either standard Stage 4 `(p_m, p_n, p_k)` params or
 /// legacy `GemmCodegenSpec` `(k_tiles, ld_out)` params (where `M = %nctaid.y * tile_m`).
 pub(crate) fn emit_dense_dim_loads(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     legacy_params: bool,
     tile_m: u32,
     tile_k: u32,
@@ -1665,7 +1665,7 @@ fn build_stage4_hopper_wgmma(
     let n_acc_regs = wgmma_n / 2;
     let n_groups = wgmma_n / 8;
 
-    let mut body = Vec::with_capacity(416);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(416));
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
@@ -1800,12 +1800,12 @@ fn build_stage4_hopper_wgmma(
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
     // `L_{p}_NEXT_TILE`, after `start` set the walk's counters. `p` keeps the labels apart.
-    let emit_split_k_range = |body: &mut Vec<String>| {
+    let emit_split_k_range = |body: &mut ins::PtxBody| {
         if dense_split_k {
             super::ring::split_interval(body, "%r_kt");
         }
     };
-    let init_tile_idx = |body: &mut Vec<String>| {
+    let init_tile_idx = |body: &mut ins::PtxBody| {
         if plan.persistent {
             if dense_split_k {
                 body.emit(Line::scalar(Alu::MovU32, "%r_work_idx", [vreg_op(linear_idx)]));
@@ -1824,7 +1824,7 @@ fn build_stage4_hopper_wgmma(
     // CTAs, pairs adjacent tiles `(2*c, 2*c + 1)` onto WG 0 and WG 1 of the same SM (sharing A/B
     // inside the same L2 band instead of striding `active_ctas` tiles apart), while keeping all
     // `min(work_stride, total_tiles)` SMs active and `iter = 0, 1, ..., n_c - 1` contiguous per CTA.
-    let emit_pp_tile_step = |body: &mut Vec<String>, iter_reg: &str, exit_label: &str, tag: &str| {
+    let emit_pp_tile_step = |body: &mut ins::PtxBody, iter_reg: &str, exit_label: &str, tag: &str| {
         let wave_tiles = work_stride.saturating_mul(2);
         body.emit(Line::scalar(Alu::ShrU32, "%r_ps0", [vreg_op(iter_reg), imm(1)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_ps1", [vreg_op(iter_reg), imm(1)]));
@@ -1856,10 +1856,10 @@ fn build_stage4_hopper_wgmma(
         body.emit(Line::guarded("%p_tdone", false, Typed::Bra { target: exit_label.to_string() }));
         body.emit(Line::Label(format!("L_{tag}_PP_READY")));
     };
-    let walk = |body: &mut Vec<String>,
+    let walk = |body: &mut ins::PtxBody,
                 p: &str,
-                start: &dyn Fn(&mut Vec<String>),
-                steps: &mut dyn FnMut(&mut Vec<String>)| {
+                start: &dyn Fn(&mut ins::PtxBody),
+                steps: &mut dyn FnMut(&mut ins::PtxBody)| {
         start(body);
         body.emit(Line::scalar(Alu::MovU32, "%r_piter", [imm(0)]));
         if !pp_paired {
@@ -1901,7 +1901,7 @@ fn build_stage4_hopper_wgmma(
         }
     };
     // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
-    let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
+    let load_tma = |body: &mut ins::PtxBody, kidx: &str, sbase: &str, bar: &str| {
         let step_reg = if dense_split_k {
             body.emit(Line::scalar(Alu::AddU32, "%r_kabs", [vreg_op("%r_kstart"), vreg_op(kidx)]));
             "%r_kabs"
@@ -1946,10 +1946,10 @@ fn build_stage4_hopper_wgmma(
             b_col: "%r_bcol",
             half: "%r_ldo",
         };
-        walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut Vec<String>| {
+        walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut ins::PtxBody| {
             let fetched = if tx_bytes > 0 { Fetched::BesideTma { bytes: tx_bytes, load: load_tma } } else { Fetched::Alone };
             rings.push(producer_ring.fetch_staged(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), raw, fetched,
-                |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+                |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
                     let step_reg = if dense_split_k {
                         body.emit(Line::scalar(Alu::AddU32, "%r_kabs", [vreg_op("%r_kstart"), vreg_op(kidx)]));
                         "%r_kabs"
@@ -1961,9 +1961,9 @@ fn build_stage4_hopper_wgmma(
         });
         body.emit(Line::Label("L_PROD_SETTLE".into()));
         body.emit(Line::scalar(Alu::SubU32, "%r_tid", [vreg_op("%r_tid"), imm(FETCH_LANES as u64)]));
-        walk(&mut body, "SETTLE", &WsRing::start, &mut |body: &mut Vec<String>| {
+        walk(&mut body, "SETTLE", &WsRing::start, &mut |body: &mut ins::PtxBody| {
             rings.push(producer_ring.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_SETTLE_NEXT_TILE"), raw,
-                |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+                |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
                     if dense_split_k {
                         body.emit(Line::scalar(Alu::AddU32, "%r_kabs", [vreg_op("%r_kstart"), vreg_op(kidx)]));
                     }
@@ -1972,7 +1972,7 @@ fn build_stage4_hopper_wgmma(
         });
     } else {
         // Unstaged, TMA loads A and B (staging takes either otherwise), so there are transactions to expect.
-        walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut Vec<String>| {
+        walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut ins::PtxBody| {
             rings.push(producer_ring.produce(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), Arrival::Transactions(tx_bytes), load_tma));
         });
     }
@@ -2062,10 +2062,10 @@ fn build_stage4_hopper_wgmma(
         (desc_template, desc_b_template), a_bytes,
     ).map_err(|e| EmitError::Internal(e.to_string()))?;
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
-    let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+    let multiply = |body: &mut ins::PtxBody, _kidx: &str, sbase: &str| {
         product.emit(body, sbase, a_cwg_reg);
     };
-    let emit_wgmma_rows = |body: &mut Vec<String>, quad_reg: &str| {
+    let emit_wgmma_rows = |body: &mut ins::PtxBody, quad_reg: &str| {
         body.emit(Line::scalar(Alu::ShrU32, "%r_w4", [vreg_op("%r_twg"), imm(5)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_ln", [vreg_op("%r_twg"), imm(31)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_grp", [vreg_op("%r_ln"), imm(2)]));
@@ -2084,7 +2084,7 @@ fn build_stage4_hopper_wgmma(
     };
     // Blockwise FP8: the step's products scaled into the accumulators, which then start the next step's products at
     // zero (the tile's first step's are zeroed before its walk).
-    let promote = |body: &mut Vec<String>, _kidx: &str| {
+    let promote = |body: &mut ins::PtxBody, _kidx: &str| {
         if has_step_scales {
             emit_hopper_step_scale_promote(
                 body,
@@ -2147,7 +2147,7 @@ fn build_stage4_hopper_wgmma(
             "L_HSWSC",
         );
     }
-    let emit_ep_row_setup = |body: &mut Vec<String>, ep: HopperTmaEpilogue| {
+    let emit_ep_row_setup = |body: &mut ins::PtxBody, ep: HopperTmaEpilogue| {
         // Base global row of this consumer warpgroup's 64-row SMEM output box.
         body.emit(Line::scalar(Alu::MulLoU32, "%r_ep_row", [vreg_op("%r_mt"), imm(plan.tile_m as u64)]));
         if mcast {
@@ -2192,7 +2192,7 @@ fn build_stage4_hopper_wgmma(
         let (r0_smem_off, r1_smem_off) = emit_ep_row_setup(&mut body, ep);
         let (batch_sz, banks) = ep.batch_plan();
         let n_batches = ep.batch_count();
-        let emit_wg_tma = |body: &mut Vec<String>, done_label: &str, issue: &dyn Fn(&mut Vec<String>)| {
+        let emit_wg_tma = |body: &mut ins::PtxBody, done_label: &str, issue: &dyn Fn(&mut ins::PtxBody)| {
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_wg0", [vreg_op("%r_twg"), imm(32)]));
             body.emit(Line::guarded("%p_wg0", true, Typed::Bra { target: done_label.to_string() }));
             emit_elected_tma_issue(body, "%p_wg0", done_label, true, issue);
@@ -2548,7 +2548,7 @@ fn build_stage4_mma_sync(
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     );
 
-    let mut body = Vec::with_capacity(448);
+    let mut body = ins::PtxBody::from(Vec::<Line>::with_capacity(448));
     let mut rings = Vec::new();
     if req.uses_pdl {
         body.emit(Line::instruction(Typed::DependencyWait));
@@ -2814,7 +2814,7 @@ fn build_stage4_mma_sync(
 
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     let warp_out_n = if is_swiglu { warp_n / 2 } else { warp_n };
-    let emit_mma_tile_init = |body: &mut Vec<String>| {
+    let emit_mma_tile_init = |body: &mut ins::PtxBody| {
         if plan.persistent && dense_split_k {
             body.emit(Line::scalar(Alu::MovU32, "%r_work_idx", [vreg_op("%r_cx")]));
         } else if plan.persistent {
@@ -2826,7 +2826,7 @@ fn build_stage4_mma_sync(
             }
         }
     };
-    let emit_mma_tile_enter = |body: &mut Vec<String>| {
+    let emit_mma_tile_enter = |body: &mut ins::PtxBody| {
         if plan.persistent && dense_split_k {
             body.emit(Line::scalar(Alu::SetpGeU32, "%p_tdone", [vreg_op("%r_work_idx"), vreg_op("%r_total_work")]));
             body.emit(Line::guarded("%p_tdone", false, Typed::Bra { target: "L_EXIT".into() }));
@@ -2992,7 +2992,7 @@ fn build_stage4_mma_sync(
             .saturating_add(cp_hoist_regs)
             .saturating_add(interleave_extra_regs)
             <= hoist_reg_budget;
-    let emit_cp_fast_setup = |body: &mut Vec<String>, k_step: &str, psbase: &str, da_reg: &str, db_reg: &str| {
+    let emit_cp_fast_setup = |body: &mut ins::PtxBody, k_step: &str, psbase: &str, da_reg: &str, db_reg: &str| {
         body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(k_step), imm(row_bytes as u64)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_koff"), vreg_op("%r_cp_lc0")]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_lc"), vreg_op("%r_kbytes")]));
@@ -3010,7 +3010,7 @@ fn build_stage4_mma_sync(
         }
     };
     let b_half_reg = if share_b_half { "%rd_acp_half" } else { "%rd_bcp_half" };
-    let emit_cp_fast_vec = |body: &mut Vec<String>, idx: u32, da_reg: &str, db_reg: &str, tag: &str| {
+    let emit_cp_fast_vec = |body: &mut ins::PtxBody, idx: u32, da_reg: &str, db_reg: &str, tag: &str| {
         if idx < cp_n_vecs_a {
             let v = idx;
             let off = v * cp_vec_stride;
@@ -3110,7 +3110,7 @@ fn build_stage4_mma_sync(
             }
         }
     };
-    let emit_cp_slow_stage = |body: &mut Vec<String>, k_step: &str, psbase: &str, itag: &str| {
+    let emit_cp_slow_stage = |body: &mut ins::PtxBody, k_step: &str, psbase: &str, itag: &str| {
         body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(k_step), imm(row_bytes as u64)]));
         crate::codegen::gemm::epilogue::emit_stage_rows(
             body, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block,
@@ -3131,7 +3131,7 @@ fn build_stage4_mma_sync(
             );
         }
     };
-    let emit_cp_hoisted_stage = |body: &mut Vec<String>, k_step: &str, psbase: &str, da_reg: &str, itag: &str| {
+    let emit_cp_hoisted_stage = |body: &mut ins::PtxBody, k_step: &str, psbase: &str, da_reg: &str, itag: &str| {
         body.emit(Line::guarded("%p_cp_fast", true, Typed::Bra { target: format!("L_CP_SLOW_{itag}") }));
         emit_cp_fast_setup(body, k_step, psbase, da_reg, "%r_cp_db");
         for v in 0..total_cp_vecs {
@@ -3142,7 +3142,7 @@ fn build_stage4_mma_sync(
         emit_cp_slow_stage(body, k_step, psbase, itag);
         body.emit(Line::Label(format!("L_CP_DONE_{itag}")));
     };
-    fn resolve_k_step<'a>(body: &mut Vec<String>, pk: &'a str, split: bool) -> &'a str {
+    fn resolve_k_step<'a>(body: &mut ins::PtxBody, pk: &'a str, split: bool) -> &'a str {
         if split {
             body.emit(Line::scalar(Alu::AddU32, "%r_kabs", [vreg_op("%r_kstart"), vreg_op(pk)]));
             "%r_kabs"
@@ -3150,10 +3150,10 @@ fn build_stage4_mma_sync(
             pk
         }
     }
-    let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+    let emit_compute_stage = |body: &mut ins::PtxBody, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
-        let emit_load_b_smem = |body: &mut Vec<String>, ni: u32, sub_off: u32, b_blk_off: u32, fb: [&str; 2]| {
+        let emit_load_b_smem = |body: &mut ins::PtxBody, ni: u32, sub_off: u32, b_blk_off: u32, fb: [&str; 2]| {
             let b_in_atom = ni * 8 * atom_bytes + sub_off;
             crate::codegen::gemm::epilogue::emit_mma_sync_load_b_x2(
                 body, sbase, "%r_swz", (uses_tma, swizzle, b_row_swz), (b_in_atom, a_region + b_blk_off), fb,
@@ -3300,7 +3300,7 @@ fn build_stage4_mma_sync(
                 let m_blk = m_atoms.min(4);
                 let dbl_b = !is_block_scaled_in && b_read.is_none() && n_atoms >= 2;
                 let dbl_a = dbl_b && a_read.is_none() && m_atoms <= 2 && k_subtiles >= 2;
-                let emit_load_a_plain = |body: &mut Vec<String>, ks: u32, mi: u32, slot: u32| {
+                let emit_load_a_plain = |body: &mut ins::PtxBody, ks: u32, mi: u32, slot: u32| {
                     if hoist_swz_a {
                         let fa = crate::codegen::gemm::epilogue::reg_quad("%r_fa", slot * 4);
                         let refs = [fa[0].as_str(), fa[1].as_str(), fa[2].as_str(), fa[3].as_str()];
@@ -3315,7 +3315,7 @@ fn build_stage4_mma_sync(
                         );
                     }
                 };
-                let emit_load_b_plain = |body: &mut Vec<String>, ks: u32, ni: u32, fb: [&str; 2]| {
+                let emit_load_b_plain = |body: &mut ins::PtxBody, ks: u32, ni: u32, fb: [&str; 2]| {
                     let atom = ks / subtiles_per_atom;
                     let inner = ks % subtiles_per_atom;
                     let sub_off = inner * k_sub_stride_bytes;
@@ -3333,7 +3333,7 @@ fn build_stage4_mma_sync(
                     if hoist_swz_b {
                         body.emit(Line::scalar(Alu::AddU32, "%r_sb_b", [vreg_op(sbase), imm(a_region as u64)]));
                     }
-                    let emit_load_b_x4 = |body: &mut Vec<String>, ks: u32, p: u32, fb: [&str; 4]| {
+                    let emit_load_b_x4 = |body: &mut ins::PtxBody, ks: u32, p: u32, fb: [&str; 4]| {
                         if let Some(nm) = n_minor {
                             if hoist_swz_b {
                                 nm.emit_load_hoisted_x4(body, "%r_baddr", &format!("%r_bswz{p}"), "%r_sb_b", ks, fb);
@@ -3900,7 +3900,7 @@ fn build_stage4_mma_sync(
         } else {
             plan.tile_k
         };
-        let load_tma = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| {
+        let load_tma = |body: &mut ins::PtxBody, kidx: &str, psbase: &str, pbar: &str| {
             if dense_split_k {
                 body.emit(Line::scalar(Alu::AddU32, "%r_kabs", [vreg_op("%r_kstart"), vreg_op(kidx)]));
                 body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op("%r_kabs"), imm(tma_k_step as u64)]));

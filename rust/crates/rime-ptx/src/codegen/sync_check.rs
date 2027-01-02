@@ -156,10 +156,8 @@ const COUNTERS: [&str; 4] = ["%r_stage", "%r_pstage", "%r_par", "%r_fpar_mask"];
 /// The slots whose phases a consumer taking turns keeps apart: one a bit of `%r_fpar_mask`.
 const TURN_SLOTS: u32 = u32::BITS;
 
-/// `text` as a kernel body whose every ring in `rings` is checked: the body, or its first refusal as the body's
-/// defect, which `certify_kernel` reports as the codegen defect it is.
-pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
-    let body = PtxBody::from(text);
+/// Validate every ring against its typed body, retaining the first emission or protocol defect.
+pub(crate) fn checked(body: PtxBody, rings: &[Ring]) -> PtxBody {
     let refused = match body.stmts() {
         Ok(stmts) => check_rings(stmts, rings).err(),
         Err(_) => None,
