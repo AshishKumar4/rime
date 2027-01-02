@@ -4348,31 +4348,11 @@ fn tma_ring_service_slices(
     let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
     let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
     let drain_share = if plan.tmem_turns > 1 { 1.0 / tiles_per_cta } else { 1.0 };
-    // Single-turn multi-wave persistent kernels (`tmem_turns == 1`, e.g. wide-N `256×384`/`256×512`)
-    // have no second TMEM turn to overlap MMA with the epilogue; serialize each wave's TMEM -> SMEM
-    // staging (`out_bytes / l1_bytes_per_s`) + per-chunk TMA fence/barrier on every non-final wave.
-    let serial_ep_s = if plan.tmem_turns <= 1 {
-        let out_tile_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
-            plan.tile_n / 2
-        } else {
-            plan.tile_n
-        };
-        let out_bytes = f64::from(local_m as u32)
-            * f64::from(out_tile_n)
-            * f64::from(req.output_dtype.element_bytes().max(1));
-        let chunks = (out_bytes / 16_384.0).max(1.0);
-        let l1_bps = 128.0 * loaded_clock_hz;
-        let bar_s = target.spec().barrier_seconds().unwrap_or(0.0);
-        let fence_s = target.spec().fence_latency().map_or(0.0, |(fixed, per_b)| {
-            fixed + per_b * (out_bytes / chunks)
-        });
-        (out_bytes / l1_bps + chunks * (bar_s + fence_s)) * (1.0 - tiles_per_cta.recip())
-    } else {
-        0.0
-    };
+    // Epilogue fences, copies and barriers belong to gemm_chains_with_decode.
+    // This ring is responsible for load and tensor service only.
     let ring_starved = (triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved);
     Some(TmaRingService {
-        seconds: loop_s + drain_share * drain_s + serial_ep_s,
+        seconds: loop_s + drain_share * drain_s,
         #[cfg(test)]
         load_busy_s,
         #[cfg(test)]
@@ -14948,7 +14928,8 @@ mod tests {
         let k64_step = s512 - s256;
         let tail_step = s1024 - s768;
         assert!((tail_step - k64_step).abs() <= 1e-12, "K=1024 tail ({tail_step}) must match K64 step ({k64_step})");
-        assert!(s768 - s256 < 2.0 * k64_step, "K=768 full triple must discount below 3x K64 steps");
+        assert!(s768 - s256 < 2.0 * k64_step,
+            "expected a full K96 triple discount, got [{s256:e}, {s512:e}, {s768:e}, {s1024:e}] with {p_k768:?}");
 
         // (b) Partial resident wave (`persistent: false`, `stages: 3`, actual `gemm_resident_ctas == 2`)
         //     enforces per-SM TMA cap / 2 at 149 CTAs on 148 B300 SMs (252.5 ns/step > 239.7 ns MMA >

@@ -163,12 +163,12 @@ fn product_ring(
     let room = half.saturating_sub(output + 256);
     let mut depth = stages;
     let mut copies = 1;
-    if use_tmem && output_tiles > u64::from(facts.multiprocessors)
-        && plan.tmem_columns * 2 <= facts.max_tmem_columns
-    {
+    if use_tmem && plan.tmem_columns * 2 <= facts.max_tmem_columns {
         let fit = room / stage_bytes;
-        if fit >= u64::from(stages.min(2)) {
+        if output_tiles > u64::from(facts.multiprocessors) && fit >= 2 {
             depth = fit.min(u64::from(stages)) as u32;
+        }
+        if fit >= u64::from(depth) {
             copies = 2;
         }
     }

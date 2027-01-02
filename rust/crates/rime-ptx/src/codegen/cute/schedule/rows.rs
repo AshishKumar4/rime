@@ -38,7 +38,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     OUTPUT_REG, RowHookRole, RowHookSite, check_param_budget, emit_load_output_ptrs,
-    emit_load_side_ptrs, emit_pack_hook_out_elem,
+    emit_load_side_ptrs, emit_pack_hook_out_elem, emit_scalar_store_packed_b32,
     emit_store_parted_output, emit_store_row_output, emit_store_rowsum_lane,
     emit_store_rowsum_output, emit_vec_store_b32, hook_out_io_dtype, validate_row_program,
 };
@@ -3049,6 +3049,19 @@ fn emit_verified_row_persistent_reduce_kernel(
         .as_ref()
         .map_or_else(Vec::new, |p| nodes_needed_for_outputs(p, usize::from(dec.num_row_reds)));
     let p2_held = row_held_over(&dec.pass2_prog, 0b1111, available, &p2_vec_plan_gen);
+    // Passes project different sets of side inputs, so identify a held
+    // scalar by its bound argument, never its local side or node number.
+    let shared_scalar = |program: &Program, args: &[usize], i: usize| {
+        let Node::Side(id) = program.nodes()[i] else { return None };
+        let arg = args[usize::from(id)];
+        let side = program.sides()[usize::from(id)];
+        if side.dtype.kind() != Kind::F32 || side.index.col != Axis::Broadcast {
+            return None;
+        }
+        let reg = crate::codegen::hooks::emit::register(program, crate::codegen::hooks::Value(i as u16));
+        Some((arg, reg))
+    };
+    let mut saved = Vec::new();
     let sr_p2_held = dec
         .sr_pass2_prog
         .as_ref()
@@ -3387,7 +3400,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     };
 
-    let emit_drain_packed_at_elem = |body: &mut Vec<String>, e: u32| {
+    let emit_drain_packed_at_elem = |body: &mut Vec<String>, e: u32, always_vec: bool, tag: &str| {
         let mut cursor = 0usize;
         for (out_idx, &out) in dec.outputs.iter().enumerate() {
             match out {
@@ -3405,12 +3418,29 @@ fn emit_verified_row_persistent_reduce_kernel(
                         if parts > 1 {
                             body.push(format!("mul.lo.u64 %rd_pstep, %rd_cols, {eb};"));
                         }
-                        for p in 0..usize::from(parts) {
-                            if p > 0 {
-                                body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
+                        let emit_parts = |body: &mut Vec<String>, vec_store: bool| {
+                            for p in 0..usize::from(parts) {
+                                if p > 0 {
+                                    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
+                                }
+                                let pfx = format!("%r_ho{}_", cursor + p);
+                                if vec_store {
+                                    emit_vec_store_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
+                                } else {
+                                    emit_scalar_store_packed_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
+                                }
                             }
-                            let pfx = format!("%r_ho{}_", cursor + p);
-                            emit_vec_store_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
+                        };
+                        if always_vec {
+                            emit_parts(body, true);
+                        } else {
+                            let lsc = format!("L_{tag}_osc_{out_idx}_{e}");
+                            let ldn = format!("L_{tag}_odn_{out_idx}_{e}");
+                            body.push(format!("@!%p_ovec bra {lsc};"));
+                            emit_parts(body, true);
+                            body.push(format!("bra {ldn}; {lsc}:"));
+                            emit_parts(body, false);
+                            body.push(format!("{ldn}:"));
                         }
                     }
                     cursor += usize::from(parts);
@@ -3492,6 +3522,14 @@ fn emit_verified_row_persistent_reduce_kernel(
                 &[],
                 0,
             );
+            for (i, &held) in p1_held.iter().enumerate() {
+                if held && let Some((arg, reg)) = shared_scalar(p1_prog, &dec.pass1_side_args, i)
+                    && dec.pass2_side_args.contains(&arg)
+                {
+                    body.push(format!("mov.f32 %f_saved{}, {reg};", saved.len()));
+                    saved.push(arg);
+                }
+            }
         }
         if use_single_reg {
             body.push("@!%p_single bra L_P1_GEN;".into());
@@ -3610,6 +3648,18 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push("mov.f32 %f_sum0, 0f00000000; mov.f32 %f_sum1, 0f00000000;".into());
     }
 
+    let reuse_scalars = |body: &mut Vec<String>, program: &Program, args: &[usize], held: &[bool]| {
+        let mut evaluate = held.to_vec();
+        for (i, needed) in evaluate.iter_mut().enumerate() {
+            if *needed && let Some((arg, reg)) = shared_scalar(program, args, i)
+                && let Some(slot) = saved.iter().position(|&a| a == arg)
+            {
+                body.push(format!("mov.f32 {reg}, %f_saved{slot};"));
+                *needed = false;
+            }
+        }
+        evaluate
+    };
     if use_single_reg {
         let sr_p2 = dec.sr_pass2_prog.as_ref().expect("sr_pass2");
         body.push("@!%p_single bra L_P2_GEN;".into());
@@ -3621,6 +3671,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 lanes.push(format!("%f_car{k}_0"));
             }
             let lane_refs: Vec<&str> = lanes.iter().map(String::as_str).collect();
+            let evaluate = reuse_scalars(&mut body, sr_p2, &dec.sr_pass2_side_args, &sr_p2_held);
             run_prog(
                 &mut body,
                 sr_p2,
@@ -3628,7 +3679,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 &lane_refs,
                 "%r_row",
                 "0",
-                &|i| sr_p2_held[i],
+                &|i| evaluate[i],
                 &[],
                 0,
             );
@@ -3684,7 +3735,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 }
             }
             if vlen > 1 {
-                emit_drain_packed_at_elem(&mut body, e);
+                emit_drain_packed_at_elem(&mut body, e, true, "sr");
             }
         }
         body.push("bra L_P2_END;".into());
@@ -3693,6 +3744,7 @@ fn emit_verified_row_persistent_reduce_kernel(
 
     let p2_lanes = ["%f_sum0", "%f_sum1", "%f_cols", "%f_inv_cols"];
     if p2_held.iter().any(|&h| h) {
+        let evaluate = reuse_scalars(&mut body, &dec.pass2_prog, &dec.pass2_side_args, &p2_held);
         run_prog(
             &mut body,
             &dec.pass2_prog,
@@ -3700,7 +3752,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             &p2_lanes,
             "%r_row",
             "0",
-            &|i| p2_held[i],
+            &|i| evaluate[i],
             &[],
             0,
         );
@@ -3734,9 +3786,8 @@ fn emit_verified_row_persistent_reduce_kernel(
         if dec.num_partials > 1 && stage_cap > 0 {
             body.push("and.b32 %r_vchk, %r_cols, 3; or.b32 %r_tmp, %r_tmp, %r_vchk;".into());
         }
-        // All input, partial and output alignment is invariant for this
-        // row. Choose the vector or scalar walk once before its first load.
-        body.push("cvt.u64.u32 %rd_al, %r_tmp;".into());
+        body.push("setp.eq.u32 %p_vec, %r_tmp, 0;".into());
+        body.push("mov.u64 %rd_al, 0;".into());
         for &(out_idx, row_mult, eb) in &row_out_indices {
             let drain_e = (16 / eb).min(vlen);
             body.push(format!(
@@ -3751,7 +3802,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 vlen - 1
             ));
         }
-        body.push("setp.eq.u32 %p_vec, %r_tmp, 0;".into());
+        body.push("setp.eq.u32 %p_ovec, %r_tmp, 0;".into());
         let vec_shift = vlen.trailing_zeros();
         body.push(format!("shr.u64 %rd_vlim, %rd_cols, {vec_shift}; shl.b64 %rd_vlim, %rd_vlim, {vec_shift};"));
         body.push("@!%p_vec mov.u64 %rd_vlim, 0;".into());
@@ -3793,7 +3844,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                             }
                         }
                     }
-                    emit_drain_packed_at_elem(body, e);
+                    emit_drain_packed_at_elem(body, e, false, "p2");
                 }
                 if dec.num_partials > 0 {
                     let tmp_regs: Vec<String> = (0..vlen).map(|e| format!("%f_cpt{e}")).collect();
@@ -4012,6 +4063,7 @@ fn emit_verified_row_persistent_reduce_kernel(
     .into_iter()
     .map(String::from)
     .collect();
+    f32s.extend((0..saved.len()).map(|i| format!("%f_saved{i}")));
     if dec.num_partials > 0 && vlen > 1 {
         for e in 0..vlen {
             f32s.push(format!("%f_cpt{e}"));
@@ -4039,7 +4091,7 @@ fn emit_verified_row_persistent_reduce_kernel(
     for slot in 0..dec.total_rowsums {
         f32s.push(format!("%f_rs{slot}"));
     }
-    let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"];
+    let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_ovec", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"];
     if dec.num_partials > 0 {
         preds.push("%p_smem");
     }

@@ -1254,8 +1254,6 @@ pub(super) fn emit_copy(
             let src_col = req_tmem("fragment requires TMEM src slice")?;
             let p0_off = req_off(dst_smem_off, "fragment requires SMEM panel0 dst offset")?;
             let p1_off = req_off(panel1_smem_off, "fragment requires SMEM panel1 dst offset")?;
-            let f_s64: Vec<String> = (0..64u32).map(|i| format!("%f_s{i}")).collect();
-            let f_s64_ref: Vec<&str> = f_s64.iter().map(String::as_str).collect();
             body.push("fence.proxy.async.shared::cta;".into());
             emit_tmem_row_at(body, "%r_tmem_dp_row", src_col, false);
             body.extend([
@@ -1265,17 +1263,15 @@ pub(super) fn emit_copy(
                 format!("add.u32 %r_dq_addr, %r_dq_addr, {p0_off};"),
                 "mad.lo.u32 %r_dq_addr, %r_step_a, 128, %r_dq_addr;".into(),
             ]);
-            for half in 0..if head_cols == 128 { 2u32 } else { 1u32 } {
-                let row_r = if half == 0 {
-                    "%r_tmem_dp_row"
-                } else {
-                    body.push("add.u32 %r_tmem_col, %r_tmem_dp_row, 64;".into());
-                    "%r_tmem_col"
-                };
-                cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &f_s64_ref, row_r);
+            // One 128-byte swizzle atom is both a load and a complete
+            // row box. Its registers retire before the next box loads.
+            for col in (0..head_cols).step_by(32) {
+                emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", col, 32, ("%f_s", 0));
                 cute::emit_tcgen05_wait_ld(body);
-                tb::emit_b128_smem_v4_row_io(body, ("%r_dq_addr", "%r_row_swz", "%r_swz", "%r_p_off"), half * 16_384, ("%f_s", 0), ("f32", false));
-                tb::emit_b128_smem_v4_row_io(body, ("%r_dq_addr", "%r_row_swz", "%r_swz", "%r_p_off"), half * 16_384 + 8_192, ("%f_s", 32), ("f32", false));
+                tb::emit_b128_smem_v4_row_io(
+                    body, ("%r_dq_addr", "%r_row_swz", "%r_swz", "%r_p_off"),
+                    col * 64 * 4, ("%f_s", 0), ("f32", false),
+                );
             }
         }
         (Tmem, Gmem, _) => {

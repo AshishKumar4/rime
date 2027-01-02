@@ -396,6 +396,33 @@ pub(crate) fn emit_vec_store_b32(
     }
 }
 
+/// Drains packed `{pfx}0..` registers (from [`emit_pack_hook_out_elem`]) via element-aligned
+/// scalar global stores (`st.global.b32` for `F32`, unpacked `st.global.b16` for `Bf16`/`F16`)
+/// when the destination buffer is not aligned for a vector store.
+pub(crate) fn emit_scalar_store_packed_b32(
+    body: &mut Vec<String>,
+    ptr: &str,
+    pfx: &str,
+    vec_elems: u32,
+    dt: ReductionIoDType,
+) {
+    let addr = |off: u32| if off == 0 { format!("[{ptr}]") } else { format!("[{ptr} + {off}]") };
+    match dt {
+        ReductionIoDType::F32 => {
+            for w in 0..vec_elems {
+                body.push(format!("st.global.b32 {}, {pfx}{w};", addr(w * 4)));
+            }
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            for w in 0..(vec_elems / 2) {
+                body.push(format!("mov.b32 {{%h0, %h1}}, {pfx}{w};"));
+                body.push(format!("st.global.b16 {}, %h0;", addr(w * 4)));
+                body.push(format!("st.global.b16 {}, %h1;", addr(w * 4 + 2)));
+            }
+        }
+    }
+}
+
 /// Row-kernel hook evaluation site: role, coordinate/shape registers, and rounding mode.
 #[derive(Clone, Copy)]
 pub(crate) struct RowHookSite<'a> {

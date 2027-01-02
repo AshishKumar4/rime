@@ -4544,32 +4544,20 @@ impl StatePairs {
             };
             let step = self.lanes * 8;
             let shared = first + dr < self.shared();
-            // A stored prefix need not compete with the register-held
-            // suffix for a lane's registers. Stream it when the two fp32
-            // operands would not fit in flight together. Keep the suffix
-            // unrolled so each packet has its own packed registers.
-            let streamed = shared && self.groups() * self.values * 2 / self.lanes > self.registers;
-            if streamed {
-                body.push("mov.u32 %r_lc, %r_vi;".into());
-                body.push(format!("L_STATE_PAIR_{group}:"));
-                body.push(".pragma \"nounroll\";".into());
+            // A row's column packets are disjoint. Keep the loads in
+            // one basic block so they can all issue before the tensor
+            // product needs the tile. Only the suffix consumes registers
+            // beyond the packet's own store.
+            for col in (0..self.values).step_by(step as usize) {
+                let word = if shared {
+                    0
+                } else {
+                    let held = (first + dr - self.shared()) / self.rows;
+                    (held * self.values + col) / (step_div * self.lanes)
+                };
+                body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
                 body.push(format!("shl.b32 %r_lcb, %r_lc, {shift};"));
-                visit(body, group, 0, pred);
-                body.push(format!("add.u32 %r_lc, %r_lc, {step};"));
-                body.push(format!("setp.lt.u32 %p_rowok, %r_lc, {};", self.values));
-                body.push(format!("@%p_rowok bra L_STATE_PAIR_{group};"));
-            } else {
-                for col in (0..self.values).step_by(step as usize) {
-                    let word = if shared {
-                        0
-                    } else {
-                        let held = (first + dr - self.shared()) / self.rows;
-                        (held * self.values + col) / (step_div * self.lanes)
-                    };
-                    body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
-                    body.push(format!("shl.b32 %r_lcb, %r_lc, {shift};"));
-                    visit(body, group, word, pred);
-                }
+                visit(body, group, word, pred);
             }
         }
     }

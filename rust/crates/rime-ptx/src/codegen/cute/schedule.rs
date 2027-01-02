@@ -5319,19 +5319,13 @@ fn lower_tiled_schedule_impl(
             if products.skipped_ops.contains(&op_idx) || auto_cp_skipped_ops.contains(&op_idx) {
                 continue;
             }
-            let mut deferred_p_empty_wait: Option<(u32, Scope, u8)> = None;
+            let reuse_begin = body.len();
             if let Some(rwaits) = reuse_waits_before.get(&(seg_idx, op_idx))
                 && supports_mbarrier_parity(target)
             {
-                let is_pp_joint_reduce = prog.op_attachment(op_idx).and_then(saved)
-                    .is_some_and(|s| s.turn == rime_schedule::tile_graph::FragmentTurn::Alternating);
                 for (wi, &(w_role, wbar, wscope, wdepth, r_sub_wg)) in rwaits.iter().enumerate() {
                     let min_reuse = if ping_pong_turn_bars.contains_key(&wbar) { 2 } else { 1 };
                     if domain.is_some_and(|s| s.max_tiles <= min_reuse) {
-                        continue;
-                    }
-                    if is_pp_joint_reduce && ping_pong_turn_bars.contains_key(&wbar) {
-                        deferred_p_empty_wait = Some((barrier_offsets[&wbar], wscope, wdepth));
                         continue;
                     }
                     let w_ctx = role_of(w_role);
@@ -5408,6 +5402,13 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("{l_rskip}:"));
                 }
             }
+            // A shared destination is only reused at publication. The
+            // score reads and arithmetic can proceed before its wait.
+            let publish_waits = if prog.op_attachment(op_idx).and_then(saved).is_some_and(|out| out.tmem.is_none()) {
+                body.split_off(reuse_begin)
+            } else {
+                Vec::new()
+            };
             let tiled_ctx = TiledAddrCtx {
                 tile_maps: &tile_map_by_id,
                 tail_views: &tiled_report.views_needing_tail_bounds,
@@ -6618,7 +6619,7 @@ fn lower_tiled_schedule_impl(
                     prog.visit_writes(op_idx, |id, _| writes.push(id));
                     let smem_writes = filter_mutable_views(&view_storage, &writes);
                     hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
-                    let ac_sub_skip = op_sub_wg.map(|wg| {
+                    let mut ac_sub_skip = op_sub_wg.map(|wg| {
                         let l = format!("L_AC_SWG_{lbl_id}");
                         emit_sub_wg_guard(&mut body, span, wg, &l);
                         l
@@ -6666,8 +6667,22 @@ fn lower_tiled_schedule_impl(
                         (src_smem_off, dst_smem_off, dst_ring, panel1_smem_off),
                         (tmem_sl, runtime.is_some().then_some(0)),
                     )?;
-                    if active_loops.is_empty() && !guarded && ac_sub_skip.is_none() {
-                        seg_last_tmem_wait = drained;
+                    if active_loops.is_empty() && !guarded {
+                        // A subgroup owns the loads and stores, but its whole
+                        // role must rendezvous for the final release in between.
+                        seg_last_tmem_wait = if let (Some(wg), Some(label), Some(pos)) =
+                            (op_sub_wg, ac_sub_skip.as_mut(), drained)
+                        {
+                            let tail = body.split_off(pos);
+                            body.push(format!("{label}:"));
+                            let release = body.len();
+                            label.push_str("_END");
+                            emit_sub_wg_guard(&mut body, span, wg, label);
+                            body.extend(tail);
+                            Some(release)
+                        } else {
+                            drained
+                        };
                     } else if let Some(pos) = drained
                         && in_disjoint_role && ac_sub_skip.is_none()
                         && let Some(&next) = op_indices.get(seg_pos + 1)
@@ -8505,7 +8520,7 @@ fn lower_tiled_schedule_impl(
                         (p_view_info, reg_width),
                         (tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx)),
                         (lse_ring, lse_tail_ring, d_ring),
-                        (pair_smem_dsts, deferred_p_empty_wait, ping_pong_sparse_dom.is_some(), aux_smem_off.unwrap_or(0)),
+                        (pair_smem_dsts, publish_waits, ping_pong_sparse_dom.is_some(), aux_smem_off.unwrap_or(0)),
                     )?;
                     if let Some(l) = red_sub_skip {
                         body.push(format!("{l}:"));

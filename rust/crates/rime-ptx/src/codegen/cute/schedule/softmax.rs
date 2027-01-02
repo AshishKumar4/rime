@@ -1,14 +1,14 @@
 //! Masked softmax reconstruction and pullback over register and tensor-memory fragments.
 
 use super::fragment::{
-    Domain, IndexSlots, emit_ring_cursor,
-    emit_ring_or_static_smem_addr, emit_rslot_bar_wait, emit_softcap_from_z_f32,
+    Domain, IndexSlots,
+    emit_ring_or_static_smem_addr, emit_softcap_from_z_f32,
     emit_tmem_ld_issue_at, emit_tmem_row_at, emit_tmem_st_at, emit_tmem_st_p32, emit_warp_all_visible,
 };
 use super::tma_ring::RingBinding;
 use super::{ScheduleLowerError, TmemSlice};
 use crate::codegen::cute;
-use rime_schedule::ir::{BufferId, ScalarDType, Scope, TensorView};
+use rime_schedule::ir::{BufferId, ScalarDType, TensorView};
 use rime_schedule::tile_graph::{FragmentTurn, ProbabilityInput, ProbabilityStore, ReduceKind, TileMask};
 
 fn emit_softcap_z(body: &mut Vec<String>, spec: &Domain<'_>, sr: &str, z: &str) {
@@ -399,7 +399,6 @@ fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Domain<'_>) {
 
 type StatAddress = Option<(u32, Option<RingBinding>)>;
 type PairedStores = (u32, u32, Option<u32>);
-type DeferredWait = (u32, Scope, u8);
 
 pub(super) fn emit_softmax_gradient(
     body: &mut Vec<String>,
@@ -412,8 +411,8 @@ pub(super) fn emit_softmax_gradient(
         StatAddress,
         StatAddress,
     ),
-    (pair_smem_dsts, deferred_p_empty_wait, sparse_bits, aux_off): (
-        Option<PairedStores>, Option<DeferredWait>, bool, u32,
+    (pair_smem_dsts, mut publish_waits, sparse_bits, aux_off): (
+        Option<PairedStores>, Vec<String>, bool, u32,
     ),
 ) -> Result<(), ScheduleLowerError> {
     let emit_stats_addr =
@@ -676,17 +675,16 @@ pub(super) fn emit_softmax_gradient(
             );
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
             emit_stats_wg_addr(body, "%r_d_addr", d_ring);
-            emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 32, ("%f_s", 0));
-            for half in 0..2u32 {
-                let col_base = half * 32;
+            // Retain the FP32 probabilities and fetch one 16-column dP
+            // panel ahead, so the full dP tile never overlaps them.
+            emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 16, ("%f_s", 0));
+            for panel in 0..4u32 {
+                let col_base = panel * 16;
                 cute::emit_tcgen05_wait_ld(body);
-                for g8 in 0..4u32 {
-                    // Wait until half of the old dP fragment and its
-                    // matching probabilities have retired before loading
-                    // the next 32 values beside the packed output.
-                    if half == 0 && g8 == 2 {
-                        emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 32, 32, ("%f_s", 32));
-                    }
+                if panel + 1 < 4 {
+                    emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", col_base + 16, 16, ("%f_s", col_base + 16));
+                }
+                for g8 in 0..2u32 {
                     let c8 = col_base + g8 * 8;
                     emit_load_stats_v2_b64(body, "%rd_l", "%r_d_addr", c8);
                     for p in 0..4u32 {
@@ -697,7 +695,7 @@ pub(super) fn emit_softmax_gradient(
                         ]);
                     }
                     if spec.output_only {
-                        let skip_lbl = format!("L_128_SG_{op_idx}_{half}_{g8}");
+                        let skip_lbl = format!("L_128_SG_{op_idx}_{panel}_{g8}");
                         body.push(format!("@%p_vm bra {skip_lbl};"));
                         for p in 0..4u32 {
                             let c = c8 + p * 2;
@@ -722,7 +720,7 @@ pub(super) fn emit_softmax_gradient(
                             format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"),
                         ]);
                         emit_masked_gradient_pair(body, p, c0);
-                        body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", half * 16 + g8 * 4 + p));
+                        body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", c8 / 2 + p));
                     }
                 }
             }
@@ -769,15 +767,7 @@ pub(super) fn emit_softmax_gradient(
             }
             emit_paired_chunks(
                 body, spec, ex2, &format!("P2J_{op_idx}"),
-                |b| {
-                    if let Some((pe_bar_off, pe_scope, pe_depth)) = deferred_p_empty_wait {
-                        let l_free = format!("L_P2J_PEF_{op_idx}");
-                        b.extend([format!("setp.lt.u64 %p_rskip, %rd_lp{pe_depth}, 2;"), format!("@%p_rskip bra {l_free};")]);
-                        emit_ring_cursor(b, pe_depth, 0, 2, 0, 1);
-                        emit_rslot_bar_wait(b, pe_bar_off, &format!("L_P2J_PEW_{op_idx}"), pe_scope);
-                        b.extend(["fence.proxy.async.shared::cta;".into(), format!("{l_free}:")]);
-                    }
-                },
+                |b| b.append(&mut publish_waits),
                 |b, swz_reg| {
                     b.extend([
                         format!("add.u32 %r_p_off, %r_p_st_base, {swz_reg};"),

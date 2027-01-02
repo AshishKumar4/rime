@@ -13,7 +13,7 @@ use super::{
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
     Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
-    emit_smem_desc_monotonic_step, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
+    emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
     emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
     swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
@@ -2423,36 +2423,6 @@ pub(super) fn emit_tcgen_wait_flush(
     Ok(())
 }
 
-/// Both operand descriptors of a shared-memory product advance over
-/// the same K steps. Keep the encoded bases live for monotone walks.
-/// Sixteen-byte offsets occupy only the low 14 bits across an entire CTA.
-fn emit_descriptor_walk(
-    body: &mut Vec<String>,
-    base: &str,
-    a_extra: Option<&str>,
-    templates: (u64, u64),
-    offsets: &[(u32, u32)],
-    mut issue: impl FnMut(&mut Vec<String>, u32, &str, &str),
-) {
-    if !offsets.windows(2).all(|p| p[0].0 <= p[1].0 && p[0].1 <= p[1].1) {
-        return emit_smem_desc_u32_step(body, base, a_extra, templates, offsets, issue);
-    }
-    let a_base = if let Some(extra) = a_extra {
-        body.push(format!("add.u32 %r_da_base, {base}, {extra};"));
-        "%r_da_base"
-    } else {
-        base
-    };
-    let (ta, tb) = (templates.0.to_string(), templates.1.to_string());
-    let (mut pa, mut pb) = (None, None);
-    for (step, &(a, b)) in offsets.iter().enumerate() {
-        emit_smem_desc_monotonic_step(body, ("%rd_da", &ta), (a_base, a, pa), ("%r_da", "%rd_tmp"));
-        emit_smem_desc_monotonic_step(body, ("%rd_db", &tb), (base, b, pb), ("%r_db", "%rd_tmp"));
-        issue(body, step as u32, "%rd_da", "%rd_db");
-        (pa, pb) = (Some(a), Some(b));
-    }
-}
-
 /// Flushes deferred Hopper WGMMA group(s) down to `pending` remaining in flight (`0` = drain all).
 /// Async-proxy-only TMA rings pass `proxy_fence = false` because `wgmma.wait_group` already
 /// orders async-proxy SMEM reads before subsequent TMA refills.
@@ -2983,7 +2953,7 @@ impl Product {
                         .step_by(self.atom.k as usize)
                         .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
                         .collect();
-                    emit_descriptor_walk(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
+                    emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
                         }
@@ -3191,7 +3161,7 @@ impl Product {
                     .step_by(self.atom.k as usize)
                     .map(|k| (a_base + a_mat.offset(am, row, k), b_base + self.b.offset(bm, b_col, k)))
                     .collect();
-                emit_descriptor_walk(body, smem_base_reg, a_ex, (a_desc, b_desc), &offs, |body, i, a, b| {
+                emit_smem_desc_u32_step(body, smem_base_reg, a_ex, (a_desc, b_desc), &offs, |body, i, a, b| {
                     let scale_d = i != 0 || self.wgmma_in_place_accum;
                     emit_wgmma_atom(
                         body,
