@@ -8,7 +8,7 @@ site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_
 export DEW_PTXAS="$site/nvidia/cu13/bin/ptxas"
 export DEW_REQUIRE_PTXAS=1
 base=7c041ef780129f1afe67306d4983a876bba4e27e
-head=ca39863c2ae36a0e7bae44e92782068f0d56f098
+head=1ab146c615321c9f8a06e705d7605d85b316d549
 git fetch -q --depth=1 origin "$base" "$head"
 for sha in "$base" "$head"; do
     git worktree add -q --detach "$RUNNER_TEMP/$sha" "$sha"
@@ -19,6 +19,8 @@ for sha in "$base" "$head"; do
 
 #[test]
 fn mixed_emission() {
+    use crate::codegen::ir::MmaDType;
+    use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
     for (case, lines) in [
         ("wide", "cvt.u16.u32 %r2, 65537; st.global.u32 [%d1], %r2;"),
         ("class", "or.b32 %f0, %r0, 0; st.global.f32 [%d1], %f0;"),
@@ -28,7 +30,13 @@ fn mixed_emission() {
             let raw = kernel(lines);
             let optimized = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap(), &[]).unwrap();
             for (step, k) in [("raw", raw), ("optimized", optimized)] {
-                let module = crate::codegen::ir::PtxModule { ptx_version: sm.min_ptx_isa().unwrap(), target_sm: sm, kernels: vec![k], mma_throughput: false };
+                let plan = legalize_nvidia_request(IsaRequest {
+                    target_sm: sm, mma_dtype: MmaDType::Bf16, tile_m: 1, tile_n: 1, tile_k: 1,
+                    stages: 1, smem_bytes: 0, tmem_columns: 0, threads_per_block: 64,
+                    cluster_ctas: 1, allow_nonportable_cluster: false, uses_tma: false, uses_mma: false,
+                    uses_cta_group_2: false, uses_clc: false, uses_pdl: false,
+                }).unwrap();
+                let module = crate::codegen::ir::PtxModule { ptx_version: plan.ptx_version, target_sm: sm, kernels: vec![k], mma_throughput: false };
                 let root = std::path::PathBuf::from(std::env::var_os("EVIDENCE").unwrap());
                 let filename = format!("{}_{}_{}.ptx",sm.ptx_arch_name().unwrap(),case,step);
                 std::fs::write(root.join(filename),module.emit_text().unwrap()).unwrap();
