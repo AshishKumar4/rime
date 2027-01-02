@@ -217,39 +217,61 @@ pub(crate) fn partition_unified(
                 }
             }
         }
-        if unified.plan.replacements.is_empty() {
-            continue;
-        }
-        let mut spliced = Vec::with_capacity(unified.plan.replacements.len());
-        for found in &unified.plan.replacements {
-            spliced.push(read.splice(program, found)?);
-        }
-        let removed: HashSet<usize> = spliced.iter().flat_map(|splice| splice.removed.iter().copied()).collect();
-        let mut at: HashMap<usize, Vec<Node>> = spliced.into_iter().map(|splice| (splice.at, splice.nodes)).collect();
-        let old = std::mem::take(&mut program.bodies[body].nodes);
-        let mut nodes = Vec::with_capacity(old.len());
-        for (nth, node) in old.into_iter().enumerate() {
-            if !removed.contains(&nth) {
-                nodes.push(node);
-            }
-            nodes.extend(at.remove(&nth).into_iter().flatten());
-        }
-        // ContractedDag admitted the complete producer/consumer group.
-        // Intermediate views (including named identity converts) are
-        // absent from individual replacement lists. Remove them only
-        // after every survivor has its new operands.
-        let mut nodes = in_order(&program.bodies[body].args, nodes)?;
-        let mut live: HashSet<_> = program.bodies[body].results.iter().copied().collect();
-        nodes.reverse();
-        nodes.retain(|node| {
-            let keep = !node_alone(node) || node.results.iter().any(|v| live.contains(v));
-            if keep { live.extend(node.operands.iter().chain(&node.captures).copied()); }
-            keep
-        });
-        nodes.reverse();
-        program.bodies[body].nodes = nodes;
+        splice_group(program, &read, &unified.plan.replacements)?;
     }
     Ok(winning_tile_groups)
+}
+
+/// Install an admitted atomic group together, so the producer's old
+/// result can disappear only once all of its consumers have changed.
+fn splice_group(program: &mut Program, read: &Read, replacements: &[Replacement]) -> Result<(), Error> {
+    let body = read.body;
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    let mut spliced = Vec::with_capacity(replacements.len());
+    for found in replacements {
+        spliced.push(read.splice(program, found)?);
+    }
+    let removed: HashSet<usize> = spliced.iter().flat_map(|splice| splice.removed.iter().copied()).collect();
+    let mut at: HashMap<usize, Vec<Node>> = spliced.into_iter().map(|splice| (splice.at, splice.nodes)).collect();
+    let old = std::mem::take(&mut program.bodies[body].nodes);
+    let mut nodes = Vec::with_capacity(old.len());
+    for (nth, node) in old.into_iter().enumerate() {
+        if !removed.contains(&nth) {
+            nodes.push(node);
+        }
+        nodes.extend(at.remove(&nth).into_iter().flatten());
+    }
+    // ContractedDag admitted the complete producer/consumer group.
+    // Intermediate views (including named identity converts) are
+    // absent from individual replacement lists. Remove them only
+    // after every survivor has its new operands.
+    let mut nodes = in_order(&program.bodies[body].args, nodes)?;
+    let mut live: HashSet<_> = program.bodies[body].results.iter().copied().collect();
+    nodes.reverse();
+    nodes.retain(|node| {
+        let keep = !node_alone(node) || node.results.iter().any(|v| live.contains(v));
+        if keep { live.extend(node.operands.iter().chain(&node.captures).copied()); }
+        keep
+    });
+    nodes.reverse();
+    program.bodies[body].nodes = nodes;
+    Ok(())
+}
+
+/// Exercise legal alternatives even when a cheaper schedule wins by default.
+#[cfg(test)]
+pub(crate) fn ungated_main(original: &Program, device: DeviceTarget) -> Result<Program, Error> {
+    let mut program = crate::flat::flat(original)?;
+    let body = program.main().body;
+    let read = Read::of(&mut program, body);
+    let plan = rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with(
+        &read.graph, device, &RewriteOptions { use_cost_gate: false, ..Default::default() },
+        |rep, _| read.can_splice(&program, rep),
+    ).map_err(|why| Error::internal(why.to_string()))?;
+    splice_group(&mut program, &read, &plan.replacements)?;
+    program.checked()
 }
 
 /// The bodies a device runs as code, from the main one: those of loops, branches, calls and of what devices do by

@@ -173,8 +173,11 @@ def main(rows_path, out_path, graph_path=None):
     native = [obs for obs in observations if obs["family"] != "fused"]
     print(json.dumps(dict(kept=len(observations), compared=len(native), dropped=dropped)))
     examples = [fields(obs) for obs in native]
-    graphs = [dict(node_features=obs["node_features"], global_features=obs["features"], edges=obs["edges"])
-              for obs in native]
+    graphs = [
+        dict(node_features=obs["node_features"], global_features=obs["features"],
+             edges=[(source, destination) for source, destination in obs["edges"]])
+        for obs in native
+    ]
     workers = len(os.sched_getaffinity(0))
     for split in ("group", "sku", "cell"):
         estimates = rime.ResidualCalibrator.compare_schedules(

@@ -1434,8 +1434,11 @@ mod tests {
             vec![FusionShape::new(FusionDtype::Bf16, [rows.into(), out_n.into()])],
         );
         g.outputs = vec![gmm[0]];
-        let rw = crate::fusion_wire::rewrite_graph_admitted(&g, b300, &RewriteOptions::default())
-            .expect("rms split rewrite must succeed");
+        // A certificate compares *both* legal schedules. The default
+        // gate would discard one before we can certify the ordering.
+        let rw = crate::fusion_wire::rewrite_graph_admitted_standalone_with(
+            &g, b300, &RewriteOptions { use_cost_gate: false, ..Default::default() }, |_, _| true,
+        ).expect("rms split rewrite must succeed");
         assert_eq!(rw.replacements.len(), 2);
         let rep_to_wire = |rep: &rime_fusion::ir::Replacement| {
             let to_desc = |s: &rime_fusion::ir::SlotShape| {
@@ -1446,7 +1449,7 @@ mod tests {
                 };
                 desc(dt, s.composite_dims.clone())
             };
-            let attrs = rep
+            let attrs: Vec<_> = rep
                 .attrs
                 .iter()
                 .map(|(k, v)| {
@@ -1477,7 +1480,8 @@ mod tests {
             .find(|r| r.composite_name == COMPOSITE_STAGE4_GEMM)
             .expect("hooked gemm replacement");
         let (sn_ops, sn_rets, sn_attrs) = rep_to_wire(split_norm_rep);
-        let (hg_ops, hg_rets, hg_attrs) = rep_to_wire(hooked_gemm_rep);
+        let (hg_ops, hg_rets, mut hg_attrs) = rep_to_wire(hooked_gemm_rep);
+        hg_attrs.push(("explicit".into(), AttrValue::Bool(true)));
         let (split_norm_k, _, split_norm_cfg) = plan_and_emit(COMPOSITE_ROW_NORM_FWD, sn_ops, sn_rets, sn_attrs);
         let (hooked_gemm_k, hooked_gemm_s, _) = plan_and_emit(COMPOSITE_STAGE4_GEMM, hg_ops, hg_rets, hg_attrs);
 

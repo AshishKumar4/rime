@@ -9696,7 +9696,15 @@ impl RowPriceSpec {
     }
 }
 
-/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory (including per-CTA
+/// Zero slots means a launch would have to spill at this register demand.
+fn row_register_slots(facts: &NvidiaTargetFacts, threads: u32, regs: u32) -> i64 {
+    let allocated = crate::codegen::rows::quantize::row_alloc_regs_per_thread(regs);
+    u64::from(facts.block_registers)
+        .checked_div(u64::from(threads) * u64::from(allocated))
+        .map_or(i64::MAX, |n| n as i64)
+}
+
+/// Resident CTAs per SM for a row launch bounded by threads, shared memory (including per-CTA
 /// hardware reservation), live registers, and the SM resident-block ceiling.
 fn rows_resident(
     facts: &NvidiaTargetFacts,
@@ -9709,12 +9717,7 @@ fn rows_resident(
     let by_memory = u64::from(facts.smem_per_sm)
         .checked_div(cta_smem)
         .map_or(i64::MAX, |v| v as i64);
-    let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(live_regs);
-    let by_regs = if alloc_regs > 0 {
-        i64::from(facts.block_registers / threads.max(1).saturating_mul(alloc_regs).max(1))
-    } else {
-        i64::MAX
-    };
+    let by_regs = row_register_slots(facts, threads, live_regs);
     let by_blocks = i64::from(facts.resident_blocks.max(1));
     Ok(by_threads.min(by_memory).min(by_regs).min(by_blocks).max(1))
 }
@@ -11262,78 +11265,51 @@ pub fn cheapest_row_spec(
         RowPriceSpec::Router(rt, ro)
             if router_warp_grouped(rt, ro, 1, cols) && !(rt.emit_counts && !ro.atomic_counts)
     )) && !candidates.is_empty();
-    let count = finalist_count(facts);
-    let mut shortlist = Vec::new();
-    let (mut least, mut best) = if prefer_candidate_order {
-        (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock))
-    } else {
-        let own = row_launch_work(spec, rows, cols, facts).and_then(
-            |(work, programs, threads, shared, live_regs)| {
-                let resident =
-                    rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
-                let key = score_launch(
-                    facts,
-                    "rows",
-                    work,
-                    (programs, resident, threads, shared),
-                    live_regs,
-                    rank_key,
-                )
-                .map_err(RowSpecError::Legalize)?;
-                Ok((threads, key))
-            },
-        );
-        match own {
-            Ok((threads, key)) if candidates.is_empty() || candidates.contains(&(threads / 32)) => {
-                if count > 1 {
-                    shortlist.push((key, threads));
-                }
-                (key, Ok(spec.with_threads(threads)))
+    // The calibrated runtime assumes all live values fit. A block that
+    // exceeds the register file can only launch with extra local traffic.
+    // Keep it behind every resident alternative, including for the oracle.
+    // Explicit pins remain legal and are certified against their own PTX.
+    let mut ranked = Vec::new();
+    let mut first_error = None;
+    let own = (!prefer_candidate_order).then_some(spec);
+    for candidate in own.into_iter().chain(candidates.iter().map(|&w| spec.with_threads(w * 32))) {
+        let (work, programs, threads, shared, regs) = match row_launch_work(candidate, rows, cols, facts) {
+            Ok(launch) => launch,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
             }
-            Ok(_) => (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock)),
-            Err(err) => (f64::INFINITY, Err(err)),
+        };
+        if !candidates.is_empty() && !candidates.contains(&(threads / 32)) {
+            continue;
         }
+        if ranked.iter().any(|&(_, _, n)| n == threads) {
+            continue;
+        }
+        let resident = rows_resident(facts, threads, shared, regs).map_err(RowSpecError::Legalize)?;
+        let key = score_launch(facts, "rows", work, (programs, resident, threads, shared), regs, rank_key)
+            .map_err(RowSpecError::Legalize)?;
+        let spills = row_register_slots(facts, threads, regs) == 0;
+        ranked.push((spills, key, threads));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let Some(&(spill, _, first)) = ranked.first() else {
+        return Err(first_error.unwrap_or(RowSpecError::InvalidThreadsPerBlock));
     };
-    let mut first_err = None;
-    for warps in candidates {
-        let threads = warps * 32;
-        let candidate = spec.with_threads(threads);
-        match row_plan_rank_key(candidate, rows, cols, facts) {
-            Ok(key) => {
-                if count > 1 && !shortlist.iter().any(|&(_, t)| t == threads) {
-                    shortlist.push((key, threads));
-                }
-                if key < least {
-                    (least, best) = (key, Ok(candidate));
-                }
-            }
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
+    let count = finalist_count(facts);
+    if count == 1 {
+        return Ok(spec.with_threads(first));
     }
-    if shortlist.len() > 1 {
-        shortlist.sort_by(|a, b| a.0.total_cmp(&b.0));
-        shortlist.truncate(count);
-        if let Some((_, selected)) = select_tile(&shortlist, |&(_, threads)| {
-            let (work, programs, threads, shared, regs) = row_launch_work(spec.with_threads(threads), rows, cols, facts)?;
-            let resident = rows_resident(facts, threads, shared, regs).map_err(RowSpecError::Legalize)?;
-            score_launch(facts, "rows", work, (programs, resident, threads, shared), regs,
-                |sku, _, launches, analytic| finalist(sku, "rows", launches, analytic,
-                    vec![rows, cols], vec![threads]))
-                .map_err(RowSpecError::Legalize)
-        }, |_| RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable))? {
-            return Ok(spec.with_threads(selected));
-        }
-    }
-    if best.is_err() && prefer_candidate_order
-        && let Some(err) = first_err
-    {
-        return Err(err);
-    }
-    best
+    let end = ranked.partition_point(|&(over, _, _)| spill == over).min(count);
+    let winner = select_tile(&ranked[..end], |&(_, _, threads)| {
+        let (work, programs, threads, shared, regs) = row_launch_work(spec.with_threads(threads), rows, cols, facts)?;
+        let resident = rows_resident(facts, threads, shared, regs).map_err(RowSpecError::Legalize)?;
+        score_launch(facts, "rows", work, (programs, resident, threads, shared), regs,
+            |sku, _, launches, analytic| finalist(sku, "rows", launches, analytic,
+                vec![rows, cols], vec![threads]))
+            .map_err(RowSpecError::Legalize)
+    }, |_| RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
+    Ok(spec.with_threads(winner.expect("the first schedule is shortlisted").2))
 }
 
 #[cfg(test)]
@@ -13510,6 +13486,30 @@ mod tests {
             row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, mixed_opts), 512, 256, &sm103).unwrap();
         assert_eq!(mixed_work.device_bytes - row_cot_work.device_bytes, 264_704.0);
         assert_eq!(mixed_work.conversions - row_cot_work.conversions, elems * 3.0);
+    }
+
+    #[test]
+    fn folded_gradients_rank_only_blocks_with_room_for_their_registers() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let options = MixedSourcesOptions {
+            backward: true, last_partial: true, emit_stream: true, table_rows: 8, want_dweights: true,
+        };
+        let spec = RowPriceSpec::MixedSources(MixedSourcesSpec {
+            target_sm: facts.target_sm, io_dtype: ReductionIoDType::Bf16,
+            kind: crate::codegen::rows::plan::MixedSourcesKind::Anchored, sources: 4, scaled: true,
+            has_known: true, has_valid: true, shifted: true, accurate: false, uses_pdl: true,
+            threads_per_block: 0, row_width_hint: 512,
+        }, options);
+        let selected = cheapest_row_spec(spec, 32, 512, &facts).unwrap();
+        let key = row_plan_rank_key(selected, 32, 512, &facts).unwrap();
+        let registers = mixed_sources_est_regs(options);
+        assert!(selected.requested_threads() * registers <= facts.block_registers);
+        for warps in row_candidate_warps(spec, 32, 512, &facts) {
+            let threads = warps * 32;
+            if registers * threads <= facts.block_registers {
+                assert!(key <= row_plan_rank_key(spec.with_threads(threads), 32, 512, &facts).unwrap());
+            }
+        }
     }
 
     #[test]

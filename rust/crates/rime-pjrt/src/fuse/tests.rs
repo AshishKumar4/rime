@@ -3858,7 +3858,10 @@ fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
     let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
-    let compiled = compile(program, &Options::default(), &target).unwrap();
+    let split = crate::fusion::ungated_main(&program, device).unwrap();
+    let selected = compile(program, &Options::default(), &target).unwrap();
+    assert!(selected.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
+    let compiled = compile(split, &Options::default(), &target).unwrap();
     compiled.program.clone().checked().unwrap();
     let norm = compiled.steps.iter().find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.row_norm_fwd")).unwrap();
     let product = compiled.steps.iter().find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.gemm")).unwrap();
@@ -7706,19 +7709,23 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let gb = mb.op(0, Op::Dot(dot_nk.clone()), &[ynb, wgb], (Element::F32, &[rows_b, nh_b]));
         let ub = mb.op(0, Op::Dot(dot_nk), &[ynb, wub], (Element::F32, &[rows_b, nh_b]));
         let ob = raw_f32_swiglu_in(&mut mb, 0, gb, ub, &[rows_b, nh_b]);
-        let dev_b = compile(mb.returns(&[ob, msqb]), &Options::default(), &full_b300)
+        let graph_b = mb.returns(&[ob, msqb]);
+        let forced = crate::fusion::ungated_main(&graph_b, full_b300.device.unwrap()).unwrap();
+        let dev_b = compile(graph_b, &Options::default(), &full_b300)
             .expect("dev B300 cost-gated rms+dense swiglu");
         assert_eq!(
             launch_names(&dev_b),
             vec!["rime.row_norm_fwd", "rime.gemm"],
-            "B300 default-cost RMSNorm -> SwiGLU must fuse into [stats_only, rime.gemm], got {:?}",
+            "B300 must keep one norm and a single packed product, got {:?}",
             launch_names(&dev_b)
         );
-        assert!(
-            dev_b.workspace <= rows_b * 8,
-            "B300 default-cost RMSNorm -> SwiGLU must avoid [18944,1024] materialized norm, got {}",
-            dev_b.workspace
-        );
+        // Reusing the materialized norm preserves TMA and the deeper
+        // pipeline. The split remains a lower-workspace legal alternative.
+        assert!(dev_b.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows_b, cols_b]));
+        let split = compile(forced, &Options::default(), &full_b300).unwrap();
+        assert_eq!(launch_names(&split), launch_names(&dev_b));
+        assert!(split.workspace <= rows_b * 8, "split RMSNorm workspace {}", split.workspace);
+        assert!(!split.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows_b, cols_b]));
 
         let mut m = Maker::new(207401);
         let x = m.param(Element::Bf16, &[128, 128]);
