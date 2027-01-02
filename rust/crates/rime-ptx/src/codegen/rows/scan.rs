@@ -2688,29 +2688,36 @@ mod tests {
             let lanes = u32::from(channel_vec_lanes(u64::from(channels)));
             let gx = u64::from(channels).div_ceil(u64::from(threads) * u64::from(lanes)) as u32;
             let probe_cx = gx - cta_from_end;
-            let mut body = vec![
-                "ld.param.u64 %rd_v, [p_visits];".into(),
-                "ld.param.u64 %rd_l, [p_last];".into(),
-                "ld.param.u32 %r_channels, [p_channels];".into(),
-                "ld.param.u32 %r_in_cx, [p_cx];".into(),
-                "ld.param.u32 %r_in_gx, [p_gx];".into(),
-            ];
-            emit_channel_grid_walk(&mut body, threads, lanes, "%r_in_cx", "%r_in_gx", |body, lanes| {
-                body.extend([
-                    "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
-                    "shl.b64 %rd_ptr, %rd_ptr, 2;".into(),
-                    "add.u64 %rd_ptr, %rd_v, %rd_ptr;".into(),
-                    "ld.global.u32 %r_rem, [%rd_ptr];".into(),
-                    format!("add.u32 %r_rem, %r_rem, {lanes};"),
-                    "st.global.u32 [%rd_ptr], %r_rem;".into(),
-                    "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
-                    "shl.b64 %rd_ptr, %rd_ptr, 3;".into(),
-                    "add.u64 %rd_ptr, %rd_l, %rd_ptr;".into(),
-                    "st.global.u64 [%rd_ptr], %rd_c_idx;".into(),
-                ]);
+            let mut stmts = Vec::<Line>::new();
+            for (dst, param, ty) in [
+                ("%rd_v", "p_visits", PtxTy::U64), ("%rd_l", "p_last", PtxTy::U64),
+                ("%r_channels", "p_channels", PtxTy::U32), ("%r_in_cx", "p_cx", PtxTy::U32),
+                ("%r_in_gx", "p_gx", PtxTy::U32),
+            ] {
+                stmts.emit(Line::instruction(Typed::Load {
+                    space: ins::Space::Param, ty, dst: vec![dst.into()],
+                    addr: ins::Addr { base: ins::Operand::Symbol(param.into()), offset: 0 },
+                }));
+            }
+            emit_channel_grid_walk(&mut stmts, threads, lanes, "%r_in_cx", "%r_in_gx", |body, lanes| {
+                for (base, shift, ty, value) in [
+                    ("%rd_v", 2, PtxTy::U32, "%r_rem"), ("%rd_l", 3, PtxTy::U64, "%rd_c_idx"),
+                ] {
+                    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ptr", [vreg_op("%r_tid")]));
+                    body.emit(Line::scalar(Alu::ShlB64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(shift)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(base), vreg_op("%rd_ptr")]));
+                    if ty == PtxTy::U32 {
+                        body.emit(Line::instruction(Typed::Load {
+                            space: ins::Space::Global, ty, dst: vec![value.into()], addr: "%rd_ptr".into(),
+                        }));
+                        body.emit(Line::scalar(Alu::AddU32, value, [vreg_op(value), imm(lanes.into())]));
+                    }
+                    body.emit(Line::instruction(Typed::Store {
+                        space: ins::Space::Global, ty, src: vec![vreg_op(value)], addr: "%rd_ptr".into(),
+                    }));
+                }
             });
-            body.push("ret;".into());
-            let stmts = crate::codegen::inst::parse_ptx_body(&body).expect("parse channel walk probe");
+            stmts.emit(Line::instruction(Typed::Ret));
             let args = [
                 ("p_visits", ParamVal::Buf(0)),
                 ("p_last", ParamVal::Buf(1)),
