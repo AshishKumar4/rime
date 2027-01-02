@@ -2750,13 +2750,14 @@ private theorem validate_tma_packing_spec (spec : rime_ptx.rime_cute.copy.TmaTil
     step with padded_type_exact spec.data_type as ⟨padded, hp⟩
     cases padded
     · simp only [Bool.false_eq_true, ↓reduceIte]
+      have validPacking : packingValid spec := ⟨hrank, by simp [← hp]⟩
       step as ⟨bw⟩
       cases bw
-      · simp [WP.spec_ok, packingValid, hrank, ← hp]
+      · simp [WP.spec_ok, validPacking]
       · simp only [↓reduceIte]
         apply WP.spec_bind (core.num.U64.is_multiple_of.spec extent 2#u64)
         intro valid _
-        cases valid <;> simp [WP.spec_ok, packingValid, hrank, ← hp]
+        cases valid <;> simp [WP.spec_ok, validPacking]
     · simp only [↓reduceIte]
       apply WP.spec_bind (core.num.U64.is_multiple_of.spec extent 128#u64)
       intro valid hvalid
@@ -2966,11 +2967,10 @@ theorem validate_tma_tiled_spec_sound
     step with validate_tma_packing_spec spec as ⟨packed, hpacked⟩
     cases packed
     case Err e =>
-      simp [core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
+      simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
     rename_i packed_unit
     cases packed_unit
-    simp only [core.result.Result.Insts.CoreOpsTry.branch, lift, bind_ok]
+    simp only [bind_ok]
     have hrcast : (UScalar.cast .Usize spec.rank).val = spec.rank.val := cast_u32_usize spec.rank
     -- Step 2: validate_tma_dims
     have hdims : codegen.tma.validate_tma_dims spec (UScalar.cast .Usize spec.rank) ⦃ rd =>

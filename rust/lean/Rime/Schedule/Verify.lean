@@ -5625,7 +5625,7 @@ theorem worker_waves_spec (tiles workers worker : Std.U64) :
       step as ⟨q, h₂⟩
       have hq : q.val ≤ d.val := by rw [h₂]; exact Nat.div_le_self _ _
       step as ⟨r, h₃⟩
-      intro i
+      rename_i i
       have hi : i < r.val ↔ i ≤ q.val := by omega
       rw [hi, h₂, Nat.le_div_iff_mul_le hp]
       omega
