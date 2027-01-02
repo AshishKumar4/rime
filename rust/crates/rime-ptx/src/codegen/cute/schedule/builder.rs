@@ -1,6 +1,5 @@
 //! Typed launch parameters, view placement, and schedule construction.
 
-use super::ScheduleLowerError;
 use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm};
 use crate::codegen::ir::PtxType as PtxTy;

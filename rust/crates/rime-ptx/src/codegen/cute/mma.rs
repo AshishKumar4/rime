@@ -458,6 +458,30 @@ pub(crate) fn emit_fragment_product(
     emit_mma_sync_atom(body, dtype, &acc, &a, &b, &acc, scale);
 }
 
+/// Pipeline pairs of eight-column products. One transposed load feeds
+/// all resident left fragments before its register bank is recycled.
+pub(crate) fn paired_columns(
+    body: &mut Vec<crate::codegen::inst::PtxStmt>, dtype: MmaDType, pairs: u32,
+    fragments: &[(&str, [&str; 4])],
+    load: impl Fn(&mut Vec<crate::codegen::inst::PtxStmt>, u32, usize),
+) {
+    load(body, 0, 0);
+    for p in 0..pairs {
+        let current = p as usize & 1;
+        if p + 1 < pairs { load(body, p + 1, current ^ 1); }
+        let bank = if current == 0 {
+            [["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"]]
+        } else {
+            [["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"]]
+        };
+        for (j, rhs) in bank.into_iter().enumerate() {
+            for &(out, lhs) in fragments {
+                emit_fragment_product(body, dtype, (out, p * 8 + j as u32 * 4), lhs, rhs, MmaSyncScale::None);
+            }
+        }
+    }
+}
+
 /// Destination registers populated by [`emit_mma_sync_coords`].
 #[derive(Debug, Clone, Copy)]
 pub struct MmaSyncCoordRegs<'a> {

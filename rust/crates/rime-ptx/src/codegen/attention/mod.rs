@@ -48,7 +48,7 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    GeneratedKernel, MmaDType, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, swizzle_lbo_sbo,
     swizzle_mn_major_lbo_sbo,
@@ -8526,6 +8526,15 @@ fn issue_warpgroup_roles(pipeline: &Pipeline, spec: &AttentionCodegenSpec) -> Re
             transfer(body, PtxTy::F32, ("%r_p_rows", 0), &["%f_alpha0", "%f_alpha1"]);
         }
     };
+    let hand_over = |body: &mut Vec<Line>, final_rows: bool, tag: &str| {
+        body.emit(Line::scalar(Alu::XorB32, "%r_p_wait", [vreg_op("%r_p_phase"), imm(1)]));
+        body.emit(Line::Label(format!("L_H_SLOT_FREE_{tag}")));
+        body.emit(Line::instruction(Typed::MbarTryWait { scope: ins::Scope::Cta, pred: "%p_arr".into(), addr: ins::Addr { base: vreg_op("%r_p_slot"), offset: (slot_full_at + 8) as i64 }, parity: vreg_op("%r_p_wait") }));
+        body.emit(Line::guarded("%p_arr", true, Typed::Bra { target: format!("L_H_SLOT_FREE_{tag}") }));
+        handoff(body, true, final_rows);
+        body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr { base: vreg_op("%r_p_slot"), offset: (slot_full_at) as i64 }, expect_tx: None }));
+        body.emit(Line::scalar(Alu::XorB32, "%r_p_phase", [vreg_op("%r_p_phase"), imm(1)]));
+    };
     let multiply_values = |body: &mut Vec<Line>, v: &str| {
         WarpgroupProduct { dtype: spec.dtype, atom: pv_atom, output: ("%f_o", 0), accumulate: true }.staged(
             body, values.k, WarpgroupLeft::Registers("%r_p"),
@@ -8925,15 +8934,6 @@ fn issue_warpgroup_roles(pipeline: &Pipeline, spec: &AttentionCodegenSpec) -> Re
             }
             // The warpgroup that scores 64 rows hands what the other parts take of a tile (or at the end, the rows' totals) once
             // they took the last: each thread its words, from its place among the 128.
-            let hand_over = |body: &mut Vec<Line>, final_rows: bool, tag: &str| {
-                body.emit(Line::scalar(Alu::XorB32, "%r_p_wait", [vreg_op("%r_p_phase"), imm(1)]));
-                body.emit(Line::Label(format!("L_H_SLOT_FREE_{tag}")));
-                body.emit(Line::instruction(Typed::MbarTryWait { scope: ins::Scope::Cta, pred: "%p_arr".into(), addr: ins::Addr { base: vreg_op("%r_p_slot"), offset: (slot_full_at + 8) as i64 }, parity: vreg_op("%r_p_wait") }));
-                body.emit(Line::guarded("%p_arr", true, Typed::Bra { target: format!("L_H_SLOT_FREE_{tag}") }));
-                handoff(body, true, final_rows);
-                body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr { base: vreg_op("%r_p_slot"), offset: (slot_full_at) as i64 }, expect_tx: None }));
-                body.emit(Line::scalar(Alu::XorB32, "%r_p_phase", [vreg_op("%r_p_phase"), imm(1)]));
-            };
             // The barrier that frees a stage's values: the values' own on their ring, else the stage's.
             let values_empty = if values_ring { "%r_vempty_bar" } else { "%r_empty_bar" };
             // The wait for a stage's values, at `bar` in phase `phase`, where they have a ring of their own: the keys' wait took
@@ -9875,26 +9875,9 @@ fn issue_warp_roles(pipeline: &Pipeline, spec: &AttentionCodegenSpec, uses_tma: 
                                     "%r_ld_b",
                                 );
                             };
-                            emit_v_x4(body, 0, 0);
-                            for p in 0..o_pairs {
-                                let cur = (p as usize) & 1;
-                                if p + 1 < o_pairs {
-                                    emit_v_x4(body, p + 1, cur ^ 1);
-                                }
-                                let (lo_b, hi_b) = if cur == 0 {
-                                    (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
-                                } else {
-                                    (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
-                                };
-                                for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
-                                    let n_tile = p * 2 + sub;
-                                    let d0 = format!("%f_o{}", n_tile * 4);
-                                    let d1 = format!("%f_o{}", n_tile * 4 + 1);
-                                    let d2 = format!("%f_o{}", n_tile * 4 + 2);
-                                    let d3 = format!("%f_o{}", n_tile * 4 + 3);
-                                    emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p_fragment, &b_regs, &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
-                                }
-                            }
+                            crate::codegen::cute::mma::paired_columns(
+                                body, spec.dtype, o_pairs, &[("%f_o", p_fragment)], emit_v_x4,
+                            );
                         } else {
                             for n_tile in 0..o_n_tiles {
                                 let n_col_byte = n_tile * n8_bytes;
@@ -10332,6 +10315,7 @@ fn issue_reused_panel(
     let pack_op = Alu::pack_16x2(spec.dtype != MmaDType::F16);
     let multi_kv_tile = mask_may_walk_multiple_tiles(true, spec.walk_mask(), scores.m, scores.n, 1);
     let qk_double_b = s_regs < 64;
+    let [row0, row1, row2, row3] = ["0", "1", "2", "3"].map(|s| surface::query_row(spec, s));
     let causal_remap = can_causal_fwd_grid_remap(spec);
     let body = pipeline.issue(
         |body| {
@@ -10519,7 +10503,6 @@ fn issue_reused_panel(
             // 4. Online softmax + lazy rescale + register-packed P for each 16-row fragment sequentially,
             //    so `%f_s` dies into `%r_p` (`-32` regs) before `%f_t` runs its score-max/mask/pack pass.
             //    Recompute `%r_q_tok1/2/3` locally inside each fragment's cut branch instead of holding 3 extra live regs.
-            let [row0, row1, row2, row3] = ["0", "1", "2", "3"].map(|s| surface::query_row(spec, s));
             let frag_specs = [
                 (0u32, "%f_s", "%f_o", "%r_p", (0u32, 8u32, "%r_q_tok", "%r_q_tok1", &row0, &row1), ("%f_m0", "%f_m1"), ("%f_l0", "%f_l1")),
                 (1u32, "%f_t", "%f_u", "%r_q", (16u32, 24u32, "%r_q_tok2", "%r_q_tok3", &row2, &row3), ("%f_m2", "%f_m3"), ("%f_l2", "%f_l3")),
@@ -10731,26 +10714,13 @@ fn issue_reused_panel(
                     let b = if bank == 0 { ["%r_b0", "%r_b1", "%r_b2", "%r_b3"] } else { ["%r_b4", "%r_b5", "%r_b6", "%r_b7"] };
                     crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: true }, &b, "%r_ld_b");
                 };
-                emit_v_x4(body, 0, 0);
-                for p in 0..o_pairs {
-                    let cur = (p as usize) & 1;
-                    if p + 1 < o_pairs {
-                        emit_v_x4(body, p + 1, cur ^ 1);
-                    }
-                    let (lo_b, hi_b) = if cur == 0 {
-                        (["%r_b0", "%r_b1"], ["%r_b2", "%r_b3"])
-                    } else {
-                        (["%r_b4", "%r_b5"], ["%r_b6", "%r_b7"])
-                    };
-                    for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
-                        let nt = p * 2 + sub;
-                        let r = nt * 4;
-                        emit_fragment_product(body, spec.dtype, ("%f_o", r), p0_regs.each_ref().map(String::as_str), b_regs, MmaSyncScale::None);
-                        if two_frag {
-                            emit_fragment_product(body, spec.dtype, ("%f_u", r), p1_regs.each_ref().map(String::as_str), b_regs, MmaSyncScale::None);
-                        }
-                    }
-                }
+                let fragments = [
+                    ("%f_o", p0_regs.each_ref().map(String::as_str)),
+                    ("%f_u", p1_regs.each_ref().map(String::as_str)),
+                ];
+                crate::codegen::cute::mma::paired_columns(
+                    body, spec.dtype, o_pairs, &fragments[..m_frags as usize], emit_v_x4,
+                );
             }
             // 7. Release `V[t]` via `bar.sync 0`, launch `V[t+1]` BEFORE waiting on `K[t+1]` (`NeededWaits`:
             //    `V[t+1]` does not depend on `K[t+1]`), then wait only for `K[t+1]` (`wait_group 1`) while `V[t+1]`
@@ -10941,6 +10911,7 @@ fn issue_reused_panel(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::codegen::ir::PtxKernel;
     use crate::codegen::ir::KernelDirectives;
     /// The merge of the vector kernels' split decode `req` plans for `target_sm` (its splits), of no sinks or carried
     /// state.
