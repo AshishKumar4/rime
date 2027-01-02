@@ -1170,13 +1170,7 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_live", [vreg_op("%r_c"), vreg_op("%r_C")]));
         }
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_c", [vreg_op("%r_c")]));
-        body.push(format!("mul.wide.u32 %rd_prog, %r_b, {};", layout.spans));
-        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op("%r_span")]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_prog", [vreg_op("%rd_prog"), vreg_op("%rd_el")]));
-        body.push(format!("mul.lo.u64 %rd_prog, %rd_prog, {};", layout.blocks));
-        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op("%r_blk")]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_prog", [vreg_op("%rd_prog"), vreg_op("%rd_el")]));
-        body.emit(Line::scalar(Alu::MulWideU32, "%rd_lane", [vreg_op("%r_tid"), imm((layout.vec * 4) as u64)]));
+        super::emit_program_offset(body, layout.spans, layout.blocks, layout.vec);
     }
 
     /// `%rd_ptr`: a `[B, C, width]` fp32 row's first cell at the program's row and the thread's first channel.

@@ -1583,13 +1583,7 @@ fn emit_backward_program(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, lay
             body.emit(Line::scalar(Alu::AndPred, &format!("%p_g{index}"), [vreg_op(&format!("%p_g{index}")), vreg_op("%p_sel")]));
         }
     }
-    body.push(format!("mul.wide.u32 %rd_prog, %r_b, {};", layout.spans));
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op("%r_span")]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_prog", [vreg_op("%rd_prog"), vreg_op("%rd_el")]));
-    body.push(format!("mul.lo.u64 %rd_prog, %rd_prog, {};", layout.blocks));
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_el", [vreg_op("%r_blk")]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_prog", [vreg_op("%rd_prog"), vreg_op("%rd_el")]));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_lane", [vreg_op("%r_tid"), imm((layout.vec * 4) as u64)]));
+    super::emit_program_offset(body, layout.spans, layout.blocks, layout.vec);
     body.push(format!(
         "mul.lo.u64 %rd_el, %rd_prog, {};",
         u64::from(conv1d_sum_slots(spec.req)) * block_row_bytes(layout)

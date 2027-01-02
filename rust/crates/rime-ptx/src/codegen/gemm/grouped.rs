@@ -1184,20 +1184,7 @@ fn build_gmm_hopper(
     body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_MBAR_DONE".into() }));
     let full_arrivals =
         staging.loaded_arrivals(tx_bytes > 0) + if a_copied { 2 * SETTLE_THREADS } else { 0 };
-    for s in 0..stages {
-        let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
-        body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
-        ));
-        staging.emit_bar_init(&mut body, s);
-    }
-    body.emit(Line::Label("L_MBAR_DONE".into()));
-    body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-    body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_prod", [vreg_op("%r_wg"), imm(0)]));
-    body.emit(Line::guarded("%p_prod", true, Typed::Bra { target: "L_CONSUMER".into() }));
+    staging.begin_producer(&mut body, stages, full_arrivals, consumer_wgs);
 
     // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, all lanes of warp 0 fetch rows TMA
     // cannot load, and warps 1..3 (96 threads) settle fetched rows (or warps 2..3 copy gathered A).
@@ -2101,20 +2088,7 @@ fn build_gmm_mma_sync(
                         }
                         for ni in 0..n_atoms {
                             if is_block_scaled_in {
-                                let half_atoms = n_atoms / 2;
-                                let (ni_eff, is_up_a) = if is_gated && ni >= half_atoms {
-                                    (ni - half_atoms, true)
-                                } else {
-                                    (ni, false)
-                                };
-                                body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_cbase_tile"), vreg_op("%r_grp")]));
-                                if ni_eff > 0 {
-                                    body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), imm((ni_eff * 8) as u64)]));
-                                }
-                                if is_up_a {
-                                    body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), vreg_op("%r_ldo")]));
-                                }
-                                body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op("%r_gcol"), vreg_op("%r_N")]));
+                                super::epilogue::scale_column(body, ni, n_atoms, is_gated);
                                 emit_load_block_scale_word(
                                     body, "%rd_sfb", "%r_gcol", "%p_col_ok", "%r_kblk", "%r_kblks", None,
                                     scale_vec, fast_u32_scales, spec.input_tiled_scales || call.b_tiled_scales,
@@ -5392,6 +5366,17 @@ fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
     );
 }
 
+fn emit_tgmm_lane_origin(body: &mut impl ins::EmitPtx, warp_m: u32, warp_n: u32) {
+    body.emit(Line::scalar(Alu::AndB32, "%r_ln", [vreg_op("%r_tid"), imm(31)]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_grp", [vreg_op("%r_ln"), imm(2)]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_pr", [vreg_op("%r_ln"), imm(3)]));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_pr", [vreg_op("%r_pr"), imm(1)]));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_rbase", [vreg_op("%r_wmi"), imm(warp_m.into()), vreg_op("%r_grp")]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_rbase", [vreg_op("%r_nbase"), vreg_op("%r_rbase")]));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_cbase", [vreg_op("%r_wni"), imm(warp_n.into()), vreg_op("%r_pr")]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_cbase", [vreg_op("%r_kbase"), vreg_op("%r_cbase")]));
+}
+
 /// A grouped `mma.sync` kernel gradient's 128-row step of blockwise FP8 (`StepScales1x128`) added into its sums: each
 /// accumulator (an `m16n8` atom's: rows `g`, `g + 8` of its warp's from `%r_nbase`, columns `2t`, `2t + 1` from
 /// `%r_kbase`) times its row's scale of the step (`sfa[step][row]`, `[M / 128, N]`) and its column's
@@ -5399,14 +5384,7 @@ fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
 /// columns past K add nothing.
 fn emit_promote_tgmm_mma_sync_step(body: &mut Vec<String>, (m_atoms, n_atoms): (u32, u32), (warp_m, warp_n): (u32, u32)) {
     body.emit(Line::scalar(Alu::ShrU32, "%r_step", [vreg_op("%r_t"), imm(7)]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_ln", [vreg_op("%r_tid"), imm(31)]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_grp", [vreg_op("%r_ln"), imm(2)]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_pr", [vreg_op("%r_ln"), imm(3)]));
-    body.emit(Line::scalar(Alu::ShlB32, "%r_pr", [vreg_op("%r_pr"), imm(1)]));
-    body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, %r_grp;"));
-    body.emit(Line::scalar(Alu::AddU32, "%r_rbase", [vreg_op("%r_nbase"), vreg_op("%r_rbase")]));
-    body.push(format!("mad.lo.u32 %r_cbase, %r_wni, {warp_n}, %r_pr;"));
-    body.emit(Line::scalar(Alu::AddU32, "%r_cbase", [vreg_op("%r_kbase"), vreg_op("%r_cbase")]));
+    emit_tgmm_lane_origin(body, warp_m, warp_n);
     for (base, extent, at) in [("%rd_sfa", "%r_N", "%rd_sfa_s"), ("%rd_sfb", "%r_K", "%rd_sfb_k")] {
         body.push(format!("mul.wide.u32 %rd_ep_off, %r_step, {extent};"));
         body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(2)]));
@@ -5501,13 +5479,7 @@ fn build_tgmm_mma_sync(
     body.emit(Line::scalar(Alu::AndB32, "%r_wni", [vreg_op("%r_w"), imm(1)]));
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
-    body.emit(Line::scalar(Alu::AndB32, "%r_l0", [vreg_op("%r_tid"), imm(15)]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_l1", [vreg_op("%r_tid"), imm(16)]));
-    body.emit(Line::scalar(Alu::MadLoU32, "%r_la", [vreg_op("%r_l0"), imm(row_bytes as u64), vreg_op("%r_l1")]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_l0", [vreg_op("%r_tid"), imm(7)]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_l1", [vreg_op("%r_tid"), imm(8)]));
-    body.emit(Line::scalar(Alu::ShlB32, "%r_l1", [vreg_op("%r_l1"), imm(1)]));
-    body.emit(Line::scalar(Alu::MadLoU32, "%r_lb", [vreg_op("%r_l0"), imm(row_bytes as u64), vreg_op("%r_l1")]));
+    super::epilogue::emit_matrix_byte_offsets(&mut body, row_bytes);
 
     // Blockwise FP8 (`StepScales1x128`): each 128-row step's products summed apart, then added into `%f_s*` times
     // its output rows' and columns' scales (`emit_promote_tgmm_mma_sync_step`).
@@ -5623,14 +5595,7 @@ fn build_tgmm_mma_sync(
         body.emit(Line::scalar(Alu::MulLoU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_dw_stride")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_acc_g", [vreg_op("%rd_acc_in"), vreg_op("%rd_ep_off")]));
     }
-    body.emit(Line::scalar(Alu::AndB32, "%r_ln", [vreg_op("%r_tid"), imm(31)]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_grp", [vreg_op("%r_ln"), imm(2)]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_pr", [vreg_op("%r_ln"), imm(3)]));
-    body.emit(Line::scalar(Alu::ShlB32, "%r_pr", [vreg_op("%r_pr"), imm(1)]));
-    body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, %r_grp;"));
-    body.emit(Line::scalar(Alu::AddU32, "%r_rbase", [vreg_op("%r_nbase"), vreg_op("%r_rbase")]));
-    body.push(format!("mad.lo.u32 %r_cbase, %r_wni, {warp_n}, %r_pr;"));
-    body.emit(Line::scalar(Alu::AddU32, "%r_cbase", [vreg_op("%r_kbase"), vreg_op("%r_cbase")]));
+    emit_tgmm_lane_origin(&mut body, warp_m, warp_n);
     if spec.epilogue_scales.has_b_column_scales {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op("%r_g"), vreg_op("%r_K")]));
         body.emit(Line::scalar(Alu::ShlB64, "%rd_ep_off", [vreg_op("%rd_ep_off"), imm(2)]));

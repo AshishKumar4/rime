@@ -14,7 +14,7 @@ use rime_schedule::ir::{
     ScheduleOp, TensorView, TpuCapabilities,
 };
 use rime_schedule::tile_graph::{
-    ProbabilityInput, PullbackOutput, ScoreTransform,
+    PullbackOutput, RecomputedPullback, ScoreTransform,
     ElementwiseBinOp, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
     TiledProgramReport, TiledScheduleLowerer, ViewTileMap,
 };
@@ -2193,14 +2193,8 @@ impl TpuEmitState {
                         }
                         return Ok(());
                     }
-                    if let ReduceKind::SoftmaxPullback {
-                        probability: ProbabilityInput::Recompute {
-                            gradient: dp_view, stats, save,
-                            scores: Some(ScoreTransform {
-                                mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
-                            }),
-                        }, output, ..
-                    } = red_kind {
+                    if let Some(RecomputedPullback { gradient: dp_view, stats, save, scores, output }) = red_kind.recomputed() {
+                        let ScoreTransform { mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2 } = scores;
                         let lse_view = stats.value;
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
                         let dst_loc = ctx.view_ssa[dst].clone();

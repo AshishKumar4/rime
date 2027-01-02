@@ -1539,6 +1539,17 @@ enum HopperDenseMode {
     Legacy,
 }
 
+fn tile_counts(body: &mut impl ins::EmitPtx, plan: GemmLaunchPlan) {
+    for (count, extent, tile) in [
+        ("%r_tm", "%r_M", plan.tile_m),
+        ("%r_tn", "%r_N", plan.tile_n),
+        ("%r_kt", "%r_K", plan.tile_k),
+    ] {
+        body.emit(Line::scalar(Alu::AddU32, count, [vreg_op(extent), imm((tile - 1).into())]));
+        body.emit(Line::scalar(Alu::DivU32, count, [vreg_op(count), imm(tile.into())]));
+    }
+}
+
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
 /// GEMM with planar-snake L2 swizzle, `StepScales1x128`, fused epilogues, and arbitrary `(M, N, K)`.
 fn build_stage4_hopper_wgmma(
@@ -1689,12 +1700,7 @@ fn build_stage4_hopper_wgmma(
     emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
     emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     staging.emit_setup(&mut body);
-    body.emit(Line::scalar(Alu::AddU32, "%r_tm", [vreg_op("%r_M"), imm((plan.tile_m - 1) as u64)]));
-    body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
-    body.emit(Line::scalar(Alu::AddU32, "%r_tn", [vreg_op("%r_N"), imm((plan.tile_n - 1) as u64)]));
-    body.push(format!("div.u32 %r_tn, %r_tn, {};", plan.tile_n));
-    body.emit(Line::scalar(Alu::AddU32, "%r_kt", [vreg_op("%r_K"), imm((plan.tile_k - 1) as u64)]));
-    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
+    tile_counts(&mut body, plan);
     body.emit(Line::scalar(Alu::MulLoU32, "%r_total_tiles", [vreg_op("%r_tm"), vreg_op("%r_tn")]));
     if dense_split_k {
         body.emit(Line::scalar(Alu::MovU32, "%r_kt_total", [vreg_op("%r_kt")]));
@@ -2608,12 +2614,7 @@ fn build_stage4_mma_sync(
     emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     emit_kbytes_from_k(&mut body, req.dtype, "%r_K", "%r_kbytes");
 
-    body.emit(Line::scalar(Alu::AddU32, "%r_tm", [vreg_op("%r_M"), imm((plan.tile_m - 1) as u64)]));
-    body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
-    body.emit(Line::scalar(Alu::AddU32, "%r_tn", [vreg_op("%r_N"), imm((plan.tile_n - 1) as u64)]));
-    body.push(format!("div.u32 %r_tn, %r_tn, {};", plan.tile_n));
-    body.emit(Line::scalar(Alu::AddU32, "%r_kt", [vreg_op("%r_K"), imm((plan.tile_k - 1) as u64)]));
-    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
+    tile_counts(&mut body, plan);
     if dense_split_k {
         super::ring::split_partition(&mut body, "%r_kt", splits);
     }
@@ -3496,20 +3497,7 @@ fn build_stage4_mma_sync(
                             } else {
                                 if is_block_scaled_in {
                                     // PTX §9.7.16.3 Figure 47 (`threadB = 0`): lane `4 * n` (quad `n`).
-                                    let half_atoms = n_atoms / 2;
-                                    let (ni_eff, is_up_a) = if is_swiglu && ni >= half_atoms {
-                                        (ni - half_atoms, true)
-                                    } else {
-                                        (ni, false)
-                                    };
-                                    body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_cbase_tile"), vreg_op("%r_grp")]));
-                                    if ni_eff > 0 {
-                                        body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), imm((ni_eff * 8) as u64)]));
-                                    }
-                                    if is_up_a {
-                                        body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), vreg_op("%r_ldo")]));
-                                    }
-                                    body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op("%r_gcol"), vreg_op("%r_N")]));
+                                    super::epilogue::scale_column(body, ni, n_atoms, is_swiglu);
                                     emit_load_block_scale_word(
                                         body,
                                         "%rd_sfb",

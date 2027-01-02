@@ -368,6 +368,20 @@ pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
     emit_pdl_barrier_exit(body, uses_pdl, Some(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true }));
 }
 
+/// Shared linear program index for the convolution and channel walks.
+pub(super) fn emit_program_offset(body: &mut impl crate::codegen::inst::EmitPtx, spans: u32, blocks: u32, width: u32) {
+    use crate::codegen::inst::{ScalarOp as S, immediate as n, register as r};
+    body.emit_all([
+        Line::scalar(S::MulWideU32, "%rd_prog", [r("%r_b"), n(spans.into())]),
+        Line::scalar(S::CvtU64U32, "%rd_el", [r("%r_span")]),
+        Line::scalar(S::AddU64, "%rd_prog", [r("%rd_prog"), r("%rd_el")]),
+        Line::scalar(S::MulLoU64, "%rd_prog", [r("%rd_prog"), n(blocks.into())]),
+        Line::scalar(S::CvtU64U32, "%rd_el", [r("%r_blk")]),
+        Line::scalar(S::AddU64, "%rd_prog", [r("%rd_prog"), r("%rd_el")]),
+        Line::scalar(S::MulWideU32, "%rd_lane", [r("%r_tid"), n((width * 4).into())]),
+    ]);
+}
+
 /// Emits a strided `for (idx = init; idx < limit; idx += step)` loop.
 pub(crate) fn emit_strided_u32_loop(
     body: &mut Vec<String>,

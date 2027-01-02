@@ -1335,6 +1335,7 @@ fn arch_blackwell_consumer() -> Architecture {
             issuers: str_vec(&["mma.sync"]),
             tma: true,
             dependent_launch: true,
+            block_scales: true,
             portable_max_cluster_ctas: portable_cluster,
             nonportable_max_cluster_ctas: nonportable_cluster,
             ..IsaLegality::default()

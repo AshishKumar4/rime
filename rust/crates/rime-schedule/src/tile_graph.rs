@@ -476,7 +476,28 @@ impl ScoreTransform {
     }
 }
 
+/// A pullback whose scores are transformed by the generic tile
+/// program. Ports consumed identically by tensor and scalar backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecomputedPullback {
+    pub gradient: BufferId,
+    pub stats: LogNormalizer,
+    pub save: Option<ProbabilityStore>,
+    pub scores: ScoreTransform,
+    pub output: PullbackOutput,
+}
+
 impl ReduceKind {
+    pub fn recomputed(self) -> Option<RecomputedPullback> {
+        match self {
+            Self::SoftmaxPullback {
+                probability: ProbabilityInput::Recompute { gradient, stats, save, scores: Some(scores) },
+                output, ..
+            } => Some(RecomputedPullback { gradient, stats, save, scores, output }),
+            _ => None,
+        }
+    }
+
     pub fn probability_store(self) -> Option<ProbabilityStore> {
         match self {
             Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { save, .. }, .. } => save,

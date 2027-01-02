@@ -38,7 +38,7 @@ use rime_schedule::ir::{
 };
 use rime_schedule::plan::checked_tmem_alloc_ncols;
 use rime_schedule::tile_graph::{
-    ProbabilityInput, PullbackOutput, ScoreTransform,
+    ProbabilityInput, PullbackOutput, RecomputedPullback, ScoreTransform,
     ChunkDecayMode, DrainMode, GridAxis, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment,
     TiledProgram, TiledProgramError, TiledScheduleLowerer, ViewTileMap,
     validate_tiled_program_with_access_plan,
@@ -8834,14 +8834,8 @@ fn lower_tiled_schedule_impl(
                     }
                     continue;
                 }
-                if let ReduceKind::SoftmaxPullback {
-                    probability: ProbabilityInput::Recompute {
-                        gradient: dp_view, stats, save,
-                        scores: Some(ScoreTransform {
-                            mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
-                        }),
-                    }, output, ..
-                } = red_kind {
+                if let Some(RecomputedPullback { gradient: dp_view, stats, save, scores, output }) = red_kind.recomputed() {
+                    let ScoreTransform { mask_view, bias_view, vis_view, scale_bits, kv_bounds_from, score_cfg, lse_log2 } = scores;
                     let lse_view = stats.value;
                     if !(rime_schedule::tile_graph::AttentionScoreConfig { lse_tail_view: None, ..score_cfg }).is_default() {
                         return Err(ScheduleLowerError::UnsupportedFeature(

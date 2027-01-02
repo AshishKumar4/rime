@@ -537,7 +537,12 @@ impl RowLaunch {
         let (params, formal_abi) = abi.build_abi(self.threads, [x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)], self.smem);
         plan_row_kernel(
             facts.target_sm, self.dtype, self.min_cta, self.uses_pdl, facts, (params, formal_abi),
-            crate::codegen::rows::primitives::RowDomain::Rows { operand: extent, axis: super::GridAxis::X },
+            match partial {
+                Some(result) => crate::codegen::rows::primitives::RowDomain::Partitions {
+                    operand: extent, rows: extent_scalar_rule(rows), result,
+                },
+                None => crate::codegen::rows::primitives::RowDomain::Rows { operand: extent, axis: super::GridAxis::X },
+            },
         )
     }
 }
@@ -1774,6 +1779,19 @@ pub(crate) fn emit_tiled_row_reduce_program_kernel(
     emit_verified_row_reduce_program_kernel(active.as_ref(), emitter, facts)
 }
 
+fn aligned_vector_limit(body: &mut impl ins::EmitPtx, vlen: u32) {
+    body.emit_all([
+        Line::scalar(Alu::AndB64, "%rd_al", [vreg_op("%rd_al"), imm(15)]),
+        Line::scalar(Alu::SetpEqU64, "%p_vec", [vreg_op("%rd_al"), imm(0)]),
+    ]);
+    let vec_shift = vlen.trailing_zeros();
+    body.emit_all([
+        Line::scalar(Alu::ShrU64, "%rd_vlim", [vreg_op("%rd_cols"), imm(vec_shift as u64)]),
+        Line::scalar(Alu::ShlB64, "%rd_vlim", [vreg_op("%rd_vlim"), imm(vec_shift as u64)]),
+    ]);
+    body.emit(Line::guarded("%p_vec", true, Typed::Scalar { op: Alu::MovU64, dst: "%rd_vlim".into(), srcs: vec![imm(0)] }));
+}
+
 fn emit_verified_row_reduce_program_kernel(
     prog: &TiledProgram,
     emitter: Emitter,
@@ -1968,16 +1986,7 @@ fn emit_verified_row_reduce_program_kernel(
         }
         emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), req_align);
     }
-    body.emit_all([
-        Line::scalar(Alu::AndB64, "%rd_al", [vreg_op("%rd_al"), imm(15)]),
-        Line::scalar(Alu::SetpEqU64, "%p_vec", [vreg_op("%rd_al"), imm(0)]),
-    ]);
-    let vec_shift = vlen.trailing_zeros();
-    body.emit_all([
-        Line::scalar(Alu::ShrU64, "%rd_vlim", [vreg_op("%rd_cols"), imm(vec_shift as u64)]),
-        Line::scalar(Alu::ShlB64, "%rd_vlim", [vreg_op("%rd_vlim"), imm(vec_shift as u64)]),
-    ]);
-    body.emit(Line::guarded("%p_vec", true, Typed::Scalar { op: Alu::MovU64, dst: "%rd_vlim".into(), srcs: vec![imm(0)] }));
+    aligned_vector_limit(&mut body, vlen);
     if uses_smem {
         body.emit_all([
             Line::scalar(Alu::MovU64, "%rd_smem", [ins::Operand::Symbol("smem_row".into())]),
@@ -2949,6 +2958,17 @@ pub(crate) fn emit_tiled_row_persistent_reduce_kernel(
     emit_verified_row_persistent_reduce_kernel(active.as_ref(), emitter, facts)
 }
 
+fn scalar_tail(body: &mut impl ins::EmitPtx, label: &str) {
+    body.emit_all([
+        Line::Label(label.to_owned()),
+        Line::scalar(Alu::SetpGeU64, "%p_done", [vreg_op("%rd_col"), vreg_op("%rd_cols")]),
+        Line::guarded("%p_done", false, Typed::Bra { target: "L_exit".into() }),
+        Line::scalar(Alu::CvtU32U64, "%r_soff", [vreg_op("%rd_col")]),
+        Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]),
+        Line::scalar(Alu::ShlB64, "%rd_coff4", [vreg_op("%rd_col"), imm(2)]),
+    ]);
+}
+
 fn emit_verified_row_persistent_reduce_kernel(
     prog: &TiledProgram,
     emitter: Emitter,
@@ -3733,16 +3753,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 &mut dummy_c2,
                 &mut dummy_c4,
             );
-            body.emit_all([
-                Line::scalar(Alu::AndB64, "%rd_al", [vreg_op("%rd_al"), imm(15)]),
-                Line::scalar(Alu::SetpEqU64, "%p_vec", [vreg_op("%rd_al"), imm(0)]),
-            ]);
-            let vec_shift = vlen.trailing_zeros();
-            body.emit_all([
-                Line::scalar(Alu::ShrU64, "%rd_vlim", [vreg_op("%rd_cols"), imm(vec_shift as u64)]),
-                Line::scalar(Alu::ShlB64, "%rd_vlim", [vreg_op("%rd_vlim"), imm(vec_shift as u64)]),
-            ]);
-            body.emit(Line::guarded("%p_vec", true, Typed::Scalar { op: Alu::MovU64, dst: "%rd_vlim".into(), srcs: vec![imm(0)] }));
+            aligned_vector_limit(&mut body, vlen);
             emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
                 if lanes == 1 {
                     scalar_reduce(body);
@@ -4119,16 +4130,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 Line::Label("L_fl_wpr_sc".into()),
             ]);
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_col", [vreg_op("%r_lane")]));
-            body.emit_all([
-                Line::Label("L_fl_wpr_slp".into()),
-                Line::scalar(Alu::SetpGeU64, "%p_done", [vreg_op("%rd_col"), vreg_op("%rd_cols")]),
-                Line::guarded("%p_done", false, Typed::Bra { target: "L_exit".into() }),
-            ]);
-            body.emit_all([
-                Line::scalar(Alu::CvtU32U64, "%r_soff", [vreg_op("%rd_col")]),
-                Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]),
-                Line::scalar(Alu::ShlB64, "%rd_coff4", [vreg_op("%rd_col"), imm(2)]),
-            ]);
+            scalar_tail(&mut body, "L_fl_wpr_slp");
             for p_idx in 0..dec.num_partials {
                 body.emit_all([
                     Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_sbase{p_idx}")), vreg_op("%r_soff")]),
@@ -4173,16 +4175,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             if stage_cap > 0 {
                 body.emit(Line::guarded("%p_smem", true, Typed::Bra { target: "L_exit".into() }));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_col", [vreg_op("%r_tid")]));
-                body.emit_all([
-                    Line::Label("L_fl_lp".into()),
-                    Line::scalar(Alu::SetpGeU64, "%p_done", [vreg_op("%rd_col"), vreg_op("%rd_cols")]),
-                    Line::guarded("%p_done", false, Typed::Bra { target: "L_exit".into() }),
-                ]);
-                body.emit_all([
-                    Line::scalar(Alu::CvtU32U64, "%r_soff", [vreg_op("%rd_col")]),
-                    Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_soff"), imm(2)]),
-                    Line::scalar(Alu::ShlB64, "%rd_coff4", [vreg_op("%rd_col"), imm(2)]),
-                ]);
+                scalar_tail(&mut body, "L_fl_lp");
                 for p_idx in 0..dec.num_partials {
                     body.emit_all([
                         Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(&format!("%r_cp_sbase{p_idx}")), vreg_op("%r_soff")]),

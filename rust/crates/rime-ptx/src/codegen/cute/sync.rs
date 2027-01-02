@@ -17,6 +17,15 @@ pub fn emit_bar_sync(body: &mut impl EmitPtx, barrier_id: u32) {
     body.emit(Stmt::instruction(Inst::BarSync { id: barrier_id, threads: None, aligned: true }));
 }
 
+/// Order consumption before slot reuse, including the asynchronous
+/// proxy when the next user crosses that boundary.
+pub(crate) fn emit_slot_release(body: &mut impl EmitPtx, asynchronous: bool) {
+    if asynchronous {
+        body.emit(Stmt::instruction(Inst::ProxyFence { cluster: false }));
+    }
+    emit_bar_sync(body, 0);
+}
+
 /// Emits a warp convergence barrier `bar.warp.sync 0x{mask:08x};`.
 #[inline]
 pub fn emit_warp_sync(body: &mut impl EmitPtx, mask: u32) {

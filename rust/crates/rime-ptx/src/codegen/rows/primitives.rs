@@ -426,6 +426,15 @@ pub fn emit_round_to_io_f32(body: &mut Vec<String>, reg_f32: &str, io_dtype: Red
     }
 }
 
+fn emit_sigmoid_complement(body: &mut impl ins::EmitPtx, x_reg: &str) {
+    body.emit(Line::scalar(Alu::SetpEqF32, "%p_sig_zero", [vreg_op(x_reg), ins::Operand::Imm(ins::Imm::F32(0x7f800000))]));
+    body.emit(Line::scalar(Alu::MulF32, "%f_one_m_sig", [vreg_op(x_reg), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
+    body.emit(Line::scalar(Alu::Ex2F32, "%f_one_m_sig", [vreg_op("%f_one_m_sig")]));
+    body.emit(Line::scalar(Alu::AddF32, "%f_one_m_sig", [vreg_op("%f_one_m_sig"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
+    body.emit(Line::scalar(Alu::DivF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_one_m_sig")]));
+    body.emit(Line::scalar(Alu::SelpF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%f_one_m_sig"), vreg_op("%p_sig_zero")]));
+}
+
 /// Emits `sigmoid(x)` or `silu(x)` into `act_out` and optionally its derivative into `slope_out`.
 /// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x == -inf` / `x == +inf`
 /// against `inf * 0` NaNs without zeroing finite subnormal results such as `x = -88.0`.
@@ -456,12 +465,7 @@ pub fn emit_gate_act_f32(
             if let Some(s_out) = slope_out {
                 if accurate {
                     // Accurate `s(x) * s(-x)` avoids catastrophic `1 - s(x) == 0` cancellation for `x >= 16`.
-                    body.emit(Line::scalar(Alu::SetpEqF32, "%p_sig_zero", [vreg_op(x_reg), ins::Operand::Imm(ins::Imm::F32(0x7f800000))]));
-                    body.emit(Line::scalar(Alu::MulF32, "%f_one_m_sig", [vreg_op(x_reg), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
-                    body.emit(Line::scalar(Alu::Ex2F32, "%f_one_m_sig", [vreg_op("%f_one_m_sig")]));
-                    body.emit(Line::scalar(Alu::AddF32, "%f_one_m_sig", [vreg_op("%f_one_m_sig"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
-                    body.emit(Line::scalar(Alu::DivF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_one_m_sig")]));
-                    body.emit(Line::scalar(Alu::SelpF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%f_one_m_sig"), vreg_op("%p_sig_zero")]));
+                    emit_sigmoid_complement(body, x_reg);
                     body.emit(Line::scalar(Alu::MulF32, s_out, [vreg_op("%f_sig_tmp"), vreg_op("%f_one_m_sig")]));
                 } else {
                     body.emit(Line::scalar(Alu::SubF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_sig_tmp")]));
@@ -477,12 +481,7 @@ pub fn emit_gate_act_f32(
             if let Some(s_out) = slope_out {
                 if accurate {
                     // Accurate `s(x) * (1 + x * s(-x))` with `±inf` guards preventing `inf * 0` NaN.
-                    body.emit(Line::scalar(Alu::SetpEqF32, "%p_sig_zero", [vreg_op(x_reg), ins::Operand::Imm(ins::Imm::F32(0x7f800000))]));
-                    body.emit(Line::scalar(Alu::MulF32, "%f_one_m_sig", [vreg_op(x_reg), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
-                    body.emit(Line::scalar(Alu::Ex2F32, "%f_one_m_sig", [vreg_op("%f_one_m_sig")]));
-                    body.emit(Line::scalar(Alu::AddF32, "%f_one_m_sig", [vreg_op("%f_one_m_sig"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
-                    body.emit(Line::scalar(Alu::DivF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_one_m_sig")]));
-                    body.emit(Line::scalar(Alu::SelpF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%f_one_m_sig"), vreg_op("%p_sig_zero")]));
+                    emit_sigmoid_complement(body, x_reg);
                     body.emit(Line::scalar(Alu::MulF32, "%f_one_m_sig", [vreg_op(x_reg), vreg_op("%f_one_m_sig")]));
                     body.emit(Line::scalar(Alu::SelpF32, "%f_one_m_sig", [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%f_one_m_sig"), vreg_op("%p_sig_zero")]));
                     body.emit(Line::scalar(Alu::AddF32, "%f_one_m_sig", [vreg_op("%f_one_m_sig"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
@@ -1236,7 +1235,7 @@ pub enum RowDomain {
     /// The argument determining the row count and its grid axis.
     Rows { operand: usize, axis: rime_schedule::tile_graph::GridAxis },
     /// A grid-stride loop over rows, with one accumulator per result partition.
-    Partitions { operand: usize, rows_arg: u8, result: u8 },
+    Partitions { operand: usize, rows: ScalarParamRule, result: u8 },
 }
 
 /// Builds a [`PlannedRowKernel`] from a validated launch geometry and its lockstep PTX params
@@ -1254,20 +1253,32 @@ pub fn plan_row_kernel(
     let [threads_per_block, 1, 1] = formal_abi.required_block else {
         return Err(RowSpecError::InvalidChainConfig);
     };
-    let binds = |operand: usize, arg, dim| {
-        formal_abi.param_roles.get(operand) == Some(&FormalParamRole::ScalarU32)
-            && formal_abi.scalar_rules.get(operand) == Some(&ScalarParamRule::EqArgDim { arg, dim })
+    let source = |operand: usize| {
+        if formal_abi.param_roles.get(operand) != Some(&FormalParamRole::ScalarU32) {
+            return None;
+        }
+        match *formal_abi.scalar_rules.get(operand)? {
+            ScalarParamRule::EqArgDim { arg, dim } => Some((arg, dim, 1)),
+            ScalarParamRule::EqArgDiv { arg, dim, div } if div != 0 => Some((arg, dim, div)),
+            _ => None,
+        }
     };
     let valid = match domain {
         RowDomain::Fixed => formal_abi.grid_rules.iter().all(|dim| matches!(dim, GridDimRule::Fixed(_))),
         RowDomain::Rows { operand, axis } => match formal_abi.grid_rules[axis.index()] {
-            GridDimRule::EqArgDim { arg, dim }
-            | GridDimRule::CeilDivArgDim { arg, dim, .. }
-            | GridDimRule::CeilDivArgDimClamped { arg, dim, .. } => binds(operand, arg, dim),
+            GridDimRule::EqArgDim { arg, dim } => source(operand) == Some((arg, dim, 1)),
+            GridDimRule::CeilDivArgDim { arg, dim, div, .. }
+            | GridDimRule::CeilDivArgDimClamped { arg, dim, div, .. } => {
+                source(operand).is_some_and(|(input, axis, parts)| {
+                    (input, axis) == (arg, dim) && div.is_multiple_of(parts)
+                })
+            }
             GridDimRule::EqRetDim { .. } | GridDimRule::Fixed(_) => false,
         },
-        RowDomain::Partitions { operand, rows_arg, result } => {
-            binds(operand, rows_arg, 0) && formal_abi.grid_rules[0] == GridDimRule::EqRetDim { ret: result, dim: 0 }
+        RowDomain::Partitions { operand, rows, result } => {
+            source(operand).is_some()
+                && formal_abi.scalar_rules[operand] == rows
+                && formal_abi.grid_rules[0] == GridDimRule::EqRetDim { ret: result, dim: 0 }
         }
     };
     if !valid {

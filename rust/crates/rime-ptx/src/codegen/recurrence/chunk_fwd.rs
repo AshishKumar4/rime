@@ -736,14 +736,7 @@ fn publish_copies(body: &mut Vec<String>, core: bool) {
     publish_tiles(body, core);
 }
 
-/// Order shared stores before the next consumer. A matrix read by the
-/// asynchronous proxy needs its fence before the block rendezvous.
-fn publish_tiles(body: &mut Vec<String>, asynchronous: bool) {
-    if asynchronous {
-        body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-    }
-    body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-}
+use crate::codegen::cute::sync::emit_slot_release as publish_tiles;
 
 impl Carry {
     /// In shared memory a lane moves aligned quads. In a register

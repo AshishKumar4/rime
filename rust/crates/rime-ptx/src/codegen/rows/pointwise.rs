@@ -2176,6 +2176,17 @@ pub fn emit_sinkhorn_ptx_with_facts(
     emit_sinkhorn_ptx_with_options(spec, SinkhornOptions::default(), facts)
 }
 
+fn emit_checkpoint_index(body: &mut impl ins::EmitPtx, rounds: u32, every: u32) {
+    body.emit_all([
+        Line::scalar(Alu::MovU32, "%r_round", [imm((rounds - 1).into())]),
+        Line::Label("L_br".into()),
+        Line::scalar(Alu::SetpEqU32, "%p_d0", [vreg_op("%r_round"), imm(0)]),
+        Line::guarded("%p_d0", false, Typed::Bra { target: "L_bre".into() }),
+        Line::scalar(Alu::SubU32, "%r_r0", [vreg_op("%r_round"), imm(1)]),
+    ]);
+    crate::codegen::cute::schedule::order::emit_div_rem_const(body, ("%r_c", "%r_rem"), "%r_r0", every);
+}
+
 pub fn emit_sinkhorn_ptx_with_options(
     spec: SinkhornSpec,
     opts: SinkhornOptions,
@@ -2432,14 +2443,7 @@ pub fn emit_sinkhorn_ptx_with_options(
                         body.push("add.u32 %r_c, %r_c, 1; bra L_ck_fwd; L_ck_fwde:".into());
                     }
 
-                    body.emit(Line::scalar(Alu::MovU32, "%r_round", [imm((spec.iters - 1) as u64)]));
-                    body.push("L_br: setp.eq.u32 %p_d0, %r_round, 0; @%p_d0 bra L_bre;".into());
-                    body.emit(Line::scalar(Alu::SubU32, "%r_r0", [vreg_op("%r_round"), imm(1)]));
-                    if every == 1 {
-                        body.push("mov.u32 %r_c, %r_r0; mov.u32 %r_rem, 0;".into());
-                    } else {
-                        body.push(format!("div.u32 %r_c, %r_r0, {every}; rem.u32 %r_rem, %r_r0, {every};"));
-                    }
+                    emit_checkpoint_index(&mut body, spec.iters, every);
                     body.push(format!("mad.lo.u32 %r_ck_src, %r_c, {mat_bytes}, %r_base;"));
                     emit_load_ckpt(&mut body, "%r_ck_src");
                     if every > 1 {
@@ -2702,14 +2706,7 @@ pub fn emit_sinkhorn_ptx_with_options(
                 }
 
                 // Backward sweep: reload nearest checkpoint `c = (round - 1) / every` and replay only `(round - 1) % every` rounds.
-                body.emit(Line::scalar(Alu::MovU32, "%r_round", [imm((spec.iters - 1) as u64)]));
-                body.push("L_br: setp.eq.u32 %p_d0, %r_round, 0; @%p_d0 bra L_bre;".into());
-                body.emit(Line::scalar(Alu::SubU32, "%r_r0", [vreg_op("%r_round"), imm(1)]));
-                if every == 1 {
-                    body.push("mov.u32 %r_c, %r_r0; mov.u32 %r_rem, 0;".into());
-                } else {
-                    body.push(format!("div.u32 %r_c, %r_r0, {every}; rem.u32 %r_rem, %r_r0, {every};"));
-                }
+                emit_checkpoint_index(&mut body, spec.iters, every);
                 body.push(format!("mad.lo.u32 %r_ck_src, %r_c, {mat_bytes}, %r_b_ck;"));
                 body.emit(Line::scalar(Alu::MovU32, "%r_idx", [imm(0)]));
                 body.push(format!("L_cp: setp.ge.u32 %p_d0, %r_idx, {hh}; @%p_d0 bra L_cpe;"));
@@ -3506,7 +3503,9 @@ fn plan_mixed_sources_inner(
     let planned = plan_row_kernel(
         spec.target_sm, spec.io_dtype, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
         if opts.backward && table_folded {
-            super::primitives::RowDomain::Partitions { operand: extent, rows_arg: row_dim_arg, result: dq_ret_idx }
+            super::primitives::RowDomain::Partitions {
+                operand: extent, rows: ScalarParamRule::EqArgDim { arg: row_dim_arg, dim: 0 }, result: dq_ret_idx,
+            }
         } else {
             super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X }
         },

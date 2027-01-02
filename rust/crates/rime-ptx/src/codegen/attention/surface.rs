@@ -3192,6 +3192,44 @@ fn emit_round_down<B: crate::codegen::inst::EmitPtx>(body: &mut B, dst: &str, sr
     }
 }
 
+fn visit_token(body: &mut impl ins::EmitPtx, tokens: u32, threads: u32, pass: u32, label: &str, key: bool) {
+    let (base, limit) = if key { ("%r_kv_base", "%r_seq_kv") } else { ("%r_q_row_base", "%r_seq_q") };
+    body.emit(Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_tid"), imm((pass * threads).into())]));
+    if (pass + 1) * threads > tokens {
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), imm(tokens.into())]));
+        body.emit(Line::guarded("%p_sf", false, Typed::Bra { target: label.into() }));
+    }
+    body.emit_all([
+        Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_sf_q"), vreg_op(base)]),
+        Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), vreg_op(limit)]),
+        Line::guarded("%p_sf", false, Typed::Bra { target: label.into() }),
+    ]);
+}
+
+fn document_range(
+    body: &mut impl ins::EmitPtx, threads: u32, slots_off: u32, tokens: u32, key: bool,
+) {
+    let (tag, ids) = if key { ("QDK", "%rd_sf_kids") } else { ("KDOCQ", "%rd_sf_qids") };
+    for pass in 0..tokens.div_ceil(threads) {
+        let label = format!("L_SF_{tag}_{pass}");
+        visit_token(body, tokens, threads, pass, &label, key);
+        body.emit_all([
+            Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_q"), imm(4)]),
+            Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op(ids), vreg_op("%rd_sf")]),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_sf_a".into()], addr: "%rd_sf_ptr".into() }),
+            Line::scalar(Alu::MinS32, "%r_sf_lo", [vreg_op("%r_sf_lo"), vreg_op("%r_sf_a")]),
+            Line::scalar(Alu::MaxS32, "%r_sf_hi", [vreg_op("%r_sf_hi"), vreg_op("%r_sf_a")]),
+            Line::Label(label),
+        ]);
+    }
+    emit_cta_range(body, threads, slots_off, false);
+    body.emit_all([
+        Line::scalar(Alu::MovU32, "%r_sf_dmin", [vreg_op("%r_sf_lo")]),
+        Line::scalar(Alu::MovU32, "%r_sf_dmax", [vreg_op("%r_sf_hi")]),
+        Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }),
+    ]);
+}
+
 /// Narrows a forward's keys `[%r_kv, %r_kv_end)` to the tiles that its block of queries (from `%r_q_row_base`) sees by
 /// their spans (`runs >= 1` and, when `spans.ids`, CTA-level disjoint-doc interval `[q_min, q_max]` vs `k_doc_ids`
 /// scanned strictly over the already-narrowed `[%r_kv, %r_kv_end)`): from the tile of the least reachable key to the
@@ -3208,19 +3246,8 @@ pub(crate) fn emit_key_range<B: crate::codegen::inst::EmitPtx>(body: &mut B, spe
     // The tile's queries: its rows, over the heads it packs.
     for pass in 0..tokens.div_ceil(threads) {
         let label = format!("L_SF_KEYS_{pass}");
-        body.emit(Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_tid"), imm((pass * threads) as u64)]));
-        if (pass + 1) * threads > tokens {
-            body.emit_all([
-                Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), imm(tokens as u64)]),
-                Line::guarded("%p_sf", false, Typed::Bra { target: label.to_string() }),
-            ]);
-        }
-        body.emit_all([
-            Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_sf_q"), vreg_op("%r_q_row_base")]),
-            Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), vreg_op("%r_seq_q")]),
-            Line::guarded("%p_sf", false, Typed::Bra { target: label.to_string() }),
-            Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_q"), imm((4 * spans.runs) as u64)]),
-        ]);
+        visit_token(body, tokens, threads, pass, &label, false);
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_q"), imm((4 * spans.runs).into())]));
         for r in 0..spans.runs {
             body.emit_all([
                 Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_sf_start"), vreg_op("%rd_sf")]),
@@ -3260,32 +3287,8 @@ pub(crate) fn emit_key_range<B: crate::codegen::inst::EmitPtx>(body: &mut B, spe
             Line::scalar(Alu::MovU32, "%r_sf_lo", [imm(2147483647)]),
             Line::scalar(Alu::MovU32, "%r_sf_hi", [imm(2147483648)]),
         ]);
-        for pass in 0..tokens.div_ceil(threads) {
-            let label = format!("L_SF_KDOCQ_{pass}");
-            body.emit(Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_tid"), imm((pass * threads) as u64)]));
-            if (pass + 1) * threads > tokens {
-                body.emit_all([
-                    Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), imm(tokens as u64)]),
-                    Line::guarded("%p_sf", false, Typed::Bra { target: label.to_string() }),
-                ]);
-            }
-            body.emit_all([
-                Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_sf_q"), vreg_op("%r_q_row_base")]),
-                Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), vreg_op("%r_seq_q")]),
-                Line::guarded("%p_sf", false, Typed::Bra { target: label.to_string() }),
-                Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_q"), imm(4)]),
-                Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_sf_qids"), vreg_op("%rd_sf")]),
-                Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_sf_a".into()], addr: ins::Addr::from("%rd_sf_ptr") }),
-                Line::scalar(Alu::MinS32, "%r_sf_lo", [vreg_op("%r_sf_lo"), vreg_op("%r_sf_a")]),
-                Line::scalar(Alu::MaxS32, "%r_sf_hi", [vreg_op("%r_sf_hi"), vreg_op("%r_sf_a")]),
-                Line::Label(label.to_string()),
-            ]);
-        }
-        emit_cta_range(body, threads, slots_off, false);
+        document_range(body, threads, slots_off, tokens, false);
         body.emit_all([
-            Line::scalar(Alu::MovU32, "%r_sf_dmin", [vreg_op("%r_sf_lo")]),
-            Line::scalar(Alu::MovU32, "%r_sf_dmax", [vreg_op("%r_sf_hi")]),
-            Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }),
             Line::scalar(Alu::MovU32, "%r_sf_lo", [imm(2147483647)]),
             Line::scalar(Alu::MovU32, "%r_sf_hi", [imm(4294967295)]),
             Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_kv"), vreg_op("%r_tid")]),
@@ -3354,33 +3357,7 @@ pub(crate) fn emit_query_range<B: crate::codegen::inst::EmitPtx>(body: &mut B, s
             Line::scalar(Alu::MovU32, "%r_sf_lo", [imm(2147483647)]),
             Line::scalar(Alu::MovU32, "%r_sf_hi", [imm(2147483648)]),
         ]);
-        for pass in 0..spec.block_kv.div_ceil(threads) {
-            let label = format!("L_SF_QDK_{pass}");
-            body.emit(Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_tid"), imm((pass * threads) as u64)]));
-            if (pass + 1) * threads > spec.block_kv {
-                body.emit_all([
-                    Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), imm(spec.block_kv as u64)]),
-                    Line::guarded("%p_sf", false, Typed::Bra { target: label.to_string() }),
-                ]);
-            }
-            body.emit_all([
-                Line::scalar(Alu::AddU32, "%r_sf_q", [vreg_op("%r_sf_q"), vreg_op("%r_kv_base")]),
-                Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_q"), vreg_op("%r_seq_kv")]),
-                Line::guarded("%p_sf", false, Typed::Bra { target: label.to_string() }),
-                Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_q"), imm(4)]),
-                Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_sf_kids"), vreg_op("%rd_sf")]),
-                Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_sf_a".into()], addr: ins::Addr::from("%rd_sf_ptr") }),
-                Line::scalar(Alu::MinS32, "%r_sf_lo", [vreg_op("%r_sf_lo"), vreg_op("%r_sf_a")]),
-                Line::scalar(Alu::MaxS32, "%r_sf_hi", [vreg_op("%r_sf_hi"), vreg_op("%r_sf_a")]),
-                Line::Label(label.to_string()),
-            ]);
-        }
-        emit_cta_range(body, threads, slots_off, false);
-        body.emit_all([
-            Line::scalar(Alu::MovU32, "%r_sf_dmin", [vreg_op("%r_sf_lo")]),
-            Line::scalar(Alu::MovU32, "%r_sf_dmax", [vreg_op("%r_sf_hi")]),
-            Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }),
-        ]);
+        document_range(body, threads, slots_off, spec.block_kv, true);
     }
     // Rows four at a time strictly inside [%r_q, %r_q_end), their loads in flight together.
     let unroll = 4;

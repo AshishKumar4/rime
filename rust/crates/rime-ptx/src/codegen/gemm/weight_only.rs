@@ -190,19 +190,7 @@ pub(crate) fn emit_nvfp4_hw_bf16x2_pair(
     body.emit(Line::scalar(Alu::FmaBf16x2, dst_reg, [vreg_op("%b_t"), vreg_op(ps_reg), vreg_op("%b_pz")]));
 }
 
-/// Loads and clamps `[gstart, gend]` for expert `grp_reg` from `%rd_off` into `(%r_gstart, %r_gend)`.
-fn emit_clamped_group_bounds(body: &mut Vec<String>, grp_reg: &str) {
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(grp_reg), imm(4)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_off"), vreg_op("%rd_ep_off")]));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_gstart".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_gend".into()], addr: ins::Addr { base: vreg_op("%rd_ep_ptr"), offset: 4 } }));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op("%r_gstart"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
-    body.emit(Line::scalar(Alu::SelpU32, "%r_gstart", [imm(0), vreg_op("%r_gstart"), vreg_op("%p_empty")]));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op("%r_gend"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
-    body.emit(Line::scalar(Alu::SelpU32, "%r_gend", [imm(0), vreg_op("%r_gend"), vreg_op("%p_empty")]));
-    body.emit(Line::scalar(Alu::MinU32, "%r_gstart", [vreg_op("%r_gstart"), vreg_op("%r_M_out")]));
-    body.emit(Line::scalar(Alu::MinU32, "%r_gend", [vreg_op("%r_gend"), vreg_op("%r_M_out")]));
-}
+use super::epilogue::emit_clamped_group_bounds;
 
 /// Waits for `empty_bars[stage]` at inverted parity with acquire scope `sync_scope` (`"cta"` or `"cluster"`)
 /// and bridges async proxy before producer refill.
@@ -534,12 +522,7 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     }
     emit_wo_tile_counts(body, cfg.out_tile_n, cfg.tile_k);
 
-    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
-    body.emit(Line::scalar(Alu::AndB32, "%r_lane", [vreg_op("%r_tid"), imm(31)]));
-    body.emit(Line::scalar(Alu::MovU32, "%r_cx", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem", [vreg_op("%rd_smem")]));
+    super::ring::emit_matrix_entry(body);
     body.push(format!("add.u32 %r_taddr, %r_smem, {};", cfg.taddr_off));
 
     if cta_group == 2 {
@@ -1815,8 +1798,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     let req = spec.req;
     let is_gated = req.epilogue.is_gated_packed();
     let cta_group = cfg.cta_group;
-    let cta_mod = if cta_group == 2 { "cta_group::2" } else { "cta_group::1" };
-    let sync_scope = if cta_group == 2 { ins::Scope::Cluster } else { ins::Scope::Cta };
+    let (cta_mod, sync_scope) = super::epilogue::tensor_scope(cta_group);
     let active_units = plan.active_ctas / cta_group;
     let tile_m = cfg.tile_m;
     let tile_n = cfg.tile_n / cta_group;

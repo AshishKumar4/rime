@@ -983,20 +983,7 @@ fn build_linear_ce_hopper(
 
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
     body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_MBAR_DONE".into() }));
-    for s in 0..stages {
-        let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {loaded};"));
-        body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
-        ));
-        staging.emit_bar_init(&mut body, s);
-    }
-    body.emit(Line::Label("L_MBAR_DONE".into()));
-    body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-    body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_prod", [vreg_op("%r_wg"), imm(0)]));
-    body.emit(Line::guarded("%p_prod", true, Typed::Bra { target: "L_CONSUMER".into() }));
+    staging.begin_producer(&mut body, stages, loaded, consumer_wgs);
 
     // Producer warpgroup: dec regs collectively, retire non-leader lanes immediately.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
@@ -1681,6 +1668,15 @@ pub fn plan_linear_ce_merge_with_facts(
     Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
+fn read_partition_max(body: &mut impl ins::EmitPtx) {
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_ct"), vreg_op("%r_M")]));
+    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ptr", [vreg_op("%r_row")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op("%rd_ptr")]));
+    body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_off"), imm(2)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_in_m"), vreg_op("%rd_off")]));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_mi".into()], addr: ins::Addr::from("%rd_ptr") }));
+}
+
 /// Emits `linear_ce_merge` under explicit [`NvidiaTargetFacts`].
 pub fn emit_linear_ce_merge_ptx_with_facts(
     spec: LinearCeSpec,
@@ -1733,12 +1729,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     body.emit(Line::Label("L_P1".into()));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_ct"), vreg_op("%r_CT")]));
     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_P1_END".into() }));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_ct"), vreg_op("%r_M")]));
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ptr", [vreg_op("%r_row")]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op("%rd_ptr")]));
-    body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_off"), imm(2)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_in_m"), vreg_op("%rd_off")]));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_mi".into()], addr: ins::Addr::from("%rd_ptr") }));
+    read_partition_max(&mut body);
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_in_t"), vreg_op("%rd_off")]));
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_ti".into()], addr: ins::Addr::from("%rd_ptr") }));
     body.emit(Line::scalar(Alu::AddF32, "%f_tsum", [vreg_op("%f_tsum"), vreg_op("%f_ti")]));
@@ -1767,12 +1758,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     body.emit(Line::Label("L_P2".into()));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_ct"), vreg_op("%r_CT")]));
     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_P2_END".into() }));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_ct"), vreg_op("%r_M")]));
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ptr", [vreg_op("%r_row")]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), vreg_op("%rd_ptr")]));
-    body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_off"), imm(2)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_in_m"), vreg_op("%rd_off")]));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_mi".into()], addr: ins::Addr::from("%rd_ptr") }));
+    read_partition_max(&mut body);
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_in_l"), vreg_op("%rd_off")]));
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_li".into()], addr: ins::Addr::from("%rd_ptr") }));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_in_r"), vreg_op("%rd_off")]));

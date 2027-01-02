@@ -316,12 +316,7 @@ pub const fn tcgen05_sfb_panel_chunks(tile_n: u32) -> u32 {
 /// `4 * tcgen05_sfb_panel_chunks(tile_n)` cols) shared across `gemm::mod` and `gemm::persistent`.
 /// Ends the block's generic loads (`ldmatrix`, `ld.shared`) of a slot. Before TMA refills it each reader also
 /// fences them towards the async proxy: a barrier alone does not order the two proxies (PTX ISA §8.6).
-pub(crate) fn emit_slot_release(body: &mut Vec<String>, uses_tma: bool) {
-    if uses_tma {
-        body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-    }
-    body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-}
+pub(crate) use crate::codegen::cute::sync::emit_slot_release;
 
 /// Orders every warp's finished tensor-memory loads and stores before any warp's later tensor-memory
 /// instructions, across both CTAs of a pair (PTX ISA §9.7.18.6.4.4).
@@ -334,6 +329,33 @@ pub(crate) fn emit_tmem_barrier(body: &mut Vec<String>, cta_group: u32) {
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
     }
     body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: true }));
+}
+
+/// Read the two offsets bounding a routed group and clip both to the output.
+pub(super) fn emit_clamped_group_bounds(body: &mut impl ins::EmitPtx, grp_reg: &str) {
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(grp_reg), imm(4)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_off"), vreg_op("%rd_ep_off")]));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_gstart".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_gend".into()], addr: ins::Addr { base: vreg_op("%rd_ep_ptr"), offset: 4 } }));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op("%r_gstart"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
+    body.emit(Line::scalar(Alu::SelpU32, "%r_gstart", [imm(0), vreg_op("%r_gstart"), vreg_op("%p_empty")]));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_empty", [vreg_op("%r_gend"), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
+    body.emit(Line::scalar(Alu::SelpU32, "%r_gend", [imm(0), vreg_op("%r_gend"), vreg_op("%p_empty")]));
+    body.emit(Line::scalar(Alu::MinU32, "%r_gstart", [vreg_op("%r_gstart"), vreg_op("%r_M_out")]));
+    body.emit(Line::scalar(Alu::MinU32, "%r_gend", [vreg_op("%r_gend"), vreg_op("%r_M_out")]));
+}
+
+pub(super) fn scale_column(body: &mut impl ins::EmitPtx, index: u32, atoms: u32, gated: bool) {
+    let up = gated && index >= atoms / 2;
+    let sub = if up { index - atoms / 2 } else { index };
+    body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_cbase_tile"), vreg_op("%r_grp")]));
+    if sub != 0 {
+        body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), imm((sub * 8).into())]));
+    }
+    if up {
+        body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gcol"), vreg_op("%r_ldo")]));
+    }
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op("%r_gcol"), vreg_op("%r_N")]));
 }
 
 /// Emits alignment-safe and bounds-safe loading of `n_bytes` (`1..=4`) scale bytes into `dst_b32`,
@@ -364,7 +386,7 @@ pub(crate) fn emit_load_block_scale_word(
     debug_assert_ne!(row_reg, "%r_tmp");
     debug_assert_ne!(kblk_reg, "%r_tmp");
     let ub = unit_byte as u32;
-    let unit_word = ub | (ub << 8) | (ub << 16) | (ub << 24);
+    let unit_word = u32::from_ne_bytes([unit_byte; 4]);
     let allow_fast_u32 = fast_u32_aligned && n_bytes == 4 && kblk_bounds.is_none();
     let emit_fast_k_guard = |body: &mut Vec<String>, slow_lbl: &str| {
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_kb_ok", [vreg_op(kblk_reg), vreg_op(kblks_reg)]));
@@ -373,58 +395,17 @@ pub(crate) fn emit_load_block_scale_word(
         body.emit(Line::scalar(Alu::AndPred, "%p_kb_ok", [vreg_op("%p_kb_ok"), vreg_op("%p_k_in")]));
         body.emit(Line::guarded("%p_kb_ok", true, Typed::Bra { target: slow_lbl.to_string() }));
     };
-    if input_tiled_scales {
-        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-        body.emit(Line::guarded(row_ok_pred, true, Typed::Bra { target: format!("L_BS_{tag}_END") }));
-        if allow_fast_u32 {
-            emit_fast_k_guard(body, &format!("L_BS_{tag}_SCAL"));
-            // The word of the four blocks from `kblk` on, which lie side by side in a tile's line.
-            emit_place(body, "%rd_ep_off", (row_reg, kblk_reg, kblks_reg), ["%r_sb_acc", "%r_sb_u"], "%rd_ep_ptr");
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(ptr_reg), vreg_op("%rd_ep_off")]));
-            body.emit(Line::scalar(Alu::CvtU32U64, "%r_sb_u", [vreg_op("%rd_ep_ptr")]));
-            body.emit(Line::scalar(Alu::AndB32, "%r_sb_u", [vreg_op("%r_sb_u"), imm(3)]));
-            body.emit(Line::scalar(Alu::SetpNeU32, "%p_kb_ok", [vreg_op("%r_sb_u"), imm(0)]));
-            body.emit(Line::guarded("%p_kb_ok", false, Typed::Bra { target: format!("L_BS_{tag}_SCAL") }));
-            body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec![dst_b32.into()], addr: ins::Addr::from("%rd_ep_ptr") }));
-            body.emit(Line::instruction(Typed::Bra { target: format!("L_BS_{tag}_END") }));
-            body.emit(Line::Label(format!("L_BS_{tag}_SCAL")));
-        }
-        body.emit(Line::scalar(Alu::MovU32, "%r_sb_acc", [imm(0)]));
-        for j in 0..4u32 {
-            if j < n_bytes {
-                body.push(format!("add.u32 %r_sb_k, {kblk_reg}, {j};"));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_kb_ok", [vreg_op("%r_sb_k"), vreg_op(kblks_reg)]));
-                if let Some((kb_lo, kb_hi)) = kblk_bounds {
-                    body.push(format!("setp.ge.u32 %p_k_in, %r_sb_k, {kb_lo};"));
-                    body.emit(Line::scalar(Alu::AndPred, "%p_kb_ok", [vreg_op("%p_kb_ok"), vreg_op("%p_k_in")]));
-                    body.push(format!("setp.lt.u32 %p_k_in, %r_sb_k, {kb_hi};"));
-                    body.emit(Line::scalar(Alu::AndPred, "%p_kb_ok", [vreg_op("%p_kb_ok"), vreg_op("%p_k_in")]));
-                }
-                body.push(format!("mov.u32 %r_sb_u, {ub};"));
-                body.emit(Line::guarded("%p_kb_ok", true, Typed::Bra { target: format!("L_BS_{tag}_{j}") }));
-                emit_place(body, "%rd_ep_off", (row_reg, "%r_sb_k", kblks_reg), ["%r_tmp", "%r_sb_u"], "%rd_ep_ptr");
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(ptr_reg), vreg_op("%rd_ep_off")]));
-                body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U8, dst: vec!["%r_sb_u".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
-                body.emit(Line::Label(format!("L_BS_{tag}_{j}")));
-                if j > 0 {
-                    body.emit(Line::scalar(Alu::ShlB32, "%r_sb_u", [vreg_op("%r_sb_u"), imm((j * 8) as u64)]));
-                }
-                body.emit(Line::scalar(Alu::OrB32, "%r_sb_acc", [vreg_op("%r_sb_acc"), vreg_op("%r_sb_u")]));
-            } else {
-                body.push(format!("or.b32 %r_sb_acc, %r_sb_acc, 0x{:08X};", ub << (j * 8)));
-            }
-        }
-        body.emit(Line::scalar(Alu::MovB32, dst_b32, [vreg_op("%r_sb_acc")]));
-        body.emit(Line::Label(format!("L_BS_{tag}_END")));
-        return;
-    }
-    body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
+    body.emit(Line::scalar(Alu::MovB32, dst_b32, [ins::Operand::Imm(ins::Imm::Hex(unit_word.into()))]));
     body.emit(Line::guarded(row_ok_pred, true, Typed::Bra { target: format!("L_BS_{tag}_END") }));
     if allow_fast_u32 {
         emit_fast_k_guard(body, &format!("L_BS_{tag}_SCAL"));
-        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), vreg_op(kblks_reg)]));
-        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op(kblk_reg)]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
+        if input_tiled_scales {
+            emit_place(body, "%rd_ep_off", (row_reg, kblk_reg, kblks_reg), ["%r_sb_acc", "%r_sb_u"], "%rd_ep_ptr");
+        } else {
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), vreg_op(kblks_reg)]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op(kblk_reg)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
+        }
         body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(ptr_reg), vreg_op("%rd_ep_off")]));
         body.emit(Line::scalar(Alu::CvtU32U64, "%r_sb_u", [vreg_op("%rd_ep_ptr")]));
         body.emit(Line::scalar(Alu::AndB32, "%r_sb_u", [vreg_op("%r_sb_u"), imm(3)]));
@@ -434,11 +415,13 @@ pub(crate) fn emit_load_block_scale_word(
         body.emit(Line::instruction(Typed::Bra { target: format!("L_BS_{tag}_END") }));
         body.emit(Line::Label(format!("L_BS_{tag}_SCAL")));
     }
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), vreg_op(kblks_reg)]));
+    if !input_tiled_scales {
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), vreg_op(kblks_reg)]));
+    }
     body.emit(Line::scalar(Alu::MovU32, "%r_sb_acc", [imm(0)]));
     for j in 0..4u32 {
         if j < n_bytes {
-            body.push(format!("add.u32 %r_sb_k, {kblk_reg}, {j};"));
+            body.emit(Line::scalar(Alu::AddU32, "%r_sb_k", [vreg_op(kblk_reg), imm(j.into())]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_kb_ok", [vreg_op("%r_sb_k"), vreg_op(kblks_reg)]));
             if let Some((kb_lo, kb_hi)) = kblk_bounds {
                 body.push(format!("setp.ge.u32 %p_k_in, %r_sb_k, {kb_lo};"));
@@ -446,11 +429,16 @@ pub(crate) fn emit_load_block_scale_word(
                 body.push(format!("setp.lt.u32 %p_k_in, %r_sb_k, {kb_hi};"));
                 body.emit(Line::scalar(Alu::AndPred, "%p_kb_ok", [vreg_op("%p_kb_ok"), vreg_op("%p_k_in")]));
             }
-            body.push(format!("mov.u32 %r_sb_u, {ub};"));
+            body.emit(Line::scalar(Alu::MovU32, "%r_sb_u", [imm(ub.into())]));
             body.emit(Line::guarded("%p_kb_ok", true, Typed::Bra { target: format!("L_BS_{tag}_{j}") }));
-            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op("%r_sb_k")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
-            body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(ptr_reg), vreg_op("%rd_ep_ptr")]));
+            if input_tiled_scales {
+                emit_place(body, "%rd_ep_off", (row_reg, "%r_sb_k", kblks_reg), ["%r_tmp", "%r_sb_u"], "%rd_ep_ptr");
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(ptr_reg), vreg_op("%rd_ep_off")]));
+            } else {
+                body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op("%r_sb_k")]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(ptr_reg), vreg_op("%rd_ep_ptr")]));
+            }
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U8, dst: vec!["%r_sb_u".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
             body.emit(Line::Label(format!("L_BS_{tag}_{j}")));
             if j > 0 {
@@ -729,9 +717,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
     }
 }
 
-/// Precomputes shared `mma.sync` / `ldmatrix` lane offsets (`%r_la`, `%r_lb`, `%r_ln`, `%r_grp`,
-/// `%r_lquad`, `%r_pr`) for dense `persistent.rs` and fused `linear_ce.rs` Ampere/Ada kernels.
-pub(crate) fn emit_mma_sync_lane_offsets(body: &mut Vec<String>, atom_bytes: u32) {
+pub(super) fn emit_matrix_byte_offsets(body: &mut impl ins::EmitPtx, atom_bytes: u32) {
     body.emit(Line::scalar(Alu::AndB32, "%r_l0", [vreg_op("%r_tid"), imm(15)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_l1", [vreg_op("%r_tid"), imm(16)]));
     body.emit(Line::scalar(Alu::MadLoU32, "%r_la", [vreg_op("%r_l0"), imm(atom_bytes as u64), vreg_op("%r_l1")]));
@@ -739,6 +725,12 @@ pub(crate) fn emit_mma_sync_lane_offsets(body: &mut Vec<String>, atom_bytes: u32
     body.emit(Line::scalar(Alu::AndB32, "%r_l1", [vreg_op("%r_tid"), imm(8)]));
     body.emit(Line::scalar(Alu::ShlB32, "%r_l1", [vreg_op("%r_l1"), imm(1)]));
     body.emit(Line::scalar(Alu::MadLoU32, "%r_lb", [vreg_op("%r_l0"), imm(atom_bytes as u64), vreg_op("%r_l1")]));
+}
+
+/// Precomputes shared `mma.sync` / `ldmatrix` lane offsets (`%r_la`, `%r_lb`, `%r_ln`, `%r_grp`,
+/// `%r_lquad`, `%r_pr`) for dense `persistent.rs` and fused `linear_ce.rs` Ampere/Ada kernels.
+pub(crate) fn emit_mma_sync_lane_offsets(body: &mut Vec<String>, atom_bytes: u32) {
+    emit_matrix_byte_offsets(body, atom_bytes);
     body.emit(Line::scalar(Alu::AndB32, "%r_ln", [vreg_op("%r_tid"), imm(31)]));
     body.emit(Line::scalar(Alu::ShrU32, "%r_grp", [vreg_op("%r_ln"), imm(2)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_lquad", [vreg_op("%r_ln"), imm(3)]));
@@ -1178,6 +1170,10 @@ pub(crate) const fn tcgen05_kind_for(dtype: MmaDType, block_scaled: bool) -> Tcg
         (MmaDType::NvFp4, _) => Tcgen05Kind::Mxf4Nvf4,
         (MmaDType::MxFp4, _) => Tcgen05Kind::Mxf4,
     }
+}
+
+pub(super) fn tensor_scope(ctas: u32) -> (&'static str, ins::Scope) {
+    if ctas == 2 { ("cta_group::2", ins::Scope::Cluster) } else { ("cta_group::1", ins::Scope::Cta) }
 }
 
 /// Instruction shape shared by the dense and scaled product loops.
@@ -2230,6 +2226,23 @@ pub enum Copies {
     Elements,
 }
 
+fn core_matrix_address(body: &mut impl ins::EmitPtx, row_bytes: u32, sbase: &str, smem_off: u32) {
+    body.emit(Line::scalar(Alu::ShrU32, "%r_dst", [vreg_op("%r_lr"), imm(3)]));
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_dst", [vreg_op("%r_dst"), imm((8 * row_bytes) as u64)]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_remk", [vreg_op("%r_lc"), imm(4)]));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_remk", [vreg_op("%r_remk"), imm(7)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_remk", [vreg_op("%r_lr"), imm(7)]));
+    body.emit(Line::scalar(Alu::ShlB32, "%r_remk", [vreg_op("%r_remk"), imm(4)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_remk", [vreg_op("%r_lc"), imm(15)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op(sbase), vreg_op("%r_dst")]));
+    if smem_off > 0 {
+        body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), imm(smem_off.into())]));
+    }
+}
+
 /// [`emit_stage_rowmajor_tile_to_smem`], its pieces copied as `copies` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_stage_rows(
@@ -2332,20 +2345,7 @@ pub(crate) fn emit_stage_rows(
             }
             if layout == StageLayout::CoreMatrix {
                 // Core matrix (8 rows x 16B = 128B, LBO = 128, SBO = 8 * row_bytes).
-                body.emit(Line::scalar(Alu::ShrU32, "%r_dst", [vreg_op("%r_lr"), imm(3)]));
-                body.emit(Line::scalar(Alu::MulLoU32, "%r_dst", [vreg_op("%r_dst"), imm((8 * row_bytes) as u64)]));
-                body.emit(Line::scalar(Alu::ShrU32, "%r_remk", [vreg_op("%r_lc"), imm(4)]));
-                body.emit(Line::scalar(Alu::ShlB32, "%r_remk", [vreg_op("%r_remk"), imm(7)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
-                body.emit(Line::scalar(Alu::AndB32, "%r_remk", [vreg_op("%r_lr"), imm(7)]));
-                body.emit(Line::scalar(Alu::ShlB32, "%r_remk", [vreg_op("%r_remk"), imm(4)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
-                body.emit(Line::scalar(Alu::AndB32, "%r_remk", [vreg_op("%r_lc"), imm(15)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
-                body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-                if smem_off > 0 {
-                    body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
-                }
+                core_matrix_address(body, row_bytes, sbase, smem_off);
             }
             body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_lc"), vreg_op(k_bytes)]));
@@ -2967,20 +2967,7 @@ pub fn emit_stage_kn_b_tile_to_smem(
     body.emit(Line::scalar(Alu::DivU32, "%r_lr", [vreg_op("%r_off"), imm(row_bytes as u64)]));
     body.emit(Line::scalar(Alu::RemU32, "%r_lc", [vreg_op("%r_off"), imm(row_bytes as u64)]));
     if core_matrix_layout {
-        body.emit(Line::scalar(Alu::ShrU32, "%r_dst", [vreg_op("%r_lr"), imm(3)]));
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_dst", [vreg_op("%r_dst"), imm((8 * row_bytes) as u64)]));
-        body.emit(Line::scalar(Alu::ShrU32, "%r_remk", [vreg_op("%r_lc"), imm(4)]));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_remk", [vreg_op("%r_remk"), imm(7)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
-        body.emit(Line::scalar(Alu::AndB32, "%r_remk", [vreg_op("%r_lr"), imm(7)]));
-        body.emit(Line::scalar(Alu::ShlB32, "%r_remk", [vreg_op("%r_remk"), imm(4)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
-        body.emit(Line::scalar(Alu::AndB32, "%r_remk", [vreg_op("%r_lc"), imm(15)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_dst"), vreg_op("%r_remk")]));
-        body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-        if smem_off > 0 {
-            body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
-        }
+        core_matrix_address(body, row_bytes, sbase, smem_off);
     } else if smem_off == 0 {
         body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
     } else {

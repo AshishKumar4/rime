@@ -25,12 +25,20 @@ enum Input {
 struct Key(S, PtxType, Vec<Input>);
 
 impl Values {
-    fn key(&self, op: S, ty: PtxType, srcs: &[Arg]) -> Key {
+    fn key(&self, op: S, ty: PtxType, srcs: &[Arg], regs: &Registers) -> Key {
         let args = srcs.iter().map(|a| match a {
             Arg::Imm(x) => Input::Constant(*x),
             Arg::Special(x) => Input::Special(*x),
             Arg::Symbol(name) => Input::Symbol(name.clone()),
-            Arg::Reg(r) => Input::Register(self.get(*r)),
+            Arg::Reg(r) => {
+                // A protocol operand must keep its physical name, but an
+                // unguarded, still-current copy denotes the same value.
+                let mut id = *r;
+                while let Some((_, src)) = self.source(id).and_then(|definition| definition.copy(regs)) {
+                    id = src;
+                }
+                Input::Register(self.get(id))
+            }
         }).collect();
         Key(op, ty, args)
     }
@@ -87,7 +95,7 @@ impl Region {
             } else {
                 (S::RemU64, S::AndB64, S::ShrU64)
             };
-            if let Some(&r) = self.known.get(&v.key(rem, ty, srcs)) && v.current(r) {
+            if let Some(&r) = self.known.get(&v.key(rem, ty, srcs, regs)) && v.current(r) {
                 let low = vec![x.clone(), Arg::Imm(Imm::Hex(d.bits() - 1))];
                 v.ops[r.1 - 1] = Op::scalar(mask, r.0, low);
                 let amount = u64::from(d.bits().trailing_zeros());
@@ -103,7 +111,7 @@ impl Region {
         // that choice, especially for 64-bit divisors where an explicit
         // product would require another register pair.
         if let Some((divide, mul, sub)) = div && matches!(srcs.last(), Some(Arg::Reg(_)))
-            && let Some(&q) = self.known.get(&v.key(divide, ty, srcs)) && v.current(q)
+            && let Some(&q) = self.known.get(&v.key(divide, ty, srcs, regs)) && v.current(q)
         {
             let product = regs.fresh(ty);
             v.push(Op::scalar(mul, product, vec![Arg::Reg(q.0), srcs[1].clone()]));
@@ -112,7 +120,7 @@ impl Region {
         if regs.reused.contains(dst) && !matches!(op, S::DivU32 | S::DivU64 | S::RcpF32 | S::RcpFtzF32) {
             return None;
         }
-        let key = v.key(*op, ty, srcs);
+        let key = v.key(*op, ty, srcs, regs);
         // Do not resurrect a dead predicate or a rematerializable base
         // plus offset. The latter can denote different logical stages
         // sharing one physical address.
@@ -231,7 +239,7 @@ pub(super) fn dominated(code: &mut Function) {
                     || is_move(*op) && matches!(srcs.first(), Some(Arg::Symbol(_) | Arg::Special(_))))
                 && let Some(copy) = mov(regs.ty[dst])
             {
-                let key = entry.key(*op, regs.ty[dst], srcs);
+                let key = entry.key(*op, regs.ty[dst], srcs, regs);
                 if let Some(&source) = seen.get(&key) {
                     *s = Op::scalar(copy, dst, vec![Arg::Reg(source)]);
                 } else {

@@ -167,6 +167,39 @@ pub fn plan_top_k_mask_with_facts(
     plan_top_k_mask_inner(spec, facts).map(|(_, planned)| planned)
 }
 
+fn scan_row_addresses(body: &mut impl ins::EmitPtx, spec: TopKMaskSpec) {
+    let bytes = spec.io_dtype.element_bytes();
+    body.emit_all([
+        Line::scalar(Alu::MulWideU32, "%rd_row_el", [vreg_op("%r_row"), vreg_op("%r_cols")]),
+        Line::scalar(Alu::MulLoU64, "%rd_row_b", [vreg_op("%rd_row_el"), imm(bytes.into())]),
+        Line::scalar(Alu::AddU64, "%rd_in_row", [vreg_op("%rd_in"), vreg_op("%rd_row_b")]),
+    ]);
+    if spec.has_keep {
+        body.emit(Line::scalar(Alu::AddU64, "%rd_keep_row", [vreg_op("%rd_keep"), vreg_op("%rd_row_el")]));
+    }
+    let offset = if spec.mask_output { "%rd_row_el" } else { "%rd_row_b" };
+    body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_out"), vreg_op(offset)]));
+}
+
+fn bin_index(body: &mut impl ins::EmitPtx, shift: u32) {
+    body.emit(if shift == 0 {
+        Line::scalar(Alu::MovU32, "%r_bin", [vreg_op("%r_key")])
+    } else {
+        Line::scalar(Alu::ShrU32, "%r_bin", [vreg_op("%r_key"), imm(shift.into())])
+    });
+}
+
+/// Break equal-value ties by the original column, in scan order.
+fn rank_against_previous(body: &mut impl ins::EmitPtx) {
+    body.emit(Line::scalar(Alu::SetpGtU32, "%p_gt", [vreg_op("%r_key"), vreg_op("%r_prev_key")]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_eq", [vreg_op("%r_key"), vreg_op("%r_prev_key")]));
+    body.emit(Line::scalar(Alu::SetpLeU32, "%p_lti", [vreg_op("%r_c"), vreg_op("%r_prev_idx")]));
+    body.emit(Line::scalar(Alu::AndPred, "%p_eq", [vreg_op("%p_eq"), vreg_op("%p_lti")]));
+    body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_eq", [vreg_op("%r_prev_idx"), ins::Operand::Imm(ins::Imm::Hex(0xffffffff))]));
+    body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
+}
+
 /// Emits high-occupancy Top-K logit/mask kernel using caller-supplied hardware facts.
 pub fn emit_top_k_mask_ptx_with_facts(
     spec: TopKMaskSpec,
@@ -234,17 +267,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_lane0", [vreg_op("%r_lane"), imm(0)]));
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
 
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_row_el", [vreg_op("%r_row"), vreg_op("%r_cols")]));
-    body.push(format!("mul.lo.u64 %rd_row_b, %rd_row_el, {eb};"));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_in_row", [vreg_op("%rd_in"), vreg_op("%rd_row_b")]));
-    if spec.has_keep {
-        body.emit(Line::scalar(Alu::AddU64, "%rd_keep_row", [vreg_op("%rd_keep"), vreg_op("%rd_row_el")]));
-    }
-    if spec.mask_output {
-        body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_out"), vreg_op("%rd_row_el")]));
-    } else {
-        body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_out"), vreg_op("%rd_row_b")]));
-    }
+    scan_row_addresses(&mut body, spec);
 
     body.push("mov.u64 %rd_smem, smem_row;".into());
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem_base", [vreg_op("%rd_smem")]));
@@ -418,13 +441,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_cdone", [vreg_op("%r_c"), vreg_op("%r_cols")]));
         body.emit(Line::guarded("%p_cdone", true, Typed::Bra { target: format!("L_MC_{i}") }));
         body.emit(Line::scalar(Alu::MovU32, "%r_key", [vreg_op(&format!("%r_ck{i}"))]));
-        body.emit(Line::scalar(Alu::SetpGtU32, "%p_gt", [vreg_op("%r_key"), vreg_op("%r_prev_key")]));
-        body.emit(Line::scalar(Alu::SetpEqU32, "%p_eq", [vreg_op("%r_key"), vreg_op("%r_prev_key")]));
-        body.emit(Line::scalar(Alu::SetpLeU32, "%p_lti", [vreg_op("%r_c"), vreg_op("%r_prev_idx")]));
-        body.emit(Line::scalar(Alu::AndPred, "%p_eq", [vreg_op("%p_eq"), vreg_op("%p_lti")]));
-        body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
-        body.emit(Line::scalar(Alu::SetpEqU32, "%p_eq", [vreg_op("%r_prev_idx"), ins::Operand::Imm(ins::Imm::Hex(0xffffffff))]));
-        body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
+        rank_against_previous(&mut body);
         if spec.has_keep {
             body.emit(Line::scalar(Alu::SetpNeU32, "%p_keep", [vreg_op("%r_key"), imm(0)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_keep")]));
@@ -459,13 +476,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     } else {
         emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
     }
-    body.emit(Line::scalar(Alu::SetpGtU32, "%p_gt", [vreg_op("%r_key"), vreg_op("%r_prev_key")]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_eq", [vreg_op("%r_key"), vreg_op("%r_prev_key")]));
-    body.emit(Line::scalar(Alu::SetpLeU32, "%p_lti", [vreg_op("%r_c"), vreg_op("%r_prev_idx")]));
-    body.emit(Line::scalar(Alu::AndPred, "%p_eq", [vreg_op("%p_eq"), vreg_op("%p_lti")]));
-    body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_eq", [vreg_op("%r_prev_idx"), ins::Operand::Imm(ins::Imm::Hex(0xffffffff))]));
-    body.emit(Line::scalar(Alu::OrPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_eq")]));
+    rank_against_previous(&mut body);
     if spec.has_keep {
         body.emit(Line::scalar(Alu::AndPred, "%p_gt", [vreg_op("%p_gt"), vreg_op("%p_keep")]));
     }
@@ -580,17 +591,7 @@ fn emit_top_k_mask_radix_ptx(
     body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("setp.eq.u32 %p_w0, %r_warp, 0; setp.eq.u32 %p_lane0, %r_lane, 0; setp.eq.u32 %p_t0, %r_tid, 0;".into());
 
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_row_el", [vreg_op("%r_row"), vreg_op("%r_cols")]));
-    body.push(format!("mul.lo.u64 %rd_row_b, %rd_row_el, {eb};"));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_in_row", [vreg_op("%rd_in"), vreg_op("%rd_row_b")]));
-    if spec.has_keep {
-        body.emit(Line::scalar(Alu::AddU64, "%rd_keep_row", [vreg_op("%rd_keep"), vreg_op("%rd_row_el")]));
-    }
-    if spec.mask_output {
-        body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_out"), vreg_op("%rd_row_el")]));
-    } else {
-        body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_out"), vreg_op("%rd_row_b")]));
-    }
+    scan_row_addresses(&mut body, spec);
 
     body.push("mov.u64 %rd_smem, smem_row; cvt.u32.u64 %r_smem_base, %rd_smem;".into());
     body.push(format!("add.u32 %r_hist_base, %r_smem_base, {hist_off};"));
@@ -781,11 +782,7 @@ fn emit_top_k_mask_radix_ptx(
             if p == 1 {
                 emit_save_cand(&mut body, &format!("L_CS4_{q}"));
             }
-            if shift > 0 {
-                body.push(format!("shr.u32 %r_bin, %r_key, {shift};"));
-            } else {
-                body.emit(Line::scalar(Alu::MovU32, "%r_bin", [vreg_op("%r_key")]));
-            }
+            bin_index(&mut body, shift);
             if p > 0 {
                 body.push(format!("and.b32 %r_bin, %r_bin, 0x{bin_mask:x};"));
                 body.push("shl.b32 %r_soff, %r_bin, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
@@ -852,11 +849,7 @@ fn emit_top_k_mask_radix_ptx(
         if p == 1 {
             emit_save_cand(&mut body, "L_CSS");
         }
-        if shift > 0 {
-            body.push(format!("shr.u32 %r_bin, %r_key, {shift};"));
-        } else {
-            body.emit(Line::scalar(Alu::MovU32, "%r_bin", [vreg_op("%r_key")]));
-        }
+        bin_index(&mut body, shift);
         if p > 0 {
             body.push(format!("and.b32 %r_bin, %r_bin, 0x{bin_mask:x};"));
         }

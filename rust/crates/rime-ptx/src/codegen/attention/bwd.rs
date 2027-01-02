@@ -12442,16 +12442,10 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
         }
     } else if keys_walk {
         // The query tile and its output gradient the CTA holds, a group of copies ahead of its ring's.
-        body.emit_all([
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_q_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_q".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_q_base", [vreg_op("%rd_q_base")]),
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_k_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_k".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_k_base", [vreg_op("%rd_k_base")]),
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_v_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_v".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_v_base", [vreg_op("%rd_v_base")]),
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_do_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_do".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_do_base", [vreg_op("%rd_do_base")]),
-        ]);
+        crate::codegen::cute::schedule::builder::emit_load_global_ptrs(&mut body, &[
+                ("%rd_q_base", "ptr_q"), ("%rd_k_base", "ptr_k"),
+                ("%rd_v_base", "ptr_v"), ("%rd_do_base", "ptr_do"),
+            ]);
         for (slot, source, what, rows) in
             [("%r_q_addr", "%rd_q_base", "HQ", (row_bytes, head_bytes, raw_q_tile)), ("%r_do_addr", "%rd_do_base", "HDO", (grad_rows.0, grad_rows.1, raw_do_tile))]
         {
@@ -12459,16 +12453,10 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
         }
         cute::emit_cp_async_commit(&mut body);
     } else {
-        body.emit_all([
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_q_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_q".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_q_base", [vreg_op("%rd_q_base")]),
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_k_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_k".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_k_base", [vreg_op("%rd_k_base")]),
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_v_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_v".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_v_base", [vreg_op("%rd_v_base")]),
-            Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_do_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_do".into()), offset: 0 } }),
-            Line::scalar(Alu::CvtaGlobalU64, "%rd_do_base", [vreg_op("%rd_do_base")]),
-        ]);
+        crate::codegen::cute::schedule::builder::emit_load_global_ptrs(&mut body, &[
+                ("%rd_q_base", "ptr_q"), ("%rd_k_base", "ptr_k"),
+                ("%rd_v_base", "ptr_v"), ("%rd_do_base", "ptr_do"),
+            ]);
         if !q_2frag {
             emit_cp_k(&mut body, "K");
             emit_cp_v(&mut body, "V");
@@ -14015,21 +14003,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         surface::emit_row_address(&mut body, spec, Side::Query, "%rd_dg_row", "%rd_dg_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), g_elem * g_width);
         surface::emit_row_address(&mut body, spec, Side::Query, "%rd_de_row", "%rd_de_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), do_elem * dv);
         if gate.per_head {
-            if g_wide {
-                body.emit_all([
-                    Line::scalar(Alu::MovF32, "%f_gx", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
-                    Line::guarded("%p_in_q", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_gx".into()], addr: ins::Addr::from("%rd_gate_row") }),
-                ]);
-            } else {
-                body.emit_all([
-                    Line::scalar(Alu::MovB16, "%h_glo", [imm(0)]),
-                    Line::guarded("%p_in_q", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h_glo".into()], addr: ins::Addr::from("%rd_gate_row") }),
-                    Line::instruction(Typed::Pack { wide: false, dst: "%r_gw".into(), srcs: vec!["%h_glo".into(), "%h_glo".into()] }),
-                ]);
-                surface::emit_gate_element(&mut body, gate.dtype, "%r_gw", false);
-            }
-            surface::emit_gate_act(&mut body, gate.act, true);
-            body.emit(Line::scalar(Alu::MovF32, "%f_gsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            emit_gate_delta_start(&mut body, gate);
         }
     }
     body.emit(Line::scalar(Alu::MovF32, "%f_dsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
@@ -14788,6 +14762,24 @@ fn emit_ordered_rows_bar<'a>(
     "%p_or_first"
 }
 
+fn emit_gate_delta_start(body: &mut Vec<String>, gate: surface::Gate) {
+    if gate.dtype == crate::codegen::reduction::ReductionIoDType::F32 {
+        body.emit_all([
+            Line::scalar(Alu::MovF32, "%f_gx", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
+            Line::guarded("%p_in_q", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_gx".into()], addr: ins::Addr::from("%rd_gate_row") }),
+        ]);
+    } else {
+        body.emit_all([
+            Line::scalar(Alu::MovB16, "%h_glo", [imm(0)]),
+            Line::guarded("%p_in_q", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h_glo".into()], addr: ins::Addr::from("%rd_gate_row") }),
+            Line::instruction(Typed::Pack { wide: false, dst: "%r_gw".into(), srcs: vec!["%h_glo".into(), "%h_glo".into()] }),
+        ]);
+        surface::emit_gate_element(body, gate.dtype, "%r_gw", false);
+    }
+    surface::emit_gate_act(body, gate.act, true);
+    body.emit(Line::scalar(Alu::MovF32, "%f_gsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+}
+
 /// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
 /// its gradient's (`%rd_dg_row`), the output gradient through the gate's (`%rd_de_row`) and the ungated output's in `D`'s
 /// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
@@ -14807,21 +14799,7 @@ fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gat
         surface::emit_row_address(body, spec, Side::Query, reg, "%rd_gate_at", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), bytes);
     }
     if gate.per_head {
-        if gate.dtype == crate::codegen::reduction::ReductionIoDType::F32 {
-            body.emit_all([
-                Line::scalar(Alu::MovF32, "%f_gx", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]),
-                Line::guarded("%p_in_q", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_gx".into()], addr: ins::Addr::from("%rd_gate_row") }),
-            ]);
-        } else {
-            body.emit_all([
-                Line::scalar(Alu::MovB16, "%h_glo", [imm(0)]),
-                Line::guarded("%p_in_q", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h_glo".into()], addr: ins::Addr::from("%rd_gate_row") }),
-                Line::instruction(Typed::Pack { wide: false, dst: "%r_gw".into(), srcs: vec!["%h_glo".into(), "%h_glo".into()] }),
-            ]);
-            surface::emit_gate_element(body, gate.dtype, "%r_gw", false);
-        }
-        surface::emit_gate_act(body, gate.act, true);
-        body.emit(Line::scalar(Alu::MovF32, "%f_gsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        emit_gate_delta_start(body, gate);
     }
 }
 

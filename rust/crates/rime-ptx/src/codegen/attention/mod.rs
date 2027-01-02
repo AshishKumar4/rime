@@ -10203,6 +10203,15 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     )
 }
 
+fn score_fragment(body: &mut impl ins::EmitPtx, group: u32) -> [String; 4] {
+    body.emit(if group == 0 {
+        Line::scalar(Alu::MovU32, "%r_k_row", [vreg_op("%r_lm_brow")])
+    } else {
+        Line::scalar(Alu::AddU32, "%r_k_row", [vreg_op("%r_lm_brow"), literal((group * 8).into())])
+    });
+    std::array::from_fn(|i| format!("%f_s{}", 4 * group + i as u32))
+}
+
 /// Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) and Consumer Blackwell (`sm_120a`) full-tile register-resident
 /// `mma.sync` FlashAttention-2 (zero SMEM `P` staging, shared 2-row online softmax + `O`/`LSE` epilogue).
 fn build_mma_sync_attn_kernel(
@@ -10673,16 +10682,7 @@ fn build_mma_sync_attn_kernel(
             emit_qk_ld(body, ("%r_ld_a", "%r_sp_qa", "%r_q_warp_row", "%r_sp_ac"), (spec.block_q, 0), &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
             emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
             for g in 0..s_groups {
-                let k_row_off = g * 8;
-                let s0 = format!("%f_s{}", g * 4);
-                let s1 = format!("%f_s{}", g * 4 + 1);
-                let s2 = format!("%f_s{}", g * 4 + 2);
-                let s3 = format!("%f_s{}", g * 4 + 3);
-                if k_row_off == 0 {
-                    body.emit(Line::scalar(Alu::MovU32, "%r_k_row", [vreg_op("%r_lm_brow")]));
-                } else {
-                    body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
-                }
+                let [s0, s1, s2, s3] = score_fragment(body, g);
                 emit_qk_ld(body, ("%r_ld_b", "%r_sp_ka", "%r_k_row", "%r_sp_bc"), (spec.block_kv, 0), &["%r_b0", "%r_b1"]);
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3]);
@@ -10758,16 +10758,7 @@ fn build_mma_sync_attn_kernel(
                     }
                 } else {
                     for g in 0..s_groups {
-                        let k_row_off = g * 8;
-                        let s0 = format!("%f_s{}", g * 4);
-                        let s1 = format!("%f_s{}", g * 4 + 1);
-                        let s2 = format!("%f_s{}", g * 4 + 2);
-                        let s3 = format!("%f_s{}", g * 4 + 3);
-                        if k_row_off == 0 {
-                            body.emit(Line::scalar(Alu::MovU32, "%r_k_row", [vreg_op("%r_lm_brow")]));
-                        } else {
-                            body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
-                        }
+                        let [s0, s1, s2, s3] = score_fragment(body, g);
                         emit_k_addr(body, "%r_k_row");
                         crate::codegen::cute::emit_ldmatrix(
                             body,

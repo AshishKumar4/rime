@@ -2281,6 +2281,21 @@ impl<'a> Staging<'a> {
     }
 
     /// Initializes the barriers of raw slot `stage`: that its rows have come, and that they have moved on.
+    pub(crate) fn begin_producer(&self, body: &mut Vec<String>, slots: u32, loaded: u32, readers: u32) {
+        for slot in 0..slots {
+            for (base, arrivals) in [("%r_full_bars", loaded), ("%r_empty_bars", readers)] {
+                body.emit(Line::instruction(Typed::MbarInit {
+                    addr: (base, slot * 8).into(), arrivals: imm(arrivals.into()),
+                }));
+            }
+            self.emit_bar_init(body, slot);
+        }
+        body.emit(Line::Label("L_MBAR_DONE".into()));
+        super::epilogue::emit_slot_release(body, true);
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_prod", [vreg_op("%r_wg"), imm(0)]));
+        body.emit(Line::guarded("%p_prod", true, Typed::Bra { target: "L_CONSUMER".into() }));
+    }
+
     pub(crate) fn emit_bar_init(&self, body: &mut Vec<String>, stage: u32) {
         if !self.is_empty() {
             body.push(format!(
