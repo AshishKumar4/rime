@@ -2186,7 +2186,9 @@ impl HookReadProfile {
 /// register pipeline the carveout is selected in banks, not per byte.
 /// The 4 KiB offset above 64 KiB is included in the first large bank.
 fn shared_partition(facts: &NvidiaTargetFacts, used: u64) -> u64 {
-    if used == 0 { return 0; }
+    // Discrete carveouts are part of the warpgroup pipeline's shared
+    // storage model. Elsewhere use the space occupied by active CTAs.
+    if !facts.supports_pingpong || used == 0 { return used; }
     let kib = used.div_ceil(1024);
     let charged = if kib <= 64 {
         kib.next_power_of_two().max(8)
@@ -5505,7 +5507,12 @@ fn product_price_slices<T, E>(
             setup += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
     }
-    charge_capacity(&mut work, facts).map_err(GemmPlanError::Legalize)?;
+    // Expert offsets determine which matrix bank is live. The full
+    // bank is not a single reused working set. Individual packed operand
+    // streams already price their resident slices in the producer model.
+    if !req.kind.is_grouped() {
+        charge_capacity(&mut work, facts).map_err(GemmPlanError::Legalize)?;
+    }
     // The steady-state price of a wrapping ring omits its startup on
     // targets without a copy-latency curve. Both split and whole
     // persistent workers wait for their first transfer.
@@ -7692,7 +7699,7 @@ fn attention_work_with_grid(
     persistent_batch_ctas: u32,
     facts: NvidiaTargetFacts,
 ) -> Option<(Work, Option<u32>)> {
-    let (w, smem, _) = attention_work_with_grid_waves(req, plan, grid_z, surface, persistent_batch_ctas, facts, 0, 0)?;
+    let (w, smem, _, _) = attention_work_with_grid_waves(req, plan, grid_z, surface, persistent_batch_ctas, facts, 0, 0)?;
     Some((w, smem))
 }
 
@@ -7706,7 +7713,7 @@ fn attention_work_with_grid_waves(
     facts: NvidiaTargetFacts,
     copies_per_tile: u64,
     wave_slots: u64,
-) -> Option<(Work, Option<u32>, Option<f64>)> {
+) -> Option<(Work, Option<u32>, Option<f64>, bool)> {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
     let packed = plan.gqa_group_tile.max(1);
     let tile_tokens = (plan.block_q / packed).max(1);
@@ -8033,7 +8040,7 @@ fn attention_work_with_grid_waves(
             },
         }];
     }
-    Some((work, emitted_smem_override, tail_imbalance))
+    Some((work, emitted_smem_override, tail_imbalance, overlapped))
 }
 
 /// The tiles of queries each tile of `block_kv` keys of a prefill backward walks, as its kernel bounds them.
@@ -9096,7 +9103,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     0
                 };
                 let copies_per_tile = (programs as u64) / (q_tiles_i64.max(1) as u64);
-                let Some((work, smem_override, tail_imbalance)) = attention_work_with_grid_waves(
+                let Some((work, smem_override, tail_imbalance, overlapped)) = attention_work_with_grid_waves(
                     req,
                     &eff_plan,
                     grid_z,
@@ -9112,8 +9119,10 @@ fn attention_launch_entries_with_grid_and_balance(
                 // Single-warpgroup decode CTAs (`consumers == 1`) and unoverlapped single-consumer Blackwell
                 // prefill CTAs (`lookahead < 2`, e.g. `128x128 st=1` or `256x64 st=2` pair) serialize tensor +
                 // softmax issue unless multiple CTAs/SM overlap; `lookahead >= 2` and 2-WG CTAs overlap them.
-                let serial = ((is_decode || (blackwell && bw_lookahead < 2)) && consumers == 1)
-                    .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
+                let shared = ProductStorage::attention(&eff_plan) == ProductStorage::SharedToRegisters;
+                let serial = (((is_decode || (blackwell && bw_lookahead < 2)) && consumers == 1)
+                    || (shared && !overlapped && (consumers == 1 || eff_plan.stages == 1)))
+                    .then_some(rime_facts::work::Serial::default());
                 // 4-warp 2-fragment split-KV forward runs two independent 16-row fragments per warp (2x ILP).
                 let issue_ilp = if mma_split_frags == Some(2) { 2.0 } else { 1.0 };
                 (
@@ -9384,6 +9393,37 @@ fn attention_launch_entries_with_grid_and_balance(
             }
             _ => return Ok(None),
         };
+    let actual = u64::try_from(programs).map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
+    let active = actual.div_ceil(u64::from(facts.multiprocessors));
+    let resident = resident.min(active as i64);
+    let live_regs = match ProductStorage::attention(plan) {
+        ProductStorage::Registers => live_regs,
+        ProductStorage::SharedToRegisters =>
+            (hopper_setmaxnreg_cta_regs(threads_override / 128) / u64::from(threads_override)) as u32,
+        ProductStorage::TensorMemory => {
+            let consumers = blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 });
+            let persistent = programs != feature_programs;
+            let promoted = crate::codegen::attention::blackwell_fwd_two_cta_resident(
+                *facts, if plan.uses_cta_group_2 { 2 } else { 1 }, persistent, plan.block_kv,
+                consumers, threads_override, plan.tmem_columns, smem_bytes,
+            );
+            let forward = req.kind != AttentionScheduleKind::PrefillBackward;
+            if forward && !plan.uses_cta_group_2 && let Some((producer, consumer)) =
+                crate::codegen::attention::blackwell_fwd_setmaxnreg(persistent, promoted, consumers, threads_override)
+            {
+                (128 * (producer + consumers * consumer)).div_ceil(threads_override)
+            } else {
+                // Score fragments are live through the warp's softmax.
+                // Backward also holds the dP fragment for the pullback.
+                let lanes = threads_override.min(128);
+                let rows = plan.block_q.min(lanes);
+                let fragment = rows * plan.block_kv.min(128) / lanes;
+                let words = fragment * if forward { 1 } else { 2 };
+                let allocated = facts.block_registers / (threads_override * resident as u32);
+                crate::codegen::ir::align_up(words + 48, 8).min(allocated).min(facts.thread_registers)
+            }
+        }
+    };
     let main_launch = (work, (programs, resident, threads_override, smem_bytes), live_regs, feature_programs, serial, issue_ilp);
     let entries = if zero_dkv_bytes > 0.0 {
         let (zero_work, zero_geom, zero_regs) = zero_fill_launch(zero_dkv_bytes, facts);
@@ -9570,13 +9610,14 @@ fn attention_plan_rank_pair_with_grid(
     else {
         return Ok(None);
     };
-    let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
     let (main, clear) = attention_program(&launches, facts)?;
     let base = analytic_seconds_of_entries(main, facts, tail_imbalance)?;
     let key = score_launches_with_features(facts, attention_family(req), main,
         |sku, family, entries, _| rank_key(sku, family, entries, base))
         .map_err(AttentionPlanError::Legalize)?;
-    Ok(Some((key + clear, on_chip)))
+    // A shared bandwidth floor can tie very different dependency
+    // chains. Prefer the shorter issued schedule at an exact tie.
+    Ok(Some((key + clear, base + clear)))
 }
 
 type PrefillAttentionCacheKey = (u64, AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), AttentionCostSurface);
@@ -9682,8 +9723,8 @@ fn rank_prefill_attention_tiles(
     let mut scored: Vec<(f64, f64, Option<TileTriple>)> = Vec::new();
     let own_err = match effective_attention_plan(req, grid_z, surface, *facts) {
         Ok(plan) => {
-            if let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&req, &plan, grid_z, surface, facts)? {
-                scored.push((key, on_chip, None));
+            if let Some((key, service)) = attention_plan_rank_pair_with_grid(&req, &plan, grid_z, surface, facts)? {
+                scored.push((key, service, None));
                 None
             } else {
                 return Ok(RankedAttentionTiles { own_err: None, tiles: vec![None] });
@@ -9702,9 +9743,9 @@ fn rank_prefill_attention_tiles(
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             if let Ok(plan) = effective_attention_plan(tile, grid_z, surface, *facts)
-                && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&tile, &plan, grid_z, surface, facts)?
+                && let Some((key, service)) = attention_plan_rank_pair_with_grid(&tile, &plan, grid_z, surface, facts)?
             {
-                scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
+                scored.push((key, service, Some((plan.block_q, plan.block_kv, plan.stages))));
             }
             // Also compete the Ampere/Ada single-stage split K-then-V forward candidates
             // (`128x128 D64` 49 KiB, `128x64 D128` 65 KiB, `128x96`/`128x64 D256` 161/129 KiB, `64x64 D256` 97 KiB).
@@ -9717,9 +9758,9 @@ fn rank_prefill_attention_tiles(
             {
                 let st1_tile = AttentionPlanRequest { requested_stages: 1, ..tile };
                 if let Ok(plan) = effective_attention_plan(st1_tile, grid_z, surface, *facts)
-                    && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&st1_tile, &plan, grid_z, surface, facts)?
+                    && let Some((key, service)) = attention_plan_rank_pair_with_grid(&st1_tile, &plan, grid_z, surface, facts)?
                 {
-                    scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
+                    scored.push((key, service, Some((plan.block_q, plan.block_kv, plan.stages))));
                 }
             }
         }

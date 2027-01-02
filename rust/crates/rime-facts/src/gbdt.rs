@@ -442,6 +442,8 @@ pub(crate) fn launch_features_at<T: LaunchFeatureView>(
         Ok(amt / r)
     };
 
+    let silicon = crate::catalog::skus().iter()
+        .find_map(|((part, _), target)| part.eq_ignore_ascii_case(sku).then_some(&target.spec));
     let mut term_sums = [0.0f64; 8];
     let mut lean_total = 0.0f64;
     let mut floor = 0.0f64;
@@ -504,7 +506,10 @@ pub(crate) fn launch_features_at<T: LaunchFeatureView>(
         ];
 
         let programs = launch.programs.max(1) as f64;
-        let resident = launch.resident.max(1);
+        // A launch with fewer programs than SMs can occupy only one
+        // block per participating SM, even when many more would fit.
+        let active = launch.programs.div_ceil(u64::from(rates.sms.get()));
+        let resident = launch.resident.min(active).max(1);
         let resident_f = resident as f64;
         let (_, cap) = crate::work::wave_geometry(rates.sms, resident, launch.wave_slots);
         let sms = f64::from(rates.sms.get());
@@ -524,14 +529,22 @@ pub(crate) fn launch_features_at<T: LaunchFeatureView>(
         let service = |l2: f64| (sm_service * sm_scale).max(t_dram).max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
         let compulsory = l2_time(w.compulsory_l2(), "compulsory L2 bytes")?;
-        // Measured unhidden latency on the producer/consumer path is
-        // already expressed in seconds. Model estimates of overlapped
-        // work stay in the analytic price, outside the compulsory bound.
-        let dependency = w.chains.iter().map(|chain| {
-            // Inline decode issues on the same warps as mma.sync. A separate
-            // producer can overlap its work with other stages.
-            chain.exposed + if chain.mma_products > 0.0 { chain.seconds } else { 0.0 }
-        }).fold(0.0, f64::max);
+        // The last dependent instruction cannot retire before its
+        // producer. The path calculation overlaps ring stages and
+        // concurrent producers, retaining the longest chain only.
+        let dependency = match silicon {
+            Some(spec) if !w.chains.is_empty() => {
+                let chain = crate::work::chained(w, spec);
+                let mp = spec.architecture().multiprocessor;
+                let lone = resident == 1 && mp.is_some_and(|m| launch.warps <= m.issue_per_clock as f64 / 32.0);
+                if lone && launch.warps > 0.0 {
+                    let schedulers = mp.map_or(0.0, |m| m.issue_per_clock as f64 / 32.0);
+                    let delay = mp.and_then(|m| m.issue_interval).unwrap_or_default() * schedulers / launch.warps;
+                    chain + sm_service.max(t_issue * delay) * sms / programs
+                } else { chain }
+            }
+            _ => w.chains.iter().map(|c| c.exposed).fold(0.0, f64::max),
+        };
         floor += match profile {
             None => service(compulsory).max(dependency + rates.kernel_gap_s),
             Some(p) => {
@@ -1782,6 +1795,29 @@ impl FlatGbdt {
 mod tests {
     use super::*;
     use crate::bounds::SkuBounds;
+
+    #[test]
+    fn physical_features_charge_the_live_grid_and_longest_serial_dependency() {
+        use crate::work::Chain;
+        let mut launch = LaunchFeatureInput {
+            programs: 4, resident: 1, warps: 8.0, live_regs: 80.0,
+            shared_bytes_cta: 4096, wave_slots: None,
+            work: Work { chains: vec![Chain { products: 512.0, columns: 512.0*128.0, ..Chain::default() }],
+                flops: 1024.0, ..Work::default() },
+        };
+        let evaluate = |l: &LaunchFeatureInput| extract_residual_features(
+            "b300", std::slice::from_ref(l), None, None).unwrap();
+        let single = evaluate(&launch);
+        launch.resident = 4;
+        assert_eq!(evaluate(&launch), single);
+        let spec = crate::catalog::target_by_sku("b300", "sm_103a").unwrap();
+        let path = crate::work::chained(&launch.work, &spec);
+        assert!(path > 0.0 && single.0 >= path);
+        launch.work.chains.push(launch.work.chains[0]);
+        assert_eq!(evaluate(&launch), single);
+        launch.work.chains.clear();
+        assert!(evaluate(&launch).0 < single.0);
+    }
 
     #[test]
     fn feature_extractor_produces_23_finite_dimensionless_features_on_all_pinned_skus() {
