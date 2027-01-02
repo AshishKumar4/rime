@@ -368,20 +368,15 @@ html[data-has-hero][data-past-hero] header.header {
 	box-shadow: 0 1.1rem 2.4rem -1.6rem color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
 }
 
+.cap-scene {
+	border-bottom: 1px solid var(--rime-rule);
+}
+
 .cap-scene canvas {
 	display: block;
 	width: 100%;
 	height: 9rem;
 	background: linear-gradient(to top, var(--scene-low), var(--scene-high));
-}
-
-.cap-shows {
-	margin: 0;
-	padding: 0.4rem 1.2rem;
-	border-block: 1px solid var(--rime-rule);
-	font-size: 0.74rem;
-	line-height: 1.5;
-	color: var(--rime-muted);
 }
 
 .cap-body {
@@ -500,21 +495,9 @@ html[data-has-hero][data-past-hero] header.header {
 	background: var(--rime-surface);
 }
 
-.walk figcaption {
-	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
-	gap: 1rem;
-}
-
 .walk-name {
 	font-weight: 560;
 	color: var(--sl-color-white);
-}
-
-.walk-note {
-	font-size: 0.84rem;
-	color: var(--rime-muted);
 }
 
 .walk pre {
@@ -864,12 +847,8 @@ html[data-has-hero][data-past-hero] header.header {
 	color: var(--sl-color-gray-2);
 }
 
-.landing .step-status {
+.landing .step-next {
 	font-weight: 560;
-	color: var(--sl-color-gray-1);
-}
-
-.step.is-open .step-status {
 	color: var(--level-3);
 }
 

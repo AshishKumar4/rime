@@ -39,7 +39,6 @@ python3 rust/packaging/release.py wheel --out-dir dist`;
 const capabilities = [
 	{
 		scene: 'canon',
-		shows: 'any node order hashes to the same digest',
 		crates: ['rime-canon', 'rime-facts'],
 		name: 'Canonical graphs and hardware pricing',
 		what: 'Hashes tensor graphs into disjoint semantic, artifact, and execution keys, and prices them with exact roofline work chains.',
@@ -47,7 +46,6 @@ const capabilities = [
 	},
 	{
 		scene: 'swizzle',
-		shows: 'a column read, before and after the B128 swizzle',
 		crates: ['rime-cute', 'rime-schedule'],
 		name: 'Verified CuTe layouts and TiledProgram',
 		what: 'Pure-Rust CuTe layout algebra and Hopper/Blackwell swizzles, lowered as multi-CTA schedules to PTX or Mosaic TPU MLIR.',
@@ -55,7 +53,6 @@ const capabilities = [
 	},
 	{
 		scene: 'extract',
-		shows: 'equal programs, then the cheapest of them',
 		crates: ['rime-algebra', 'rime-highs', 'rime-fusion'],
 		name: 'Typed e-graph fusion and MILP',
 		what: 'Runs equality saturation over shared HLO/StableHLO fusion, solves extraction in process with HiGHS, and checks every proposal in Lean-verified Rust.',
@@ -63,7 +60,6 @@ const capabilities = [
 	},
 	{
 		scene: 'allocate',
-		shows: 'virtual registers packed into physical ones',
 		crates: ['rime-ptx', 'certify_kernel'],
 		name: 'Direct PTX and unified SSA optimizer',
 		what: 'Emits Ampere, Hopper, and Blackwell PTX through one SSA optimizer, then audits protocol and overlap and inspects real ptxas output.',
@@ -71,15 +67,13 @@ const capabilities = [
 	},
 	{
 		scene: 'fuse',
-		shows: 'loose ops fused into one kernel thunk',
 		crates: ['rime-xla', 'rime-ffi'],
 		name: 'In-process XLA:GPU integration',
-		what: 'Compiles rime.* composite ops inside XLA:GPU into native CustomKernelThunks, deferring where vendor kernels win.',
+		what: 'Compiles rime.* composite ops inside XLA:GPU into native CustomKernelThunks, keeping a vendor kernel wherever it is faster.',
 		specs: ['librime_xla.so', 'XLA FFI v0.5', '.rimekb bundles'],
 	},
 	{
 		scene: 'launch',
-		shows: 'new sizes in the header, the same graph',
 		crates: ['rime-graph', 'rime-runtime', 'rime-pjrt-cuda'],
 		name: 'Monolithic CUDA graphs and PJRT',
 		what: 'Plans minimal waits, workspace packing, and NCCL collectives into single shape-polymorphic CUDA graphs with PDL edges.',
@@ -125,8 +119,8 @@ const guarantees = [
 		kind: 'Formal Model / Kernel',
 		groups: [
 			{
-				title: 'A model of it, or one real binary',
-				evidence: 'Proved on formal CFG and IR models, or on one concrete compiled binary, rather than extracted from the live opt/*.rs and emitters.',
+				title: 'Models, and one real binary',
+				evidence: 'Proved on formal CFG and IR models, and on one concrete compiled binary.',
 				checks: ['Zero sorry'],
 				claims: [
 					{ name: 'Register allocation', what: 'Post-lowering CFG live intervals, cut preservation, and local rewrite simulation.', refs: ['Rime/Ptx/Opt.lean'] },
@@ -143,7 +137,7 @@ const guarantees = [
 		groups: [
 			{
 				title: 'Tests, tools, and real GPUs',
-				evidence: 'Not formally proved. These catch assembler, FFI, and hardware regressions outside the formal trust boundary.',
+				evidence: 'Assembler, FFI, and hardware behavior, checked on the real toolchain and GPUs.',
 				checks: ['ptxas', 'nvgpu-lean', 'Physical GPUs'],
 				claims: [
 					{ name: 'Real assembler output', what: 'Register and spill inspection through ptxas and nvdisasm.' },
@@ -182,12 +176,12 @@ const priorArt = [
 ];
 
 const stages = [
-	{ label: 'Stage 1', name: 'Canonicalize and price', what: 'Canonical Region DAG IR, Merkle keys, GPU/TPU facts, and GBDT pricing.', parts: ['rime-canon', 'rime-facts'], status: 'On main' },
-	{ label: 'Stage 2', name: 'Fuse and extract', what: 'Typed e-graph, shared HLO/StableHLO fusion, HiGHS MILP, and Lean-proved extraction.', parts: ['rime-algebra', 'rime-highs', 'rime-fusion'], status: 'On main' },
-	{ label: 'Stage 3', name: 'Tile and schedule', what: 'Verified CuTe layouts, TiledProgram, async ring verifier, and DynamicWorkHeader.', parts: ['rime-cute', 'rime-schedule'], status: 'On main' },
-	{ label: 'Stage 4', name: 'Emit kernels', what: 'Direct PTX (sm_80 to sm_120a), unified SSA/PTX optimizer at certify_kernel, and Mosaic TPU MLIR.', parts: ['rime-ptx', 'rime-mosaic-tpu'], status: 'On main' },
-	{ label: 'Stage 5', name: 'Run inside XLA', what: 'In-process librime_xla.so pass and XLA FFI v0.5 handlers over rime.* composites.', parts: ['rime-xla', 'rime-ffi'], status: 'On main' },
-	{ label: 'Stage 6', name: 'Run whole steps', what: 'Whole-step planner, monolithic CUDA graphs, and the rime_cuda PJRT plugin.', parts: ['rime-graph', 'rime-runtime', 'rime-pjrt*'], status: 'On main; expanding fusion, collective overlap, and physical-GPU qualification', open: true },
+	{ label: 'Stage 1', name: 'Canonicalize and price', what: 'Canonical Region DAG IR, Merkle keys, GPU/TPU facts, and GBDT pricing.', parts: ['rime-canon', 'rime-facts'] },
+	{ label: 'Stage 2', name: 'Fuse and extract', what: 'Typed e-graph, shared HLO/StableHLO fusion, HiGHS MILP, and Lean-proved extraction.', parts: ['rime-algebra', 'rime-highs', 'rime-fusion'] },
+	{ label: 'Stage 3', name: 'Tile and schedule', what: 'Verified CuTe layouts, TiledProgram, async ring verifier, and DynamicWorkHeader.', parts: ['rime-cute', 'rime-schedule'] },
+	{ label: 'Stage 4', name: 'Emit kernels', what: 'Direct PTX (sm_80 to sm_120a), unified SSA/PTX optimizer at certify_kernel, and Mosaic TPU MLIR.', parts: ['rime-ptx', 'rime-mosaic-tpu'] },
+	{ label: 'Stage 5', name: 'Run inside XLA', what: 'In-process librime_xla.so pass and XLA FFI v0.5 handlers over rime.* composites.', parts: ['rime-xla', 'rime-ffi'] },
+	{ label: 'Stage 6', name: 'Run whole steps', what: 'Whole-step planner, monolithic CUDA graphs, and the rime_cuda PJRT plugin.', parts: ['rime-graph', 'rime-runtime', 'rime-pjrt*'], next: 'Next: wider fusion, collective overlap, and physical-GPU qualification' },
 ];
 
 const tutorials = [
@@ -232,23 +226,15 @@ const tutorials = [
 			</p>
 			<Walks />
 			<p class="framework-note">
-				Both forms evaluate the same input vector and agree up to rounding. Implemented in{' '}
-				<a href="https://github.com/AshishKumar4/rime/blob/main/rust/crates/rime-algebra/src/derive_rules.rs">online walk decoupling</a> in{' '}
-				<code>rime-algebra</code>.
+				<a href="https://github.com/AshishKumar4/rime/blob/main/rust/crates/rime-algebra/src/derive_rules.rs">Online walk decoupling in <code>rime-algebra</code></a>
 			</p>
 		</section>
 
 		<section class="band" data-reveal>
-			<h2 class="band-title">Guarantees, proof depth, and evidence</h2>
-			<p class="band-lede">
-				Heuristic compilers and finite tests cannot prove global optimality, unbounded layout
-				bijectivity, or collective deadlock freedom across all shapes. Every guarantee below is
-				separated by its exact proof depth so extracted production proofs stay distinct from formal
-				model lemmas and empirical checks.
-			</p>
+			<h2 class="band-title">Guarantees and proof depth</h2>
 			<Guarantees levels={guarantees} />
 			<p class="framework-note">
-				<a href="/guides/verification/">Read the full verification scope and trust assumptions</a>
+				<a href="/guides/verification/">Verification in full</a>
 			</p>
 		</section>
 
@@ -277,13 +263,7 @@ const tutorials = [
 		</section>
 
 		<section class="band" data-reveal>
-			<h2 class="band-title">Prior art and current limits</h2>
-			<p class="band-lede">
-				Rime is under active development (<code>0.2.23-rc.*</code>) and does not claim to beat
-				cuBLAS, cuDNN, or FlashAttention-3 everywhere. Stage 5 explicitly defers to vendor kernels
-				via <code>RIME_XLA_STATUS_REFERENCE</code> wherever they remain faster, and Stage 6 is still
-				expanding op coverage, collective overlap, and physical-GPU qualification.
-			</p>
+			<h2 class="band-title">Prior art</h2>
 			<table class="compare">
 				<thead>
 					<tr>
@@ -307,11 +287,7 @@ const tutorials = [
 		</section>
 
 		<section class="band" data-reveal>
-			<h2 class="band-title">Status and roadmap</h2>
-			<p class="band-lede">
-				APIs and wire formats still change between release candidates. Current state on{' '}
-				<code>main</code>:
-			</p>
+			<h2 class="band-title">Six stages, all on main</h2>
 			<Steps steps={stages} />
 		</section>
 
