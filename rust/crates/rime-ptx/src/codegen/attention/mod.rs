@@ -6334,7 +6334,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_bt_kv".into()], addr: ins::Addr { base: vreg_op("%r_bt_t"), offset: (stage_kv_off) as i64 } }));
                 body.emit(Line::scalar(Alu::SetpEqU32, "%p_bt_end", [vreg_op("%r_bt_kv"), ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
                 for g in 0..consumers {
-                    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U32, src: vec![vreg_op("%r_bt_kv")], addr: ins::Addr { base: vreg_op("%r_smem32"), offset: (s_kv_off + 4 * (g * lookahead + b) as i64 } })));
+                    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U32, src: vec![vreg_op("%r_bt_kv")], addr: ins::Addr { base: vreg_op("%r_smem32"), offset: (s_kv_off + 4 * (g * lookahead + b)) as i64 } }));
                 }
                 body.emit(Line::guarded("%p_bt_end", true, Typed::Bra { target: format!("L_MMA_FIRST_GO_{b}") }));
                 body.emit(Line::scalar(Alu::SetpNeU32, "%p_more", [vreg_op("%r_tid"), vreg_op("%r_tid")]));
