@@ -315,7 +315,7 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitErro
     let plan = legalize_nvidia_request(req).map_err(GemmPlanError::Legalize)?;
 
     let kernel = persistent::build_legacy_dense_gemm_kernel(
-        spec,
+        facts, spec,
         &plan,
         smem_bytes,
         tmem_columns,

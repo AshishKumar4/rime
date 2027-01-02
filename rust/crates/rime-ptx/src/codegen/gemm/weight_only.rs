@@ -732,7 +732,7 @@ struct WasAMmaCfg {
 
 fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
     let cta_group = cfg.cta_group;
-    let sync_scope = if cta_group == 2 { ins::Scope::Cluster } else { ins::Scope::Cta };
+    let sync_scope = super::epilogue::tensor_scope(cta_group);
     body.emit(Line::Label("L_ROLE_MMA".into()));
     body.emit(Line::scalar(Alu::SetpEqU32, "%p_l0", [vreg_op("%r_lane"), imm(0)]));
     body.emit(Line::guarded("%p_l0", true, Typed::Bra { target: "L_REJOIN".into() }));
@@ -785,7 +785,7 @@ fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
 fn emit_was_a_mma_end_and_drain(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
     let turns = cfg.turns;
     let cta_group = cfg.cta_group;
-    let sync_scope = if cta_group == 2 { ins::Scope::Cluster } else { ins::Scope::Cta };
+    let sync_scope = super::epilogue::tensor_scope(cta_group);
     let active_units = cfg.active_ctas / cta_group;
     let mcast_mask = (cta_group == 2).then_some("%rh0");
     body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_empty_bars"), vreg_op("%r_boff")]));
@@ -1794,7 +1794,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     let req = spec.req;
     let is_gated = req.epilogue.is_gated_packed();
     let cta_group = cfg.cta_group;
-    let (_, sync_scope) = super::epilogue::tensor_scope(cta_group);
+    let sync_scope = super::epilogue::tensor_scope(cta_group);
     let active_units = plan.active_ctas / cta_group;
     let tile_m = cfg.tile_m;
     let tile_n = cfg.tile_n / cta_group;
@@ -2229,7 +2229,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let a_tiled_scales = spec.input_tiled_scales;
     let b_tiled_scales = spec.input_tiled_scales || call.b_tiled_scales;
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let sync_scope = if cta_group == 2 { ins::Scope::Cluster } else { ins::Scope::Cta };
+    let sync_scope = super::epilogue::tensor_scope(cta_group);
     let active_units = plan.active_ctas / cta_group;
     let tile_m = plan.tile_m;
     let local_m = tile_m / cta_group;

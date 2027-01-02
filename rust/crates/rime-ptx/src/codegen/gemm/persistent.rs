@@ -1486,7 +1486,9 @@ pub(crate) fn emit_dense_dim_loads(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_stage4_blackwell_tcgen05(
+    facts: NvidiaTargetFacts,
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
@@ -1502,7 +1504,7 @@ fn build_stage4_blackwell_tcgen05(
         None
     };
     build_ws_tcgen05_dense_kernel(
-        spec, plan, b_kn_swz, dense_split_k, ordered_planes && dense_split_k, false, bw_tma_ep,
+        facts, spec, plan, b_kn_swz, dense_split_k, ordered_planes && dense_split_k, false, bw_tma_ep,
         kernel_name, params, hooks,
     )
 }
@@ -4506,7 +4508,7 @@ fn emit_dense(
     }
     let mut kernel = match planned.exec_family {
         ProductPath::Tcgen05 => {
-            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, ordered_planes, kernel_name, params, hooks)
+            build_stage4_blackwell_tcgen05(facts, spec, plan, b_kn_swz, ordered_planes, kernel_name, params, hooks)
         }
         ProductPath::Wgmma => {
             let mode = if ordered_planes {
@@ -4544,6 +4546,7 @@ fn emit_dense(
 /// dense GEMM emitter family (`build_ws_tcgen05_dense_kernel` / `build_stage4_hopper_wgmma` /
 /// `build_stage4_mma_sync`), preserving the 5-param `(tmap_a/a_ptr, tmap_b/b_ptr, out_ptr, k_tiles, ld_out)` ABI.
 pub(crate) fn build_legacy_dense_gemm_kernel(
+    facts: NvidiaTargetFacts,
     spec: &super::GemmCodegenSpec,
     plan: &crate::codegen::legalize::LegalizedIsaPlan,
     smem_bytes: u32,
@@ -4635,7 +4638,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
     };
     Ok(match plan.family {
         ProductPath::Tcgen05 => build_ws_tcgen05_dense_kernel(
-            stage4, launch_plan, None, false, false, true, None, spec.symbol.clone(), params, Hooks::default(),
+            facts, stage4, launch_plan, None, false, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
         ProductPath::Wgmma => build_stage4_hopper_wgmma(
             stage4, launch_plan, None, HopperDenseMode::Legacy, spec.symbol.clone(), params, Hooks::default(),
@@ -5235,7 +5238,7 @@ fn emit_stage4_gemm_residual2_planned(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let tma_ep = blackwell_tma_epilogue(spec, plan, planned.exec_family, hooks, Launch::Whole);
     let kernel = build_ws_tcgen05_dense_residual2_kernel(
-        spec,
+        facts, spec,
         plan,
         tma_ep,
         planned.kernel_name,

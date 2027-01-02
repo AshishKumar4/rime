@@ -1557,7 +1557,7 @@ fn emit_copy_rows(
             body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_lc"), vreg_op("%r_sg_rfirst")]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_k_in", [vreg_op("%r_lc"), vreg_op("%r_sg_rstride")]));
             // The row's buffer: the operand's, or a gated pair's values' own (`%rd_ep_ptr`, read before it is written).
-            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", Some(base)).unwrap_or_default();
+            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", base);
             body.emit(Line::scalar(Alu::SubU32, "%r_remk", [vreg_op("%r_sg_rstride"), vreg_op("%r_lc")]));
             body.emit(Line::scalar(Alu::MinU32, "%r_remk", [vreg_op("%r_remk"), imm(piece as u64)]));
             body.emit(Line::scalar(Alu::SelpU32, "%r_remk", [vreg_op("%r_remk"), imm(0), vreg_op("%p_r_in")]));
