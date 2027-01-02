@@ -77,7 +77,6 @@ impl Coordinates for Surface<'_> {
     }
 
     fn mask_addresses(&self, body: &mut Vec<String>) {
-        surface::emit_span_bound_pointers(body, self.spec);
         surface::emit_span_bit_pointers(body, self.spec);
     }
 
@@ -288,6 +287,9 @@ fn emit_attention_prologue(
             let (_, causal_remap, _) = kf_loop_mode(spec);
             if cta_group == 2 {
                 emit_pair_heads(body, spec, causal_remap, mma_tid, writes_dq(spec), !writes_dq(spec));
+                // The CTA narrows its query range before splitting into roles.
+                // Its bound pointers must already identify this batch here.
+                surface::emit_span_bound_pointers(body, spec);
             } else {
                 tb::emit_load_u32_params(body, &[("%r_seq_q", "seq_q"), ("%r_seq_kv", "seq_kv")]);
                 emit_bwd_kv_grid_and_heads(body, spec, causal_remap, spec.block_kv);

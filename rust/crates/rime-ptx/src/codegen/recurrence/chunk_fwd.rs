@@ -14,7 +14,7 @@ use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, SLICE, STAGE_F32, THREADS,
+    Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, RightOperand, SLICE, STAGE_F32, THREADS,
     SmemAccumMode, Staged, Tail, decay_tag,
     ChunkReadout, chunk_base_registers, emit_chunk_smem_setup, emit_chunk_tid_prologue,
     emit_copy_rows, emit_g_tma_tail_fixup, emit_mbar_init, emit_mbar_wait,
@@ -1208,7 +1208,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     if by_key {
         gram::emit(&mut body, spec, dk_pad, core_matrix, uses_tma, THREADS, gram::Product::Solve);
     } else {
-        emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, rows_addr, 0, c, dk_pad * 2, false, "%r_k_addr", 0, c, dk_pad * 2, false, false, false);
+        emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, rows_addr, 0, c, dk_pad * 2, false, "%r_k_addr", 0, c, dk_pad * 2, RightOperand::KMajor, false, false);
         // Fuse `AS` directly in registers on `mma.sync` (zero drain->bar->re-read round-trip,
         // skips upper triangle `ex2` completely, row-hoisted `beta` & `g` once per row).
         let documents = documents_within(spec);
@@ -1440,7 +1440,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             let n = product_columns(family, dtype, padded - off);
             slice_widths.push(n);
             let slice = slice_byte_offset(off, c, padded * 2, true, core_matrix, 2);
-            emit_chunk_product(body, (family, core_matrix), SLICE, dtype, false, n, c, "%r_t_addr", 0, c, c * 2, false, base, slice, c, padded * 2, true, false, false);
+            emit_chunk_product(body, (family, core_matrix), SLICE, dtype, false, n, c, "%r_t_addr", 0, c, c * 2, false, base, slice, c, padded * 2, RightOperand::NMajor, false, false);
             let tag = format!("{name}_V4_{off}");
             let scratch = if let Some(pre) = k_scratch_pre {
                 let sc_reg = if off == 0 {
@@ -2253,7 +2253,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 let n = (bv - off).min(64);
                 let acc = slice_acc_prefix(family, dtype, n);
                 let slice = slice_byte_offset(off, dk_pad, bv * eb, true, core_matrix, eb);
-                emit_chunk_product(body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_pad, "%r_w_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", slice, dk_pad, bv * eb, true, false, false);
+                emit_chunk_product(body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_pad, "%r_w_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", slice, dk_pad, bv * eb, RightOperand::NMajor, false, false);
                 // On the final slice (`off + n == bv`, 100% of slices for `bv <= 64`) of a coalesced
                 // `on_values` launch, store scaled `V_new` straight into `%r_u_addr` and unscaled
                 // `V_new` into dedicated `%r_vn_addr` (zero pre-barrier!) or dead `%r_w_addr`.
@@ -3070,7 +3070,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             emit_chunk_product(
                 &mut body, (family, core_matrix), SLICE, dtype, req.accurate, c, dk_tile,
                 "%r_q_addr", 0, c, dk_tile * eb, false,
-                "%r_k_addr", 0, c, dk_tile * eb, false,
+                "%r_k_addr", 0, c, dk_tile * eb, RightOperand::KMajor,
                 d0 > 0, false,
             );
             body.push("bar.sync 0;".into());
@@ -3079,7 +3079,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     } else if by_key {
         gram::emit(&mut body, spec, dk_pad, core_matrix, uses_tma, THREADS, gram::Product::Readout);
     } else {
-        emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, c, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_k_addr", 0, c, dk_pad * eb, false, false, false);
+        emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, c, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_k_addr", 0, c, dk_pad * eb, RightOperand::KMajor, false, false);
         MatrixResult::Output.emit(&mut body, core_matrix, spec);
     }
     let export_tile_v4 = |body: &mut Vec<String>, dst_ptr: &str, smem_addr: &str, width: u32, pitch: u32, tag: &str| {
@@ -3174,7 +3174,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             let n = product_columns(family, dtype, bv - off);
             let h_values = slice_byte_offset(off, dk_tile, bv * eb, true, core_matrix, eb);
             let vn_values = slice_byte_offset(off, c, bv * eb, true, core_matrix, eb);
-            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, true, false, false);
+            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, RightOperand::NMajor, false, false);
             for d0 in (0..dk_pad).step_by(dk_tile as usize) {
                 let cols = (dk - d0).min(dk_tile);
                 load_key_stripe(&mut body, "%rd_q", "%r_q_addr", d0, cols, &format!("QO_{off}_{d0}"));
@@ -3189,7 +3189,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                     scale_q_o(&mut body, dk_tile, dk_tile * eb);
                     body.push("bar.sync 0;".into());
                 }
-                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_tile, "%r_q_addr", 0, c, dk_tile * eb, false, "%r_h16_addr", h_values, dk_tile, bv * eb, true, true, false);
+                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_tile, "%r_q_addr", 0, c, dk_tile * eb, false, "%r_h16_addr", h_values, dk_tile, bv * eb, RightOperand::NMajor, true, false);
                 body.push("bar.sync 0;".into());
             }
             emit_store_product(&mut body, family, (dtype, spec.io_dtype), n, off, dv, token_stride(hv, dv), if spec.wide || io_eb == 4 { ProductOutput::Wide } else { ProductOutput::Narrow }, None);
@@ -3342,8 +3342,8 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 let n = product_columns(family, dtype, bv - off);
                 let h_values = slice_byte_offset(off, dk_pad, bv * eb, true, core_matrix, eb);
                 let vn_values = slice_byte_offset(off, c, bv * eb, true, core_matrix, eb);
-                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", h_values, dk_pad, bv * eb, true, false, true);
-                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, true, true, false);
+                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", h_values, dk_pad, bv * eb, RightOperand::NMajor, false, true);
+                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, RightOperand::NMajor, true, false);
                 let tag = format!("O_V4_{off}");
                 let scratch = if !spec.wide && io_eb == 2 {
                     if disjoint_vh && n <= dk_pad {
@@ -3985,7 +3985,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
 
     // 2. Only head decay needs dW (K 2^g)^T by itself. Otherwise
     // accumulate both outer products in the same tensor-core fragments.
-    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, "%r_dw_addr", 0, c, dk_pad * 2, false, "%r_kg_addr", 0, c, dk_pad * 2, false, false, !by_head);
+    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, "%r_dw_addr", 0, c, dk_pad * 2, false, "%r_kg_addr", 0, c, dk_pad * 2, RightOperand::KMajor, false, !by_head);
     let stage_inverse = |body: &mut Vec<String>| {
         // K 2^g has retired. Its tile holds T and dT side by side (except when `t_off` sits
         // past `kg_off` and `early_t` already overlapped `p_a` inside `INIT`).
@@ -4016,7 +4016,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if overlap_vdu {
         emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_VDU");
     }
-    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dv, "%r_du_addr", 0, c, dv * 2, false, "%r_v_addr", 0, c, dv * 2, false, !by_head, false);
+    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dv, "%r_du_addr", 0, c, dv * 2, false, "%r_v_addr", 0, c, dv * 2, RightOperand::KMajor, !by_head, false);
     emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), false);
     if by_head {
         body.push("bar.sync 0;".into());
@@ -4072,7 +4072,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             let n = product_columns(family, dtype, dv - off);
             slice_widths.push(n);
             let values = slice_byte_offset(off, c, dv * 2, true, core_matrix, 2);
-            emit_chunk_product(body, (family, core_matrix), SLICE, dtype, false, n, c, tile, 0, c, c * 2, true, "%r_du_addr", values, c, dv * 2, true, false, false);
+            emit_chunk_product(body, (family, core_matrix), SLICE, dtype, false, n, c, tile, 0, c, c * 2, true, "%r_du_addr", values, c, dv * 2, RightOperand::NMajor, false, false);
             let tag = format!("DV_V4_{off}");
             // Final slice drains coalesced via retired `%r_du_addr`; earlier `n <= 64` slices
             // drain coalesced via the dead upper 8 KiB of `%r_f2_addr` (`[8192..16384)`).
@@ -4096,14 +4096,14 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     };
     // 4. X = dT T^T. Drain directly into the retired value tile,
     // disjoint from the dT rows that ldmatrix reads across lanes.
-    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, c, "%r_d16_addr", 0, c, c * 2, false, "%r_t_addr", 0, c, c * 2, false, false, false);
+    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, c, "%r_d16_addr", 0, c, c * 2, false, "%r_t_addr", 0, c, c * 2, RightOperand::KMajor, false, false);
     MatrixResult::Inverse.emit(&mut body, core_matrix, spec);
     publish_tiles(&mut body, async_mma);
 
     // 5. `F1 = T^T X` (`dM` its negated strict lower part) and `F2 = K K^T`, the keys' Gram matrix: a key
     //    dimension's decay each pair's own inside the keys' sum, `F2[i, j] = sum_d K[i, d] K[j, d] 2^(g[i, d] -
     //    g[j, d])` below the diagonal (`j < i`, the exponent's difference at most zero), on the threads.
-    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, c, "%r_t_addr", 0, c, c * 2, true, "%r_f2_addr", 0, c, c * 2, true, false, false);
+    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, c, "%r_t_addr", 0, c, c * 2, true, "%r_f2_addr", 0, c, c * 2, RightOperand::NMajor, false, false);
     emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, None, false);
     body.push("bar.sync 0;".into());
 
@@ -4129,7 +4129,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push("bar.sync 0;".into());
         gram::emit(&mut body, spec, dk_pad, core_matrix, false, THREADS, gram::Product::Pullback { beta: b_vec });
     } else {
-        emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, rows_addr, 0, c, dk_pad * 2, false, "%r_k_addr", 0, c, dk_pad * 2, false, false, false);
+        emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, rows_addr, 0, c, dk_pad * 2, false, "%r_k_addr", 0, c, dk_pad * 2, RightOperand::KMajor, false, false);
         emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f2_addr", 0, 0, c, None, false);
     }
     body.push("bar.sync 0;".into());
@@ -4298,7 +4298,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         let keys = slice_byte_offset(off, c, dk_pad * 2, true, core_matrix, 2);
         if by_key {
             // `F1 = (T diag(beta))^T dW` over the slice's keys, `[C, n]`, from zero.
-            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, n, c, "%r_ts_addr", 0, c, c * 2, true, "%r_dw_addr", keys, c, dk_pad * 2, true, false, false);
+            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, n, c, "%r_ts_addr", 0, c, c * 2, true, "%r_dw_addr", keys, c, dk_pad * 2, RightOperand::NMajor, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, dtype, n, "%r_f1_addr", 0, 0, n, None, false);
             body.push("bar.sync 0;".into());
             let keys = gram::Gradient::Solve { offset: off, stripe: n, pitch: dk_pad };
@@ -4347,7 +4347,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             }
         };
         for &(a, a_mn, b, accumulate, continues, part) in products {
-            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, n, c, a, 0, c, c * 2, a_mn, b, keys, c, dk_pad * 2, true, accumulate, continues);
+            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, n, c, a, 0, c, c * 2, a_mn, b, keys, c, dk_pad * 2, RightOperand::NMajor, accumulate, continues);
             if spec.reads && part != "W" {
                 let dst = if part == "S" { "%rd_rdst" } else { "%rd_kdst" };
                 body.push(format!("mov.u64 %rd_dst, {dst};"));

@@ -1859,6 +1859,15 @@ pub(super) fn slice_acc_bank_decls(
         .collect()
 }
 
+/// The physical right operand. A staged TF32 state has already been
+/// rounded after the full-precision state/adjoint inner product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RightOperand {
+    KMajor,
+    NMajor,
+    RoundedTf32,
+}
+
 /// Unified SS-mode tensor-core contraction `C[64, n] = (+=) A[64, k_dim] × B[n, k_dim]^T`
 /// with `n % 8 == 0`, `k_dim % 16 == 0`:
 /// - Hopper (`sm_90a`): `wgmma.mma_async.sync.aligned.m64n{n}k16`
@@ -1885,10 +1894,11 @@ pub(super) fn emit_chunk_product(
     b_slice_off: u32,
     b_phys_rows: u32,
     b_row_bytes: u32,
-    b_mn: bool,
+    rhs: RightOperand,
     follows: bool,
     continues: bool,
 ) {
+    let b_mn = rhs == RightOperand::NMajor;
     let k_steps = k_dim / 16;
     let first = if let Accumulators::Carry(offset) = into { offset } else { 0 };
     let accumulate = follows || matches!(into, Accumulators::Carry(_));
@@ -2088,7 +2098,9 @@ pub(super) fn emit_chunk_product(
                     emit_swz_ld_addr(body, "%r_br", "%r_ac", b_base_reg, b_slice_off, b_row_bytes);
                     let b_regs: &[&str] = if pair { &["%r_b0", "%r_b1", "%r_b2", "%r_b3"] } else { &["%r_b0", "%r_b1"] };
                     emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: b_regs.len() as u8, transpose: false }, b_regs, "%r_ld");
-                    crate::codegen::attention::emit_tf32_nearest(body, b_regs);
+                    if rhs != RightOperand::RoundedTf32 {
+                        crate::codegen::attention::emit_tf32_nearest(body, b_regs);
+                    }
                     emit_mma_group(body, g, ["%r_b0", "%r_b1"]);
                     if pair {
                         emit_mma_group(body, g + 1, ["%r_b2", "%r_b3"]);
@@ -2408,14 +2420,14 @@ impl Carry {
                 emit_chunk_product(
                     body, (self.family, matrix), into, spec.req.dtype, spec.req.accurate, n, CHUNK,
                     base, offset, CHUNK, pitch, true,
-                    right, tile, CHUNK, self.values * eb, true,
+                    right, tile, CHUNK, self.values * eb, RightOperand::NMajor,
                     follows, continues,
                 );
             } else {
                 emit_chunk_product(
                     body, (self.family, matrix), SLICE, spec.req.dtype, spec.req.accurate, n, CHUNK,
                     base, offset, CHUNK, pitch, true,
-                    right, tile, CHUNK, self.values * eb, true,
+                    right, tile, CHUNK, self.values * eb, RightOperand::NMajor,
                     false, false,
                 );
                 self.drain(body, spec.req.dtype, n, (row, col), mode);
@@ -3851,14 +3863,14 @@ pub fn emit_scaled_query_adjoint(
                     emit_chunk_product(
                         body, (family, core_matrix), GRAM, req.dtype, req.accurate, c, c,
                         "%r_q_addr", 0, c, c * eb, false,
-                        "%r_k_addr", 0, c, c * eb, false,
+                        "%r_k_addr", 0, c, c * eb, RightOperand::KMajor,
                         d0 > 0, false,
                     );
                 }
                 emit_chunk_product(
                     body, (family, core_matrix), kdh_target, req.dtype, req.accurate, bv, c,
                     "%r_k_addr", 0, c, c * eb, false,
-                    "%r_dh16_addr", d0 * bv * eb, dk_pad, bv * eb, true,
+                    "%r_dh16_addr", d0 * bv * eb, dk_pad, bv * eb, RightOperand::NMajor,
                     d0 > 0, false,
                 );
                 body.push("bar.sync 0;".into());
@@ -3887,7 +3899,7 @@ pub fn emit_scaled_query_adjoint(
             emit_chunk_product(
                 body, (family, core_matrix), SLICE, req.dtype, req.accurate, bv, c,
                 "%r_q_addr", 0, c, c * eb, true,
-                "%r_do_addr", 0, c, bv * eb, true,
+                "%r_do_addr", 0, c, bv * eb, RightOperand::NMajor,
                 true, false,
             );
             emit_dvn_c(body);
@@ -3912,7 +3924,7 @@ pub fn emit_scaled_query_adjoint(
                 emit_chunk_product(
                     body, (family, core_matrix), GRAM, req.dtype, req.accurate, c, dk_pad,
                     "%r_q_addr", 0, c, dk_pad * eb, false,
-                    "%r_k_addr", 0, c, dk_pad * eb, false,
+                    "%r_k_addr", 0, c, dk_pad * eb, RightOperand::KMajor,
                     false, false,
                 );
             }
@@ -4063,14 +4075,14 @@ pub fn emit_scaled_query_adjoint(
                     emit_chunk_product(
                         body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, dk_pad,
                         "%r_k_addr", 0, c, dk_pad * eb, false,
-                        "%r_dh16_addr", dh_sl, dk_pad, bv * eb, true,
+                        "%r_dh16_addr", dh_sl, dk_pad, bv * eb, RightOperand::NMajor,
                         false, false,
                     );
                     emit_scale_rows(body, family, req.dtype, nt);
                     emit_chunk_product(
                         body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c,
                         gram, 0, c, c * eb, true,
-                        "%r_do_addr", do_sl, c, bv * eb, true,
+                        "%r_do_addr", do_sl, c, bv * eb, RightOperand::NMajor,
                         true, false,
                     );
                 } else {
@@ -4078,14 +4090,14 @@ pub fn emit_scaled_query_adjoint(
                     emit_chunk_product(
                         body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c,
                         gram, 0, c, c * eb, true,
-                        "%r_do_addr", do_sl, c, bv * eb, true,
+                        "%r_do_addr", do_sl, c, bv * eb, RightOperand::NMajor,
                         false, true,
                     );
                     // Accumulate `K_dec @ dH_{c+1}` (a key's decay scaled its columns) onto the `%f_c` accumulators.
                     emit_chunk_product(
                         body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, dk_pad,
                         "%r_k_addr", 0, c, dk_pad * eb, false,
-                        "%r_dh16_addr", dh_sl, dk_pad, bv * eb, true,
+                        "%r_dh16_addr", dh_sl, dk_pad, bv * eb, RightOperand::NMajor,
                         true, false,
                     );
                 }
@@ -4564,7 +4576,8 @@ impl StatePairs {
 
     /// A 16-bit tape (`tape`, the tokens' dtype) holds the two operands as the tensor cores read them: its words
     /// go to shared memory and to the adjoint as they are, and the decay gradient widens them, as fla's does.
-    fn stage(&self, body: &mut Vec<String>, req: RecurrencePlanRequest, tape: ReductionIoDType) {
+    fn stage(&self, body: &mut Vec<String>, req: RecurrencePlanRequest, tape: ReductionIoDType) -> RightOperand {
+        let round = req.dtype == MmaDType::Tf32 && !req.accurate;
         let pack = gram::pack_instruction(req.dtype);
         let narrow = tape != ReductionIoDType::F32;
         self.packets(body, 0, self.keys, |body, group, word, pred| {
@@ -4584,19 +4597,34 @@ impl StatePairs {
                         body.push(format!("{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};", i + 8));
                     }
                 }
-                body.push(format!("{pred}st.shared.v4.f32 [%r_saddr], {{%f_sg0, %f_sg1, %f_sg2, %f_sg3}};"));
-                // `%r_lcb` is a multiple of 32 bytes; flipping bit 4 moves to `+16B` under `emit_bank_address`.
-                body.push("xor.b32 %r_saddr, %r_saddr, 16;".into());
-                body.push(format!("{pred}st.shared.v4.f32 [%r_saddr], {{%f_sg4, %f_sg5, %f_sg6, %f_sg7}};"));
-                if let Some(tile) = self.tile(group * self.rows) {
-                    emit_tile_addr(body, self.core, tile, "%r_lr", "%r_lcb", self.shared(), self.values * 4);
-                    body.push(format!("{pred}st.shared.v4.f32 [%r_saddr], {{%f_sg8, %f_sg9, %f_sg10, %f_sg11}};"));
-                    body.push("xor.b32 %r_saddr, %r_saddr, 16;".into());
-                    body.push(format!("{pred}st.shared.v4.f32 [%r_saddr], {{%f_sg12, %f_sg13, %f_sg14, %f_sg15}};"));
-                } else {
-                    for i in 0..8u32 {
-                        body.push(format!("{pred}mov.b32 %b_adj{}, %f_sg{};", word + i, 8 + i));
+                // Every warp reads the same right operand. Round it
+                // once per state word after computing the exact dot,
+                // before it crosses the CTA's staging barrier.
+                for (half, offset) in [0, 4, 8, 12].into_iter().enumerate() {
+                    let words = ["%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3"];
+                    for (j, dst) in words.iter().enumerate() {
+                        body.push(format!("mov.b32 {dst}, %f_sg{};", offset + j));
                     }
+                    if round {
+                        crate::codegen::attention::emit_tf32_nearest(body, &words);
+                    }
+                    if half >= 2 {
+                        if let Some(tile) = self.tile(group * self.rows) {
+                            if half == 2 {
+                                emit_tile_addr(body, self.core, tile, "%r_lr", "%r_lcb", self.shared(), self.values * 4);
+                            }
+                        } else {
+                            for (j, src) in words.iter().enumerate() {
+                                let dest = word as usize + offset - 8 + j;
+                                body.push(format!("{pred}mov.b32 %b_adj{dest}, {src};"));
+                            }
+                            continue;
+                        }
+                    }
+                    if half % 2 == 1 {
+                        body.push("xor.b32 %r_saddr, %r_saddr, 16;".into());
+                    }
+                    body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{{}}};", words.join(", ")));
                 }
                 return;
             }
@@ -4644,6 +4672,7 @@ impl StatePairs {
                 self.store(body, tile, self.shared(), word, pred);
             }
         });
+        if round { RightOperand::RoundedTf32 } else { RightOperand::KMajor }
     }
 
     fn store(&self, body: &mut Vec<String>, tile: &str, phys_rows: u32, word: u32, pred: &str) {
@@ -5016,7 +5045,7 @@ fn emit_step_decay_intra(
     emit_chunk_product(
         body, (family, core_matrix), SLICE, req.dtype, req.accurate, CHUNK, dk,
         "%r_sa_addr", 0, CHUNK, dk * eb, false,
-        "%r_sb_addr", 0, CHUNK, dk * eb, false,
+        "%r_sb_addr", 0, CHUNK, dk * eb, RightOperand::KMajor,
         false, false,
     );
     if raw_f32 && dk < width {
@@ -5046,7 +5075,7 @@ fn emit_step_decay_intra(
             emit_chunk_product(
                 body, (family, core_matrix), SLICE, req.dtype, req.accurate, CHUNK, dk,
                 "%r_sa_addr", 0, CHUNK, dk * eb, false,
-                "%r_sb_addr", 0, CHUNK, dk * eb, false,
+                "%r_sb_addr", 0, CHUNK, dk * eb, RightOperand::KMajor,
                 true, false,
             );
         }
@@ -5621,7 +5650,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // their full widths.
     let mut slice_widths = Vec::new();
     let mut product = |body: &mut Vec<String>, dst: &str, sign: SmemAccumMode, adjoint: bool, columns: u32,
-                   (a, b, spill): (&str, &str, &str), sync_after: bool| {
+                   (a, b, spill, rhs): (&str, &str, &str, RightOperand), sync_after: bool| {
         let resident = if adjoint && pairs.shared() < columns { c.min(columns) } else { columns };
         let span = product_columns(family, req.dtype, resident);
         for offset in (0..columns).step_by(span as usize) {
@@ -5642,7 +5671,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             emit_chunk_product(
                 body, (family, core_matrix), SLICE, req.dtype, req.accurate, n, vq,
                 a, 0, c, vq * eb, false,
-                b, start, b_rows, vq * eb, false,
+                b, start, b_rows, vq * eb, rhs,
                 false, false,
             );
             if adjoint && in_output && offset == 0 {
@@ -5701,7 +5730,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
         }
     }
-    pairs.stage(&mut body, req, tape);
+    let state_rhs = pairs.stage(&mut body, req, tape);
     if hoist_do {
         if qk_ring || !async_v || !req.delta_rule {
             body.push("@!%p_first_stripe bra L_P0_DONE;".into());
@@ -5725,7 +5754,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             head(&mut body, hv, "%r_h", width, io_eb, &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
-        product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", ""), true);
+        product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", "", state_rhs), true);
         if async_v {
             // The new values replace the value adjoint, which the product has read, while the next one runs.
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
@@ -5742,7 +5771,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     }
     let pending_values = async_v || (overlay_async && !req.delta_rule);
-    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", ""), !pending_values);
+    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", "", state_rhs), !pending_values);
     if pending_values {
         arrived(&mut body, 0);
     } else if !hoist_v {
@@ -5757,14 +5786,14 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // `overlay_async` drains `dK` into `%r_dk_addr` without an `in_output` pre-drain barrier.
     let ds_sync_after = (!prefetch && !overlay_async && pairs.shared() < dk)
         || (overlay_async && !in_output);
-    product(&mut body, "%r_ds_addr", SmemAccumMode::Add, false, c, (output, values, ""), ds_sync_after);
+    product(&mut body, "%r_ds_addr", SmemAccumMode::Add, false, c, (output, values, "", RightOperand::KMajor), ds_sync_after);
     if striped {
         body.push("L_DS_HELD:".into());
     }
     // A retired stage holds dH's later tiles: `sb_off` (`H_c`, retired after `dQ`) when prefetching
     // or `overlay_async`, or `output` (`sa_off`) when staging sequentially.
     let spill = if prefetch || overlay_async { "%r_sb_addr" } else { output };
-    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", spill), true);
+    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", spill, state_rhs), true);
     if !single {
         body.extend([
             format!("add.u32 %r_voff, %r_voff, {vq};"),
@@ -5984,9 +6013,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             let nt = product_columns(family, req.dtype, dk - d_o);
             slice_widths.push(nt);
             let kq_sl = slice_byte_offset(d_o, c, dk * eb, true, core_matrix, eb);
-            emit_chunk_product(&mut body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, false, "%r_sb_addr", kq_sl, c, dk * eb, true, false, false);
+            emit_chunk_product(&mut body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, false, "%r_sb_addr", kq_sl, c, dk * eb, RightOperand::NMajor, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dq_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
-            emit_chunk_product(&mut body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, true, "%r_sa_addr", kq_sl, c, dk * eb, true, false, false);
+            emit_chunk_product(&mut body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, true, "%r_sa_addr", kq_sl, c, dk * eb, RightOperand::NMajor, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
             d_o += nt;
         }

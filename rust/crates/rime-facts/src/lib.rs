@@ -182,7 +182,8 @@ impl TargetSm {
             Self::Sm87 => Some((7, 4)),
             Self::Sm89 => Some((7, 8)),
             Self::Sm90 | Self::Sm90a => Some((8, 0)),
-            Self::Sm100 | Self::Sm100a | Self::Sm120 | Self::Sm120a => Some((8, 6)),
+            Self::Sm100 | Self::Sm100a => Some((8, 6)),
+            Self::Sm120 | Self::Sm120a => Some((8, 7)),
             Self::Sm103 | Self::Sm103a | Self::Sm121 | Self::Sm121a => Some((8, 8)),
             Self::Sm110 | Self::Sm110a => Some((9, 0)),
             _ => None,
@@ -440,6 +441,19 @@ impl AssemblerFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blackwell_ptx_floor_tracks_target_introduction() {
+        for (targets, version) in [
+            ([TargetSm::Sm100, TargetSm::Sm100a], (8, 6)),
+            ([TargetSm::Sm120, TargetSm::Sm120a], (8, 7)),
+            ([TargetSm::Sm121, TargetSm::Sm121a], (8, 8)),
+        ] {
+            for target in targets {
+                assert_eq!(target.min_ptx_isa(), Some(version));
+            }
+        }
+    }
 
     #[test]
     fn explicit_target_parsing_never_promotes_sm90_to_sm90a() {
