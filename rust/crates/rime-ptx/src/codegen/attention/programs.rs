@@ -389,7 +389,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec, fac
     let overlay_off = 5 * tile_bytes;
     b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
-        ("bwd_128x128_layout", spec.target_sm, Some(1)),
+        ("bwd_128x128_layout", facts, Some(1)),
         Some(aux_s),
         view_bindings,
         super::projection::Outputs { value: Some(dv_g), query: None },
@@ -520,7 +520,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
     );
     b.balance_warpgroups(facts, residency)?;
     b.finish_tiled_schedule(
-        ("bwd_ws_dq_overlay", spec.target_sm, Some(residency)),
+        ("bwd_ws_dq_overlay", facts, Some(residency)),
         Some(aux_s),
         view_bindings,
         super::projection::Outputs { value: None, query: Some(dq_g) },
@@ -799,7 +799,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
     ]));
     b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
-        ("bwd_pair_64q_layout", spec.target_sm, Some(1)),
+        ("bwd_pair_64q_layout", facts, Some(1)),
         Some(aux_s),
         view_bindings,
         super::projection::Outputs { value: Some(dv_g), query: Some(dq_g) },
@@ -935,7 +935,7 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec, facts:
     let ring_bytes = u64::from(pk_stages) * half_stage_bytes;
     b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
-        ("bwd_pk64_layout", spec.target_sm, Some(1)),
+        ("bwd_pk64_layout", facts, Some(1)),
         Some(aux_s),
         view_bindings,
         super::projection::Outputs { value: Some(dv_g), query: None },
@@ -1106,7 +1106,7 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
     let ds_off = q_off + u64::from(eff_stages) * 2 * q_tile_bytes;
     b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
-        ("hopper_fa3_bwd_layout", spec.target_sm, Some(1)),
+        ("hopper_fa3_bwd_layout", facts, Some(1)),
         Some(c.aux_s),
         view_bindings,
         super::projection::Outputs { value: Some(c.dv_g), query: None },
@@ -1227,7 +1227,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec, facts
     }
     b.balance_warpgroups(facts, 1)?;
     b.finish_tiled_schedule(
-        ("hopper_fa3_d256_overlay", spec.target_sm, Some(1)),
+        ("hopper_fa3_d256_overlay", facts, Some(1)),
         Some(c.aux_s),
         view_bindings,
         super::projection::Outputs { value: Some(c.dv_g), query: None },

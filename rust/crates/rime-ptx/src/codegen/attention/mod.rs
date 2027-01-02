@@ -1533,9 +1533,7 @@ pub fn emit_attention_ptx_with_facts(
             let iface = surface.launch(&planned).map_err(|e| EmitError::Internal(e.to_string()))?;
             crate::codegen::cute::schedule::lower_tiled_schedule(
                 &pt.program,
-                crate::codegen::cute::schedule::NvidiaLowerTarget {
-                    sm: spec.target_sm, device: None, interface: Some(iface),
-                },
+                crate::codegen::cute::schedule::NvidiaLowerTarget::from(facts).with_interface(iface),
             ).map_err(|e| EmitError::Internal(e.to_string()))?.kernel
         }
         (Execution::Online(pair), ProductPath::Tcgen05) => build_blackwell_tcgen05_attn_kernel(
@@ -18122,11 +18120,7 @@ pub(crate) mod tests {
                 let iface = surface.launch(&planned).unwrap();
                 let mut mutated = crate::codegen::cute::schedule::lower_tiled_schedule(
                     &pt.program,
-                    crate::codegen::cute::schedule::NvidiaLowerTarget {
-                        sm: planned.normalized_spec.target_sm,
-                        device: None,
-                        interface: Some(iface),
-                    },
+                    crate::codegen::cute::schedule::NvidiaLowerTarget::from(facts).with_interface(iface),
                 )
                 .unwrap()
                 .kernel;
@@ -18544,11 +18538,7 @@ pub(crate) mod tests {
                 let iface = surface.launch(&planned).unwrap();
                 crate::codegen::cute::schedule::lower_tiled_schedule(
                     prog,
-                    crate::codegen::cute::schedule::NvidiaLowerTarget {
-                        sm: planned.normalized_spec.target_sm,
-                        device: None,
-                        interface: Some(iface),
-                    },
+                    crate::codegen::cute::schedule::NvidiaLowerTarget::from(facts).with_interface(iface),
                 )
                 .map(|out| out.kernel.body.stmts().expect("typed kernel").to_vec())
             };

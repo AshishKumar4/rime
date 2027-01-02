@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::codegen::inst::{Axis, Operand, PtxStmt, ScalarOp as S, SpecialReg, EmitPtx, immediate as n, register as r};
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
+use crate::codegen::legalize::NvidiaTargetFacts;
 use rime_schedule::dynamic_work::{DynamicWorkBinding, WorkLaunch, WorkSource};
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
@@ -184,23 +185,80 @@ pub(in crate::codegen) struct PtxLaunchInterface {
     pub(in crate::codegen) aux_smem_view: Option<BufferId>,
 }
 
-/// Target argument for [`lower_tiled_schedule`], optionally carrying an externally-owned
-/// [`PtxLaunchInterface`]. `From<TargetSm>` preserves all existing callers unchanged.
+/// A code target and the physical constraints that selected its tile.
 pub struct NvidiaLowerTarget<'a> {
     pub sm: TargetSm,
-    pub(in crate::codegen) device: Option<&'a rime_facts::DeviceTarget<TargetSm>>,
+    hardware: Hardware<'a>,
     pub(in crate::codegen) interface: Option<PtxLaunchInterface>,
+}
+
+enum Hardware<'a> {
+    Catalog,
+    Live(&'a rime_facts::DeviceTarget<TargetSm>),
+    Planned(NvidiaTargetFacts),
 }
 
 impl From<TargetSm> for NvidiaLowerTarget<'_> {
     fn from(sm: TargetSm) -> Self {
-        Self { sm, device: None, interface: None }
+        Self { sm, hardware: Hardware::Catalog, interface: None }
     }
 }
 
 impl<'a> From<&'a rime_facts::DeviceTarget<TargetSm>> for NvidiaLowerTarget<'a> {
     fn from(device: &'a rime_facts::DeviceTarget<TargetSm>) -> Self {
-        Self { sm: device.code, device: Some(device), interface: None }
+        Self { sm: device.code, hardware: Hardware::Live(device), interface: None }
+    }
+}
+
+impl From<NvidiaTargetFacts> for NvidiaLowerTarget<'_> {
+    fn from(facts: NvidiaTargetFacts) -> Self {
+        Self { sm: facts.target_sm, hardware: Hardware::Planned(facts), interface: None }
+    }
+}
+
+impl NvidiaLowerTarget<'_> {
+    pub(in crate::codegen) fn with_interface(mut self, interface: PtxLaunchInterface) -> Self {
+        self.interface = Some(interface);
+        self
+    }
+
+    fn resources(&self) -> Result<
+        (NvidiaTargetFacts, TargetCapabilities, Option<rime_facts::catalog::RegisterRaises>), ScheduleLowerError,
+    > {
+        let lookup = |error| ScheduleLowerError::TargetLookup(format!("{error:?}"));
+        let (facts, caps, raises) = match self.hardware {
+            Hardware::Catalog => {
+                let spec = rime_facts::catalog::target_for_sm(self.sm)
+                    .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
+                let facts = NvidiaTargetFacts::for_sm(self.sm).map_err(lookup)?;
+                let raises = spec.architecture().multiprocessor.and_then(|mp| mp.register_raises);
+                (facts, TargetCapabilities::from_target_spec(&spec), raises)
+            }
+            Hardware::Live(device) => {
+                let facts = NvidiaTargetFacts::for_device(device, None).map_err(lookup)?;
+                let raises = device.architecture.multiprocessor.and_then(|mp| mp.register_raises);
+                (facts, TargetCapabilities::from_device(device), raises)
+            }
+            Hardware::Planned(facts) => {
+                // Preserve the exact resources the planner approved. A projected
+                // target can share an ISA floor with a larger, unrelated SKU.
+                let raises = (facts.family.warpgroup() || facts.family.uses_tmem())
+                    .then_some(rime_facts::catalog::SETMAXNREG);
+                let caps = TargetCapabilities {
+                    max_smem_bytes: facts.max_smem_bytes.into(),
+                    max_tmem_columns: facts.max_tmem_columns,
+                    max_cluster_ctas: facts.portable_cluster_ctas,
+                    max_threads_per_block: facts.max_threads_per_block,
+                    max_regs_per_thread: facts.thread_registers,
+                    max_sm_registers: facts.block_registers.into(),
+                    register_step: rime_facts::catalog::SETMAXNREG.step as u32,
+                    supports_tma: facts.supports_tma,
+                    supports_cta_group_2: facts.supports_cta_group_2,
+                };
+                (facts, caps, raises)
+            }
+        };
+        Ok((facts, caps, raises))
     }
 }
 
@@ -2158,10 +2216,10 @@ pub fn plan_tiled_schedule_smem(
     Ok(place_tiled_program(program, target)?.smem_bytes)
 }
 
-fn place_tiled_program(
-    program: &TiledProgram, target: TargetSm,
+fn place_tiled_program<'a>(
+    program: &TiledProgram, target: impl Into<NvidiaLowerTarget<'a>>,
 ) -> Result<builder::Placement, ScheduleLowerError> {
-    match lower_tiled_schedule_impl(program, NvidiaLowerTarget::from(target), None, false, true)? {
+    match lower_tiled_schedule_impl(program, target.into(), None, false, true)? {
         LowerModeResult::Placement(p) => Ok(p),
         LowerModeResult::Full(_) => Err(ScheduleLowerError::Emit("expected a physical layout".into())),
     }
@@ -2212,17 +2270,11 @@ fn lower_tiled_schedule_impl(
     uses_pdl: bool,
     smem_only: bool,
 ) -> Result<LowerModeResult, ScheduleLowerError> {
-    let target = lower_target.sm;
+    let (facts, caps, raises) = lower_target.resources()?;
+    let target = facts.target_sm;
     let ext_iface = lower_target.interface;
     let ptx_version = ptx_version_for_target(target)?;
-    let (arch, caps) = if let Some(device) = lower_target.device {
-        (device.architecture.clone(), TargetCapabilities::from_device(device))
-    } else {
-        let spec = rime_facts::catalog::target_for_sm(target)
-            .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
-        (spec.architecture(), TargetCapabilities::from_target_spec(&spec))
-    };
-    if uses_pdl && !arch.legality.dependent_launch {
+    if uses_pdl && !facts.supports_pdl {
         return Err(ScheduleLowerError::UnsupportedFeature(format!(
             "Programmatic Dependent Launch needs a target that launches dependents (sm_90+), not {target}"
         )));
@@ -2236,11 +2288,8 @@ fn lower_tiled_schedule_impl(
     let prog = active_prog.as_ref();
     let schedule = &prog.schedule;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
-    let mp = arch.multiprocessor
-        .ok_or_else(|| ScheduleLowerError::TargetLookup(format!("{target} has no multiprocessor")))?;
-    let limit = |n| u32::try_from(n).map_err(|_| ScheduleLowerError::TargetLookup(format!("{target} has invalid limit {n}")));
-    let register_limit = limit(mp.thread_registers)?;
-    let half_smem_room = (caps.max_smem_bytes / 2).saturating_sub(u64::from(limit(mp.reserved_shared)?));
+    let register_limit = facts.thread_registers;
+    let half_smem_room = u64::from((facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta));
     if !smem_only
         && prog.op_attachments.values().any(|att| {
             matches!(
@@ -2264,11 +2313,6 @@ fn lower_tiled_schedule_impl(
                 }
             }
         }
-        use crate::codegen::legalize::NvidiaTargetFacts;
-        let facts = match lower_target.device {
-            Some(device) => NvidiaTargetFacts::for_device(device, None),
-            None => NvidiaTargetFacts::for_sm(target),
-        }.map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
         let mut lowered = rows::lower_tiled_row_program(&rows, facts, report)?;
         if let Some(launch) = dynamic_work {
             lowered = work::bind_rows(lowered, launch, facts)?;
@@ -2674,9 +2718,8 @@ fn lower_tiled_schedule_impl(
             + 256;
         let base_est = (non_tma_views + ring_smem_est + auto_cp_est + rbs_est).next_multiple_of(1024);
         let single = u64::from(tma_plan.tmem_tma_stage_bytes);
-        let half_room = (caps.max_smem_bytes / 2).saturating_sub(1024);
-        let fits_half_1 = base_est + single + bar_est <= half_room;
-        let fits_half_2 = base_est + single * 2 + bar_est <= half_room;
+        let fits_half_1 = base_est + single + bar_est <= half_smem_room;
+        let fits_half_2 = base_est + single * 2 + bar_est <= half_smem_room;
         let full_2_ok = (!fits_half_1 || fits_half_2)
             && base_est + single * 2 + bar_est <= caps.max_smem_bytes;
         if !full_2_ok {
@@ -3734,7 +3777,7 @@ fn lower_tiled_schedule_impl(
     let mut wg_setmaxnreg_groups: Vec<WgRegGroup> = Vec::new();
     let mut emits_setmaxnreg = false;
     let half_smem_tmem_ok = cluster_ctas == 1
-        && total_threads <= limit(mp.resident_threads)? / 2
+        && total_threads <= facts.resident_threads / 2
         && u64::from(smem_bytes) <= half_smem_room
         && tmem.columns <= caps.max_tmem_columns / 2;
     let mut min_ctas_per_sm: Option<u32> = None;
@@ -3752,16 +3795,21 @@ fn lower_tiled_schedule_impl(
         let covered_threads: u32 = schedule.roles.iter().map(|r| r.threads).sum();
         if covered_threads != total_threads
             || !total_threads.is_multiple_of(128)
-            || total_threads > limit(mp.block_threads)?
+            || total_threads > facts.max_threads_per_block
         {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "setmaxnreg requires all {total_threads} CTA threads in complete warpgroups assigned to roles, got {covered_threads}"
             )));
         }
+        let raises = raises.ok_or_else(|| ScheduleLowerError::TargetLookup(format!("{target} cannot redistribute warpgroup registers")))?;
+        let per_thread = |ctas: u32| {
+            let file = caps.max_sm_registers / (u64::from(ctas) * u64::from(total_threads));
+            raises.below(file.min(u64::from(register_limit)) as i64) as u32
+        };
         let req_reg_total: u64 = schedule
             .roles
             .iter()
-            .map(|r| u64::from(r.threads) * u64::from(r.reg_target.unwrap_or(128)))
+            .map(|r| u64::from(r.threads) * u64::from(r.reg_target.unwrap_or_else(|| per_thread(2))))
             .sum();
         let target_ctas = if let Some(ext_min) = ext_iface.as_ref().and_then(|i| i.minnctapersm) {
             ext_min.max(1)
@@ -3770,9 +3818,7 @@ fn lower_tiled_schedule_impl(
         } else {
             1u32
         };
-        let raises = mp.raises().map_err(|why| ScheduleLowerError::TargetLookup(why.into()))?;
-        let allocation = caps.max_sm_registers / (u64::from(target_ctas) * u64::from(total_threads));
-        let entry_regs = limit(raises.below(allocation.min(u64::from(register_limit)) as i64))?;
+        let entry_regs = per_thread(target_ctas);
         if i64::from(entry_regs) < raises.lowest {
             return Err(ScheduleLowerError::Emit(format!("entry budget {entry_regs} cannot fund a warpgroup")));
         }
@@ -3860,7 +3906,7 @@ fn lower_tiled_schedule_impl(
     } else if target.supports_tcgen05()
         && half_smem_tmem_ok
         && tmem.columns > 0
-        && products.max_tmem_drain_regs.saturating_add(40) <= limit(mp.block_registers)? / (2 * total_threads.max(1))
+        && products.max_tmem_drain_regs.saturating_add(40) <= facts.block_registers / (2 * total_threads)
     {
         min_ctas_per_sm = Some(2);
     } else if target.supports_tcgen05()
@@ -10962,7 +11008,7 @@ fn lower_tiled_schedule_impl(
         work::bind(&mut kernel, &mut abi, launch, projection)?;
     }
     let limits = crate::codegen::opt::Limits {
-        max_threads_per_block: limit(mp.block_threads)?, thread_registers: limit(mp.thread_registers)?,
+        max_threads_per_block: facts.max_threads_per_block, thread_registers: facts.thread_registers,
     };
     let (module, ptx_text) = crate::codegen::certify::certify_static_kernel(kernel, target, limits, ptx_version, &mut abi)
         .map_err(ScheduleLowerError::Emit)?;
@@ -10989,7 +11035,6 @@ mod tests {
     };
 
     use crate::codegen::inst::{PtxInst, PtxStmt};
-    use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_bytes as to_f32_bytes, f32_to_bf16, f32_to_f16,
         read_bf16s, read_f32s, run_ptx_grid,
@@ -11095,6 +11140,7 @@ mod tests {
         program.schedule.block[0] = 1024;
         program.schedule.roles[0].threads = 1024;
         assert!(lower_tiled_schedule(&program, &device).is_err());
+        assert!(lower_tiled_schedule(&program, facts).is_err());
     }
 
     fn gemm_smem_schedule() -> KernelSchedule {

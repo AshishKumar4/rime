@@ -7,7 +7,7 @@ use crate::codegen::ir::PtxType as PtxTy;
 use std::collections::BTreeMap;
 
 use rime_cute::CopyAtom;
-use rime_facts::TargetSm;
+use crate::codegen::legalize::NvidiaTargetFacts;
 use rime_schedule::ir::{
     BarrierId, BarrierSpec, BufferId, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
     PrecisionMode, RingId, RingSpec, RoleId, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope,
@@ -910,7 +910,7 @@ impl TiledScheduleBuilder {
     /// register pair per address and distribute the remainder in hardware
     /// quanta according to the resident size of each group's fragments.
     pub(crate) fn balance_warpgroups(
-        &mut self, facts: crate::codegen::legalize::NvidiaTargetFacts, residency: u32,
+        &mut self, facts: NvidiaTargetFacts, residency: u32,
     ) -> Result<(), super::ScheduleLowerError> {
         use rime_facts::catalog::SETMAXNREG;
         let threads = self.block[0];
@@ -975,7 +975,7 @@ impl TiledScheduleBuilder {
     /// derive directly from `plan_tiled_schedule_smem`.
     pub(crate) fn finish_tiled_schedule<const N: usize, B>(
         self,
-        (slab_name, target_sm, minnctapersm): (&str, TargetSm, Option<u32>),
+        (slab_name, facts, minnctapersm): (&str, NvidiaTargetFacts, Option<u32>),
         aux_smem_view: Option<BufferId>,
         view_bindings: BTreeMap<BufferId, BoundGmemView>,
         bindings: B,
@@ -1007,7 +1007,7 @@ impl TiledScheduleBuilder {
                 compact_tail_packing: true,
             }),
         };
-        let placement = place_tiled_program(&program, target_sm)?;
+        let placement = place_tiled_program(&program, facts)?;
         let view_rows = |vid: Option<BufferId>| -> Option<u32> {
             let id = vid?;
             let v = program.schedule.views.iter().find(|v| v.id == id)?;
