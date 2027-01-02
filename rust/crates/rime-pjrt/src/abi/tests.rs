@@ -4524,7 +4524,7 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     // must return INVALID_ARGUMENT rather than panicking in layout permutation.
     let mems = get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client }));
     let dev_mem = list(mems.addressable_memories, mems.num_addressable_memories)[0];
-    let spec_2x3 = PJRT_ShapeSpec {
+    let mut spec_2x3 = PJRT_ShapeSpec {
         struct_size: size_of::<PJRT_ShapeSpec>(),
         extension_start: null_mut(),
         dims: dims_2x3.as_ptr(),
@@ -4536,7 +4536,7 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     let mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
         PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
             client,
-            shape_specs: &raw const spec_2x3,
+            shape_specs: &raw mut spec_2x3,
             num_shape_specs: 1,
             device_layouts: slot_layouts.as_ptr().cast_mut(),
             num_device_layouts: 1,

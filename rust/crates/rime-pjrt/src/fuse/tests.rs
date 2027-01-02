@@ -18347,10 +18347,10 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     assert_eq!(dyn_plan.output_layouts, vec![Some(vec![0, 1])]);
     assert_eq!(dyn_plan.user_outputs(), 1);
     assert!(dyn_plan.results.len() > dyn_plan.user_outputs());
-    let dyn_reloaded = client.load_compiled(&dyn_ser).expect("deserialize dyn + col-major result");
+    let dyn_reloaded = client.deserialize(&dyn_ser, None).expect("deserialize dyn + col-major result");
     let x4x3: Vec<f32> = (1..=12).map(|v| v as f32).collect();
     let b_x4x3 = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![4, 3] }, &f32_bytes(&x4x3)).unwrap();
-    let b_n2 = client.buffer(0, Space::Device, Shape::scalar(Element::S32), &i32_bytes(&[2])).unwrap();
+    let b_n2 = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: Vec::new() }, &i32_bytes(&[2])).unwrap();
     let (dyn_outs, dyn_ev) = dyn_reloaded.execute(&[&b_x4x3, &b_n2], &[], &[]).unwrap().pop().unwrap();
     dyn_ev.wait().unwrap();
     assert_eq!(dyn_outs[0].minor_to_major(), Some(&[0usize, 1][..]));

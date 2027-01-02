@@ -171,6 +171,15 @@ impl Maker<'_> {
         (self.select(is_small, erf_s, erf_l), self.select(is_small, erfc_s, erfc_l))
     }
 
+    /// Computes `w = -log(1 - y^2) = -(log1p(-y) + log1p(y))` without catastrophic cancellation near `y = 1`.
+    fn neg_log_one_minus_sq(&mut self, safe_ay: Value) -> Value {
+        let neg_ay = self.unary(Unary::Negate, safe_ay);
+        let l1 = self.unary(Unary::LogPlusOne, neg_ay);
+        let l2 = self.unary(Unary::LogPlusOne, safe_ay);
+        let sum_l = self.binary(Binary::Add, l1, l2);
+        self.unary(Unary::Negate, sum_l)
+    }
+
     /// Giles (2010) / StableHLO piecewise Horner polynomial for `F32` `erf_inv(|y|)` on `0 <= |y| < 1` (0 divisions).
     fn giles_erf_inv_f32_pos(&mut self, safe_ay: Value) -> Value {
         const CENTRAL: [f64; 9] = [
@@ -196,11 +205,7 @@ impl Maker<'_> {
             2.832_976_82,
         ];
         let Shape { element: w, dims } = self.shape(safe_ay);
-        let neg_ay = self.unary(Unary::Negate, safe_ay);
-        let l1 = self.unary(Unary::LogPlusOne, neg_ay);
-        let l2 = self.unary(Unary::LogPlusOne, safe_ay);
-        let sum_l = self.binary(Binary::Add, l1, l2);
-        let w_val = self.unary(Unary::Negate, sum_l);
+        let w_val = self.neg_log_one_minus_sq(safe_ay);
 
         let five = self.float_splat(w, &dims, 5.0);
         let two_half = self.float_splat(w, &dims, 2.5);
@@ -270,7 +275,7 @@ impl Maker<'_> {
             -2.555_641_816_996_525e-10,
             1.507_657_269_350_055e-09,
             -3.789_465_440_126_737e-09,
-            7.615_701_208_078_339e-09,
+            7.615_701_208_078_34e-9,
             -1.496_002_662_714_924e-08,
             2.914_795_345_090_108e-08,
             -6.771_199_775_845_234e-08,
@@ -285,11 +290,7 @@ impl Maker<'_> {
             4.849_906_401_408_584,
         ];
         let Shape { element: w, dims } = self.shape(safe_ay);
-        let neg_ay = self.unary(Unary::Negate, safe_ay);
-        let l1 = self.unary(Unary::LogPlusOne, neg_ay);
-        let l2 = self.unary(Unary::LogPlusOne, safe_ay);
-        let sum_l = self.binary(Binary::Add, l1, l2);
-        let w_val = self.unary(Unary::Negate, sum_l);
+        let w_val = self.neg_log_one_minus_sq(safe_ay);
 
         let c625 = self.float_splat(w, &dims, 6.25);
         let c16 = self.float_splat(w, &dims, 16.0);
