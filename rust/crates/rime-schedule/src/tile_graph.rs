@@ -2276,7 +2276,13 @@ pub fn validate_tiled_program_with_access_plan(
                         ReduceKind::Normalize { .. } => None,
                         _ => return Err(bad("fragment needs a row dot input and a single gradient output".into())),
                     };
-                    let packed = lse == delta && tail.is_none();
+                    // A row-interleaved statistics panel contains the value,
+                    // dot product and residual in three adjacent ranges.
+                    // All references to that panel share one storage ID.
+                    let packed = lse.is_some() && lse == delta;
+                    if packed && tail.is_some() && tail != lse {
+                        return Err(bad("an interleaved residual must belong to the statistics panel".into()));
+                    }
                     for id in [lse, delta, tail].into_iter().flatten() {
                         let v = view(id)?;
                         if v.dtype != ScalarDType::F32 || v.shape != [if packed { stat * 3 } else { stat }] {
