@@ -1658,9 +1658,9 @@ fn emit_row_reduce_chunks(
     body.push(format!("shr.u32 %r_vec_count, %r_vec_count, {};", vlen.trailing_zeros()));
     body.push(format!("mov.u32 %r_k, {lane_reg};"));
     body.push(format!("L_{tag}_V:"));
+    body.push(format!("mul.wide.u32 %rd_c, %r_k, {vlen};"));
     body.push("setp.ge.u32 %p_done, %r_k, %r_vec_count;".into());
     body.push(format!("@%p_done bra L_{tag}_S;"));
-    body.push(format!("mul.wide.u32 %rd_c, %r_k, {vlen};"));
     body.push("cvt.u32.u64 %r_col, %rd_c;".into());
     if uses_coff2 {
         body.push(format!("mul.wide.u32 %rd_coff2, %r_k, {};", 2 * vlen));
@@ -1673,7 +1673,6 @@ fn emit_row_reduce_chunks(
     body.push(format!("bra L_{tag}_V;"));
     body.push(format!("L_{tag}_S:"));
     if chunked_scalar {
-        body.push(format!("mul.wide.u32 %rd_c, %r_k, {vlen};"));
         body.push("setp.ge.u64 %p_done, %rd_c, %rd_cols;".into());
         body.push(format!("@%p_done bra L_{tag}_END;"));
         body.push("mov.u32 %r_k, 0;".into());
@@ -3203,6 +3202,18 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     }
 
+    if dec.num_partials > 0 && !wpr_multi {
+        // A CTA that owns exactly one row has nothing to accumulate.
+        // Idle CTAs still publish zero partials, including the last wave.
+        body.extend([
+            "setp.lt.u32 %p_direct, %r_cta, %r_rows;".into(),
+            "sub.u32 %r_tmp, %r_rows, %r_cta;".into(),
+            "setp.le.u32 %p_done, %r_tmp, %r_ncta;".into(),
+            "and.pred %p_direct, %p_direct, %p_done;".into(),
+            "not.pred %p_done, %p_direct;".into(),
+            "and.pred %p_smem, %p_smem, %p_done;".into(),
+        ]);
+    }
     let run_prog = |body: &mut Vec<String>,
                     program: &Program,
                     sides: &[&str],
@@ -3332,6 +3343,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.push("add.u64 %rd_col, %rd_col, 32; bra L_z_wpr_g;".into());
         } else {
             body.push("cvt.u64.u32 %rd_col, %r_tid;".into());
+            body.push("@%p_direct bra L_z_gen_end;".into());
             body.push("L_z_gen: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_z_gen_end;".into());
             if stage_cap > 0 {
                 body.push("@!%p_smem bra L_z_gen_g;".into());
@@ -3498,7 +3510,12 @@ fn emit_verified_row_persistent_reduce_kernel(
                         body.push(format!("bra L_{tag}_cpd_{p_idx}; L_{tag}_cpg_{p_idx}:"));
                     }
                     body.push(format!("shl.b64 %rd_coff4, %rd_col, 2; add.u64 %rd_ptr, %rd_cp_row{p_idx}, %rd_coff4;"));
-                    body.push(format!("ld.global.f32 %f_tmp, [%rd_ptr]; add.f32 %f_tmp, %f_tmp, {hreg}; st.global.f32 [%rd_ptr], %f_tmp;"));
+                    if wpr_multi {
+                        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                    } else {
+                        body.push("mov.f32 %f_tmp, 0f00000000; @!%p_direct ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                    }
+                    body.push(format!("add.f32 %f_tmp, %f_tmp, {hreg}; st.global.f32 [%rd_ptr], %f_tmp;"));
                     if stage_cap > 0 || wpr_multi {
                         body.push(format!("L_{tag}_cpd_{p_idx}:"));
                     }
@@ -3870,11 +3887,14 @@ fn emit_verified_row_persistent_reduce_kernel(
                     }
                     for p_idx in 0..dec.num_partials {
                         body.push(format!("add.u64 %rd_ptr, %rd_cp_row{p_idx}, %rd_coff4;"));
+                        body.push(format!("@%p_direct bra L_P2_DIRECT_{p_idx};"));
                         emit_f32_space_io(body, "global", "%rd_ptr", &tmp_regs, false);
-                        for (e, reg) in tmp_regs.iter().enumerate() {
-                            body.push(format!("add.f32 {reg}, {reg}, %f_cpv{p_idx}_{e};"));
+                        let terms: Vec<_> = (0..vlen).map(|e| format!("%f_cpv{p_idx}_{e}")).collect();
+                        for (value, prev) in terms.iter().zip(&tmp_regs) {
+                            body.push(format!("add.f32 {value}, {prev}, {value};"));
                         }
-                        emit_f32_space_io(body, "global", "%rd_ptr", &tmp_regs, true);
+                        body.push(format!("L_P2_DIRECT_{p_idx}:"));
+                        emit_f32_space_io(body, "global", "%rd_ptr", &terms, true);
                     }
                     if stage_cap > 0 {
                         body.push("L_p2v_cpd:".into());
@@ -4101,6 +4121,9 @@ fn emit_verified_row_persistent_reduce_kernel(
     let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_ovec", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"];
     if dec.num_partials > 0 {
         preds.push("%p_smem");
+        if !wpr_multi {
+            preds.push("%p_direct");
+        }
     }
     if use_single_reg {
         preds.extend(["%p_single", "%p_active"]);

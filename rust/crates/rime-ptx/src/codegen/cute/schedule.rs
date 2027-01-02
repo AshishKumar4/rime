@@ -10514,12 +10514,6 @@ fn lower_tiled_schedule_impl(
                     emit_async_entry(&mut body, id, false);
                     body.push(format!("mov.u64 %rd_lp{depth}, 0;"));
                     body.push(format!("L_LP_{id}:"));
-                    if async_kind.is_some() {
-                        // The body already expands all matrix atoms in one
-                        // stage. Duplicating stages would retain multiple
-                        // sets of uniform transfer and matrix descriptors.
-                        body.push(".pragma \"nounroll\";".into());
-                    }
                     body.push(format!("setp.ge.u64 %p_done, %rd_lp{depth}, {trips};"));
                     body.push(format!("@%p_done bra L_LPE_{id};"));
                     active_loops.push((id, depth as u32, trips, async_kind, loop_dom));

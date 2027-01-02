@@ -13,7 +13,7 @@ use super::{
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
     Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
-    emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
+    emit_smem_desc_base, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
     emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
     swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
@@ -397,6 +397,7 @@ pub(super) struct Product {
     pub(super) defer_wait: bool,
     /// True when `emit_tmem_role_sync` is hoisted once before the enclosing K-loop (`pre_loop_tmem_sync`).
     pub(super) hoist_tmem_sync: bool,
+    multiple_products: bool,
     /// Optional single-WG restriction inside a multi-WG role (`TileOpAttachment::SubWg`).
     pub(super) sub_wg: Option<u8>,
     /// True when a multi-WG role (`groups > 1`) partitions `N` across WGs (`m == 64`).
@@ -1194,6 +1195,9 @@ impl Products {
                     ms_grid: c.ms_grid,
                     defer_wait: c.defer_wait && !matches!(c.atom.kind, MmaAtomKind::MmaSync),
                     hoist_tmem_sync: false,
+                    multiple_products: op_loop_info[c.idx].is_some_and(|(_, ls)| {
+                        loop_product_count[&(ls, prod_role)] > 1
+                    }),
                     sub_wg: c.sub_wg,
                     n_split_across_groups: c.n_split_across_groups,
                     a_atom32b_shadow,
@@ -2953,6 +2957,33 @@ impl Product {
                         .step_by(self.atom.k as usize)
                         .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
                         .collect();
+                    // Repeated shared-input projections otherwise keep
+                    // both descriptor words for every K step and every
+                    // destination live at once. A constant step needs
+                    // just one pair, independent of the number of outputs.
+                    if self.hoist_tmem_sync && self.multiple_products
+                        && let &[(a0, b0), (a1, b1), ..] = offs.as_slice()
+                        && a1 >= a0 && b1 >= b0
+                        && offs.windows(2).all(|p| p[1].0 == p[0].0 + (a1 - a0)
+                            && p[1].1 == p[0].1 + (b1 - b0))
+                    {
+                        let loop_label = format!("L_PANEL_{op_idx}_{column}");
+                        emit_smem_desc_base(body, "%rd_da", "%r_da_base", smem_base_reg, a_extra_reg, a0, a_desc);
+                        emit_smem_desc_base(body, "%rd_db", "%r_db_base", smem_base_reg, None, b0, b_desc);
+                        body.push(format!("mov.u32 %r_k, {};", offs.len()));
+                        body.push(format!("{loop_label}:"));
+                        body.push(".pragma \"nounroll\";".into());
+                        emit_tcgen_ss_mma(body, tiled, "%rd_da", "%rd_db");
+                        body.extend([
+                            format!("add.u64 %rd_da, %rd_da, {};", (a1 - a0) / 16),
+                            format!("add.u64 %rd_db, %rd_db, {};", (b1 - b0) / 16),
+                            "setp.eq.u32 %p_acc, %r_smem, %r_smem;".into(),
+                            "sub.u32 %r_k, %r_k, 1;".into(),
+                            "setp.ne.u32 %p_kdone, %r_k, 0;".into(),
+                            format!("@%p_kdone bra {loop_label};"),
+                        ]);
+                        return;
+                    }
                     emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());

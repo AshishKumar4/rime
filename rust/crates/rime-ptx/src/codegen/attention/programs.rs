@@ -604,6 +604,17 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
                               (r_qc, b_dk_d, q_cs): (RingId, BarrierId, BufferId),
                               phase: Option<u8>| {
         b.bar_wait(b_pf, r_mma, Scope::Cluster);
+        if b_pf == b_p1_full {
+            // Both gradient halves are now visible. Run dQ from held K
+            // before waiting for the last two column transfers, so its
+            // global reduction overlaps the remaining key products.
+            b.tmem_product((ds_dq_s, k_dq_s, t_dq), (64, head_cols, 128), r_mma, (None, contig(dq_off, sz.half_d)), (true, false, false, true));
+            b.tcgen_commit(b_dq_full, r_mma, Scope::Cluster, 0);
+            b.tcgen_commit(b_ds_dq_empty, r_mma, Scope::Cluster, 0);
+            b.bar_wait(b_dq_full, r_dq, Scope::Cluster);
+            b.fragment_copy((t_dq, dq_g), r_dq, FragmentMap::Identity, Some(contig(dq_off, sz.half_d)));
+            b.bar_arrive(b_dq_empty, r_dq, Scope::Cluster, 0);
+        }
         for (ring, bd, lhs, rhs, dst, cols, tmem_dst) in [
             (r_doc, b_dv_d, p_ts, do_cs, t_dv, value_cols, contig(dv_off, sz.half_dv)),
             (r_qc, b_dk_d, ds_ts, q_cs, t_dk, head_cols, contig(0, sz.half_d)),
@@ -650,13 +661,6 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
         b.bar_wait_reuse(b_dv0_done, r_ld_col, Scope::Cluster, 0, do_col0_s);
         b.bar_wait_reuse(b_dk0_done, r_ld_col, Scope::Cluster, 0, q_col0_s);
     }
-
-    b.tmem_product((ds_dq_s, k_dq_s, t_dq), (64, head_cols, 128), r_mma, (None, contig(dq_off, sz.half_d)), (true, false, false, true));
-    b.tcgen_commit(b_dq_full, r_mma, Scope::Cluster, 0);
-    b.tcgen_commit(b_ds_dq_empty, r_mma, Scope::Cluster, 0);
-    b.bar_wait(b_dq_full, r_dq, Scope::Cluster);
-    b.fragment_copy((t_dq, dq_g), r_dq, FragmentMap::Identity, Some(contig(dq_off, sz.half_d)));
-    b.bar_arrive(b_dq_empty, r_dq, Scope::Cluster, 0);
 
     b.bar_wait_reuse(b_dq_empty, r_mma, Scope::Cluster, 0, t_dq);
     b.bar_wait_reuse(b_ds_dq_empty, r_comp, Scope::Cluster, 0, ds_dq_s);
