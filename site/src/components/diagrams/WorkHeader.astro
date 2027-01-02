@@ -1,0 +1,393 @@
+---
+// One CUDA graph, any batch. The sliders write the header's words the way the host does; the
+// launched grid, the loop and the branch follow, and the graph stays as it was built.
+import { CTAS, LINES, STEP, TILE, patch } from '../../diagrams/header';
+import Diagram from './Diagram.astro';
+
+const words = patch(STEP);
+const busy = Math.min(CTAS, words.num_tiles_x);
+const sliders = [
+	{ key: 'batch', name: 'Batch', min: 1, max: 32, step: 1, value: STEP.batch },
+	{ key: 'sequence', name: 'Sequence', min: 256, max: 8192, step: 256, value: STEP.sequence },
+	{ key: 'decode', name: 'Decode steps', min: 1, max: 64, step: 1, value: STEP.decode },
+];
+const at = ({ min, max, value }: (typeof sliders)[number]) => `--at: ${(100 * (value - min)) / (max - min)}%`;
+const branches = [0, 1, 2];
+---
+
+<Diagram label={`A 4 KiB header page at a fixed address drives a CUDA graph that is built once. Before a replay the host writes the batch, tile count, decode steps and branch into the first cache line in under a microsecond; the GPU keeps its own counters in the second, and the third points at the side tables. Every kernel launches ${CTAS} CTAs: those below the tile count compute and the rest exit in about 20 nanoseconds. In the graph, the second kernel's setup overlaps the first kernel's end through a programmatic dependent launch, a SWITCH runs one branch, a WHILE repeats the decode step on the GPU until an IF sees the early exit, and NCCL exchanges run in the same order on every rank.`}>
+	<div class="work" data-header data-branch={STEP.branch}>
+		<div class="controls">
+			{sliders.map((slider) => (
+				<label>
+					<span>{slider.name}</span><output class="num" data-out={slider.key}>{slider.value}</output>
+					<input type="range" data-key={slider.key} min={slider.min} max={slider.max} step={slider.step} value={slider.value} style={at(slider)} />
+				</label>
+			))}
+			<div class="branch" role="group" aria-label="Branch">
+				<span>Branch</span>
+				<p>{branches.map((branch) => <button type="button" class="num" data-branch-key={branch} aria-pressed={String(branch === STEP.branch)}>{branch}</button>)}</p>
+			</div>
+		</div>
+
+		<div class="page">
+			<p class="head"><b class="mono">DynamicWorkHeader</b><span class="ice">patched in &lt;1 µs</span></p>
+			{LINES.map(({ who, words: names }, line) => (
+				<div class:list={['line', ['ice', 'violet', 'amber'][line]]}>
+					<span class="num mute">{64 * line}</span>
+					<div class="words">
+						{names.map((name, i) => <i class:list={[{ named: name !== '', live: line === 0 && name in words }]} data-word={name || undefined} title={name ? `${name}, byte ${64 * line + 4 * names.indexOf(name)}` : undefined} />)}
+					</div>
+					<span class="who">{who}</span>
+				</div>
+			))}
+			<dl class="mono">
+				{Object.entries(words).map(([name, value]) => <div><dt>{name}</dt><dd data-value={name}>{value}</dd></div>)}
+			</dl>
+		</div>
+
+		<div class="grid">
+			<p class="head"><b>{CTAS} CTAs launched</b><span class="num"><span class="ice" data-busy>{busy}</span> compute, <span data-idle>{CTAS - busy}</span> exit in ~20 ns</span></p>
+			<div class="ctas" aria-hidden="true">{Array.from({ length: CTAS }, (_, i) => <i class:list={[{ on: i < busy }]} style={`--i: ${i % 22}`} />)}</div>
+			<p class="mute num">{TILE} tokens a tile: <span data-tiles>{words.num_tiles_x}</span> tiles, <span data-laps>{Math.ceil(words.num_tiles_x / CTAS)}</span> to the busiest CTA</p>
+		</div>
+
+		<div class="graph">
+			<p class="head"><b>One CUDA graph, built once</b></p>
+			<div class="track">
+				<i class="bar patch" style="--from: 0; --to: 1.6; --row: 0; --rows: 3"></i>
+				<i class="bar kernel" style="--from: 3; --to: 21; --row: 0">kernel 1</i>
+				<i class="bar setup" style="--from: 15; --to: 21; --row: 1">PDL</i>
+				<i class="bar kernel" style="--from: 21; --to: 36; --row: 1">kernel 2</i>
+				<i class="gate" style="--from: 39.5; --row: 1" title="SWITCH on branch_selector"></i>
+				{branches.map((branch) => <i class="bar branch-bar" data-branch-bar={branch} style={`--from: 43; --to: 55; --row: ${branch}`}><span><span class="long">branch </span>{branch}</span></i>)}
+				<i class="loop" style="--from: 58; --to: 83"></i>
+				<i class="bar kernel" style="--from: 60.5; --to: 73; --row: 1">decode</i>
+				<i class="gate" style="--from: 78; --row: 1" title="IF early_exit_flag"></i>
+				<i class="bar nccl" style="--from: 86; --to: 100; --row: 0; --rows: 3">NCCL</i>
+				<span class="word host">host patch</span>
+				<span class="word" style="--from: 39.5">SWITCH</span>
+				<span class="word num" style="--from: 70.5">WHILE ×<span data-times>{STEP.decode}</span></span>
+				<span class="word low" style="--from: 78">IF</span>
+				<span class="word low wide" style="--from: 93">same order, every rank</span>
+			</div>
+		</div>
+	</div>
+</Diagram>
+
+<script>
+	import { CTAS, STEP, patch, type Step } from '../../diagrams/header';
+
+	for (const root of document.querySelectorAll<HTMLElement>('[data-header]')) {
+		const step: Step = { ...STEP };
+		const find = (selector: string) => root.querySelector<HTMLElement>(selector)!;
+		const ctas = [...root.querySelectorAll<HTMLElement>('.ctas i')];
+		const moving = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+		const draw = () => {
+			for (const [name, value] of Object.entries(patch(step))) {
+				const shown = find(`[data-value='${name}']`);
+				if (shown.textContent === String(value)) continue;
+				shown.textContent = String(value);
+				if (moving) find(`[data-word='${name}']`).animate([{ filter: 'brightness(2.2)', scale: '1 1.5' }, {}], { duration: 420, easing: 'ease-out' });
+			}
+			const tiles = patch(step).num_tiles_x;
+			const busy = Math.min(CTAS, tiles);
+			ctas.forEach((cta, i) => cta.classList.toggle('on', i < busy));
+			find('[data-busy]').textContent = String(busy);
+			find('[data-idle]').textContent = String(CTAS - busy);
+			find('[data-tiles]').textContent = String(tiles);
+			find('[data-laps]').textContent = String(Math.ceil(tiles / CTAS));
+			find('[data-times]').textContent = String(step.decode);
+			root.dataset.branch = String(step.branch);
+		};
+		for (const input of root.querySelectorAll<HTMLInputElement>('input')) {
+			input.addEventListener('input', () => {
+				step[input.dataset.key as keyof Step] = input.valueAsNumber;
+				input.style.setProperty('--at', `${(100 * (input.valueAsNumber - Number(input.min))) / (Number(input.max) - Number(input.min))}%`);
+				find(`[data-out='${input.dataset.key}']`).textContent = input.value;
+				draw();
+			});
+		}
+		const buttons = [...root.querySelectorAll<HTMLElement>('[data-branch-key]')];
+		for (const button of buttons) {
+			button.addEventListener('click', () => {
+				step.branch = Number(button.dataset.branchKey);
+				for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
+				draw();
+			});
+		}
+	}
+</script>
+
+<style>
+	.work {
+		display: grid;
+		gap: 1.5rem;
+	}
+	@container (min-width: 38rem) {
+		.work {
+			grid-template-columns: 1fr 1fr;
+			gap: 1.5rem 1.75rem;
+		}
+		.controls,
+		.graph {
+			grid-column: 1 / -1;
+		}
+		.controls {
+			grid-template-columns: 1fr 1fr 1fr auto;
+		}
+	}
+	.controls {
+		display: grid;
+		gap: 0.5rem 1.5rem;
+	}
+	@container (max-width: 37.99rem) {
+		.controls {
+			grid-template-columns: 1fr 1fr;
+		}
+	}
+	label {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		color: var(--soft);
+	}
+	label input {
+		grid-column: 1 / -1;
+	}
+	output {
+		color: var(--ice);
+		font-weight: 620;
+	}
+	.branch {
+		color: var(--soft);
+	}
+	.branch p {
+		display: flex;
+		gap: 0.25rem;
+		margin-top: 0.1rem;
+	}
+	.branch button {
+		width: 2rem;
+		height: 1.7rem;
+		padding: 0;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.35rem;
+		background: var(--card);
+		color: var(--soft);
+		font: 500 0.8rem var(--sl-font);
+		cursor: pointer;
+	}
+	.branch button[aria-pressed='true'] {
+		border-color: var(--ice);
+		background: color-mix(in srgb, var(--ice) 20%, var(--card));
+		color: var(--ink);
+	}
+	.head {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: 0 0.75rem;
+		margin-bottom: 0.55rem;
+		color: var(--soft);
+	}
+	.head b {
+		color: var(--ink);
+	}
+	span.ice {
+		color: var(--ice);
+		font-weight: 600;
+	}
+	.line {
+		display: grid;
+		grid-template-columns: 1.6rem minmax(0, 1fr) 5.6rem;
+		align-items: center;
+		gap: 0.5rem;
+		margin-bottom: 4px;
+		font-size: 0.74rem;
+	}
+	.line .who {
+		color: var(--tone);
+		white-space: nowrap;
+	}
+	.line .mute {
+		text-align: right;
+	}
+	.words {
+		display: grid;
+		grid-template-columns: repeat(16, 1fr);
+		gap: 2px;
+	}
+	.words i {
+		height: 1.35rem;
+		border-radius: 2px;
+		background: color-mix(in srgb, var(--edge) 20%, transparent);
+	}
+	.words .named {
+		background: color-mix(in srgb, var(--tone) 32%, var(--card));
+	}
+	.words .live {
+		background: var(--tone);
+	}
+	dl {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 0.1rem 1rem;
+		margin-top: 0.7rem;
+		font-size: 0.75rem;
+	}
+	dl div {
+		display: flex;
+		justify-content: space-between;
+		gap: 0.4rem;
+	}
+	dt {
+		color: var(--mute);
+	}
+	dd {
+		color: var(--ice);
+		font-weight: 620;
+	}
+	.ctas {
+		display: grid;
+		grid-template-columns: repeat(22, 1fr);
+		gap: 3px;
+		margin-bottom: 0.55rem;
+	}
+	.ctas i {
+		aspect-ratio: 1;
+		border-radius: 2px;
+		background: none;
+		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--edge) 65%, transparent);
+		transition: background 220ms ease;
+	}
+	.ctas .on {
+		background: var(--ice);
+		box-shadow: none;
+	}
+	@media (prefers-reduced-motion: no-preference) {
+		.ctas .on {
+			animation: work 2.4s calc(var(--i) * -110ms) ease-in-out infinite alternate;
+		}
+	}
+	@keyframes work {
+		from {
+			opacity: 1;
+		}
+		to {
+			opacity: 0.66;
+		}
+	}
+	.grid > .mute {
+		font-size: 0.75rem;
+	}
+	.track {
+		--row-height: 2.05rem;
+		position: relative;
+		height: calc(3 * var(--row-height));
+		margin-block: 1.5rem 1.4rem;
+		border-radius: 0.4rem;
+		background: linear-gradient(var(--rime-rule), var(--rime-rule)) 0 50% / 100% 1px no-repeat;
+	}
+	.track > * {
+		position: absolute;
+		font-style: normal;
+	}
+	.bar {
+		left: calc(var(--from) * 1%);
+		top: calc(var(--row) * var(--row-height) + 3px);
+		width: calc((var(--to) - var(--from)) * 1%);
+		height: calc(var(--rows, 1) * var(--row-height) - 6px);
+		display: grid;
+		place-content: center;
+		border: 1px solid var(--ice);
+		border-radius: 0.3rem;
+		background: color-mix(in srgb, var(--ice) 32%, var(--card));
+		font-size: 0.74rem;
+		white-space: nowrap;
+		overflow: hidden;
+	}
+	.patch {
+		border-color: var(--ink);
+		background: var(--ink);
+	}
+	.setup {
+		border-right: 0;
+		border-style: dashed;
+		border-radius: 0.3rem 0 0 0.3rem;
+		background: color-mix(in srgb, var(--ice) 10%, var(--card));
+	}
+	.setup + .kernel {
+		border-left: 0;
+		border-radius: 0 0.3rem 0.3rem 0;
+	}
+	.branch-bar {
+		border-color: color-mix(in srgb, var(--edge) 60%, transparent);
+		border-style: dashed;
+		background: var(--rime-surface);
+		color: var(--mute);
+		transition: background 200ms ease, border-color 200ms ease;
+	}
+	[data-branch='0'] [data-branch-bar='0'],
+	[data-branch='1'] [data-branch-bar='1'],
+	[data-branch='2'] [data-branch-bar='2'] {
+		border: 1px solid var(--ice);
+		background: color-mix(in srgb, var(--ice) 32%, var(--card));
+		color: var(--ink);
+	}
+	.gate {
+		left: calc(var(--from) * 1%);
+		top: calc((var(--row) + 0.5) * var(--row-height));
+		width: 0.85rem;
+		height: 0.85rem;
+		margin: -0.425rem;
+		border: 1.5px solid var(--violet);
+		border-radius: 2px;
+		background: color-mix(in srgb, var(--violet) 40%, var(--card));
+		rotate: 45deg;
+	}
+	.loop {
+		left: calc(var(--from) * 1%);
+		top: 2px;
+		width: calc((var(--to) - var(--from)) * 1%);
+		height: calc(100% - 4px);
+		border: 1.5px dashed var(--violet);
+		border-radius: 0.5rem;
+		background: color-mix(in srgb, var(--violet) 9%, var(--rime-surface));
+	}
+	.nccl {
+		border-color: var(--amber);
+		background: color-mix(in srgb, var(--amber) 22%, var(--card));
+	}
+	.word {
+		left: calc(var(--from) * 1%);
+		top: -1.3rem;
+		translate: -50%;
+		color: var(--violet);
+		font-size: 0.72rem;
+		white-space: nowrap;
+	}
+	.word.host {
+		left: 0;
+		translate: none;
+		color: var(--mute);
+	}
+	.word.low {
+		top: calc(100% - 1.5rem);
+	}
+	.word.wide {
+		top: calc(100% + 0.15rem);
+		left: auto;
+		right: 0;
+		translate: none;
+		color: var(--amber);
+	}
+	@container (max-width: 30rem) {
+		.bar {
+			font-size: 0.62rem;
+			letter-spacing: -0.02em;
+		}
+		.long {
+			display: none;
+		}
+	}
+</style>

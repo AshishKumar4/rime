@@ -1,0 +1,192 @@
+---
+// One TiledProgram, and what each of its parts becomes on a GPU and on a TPU.
+import { REMAPS, START, view } from '../../diagrams/remap';
+import Arrow from './Arrow.astro';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+import Picks from './Picks.astro';
+
+const parts = [
+	{ name: 'ViewTileMap', does: 'which window of each tensor a tile reads and owns' },
+	{ name: 'TileOpAttachment', does: 'reductions and hooks' },
+	{ name: 'PhysicalSmemLayout', does: 'overlays by lifetime' },
+];
+const chips = [
+	{
+		tone: 'ice', name: 'NVIDIA GPU', crate: 'rime-ptx', tile: 'swizzled',
+		rows: [['tiles staged in', 'shared memory, 128-byte rows, B128 swizzle'], ['multiplied by', 'mma.sync, wgmma, tcgen05 + TMEM'], ['grid owned by', 'persistent CTAs, DynamicWorkHeader'], ['predicates', '.pred registers']],
+		gate: 'certify_kernel', out: 'PTX, sm_80 to sm_120a',
+	},
+	{
+		tone: 'violet', name: 'Cloud TPU', crate: 'rime-mosaic-tpu', tile: 'vreg',
+		rows: [['tiles staged in', 'VMEM, 8 sublanes × 128 lanes'], ['multiplied by', 'MXU, 128 × 128 or 256 × 256'], ['grid owned by', 'BlockSpec, scf.for in one body'], ['predicates', 'i1 inside, i32 at HBM']],
+		gate: '', out: 'Mosaic MLIR, v5e to tpu7x',
+	},
+];
+---
+
+<Diagram label="One TiledProgram: a grid remap that says which tile each CTA takes, tile maps, attached reductions and hooks, and a shared-memory layout. For an NVIDIA GPU, tiles are staged in swizzled shared memory and multiplied by mma.sync, wgmma or tcgen05, persistent CTAs own the grid, and the kernel leaves as PTX through certify_kernel. For a Cloud TPU, the same program stages tiles in VMEM as 8 by 128 vector registers, multiplies them in the 128 or 256 wide MXU, loops inside one body and leaves as Mosaic MLIR.">
+	<div class="two-chips">
+		<div class="program box">
+			<p class="name mono">TiledProgram</p>
+			<div class="remap" data-remap>
+				<div class="controls">
+					<Picks name="remap" label="GridRemap" options={REMAPS} value={START.remap} />
+					<Knob name="group" label="Band width, group_x" min={1} max={4} value={START.group} />
+				</div>
+				<div data-stage set:html={view(START)} />
+			</div>
+			<ul>{parts.map(({ name, does }) => <li><b class="mono">{name}</b><span>{does}</span></li>)}</ul>
+		</div>
+		<div class="ways">
+			{chips.map(({ tone, name, crate, tile, rows, gate, out }) => (
+				<section class={tone}>
+					<Arrow tone={tone as 'ice' | 'violet'} />
+					<div class="box">
+						<p class="chip-name"><b>{name}</b><span class="mono">{crate}</span></p>
+						<div class={`staged ${tile}`} aria-hidden="true">{Array.from({ length: tile === 'swizzled' ? 64 : 256 }, (_, i) => <i class:list={[{ on: tile === 'swizzled' ? (i % 8) === ((i >> 3) ^ 2) : i >> 5 === 3 }]} />)}</div>
+						<dl>{rows.map(([what, how]) => <div><dt>{what}</dt><dd>{how}</dd></div>)}</dl>
+					</div>
+					<Arrow tone={tone as 'ice' | 'violet'} />
+					<p class="box out">{gate && <><b class="mono">{gate}</b> → </>}<b>{out}</b></p>
+				</section>
+			))}
+		</div>
+	</div>
+</Diagram>
+
+<script>
+	import { live } from '../../diagrams/live';
+	import { view } from '../../diagrams/remap';
+	live('[data-remap]', view);
+</script>
+
+<style is:global>
+	.two-chips {
+		.remap {
+			display: grid;
+			gap: 0.8rem 1.5rem;
+			@container (min-width: 38rem) {
+				grid-template-columns: 1fr 1fr;
+				align-items: center;
+			}
+		}
+		.dg-tabs {
+			margin-bottom: 0.7rem;
+		}
+		.grid {
+			display: grid;
+			grid-template-columns: repeat(var(--wide), minmax(0, 1fr));
+			gap: 3px;
+		}
+		.grid i {
+			display: grid;
+			place-content: center;
+			height: 1.65rem;
+			border-radius: 0.25rem;
+			background: color-mix(in srgb, color-mix(in srgb, var(--edge) 40%, var(--card)) var(--late), color-mix(in srgb, var(--ice) 62%, var(--card)));
+			font-size: 0.72rem;
+			font-style: normal;
+			transition: background 300ms ease;
+		}
+		.grid .first {
+			outline: 1.5px solid var(--ice);
+		}
+		[data-stage] .mute {
+			min-height: 4.3em;
+			margin-top: 0.5rem;
+			font-size: 0.76rem;
+			@container (min-width: 38rem) {
+				min-height: 2.9em;
+			}
+		}
+		.program ul {
+			display: grid;
+			gap: 0.4rem 1rem;
+			margin-top: 0.9rem;
+			padding-top: 0.8rem;
+			border-top: 1px solid var(--rime-rule);
+			@container (min-width: 38rem) {
+				grid-template-columns: 1.3fr 1fr 1fr;
+			}
+		}
+		.program li {
+			display: grid;
+			align-content: start;
+		}
+		.program li span {
+			color: var(--soft);
+			font-size: 0.78rem;
+		}
+		.ways {
+			display: grid;
+			gap: 0 1.25rem;
+			@container (min-width: 38rem) {
+				grid-template-columns: 1fr 1fr;
+			}
+		}
+		section {
+			display: flex;
+			flex-direction: column;
+		}
+		/* On a phone the chips stack, and the second comes after the program, not after the first's output. */
+		section + section > svg:first-child {
+			display: none;
+			@container (min-width: 38rem) {
+				display: block;
+			}
+		}
+		section + section {
+			margin-top: 1.5rem;
+			@container (min-width: 38rem) {
+				margin-top: 0;
+			}
+		}
+		section > .box:not(.out) {
+			flex: 1;
+		}
+		.chip-name {
+			display: flex;
+			justify-content: space-between;
+			margin-bottom: 0.6rem;
+		}
+		.chip-name b {
+			font-size: 0.95rem;
+		}
+		.chip-name span {
+			color: var(--tone);
+		}
+		.staged {
+			display: grid;
+			gap: 1.5px;
+			height: 4.6rem;
+			margin-bottom: 0.7rem;
+		}
+		.swizzled {
+			grid-template-columns: repeat(8, 1fr);
+		}
+		.vreg {
+			grid-template-columns: repeat(32, 1fr);
+		}
+		.staged i {
+			border-radius: 1px;
+			background: color-mix(in srgb, var(--tone) 20%, var(--card));
+		}
+		.staged .on {
+			background: var(--tone);
+		}
+		dl > div {
+			display: grid;
+			grid-template-columns: 6.2rem minmax(0, 1fr);
+			gap: 0.5rem;
+			padding: 0.24rem 0;
+			border-top: 1px solid color-mix(in srgb, var(--tone) 22%, transparent);
+		}
+		dt {
+			color: var(--mute);
+		}
+		.out {
+			text-align: center;
+		}
+	}
+</style>

@@ -64,7 +64,7 @@ fn share_names(
     steps: &[Step],
     is_own: &dyn Fn(&usize) -> bool,
     uses: &Uses<'_>,
-    tensors: &[Tensor],
+    registered: &HashMap<usize, BTreeSet<u32>>,
     speeds: &Speeds,
     order: &[usize],
     times: &Times,
@@ -85,13 +85,15 @@ fn share_names(
             && uses.wrote(tensor).first() == Some(&by)
             && uses.read(tensor).iter().all(|&nth| places[nth] > places[by])
     };
-    // The tensors so far, by their bytes, with when they are free.
-    let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
+    // Renaming unites the entire lifetimes. An ordinary tensor must
+    // never prolong an exchange's registration (or vice versa). The
+    // graph can still lend gaps between disjoint lifetimes across arenas.
+    let mut held = HashMap::new();
     let mut names: HashMap<usize, usize> = HashMap::new();
     for nth in order.iter().copied() {
         let step = &steps[nth];
         for (index, &tensor) in step.writes.iter().enumerate() {
-            let bytes = tensors[tensor].shape.bytes();
+            let bytes = uses.tensors[tensor].shape.bytes();
             if bytes == 0 || !initializes(tensor, nth) {
                 continue;
             }
@@ -104,7 +106,7 @@ fn share_names(
             };
             let may_wait = cleared > 0 || times.early[nth] || matches!(step.action, Action::Zero | Action::Copy);
             let available = times.begins[nth] - cleared as f64 / speeds.memory;
-            let all = held.entry(bytes).or_default();
+            let all: &mut Vec<(usize, End)> = held.entry((bytes, registered.get(&tensor))).or_default();
             // The one that has been free for the shortest time, so that others stay free for what starts sooner.
             let is_free = |over: f64, last: usize| may_wait && over <= available && last < places[nth];
             let free = all.iter_mut().filter(|(_, (over, last))| is_free(*over, *last));
@@ -167,11 +169,23 @@ fn post_sharing_peak(
 /// collective overlap and timeline placement.
 pub(crate) fn share(
     steps: &mut Vec<Step>,
+    tensors: &mut Vec<Tensor>,
+    memory: &mut Vec<Memory>,
+    speeds: &Speeds,
+    budget: OverlapBudget,
+) {
+    let registered = crate::placement::registrations(steps, tensors);
+    share_frame(steps, None, tensors, memory, speeds, budget, &registered);
+}
+
+fn share_frame(
+    steps: &mut Vec<Step>,
     own: Option<&mut Vec<usize>>,
     tensors: &mut Vec<Tensor>,
     memory: &mut Vec<Memory>,
     speeds: &Speeds,
     budget: OverlapBudget,
+    registered: &HashMap<usize, BTreeSet<u32>>,
 ) {
     for step in steps.iter_mut() {
         match &mut step.action {
@@ -180,12 +194,12 @@ pub(crate) fn share(
                 // `abi/ffi.rs` walks custom calls in pre-order); schedule inside each arm body.
                 for arm in arms {
                     if let Action::Loop { own, steps, .. } = &mut arm.action {
-                        share(steps, Some(own), tensors, memory, speeds, budget);
+                        share_frame(steps, Some(own), tensors, memory, speeds, budget, registered);
                     }
                 }
             }
             Action::Loop { own, steps, .. } => {
-                share(steps, Some(own), tensors, memory, speeds, budget);
+                share_frame(steps, Some(own), tensors, memory, speeds, budget, registered);
             }
             _ => {}
         }
@@ -231,7 +245,7 @@ pub(crate) fn share(
     let try_timeline = |anchor_non_early: bool| {
         let times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, anchor_non_early);
         let order = times.order(&uses.waits);
-        let names = share_names(steps, &is_own, &uses, tensors, speeds, &order, &times);
+        let names = share_names(steps, &is_own, &uses, registered, speeds, &order, &times);
         (order, names)
     };
     let fits_limit = |order: &[usize], names: &HashMap<usize, usize>| {
@@ -246,7 +260,7 @@ pub(crate) fn share(
         if !fits_limit(&order, &names) {
             let identity: Vec<usize> = (0..steps.len()).collect();
             let fallback_times = Times::in_order(steps, &uses, &takes);
-            let mut fallback_names = share_names(steps, &is_own, &uses, tensors, speeds, &identity, &fallback_times);
+            let mut fallback_names = share_names(steps, &is_own, &uses, registered, speeds, &identity, &fallback_times);
             if !fits_limit(&identity, &fallback_names) {
                 fallback_names.clear();
             }
@@ -427,7 +441,7 @@ fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<
         for stack in stacks {
             remap_tensor(&mut stack.tensor, names, tensors, memory);
         }
-        if let Until::Zero(flag) | Until::Select(flag) = until {
+        if let Until::Zero(flag) | Until::Select(flag) | Until::Extent(flag) = until {
             remap_tensor(flag, names, tensors, memory);
         }
         steps.iter_mut().for_each(|step| rename(step, names, tensors, memory));
@@ -1476,7 +1490,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             let trips = match until {
                 Until::Count(count) => f64::from(*count),
                 Until::Arm => 1.0,
-                Until::Zero(_) => crate::partition::SOME,
+                Until::Zero(_) | Until::Extent(_) => crate::partition::SOME,
                 Until::Choice | Until::Select(_) => unreachable!("handled above"),
             };
             turn * trips
@@ -1496,10 +1510,23 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
                     .sum::<f64>()
             };
             let traffic = data_read + written;
-            (traffic / speeds.memory).max(kernel.products / speeds.products).max(kernel.turns / speeds.cores)
+            let fill = kernel.launches.iter().map(|launch| {
+                let results = launch.cleared_results().map(|i| tensors[step.writes[i]].shape.bytes() as f64);
+                let scratch = launch.zeroed_scratch.iter().map(|region| region.size_bytes as f64);
+                results.chain(scratch).sum::<f64>()
+            }).sum::<f64>();
+            fill / speeds.memory + (traffic / speeds.memory).max(kernel.products / speeds.products).max(kernel.turns / speeds.cores)
         }
         _ => all / speeds.memory,
     }
+}
+
+/// Price the complete order, including the part of communication that
+/// cannot run beside compute. Per-step prices include nested turns.
+pub(crate) fn elapsed(steps: &[Step], tensors: &[Tensor], speeds: &Speeds) -> f64 {
+    let uses = Uses::of(steps, tensors);
+    let takes: Vec<_> = steps.iter().map(|s| seconds(s, tensors, speeds)).collect();
+    Times::in_order(steps, &uses, &takes).ends.into_iter().fold(0.0, f64::max)
 }
 
 /// How much longer `steps` take than all of their kernels, where the device does one after the other and beside them one
@@ -1525,6 +1552,51 @@ pub(crate) fn exposed(steps: &[Step], tensors: &[Tensor], speeds: &Speeds) -> (f
     }
     let of = |exchanges: bool| takes.iter().zip(&is_exchange).filter(move |(_, is)| **is == exchanges).map(|(takes, _)| *takes);
     (ends.into_iter().flatten().fold(0.0, f64::max) - of(false).sum::<f64>(), of(true).fold(0.0, f64::max))
+}
+
+/// Two ordered collectives can use one registered interval. The last
+/// copy also fits there, but only *after* the second collective. Binding
+/// it directly to the first result would extend that result across both.
+#[test]
+fn late_private_writes_borrow_registered_space_without_extending_its_lifetime() {
+    use crate::exchange::{Exchange, Kind};
+    use crate::number::Element;
+    use crate::program::{Binary, Shape, Space};
+    let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
+    let block = 4 * rime_graph::ALIGN;
+    let shape = |n: u64| Shape { element: Element::F32, dims: vec![n * block / 4] };
+    let edge = |action, from, to| Step {
+        action, reads: vec![from], writes: vec![to],
+        definitions: Vec::new(), assembling: Vec::new(), recomputed: false,
+    };
+    let collective = |kind, n| Action::Exchange(Exchange { kind, groups: vec![vec![0, 1]] }, vec![shape(n)]);
+    for view in [false, true] {
+        let mut steps = vec![
+            edge(Action::Copy, 0, 1),
+            edge(collective(Kind::AllReduce(Binary::Add), 1), if view { 7 } else { 1 }, 2),
+            edge(collective(Kind::AllGather { dim: 0 }, 1), 2, 3),
+            edge(collective(Kind::ReduceScatter { by: Binary::Add, dim: 0 }, 2), 3, 4),
+            edge(Action::Copy, 4, 5),
+            edge(Action::Copy, 5, 6),
+        ];
+        let mut tensors: Vec<_> = (0..8).map(|id| Tensor {
+            shape: shape(if id == 3 { 2 } else { 1 }),
+            constant: None, space: Space::Device, origin: None,
+            in_workspace: matches!(id, 1 | 3 | 5),
+            within: (id == 7).then_some((1, 0)),
+        }).collect();
+        let mut memory = tensors.iter().map(|t| {
+            let bytes = t.shape.bytes() as u64;
+            if t.in_workspace { Memory::Workspace { bytes, least: bytes } } else { Memory::Elsewhere }
+        }).collect();
+        share(&mut steps, &mut tensors, &mut memory, &speeds, OverlapBudget::Unbounded);
+        let schedule = crate::placement::device(&steps, &tensors, &memory, 2).unwrap();
+        for rank in 0..2 {
+            let plan = schedule.for_rank(rank).unwrap().last().unwrap();
+            assert_eq!(plan.exchanged.bound.bytes, 2 * block);
+            assert_eq!(plan.bytes().unwrap(), 2 * block);
+        }
+    }
 }
 
 #[test]
@@ -1716,7 +1788,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     let exp_before = serial_exposed(&uses_before.waits, &uses_before.links, &takes_before, &[0, 1, 2, 3]);
     assert!((exp_before - comm_s).abs() <= 1e-12);
 
-    share(&mut steps, None, &mut tensors, &mut memory, &speeds, OverlapBudget::Limit(0));
+    share(&mut steps, &mut tensors, &mut memory, &speeds, OverlapBudget::Limit(0));
     let names: Vec<&str> = steps
         .iter()
         .map(|s| match &s.action {
@@ -1743,7 +1815,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_allreduce(1, 2),
         mk_launch("B", small_s, vec![2], vec![3]),
     ];
-    share(&mut steps2, None, &mut t2, &mut m2, &speeds, OverlapBudget::Limit(0));
+    share(&mut steps2, &mut t2, &mut m2, &speeds, OverlapBudget::Limit(0));
     let names2: Vec<&str> = steps2
         .iter()
         .map(|s| match &s.action {
@@ -1784,7 +1856,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     };
     let mut s_tight = mk_ws_steps();
     let (mut tt, mut mt) = (ws_tensors.clone(), ws_memory.clone());
-    share(&mut s_tight, None, &mut tt, &mut mt, &speeds, OverlapBudget::Limit(0));
+    share(&mut s_tight, &mut tt, &mut mt, &speeds, OverlapBudget::Limit(0));
     let names_tight: Vec<&str> = s_tight
         .iter()
         .map(|s| match &s.action {
@@ -1797,7 +1869,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
 
     let mut s_open = mk_ws_steps();
     let (mut to, mut mo) = (ws_tensors, ws_memory);
-    share(&mut s_open, None, &mut to, &mut mo, &speeds, OverlapBudget::Unbounded);
+    share(&mut s_open, &mut to, &mut mo, &speeds, OverlapBudget::Unbounded);
     let names_open: Vec<&str> = s_open
         .iter()
         .map(|s| match &s.action {
@@ -1871,7 +1943,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_launch("B", comm_s * 0.1, vec![3], vec![4]),
         mk_launch("D", comm_s * 0.4, vec![0], vec![5]),
     ];
-    share(&mut fsteps, None, &mut ft, &mut fm, &speeds, OverlapBudget::Limit(0));
+    share(&mut fsteps, &mut ft, &mut fm, &speeds, OverlapBudget::Limit(0));
     let fnames: Vec<&str> = fsteps
         .iter()
         .map(|s| match &s.action {
@@ -1920,7 +1992,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
         mk_launch("D", comm_s * 0.4, vec![0], vec![7]),
     ];
-    share(&mut nsteps, None, &mut nt, &mut nm, &speeds, OverlapBudget::Limit(0));
+    share(&mut nsteps, &mut nt, &mut nm, &speeds, OverlapBudget::Limit(0));
     let nnames: Vec<&str> = nsteps
         .iter()
         .map(|s| match &s.action {
@@ -1954,7 +2026,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_allreduce(2, 5),
         mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
     ];
-    share(&mut nsteps2, None, &mut nt2, &mut nm2, &speeds, OverlapBudget::Limit(0));
+    share(&mut nsteps2, &mut nt2, &mut nm2, &speeds, OverlapBudget::Limit(0));
     let nnames2: Vec<&str> = nsteps2
         .iter()
         .map(|s| match &s.action {
@@ -1999,7 +2071,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_allreduce(0, 5),
         mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
     ];
-    share(&mut esteps, None, &mut et, &mut em, &speeds, OverlapBudget::Limit(0));
+    share(&mut esteps, &mut et, &mut em, &speeds, OverlapBudget::Limit(0));
     let enames: Vec<&str> = esteps
         .iter()
         .map(|s| match &s.action {
@@ -2075,7 +2147,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     psteps.push(mk_launch("Out", small_s, vec![ar_ws], vec![out_ext]));
     psteps.push(mk_launch("dW", shadow_s, vec![cur_x], vec![dw_ext]));
     let mut pm = mk_memory(&pt);
-    share(&mut psteps, None, &mut pt, &mut pm, &speeds, OverlapBudget::Unbounded);
+    share(&mut psteps, &mut pt, &mut pm, &speeds, OverlapBudget::Unbounded);
     let ag_tensors: BTreeSet<usize> = psteps
         .iter()
         .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::AllGather { .. })))
@@ -2128,8 +2200,6 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
                     api_version: 4,
                     has_side_effect,
                     config: crate::program::CustomConfig::Attrs(Vec::new()),
-                    operand_tokens: vec![false],
-                    result_tokens: vec![false],
                     operand_logical_dims: Vec::new(),
                     result_logical_dims: Vec::new(),
                     aliases: Vec::new(),
@@ -2142,7 +2212,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
             },
             mk_launch("D", shadow_s, vec![0], vec![5]),
         ];
-        share(&mut csteps, None, &mut ct, &mut cm, &speeds, OverlapBudget::Unbounded);
+        share(&mut csteps, &mut ct, &mut cm, &speeds, OverlapBudget::Unbounded);
         csteps
             .iter()
             .map(|s| match &s.action {

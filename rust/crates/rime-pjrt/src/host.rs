@@ -210,6 +210,18 @@ impl Backend for Host {
         Ok(())
     }
 
+    fn relayout(
+        &self, memory: &Arc<dyn Memory>, transfer: &crate::client::LayoutTransfer,
+        (device, space): (i64, Space), after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        after.wait()?;
+        let mut src = eval::zeroed(memory.len())?;
+        memory.read(0, &mut src)?;
+        let mut dst = eval::zeroed(transfer.bytes())?;
+        transfer.source.convert(&transfer.target, &transfer.shape, &src, &mut dst);
+        self.allocate_from_host(device, space, &dst)
+    }
+
     /// The host's memory, whichever the device's is to be.
     fn allocate(&self, device: i64, _: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
         let stats = Arc::clone(self.local_stats(device)?);

@@ -1,0 +1,20 @@
+---
+// A choice that drives a drawing (diagrams/live.ts): one button to an option, its place its value.
+interface Props {
+	name: string;
+	label: string;
+	options: string[];
+	value?: number;
+}
+const { name, label, options, value = 0 } = Astro.props;
+---
+
+<div class="dg-tabs" role="group" aria-label={label}>
+	{
+		options.map((option, i) => (
+			<button type="button" data-pick={name} value={i} aria-pressed={String(i === value)}>
+				{option}
+			</button>
+		))
+	}
+</div>

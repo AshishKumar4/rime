@@ -470,6 +470,7 @@ fn plan_gated_read_inner(
         }
     }
 
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     check_param_budget(params.len())?;
@@ -486,14 +487,8 @@ fn plan_gated_read_inner(
         smem_bytes: 0,
     });
     let planned = plan_row_kernel(
-        spec.target_sm,
-        spec.legalize_dtype(),
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, spec.legalize_dtype(), plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, planned))
 }

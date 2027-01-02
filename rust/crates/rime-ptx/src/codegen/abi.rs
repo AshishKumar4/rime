@@ -892,6 +892,13 @@ impl FormalKernelAbi {
                     "FormalTmaExpectation param #{p_idx} is not a TMA parameter"
                 ));
             }
+            if matches!(
+                (self.param_roles[p_idx], exp.data_type, exp.swizzle),
+                (FormalParamRole::TmaOutput(_), TmaDataType::U4x16Align16B, _)
+                | (FormalParamRole::TmaInput(_), TmaDataType::U6x16Align16B, TmaSwizzle::B128Atom64B)
+            ) {
+                return Err(format!("tensor map #{p_idx} does not support this transfer direction"));
+            }
             if tma_param_seen[p_idx] {
                 return Err(format!("duplicate FormalTmaExpectation for param #{p_idx}"));
             }
@@ -2393,7 +2400,7 @@ fn eval_tma_spec(
     else {
         return Err(incompatible);
     };
-    let row_bytes = match exp.data_type.inner_extent_bytes(inner) {
+    let row_bytes = match exp.data_type.global_extent_bytes(inner) {
         Ok(bytes) => bytes,
         Err(error) => return Err(AbiError::TmaIllegal { param, error }),
     };
@@ -2842,6 +2849,24 @@ mod tests {
     };
     use crate::codegen::ir::MmaDType;
     use crate::codegen::reduction::ReductionIoDType;
+
+    #[test]
+    fn packed_global_pitches_match_the_backing_allocation() {
+        use crate::codegen::tma::{derive_tma_2d_plan, derive_tma_3d_plan, transfer};
+        let target = TargetSm::Sm100a;
+        for (dt, bytes) in [(TmaDataType::U4x16Align16B, 64u64), (TmaDataType::U6x16Align16B, 96)] {
+            let plan = derive_tma_2d_plan(7, 128, true, 3, 128, dt, target).unwrap();
+            assert_eq!(plan.spec.global_stride_bytes[0], bytes);
+            let rank3 = derive_tma_3d_plan(5, 7, 128, 3, 128, dt, target).unwrap().spec;
+            assert_eq!(rank3.global_stride_bytes, [bytes, 7 * bytes, 0, 0]);
+            let expected = derive_expected_tma_spec_with_dtype(0, 3, 3, 128, dt, SwizzleMode::B128).unwrap();
+            let buffer = BufferContract { rank: 3, dtype: BufferDType::U8, dims: [5, 7, bytes, 1, 1] };
+            let actual = eval_tma_spec(expected, buffer, target).unwrap();
+            assert_eq!(actual, rank3);
+            let moved = transfer(dt, actual.interleave, 3, actual.box_dim, actual.element_stride).unwrap();
+            assert_eq!(moved.bytes, 3 * 128);
+        }
+    }
 
     #[test]
     fn fixed_scalar_rule_wire_roundtrip_float_role_rejection_and_nonpaged_decode_check() {

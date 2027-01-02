@@ -112,7 +112,7 @@ impl Copier {
         let names: HashMap<Value, Value> = src_args.into_iter().zip(node.operands.iter().copied()).collect();
         let mut copied = self.copy_with(program, &src_nodes, names, force_no_fusion);
         if !copied.bodies.is_empty() {
-            crate::program::populate_captures(program, &mut copied.nodes, &copied.bodies);
+            crate::program::populate_captures(&mut program.bodies, &mut copied.nodes, copied.bodies.iter().map(|&(_, id)| id));
         }
         let results = node
             .results
@@ -457,6 +457,36 @@ pub(crate) fn induction(body: &Body, nth: usize, fixed: &HashMap<Value, i128>) -
         (Op::Binary(Binary::Subtract), [counter, step]) if *counter == body.args[nth] => Some(-*fixed.get(step)?),
         _ => None,
     }
+}
+
+/// Match a loop whose induction variable runs from zero to a captured
+/// runtime extent. Keeping the dimension slot avoids launching a separate
+/// comparison and conversion before every turn.
+pub(crate) fn extent_turns(
+    program: &Program,
+    condition: usize,
+    body: usize,
+    inits: &[Value],
+    fixed: &HashMap<Value, i128>,
+) -> Option<usize> {
+    let test = &program.bodies[condition];
+    let [node] = test.nodes.as_slice() else { return None };
+    let [a, b] = node.operands[..] else { return None };
+    let (counter, limit) = match node.op {
+        Op::Compare(Compare::Lt) => (a, b),
+        Op::Compare(Compare::Gt) => (b, a),
+        _ => return None,
+    };
+    let nth = test.args.iter().position(|&v| v == counter)?;
+    if fixed.get(&inits[nth]) != Some(&0) || induction(&program.bodies[body], nth, fixed) != Some(1) {
+        return None;
+    }
+    program.bodies.iter().flat_map(|body| &body.nodes).find_map(|def| {
+        match def.op {
+            Op::DynamicDim { slot, .. } if def.results == [limit] => Some(slot),
+            _ => None,
+        }
+    })
 }
 
 /// [`turns`], and how the loop counts them.

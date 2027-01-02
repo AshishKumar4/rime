@@ -96,6 +96,15 @@ impl Tensor {
         Ok(Self { contract, storage, host: None, portable: false, pool: None })
     }
 
+    /// Reinterpret the entire storage without changing ownership, stream
+    /// leases, or device/host placement.
+    pub fn view(&self, dtype: BufferDType, dims: &[u64]) -> Result<Self, RuntimeError> {
+        let (contract, expected) = contract(dtype, dims)?;
+        check_bytes(contract, expected, self.storage.len_bytes())?;
+        aligned(self.storage.cu_deviceptr(), dtype)?;
+        Ok(Self { contract, ..self.clone() })
+    }
+
     /// Writes `data` directly into this pinned host allocation when uncontested across every GPU
     /// stream (verified by acquiring an exclusive write lease on the dedicated never-submitted
     /// `host.reader` stream identity), returning `Ok(true)` if written directly or `Ok(false)` if
@@ -242,37 +251,41 @@ impl Tensor {
         })
     }
 
-    /// Puts a copy of the leading `active_bytes` of `self` into `into` and asynchronously zeroes
-    /// the remaining `into.len() - active_bytes` tail on `stream`, without synchronizing the host.
-    pub fn copy_prefix_zero_tail(
-        &self,
-        stream: &mut Stream,
-        into: &Tensor,
-        active_bytes: usize,
+    /// Copies ordered disjoint live regions, initializing every gap and
+    /// the final tail to zero. All commands share one stream lease.
+    pub fn copy_active(
+        &self, stream: &mut Stream, into: &Tensor, regions: impl Iterator<Item = (usize, usize, usize)>,
     ) -> Result<(), RuntimeError> {
-        let src_bytes = self.storage.len_bytes();
-        let dst_bytes = into.storage.len_bytes();
-        if active_bytes > src_bytes || active_bytes > dst_bytes {
-            return Err(RuntimeError::Buffers(format!(
-                "copy_prefix_zero_tail active_bytes={active_bytes} exceeds src={src_bytes} or dst={dst_bytes}"
-            )));
-        }
+        let (src_len, dst_len) = (self.storage.len_bytes(), into.storage.len_bytes());
         let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
-        if active_bytes > 0 && from != to {
-            crate::graph::apart((from, active_bytes as u64), (to, dst_bytes as u64))?;
+        let mut regions = regions.peekable();
+        if regions.peek().is_some() {
+            crate::graph::apart((from, src_len as u64), (to, dst_len as u64))?;
         }
-        let tail = dst_bytes - active_bytes;
         let buffers = [(&self.storage, false), (&into.storage, true)];
         stream.submit(self.storage.context(), buffers, (), |raw| {
-            if active_bytes > 0 && from != to {
-                // SAFETY: `active_bytes <= src_bytes` and `<= dst_bytes`; disjoint buffers are leased.
-                unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, active_bytes, raw.cu_stream()) }.result()?;
+            let mut written = 0;
+            for (src, dst, bytes) in regions {
+                if dst < written || src > src_len || bytes > src_len - src || dst > dst_len || bytes > dst_len - dst {
+                    return Err(RuntimeError::Buffers(format!(
+                        "live copy {src}->{dst} of {bytes} bytes outside {src_len} or {written}..{dst_len}"
+                    )));
+                }
+                if written < dst {
+                    // SAFETY: this gap is inside the leased destination.
+                    unsafe { memset_d8_async(to + written as u64, 0, dst - written, raw) }?;
+                }
+                if bytes != 0 {
+                    // SAFETY: both intervals are within the disjoint leased buffers.
+                    unsafe { sys::cuMemcpyDtoDAsync_v2(to + dst as u64, from + src as u64, bytes, raw.cu_stream()) }.result()?;
+                }
+                written = dst + bytes;
             }
-            if tail > 0 {
-                // SAFETY: `to + active_bytes` through `to + dst_bytes` lies inside leased `into`.
-                unsafe { memset_d8_async(to + active_bytes as u64, 0, tail, raw) }?;
+            if written < dst_len {
+                // SAFETY: the tail is inside the leased destination.
+                unsafe { memset_d8_async(to + written as u64, 0, dst_len - written, raw) }?;
             }
-            Ok::<(), DriverError>(())
+            Ok(())
         })
     }
 

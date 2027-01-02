@@ -460,6 +460,19 @@ impl Stream {
         Ok(waited)
     }
 
+    /// An async allocation is the first writer. Retain the storage even if
+    /// acquiring or recording its completion event fails after allocation.
+    pub(crate) fn allocated(&mut self, storage: &RawDeviceBuffer) -> Result<(), RuntimeError> {
+        self.tail_marked = false;
+        self.running.push_back(Submission { finished: None, _held: Box::new(storage.clone()) });
+        let lease = storage.acquire(&self.raw, true, false)?;
+        self.running.back_mut().unwrap()._held = Box::new(lease);
+        let marker = Marker(Arc::new(self.events.take(self.raw.context(), true)?));
+        self.record(marker)?;
+        self.tail_marked = true;
+        Ok(())
+    }
+
     /// Takes a lease on each of `buffers`, to write it where the flag says so, then calls `enqueue`
     /// to put work of `context` on the stream. The leases and `kept` are held until that work is
     /// finished.

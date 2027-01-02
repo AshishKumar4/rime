@@ -6,6 +6,7 @@ use rime_ptx::codegen::semantics::{self as fp, Format, Rounding, Top};
 /// The type of a tensor's elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Element {
+    Token,
     Pred,
     S2,
     S4,
@@ -38,11 +39,12 @@ pub enum Element {
 
 use Element::{
     Bf16, C64, C128, F4E2M1FN, F8E3M4, F8E4M3, F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2, F8E5M2FNUZ, F8E8M0FNU,
-    F16, F32, F64, Pred, S2, S4, S8, S16, S32, S64, U2, U4, U8, U16, U32, U64,
+    F16, F32, F64, Pred, S2, S4, S8, S16, S32, S64, Token, U2, U4, U8, U16, U32, U64,
 };
 
 /// Each element type, its MLIR name, and its number in the PJRT C API.
-const ELEMENTS: [(Element, &str, i32); 28] = [
+const ELEMENTS: [(Element, &str, i32); 29] = [
+    (Token, "token", 23),
     (Pred, "i1", 1),
     (S8, "i8", 2),
     (S16, "i16", 3),
@@ -76,6 +78,7 @@ const ELEMENTS: [(Element, &str, i32); 28] = [
 /// What the numbers of a type are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
+    Token,
     Pred,
     Signed,
     Unsigned,
@@ -86,7 +89,7 @@ pub(crate) enum Class {
 impl Element {
     fn row(self) -> (Self, &'static str, i32) {
         let found = ELEMENTS.into_iter().find(|(element, _, _)| *element == self);
-        found.unwrap_or((self, "", 0))
+        found.expect("every PJRT element has a code")
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
@@ -111,6 +114,7 @@ impl Element {
     pub const fn xla_ffi_dtype(self) -> i32 {
         match self {
             Pred => 1,
+            Token => 17,
             S8 => 2,
             S16 => 3,
             S32 => 4,
@@ -144,6 +148,7 @@ impl Element {
     /// Bytes one element takes in memory: a whole one for those that need less.
     pub const fn bytes(self) -> usize {
         match self {
+            Token => 0,
             S16 | U16 | F16 | Bf16 => 2,
             S32 | U32 | F32 => 4,
             S64 | U64 | F64 | C64 => 8,
@@ -154,6 +159,7 @@ impl Element {
 
     pub(crate) const fn class(self) -> Class {
         match self {
+            Token => Class::Token,
             Pred => Class::Pred,
             S2 | S4 | S8 | S16 | S32 | S64 => Class::Signed,
             U2 | U4 | U8 | U16 | U32 | U64 => Class::Unsigned,
@@ -279,7 +285,7 @@ impl Element {
 
     /// Whether this crate can calculate with it.
     pub(crate) const fn is_number(self) -> bool {
-        !matches!(self.class(), Class::Float) || matches!(self, F64) || self.layout().is_some()
+        !matches!(self.class(), Class::Float | Class::Token) || matches!(self, F64) || self.layout().is_some()
     }
 
     /// Raw little-endian bytes of the least (`negative == true`) or greatest (`negative == false`)
@@ -349,6 +355,7 @@ impl Number {
         let bits = u64::from_le_bytes(word);
         let unused = 64 - element.width().min(64);
         match element.class() {
+            Class::Token => unreachable!("tokens carry no numbers"),
             Class::Pred => Self::Int((bits != 0).into()),
             Class::Unsigned => Self::Int((bits << unused >> unused) as i64),
             Class::Signed => Self::Int((bits as i64) << unused >> unused),
@@ -382,6 +389,7 @@ impl Number {
                 let val = val.float();
                 element.layout().map_or(val.to_bits(), |layout| layout.encode(val))
             }
+            (Class::Token, _) => unreachable!("tokens carry no numbers"),
             (Class::Pred, val) => u64::from(val.int() != 0),
             (_, val) => {
                 let unused = 64 - element.width();
@@ -424,6 +432,7 @@ impl Number {
     /// fraction, and into the nearest there is where it is too large for one.
     pub(crate) fn convert(self, from: Element, to: Element) -> Self {
         match (from.class(), to.class()) {
+            (_, Class::Token) => unreachable!("tokens carry no numbers"),
             (Class::Complex, Class::Complex) => self,
             (_, Class::Complex) => Self::Complex(self.convert(from, to.part()).float(), 0.0),
             (Class::Float | Class::Complex, Class::Float) => Self::Float(self.float()),

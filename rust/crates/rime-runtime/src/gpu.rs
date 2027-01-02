@@ -591,8 +591,7 @@ impl Gpu {
         Self::alloc_pinned_memory(context, bytes, pool, zero)
     }
 
-    /// Memory `stream` has yet to allocate. The caller writes it on `stream` before anyone sees it,
-    /// and that submission keeps other streams off it until then.
+    /// Newly allocated memory belongs to this stream until the allocation completes.
     fn allocate(
         &self,
         stream: &mut Stream,
@@ -603,7 +602,9 @@ impl Gpu {
         if stream.raw().context() != &self.context {
             return Err(INVALID_CONTEXT.into());
         }
-        let address = match self.kept.take(bytes) {
+        stream.release_finished()?;
+        let cached = self.kept.take(bytes);
+        let address = match cached {
             Some(address) => address,
             None => {
                 let raw = stream.raw_for_enqueue();
@@ -630,7 +631,11 @@ impl Gpu {
             kept: Arc::clone(&self.kept),
             tracker: Arc::clone(&self.tracker),
         });
-        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        let storage = RawDeviceBuffer::foreign(memory, bytes);
+        if cached.is_none() {
+            stream.allocated(&storage)?;
+        }
+        let mut tensor = Tensor::new(contract, storage)?;
         tensor.pool = Some(self.pool.clone());
         Ok(tensor)
     }

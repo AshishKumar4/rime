@@ -356,7 +356,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         .ok_or_else(|| conflict("ring byte size overflow"))?
                 }
             };
-            if m.extent < min_bytes {
+            if !crate::work_domain::contains_interval(m.extent, 0, min_bytes) {
                 return Err(conflict(format!(
                     "slab {:?} member {:?} extent {} B < required {} B",
                     slab.name, m.region, m.extent, min_bytes
@@ -383,7 +383,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
             let a_end = a.byte_offset + a.extent;
             for b in &slab.members[i + 1..] {
                 let b_end = b.byte_offset + b.extent;
-                if a.byte_offset < b_end && b.byte_offset < a_end {
+                if !crate::work_domain::disjoint(a.byte_offset, a_end, b.byte_offset, b_end) {
                     overlaps.entry(a.region).or_default().insert(b.region);
                     overlaps.entry(b.region).or_default().insert(a.region);
                 }

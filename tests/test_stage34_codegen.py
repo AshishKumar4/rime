@@ -43,8 +43,9 @@ def _minimal_cuda_cubin(symbol: str, *, elf_sm: int = 100) -> bytes:
 
     ehdr = (
         b"\x7fELF\x02\x01\x01"
-        + bytes(9)
-        + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, shoff, elf_sm, 64, 0, 0, 64, 5, 1)
+        + bytes((41, 8))  # ELFOSABI_CUDA_V2, ELFABIVERSION_CUDA_V2
+        + bytes(7)
+        + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, shoff, elf_sm << 8, 64, 0, 0, 64, 5, 1)
     )
     shdrs = (
         struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -285,7 +286,7 @@ def test_stage4_ptx_emit_abi_validation_and_bundle_v4_roundtrip() -> None:
     rime.clear_image_registry()
     recipe_key = rime.blake3_domain_bytes("rime.test.stage4.recipe", b"rmsnorm_v5")
     cubin = _minimal_cuda_cubin(red["symbol"], elf_sm=100)
-    digest = rime.install_verified_image(
+    digest = rime.import_external_image(
         cubin,
         recipe_key,
         "sm_100a",
@@ -311,26 +312,14 @@ def test_stage4_ptx_emit_abi_validation_and_bundle_v4_roundtrip() -> None:
     assert entry["required_block"] == red["required_block"]
     assert entry["required_cluster"] == red["required_cluster"]
 
-    # Explicit producer-only PDL role round-trips cleanly without upgrading consumer to True.
-    pdl_digest = rime.install_verified_image(
-        cubin,
-        recipe_key,
-        "sm_100a",
-        red["symbol"],
-        red["smem_bytes"],
-        32,
-        0,
-        abi_spec=red["abi_spec"],
-        pdl_producer=True,
-        pdl_consumer=False,
-    )
-    pdl_bundle = rime.export_kernel_bundle([pdl_digest])
-    rime.clear_image_registry()
-    pdl_ver, pdl_entries = rime.install_kernel_bundle_entries(pdl_bundle)
-    assert pdl_ver == 5 and len(pdl_entries) == 1
-    assert pdl_entries[0]["uses_pdl"] is True
-    assert pdl_entries[0]["pdl_producer"] is True
-    assert pdl_entries[0]["pdl_consumer"] is False
+    # The external importer still checks facts present in ELF. Only the
+    # compiler artifact enters the assembler-backed installation path.
+    with pytest.raises(ValueError):
+        rime.import_external_image(
+            cubin, recipe_key, "sm_90a", red["symbol"], red["smem_bytes"], abi_spec=red["abi_spec"],
+        )
+    with pytest.raises(TypeError):
+        rime.install_verified_image(cubin, recipe_key, "ptxas", ".", pdl_producer=True)
 
     # Bare uses_pdl=True without explicit roles or contradictory uses_pdl=False + role=True must fail.
     for kwargs in (
@@ -339,7 +328,7 @@ def test_stage4_ptx_emit_abi_validation_and_bundle_v4_roundtrip() -> None:
         {"uses_pdl": True, "pdl_producer": False, "pdl_consumer": False},
     ):
         with pytest.raises(ValueError):
-            rime.install_verified_image(
+            rime.import_external_image(
                 cubin, recipe_key, "sm_100a", red["symbol"], red["smem_bytes"], 32, 0,
                 abi_spec=red["abi_spec"], **kwargs,
             )

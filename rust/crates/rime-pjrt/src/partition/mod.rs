@@ -28,7 +28,7 @@ use crate::frames::within;
 use crate::options::Options;
 use crate::number::Element;
 use crate::program::{Composite, Literal, Node, Op, Program, Shape};
-use crate::sharding::{Basis, Grid, Sharding, Split, device, moved};
+use crate::sharding::{Basis, Grid, Placements, Sharding, Split, device, moved, placements};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds};
 
@@ -39,6 +39,7 @@ pub(crate) struct Local {
     pub(crate) speeds: Speeds,
     pub(crate) inputs: Vec<Option<Split>>,
     pub(crate) outputs: Vec<Option<Split>>,
+    pub(crate) placements: (Placements, Placements),
     /// Loops and branches whose condition is the same on all devices because the program says so, by their first body.
     pub(crate) shared: BTreeSet<usize>,
     /// Unannotated inputs of an already partitioned program can differ
@@ -57,6 +58,7 @@ pub(crate) fn partition(
     target: &Target,
     hoist: bool,
 ) -> Result<Local, Error> {
+    let boundary = program.main();
     let mut program = flat(program)?;
     composite::validate_composite_contracts(&program)?;
     // One may be in another's definition.
@@ -69,11 +71,12 @@ pub(crate) fn partition(
     }
     let per_rank = rank_operations(&program, program.main().body);
     let mut local_inputs = BTreeSet::new();
-    if per_rank {
-        for (i, p) in program.main().params.iter().enumerate() {
-            if p.sharding.is_none() { local_inputs.insert(i); }
+    for (i, p) in program.main().params.iter().enumerate() {
+        if p.sharding.as_ref().map_or(per_rank, Sharding::rank_local) {
+            local_inputs.insert(i);
         }
     }
+    let per_rank = per_rank || !local_inputs.is_empty();
     let mut moved = one_order(&mut program);
     let mut grid = match grid(&program) {
         Some(grid) => grid,
@@ -115,7 +118,11 @@ pub(crate) fn partition(
     let hoists = layout.hoists();
     let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
-    Ok(Local { program, speeds, inputs, outputs, shared, local_inputs, hoists })
+    let placements = (
+        placements(boundary.params.iter().map(|p| &p.sharding)),
+        placements(boundary.results.iter()),
+    );
+    Ok(Local { program, speeds, inputs, outputs, placements, shared, local_inputs, hoists })
 }
 
 /// A manual region already defines its own per-rank boundary. Native

@@ -287,3 +287,43 @@ fn narrow_load_can_feed_a_packed_result() {
         st.global.u32 [%d1], %r5;
     ", |body| assert_eq!(scalar_count(body, ScalarOp::CvtU16U32), 1));
 }
+
+#[test]
+fn cached_global_accesses_preserve_memory_effects() {
+    use crate::codegen::inst::{GlobalCache, Space, parse_ptx_body};
+    let lines = [
+        "ld.global.cs.v4.b32 {%r2,%r3,%r4,%r5}, [%d1];",
+        "ld.global.nc.v4.f32 {%f0,%f1,%f2,%f3}, [%d1];",
+        "ld.global.cv.u32 %r6, [%d1];",
+        "st.global.cs.v4.b32 [%d1], {%r2,%r3,%r4,%r5};",
+    ];
+    let ops = parse_ptx_body(&lines).unwrap();
+    let printed: Vec<_> = ops.iter().map(ToString::to_string).collect();
+    assert_eq!(parse_ptx_body(&printed).unwrap(), ops);
+    for line in ["st.global.nc.b32 [%d1], %r2;", "st.global.cv.b32 [%d1], %r2;",
+                 "ld.shared.cs.u32 %r2, [%r3];", "ld.global.wt.u32 %r2, [%d1];"] {
+        assert!(parse_ptx_body(&[line]).is_err());
+    }
+    for (hint, effect) in [("cs", GlobalCache::Streaming), ("cv", GlobalCache::Refetch),
+                            ("nc", GlobalCache::NonCoherent)] {
+        compare_all(&format!("
+            st.global.cs.u32 [%d1], %r1;
+            ld.global.{hint}.u32 %r2, [%d1];
+            ld.global.{hint}.u32 %r3, [%d1];
+            ld.global.u32 %r4, [%d1];
+            add.u32 %r5, %r2, %r3;
+            add.u32 %r6, %r4, %r5;
+            st.global.u32 [%d1], %r6;
+        "), |body| {
+            let reads = body.iter().filter_map(|s| match s {
+                PtxStmt::Op { inst: PtxInst::Load { space, .. }, .. } if space.is_global() => Some(*space),
+                _ => None,
+            }).collect::<Vec<_>>();
+            if effect == GlobalCache::Streaming {
+                assert!(reads.is_empty());
+            } else {
+                assert_eq!(reads, [Space::Cached(effect), Space::Cached(effect), Space::Global]);
+            }
+        });
+    }
+}

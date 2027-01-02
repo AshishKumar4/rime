@@ -1,0 +1,176 @@
+---
+// Five schedules' runtimes, the three no one should compile, and the two that tsim settles.
+// Every chance and every curve is worked out from the priors in diagrams/finalists.ts.
+import { FUSED, KEPT, MIN_PROB_BEST, PRIORS, TIMED, density, probBest, type Runtime } from '../../diagrams/finalists';
+import Diagram from './Diagram.astro';
+
+const views = { priors: 'Price', pruned: 'Prune', fused: 'Simulate and fuse' };
+const [from, to] = [2.68, 3.72];
+const places = Array.from({ length: 209 }, (_, i) => from + ((to - from) * i) / 208);
+const tallest = density({ mu: 0, sigma: 0.03 }, 0);
+const curve = (run: Runtime) => `M0 100L${places.map((at, i) => `${((100 * i) / 208).toFixed(2)} ${(100 - (94 * density(run, at)) / tallest).toFixed(2)}`).join('L')}L100 100Z`;
+const x = (at: number) => `${((100 * (at - from)) / (to - from)).toFixed(2)}%`;
+const before = probBest(PRIORS);
+const after = probBest(FUSED);
+const percent = (chance: number) => (chance < 0.005 ? '<1%' : `${Math.round(100 * chance)}%`);
+const winner = after.indexOf(Math.max(...after));
+const ticks = [16, 20, 25, 32, 40];
+---
+
+<Diagram views={views} view="fused" label={`Runtimes of five candidate schedules as lognormal distributions. Three have less than a ${100 * MIN_PROB_BEST}% chance of being the fastest and are dropped. The other two overlap, at ${percent(before[0])} and ${percent(before[1])}, so each is compiled to SASS and timed by nvgpu-lean's tsim on a CPU. Weighted by precision with their priors, the timings put the first ahead with ${percent(after[0])}.`}>
+	<div class="finalists">
+		<p class="heads"><span>schedule</span><span class="keys"><span class="prior"><i></i>priced</span><span class="violet timed"><i></i>tsim</span><span class="ice post"><i></i>fused</span></span><span class="mono">P(best)</span></p>
+		{
+			PRIORS.map((prior, i) => (
+				<div class:list={['row', { dropped: !KEPT[i], winner: i === winner }]}>
+					<b class="name">{'ABCDE'[i]}</b>
+					<div class="plot">
+						<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+							<path class="was" d={curve(prior)} />
+							{KEPT[i] && <path class="tsim" d={curve(TIMED[i])} />}
+							{KEPT[i] && <path class="now" d={curve(FUSED[i])} />}
+						</svg>
+						{KEPT[i] && <span class="tag violet mono" style={`--x: ${x(TIMED[i].mu + 3.1 * TIMED[i].sigma)}; --y: 8%`}>SASS → tsim</span>}
+					</div>
+					<span class="chance num">
+						<span class="first">{percent(before[i])}</span>
+						<span class="last">{KEPT[i] ? percent(after[i]) : 'dropped'}</span>
+						<span class="cut">{KEPT[i] ? 'finalist' : 'dropped'}</span>
+					</span>
+				</div>
+			))
+		}
+		<div class="axis">
+			<div>{ticks.map((tick) => <span class="num" style={`left: ${x(Math.log(tick))}`}>{tick} µs</span>)}</div>
+		</div>
+	</div>
+</Diagram>
+
+<style>
+	.heads,
+	.row,
+	.axis {
+		display: grid;
+		grid-template-columns: 1.4rem minmax(0, 1fr) 4.2rem;
+		gap: 0.8rem;
+	}
+	.heads {
+		margin-bottom: 0.3rem;
+		color: var(--mute);
+		font-size: 0.76rem;
+	}
+	.heads > :first-child {
+		width: 0;
+		white-space: nowrap;
+		visibility: hidden;
+	}
+	.heads > :last-child {
+		text-align: right;
+	}
+	.keys {
+		display: flex;
+		gap: 1rem;
+	}
+	.keys span {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.keys i {
+		width: 0.85rem;
+		height: 0.6rem;
+		border-radius: 0.15rem;
+		background: var(--fill, color-mix(in srgb, var(--edge) 30%, transparent));
+		border: 1.5px solid var(--tone, var(--mute));
+	}
+	.row {
+		align-items: end;
+		border-bottom: 1px solid var(--rime-rule);
+		transition: opacity 260ms ease;
+	}
+	.row .plot {
+		height: 4.1rem;
+	}
+	.row.dropped .plot {
+		height: 2.6rem;
+	}
+	.name {
+		padding-bottom: 0.35rem;
+		font-size: 0.95rem;
+	}
+	path {
+		stroke-width: 1.5;
+		transition: opacity 260ms ease, fill 260ms ease;
+	}
+	.was {
+		fill: color-mix(in srgb, var(--edge) 30%, transparent);
+		stroke: var(--mute);
+	}
+	.tsim {
+		fill: none;
+		stroke: var(--violet);
+		stroke-dasharray: 3 3;
+	}
+	.now {
+		fill: color-mix(in srgb, var(--ice) 30%, transparent);
+		stroke: var(--ice);
+		stroke-width: 2;
+	}
+	.tag {
+		font-size: 0.72rem;
+	}
+	.chance {
+		display: grid;
+		padding-bottom: 0.35rem;
+		text-align: right;
+		font-size: 0.95rem;
+		font-weight: 600;
+	}
+	.chance > * {
+		grid-area: 1 / 1;
+		opacity: 0;
+		transition: opacity 260ms ease;
+	}
+	.winner .last {
+		color: var(--ice);
+	}
+	:global([data-view='priors']) .first,
+	:global([data-view='pruned']) .cut,
+	:global([data-view='fused']) .last {
+		opacity: 1;
+	}
+	.cut,
+	.dropped .last {
+		font-size: 0.78rem;
+		font-weight: 500;
+		color: var(--ice);
+	}
+	.dropped :is(.cut, .last) {
+		color: var(--coral);
+	}
+	:global(:is([data-view='pruned'], [data-view='fused'])) .dropped :is(.plot, .name) {
+		opacity: 0.38;
+	}
+	:global(:is([data-view='priors'], [data-view='pruned'])) :is(.tsim, .now, .tag, .timed, .post) {
+		opacity: 0;
+	}
+	:global([data-view='fused']) .was {
+		fill: none;
+		opacity: 0.6;
+	}
+	.axis {
+		margin-top: 0.3rem;
+		color: var(--mute);
+		font-size: 0.74rem;
+	}
+	.axis > div {
+		position: relative;
+		grid-column: 2;
+		height: 1.1rem;
+	}
+	.axis span {
+		position: absolute;
+		translate: -50%;
+		white-space: nowrap;
+	}
+</style>

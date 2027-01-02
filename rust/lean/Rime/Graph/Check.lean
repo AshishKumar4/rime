@@ -436,27 +436,22 @@ theorem empty_spec {p : Program} {us : List (alloc.vec.Vec Std.Usize)} (h : User
 
 /-! ## Places -/
 
-theorem multiple_spec (x : Std.U64) :
-    core.num.U64.is_multiple_of x ALIGN ⦃ b => b = true ↔ x.val % 256 = 0 ⦄ := by
-  have h : ALIGN.val = 256 := by
-    unfold ALIGN
-    rfl
-  step as ⟨b, hb⟩
-  rw [hb]
-  simp [h]
+theorem multiple_spec (x unit : Std.U64) :
+    core.num.U64.is_multiple_of x unit ⦃ b => b = true ↔ x.val % unit.val = 0 ⦄ :=
+  WP.spec_mono (core.num.U64.is_multiple_of.spec x unit) fun _ h => by rw [h]
 
 /-- Where a plan puts workspace tensor `t`: at whole blocks and inside the workspace. -/
-def Placed (p : Program) (plan : Plan) (t : ℕ) : Prop :=
+def Placed (p : Program) (plan : Plan) (unit t : ℕ) : Prop :=
   ∀ b l, memory p t = .Workspace b l → l.val ≤ b.val ∧
-    ((∃ j, Uses p t j) → offset plan t % 256 = 0 ∧ offset plan t + b.val ≤ plan.bytes.val)
+    ((∃ j, Uses p t j) → offset plan t % unit = 0 ∧ offset plan t + b.val ≤ plan.bytes.val)
 
-theorem check_places_spec (p : Program) (plan : Plan)
+theorem check_places_spec (p : Program) (plan : Plan) (unit : Std.U64)
     (hw : plan.offsets.val.length = p.tensors.val.length) (users : Slice (alloc.vec.Vec Std.Usize))
     (hu : UsersOf p users.val) :
-    check.check_places p plan users ⦃ r => Decides r (plan.bytes.val % 256 = 0 ∧
-      ∀ t < p.tensors.val.length, Placed p plan t) ⦄ := by
+    check.check_places p plan users unit ⦃ r => Decides r (plan.bytes.val % unit.val = 0 ∧
+      ∀ t < p.tensors.val.length, Placed p plan unit.val t) ⦄ := by
   unfold check.check_places
-  refine WP.spec_bind (multiple_spec plan.bytes) fun b hb => ?_
+  refine WP.spec_bind (multiple_spec plan.bytes unit) fun b hb => ?_
   cases b with
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -464,7 +459,7 @@ theorem check_places_spec (p : Program) (plan : Plan)
   | true =>
     simp only [↓reduceIte]
     unfold check.check_places_loop
-    refine scan_decides p.tensors.val.length (Placed p plan) ?_ ?_
+    refine scan_decides p.tensors.val.length (Placed p plan unit.val) ?_ ?_
         ⟨fun h => ⟨hb.mp rfl, h⟩, fun h => h.2⟩
     · intro t ht
       unfold check.check_places_loop.body
@@ -528,7 +523,7 @@ theorem check_places_spec (p : Program) (plan : Plan)
             exact absurd (hinside.mpr h1) (by decide)
           | true =>
             simp only [↓reduceIte]
-            refine WP.spec_bind (multiple_spec off) fun w hw1 => ?_
+            refine WP.spec_bind (multiple_spec off unit) fun w hw1 => ?_
             cases w with
             | false =>
               simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -843,21 +838,20 @@ theorem check_sharing_spec (hops : p.ops.val.length = n)
 
 /-! ## The bound -/
 
-theorem aligned_spec (x : Std.U64) :
-    aligned x ⦃ r => match r with
-      | some y => y.val = blocks x.val
-      | none => U64.max < blocks x.val ⦄ := by
-  have h : ALIGN.val = 256 := by
-    unfold ALIGN
-    rfl
+theorem aligned_spec (x unit : Std.U64) (hunit : 0 < unit.val) :
+    aligned x unit ⦃ r => match r with
+      | some y => y.val = blocks unit.val x.val
+      | none => U64.max < blocks unit.val x.val ⦄ := by
+  have hn : unit.val ≠ 0 := by omega
+  have hm := Nat.mod_lt x.val hunit
   unfold aligned blocks
   step as ⟨over, hover⟩
-  rw [h] at hover
+  rw [← hover]
   by_cases h1 : over.val = 0
   · rw [if_pos' (scalar_eq_of_val h1), WP.spec_ok]
-    simp only
-    omega
+    simp only [h1, ↓reduceIte]
   · rw [if_neg' (fun h2 => h1 (by rw [h2]; rfl))]
+    simp only [h1, ↓reduceIte]
     step as ⟨more, hmore⟩
     have hadd := U64.checked_add_bv_spec x more
     cases ho : U64.checked_add x more with
@@ -953,32 +947,32 @@ def Counts (p : Program) (plan : Plan) (s : Slice Std.Usize) (i : ℕ) : Prop :=
   Together p plan s i ∧ IsSpace p (at! s i)
 
 /-- The first `i` of a bound's tensors, in whole blocks. -/
-def sumTo (p : Program) (s : Slice Std.Usize) (i : ℕ) : ℕ := (((dims s).take i).map (leastOf p)).sum
+def sumTo (p : Program) (unit : ℕ) (s : Slice Std.Usize) (i : ℕ) : ℕ := (((dims s).take i).map (leastOf p unit)).sum
 
-theorem sumTo_succ {s : Slice Std.Usize} {i : ℕ} (h : i < s.val.length) :
-    sumTo p s (i + 1) = sumTo p s i + leastOf p (at! s i) := by
+theorem sumTo_succ (unit : ℕ) {s : Slice Std.Usize} {i : ℕ} (h : i < s.val.length) :
+    sumTo p unit s (i + 1) = sumTo p unit s i + leastOf p unit (at! s i) := by
   rw [sumTo, take_succ_of_lt _ _ (by simpa using h), List.map_append, List.sum_append]
   simp only [List.getElem_map, List.map_cons, List.map_nil, List.sum_singleton]
   rw [at!_eq s i h]
   rfl
 
-theorem sumTo_mono (s : Slice Std.Usize) (i : ℕ) : sumTo p s i ≤ sumTo p s s.val.length := by
+theorem sumTo_mono (unit : ℕ) (s : Slice Std.Usize) (i : ℕ) : sumTo p unit s i ≤ sumTo p unit s s.val.length := by
   have h : (dims s).take s.val.length = dims s := List.take_of_length_le (by simp)
   rw [sumTo, sumTo, h]
   conv_rhs => rw [← List.take_append_drop i (dims s)]
   rw [List.map_append, List.sum_append]
   exact Nat.le_add_right _ _
 
-theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (Waits plan))
+theorem check_bound_spec (a : Std.U64) (ha : 0 < a.val) (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (Waits plan))
     (users : Slice (alloc.vec.Vec Std.Usize)) (hu : UsersOf p users.val)
     (s : Slice Std.Usize) (hs : s = alloc.vec.Vec.deref plan.bound.tensors) :
-    check.check_bound p plan kept users ⦃ r => Decides r ((∀ i < s.val.length, Counts p plan s i) ∧
-      plan.bound.bytes.val = sumTo p s s.val.length ∧ plan.bound.bytes.val ≤ plan.bytes.val) ⦄ := by
+    check.check_bound p plan kept users a ⦃ r => Decides r ((∀ i < s.val.length, Counts p plan s i) ∧
+      plan.bound.bytes.val = sumTo p a.val s s.val.length ∧ plan.bound.bytes.val ≤ plan.bytes.val) ⦄ := by
   have hsv : s.val = plan.bound.tensors.val := by rw [hs, deref_val]
   unfold check.check_bound check.check_bound_loop
   apply loop.spec_decr_nat (fun (x : Std.U64 × Std.Usize) => s.val.length - x.2.val)
     (fun (x : Std.U64 × Std.Usize) => x.2.val ≤ s.val.length ∧ (∀ i < x.2.val, Counts p plan s i) ∧
-      x.1.val = sumTo p s x.2.val)
+      x.1.val = sumTo p a.val s x.2.val)
   · rintro ⟨bytes, i⟩ ⟨h1, h2, h3⟩
     simp only at h1 h2 h3
     unfold check.check_bound_loop.body
@@ -1004,8 +998,8 @@ theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (W
       have hmem : memory p (at! s i.val) = m := by rw [← htv, memory_eq htl, hm]
       -- the size this tensor adds, where there is one
       refine WP.spec_bind (Pₘ := fun o : Option Std.U64 => match o with
-        | some y => IsSpace p (at! s i.val) ∧ y.val = leastOf p (at! s i.val)
-        | none => IsSpace p (at! s i.val) → U64.max < leastOf p (at! s i.val)) ?_ ?_
+        | some y => IsSpace p (at! s i.val) ∧ y.val = leastOf p a.val (at! s i.val)
+        | none => IsSpace p (at! s i.val) → U64.max < leastOf p a.val (at! s i.val)) ?_ ?_
       · cases m with
         | At _ _ =>
           rw [WP.spec_ok]
@@ -1018,9 +1012,9 @@ theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (W
           rw [hmem] at h4
           cases h4
         | Workspace b l =>
-          apply WP.spec_mono (aligned_spec l)
+          apply WP.spec_mono (aligned_spec l a ha)
           intro o ho
-          have h4 : leastOf p (at! s i.val) = blocks l.val := by rw [leastOf, hmem]
+          have h4 : leastOf p a.val (at! s i.val) = blocks a.val l.val := by rw [leastOf, hmem]
           cases o with
           | none =>
             intro _
@@ -1028,17 +1022,17 @@ theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (W
             exact ho
           | some y => exact ⟨⟨b, l, hmem⟩, by rw [h4]; exact ho⟩
       intro o ho
-      have hrefuse : IsSpace p (at! s i.val) → U64.max < sumTo p s (i.val + 1) →
+      have hrefuse : IsSpace p (at! s i.val) → U64.max < sumTo p a.val s (i.val + 1) →
           ¬ ((∀ i < s.val.length, Counts p plan s i) ∧
-            plan.bound.bytes.val = sumTo p s s.val.length ∧
+            plan.bound.bytes.val = sumTo p a.val s s.val.length ∧
             plan.bound.bytes.val ≤ plan.bytes.val) := by
         rintro - h4 ⟨-, h5, -⟩
-        have h6 : sumTo p s (i.val + 1) ≤ sumTo p s s.val.length := by
-          have h7 := sumTo_mono (p := p) s (i.val + 1)
+        have h6 : sumTo p a.val s (i.val + 1) ≤ sumTo p a.val s s.val.length := by
+          have h7 := sumTo_mono (p := p) a.val s (i.val + 1)
           exact h7
         have h7 : plan.bound.bytes.val ≤ U64.max := by scalar_tac
         omega
-      have hsucc := sumTo_succ (p := p) hi
+      have hsucc := sumTo_succ (p := p) a.val hi
       cases o with
       | none =>
         simp only [WP.spec_ok]
@@ -1069,7 +1063,7 @@ theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (W
             · exact h2 k h7
             · rw [show k = i.val by omega]
               exact ⟨htogether, h4⟩
-          · show sum.val = sumTo p s i1.val
+          · show sum.val = sumTo p a.val s i1.val
             rw [hi1]
             omega
     · rw [if_neg' (fun h => hi (by have := vec_len_lt.mp h; rw [hsv]; exact this))]
@@ -1087,13 +1081,13 @@ theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (W
       rw [if_pos' ((UScalar.le_equiv _ _).mpr h6), WP.spec_ok]
       exact .inl ⟨rfl, h2, h5.trans h3, h5 ▸ h6⟩
   · refine ⟨Nat.zero_le _, fun i hi => absurd hi (Nat.not_lt_zero _), ?_⟩
-    show (0 : ℕ) = sumTo p s 0
+    show (0 : ℕ) = sumTo p a.val s 0
     rw [sumTo, List.take_zero]
     rfl
 
-theorem bounds_iff (s : Slice Std.Usize) (hs : s.val = plan.bound.tensors.val) :
-    ((∀ i < s.val.length, Counts p plan s i) ∧ plan.bound.bytes.val = sumTo p s s.val.length ∧
-      plan.bound.bytes.val ≤ plan.bytes.val) ↔ Bounds p plan := by
+theorem bounds_iff (unit : ℕ) (s : Slice Std.Usize) (hs : s.val = plan.bound.tensors.val) :
+    ((∀ i < s.val.length, Counts p plan s i) ∧ plan.bound.bytes.val = sumTo p unit s s.val.length ∧
+      plan.bound.bytes.val ≤ plan.bytes.val) ↔ Bounds p plan unit := by
   have hd : plan.bound.tensors.val.map (·.val) = dims s := by rw [dims, hs]
   have hlen : (dims s).length = s.val.length := List.length_map _
   have htake : (dims s).take s.val.length = dims s := List.take_of_length_le (by omega)
@@ -1178,15 +1172,15 @@ theorem written_iff {p : Program} : Written p ↔ ∀ j, ∀ x ∈ touches p j, 
   unfold Written WritesAll IsSpace
   simp only [h]
 
-/-- **`rime_graph::check` accepts exactly the valid plans**, and never panics. -/
-theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
-    check.check p plan ⦃ r => r = .Ok () ↔ Valid p plan ⦄ := by
-  have hrefused : ∀ {e : check.Violation} {C : Prop}, ¬ C → (Valid p plan → C) →
+/-- The checker behind `check_in` decides validity for every nonzero arena alignment. -/
+theorem check_aligned_spec (p : Program) (plan : Plan) (hfit : Fits p) (a : Std.U64) (ha : 0 < a.val) :
+    check.check_aligned p plan a ⦃ r => r = .Ok () ↔ Valid p plan a.val ⦄ := by
+  have hrefused : ∀ {e : check.Violation} {C : Prop}, ¬ C → (Valid p plan a.val → C) →
       ((core.result.Result.Err e : core.result.Result Unit check.Violation) = .Ok () ↔
-        Valid p plan) := by
+        Valid p plan a.val) := by
     intro e C h1 h2
     exact ⟨fun h3 => (by cases h3), fun h3 => absurd (h2 h3) h1⟩
-  unfold check.check
+  unfold check.check_aligned
   refine WP.spec_bind (check_shape_spec p plan) fun r hr => ?_
   rcases hr with ⟨rfl, hops, hoffsets, hp⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap
@@ -1215,7 +1209,7 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
     rw [accesses, List.take_length]
     exact hfit.uses.1)) fun us hus => ?_
   have hu : UsersOf p (alloc.vec.Vec.deref us).val := by rw [deref_val]; exact hus
-  refine WP.spec_bind (check_places_spec p plan hoffsets _ hu) fun r hr => ?_
+  refine WP.spec_bind (check_places_spec p plan a hoffsets _ hu) fun r hr => ?_
   rcases hr with ⟨rfl, hwhole, hplaced⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap
   · simp only [branch_err, from_residual_err, bind_ok, WP.spec_ok]
@@ -1228,11 +1222,11 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
   · simp only [branch_err, from_residual_err, bind_ok, WP.spec_ok]
     exact hrefused hr fun h b _ a hab ⟨m, l, m', l', h1, h2, h3⟩ => h.apart a b m l m' l' hab h1 h2 h3
   simp only [branch_ok, bind_ok]
-  apply WP.spec_mono (check_bound_spec rfl hk _ hu _ rfl)
+  apply WP.spec_mono (check_bound_spec a ha rfl hk _ hu _ rfl)
   intro r hr
   rcases hr with ⟨rfl, hbound⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap
-  · exact hrefused hr fun h => (bounds_iff _ (deref_val _)).mpr h.bound
+  · exact hrefused hr fun h => (bounds_iff a.val _ (deref_val _)).mpr h.bound
   refine ⟨fun _ => ?_, fun _ => rfl⟩
   exact {
     ops := hops
@@ -1252,7 +1246,15 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
       intro a b m l m' l' hab h1 h2 h3
       obtain ⟨⟨s, w, hm, -, -⟩, -⟩ := id h2
       exact hapart b (memory_lt ⟨s, w, hm⟩) a hab ⟨m, l, m', l', h1, h2, h3⟩
-    bound := (bounds_iff _ (deref_val _)).mp hbound }
+    bound := (bounds_iff a.val _ (deref_val _)).mp hbound }
+
+/-- The default CUDA checker specializes the same theorem. -/
+theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () ↔ Valid p plan ⦄ := by
+  unfold check.check
+  have h := check_aligned_spec p plan hfit ALIGN (by unfold ALIGN; decide)
+  rw [show ALIGN.val = 256 by unfold ALIGN; rfl] at h
+  exact h
 
 /-! ## What an accepted plan guarantees -/
 

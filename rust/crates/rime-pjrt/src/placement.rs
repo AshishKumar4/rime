@@ -3,7 +3,7 @@
 //! Each disjoint arena's placement travels with the executable. The runtime
 //! checks it again with the real launches, addresses and aliases.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_graph::placement::{self, Placement, ScratchView, read, update, write};
 use rime_graph::{Access, AccessKind, Memory, Plan, PlanError};
@@ -45,7 +45,39 @@ pub(super) fn unplanned(why: PlanError) -> Error {
     }
 }
 
+/// Ranks on which a tensor's backing must live in registered workspace.
+/// Count uses through views and inside loops. Peer copies and the row
+/// distribution kernel do not bind either endpoint to an NCCL address.
+pub(super) fn registrations(steps: &[Step], tensors: &[Tensor]) -> HashMap<usize, BTreeSet<u32>> {
+    let mut result = HashMap::<usize, BTreeSet<u32>>::new();
+    let mut frames = vec![steps];
+    while let Some(frame) = frames.pop() {
+        for step in frame {
+            match &step.action {
+                Action::Loop { steps, .. } => frames.push(steps),
+                Action::Exchange(what, _) if what.kind != Kind::RaggedAllToAll => {
+                    for (a, b) in exchange_pairs(step, tensors) {
+                        for group in what.groups.iter().filter(|g| g.len() > 1) {
+                            for id in [a, b] {
+                                result.entry(root_of(tensors, id)).or_default().extend(group);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+fn exchange_pairs<'a>(step: &'a Step, tensors: &'a [Tensor]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    step.reads.iter().copied().zip(step.writes.iter().copied())
+        .filter(|&(a, b)| tensors[a].shape.bytes() != 0 && tensors[b].shape.bytes() != 0)
+}
+
 pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], ranks: u32) -> Result<Schedule, Error> {
+    let registered = registrations(steps, tensors);
     // Only a permutation's source/destination roles and a group's size (singleton vs multi-rank,
     // and uneven multi-rank `Action::Peer` word buffers) change a rank's recorded accesses.
     let mut roles = vec![Vec::new(); ranks as usize];
@@ -83,7 +115,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
             mode: Mode::Plan(Box::new(PlanState {
                 memory: memory.to_vec(),
                 owners: vec![0; tensors.len()],
-                exchanged: HashSet::new(),
+                exchanged: registered.iter().filter_map(|(&id, on)| on.contains(&(rank as u32)).then_some(id)).collect(),
                 network: None,
                 compute: None,
                 plans: Vec::new(),
@@ -382,11 +414,14 @@ enum Frame {
 
 fn root_of(tensors: &[Tensor], i: usize) -> usize {
     if let Some(t) = tensors.get(i) {
-        if matches!(t.constant, Some(Constant::DynamicDim(_) | Constant::StageTiles(_))) {
-            return tensors
-                .iter()
-                .position(|other| matches!(other.constant, Some(Constant::DynamicDim(_) | Constant::StageTiles(_))))
-                .unwrap_or(i);
+        let base = |tensor: &Tensor| match &tensor.constant {
+            Some(Constant::DynamicDim(_) | Constant::StageTiles(_)
+                | Constant::Work(crate::program::WorkField::Rows | crate::program::WorkField::Destinations(_))) => Some(false),
+            Some(Constant::LoopPasses(_) | Constant::Work(_)) => Some(true),
+            _ => None,
+        };
+        if let Some(header) = base(t) {
+            return tensors.iter().position(|other| base(other) == Some(header)).unwrap_or(i);
         }
         if let Some((root, _)) = t.within {
             return root;
@@ -484,31 +519,27 @@ impl Recording<'_> {
                     Ok(vec![Access { tensor, kind: AccessKind::Write { reads: false, all } }])
                 })?;
             }
-            let zeroed: Vec<_> = launch.cleared_results().map(|i| results[i]).collect();
-            for &id in &zeroed {
-                self.push_compute(frame, OpRole::Compute, |_, _, _| Ok(vec![write(id)]))?;
-            }
-            self.push_compute(frame, OpRole::Launch, |tensors, _, _| {
-                let code = &launch.code;
-                let abi = &code.abi;
-                let args: Vec<_> = launch.operands.iter().map(|&i| step.reads[i as usize]).collect();
-                let rets: Vec<_> = launch.results.iter().map(|&i| results[i as usize]).collect();
-                let mut views = Vec::new();
-                if !launch.scratch.is_empty() {
-                    let free = launch.free_scalar_bindings()?;
-                    let certified = abi
-                        .eval_launch(code.target, &launch.args, &launch.rets, &free, None)
-                        .map_err(|why| Error::internal(why.to_string()))?;
-                    for (&(slot, first), spec) in launch.scratch.iter().zip(&abi.scratch_specs) {
-                        let span = spec
-                            .eval_size_bytes(&launch.args, &launch.rets, certified.grid())
-                            .map_err(Error::internal)?;
-                        let slot = scratch[slot as usize];
-                        views.push((ScratchView { slot, first, span, writes: spec.writes_output }, spec.needs_initialized));
-                    }
+            let code = &launch.code;
+            let abi = &code.abi;
+            let args: Vec<_> = launch.operands.iter().map(|&i| step.reads[i as usize]).collect();
+            let rets: Vec<_> = launch.results.iter().map(|&i| results[i as usize]).collect();
+            let mut views = Vec::new();
+            if !launch.scratch.is_empty() {
+                let free = launch.free_scalar_bindings()?;
+                let certified = abi.eval_launch(code.target, &launch.args, &launch.rets, &free, None)
+                    .map_err(|why| Error::internal(why.to_string()))?;
+                for (&(slot, first), spec) in launch.scratch.iter().zip(&abi.scratch_specs) {
+                    let span = spec.eval_size_bytes(&launch.args, &launch.rets, certified.grid()).map_err(Error::internal)?;
+                    let slot = scratch[slot as usize];
+                    views.push((ScratchView { slot, first, span, writes: spec.writes_output }, spec.needs_initialized));
                 }
-                Ok(placement::launch(&args, &rets, &zeroed, &views, |id| tensors[id].shape.bytes() as u64))
-            })?;
+            }
+            let clear = abi.zeroed_ret_indices.iter().copied().map(usize::from);
+            let effects = placement::launch(&args, &rets, clear, &views, |id| self.bytes(id)).map_err(Error::internal)?;
+            for edge in effects.initialize {
+                self.push_compute(frame, OpRole::Compute, |_, _, _| Ok(vec![edge]))?;
+            }
+            self.push_compute(frame, OpRole::Launch, |_, _, _| Ok(effects.execute))?;
         }
         Ok(())
     }
@@ -596,10 +627,7 @@ impl Recording<'_> {
         let gets = from.is_empty() || from[own].is_some();
         let mut pairs = Vec::new();
         let mut zero = Vec::new();
-        for (&a, &b) in step.reads.iter().zip(&step.writes) {
-            if self.bytes(a) == 0 || self.bytes(b) == 0 {
-                continue;
-            }
+        for (a, b) in exchange_pairs(step, self.tensors) {
             if !gets {
                 zero.push(b);
             }
@@ -612,11 +640,9 @@ impl Recording<'_> {
             pairs.push((a, b));
         }
         if !pairs.is_empty() {
-            self.push(frame, OpRole::Network { step_id, host_capturable: true }, |tensors, state, _| {
+            self.push(frame, OpRole::Network { step_id, host_capturable: true }, |_, state, _| {
                 let mut accesses = Vec::with_capacity(pairs.len() * 2 + 1);
                 for &(a, b) in &pairs {
-                    state.exchanged.insert(root_of(tensors, a));
-                    state.exchanged.insert(root_of(tensors, b));
                     if a == b {
                         accesses.push(update(a));
                     } else {
@@ -644,10 +670,12 @@ impl Recording<'_> {
                 }
                 let condition = state.place(pf.id, 0);
                 let decision = match until {
-                    Until::Count(_) => {
+                    Until::Count(_) | Until::Extent(_) => {
                         let counter = state.place(pf.id, 4);
                         push_plan_compute(self.tensors, state, pf, vec![write(counter)]);
-                        vec![write(condition), update(counter)]
+                        let mut decision = vec![write(condition), update(counter)];
+                        if let Until::Extent(limit) = until { decision.push(read(limit)); }
+                        decision
                     }
                     Until::Zero(flag) => vec![read(flag), write(condition)],
                     Until::Choice | Until::Select(_) | Until::Arm => unreachable!("a choice has no loop of its own"),
@@ -661,7 +689,7 @@ impl Recording<'_> {
                 let external = |id: usize| state.owners[id] != child.id;
                 let definite = placement::outside(child.ops.iter().map(Vec::as_slice), external, true);
                 let mut accesses = definite.clone();
-                if matches!(until, Until::Zero(_)) {
+                if matches!(until, Until::Zero(_) | Until::Extent(_)) {
                     for access in &mut accesses {
                         if let AccessKind::Write { all, .. } = &mut access.kind {
                             *all = false;
@@ -673,7 +701,7 @@ impl Recording<'_> {
                 Ok(definite)
             }
             (Mode::Overlap { .. }, Frame::Overlap(parent_roles)) => {
-                if matches!(until, Until::Count(_)) {
+                if matches!(until, Until::Count(_) | Until::Extent(_)) {
                     parent_roles.push(OpRole::Compute);
                 }
                 parent_roles.push(OpRole::Other);
@@ -687,7 +715,7 @@ impl Recording<'_> {
                     .map(|p| analyze_frame_overlaps(&child_roles, &p.local.waits, overlaps))
                     .unwrap_or_default();
                 let role = if summary.has_host_cut
-                    || (matches!(until, Until::Zero(_)) && summary.has_host_capturable_network)
+                    || (matches!(until, Until::Zero(_) | Until::Extent(_)) && summary.has_host_capturable_network)
                 {
                     OpRole::HostCut
                 } else if summary.has_launch {

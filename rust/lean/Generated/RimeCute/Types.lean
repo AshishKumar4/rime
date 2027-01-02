@@ -123,6 +123,7 @@ inductive copy.TmaSpecError where
 | ElementStrideOutOfRange : Std.U32 → Std.U32 → copy.TmaSpecError
 | NanOobRequiresFloatType : copy.TmaSpecError
 | InterleaveB32RequiresSwizzleB32 : copy.TmaSpecError
+| DataTypeLayoutInvalid : copy.TmaSpecError
 | GlobalAddressMisaligned : Std.U64 → copy.TmaSpecError
 | NonCanonicalUnusedSlot : Std.U32 → copy.TmaSpecError
 | ArithmeticOverflow : copy.TmaSpecError

@@ -21,6 +21,8 @@
 //! To put elements in order is no such loop, but what says which of two comes first is a step of one ([`Sort`]).
 
 mod histogram;
+mod order;
+pub use order::{OrderPass, StableOrder};
 mod index;
 mod math;
 mod param;
@@ -41,7 +43,7 @@ pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loop
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DynamicWorkGate {
     /// Gate `ctaid.x` against a 4-byte-aligned word inside the 4 KiB [`DynamicWorkHeader`]
-    /// (`p_dyn_hdr`, `U32[1024]`), matching `cute/schedule.rs`'s locked `p_dyn_hdr` ABI.
+    /// (`p_dyn_hdr`, `U8[4096]`) shared with the runtime and tiled kernels.
     ///
     /// [`DynamicWorkHeader`]: rime_schedule::dynamic_work::DynamicWorkHeader
     Header(DynamicWorkBinding),
@@ -59,6 +61,9 @@ pub enum DynamicWorkGate {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoopsLaunch {
     pub dynamic_work: Option<DynamicWorkGate>,
+    /// Every output has a bounded logical prefix. Consumers mask or
+    /// exclude all inactive elements before observing a result.
+    pub logical_prefix: bool,
     pub uses_pdl: bool,
 }
 
@@ -865,7 +870,9 @@ impl Part {
             if by.is_some_and(|by| !Store::can_combine_for(by, buffer.ty, *unique, half_adds)) {
                 return malformed(format!("a part combines elements of output {output} by {by:?}, which has no instruction"));
             }
-            if (when.is_some() || by.is_some()) && loops.in_place.iter().all(|(own, _)| own != output) {
+            if (when.is_some() || by.is_some()) && loops.in_place.iter().all(|(own, _)| own != output)
+                && !loops.accumulates(*output)
+            {
                 return malformed(format!("a part leaves elements of output {output} as nothing made them"));
             }
         }
@@ -1188,11 +1195,45 @@ impl Loops {
         }
     }
 
+    /// A fresh destination of additive stores has no input backing.
+    /// Its own shape determines the fill, even if the update domain is
+    /// larger (e.g. several routed slots for each token).
+    pub fn accumulates(&self, output: usize) -> bool {
+        !self.in_place.iter().any(|&(to, _)| to == output) && self.only_adds(output)
+    }
+
+    fn only_adds(&self, output: usize) -> bool {
+        let mut writes = self.parts.iter().flat_map(|p| &p.stores).filter(|s| s.output == output).peekable();
+        writes.peek().is_some() && writes.all(|s| s.by == Some(Binary::Add))
+    }
+
+    /// Converts an in-place sum over a proven zero input into a fresh
+    /// destination with a launch initializer. A seed that is also loaded
+    /// as data must keep its own parameter.
+    pub fn consume_zero_seed(&mut self, seed: usize) -> bool {
+        let Some(&(output, _)) = self.in_place.iter().find(|&&(_, input)| input == seed) else {
+            return false;
+        };
+        if !self.only_adds(output) || self.parts.iter().flat_map(|p| &p.nodes)
+            .any(|n| matches!(n, Node::Load { input, .. } if *input == seed))
+        {
+            return false;
+        }
+        self.inputs.remove(seed);
+        self.in_place.retain(|&(_, input)| input != seed);
+        let adjust = |input: &mut usize| *input -= usize::from(*input > seed);
+        for (_, input) in &mut self.in_place { adjust(input); }
+        for node in self.parts.iter_mut().flat_map(|p| &mut p.nodes) {
+            if let Node::Load { input, .. } = node { adjust(input); }
+        }
+        true
+    }
+
     /// Try to give one more result its input's storage. If several parts read the same
     /// elements, as when an optimizer updates parameters and both moments, a single
     /// step can read the old values once and produce all the replacements.
     pub fn try_update(&mut self, output: usize, input: usize) -> bool {
-        if self.in_place.iter().any(|&(to, from)| to == output || from == input) {
+        if self.in_place.iter().any(|&(to, from)| to == output || from == input) || self.accumulates(output) {
             return false;
         }
         if !self.can_update(output, input) {
@@ -1461,6 +1502,13 @@ pub fn emit_planned_with_launch(
     parallel: Parallelism,
     launch: LoopsLaunch,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_grid(loops, facts, parallel, launch, None)
+}
+
+fn emit_grid(
+    loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism,
+    launch: LoopsLaunch, tile: Option<tiled::TileX>,
+) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check_for(loops, parallel.sums)?;
     if let Some(DynamicWorkGate::Header(binding)) = launch.dynamic_work
         && !binding.is_valid()
@@ -1479,14 +1527,19 @@ pub fn emit_planned_with_launch(
         return Err(LoopsError::Malformed("there is nothing to compute".into()).into());
     }
     let mut loops = loops.clone();
-    loops.parts.iter_mut().for_each(Part::simplify);
-    let written = write::write_with_launch(&loops, &facts, parallel, launch)?;
+    // A source tile refers to the original axes. Flattening an axis
+    // across its tile boundary would change which lanes may participate.
+    if tile.is_none() {
+        loops.parts.iter_mut().for_each(Part::simplify);
+    }
+    let written = write::write_with_launch(&loops, &facts, parallel, launch, tile)?;
     let threads = threads(written.steps);
     let shared_bytes = written.shared_bytes;
     let buffers = Buffers {
         inputs: &loops.inputs,
         outputs: &loops.outputs,
         in_place: &loops.in_place,
+        initial: &(0..loops.outputs.len()).filter(|&i| loops.accumulates(i)).collect::<Vec<_>>(),
         scalars: &loops.scalars,
     };
     certified(Emitter::Loops, written, &buffers, (threads, shared_bytes), facts, launch)
@@ -1686,6 +1739,9 @@ pub fn emit_phases_planned(
         inputs: &inputs,
         outputs: &outputs,
         in_place: &simple.in_place(),
+        initial: &simple.owned().iter().enumerate().filter_map(|(i, &(phase, out))| {
+            simple.phases[phase].accumulates(out).then_some(i)
+        }).collect::<Vec<_>>(),
         scalars: &scalars,
     };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts, LoopsLaunch::default())
@@ -1699,7 +1755,7 @@ pub fn emit_sort(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<GeneratedKern
         return Err(LoopsError::TooLarge.into());
     }
     let sort::Sorting { written, threads, shared_bytes } = sort::write(sort, facts)?;
-    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[], scalars: &[] };
+    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[], initial: &[], scalars: &[] };
     certified(Emitter::Sort, written, &buffers, (threads, shared_bytes), *facts, LoopsLaunch::default())
 }
 
@@ -1708,7 +1764,17 @@ struct Buffers<'b> {
     inputs: &'b [Buffer],
     outputs: &'b [Buffer],
     in_place: &'b [(usize, usize)],
+    initial: &'b [usize],
     scalars: &'b [Ty],
+}
+
+fn vector_spec(dtype: BufferDType, count: u64) -> FormalBufferSpec {
+    FormalBufferSpec {
+        dtype_mask: dtype_bit(dtype),
+        rank: Some(1),
+        dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(count) } else { DimConstraint::AnyPos }),
+        same_dtype_as_arg: None,
+    }
 }
 
 /// The kernel of `written`, whose blocks have so many threads and so many bytes of shared memory, once its audits accept
@@ -1716,7 +1782,7 @@ struct Buffers<'b> {
 fn certified(
     emitter: Emitter,
     written: write::Written,
-    Buffers { inputs, outputs, in_place, scalars }: &Buffers<'_>,
+    Buffers { inputs, outputs, in_place, initial, scalars }: &Buffers<'_>,
     (threads, shared_bytes): (u64, u64),
     facts: NvidiaTargetFacts,
     launch: LoopsLaunch,
@@ -1725,14 +1791,8 @@ fn certified(
     let grid = grid.ok_or(LoopsError::TooLarge)?;
     let smem_bytes = u32::try_from(shared_bytes).map_err(|_| LoopsError::TooLarge)?;
 
-    let spec = |buffer: &Buffer| FormalBufferSpec {
-        dtype_mask: dtype_bit(buffer.ty.storage()),
-        rank: Some(1),
-        dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(buffer.count) } else { DimConstraint::AnyPos }),
-        same_dtype_as_arg: None,
-    };
-    let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Vec<_>>();
-    let (mut arg_specs, ret_specs) = (specs(inputs), specs(outputs));
+    let buffer_specs = |buffers: &[Buffer]| buffers.iter().map(|b| vector_spec(b.ty.storage(), b.count)).collect::<Vec<_>>();
+    let (mut arg_specs, ret_specs) = (buffer_specs(inputs), buffer_specs(outputs));
     let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
     let extra = usize::from(launch.dynamic_work.is_some());
     let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len() + scalars.len() + extra);
@@ -1749,11 +1809,11 @@ fn certified(
         let dyn_arg = place(arg_specs.len())?;
         let dyn_spec = match gate {
             DynamicWorkGate::Header(_) => FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::U32),
+                dtype_mask: dtype_bit(BufferDType::U8),
                 rank: Some(1),
                 dims: std::array::from_fn(|dim| {
                     if dim == 0 {
-                        DimConstraint::Fixed((DYNAMIC_WORK_HEADER_BYTES / 4) as u64)
+                        DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64)
                     } else {
                         DimConstraint::AnyPos
                     }
@@ -1774,15 +1834,15 @@ fn certified(
         Ok(AliasRule { arg_index: place(*input)?, ret_index: place(*output)?, required: true })
     };
     let allowed_aliases: Vec<AliasRule> = in_place.iter().map(alias).collect::<Result<_, _>>()?;
-    // A CTA the dynamic-work gate sends away writes none of its elements, so non-aliased outputs
-    // start at zeros (matching `cute/schedule.rs`'s gated-kernel contract).
-    let zeroed_ret_indices = if launch.dynamic_work.is_some() {
+    // A raw gated launch promises zero padding. A logically bounded launch
+    // promises only the prefix written by active CTAs.
+    let zeroed_ret_indices = if launch.dynamic_work.is_some() && !launch.logical_prefix {
         let rets = place(ret_specs.len())?;
         (0..rets)
             .filter(|ret| !allowed_aliases.iter().any(|rule| rule.ret_index == *ret))
             .collect()
     } else {
-        Vec::new()
+        initial.iter().copied().map(place).collect::<Result<_, _>>()?
     };
     let abi = FormalKernelAbi {
         scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
@@ -1801,6 +1861,13 @@ fn certified(
         starts: Default::default(),
         ptx_blake3: [0; 32],
     };
+    let plan = loop_isa(facts, &abi, launch.uses_pdl)?;
+    emit_checked(emitter, facts, written, abi, plan)
+}
+
+fn loop_isa(
+    facts: NvidiaTargetFacts, abi: &FormalKernelAbi, uses_pdl: bool,
+) -> Result<crate::codegen::legalize::LegalizedIsaPlan, LoopsError> {
     let request = IsaRequest {
         target_sm: facts.target_sm,
         // It says nothing where there are no products.
@@ -1809,23 +1876,40 @@ fn certified(
         tile_n: 8,
         tile_k: 16,
         stages: 1,
-        smem_bytes,
+        smem_bytes: abi.smem_bytes,
         tmem_columns: 0,
-        threads_per_block: threads as u32,
+        threads_per_block: abi.required_block[0],
         cluster_ctas: 1,
         allow_nonportable_cluster: false,
         uses_tma: false,
         uses_mma: false,
         uses_cta_group_2: false,
         uses_clc: false,
-        uses_pdl: launch.uses_pdl,
+        uses_pdl,
     };
-    let plan = legalize_nvidia_request_with_facts(request, facts).map_err(LoopsError::Target)?;
+    legalize_nvidia_request_with_facts(request, facts).map_err(LoopsError::Target)
+}
+
+fn emit_checked(
+    emitter: Emitter, facts: NvidiaTargetFacts, written: write::Written, abi: FormalKernelAbi,
+    plan: crate::codegen::legalize::LegalizedIsaPlan,
+) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    let threads = u64::from(abi.required_block[0]);
+    let smem_bytes = abi.smem_bytes;
     // Programs have many of these, and in a profile each is told by its name.
-    let digest = blake3::hash(written.body.join("\n").as_bytes()).to_hex();
+    let statements = written.body.map_err(EmitError::Internal)?;
+    let mut hash = blake3::Hasher::new();
+    let mut line = String::new();
+    for stmt in &statements {
+        use std::fmt::Write;
+        line.clear();
+        writeln!(&mut line, "{stmt}").unwrap();
+        hash.update(line.as_bytes());
+    }
+    let digest = hash.finalize().to_hex();
     let kind = if emitter == Emitter::Sort { "sort" } else { "loops" };
     let turns = written.turns;
-    let mut body = PtxBody::from(written.body);
+    let mut body = PtxBody::from(statements);
     // The grid fits u32 and the parts occur in thread order. Several
     // short folds can therefore share a single probe.
     body.samples.fold_blocks = written.fold_edges.into_iter().map(|thread| (thread / threads) as u32).collect();

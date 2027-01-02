@@ -1,0 +1,86 @@
+---
+title: Physics-bounded cost model and calibration
+description: Exact u128 rational hardware floors, 34-limb ExactSum arithmetic, 23 dimensionless features with bounded GBDT/neural residuals, Bayesian nvgpu-lean SASS tie-breaking, and 2-second online silicon calibration.
+---
+
+import BoundedResidual from '../../../components/diagrams/BoundedResidual.astro';
+import Finalists from '../../../components/diagrams/Finalists.astro';
+import SiliconProbe from '../../../components/diagrams/SiliconProbe.astro';
+
+An exact MILP extractor is only as useful as the cost model feeding it. If a predictor hallucinates impossible runtimes on an unseen shape, an exact optimizer actively hunts for that blind spot and picks a slow kernel. `rime-facts` anchors every runtime estimate to exact hardware lower bounds, caps learned residuals strictly inside safe intervals, breaks close finalist ties off-GPU with `nvgpu-lean`'s SASS timing engine, and calibrates to live silicon in two seconds at startup.
+
+## 1. Why black-box ML fails and textbook rooflines fall short
+
+- **Pure black-box ML extrapolates off a cliff:** an unconstrained tree or neural network fed raw tensor dimensions or raw `ptxas` covariates can predict sub-speed-of-light runtimes on unseen sequence lengths or newly launched GPUs. In cross-validation on Rime's GPU receipts, raw `ptxas` covariates actively degraded held-out regret and were removed from the canonical feature set.
+- **Naive textbook rooflines miss real bottlenecks:** $\max(\text{FLOPs}/\text{peak}, \text{bytes}/\text{HBM\_BW})$ ignores wave quantization (149 CTAs on a 148-SM B200 runs two full waves, not $1.007\times$), register-file occupancy cliffs, shared-memory bank contention, L2 slice throughput, TMA port issue limits, and per-launch kernel gaps.
+
+## 2. Exact hardware floors and 34-limb `ExactSum`
+
+Rime combines an exact physical lower bound with a bounded multiplicative log-residual:
+
+$$\hat{t}(x) = \max\Bigl(t_{\text{floor}}(x),\; t_{\text{roofline}}(x) \cdot \exp\bigl(r_{\text{bounded}}(x)\bigr)\Bigr)$$
+
+### Exact rational pipe floors (`rime-facts::bounds`)
+
+Hardware capacities come from pinned `nvgpu-lean` `facts-*.json` (`NvgpuLeanFacts`). Every throughput rate is stored as an exact `u128` GCD-reduced rational `ExactRate { units, cycles }` (`ExactRate::per_second` preserves $\text{units} \cdot (\text{clock\_mhz} \cdot 10^6) = \text{units\_per\_sec} \cdot \text{cycles}$ identically to `nvgpu-lean`'s `NV.Core.Rate`). Given $I$ parallel resource instances serving `work` units (`Capacity::min_cycles`) or $I$ pipes of issue interval $\Delta$ serving `count` instructions (`pipe_cycles`):
+
+$$C_{\text{min}}(\text{work}) = \left\lceil \frac{\text{work} \cdot \text{cycles}}{I \cdot \text{units}} \right\rceil, \qquad C_{\text{pipe}}(\text{count}) = \left(\left\lceil \frac{\text{count}}{I} \right\rceil - 1\right)\Delta + 1$$
+
+`Work` and `Chain` compose concurrent (`parallel_chains`) and sequential (`followed_chains`) hardware pipe workloads across tensor cores (FP16/BF16, TF32, FP8, NVFP4, B300 K96), L1/shared memory, L2 slices, DRAM channels, TMA ports, MUFU, and barriers. `kept_chains` prunes strictly dominated chains while preserving the exact Pareto bottleneck frontier.
+
+### Why 34-limb `ExactSum` eliminates floating-point objective drift
+
+Standard `f64` addition is non-associative: summing kernel costs in two different graph traversal orders yields slightly different totals (`a + (b + c) != (a + b) + c`), breaking lexicographic MILP tie-breaking and causing primal/dual verification mismatches.
+
+`rime-facts::exact::ExactSum` maps every finite IEEE-754 `f64` value to its exact integer multiple of $2^{-1074}$ (the smallest subnormal `f64`) inside a **34-limb (`2176`-bit) two's-complement `u64` accumulator** and rounds **once** to nearest-even on `finish()`. Lean 4 proves directly on the extracted Rust (`Rime.Facts.exact_sum_spec`, `exact_sum_perm`, `exact_sum_le`) that any permutation of fewer than $2^{77}$ summands finishes bit-for-bit identically, and any sub-multiset of non-negative costs finishes no larger.
+
+## 3. Canonical 23 dimensionless features and bounded residuals (`gbdt.rs`, `neural_ranker`)
+
+`rime-facts::gbdt` extracts **23 strictly dimensionless ratios** from `NvgpuLeanFacts` and `Work` counters (checked for finiteness and valid provenance by the Lean-proved `rime_priced` validator):
+
+| Group | Features (indices `0..22`) | Physical signal captured |
+|---|---|---|
+| Hardware pipe shares (`0..7`) | `share_dram`, `share_l2`, `share_shared`, `share_tensor16`, `share_tensor_narrow`, `share_tf32`, `share_mufu`, `share_issue` | Fraction of total roofline time spent on each hardware bottleneck (`fp8`/`nvfp4`/`nvfp4_k96` grouped under `share_tensor_narrow`) |
+| Intensity, waves & launches (`8..11`) | `log_intensity_over_balance`, `log_waves`, `tail`, `log_launches` | Distance from ridge point, SM wave count, last-wave tail quantization, launch-count overhead |
+| Occupancy & pressure (`12..15`) | `occupancy_threads`, `regs_pressure`, `regs_per_thread`, `smem_pressure` | Active thread residency and register/shared-memory pressure vs SM ceilings |
+| Op mix & provenance (`16..22`) | `narrow_tensor_share`, `exp_per_flop`, `reductions_per_byte`, `clock_ratio`, `log_rime_over_lean`, `rime_priced`, `log_seconds_scale` | Special-function density, reduction intensity, clock ratio, Rime-vs-lean pricing ratio, scale regime |
+
+Two pure-Rust (`#![forbid(unsafe_code)]`, zero external ML dependencies) residual models consume these 23 features:
+
+- **Layer 2 GBDT calibrator (`ResidualCalibrator`):** uses hierarchical empirical-Bayes cell backoff (`(sku, family)` -> additive `sku + family - global` clamped to prior support -> marginal/global fallback) to set Layer 1 bias $b_1$, then trains a deterministic SplitMix64 bootstrap ensemble of L2-regularized histogram regression trees over centered log-residuals $\ln(t_{\text{obs}} / t_{\text{phys}}) - b_1$, optionally combining L2 loss with within-group pairwise LambdaMART ranking gradients so candidate ordering matches silicon winners. Out-of-bag spread is calibrated via split-conformal 80%/95% intervals, leaf predictions clip inside `[min_target - 0.5, max_target + 0.5]` to prevent blowups on unseen shapes, and weights serialize via a Lean-proved bit-exact byte codec (`Rime.Facts.Bytes.calibrator_bytes_round_trip`).
+- **Physics-bounded graph ranker (`GraphScheduleRanker`):** scores multi-launch `ScheduleGraph`s (node features + directed dependency edges + global context) using allocation-minimal streaming message passing with a hard hyperbolic tangent cap:
+  $$\delta = B \cdot \tanh(\text{raw} / B)$$
+  so out-of-distribution subgraphs can never overflow, violate speed-of-light bounds, or emit NaN/Inf.
+
+<BoundedResidual />
+
+## 4. Three roles of `nvgpu-lean` inside Rime's cost stack
+
+[nvgpu-lean](https://nvgpu.dewml.dev) is a Lean 4 specification and cycle-accurate simulator for Ampere, Hopper, and Blackwell GPUs. Rime integrates it in three ways:
+
+1. **Sourced pipe and memory facts (`rime-facts::nvgpu_lean`):** parses `nvgpu-lean`'s `facts-*.json` (`NvgpuLeanFacts`, `PipeSpec`), keeping simulator calibration strictly separate from native launch legality so borrowed constants (`measuredOn != target_sku`) appear explicitly in `ReconcileReport` and never widen portable cluster or clock limits.
+2. **Bayesian finalist tie-breaking off-GPU (`bounds::select_candidates`, `online_cal::fuse_oracle_estimate`):** every candidate schedule carries a lognormal runtime posterior $(\mu_{\log}, \sigma_{\log})$ with mean $\mu_s = \exp(\mu_{\log} + \tfrac{1}{2}\sigma_{\log}^2)$ and standard deviation $\sigma_s = \mu_s \sqrt{\exp(\sigma_{\log}^2) - 1}$. `select_candidates` runs deterministic Monte Carlo draws to estimate each candidate's probability of being fastest (`prob_best`) and expected regret, pruning dominated schedules immediately. Close finalists whose uncertainty intervals overlap (`prob_best >= min_prob_best`) compile to SASS and time off-GPU in `nvgpu-lean`'s C++ `tsim` engine. `fuse_oracle_estimate` places every finalist onto one consistent operating-point clock basis and updates the lognormal posterior by precision-weighted Bayesian fusion:
+   $$\tau_{\text{prior}} = \frac{1}{\sigma_{\text{prior}}^2}, \quad \tau_{\text{oracle}} = \frac{1}{\sigma_{\text{oracle}}^2}, \quad \sigma_{\text{post}}^2 = \frac{1}{\tau_{\text{prior}} + \tau_{\text{oracle}}}, \quad \mu_{\text{post}} = \sigma_{\text{post}}^2 \bigl(\tau_{\text{prior}}\mu_{\text{prior}} + \tau_{\text{oracle}}\mu_{\text{oracle}}\bigr)$$
+   keeping an uninformative prior (`None`) distinct from an exact deterministic prior ($\sigma_{\text{prior}} = 0$).
+3. **Synthetic calibration data for new architectures:** `nvgpu-lean` generates cycle-accurate timing receipts across Hopper (`sm_90a`) and Blackwell (`sm_100a`/`sm_103a`) off-GPU before physical hardware is provisioned.
+
+<Finalists />
+
+## 5. Two-second online silicon calibration (`rime-facts::online_cal`)
+
+Datasheet peak clocks rarely match a real datacenter GPU under thermal throttling, power caps, or ECC overhead, and new SKUs arrive without offline tuning tables.
+
+At startup, a ~2-second microbenchmark probe (`SiliconProbeReading`) measures the live GPU's actual operating point: sustained SM boost clock (`sm_clock_mhz`), HBM streaming bandwidth (`dram_bytes_per_s`), resident L2 bandwidth (`l2_bytes_per_s`), dense 16-bit tensor throughput (`tensor16_flops_per_s`), and empty-kernel launch gap (`launch_gap_seconds`).
+
+`NodeSiliconProfile` validates every measured-to-spec ratio inside `[0.25x, 4.0x]` (`MAX_RATE_RATIO = 4.0`, refusing misidentified SKUs or corrupted probes loudly rather than silently clamping) and separates **work-slope scaling** from **fixed launch-gap intercepts** (`NodeSiliconProfile::adjust_estimate`):
+
+$$t_{\text{adj}} = t_{\text{work}} \cdot m_{\text{node}}(\text{shares}) + N_{\text{launches}} \cdot g_{\text{measured}}$$
+
+Because `t_work` scales by the weighted measured pipe ratios while `N_launches * g_measured` stays on the live launch-gap intercept, a node with a larger host launch gap or throttled HBM automatically increases the reward of fusing small kernels without retraining any tree or neural weights.
+
+<SiliconProbe />
+
+## Next
+
+- See how priced DAGs lower through CuTe layouts and `TiledProgram` in [CuTe layout algebra and TiledProgram](/guides/cute-layouts-and-schedules/).
+- See how `rime-algebra` proves global extraction optimality over these exact costs in [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/).

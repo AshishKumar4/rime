@@ -32,7 +32,7 @@ impl ApartState {
             .bodies
             .iter()
             .flat_map(|b| &b.nodes)
-            .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }))
+            .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. } | Op::Work(_)))
             .flat_map(|n| n.results.iter().copied())
             .collect();
         let constants = named(program, &const_roots);
@@ -60,7 +60,7 @@ impl ApartState {
                         self.fixed.insert(v, val);
                     }
                 }
-                (Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }, &[v]) => {
+                (Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. } | Op::Work(_), &[v]) => {
                     self.constants.insert(v);
                 }
                 _ => {
@@ -577,7 +577,7 @@ fn unroll(
         names.insert(args[slot], count);
         let Copied { mut nodes, names, bodies } = copier.copy(program, &turn_nodes, names);
         if !bodies.is_empty() {
-            crate::program::populate_captures(program, &mut nodes, &bodies);
+            crate::program::populate_captures(&mut program.bodies, &mut nodes, bodies.iter().map(|&(_, id)| id));
         }
         shared.extend(bodies.into_iter().filter(|(of, _)| local.shared.contains(of)).map(|(_, new)| new));
         written.extend(nodes);

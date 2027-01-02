@@ -432,7 +432,7 @@ fn mark_packets(ops: &mut [Op], loops: &[Loop], registers: usize) {
             }
             _ => None,
         };
-        let load = matches!(op.inst, PtxInst::Load { space: Space::Global, .. });
+        let load = matches!(op.inst, PtxInst::Load { space: Space::Global | Space::Cached(_), .. });
         for &dst in &op.defs {
             loaded[dst as usize] = load.then_some(pc);
             packed[dst as usize] = converted.map(|from| (from, pc));
@@ -487,7 +487,7 @@ fn as_loaded(ops: &[Op], body: Loop, reg: u32, seen: &mut Vec<u32>) -> bool {
     let mut writes = ops[body.first..=body.last].iter().filter(|op| op.defs.contains(&reg)).peekable();
     writes.peek().is_some()
         && writes.all(|op| match &op.inst {
-            PtxInst::Load { space: Space::Global, .. } => true,
+            PtxInst::Load { space: Space::Global | Space::Cached(_), .. } => true,
             PtxInst::Scalar {
                 op: ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::MovB32 | ScalarOp::MovF32 | ScalarOp::MovS32
                     | ScalarOp::MovU32 | ScalarOp::MovB64 | ScalarOp::MovU64,
@@ -574,8 +574,8 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
     let bases = |addrs: &[&Addr<u32>]| addrs.iter().map(|addr| reg_of(&addr.base)).collect();
     match inst {
         PtxInst::Scalar { .. }
-        | PtxInst::Load { space: Space::Global, .. }
-        | PtxInst::Store { space: Space::Global, .. }
+        | PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
+        | PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
         | PtxInst::AtomGlobalCas { .. }
         | PtxInst::RedGlobal { .. }
         | PtxInst::AtomGlobalAddU32 { .. }
@@ -671,7 +671,7 @@ fn ptr_goes_on(op: &Op) -> bool {
 fn is_unknown_ptr_def(op: &Op) -> bool {
     matches!(
         &op.inst,
-        PtxInst::Load { space: Space::Shared | Space::Global, ty, .. }
+        PtxInst::Load { space: Space::Shared | Space::Global | Space::Cached(_), ty, .. }
         | PtxInst::AtomGlobalCas { ty, .. }
             if ty.bytes() == 8
     ) || matches!(op.inst, PtxInst::Pack { .. })
@@ -680,10 +680,10 @@ fn is_unknown_ptr_def(op: &Op) -> bool {
 /// Returns `(base_reg, transfer_bytes)` for every global-memory-touching PTX instruction.
 fn global_access_of(op: &Op) -> Option<(u32, u32)> {
     match &op.inst {
-        PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+        PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } => {
             Some((reg_of(&addr.base), ty.bytes() * dst.len() as u32))
         }
-        PtxInst::Store { space: Space::Global, ty, addr, src } => {
+        PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src } => {
             Some((reg_of(&addr.base), ty.bytes() * src.len() as u32))
         }
         PtxInst::RedGlobal { op, addr, src } => {
@@ -798,7 +798,7 @@ impl<'a> Program<'a> {
             }
         }
         for (pc, op) in ops.iter_mut().enumerate() {
-            if let PtxInst::Store { space: Space::Global, .. }
+            if let PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
             | PtxInst::RedGlobal { .. }
             | PtxInst::AtomGlobalCas { .. }
             | PtxInst::AtomGlobalAddU32 { .. }
@@ -824,7 +824,7 @@ impl<'a> Program<'a> {
         let reads_global = uses(|inst| {
             matches!(
                 inst,
-                PtxInst::Load { space: Space::Global, .. }
+                PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
                     | PtxInst::CpAsync { .. }
                     | PtxInst::BulkLoad { .. }
                     | PtxInst::RedGlobal { .. }
@@ -951,7 +951,7 @@ impl<'a> Program<'a> {
             for (nth, op) in ops.iter().enumerate() {
                 let reads = matches!(
                     op.inst,
-                    PtxInst::Load { space: Space::Global | Space::Shared, .. }
+                    PtxInst::Load { space: Space::Global | Space::Cached(_) | Space::Shared, .. }
                         | PtxInst::AtomSharedAddU32 { .. }
                         | PtxInst::AtomGlobalCas { .. }
                         | PtxInst::AtomGlobalAddU32 { .. }
@@ -1006,15 +1006,15 @@ impl<'a> Program<'a> {
         self.spread(&mut may, |op, from| match &op.inst {
             PtxInst::Scalar { .. } => from,
             PtxInst::Load { space: Space::Param, .. } => true,
-            PtxInst::Load { space: Space::Global, ty, .. } => !is_tensor(*ty),
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, .. } => !is_tensor(*ty),
             _ => false,
         });
         let any = |may: &[bool], regs: &[u32]| regs.iter().any(|reg| may[*reg as usize]);
         for op in &mut self.ops {
             let global = matches!(
                 op.inst,
-                PtxInst::Load { space: Space::Global, .. }
-                    | PtxInst::Store { space: Space::Global, .. }
+                PtxInst::Load { space: Space::Global | Space::Cached(_), .. }
+                    | PtxInst::Store { space: Space::Global | Space::Cached(_), .. }
                     | PtxInst::TmaStore { .. }
                     | PtxInst::RedGlobal { .. }
                     | PtxInst::AtomGlobalCas { .. }
@@ -1630,7 +1630,7 @@ impl<'a> Program<'a> {
             let mut release = None;
             for (at, other) in self.ops.iter().enumerate() {
                 let base = match &other.inst {
-                    PtxInst::Store { space: Space::Global, addr, .. }
+                    PtxInst::Store { space: Space::Global | Space::Cached(_), addr, .. }
                     | PtxInst::RedGlobal { addr, .. }
                     | PtxInst::AtomGlobalCas { addr, .. }
                     | PtxInst::AtomGlobalAddU32 { addr, .. } => reg_of(&addr.base),
@@ -1721,16 +1721,52 @@ pub(crate) enum Pattern {
     Alternating,
     /// Group offsets spanning `0..=end`.
     Split { end: u64 },
+    WorkPage { source: rime_schedule::dynamic_work::WorkSource, table: usize, limit: u32 },
 }
 
 impl Words {
-    fn get(self, i: u64) -> Option<u32> {
+    pub(super) fn get(self, i: u64) -> Option<u32> {
         (i < self.count).then(|| match self.pattern {
             Pattern::Constant(value) => value,
+            Pattern::WorkPage { source, table, limit } => {
+                use rime_schedule::dynamic_work::{DYN_FLAG_ACTIVE, OFF_FLAGS, OFF_KV_ACTIVE_SLOTS, WorkSource};
+                let offset = (i * 4) as u32;
+                if offset == OFF_FLAGS {
+                    DYN_FLAG_ACTIVE
+                } else if let Some((pointer, capacity, slot, _)) = source.table() {
+                    if offset == pointer {
+                        buffer_address(table) as u32
+                    } else if offset == pointer + 4 {
+                        (buffer_address(table) >> 32) as u32
+                    } else if offset == capacity || (offset == OFF_KV_ACTIVE_SLOTS && matches!(source, WorkSource::RowReads(_))) {
+                        slot.saturating_add(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    limit
+                }
+            }
             Pattern::Index => i as u32,
             Pattern::Reversed => (self.count - 1 - i) as u32,
             Pattern::Alternating => (i & 1) as u32,
             Pattern::Split { end } => (u128::from(i) * u128::from(end) / u128::from((self.count - 1).max(1))) as u32,
+        })
+    }
+
+    /// Model the same launch with the selected header word instead
+    /// of interpreting unrelated integer samples as device pointers.
+    pub(crate) fn bind_work_page(
+        &mut self, source: rime_schedule::dynamic_work::WorkSource, table: usize,
+    ) -> Option<Buffer> {
+        let limit = self.get(self.count - 1)?;
+        self.pattern = Pattern::WorkPage { source, table, limit };
+        let (_, _, slot, pitch) = source.table()?;
+        let bytes = (u64::from(slot) + 1) * u64::from(pitch);
+        Some(Buffer {
+            bytes, first: 0, words: Some(Words { count: bytes / 4, pattern: Pattern::Constant(limit) }),
+            word_bytes: 4, writable: false, initialized: true, is_scratch: false,
+            unique_writes: false, async_rows: true,
         })
     }
 
@@ -3643,7 +3679,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Param, .. } => {
                 self.exec_plain((c, w), pc, op, mask)?;
             }
-            PtxInst::Load { space: Space::Global, ty, addr, dst } => {
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, addr, dst } => {
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes() * dst.len() as u32;
                 let base_reg = reg_of(&addr.base);
@@ -3678,7 +3714,7 @@ impl<'a> Machine<'a> {
             PtxInst::Store { space: Space::Param, .. } => {
                 return Err("parameters are read-only".into());
             }
-            PtxInst::Store { space: Space::Global, ty, addr, src } => {
+            PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src } => {
                 self.conditional_store = true;
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes() * src.len() as u32;
@@ -5552,7 +5588,7 @@ impl<'a> Machine<'a> {
                     left &= !group;
                 }
             }
-            PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } => {
                 self.global_load((c, w), pc, mask, *ty, (dst, addr))?;
             }
             PtxInst::Load { space: Space::Shared, ty, dst, addr } => {
@@ -5563,7 +5599,7 @@ impl<'a> Machine<'a> {
                 self.shared_cluster_load((c, w), pc, mask, ty.bytes(), (dst, addr))?;
                 dst.iter().for_each(|&reg| self.followers.same(warp, reg, mask));
             }
-            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
+            PtxInst::Store { space: Space::Global | Space::Cached(_), .. } | PtxInst::RedGlobal { .. } => {
                 self.global_store((c, w), op, mask)?;
             }
             PtxInst::AtomGlobalCas { dst, .. } => {
@@ -7648,9 +7684,6 @@ impl<'a> Machine<'a> {
                         geom.rank
                     ));
                 }
-                if geom.rank != 2 && geom.rank != 3 {
-                    return Err(format!("TMA store output rank {} is not modelled", geom.rank));
-                }
             }
             TensorMapTarget::Numerical => {}
         }
@@ -7670,28 +7703,9 @@ impl<'a> Machine<'a> {
             if self.followers.on != 0 {
                 self.followers.keep(0);
             }
-            let c0 = at_coords[0].max(0).min(geom.dims[0] as i64) as u64;
-            let c1 = (at_coords[0] + i64::from(geom.boxes[0])).max(0).min(geom.dims[0] as i64) as u64;
-            let r0 = at_coords[1].max(0).min(geom.dims[1] as i64) as u64;
-            let r1 = (at_coords[1] + i64::from(geom.boxes[1])).max(0).min(geom.dims[1] as i64) as u64;
-            let (b0, b1) = if geom.rank == 3 {
-                (
-                    at_coords[2].max(0).min(geom.dims[2] as i64) as u64,
-                    (at_coords[2] + i64::from(geom.boxes[2])).max(0).min(geom.dims[2] as i64) as u64,
-                )
-            } else {
-                (0u64, 1u64)
-            };
-            if c0 < c1 && r0 < r1 && b0 < b1 {
-                let span_bytes = ((c1 - c0) * geom.element_bytes) as usize;
-                for b in b0..b1 {
-                    let batch_off = if geom.rank == 3 { b * geom.strides[1] } else { 0 };
-                    for r in r0..r1 {
-                        let start = (batch_off + r * geom.strides[0] + c0 * geom.element_bytes) as usize;
-                        self.mark_span(geom.buffer, start..start + span_bytes);
-                    }
-                }
-            }
+            geom.visit_spans(&at_coords, |span| {
+                self.mark_span(geom.buffer, span.start as usize..span.end as usize);
+            })?;
         }
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), 1, Global::Store)?;

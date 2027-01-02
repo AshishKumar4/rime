@@ -141,7 +141,7 @@ impl<'a> Body<'a> {
         let done_loop = self.out.label();
         let bits = if self.wide { 64 } else { 32 };
         let stride = plan.threads;
-        self.out.put(format!("{again}:"));
+        self.out.mark_label(again.as_ref());
         self.leave_unless_below(&idx, plan.total_items, &done_loop);
         let mut left = idx.clone();
         for dim in (0..kept).rev() {
@@ -171,8 +171,8 @@ impl<'a> Body<'a> {
         }
         self.pop_scope();
         self.out.put(format!("add.u{bits} {idx}, {idx}, {stride};"));
-        self.out.put(format!("bra {again};"));
-        self.out.put(format!("{done_loop}:"));
+        self.out.branch(again.as_ref(), None);
+        self.out.mark_label(done_loop.as_ref());
 
         // Every CTA thread participates in warp butterfly reductions and SMEM merge.
         for acc in &accs {
@@ -190,15 +190,15 @@ impl<'a> Body<'a> {
         let w_slot = self.out.op(Bank::B32, "mad.lo.u32", &[&wid, &warp_stride, &smem_base]);
         let is_wlane0 = self.out.op(Bank::Pred, "setp.eq.u32", &[&wlane, "0"]);
         let skip_st = self.out.label();
-        self.out.put(format!("@!{is_wlane0} bra {skip_st};"));
+        self.out.branch(skip_st.as_ref(), Some((is_wlane0.as_ref(), true)));
         for (b, acc) in accs.iter().enumerate() {
             self.store_smem(Bank::B32, &w_slot, (b as i64) * 4, acc);
         }
-        self.out.put(format!("{skip_st}:"));
-        self.out.put("bar.sync 0;".into());
+        self.out.mark_label(skip_st.as_ref());
+        self.out.instruction(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true });
 
         let in_bins = self.out.op(Bank::Pred, "setp.lt.u32", &[&tid, &plan.bins.to_string()]);
-        self.out.put(format!("@!{in_bins} bra {end};"));
+        self.out.branch(end.as_ref(), Some((in_bins.as_ref(), true)));
         let bin_off = self.out.op(Bank::B32, "shl.b32", &[&tid, "2"]);
         let bin_smem = self.out.op(Bank::B32, "add.u32", &[&smem_base, &bin_off]);
         let total = self.load_smem(Bank::B32, &bin_smem, 0);
@@ -207,13 +207,13 @@ impl<'a> Body<'a> {
             self.out.put(format!("add.u32 {total}, {total}, {partial};"));
         }
         let nz = self.out.op(Bank::Pred, "setp.ne.u32", &[&total, "0"]);
-        self.out.put(format!("@!{nz} bra {end};"));
+        self.out.branch(end.as_ref(), Some((nz.as_ref(), true)));
         let commit = self.out.label();
-        self.out.put(format!("{commit}:"));
+        self.out.mark_label(commit.as_ref());
         let out_off = self.out.op(Bank::B64, "mul.wide.u32", &[&tid, "4"]);
         let out_ptr = self.out.op(Bank::B64, "add.u64", &[&self.outputs[store.output], &out_off]);
         self.out.put(format!("red.global.add.u32 [{out_ptr}], {total};"));
-        self.out.put(format!("bra {end};"));
+        self.out.branch(end.as_ref(), None);
         Ok(())
     }
 }

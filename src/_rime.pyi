@@ -216,6 +216,7 @@ class LaunchDescriptorDict(TypedDict):
     expected_rets: int
 
 class BundleEntryDict(TypedDict):
+    assembler_digest: str | None
     image_digest: str
     cubin_digest: str
     recipe_key: str
@@ -1240,7 +1241,16 @@ class MemoryPlan:
 def inspect_cubin_bytes(cubin: bytes) -> CubinInspectDict: ...
 def memory_plan(source: Any) -> MemoryPlan: ...
 def plan(serialized: bytes) -> str: ...
+class CertifiedKernel: ...
+
 def install_verified_image(
+    kernel: CertifiedKernel,
+    recipe_key_hex: str,
+    ptxas_path: str,
+    scratch_dir: str,
+    extra_flags: list[str] = ...,
+) -> str: ...
+def import_external_image(
     cubin: bytes,
     recipe_key_hex: str,
     target_sm: str,
@@ -1673,10 +1683,12 @@ EquivalenceStatus = Literal["not_equal", "exact", "reorders", "bounded", "uncert
 
 class ReplayVerdictDict(TypedDict):
     status: Literal[
-        "exact", "reorders", "bounded", "token_symbolic", "chunk_algebraic", "uncertified"
+        "exact", "reorders", "bounded", "token_symbolic", "chunk_algebraic", "conditional", "uncertified"
     ]
     proved: bool
     claim_levels: list[str]
+    requires_numerical_check: bool
+    rule_steps: int
     input_unions_used: int
     input_facts_used: int
     step_count: int
@@ -1713,8 +1725,12 @@ class NativeTracedPriceDict(TypedDict):
 class NativeScanTokenDict(TypedDict):
     report: SaturationReportDict
     dags: list[CheckedDagDict | None]
+    replay_verdicts: list[ReplayVerdictDict | None]
 
 class NativeScanChunkDict(TypedDict):
+    total_cost: list[CostLevelDict]
+    certified_global: bool
+    replay_verdict: ReplayVerdictDict
     report: SaturationReportDict
     dag: CheckedDagDict
     critical_work: Work
@@ -2857,6 +2873,7 @@ def schedule_lower_tpu_ragged_tgmm(
 
 # Stage 4 (`rime-ptx::codegen`) bindings
 class GeneratedKernelDict(TypedDict):
+    certified: CertifiedKernel
     symbol: str
     family: str
     ptx_version: tuple[int, int]
@@ -3239,6 +3256,7 @@ def codegen_emit_router_ptx(
     excluded_group_score: float | None = None,
     weight_sum_epsilon: float = 0.0,
     weight_sum_min: float = 0.0,
+    tokens: int = 1,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_gather_row_ptx(
     target_sm: str,
@@ -3389,6 +3407,8 @@ def codegen_emit_stage4_gemm_ptx(
     requested_splits: int = 0,
     input_tiled_scales: bool = False,
     round_pre_act: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_gmm_ptx(
     target_sm: str,
@@ -3411,6 +3431,8 @@ def codegen_emit_grouped_gmm_ptx(
     has_b_column_scales: bool = False,
     input_tiled_scales: bool = False,
     round_pre_act: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_tgmm_ptx(
     target_sm: str,
@@ -3433,6 +3455,8 @@ def codegen_emit_grouped_tgmm_ptx(
     input_tiled_scales: bool = False,
     allow_split_k: bool = False,
     requested_splits: int = 0,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_splitk_gemv_ptx(
     target_sm: str,

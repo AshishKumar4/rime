@@ -81,16 +81,86 @@ pub(crate) enum Global {
 }
 
 /// Where a tensor map's elements lie in its buffer (`TmaTiledSpec`): `dims` elements along each dimension, innermost
-/// first, each step along dimension `i > 0` `strides[i - 1]` bytes on, a copy taking a box of `boxes` elements at
+/// first, each step along dimension `i > 0` `strides[i - 1]` bytes on, a copy taking a box of `counts` elements at
 /// coordinates whose elements past `dims` it fills rather than reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MapGeometry {
     pub(crate) buffer: usize,
     pub(crate) rank: usize,
     pub(crate) dims: [u64; 5],
-    pub(crate) strides: [u64; 4],
-    pub(crate) boxes: [u32; 5],
-    pub(crate) element_bytes: u64,
+    strides: [u64; 4],
+    counts: [u32; 5],
+    steps: [u32; 5],
+    global_bits: u64,
+    shared_unit: (u32, u32),
+}
+
+impl MapGeometry {
+    pub(crate) fn new(buffer: usize, spec: &crate::codegen::tma::TmaTiledSpec) -> Result<Self, String> {
+        let rank = spec.rank as usize;
+        let traversal = crate::codegen::tma::transfer(spec.data_type, spec.interleave, rank, spec.box_dim, spec.element_stride)
+            .map_err(|e| format!("tensor map traversal: {e:?}"))?;
+        Ok(Self {
+            buffer, rank, dims: spec.global_dim, strides: spec.global_stride_bytes,
+            counts: traversal.counts, steps: traversal.steps, global_bits: spec.data_type.global_bits(),
+            shared_unit: spec.data_type.shared_unit(),
+        })
+    }
+
+    /// Visit packed global spans, returning the corresponding shared
+    /// bytes after clipping. Padding belongs only to the shared side.
+    pub(crate) fn visit_spans(
+        self, coords: &[i64], mut visit: impl FnMut(std::ops::Range<u64>),
+    ) -> Result<u64, String> {
+        if coords.len() != self.rank {
+            return Err("tensor map coordinate rank mismatch".into());
+        }
+        let rows: u64 = self.counts[1..self.rank].iter().copied().map(u64::from).product();
+        let column = |index: u32| coords[0] + i64::from(index) * i64::from(self.steps[0]);
+        let last = self.dims[0] as i64;
+        let mut shared = 0;
+        let (elements, bytes) = self.shared_unit;
+        'rows: for nth in 0..rows {
+            let (mut place, mut left) = (0u64, nth);
+            for (axis, &start) in coords.iter().enumerate().skip(1) {
+                let size = u64::from(self.counts[axis]);
+                let at = start + (left % size) as i64 * i64::from(self.steps[axis]);
+                left /= size;
+                if at < 0 || at as u64 >= self.dims[axis] {
+                    continue 'rows;
+                }
+                place = (at as u64).checked_mul(self.strides[axis - 1])
+                    .and_then(|off| place.checked_add(off)).ok_or("tensor map row address overflow")?;
+            }
+            let first_byte = |c: i64| c as u64 * self.global_bits / 8;
+            let after = |c: i64| (c as u64 * self.global_bits).div_ceil(8);
+            let offset = |byte: u64| place.checked_add(byte).ok_or("tensor map element address overflow");
+            let mut live = 0;
+            if self.steps[0] == 1 {
+                let first = column(0).max(0);
+                let end = column(self.counts[0]).min(last);
+                if first < end {
+                    live = (end - first) as u32;
+                    visit(offset(first_byte(first))?..offset(after(end))?);
+                }
+            } else {
+                // Adjacent packed fields can share a byte. Count that
+                // byte once even if both fields were selected.
+                let mut cursor = 0;
+                for i in 0..self.counts[0] {
+                    let col = column(i);
+                    if (0..last).contains(&col) {
+                        live += 1;
+                        let first = cursor.max(first_byte(col));
+                        cursor = after(col + 1);
+                        if first < cursor { visit(offset(first)?..offset(cursor)?); }
+                    }
+                }
+            }
+            shared += u64::from(live.div_ceil(elements) * bytes);
+        }
+        Ok(shared)
+    }
 }
 
 /// Bits of one page of byte sets, a byte each.
@@ -254,39 +324,70 @@ impl Tally {
         }
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
         let map = *map;
-        // The row's elements within the innermost dimension.
-        let first = coords[0].max(0);
-        let last = (coords[0] + i64::from(map.boxes[0])).min(map.dims[0] as i64);
-        if first >= last {
-            return Ok(());
-        }
-        let row = (first as u64 * map.element_bytes)..(last as u64 * map.element_bytes);
-        // Per outer dimension: the box's extent, where it starts, the step between its elements, and its extent.
-        let outer: Vec<(u64, i64, u64, u64)> = (1..map.rank)
-            .map(|dim| (u64::from(map.boxes[dim]), coords[dim], map.strides[dim - 1], map.dims[dim]))
-            .collect();
-        let rows: u64 = outer.iter().map(|(size, ..)| size).product();
-        let mut in_bounds_bytes = 0u64;
-        for nth in 0..rows {
-            let (mut place, mut left, mut inside) = (0, nth, true);
-            for &(size, start, stride, extent) in &outer {
-                let at = start + (left % size) as i64;
-                left /= size;
-                match u64::try_from(at).ok().filter(|at| *at < extent) {
-                    Some(at) => place += at * stride,
-                    None => inside = false,
-                }
-            }
-            if inside {
-                let n = row.end - row.start;
-                in_bounds_bytes += n;
-                self.work.tma_bytes += n;
-                self.span(map.buffer, place + row.start..place + row.end, how);
-            }
-        }
+        let in_bounds_bytes = map.visit_spans(coords, |span| {
+            self.work.tma_bytes += span.end - span.start;
+            self.span(map.buffer, span, how);
+        })?;
         if !matches!(how, Global::Copy) && in_bounds_bytes > 0 {
             self.record_shared(SharedRequest::BulkCopy { bytes: in_bounds_bytes, ctas: 1 });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_fp6_store_accounts_global_bits_and_shared_bytes_independently() {
+        use crate::codegen::tma::{derive_tma_2d_plan, TmaDataType};
+        let spec = derive_tma_2d_plan(2, 128, true, 2, 128,
+            TmaDataType::U6x16Align16B, rime_facts::TargetSm::Sm100a).unwrap().spec;
+        let map = MapGeometry::new(0, &spec).unwrap();
+        for (coord, global, shared) in [([0,0], 192, 256), ([0,1], 96, 128),
+                                       ([64,1], 48, 64), ([-32,1], 72, 96), ([0,2], 0, 0)] {
+            let mut tally = Tally::new(BTreeMap::from([(0, map)]));
+            tally.tensor_copy(0, &coord, 256, 1, Global::Store).unwrap();
+            let work = tally.work();
+            assert_eq!((work.tma_bytes, work.shared_bytes), (global, shared));
+        }
+    }
+
+    #[test]
+    fn packed_map_spans_clip_in_global_bytes() {
+        use crate::codegen::tma::{derive_tma_2d_plan, TmaDataType};
+        for (dtype, width) in [(TmaDataType::U4x16Align16B, 64u64), (TmaDataType::U6x16Align16B, 96)] {
+            let mut spec = derive_tma_2d_plan(3, 128, true, 2, 128, dtype, rime_facts::TargetSm::Sm100a).unwrap().spec;
+            spec.element_stride[0] = 2;
+            let map = MapGeometry::new(0, &spec).unwrap();
+            let mut spans = Vec::new();
+            map.visit_spans(&[0, 1], |range| spans.push(range)).unwrap();
+            assert_eq!(spans, [width..2 * width, 2 * width..3 * width]);
+            spans.clear();
+            map.visit_spans(&[64, 2], |range| spans.push(range)).unwrap();
+            assert_eq!(spans.first(), Some(&(2 * width + width / 2..3 * width)));
+            assert_eq!(spans.len(), 1);
+        }
+    }
+
+    #[test]
+    fn tensor_traversal_uses_absolute_coordinates_and_clips_each_dimension() {
+        let map = MapGeometry {
+            buffer: 0, rank: 3, dims: [16, 7, 4, 1, 1], strides: [64, 448, 0, 0],
+            counts: [4, 3, 2, 1, 1], steps: [2, 3, 2, 1, 1], global_bits: 32, shared_unit: (1, 4),
+        };
+        let mut addresses = Vec::new();
+        map.visit_spans(&[-1, 2, 1], |range| addresses.push(range)).unwrap();
+        let mut expected = Vec::new();
+        for z in [1, 3] {
+            for y in [2, 5] {
+                for x in [1, 3, 5] {
+                    let start = z * 448 + y * 64 + x * 4;
+                    expected.push(start..start + 4);
+                }
+            }
+        }
+        assert_eq!(addresses, expected);
     }
 }

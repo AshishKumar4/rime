@@ -1,0 +1,61 @@
+---
+title: E-graph fusion and MILP extraction
+description: Walk through typed e-graph saturation in rime-algebra, online walk decoupling, physics-bounded roofline pricing, in-process HiGHS MILP solving, and Lean-proved primal/dual certificate checking.
+---
+
+import WalkDecoupling from '../../../components/diagrams/WalkDecoupling.astro';
+
+Fixed compiler pass orders trap compilers in local minima whenever two rewrites interact or compete for shared memory and register pressure. Stage 2 (`rime-algebra`, `rime-highs`, `rime-fusion`) decouples rewrite exploration from global selection: saturate all legal rewrites first, price candidates with exact hardware floors, solve DAG extraction globally, and verify the result in Lean-proved Rust.
+
+For the full constraint formulation and Lagrangian dual math, read [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/).
+
+## 1. Typed e-graph saturation and online walk decoupling (`rime-algebra`)
+
+`rime-algebra` runs a typed relational e-graph in `#![forbid(unsafe_code)]` Rust with parallel saturation across `rayon` threads (`engine::Saturation`).
+
+- Nodes carry tensor shapes, dtypes, and sharding metadata from `rime-canon::region`, checked by JAX shape rules (`broadcast2`, `dot_shape`, `reshape_shape`, and `type_term_dag`, all Level 1 Lean-proved on the extracted Rust).
+- **Worked rewrite (`derive_rules.rs`, online walk decoupling):** standard softmax reads its row $x$ twice, once for $m = \max_i x_i$ and a second time for $s = \sum_i \exp(x_i - m)$. Online walk decoupling introduces the associative carry `(m, s)` updated in one pass:
+  $$m' = \max(m, x_i), \qquad s' = s \cdot \exp(m - m') + \exp(x_i - m')$$
+  Both the two-pass form and the one-pass form live inside the **same e-class** sharing the input leaf $x$, so downstream fusion rules can simultaneously try absorbing a projection epilogue or mask into either form.
+- Every union records its proof track, validated by `validate::replay::check_cert` (proved sound in `Rime.Algebra.check_cert_sound`) with optional SMT-LIB2 certificate export (`smt_cert`).
+
+<WalkDecoupling />
+
+## 2. Physics-bounded pricing and exact summation (`rime-facts`)
+
+Candidate operators are priced against `TargetSpec` in `rime-facts::work` (`Work`, `Rates`, `Chain`):
+
+- `parallel_chains` and `followed_chains` compose concurrent and sequential hardware pipe costs (tensor cores, L2, DRAM, TMA copies, barriers), while `kept_chains` drops strictly dominated chains.
+- `ExactSum` accumulates floating-point terms as a 34-limb count of $2^{-1074}$ rounded once to nearest-even, proved permutation-invariant and monotone in `Rime.Facts.Exact` so objective sums never drift with traversal order.
+- `ResidualCalibrator` layers a bounded GBDT residual over 23 dimensionless physics ratios on top of the exact roofline floor, serialized via a Lean-proved bit-exact byte codec (`Rime.Facts.Bytes.calibrator_bytes_round_trip`). See [Physics-bounded cost model and calibration](/guides/cost-model-calibration/) for details.
+
+## 3. Shared HLO/StableHLO fusion (`rime-fusion`)
+
+`rime-fusion` (`#![forbid(unsafe_code)]`) adapts both Stage 5 (`HloComputation` over `rime-xla`) and Stage 6 (`rime_pjrt::program::Body`) into one `Graph` IR. It matches fusible product and row-hook patterns, prices DRAM and launch-overhead savings against unfused execution with `rime-facts`, checks target legality with `rime-ptx` planners, and returns disjoint `RewritePlan` replacements.
+
+## 4. Untrusted HiGHS solver plus Lean-proved primal and dual checkers
+
+Extracting a minimum-cost DAG from an e-graph with shared subexpressions is formulated as a sparse CSR mixed-integer linear program (`extract::exact::build_milp_base`, `milp::session`) enforcing root selection, at-most-one node per class, downward closure, upward parent reachability (forbidding orphan classes), and big-$M$ SCC topological order variables (forbidding dependency cycles).
+
+- `rime-highs` links MIT-licensed HiGHS statically via `build.rs` and solves the MILP in process.
+- HiGHS sits completely outside Rime's trusted computing base. Every solver proposal and every cached verdict (`RIMEMLP1`) must pass `validate::choice::check_choice` before acceptance:
+
+```rust
+use rime_algebra::validate::choice::{Choice, ChoiceProblem, check_choice};
+
+// Returns Ok(price) only when every root is selected, every taken class picks
+// its own node, dependencies are acyclic, no-good cuts hold, and the exact
+// 34-limb rounded objective matches.
+let verified_price = check_choice(&problem, &proposed_choice)?;
+```
+
+To certify global optimality, `extract::cert` constructs a `BranchCert` per lexicographic objective level and verifies it through `validate::optimal::check_optimal` (Level 1 Lean-proved on extracted Rust). Each leaf of `BranchCert` either violates a linear constraint (`CertNode::Infeasible(row)`) or provides scaled integer Lagrangian multipliers (`CertNode::Bound(LeafBound)`) proving in exact 34-limb arithmetic that every feasible rooted DAG in that subtree costs at least as much as the incumbent. If the certification budget expires before closing the dual gap (`CertOutcome::Incomplete`), Rime keeps the faster valid schedule (`certified_global = false`) instead of downgrading it.
+
+## 5. Run the tests and Lean proofs
+
+```sh
+cargo test --manifest-path rust/Cargo.toml -p rime-algebra --release
+sh tools/aeneas_lean.sh
+```
+
+See [Verification and checks](/guides/verification/) for the full Level 1 / Level 2 / Level 3 breakdown.

@@ -436,7 +436,7 @@ impl Layout {
         class.may_share = false;
         class.held.shares = sharding.unreduced.iter().filter(is_free)
             .flat_map(|axis| grid.along(*axis)).map(|axis| (axis, Binary::Add)).collect();
-        class.barred.extend(sharding.replicated.iter().filter(is_free).flat_map(|axis| grid.along(*axis)));
+        class.barred.extend(sharding.replicated.iter().chain(&sharding.manual).filter(is_free).flat_map(|axis| grid.along(*axis)));
         Ok(())
     }
 
@@ -493,7 +493,16 @@ impl Layout {
         let mut groups = vec![vec![0; grid.devices as usize]; self.classes.len()];
         let distinct: Vec<_> = (0..grid.devices).collect();
         let mut open = Vec::new();
-        for &i in local_inputs { open.push((self.of[&main.args[i]], distinct.clone())); }
+        for &i in local_inputs {
+            let s = program.main().params[i].sharding.as_ref();
+            let ranks = if let Some(s) = s.filter(|s| !s.manual.is_empty()) {
+                let axes: Vec<_> = s.manual.iter().flat_map(|&a| grid.along(a)).collect();
+                grid.places(&axes).into_iter().map(|n| n as u32).collect()
+            } else {
+                distinct.clone()
+            };
+            open.push((self.of[&main.args[i]], ranks));
+        }
         for site in &self.sites {
             let node = &program.bodies[site.place.0].nodes[site.place.1];
             let (reads, writes) = site.tensors.split_at(node.operands.len());

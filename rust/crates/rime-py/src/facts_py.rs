@@ -334,27 +334,6 @@ fn hash_opt_f64(h: &mut impl Hasher, v: Option<f64>) {
     }
 }
 
-fn hash_chain(h: &mut impl Hasher, c: &Chain) {
-    hash_f64(h, c.span);
-    hash_f64(h, c.products);
-    hash_f64(h, c.columns);
-    hash_f64(h, c.mma_products);
-    hash_f64(h, c.mma_columns);
-    hash_f64(h, c.fences);
-    hash_f64(h, c.fence_bytes);
-    hash_f64(h, c.barriers);
-    hash_f64(h, c.copies);
-    hash_f64(h, c.copy_bytes);
-    hash_f64(h, c.whole_copies);
-    hash_f64(h, c.whole_copy_bytes);
-    hash_f64(h, c.stores);
-    hash_f64(h, c.store_bytes);
-    hash_f64(h, c.reduced_stores);
-    hash_f64(h, c.reduced_store_bytes);
-    hash_f64(h, c.exposed);
-    hash_f64(h, c.seconds);
-    c.stages.hash(h);
-}
 
 fn parse_forms_kind(kind: Option<&str>) -> PyResult<KernelFormsKind> {
     match kind {
@@ -690,700 +669,340 @@ impl PyMultiprocessor {
     }
 }
 
-#[pyclass(name = "Chain", module = "_rime", frozen)]
-#[derive(Clone, Copy)]
+#[pyclass(name = "Chain", module = "_rime", frozen, eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PyChain {
     pub inner: Chain,
 }
 
-#[pymethods]
-impl PyChain {
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (
-        span=0.0,
-        products=0.0,
-        columns=0.0,
-        mma_products=0.0,
-        mma_columns=0.0,
-        fences=0.0,
-        fence_bytes=0.0,
-        barriers=0.0,
-        copies=0.0,
-        copy_bytes=0.0,
-        whole_copies=0.0,
-        whole_copy_bytes=0.0,
-        stores=0.0,
-        store_bytes=0.0,
-        reduced_stores=0.0,
-        reduced_store_bytes=0.0,
-        exposed=0.0,
-        seconds=0.0,
-        stages=NonZeroU32::MIN
-    ))]
-    fn new(
-        span: f64,
-        products: f64,
-        columns: f64,
-        mma_products: f64,
-        mma_columns: f64,
-        fences: f64,
-        fence_bytes: f64,
-        barriers: f64,
-        copies: f64,
-        copy_bytes: f64,
-        whole_copies: f64,
-        whole_copy_bytes: f64,
-        stores: f64,
-        store_bytes: f64,
-        reduced_stores: f64,
-        reduced_store_bytes: f64,
-        exposed: f64,
-        seconds: f64,
-        stages: NonZeroU32,
-    ) -> PyResult<Self> {
-        let inner = Chain {
-            span,
-            products,
-            columns,
-            mma_products,
-            mma_columns,
-            fences,
-            fence_bytes,
-            barriers,
-            copies,
-            copy_bytes,
-            whole_copies,
-            whole_copy_bytes,
-            stores,
-            store_bytes,
-            reduced_stores,
-            reduced_store_bytes,
-            exposed,
-            seconds,
-            stages,
-        };
-        inner.validate().map_err(val_err)?;
-        Ok(Self { inner })
-    }
-
-    #[getter] fn span(&self) -> f64 { self.inner.span }
-    #[getter] fn products(&self) -> f64 { self.inner.products }
-    #[getter] fn columns(&self) -> f64 { self.inner.columns }
-    #[getter] fn mma_products(&self) -> f64 { self.inner.mma_products }
-    #[getter] fn mma_columns(&self) -> f64 { self.inner.mma_columns }
-    #[getter] fn fences(&self) -> f64 { self.inner.fences }
-    #[getter] fn fence_bytes(&self) -> f64 { self.inner.fence_bytes }
-    #[getter] fn barriers(&self) -> f64 { self.inner.barriers }
-    #[getter] fn copies(&self) -> f64 { self.inner.copies }
-    #[getter] fn copy_bytes(&self) -> f64 { self.inner.copy_bytes }
-    #[getter] fn whole_copies(&self) -> f64 { self.inner.whole_copies }
-    #[getter] fn whole_copy_bytes(&self) -> f64 { self.inner.whole_copy_bytes }
-    #[getter] fn stores(&self) -> f64 { self.inner.stores }
-    #[getter] fn store_bytes(&self) -> f64 { self.inner.store_bytes }
-    #[getter] fn reduced_stores(&self) -> f64 { self.inner.reduced_stores }
-    #[getter] fn reduced_store_bytes(&self) -> f64 { self.inner.reduced_store_bytes }
-    #[getter] fn exposed(&self) -> f64 { self.inner.exposed }
-    #[getter] fn seconds(&self) -> f64 { self.inner.seconds }
-    #[getter] fn stages(&self) -> u32 { self.inner.stages.get() }
-
-    #[getter]
-    fn copied(&self) -> bool {
-        self.inner.copied()
-    }
-
-    fn then(&self, other: &PyChain) -> Self {
-        Self {
-            inner: self.inner.then(&other.inner),
+// The declaration order is also the positional constructor and pickle order.
+macro_rules! chain_fields {
+    ($($field:ident),+ $(,)?) => {
+        fn hash_chain(h: &mut impl Hasher, c: &Chain) {
+            $(hash_f64(h, c.$field);)+
+            c.stages.hash(h);
         }
-    }
 
-    fn whole(&self) -> Self {
-        Self {
-            inner: self.inner.whole(),
-        }
-    }
+        #[pymethods]
+        impl PyChain {
+            #[new]
+            #[allow(clippy::too_many_arguments)]
+            #[pyo3(signature = ($($field=0.0,)+ stages=NonZeroU32::MIN))]
+            fn new($($field: f64,)+ stages: NonZeroU32) -> PyResult<Self> {
+                let inner = Chain { $($field,)+ stages };
+                inner.validate().map_err(val_err)?;
+                Ok(Self { inner })
+            }
 
-    fn times(&self, count: f64) -> Self {
-        Self {
-            inner: self.inner.times(count),
-        }
-    }
+            $(#[getter] fn $field(&self) -> f64 { self.inner.$field })+
+            #[getter] fn stages(&self) -> u32 { self.inner.stages.get() }
 
-    fn outlasts(&self, other: &PyChain) -> bool {
-        self.inner.outlasts(&other.inner)
-    }
+            #[getter]
+            fn copied(&self) -> bool {
+                self.inner.copied()
+            }
 
-    #[pyo3(signature = (**kwargs))]
-    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut c = self.inner;
-        if let Some(kw) = kwargs {
-            for (k, v) in kw.iter() {
-                let name: String = k.extract()?;
-                match name.as_str() {
-                    "span" => c.span = v.extract()?,
-                    "products" => c.products = v.extract()?,
-                    "columns" => c.columns = v.extract()?,
-                    "mma_products" => c.mma_products = v.extract()?,
-                    "mma_columns" => c.mma_columns = v.extract()?,
-                    "fences" => c.fences = v.extract()?,
-                    "fence_bytes" => c.fence_bytes = v.extract()?,
-                    "barriers" => c.barriers = v.extract()?,
-                    "copies" => c.copies = v.extract()?,
-                    "copy_bytes" => c.copy_bytes = v.extract()?,
-                    "whole_copies" => c.whole_copies = v.extract()?,
-                    "whole_copy_bytes" => c.whole_copy_bytes = v.extract()?,
-                    "stores" => c.stores = v.extract()?,
-                    "store_bytes" => c.store_bytes = v.extract()?,
-                    "reduced_stores" => c.reduced_stores = v.extract()?,
-                    "reduced_store_bytes" => c.reduced_store_bytes = v.extract()?,
-                    "exposed" => c.exposed = v.extract()?,
-                    "seconds" => c.seconds = v.extract()?,
-                    "stages" => c.stages = v.extract()?,
-                    other => return Err(val_err(format!("unknown Chain field {other:?}"))),
+            fn then(&self, other: &PyChain) -> Self {
+                Self {
+                    inner: self.inner.then(&other.inner),
                 }
             }
+
+            fn whole(&self) -> Self {
+                Self {
+                    inner: self.inner.whole(),
+                }
+            }
+
+            fn times(&self, count: f64) -> Self {
+                Self {
+                    inner: self.inner.times(count),
+                }
+            }
+
+            fn outlasts(&self, other: &PyChain) -> bool {
+                self.inner.outlasts(&other.inner)
+            }
+
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                let mut inner = self.inner;
+                if let Some(kw) = kwargs {
+                    for (k, v) in kw.iter() {
+                        let name: String = k.extract()?;
+                        match name.as_str() {
+                            $(stringify!($field) => inner.$field = v.extract()?,)+
+                            "stages" => inner.stages = v.extract()?,
+                            other => return Err(val_err(format!("unknown Chain field {other:?}"))),
+                        }
+                    }
+                }
+                inner.validate().map_err(val_err)?;
+                Ok(Self { inner })
+            }
+
+            fn __hash__(&self) -> u64 {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                hash_chain(&mut h, &self.inner);
+                h.finish()
+            }
+
+            fn __repr__(&self) -> String {
+                format!("{:?}", self.inner)
+            }
+
+            fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                let c = self.inner;
+                let args = PyTuple::new(py, [
+                    $(c.$field.into_pyobject(py)?.into_any(),)+
+                    c.stages.into_pyobject(py)?.into_any(),
+                ])?;
+                (py.get_type::<PyChain>(), args).into_pyobject(py)
+            }
         }
-        c.validate().map_err(val_err)?;
-        Ok(Self { inner: c })
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyChain>>()
-            .is_ok_and(|o| self.inner == o.inner)
-    }
-
-    fn __hash__(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        hash_chain(&mut h, &self.inner);
-        h.finish()
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let cls = py.get_type::<PyChain>();
-        let c = self.inner;
-        let args = PyTuple::new(
-            py,
-            [
-                c.span.into_pyobject(py)?.into_any(),
-                c.products.into_pyobject(py)?.into_any(),
-                c.columns.into_pyobject(py)?.into_any(),
-                c.mma_products.into_pyobject(py)?.into_any(),
-                c.mma_columns.into_pyobject(py)?.into_any(),
-                c.fences.into_pyobject(py)?.into_any(),
-                c.fence_bytes.into_pyobject(py)?.into_any(),
-                c.barriers.into_pyobject(py)?.into_any(),
-                c.copies.into_pyobject(py)?.into_any(),
-                c.copy_bytes.into_pyobject(py)?.into_any(),
-                c.whole_copies.into_pyobject(py)?.into_any(),
-                c.whole_copy_bytes.into_pyobject(py)?.into_any(),
-                c.stores.into_pyobject(py)?.into_any(),
-                c.store_bytes.into_pyobject(py)?.into_any(),
-                c.reduced_stores.into_pyobject(py)?.into_any(),
-                c.reduced_store_bytes.into_pyobject(py)?.into_any(),
-                c.exposed.into_pyobject(py)?.into_any(),
-                c.seconds.into_pyobject(py)?.into_any(),
-                c.stages.into_pyobject(py)?.into_any(),
-            ],
-        )?;
-        (cls, args).into_pyobject(py)
-    }
+    };
 }
 
-#[pyclass(name = "Work", module = "_rime", frozen)]
-#[derive(Clone)]
+chain_fields!(
+    span, products, columns, mma_products, mma_columns, fences, fence_bytes, barriers,
+    copies, copy_bytes, whole_copies, whole_copy_bytes, stores, store_bytes,
+    reduced_stores, reduced_store_bytes, exposed, seconds,
+);
+
+#[pyclass(name = "Work", module = "_rime", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyWork {
     pub inner: Work,
 }
 
-#[pymethods]
-impl PyWork {
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (
-        flops=0.0,
-        operations=0.0,
-        exponentials=0.0,
-        conversions=0.0,
-        device_bytes=0.0,
-        l2_bytes=0.0,
-        device_reads=vec![],
-        shared_bytes=0.0,
-        tf32_flops=0.0,
-        span=0.0,
-        fp8_flops=0.0,
-        nvfp4_flops=0.0,
-        nvfp4_k96_flops=0.0,
-        kernels=0.0,
-        kept_bytes=0.0,
-        integer_operations=0.0,
-        integer_multiply_adds=0.0,
-        unpriced_operations=0.0,
-        fused_multiply_adds=0.0,
-        issue_excess=0.0,
-        shuffles=0.0,
-        global_reductions=0.0,
-        partial_reductions=0.0,
-        whole_reductions=0.0,
-        pair_reductions=0.0,
-        quad_reductions=0.0,
-        bulk_reductions=0.0,
-        control=0.0,
-        chains=vec![],
-        compulsory_l2_bytes=0.0
-    ))]
-    fn new(
-        flops: f64,
-        operations: f64,
-        exponentials: f64,
-        conversions: f64,
-        device_bytes: f64,
-        l2_bytes: f64,
-        device_reads: Vec<f64>,
-        shared_bytes: f64,
-        tf32_flops: f64,
-        span: f64,
-        fp8_flops: f64,
-        nvfp4_flops: f64,
-        nvfp4_k96_flops: f64,
-        kernels: f64,
-        kept_bytes: f64,
-        integer_operations: f64,
-        integer_multiply_adds: f64,
-        unpriced_operations: f64,
-        fused_multiply_adds: f64,
-        issue_excess: f64,
-        shuffles: f64,
-        global_reductions: f64,
-        partial_reductions: f64,
-        whole_reductions: f64,
-        pair_reductions: f64,
-        quad_reductions: f64,
-        bulk_reductions: f64,
-        control: f64,
-        chains: Vec<PyChain>,
-        compulsory_l2_bytes: f64,
-    ) -> Self {
-        Self {
-            inner: Work {
-                flops,
-                operations,
-                exponentials,
-                conversions,
-                device_bytes,
-                l2_bytes,
-                compulsory_l2_bytes,
-                device_reads,
-                shared_bytes,
-                tf32_flops,
-                span,
-                fp8_flops,
-                nvfp4_flops,
-                nvfp4_k96_flops,
-                kernels,
-                kept_bytes,
-                integer_operations,
-                integer_multiply_adds,
-                unpriced_operations,
-                fused_multiply_adds,
-                issue_excess,
-                shuffles,
-                global_reductions,
-                partial_reductions,
-                whole_reductions,
-                pair_reductions,
-                quad_reductions,
-                bulk_reductions,
-                control,
-                chains: chains.into_iter().map(|c| c.inner).collect(),
-            },
-        }
-    }
+macro_rules! work_fields {
+    ([$($head:ident),+], [$($tail:ident),+ $(,)?], impl $work:ident { $($method:item)* }) => {
+        #[pymethods]
+        impl $work {
+            #[new]
+            #[allow(clippy::too_many_arguments)]
+            #[pyo3(signature = ($($head=0.0,)+ device_reads=vec![], $($tail=0.0,)+ chains=vec![], compulsory_l2_bytes=0.0))]
+            fn new(
+                $($head: f64,)+ device_reads: Vec<f64>, $($tail: f64,)+ chains: Vec<PyChain>, compulsory_l2_bytes: f64,
+            ) -> Self {
+                Self { inner: Work {
+                    $($head,)+ device_reads, $($tail,)+ compulsory_l2_bytes,
+                    chains: chains.into_iter().map(|c| c.inner).collect(),
+                } }
+            }
 
-    #[getter] fn flops(&self) -> f64 { self.inner.flops }
-    #[getter] fn operations(&self) -> f64 { self.inner.operations }
-    #[getter] fn exponentials(&self) -> f64 { self.inner.exponentials }
-    #[getter] fn conversions(&self) -> f64 { self.inner.conversions }
-    #[getter] fn device_bytes(&self) -> f64 { self.inner.device_bytes }
-    #[getter] fn l2_bytes(&self) -> f64 { self.inner.l2_bytes }
-    #[getter] fn compulsory_l2_bytes(&self) -> f64 { self.inner.compulsory_l2_bytes }
-    #[getter] fn compulsory_l2(&self) -> f64 { self.inner.compulsory_l2() }
-    #[getter]
-    fn device_reads<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, &self.inner.device_reads)
-    }
-    #[getter] fn shared_bytes(&self) -> f64 { self.inner.shared_bytes }
-    #[getter] fn tf32_flops(&self) -> f64 { self.inner.tf32_flops }
-    #[getter] fn span(&self) -> f64 { self.inner.span }
-    #[getter] fn fp8_flops(&self) -> f64 { self.inner.fp8_flops }
-    #[getter] fn nvfp4_flops(&self) -> f64 { self.inner.nvfp4_flops }
-    #[getter] fn nvfp4_k96_flops(&self) -> f64 { self.inner.nvfp4_k96_flops }
-    #[getter] fn kernels(&self) -> f64 { self.inner.kernels }
-    #[getter] fn kept_bytes(&self) -> f64 { self.inner.kept_bytes }
-    #[getter] fn integer_operations(&self) -> f64 { self.inner.integer_operations }
-    #[getter] fn integer_multiply_adds(&self) -> f64 { self.inner.integer_multiply_adds }
-    #[getter] fn unpriced_operations(&self) -> f64 { self.inner.unpriced_operations }
-    #[getter] fn fused_multiply_adds(&self) -> f64 { self.inner.fused_multiply_adds }
-    #[getter] fn issue_excess(&self) -> f64 { self.inner.issue_excess }
-    #[getter] fn shuffles(&self) -> f64 { self.inner.shuffles }
-    #[getter] fn global_reductions(&self) -> f64 { self.inner.global_reductions }
-    #[getter] fn partial_reductions(&self) -> f64 { self.inner.partial_reductions }
-    #[getter] fn whole_reductions(&self) -> f64 { self.inner.whole_reductions }
-    #[getter] fn pair_reductions(&self) -> f64 { self.inner.pair_reductions }
-    #[getter] fn quad_reductions(&self) -> f64 { self.inner.quad_reductions }
-    #[getter] fn bulk_reductions(&self) -> f64 { self.inner.bulk_reductions }
-    #[getter] fn control(&self) -> f64 { self.inner.control }
-    #[getter]
-    fn chains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items: Vec<PyChain> = self
-            .inner
-            .chains
-            .iter()
-            .copied()
-            .map(|inner| PyChain { inner })
-            .collect();
-        PyTuple::new(py, items)
-    }
+            $(#[getter] fn $head(&self) -> f64 { self.inner.$head })+
+            $(#[getter] fn $tail(&self) -> f64 { self.inner.$tail })+
+            #[getter] fn compulsory_l2_bytes(&self) -> f64 { self.inner.compulsory_l2_bytes }
+            #[getter] fn compulsory_l2(&self) -> f64 { self.inner.compulsory_l2() }
+            #[getter]
+            fn device_reads<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                PyTuple::new(py, &self.inner.device_reads)
+            }
+            #[getter]
+            fn chains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                let items: Vec<PyChain> = self
+                    .inner
+                    .chains
+                    .iter()
+                    .copied()
+                    .map(|inner| PyChain { inner })
+                    .collect();
+                PyTuple::new(py, items)
+            }
 
-    #[getter]
-    fn has_lean_work(&self) -> bool {
-        self.inner.has_lean_work()
-    }
+            #[getter]
+            fn has_lean_work(&self) -> bool {
+                self.inner.has_lean_work()
+            }
 
-    fn __add__(&self, other: &PyWork) -> PyResult<Self> {
-        Ok(Self {
-            inner: self.inner.add_parallel(&other.inner).map_err(val_err)?,
-        })
-    }
+            $($method)*
 
-    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        if let Ok(w) = other.extract::<PyRef<'_, PyWork>>() {
-            return Ok(Self {
-                inner: w.inner.add_parallel(&self.inner).map_err(val_err)?,
-            });
-        }
-        if let Ok(i) = other.extract::<i64>()
-            && i == 0
-        {
-            return Ok(self.clone());
-        }
-        Err(PyTypeError::new_err("unsupported operand type for + with Work"))
-    }
+            fn then(&self, other: &PyWork) -> PyResult<Self> {
+                Ok(Self {
+                    inner: self.inner.then(&other.inner).map_err(val_err)?,
+                })
+            }
 
-    fn then(&self, other: &PyWork) -> PyResult<Self> {
-        Ok(Self {
-            inner: self.inner.then(&other.inner).map_err(val_err)?,
-        })
-    }
-
-    #[pyo3(signature = (**kwargs))]
-    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut out = self.inner.clone();
-        if let Some(kw) = kwargs {
-            for (k, v) in kw.iter() {
-                let name: String = k.extract()?;
-                match name.as_str() {
-                    "device_reads" => out.device_reads = v.extract()?,
-                    "chains" => {
-                        let cs: Vec<PyChain> = v.extract()?;
-                        out.chains = cs.into_iter().map(|c| c.inner).collect();
-                    }
-                    other => {
-                        let val: f64 = v.extract()?;
-                        out = out.with_scalar_field(other, val).map_err(val_err)?;
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                let mut out = self.inner.clone();
+                if let Some(kw) = kwargs {
+                    for (k, v) in kw.iter() {
+                        let name: String = k.extract()?;
+                        match name.as_str() {
+                            "device_reads" => out.device_reads = v.extract()?,
+                            "chains" => {
+                                let cs: Vec<PyChain> = v.extract()?;
+                                out.chains = cs.into_iter().map(|c| c.inner).collect();
+                            }
+                            other => {
+                                let val: f64 = v.extract()?;
+                                out = out.with_scalar_field(other, val).map_err(val_err)?;
+                            }
+                        }
                     }
                 }
+                Ok(Self { inner: out })
+            }
+
+            fn __hash__(&self) -> u64 {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let w = &self.inner;
+                for v in [$(w.$head,)+ w.compulsory_l2_bytes, $(w.$tail,)+] {
+                    hash_f64(&mut h, v);
+                }
+                w.device_reads.len().hash(&mut h);
+                for &r in &w.device_reads {
+                    hash_f64(&mut h, r);
+                }
+                w.chains.len().hash(&mut h);
+                for c in &w.chains {
+                    hash_chain(&mut h, c);
+                }
+                h.finish()
+            }
+
+            fn __repr__(&self) -> String {
+                format!("{:?}", self.inner)
+            }
+
+            fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                let cls = py.get_type::<PyWork>();
+                let w = &self.inner;
+                let chains: Vec<PyChain> = w.chains.iter().copied().map(|inner| PyChain { inner }).collect();
+                let args = PyTuple::new(py, [
+                    $(w.$head.into_pyobject(py)?.into_any(),)+
+                    w.device_reads.clone().into_pyobject(py)?.into_any(),
+                    $(w.$tail.into_pyobject(py)?.into_any(),)+
+                    chains.into_pyobject(py)?.into_any(),
+                    w.compulsory_l2_bytes.into_pyobject(py)?.into_any(),
+                ])?;
+                (cls, args).into_pyobject(py)
             }
         }
-        Ok(Self { inner: out })
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyWork>>()
-            .is_ok_and(|o| self.inner == o.inner)
-    }
-
-    fn __hash__(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let w = &self.inner;
-        for v in [
-            w.flops,
-            w.operations,
-            w.exponentials,
-            w.conversions,
-            w.device_bytes,
-            w.l2_bytes,
-            w.compulsory_l2_bytes,
-            w.shared_bytes,
-            w.tf32_flops,
-            w.span,
-            w.fp8_flops,
-            w.nvfp4_flops,
-            w.nvfp4_k96_flops,
-            w.kernels,
-            w.kept_bytes,
-            w.integer_operations,
-            w.integer_multiply_adds,
-            w.unpriced_operations,
-            w.fused_multiply_adds,
-            w.issue_excess,
-            w.shuffles,
-            w.global_reductions,
-            w.partial_reductions,
-            w.whole_reductions,
-            w.pair_reductions,
-            w.quad_reductions,
-            w.bulk_reductions,
-            w.control,
-        ] {
-            hash_f64(&mut h, v);
-        }
-        w.device_reads.len().hash(&mut h);
-        for &r in &w.device_reads {
-            hash_f64(&mut h, r);
-        }
-        w.chains.len().hash(&mut h);
-        for c in &w.chains {
-            hash_chain(&mut h, c);
-        }
-        h.finish()
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let cls = py.get_type::<PyWork>();
-        let w = &self.inner;
-        let chains: Vec<PyChain> = w.chains.iter().copied().map(|inner| PyChain { inner }).collect();
-        let args = PyTuple::new(
-            py,
-            [
-                w.flops.into_pyobject(py)?.into_any(),
-                w.operations.into_pyobject(py)?.into_any(),
-                w.exponentials.into_pyobject(py)?.into_any(),
-                w.conversions.into_pyobject(py)?.into_any(),
-                w.device_bytes.into_pyobject(py)?.into_any(),
-                w.l2_bytes.into_pyobject(py)?.into_any(),
-                w.device_reads.clone().into_pyobject(py)?.into_any(),
-                w.shared_bytes.into_pyobject(py)?.into_any(),
-                w.tf32_flops.into_pyobject(py)?.into_any(),
-                w.span.into_pyobject(py)?.into_any(),
-                w.fp8_flops.into_pyobject(py)?.into_any(),
-                w.nvfp4_flops.into_pyobject(py)?.into_any(),
-                w.nvfp4_k96_flops.into_pyobject(py)?.into_any(),
-                w.kernels.into_pyobject(py)?.into_any(),
-                w.kept_bytes.into_pyobject(py)?.into_any(),
-                w.integer_operations.into_pyobject(py)?.into_any(),
-                w.integer_multiply_adds.into_pyobject(py)?.into_any(),
-                w.unpriced_operations.into_pyobject(py)?.into_any(),
-                w.fused_multiply_adds.into_pyobject(py)?.into_any(),
-                w.issue_excess.into_pyobject(py)?.into_any(),
-                w.shuffles.into_pyobject(py)?.into_any(),
-                w.global_reductions.into_pyobject(py)?.into_any(),
-                w.partial_reductions.into_pyobject(py)?.into_any(),
-                w.whole_reductions.into_pyobject(py)?.into_any(),
-                w.pair_reductions.into_pyobject(py)?.into_any(),
-                w.quad_reductions.into_pyobject(py)?.into_any(),
-                w.bulk_reductions.into_pyobject(py)?.into_any(),
-                w.control.into_pyobject(py)?.into_any(),
-                chains.into_pyobject(py)?.into_any(),
-                w.compulsory_l2_bytes.into_pyobject(py)?.into_any(),
-            ],
-        )?;
-        (cls, args).into_pyobject(py)
-    }
+    };
 }
 
-#[pyclass(name = "Rates", module = "_rime", frozen)]
-#[derive(Clone, Copy)]
+work_fields!(
+    [flops, operations, exponentials, conversions, device_bytes, l2_bytes],
+    [
+        shared_bytes, tf32_flops, span, fp8_flops, nvfp4_flops, nvfp4_k96_flops, kernels, kept_bytes,
+        integer_operations, integer_multiply_adds, unpriced_operations, fused_multiply_adds, issue_excess,
+        shuffles, global_reductions, partial_reductions, whole_reductions, pair_reductions, quad_reductions,
+        bulk_reductions, control,
+    ],
+    impl PyWork {
+        fn __add__(&self, other: &PyWork) -> PyResult<Self> {
+            Ok(Self {
+                inner: self.inner.add_parallel(&other.inner).map_err(val_err)?,
+            })
+        }
+
+        fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+            if let Ok(w) = other.extract::<PyRef<'_, PyWork>>() {
+                return Ok(Self {
+                    inner: w.inner.add_parallel(&self.inner).map_err(val_err)?,
+                });
+            }
+            if let Ok(i) = other.extract::<i64>()
+                && i == 0
+            {
+                return Ok(self.clone());
+            }
+            Err(PyTypeError::new_err("unsupported operand type for + with Work"))
+        }
+    }
+);
+
+#[pyclass(name = "Rates", module = "_rime", frozen, eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PyRates {
     pub inner: Rates,
 }
 
-impl PyRates {
-    fn as_vec(&self) -> [Option<f64>; 20] {
-        let r = self.inner;
-        [
-            r.tensor,
-            r.tf32,
-            r.eight,
-            r.nvfp4,
-            r.nvfp4_k96,
-            r.cuda,
-            r.special,
-            r.shared,
-            r.kept,
-            r.integer,
-            r.multiply_adds,
-            r.device,
-            r.l2,
-            r.reductions,
-            Some(r.partial_reductions),
-            Some(r.whole_reductions),
-            r.pair_reductions,
-            r.bulk_reductions,
-            r.issue,
-            r.fused,
-        ]
-        .map(|rate| rate.map(Rate::get))
-    }
-}
+macro_rules! rate_fields {
+    ([$($before:ident),+], [$($required:ident),+], [$($after:ident),+]) => {
+        impl PyRates {
+            fn as_vec(&self) -> [Option<f64>; Self::COUNT] {
+                let r = self.inner;
+                [$(r.$before,)+ $(Some(r.$required),)+ $(r.$after,)+].map(|v| v.map(Rate::get))
+            }
 
-#[pymethods]
-impl PyRates {
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        tensor: Option<f64>,
-        tf32: Option<f64>,
-        eight: Option<f64>,
-        nvfp4: Option<f64>,
-        nvfp4_k96: Option<f64>,
-        cuda: Option<f64>,
-        special: Option<f64>,
-        shared: Option<f64>,
-        kept: Option<f64>,
-        integer: Option<f64>,
-        multiply_adds: Option<f64>,
-        device: Option<f64>,
-        l2: Option<f64>,
-        reductions: Option<f64>,
-        partial_reductions: f64,
-        whole_reductions: f64,
-        pair_reductions: Option<f64>,
-        bulk_reductions: Option<f64>,
-        issue: Option<f64>,
-        fused: Option<f64>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            inner: Rates {
-                tensor: stated_rate("tensor", tensor)?,
-                tf32: stated_rate("tf32", tf32)?,
-                eight: stated_rate("eight", eight)?,
-                nvfp4: stated_rate("nvfp4", nvfp4)?,
-                nvfp4_k96: stated_rate("nvfp4_k96", nvfp4_k96)?,
-                cuda: stated_rate("cuda", cuda)?,
-                special: stated_rate("special", special)?,
-                shared: stated_rate("shared", shared)?,
-                kept: stated_rate("kept", kept)?,
-                integer: stated_rate("integer", integer)?,
-                multiply_adds: stated_rate("multiply_adds", multiply_adds)?,
-                device: stated_rate("device", device)?,
-                l2: stated_rate("l2", l2)?,
-                reductions: stated_rate("reductions", reductions)?,
-                partial_reductions: rate_of("partial_reductions", partial_reductions)?,
-                whole_reductions: rate_of("whole_reductions", whole_reductions)?,
-                pair_reductions: stated_rate("pair_reductions", pair_reductions)?,
-                bulk_reductions: stated_rate("bulk_reductions", bulk_reductions)?,
-                issue: stated_rate("issue", issue)?,
-                fused: stated_rate("fused", fused)?,
-            },
-        })
-    }
+            const COUNT: usize = [$(stringify!($before),)+ $(stringify!($required),)+ $(stringify!($after),)+].len();
+        }
 
-    #[getter] fn tensor(&self) -> Option<f64> { self.inner.tensor.map(Rate::get) }
-    #[getter] fn tf32(&self) -> Option<f64> { self.inner.tf32.map(Rate::get) }
-    #[getter] fn eight(&self) -> Option<f64> { self.inner.eight.map(Rate::get) }
-    #[getter] fn nvfp4(&self) -> Option<f64> { self.inner.nvfp4.map(Rate::get) }
-    #[getter] fn nvfp4_k96(&self) -> Option<f64> { self.inner.nvfp4_k96.map(Rate::get) }
-    #[getter] fn cuda(&self) -> Option<f64> { self.inner.cuda.map(Rate::get) }
-    #[getter] fn special(&self) -> Option<f64> { self.inner.special.map(Rate::get) }
-    #[getter] fn shared(&self) -> Option<f64> { self.inner.shared.map(Rate::get) }
-    #[getter] fn kept(&self) -> Option<f64> { self.inner.kept.map(Rate::get) }
-    #[getter] fn integer(&self) -> Option<f64> { self.inner.integer.map(Rate::get) }
-    #[getter] fn multiply_adds(&self) -> Option<f64> { self.inner.multiply_adds.map(Rate::get) }
-    #[getter] fn device(&self) -> Option<f64> { self.inner.device.map(Rate::get) }
-    #[getter] fn l2(&self) -> Option<f64> { self.inner.l2.map(Rate::get) }
-    #[getter] fn reductions(&self) -> Option<f64> { self.inner.reductions.map(Rate::get) }
-    #[getter] fn partial_reductions(&self) -> f64 { self.inner.partial_reductions.get() }
-    #[getter] fn whole_reductions(&self) -> f64 { self.inner.whole_reductions.get() }
-    #[getter] fn pair_reductions(&self) -> Option<f64> { self.inner.pair_reductions.map(Rate::get) }
-    #[getter] fn bulk_reductions(&self) -> Option<f64> { self.inner.bulk_reductions.map(Rate::get) }
-    #[getter] fn issue(&self) -> Option<f64> { self.inner.issue.map(Rate::get) }
-    #[getter] fn fused(&self) -> Option<f64> { self.inner.fused.map(Rate::get) }
+        #[pymethods]
+        impl PyRates {
+            #[new]
+            #[allow(clippy::too_many_arguments)]
+            fn new($($before: Option<f64>,)+ $($required: f64,)+ $($after: Option<f64>,)+) -> PyResult<Self> {
+                Ok(Self { inner: Rates {
+                    $($before: stated_rate(stringify!($before), $before)?,)+
+                    $($required: rate_of(stringify!($required), $required)?,)+
+                    $($after: stated_rate(stringify!($after), $after)?,)+
+                } })
+            }
 
-    #[pyo3(signature = (**kwargs))]
-    fn _replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut r = self.inner;
-        if let Some(kw) = kwargs {
-            for (k, v) in kw.iter() {
-                let name: String = k.extract()?;
-                match name.as_str() {
-                    "tensor" => r.tensor = stated_rate("tensor", v.extract()?)?,
-                    "tf32" => r.tf32 = stated_rate("tf32", v.extract()?)?,
-                    "eight" => r.eight = stated_rate("eight", v.extract()?)?,
-                    "nvfp4" => r.nvfp4 = stated_rate("nvfp4", v.extract()?)?,
-                    "nvfp4_k96" => r.nvfp4_k96 = stated_rate("nvfp4_k96", v.extract()?)?,
-                    "cuda" => r.cuda = stated_rate("cuda", v.extract()?)?,
-                    "special" => r.special = stated_rate("special", v.extract()?)?,
-                    "shared" => r.shared = stated_rate("shared", v.extract()?)?,
-                    "kept" => r.kept = stated_rate("kept", v.extract()?)?,
-                    "integer" => r.integer = stated_rate("integer", v.extract()?)?,
-                    "multiply_adds" => r.multiply_adds = stated_rate("multiply_adds", v.extract()?)?,
-                    "device" => r.device = stated_rate("device", v.extract()?)?,
-                    "l2" => r.l2 = stated_rate("l2", v.extract()?)?,
-                    "reductions" => r.reductions = stated_rate("reductions", v.extract()?)?,
-                    "partial_reductions" => r.partial_reductions = rate_of("partial_reductions", v.extract()?)?,
-                    "whole_reductions" => r.whole_reductions = rate_of("whole_reductions", v.extract()?)?,
-                    "pair_reductions" => r.pair_reductions = stated_rate("pair_reductions", v.extract()?)?,
-                    "bulk_reductions" => r.bulk_reductions = stated_rate("bulk_reductions", v.extract()?)?,
-                    "issue" => r.issue = stated_rate("issue", v.extract()?)?,
-                    "fused" => r.fused = stated_rate("fused", v.extract()?)?,
-                    other => return Err(val_err(format!("unknown Rates field {other:?}"))),
+            $(#[getter] fn $before(&self) -> Option<f64> { self.inner.$before.map(Rate::get) })+
+            $(#[getter] fn $required(&self) -> f64 { self.inner.$required.get() })+
+            $(#[getter] fn $after(&self) -> Option<f64> { self.inner.$after.map(Rate::get) })+
+
+            #[pyo3(signature = (**kwargs))]
+            fn _replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                let mut inner = self.inner;
+                if let Some(kw) = kwargs {
+                    for (k, v) in kw.iter() {
+                        let name: String = k.extract()?;
+                        match name.as_str() {
+                            $(stringify!($before) => inner.$before = stated_rate(&name, v.extract()?)?,)+
+                            $(stringify!($required) => inner.$required = rate_of(&name, v.extract()?)?,)+
+                            $(stringify!($after) => inner.$after = stated_rate(&name, v.extract()?)?,)+
+                            other => return Err(val_err(format!("unknown Rates field {other:?}"))),
+                        }
+                    }
                 }
+                Ok(Self { inner })
+            }
+
+            fn __len__(&self) -> usize { Self::COUNT }
+
+            fn __getitem__(&self, idx: isize) -> PyResult<Option<f64>> {
+                let i = if idx < 0 { Self::COUNT as isize + idx } else { idx };
+                self.as_vec().get(i as usize).copied().ok_or_else(|| PyIndexError::new_err("Rates index out of range"))
+            }
+
+            fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let tuple = PyTuple::new(py, self.as_vec())?;
+                tuple.call_method0("__iter__")
+            }
+
+            fn __hash__(&self) -> u64 {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for v in self.as_vec() {
+                    hash_opt_f64(&mut h, v);
+                }
+                h.finish()
+            }
+
+            fn __repr__(&self) -> String {
+                format!("{:?}", self.inner)
+            }
+
+            fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                let cls = py.get_type::<PyRates>();
+                let args = PyTuple::new(py, self.as_vec())?;
+                (cls, args).into_pyobject(py)
             }
         }
-        Ok(Self { inner: r })
-    }
-
-    fn __len__(&self) -> usize { 20 }
-
-    fn __getitem__(&self, idx: isize) -> PyResult<Option<f64>> {
-        let arr = self.as_vec();
-        let i = if idx < 0 { 20 + idx } else { idx };
-        if !(0..20).contains(&i) {
-            return Err(PyIndexError::new_err("Rates index out of range"));
-        }
-        Ok(arr[i as usize])
-    }
-
-    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let tuple = PyTuple::new(py, self.as_vec())?;
-        tuple.call_method0("__iter__")
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyRates>>()
-            .is_ok_and(|o| self.inner == o.inner)
-    }
-
-    fn __hash__(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for v in self.as_vec() {
-            hash_opt_f64(&mut h, v);
-        }
-        h.finish()
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let cls = py.get_type::<PyRates>();
-        let args = PyTuple::new(py, self.as_vec())?;
-        (cls, args).into_pyobject(py)
-    }
+    };
 }
+
+rate_fields!(
+    [tensor, tf32, eight, nvfp4, nvfp4_k96, cuda, special, shared, kept, integer, multiply_adds, device, l2, reductions],
+    [partial_reductions, whole_reductions],
+    [pair_reductions, bulk_reductions, issue, fused]
+);
 
 #[pyclass(name = "UnitSeconds", module = "_rime", frozen)]
 #[derive(Clone, Copy)]

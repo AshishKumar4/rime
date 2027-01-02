@@ -1,7 +1,20 @@
 //! The same lifetime graph is packed into two disjoint address spaces.
 //! A loop occupies one contiguous subregion in each, for exactly one turn.
 
-use crate::{Access, AccessKind, Memory, Plan, PlanError, Program, Violation, check};
+use crate::{Access, AccessKind, Arena, Memory, Plan, PlanError, Program, Violation, check_in};
+
+#[derive(Clone, Copy, Default)]
+pub struct Arenas {
+    pub local: Arena,
+    pub exchanged: Arena,
+}
+
+impl Arenas {
+    fn can_lend(self) -> bool {
+        self.local.space == self.exchanged.space
+            && self.exchanged.alignment.get().is_multiple_of(self.local.alignment.get())
+    }
+}
 
 /// One placement per turn, independent of the addresses bound at replay.
 /// The two plans use the same tensor numbers and ordering. Each child adds
@@ -63,8 +76,12 @@ impl Placement {
     /// argument gives each child arena's size without lending, in split
     /// order. Return the corresponding size for this frame as well.
     pub fn make(local: &Program, exchanged: &Program, children: &[u64]) -> Result<(Self, u64), PlanError> {
-        let mut plan = crate::plan(local)?;
-        let mut fixed = crate::plan::with_waits(exchanged, plan.waits.clone())?;
+        Self::make_in(local, exchanged, children, Arenas::default())
+    }
+
+    pub fn make_in(local: &Program, exchanged: &Program, children: &[u64], arenas: Arenas) -> Result<(Self, u64), PlanError> {
+        let mut plan = crate::plan_in(local, arenas.local)?;
+        let mut fixed = crate::plan::with_waits(exchanged, plan.waits.clone(), arenas.exchanged)?;
         // Smaller children can change the packing order and make a parent
         // bigger. The original offsets remain feasible for every shrunken
         // interval. Keep them as a candidate up to and including the root.
@@ -78,7 +95,7 @@ impl Placement {
         }
         let before = match original {
             Some(wide) => {
-                let (base_offsets, base_bytes) = crate::plan::pack_with_waits(&wide, &plan.waits)?;
+                let (base_offsets, base_bytes) = crate::plan::pack_with_waits(&wide, &plan.waits, arenas.local)?;
                 if base_bytes < plan.bytes {
                     plan.offsets = base_offsets;
                     plan.bytes = base_bytes;
@@ -87,11 +104,15 @@ impl Placement {
             }
             None => plan.bytes,
         };
-        let mut borrowed = if plan.bytes == 0 { Vec::new() } else { crate::plan::lend(local, exchanged, &mut fixed)? };
+        let mut borrowed = if plan.bytes > 0 && arenas.can_lend() {
+            crate::plan::lend(local, exchanged, &mut fixed, arenas.exchanged)?
+        } else {
+            Vec::new()
+        };
         if !borrowed.is_empty() {
             let mut remaining = local.clone();
             for &slot in &borrowed { remaining.tensors[slot] = Memory::Elsewhere; }
-            let smaller = crate::plan::with_waits(&remaining, plan.waits.clone())?;
+            let smaller = crate::plan::with_waits(&remaining, plan.waits.clone(), arenas.local)?;
             if smaller.bytes < plan.bytes {
                 plan = smaller;
             } else {
@@ -104,6 +125,11 @@ impl Placement {
     /// Install the proposed assignment, then verify both placements against
     /// their actual accesses. Only private ordinary workspace can move.
     pub fn check(&self, local: &mut Program, exchanged: &mut Program) -> Result<(), Violation> {
+        self.check_in(local, exchanged, Arenas::default())
+    }
+
+    pub fn check_in(&self, local: &mut Program, exchanged: &mut Program, arenas: Arenas) -> Result<(), Violation> {
+        if !self.borrowed.is_empty() && !arenas.can_lend() { return Err(Violation::Shape); }
         for &slot in &self.borrowed {
             let a = local.tensors.get_mut(slot).ok_or(Violation::Shape)?;
             let b = exchanged.tensors.get_mut(slot).ok_or(Violation::Shape)?;
@@ -112,8 +138,8 @@ impl Placement {
             }
             std::mem::swap(a, b);
         }
-        check(local, &self.local)?;
-        check(exchanged, &self.exchanged)?;
+        check_in(local, &self.local, arenas.local)?;
+        check_in(exchanged, &self.exchanged, arenas.exchanged)?;
         if self.local.waits != self.exchanged.waits {
             return Err(Violation::Shape);
         }
@@ -162,7 +188,8 @@ impl Assembly {
         }
     }
 
-    /// Summarize accesses after each contributing write (whole write or partial view write).
+    /// Summarize cumulative initialization for placement. The final all-bit
+    /// certifies the contributing sequence, never a physical overwrite by the last writer.
     /// `Assembly::dependency` barriers carry `Write { reads: false, all: false }` and never
     /// advance coverage. All writers still conflict, so they stay ordered before full coverage.
     pub fn apply(&mut self, accesses: &mut [Access]) {
@@ -304,20 +331,97 @@ fn scratch_accesses(views: &[(ScratchView, bool)], bytes: impl Fn(usize) -> u64)
     accesses
 }
 
-/// A kernel reads its arguments, updates its aliases and accumulators,
-/// writes its remaining results and touches the regions in its scratch ABI.
+/// Which bytes a result owns before its kernel runs. A reduction adds
+/// into its own zeroed destination. An update reads and overwrites the
+/// exact operand allocation. The two contracts are mutually exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Fresh,
+    Accumulate,
+    Update { operand: usize },
+}
+
+/// Physical writes introduced by a launch, including the edges from
+/// every initializing fill. Both offline and live graph construction
+/// consume the same ordered effects.
+pub struct LaunchEffects {
+    pub initialize: Vec<Access>,
+    pub execute: Vec<Access>,
+}
+
 pub fn launch(
     args: &[usize],
     rets: &[usize],
-    zeroed: &[usize],
+    clear: impl IntoIterator<Item = usize>,
     scratch: &[(ScratchView, bool)],
     bytes: impl Fn(usize) -> u64,
-) -> Vec<Access> {
-    let results = rets.iter().map(|&slot| {
-        if zeroed.contains(&slot) || args.contains(&slot) { update(slot) } else { write(slot) }
-    });
-    let inputs = args.iter().filter(|id| !rets.contains(id)).map(|&slot| read(slot));
-    inputs.chain(results).chain(scratch_accesses(scratch, bytes)).collect()
+) -> Result<LaunchEffects, &'static str> {
+    let mut destinations: Vec<_> = rets.iter().map(|slot| {
+        args.iter().position(|a| a == slot)
+            .map_or(Destination::Fresh, |operand| Destination::Update { operand })
+    }).collect();
+    for index in clear {
+        let mode = destinations.get_mut(index).ok_or("an initializer has no destination")?;
+        if *mode != Destination::Fresh { return Err("an accumulator must own an exclusive destination"); }
+        *mode = Destination::Accumulate;
+    }
+    let mut initialize = Vec::new();
+    let mut execute = Vec::with_capacity(args.len() + rets.len() + scratch.len());
+    execute.extend(args.iter().filter(|id| !rets.contains(id)).map(|&slot| read(slot)));
+    for (&slot, mode) in rets.iter().zip(destinations) {
+        execute.push(match mode {
+            Destination::Fresh => write(slot),
+            Destination::Accumulate => {
+                initialize.push(write(slot));
+                update(slot)
+            }
+            Destination::Update { operand } => update(args[operand]),
+        });
+    }
+    execute.extend(scratch_accesses(scratch, bytes));
+    Ok(LaunchEffects { initialize, execute })
+}
+
+/// The destination of one batch of exclusive cache writes. Each live
+/// descriptor names the number of keys read, its logical start and the
+/// physical page of the next key. Rings dedicate one row to each stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CacheRows {
+    Ring { streams: u32, length: u32 },
+    Paged { pages: u32, size: u32 },
+}
+
+impl CacheRows {
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Ring { streams, length } => (streams, length),
+            Self::Paged { pages, size } => (pages, size),
+        }
+    }
+
+    /// These are addresses in the cache, independent of how many rows
+    /// are being written this turn. Disjointness is checked before launch.
+    pub fn destinations(self, rows: &[[u32; 3]], into: &mut [u32]) -> Result<(), &'static str> {
+        let (pages, width) = self.dimensions();
+        let count = pages.checked_mul(width).filter(|&n| n != 0).ok_or("invalid cache shape")?;
+        if rows.len() > into.len() { return Err("more cache writes than update rows"); }
+        // Stream index is already injective. Only pages need a collision check.
+        let mut used = matches!(self, Self::Paged { .. }).then(|| std::collections::HashSet::with_capacity(rows.len()));
+        for (i, &[reads, start, physical]) in rows.iter().enumerate() {
+            let page = match self {
+                Self::Ring { .. } => u32::try_from(i).map_err(|_| "stream index overflow")?,
+                Self::Paged { .. } => physical,
+            };
+            if page >= pages { return Err("cache write outside the page allocation"); }
+            let offset = (u64::from(start) + u64::from(reads)) % u64::from(width);
+            let row = page * width + offset as u32;
+            if used.as_mut().is_some_and(|set| !set.insert(row)) { return Err("two live writes to one cache row"); }
+            into[i] = row;
+        }
+        // Scatter excludes every out-of-domain start, including padding.
+        into[rows.len()..].fill(count);
+        Ok(())
+    }
 }
 
 /// An external call reads its non-aliased inputs, updates its aliased outputs in place, and writes
@@ -364,4 +468,26 @@ pub fn alternatives(arms: &[Vec<Access>], last: &mut [Access]) {
             *access = write(access.tensor);
         }
     }
+}
+
+#[test]
+fn initialization_uses_the_destination_and_cache_rows_are_exclusive() {
+    let effects = launch(&[0, 1], &[2], [0], &[], |_| 0).unwrap();
+    let output = Memory::Workspace { bytes: 48, least: 48 };
+    let p = Program {
+        tensors: vec![Memory::Elsewhere, Memory::Elsewhere, output],
+        ops: vec![effects.initialize, effects.execute, vec![read(2)]],
+    };
+    let planned = crate::plan(&p).unwrap();
+    assert_eq!(planned.waits, [vec![], vec![0], vec![1]]);
+    assert!(launch(&[1], &[1], [0], &[], |_| 0).is_err());
+    let pages = CacheRows::Paged { pages: 4, size: 3 };
+    let mut dest = [0; 3];
+    pages.destinations(&[[3, 2, 1], [1, 4, 3]], &mut dest).unwrap();
+    assert_eq!(dest, [5, 11, 12]);
+    assert!(pages.destinations(&[[3, 2, 0], [1, 4, 0]], &mut dest).is_err());
+    assert!(pages.destinations(&[[0, 0, 4]], &mut dest).is_err());
+    let rings = CacheRows::Ring { streams: 3, length: 3 };
+    rings.destinations(&[[3, 2, 0], [1, 4, 0]], &mut dest).unwrap();
+    assert_eq!(dest, [2, 5, 9]);
 }

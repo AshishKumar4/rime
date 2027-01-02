@@ -37,7 +37,7 @@ use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan, compile_rows_ke
 use crate::stage4_walk::WalkPlan;
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload, KernelArgBinding,
-    KernelLaunchSpec, KernelMetrics, ScratchBufferSpec, ScratchZeroRegion,
+    KernelLaunchSpec, KernelMetrics, OutputAlias, ScratchBufferSpec, ScratchZeroRegion,
 };
 use crate::XlaError;
 
@@ -48,6 +48,24 @@ pub struct CompiledKernel {
     pub response: CompileKernelResponse,
     /// What a runtime of Rime's own launches (one entry per launch in `response.launches`).
     pub emitted: Vec<EmittedKernel>,
+}
+
+impl CompiledKernel {
+    /// Project the source of each retained result through its producing
+    /// launches. The caller chooses whether to donate an optional source.
+    /// Required updates instead need a copy when the source remains live.
+    pub fn updates<'a>(&'a self, aliases: &'a [OutputAlias]) -> impl Iterator<Item = (usize, usize, bool)> + 'a {
+        aliases.iter().map(|alias| {
+            let required = self.emitted.iter().any(|stage| {
+                stage.kernel.formal_abi.allowed_aliases.iter().any(|rule| {
+                    rule.required
+                        && stage.results.get(usize::from(rule.ret_index)) == Some(&alias.result_index)
+                        && stage.operands.get(usize::from(rule.arg_index)) == Some(&alias.operand_index)
+                })
+            });
+            (alias.result_index as usize, alias.operand_index as usize, required)
+        })
+    }
 }
 
 /// A kernel with the ABI its launches follow, on any tensors that ABI accepts: one launch of a composite.

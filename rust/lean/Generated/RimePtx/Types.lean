@@ -42,6 +42,7 @@ inductive rime_cute.copy.TmaSpecError where
 | ElementStrideOutOfRange : Std.U32 → Std.U32 → rime_cute.copy.TmaSpecError
 | NanOobRequiresFloatType : rime_cute.copy.TmaSpecError
 | InterleaveB32RequiresSwizzleB32 : rime_cute.copy.TmaSpecError
+| DataTypeLayoutInvalid : rime_cute.copy.TmaSpecError
 | GlobalAddressMisaligned : Std.U64 → rime_cute.copy.TmaSpecError
 | NonCanonicalUnusedSlot : Std.U32 → rime_cute.copy.TmaSpecError
 | ArithmeticOverflow : rime_cute.copy.TmaSpecError

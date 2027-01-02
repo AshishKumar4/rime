@@ -1,0 +1,108 @@
+---
+title: Architecture and compiler pipeline
+description: How Rime unifies layout algebra (rime-cute), multi-CTA scheduling (TiledProgram), target-parameterized SSA/PTX optimization (codegen/opt/), and protocol/overlap auditing at the single certify_kernel funnel.
+---
+
+import BankSwizzle from '../../../components/diagrams/BankSwizzle.astro';
+import LiveRanges from '../../../components/diagrams/LiveRanges.astro';
+import OverlapAudit from '../../../components/diagrams/OverlapAudit.astro';
+import SingleFunnel from '../../../components/diagrams/SingleFunnel.astro';
+
+Rime separates pure compiler logic into nine `#![forbid(unsafe_code)]` Rust crates that need neither CUDA nor Python at build time, while confining C++ solvers, POSIX syscalls, XLA, PJRT, and CUDA calls to narrow boundary crates verified with Verus, Miri, and Kani.
+
+## Why hand-rolled per-kernel PTX breaks down
+
+Writing separate imperative PTX emitters for GEMM, FlashAttention, linear recurrences, and row reductions across Ampere (`mma.sync` + `cp.async`), Hopper (`wgmma` + TMA), Blackwell (`tcgen05.mma` + TMEM + 2-CTA clusters), and Cloud TPU creates combinatorial maintenance failure:
+
+- Every family re-implements shared-memory swizzle formulas, descriptor bit-packing, mbarrier ring turns, and bounds guards independently.
+- An instruction-level improvement (such as hoisting loop-invariant address math or coalescing live register intervals to eliminate local spills) only fixes the one emitter that received the patch.
+- Subtle synchronization bugs (a missing `fence.proxy.async` before reusing a TMA ring slot, or an `mbarrier.expect_tx` byte count mismatch) hide inside raw string templates until they corrupt outputs on silicon.
+
+Rime eliminates per-family PTX silos by composing three shared layers across all kernel families and targets: **`rime-cute`**, **`TiledProgram`**, and the single **`certify_kernel`** optimization and audit funnel.
+
+<SingleFunnel />
+
+## Layer 1: Algebraic layouts and swizzles (`rime-cute`)
+
+`rime-cute` (`#![forbid(unsafe_code)]`, zero dependencies) implements CuTe's hierarchical layout algebra in total, overflow-checked integer arithmetic extracted directly to Lean 4:
+
+- **Hierarchical layouts (`IntTuple`, `FlatLayout`, `Layout`):** represent arbitrary multi-dimensional thread, tile, shared-memory, and global-memory mappings and transform them algebraically via `compose`, `complement`, `coalesce`, `logical_divide`, `zipped_divide`, and `logical_product`.
+- **Conflict-free shared-memory swizzles (`Swizzle`, `SwizzleMode`):** Hopper and Blackwell tensor cores read 8-row tiles of 16-byte atoms from shared memory. In an unswizzled row-major layout, all 8 rows of one column hit the same 4-byte shared-memory banks, serializing loads into an 8-way bank conflict. `SwizzleMode::B128` (`Swizzle<3, 4, 3>`) XORs the 16-byte atom column with `row mod 8`, routing all 8 rows to 32 completely distinct 4-byte banks (`Rime.Ptx.swizzle_banks`).
+- **Sub-byte block-scale layouts and overlay storage (`subbyte`, `storage`):** `blackwell_scale_factor_layout_128x4` computes the 512-byte Blackwell FP4/MXFP8 block-scale permutation bijectively (`Rime.Cute.blackwell_scale_factor_flat_128x4_spec`), while `SmemStorage` packs 128-byte-aligned tiles and overlays disjoint-lifetime buffers without overlap.
+- **Hardware descriptor agreement:** `encode_smem_matrix_desc` and `encode_tcgen05_smem_desc` are proved directly against `nvgpu-lean`'s `NV.Async.Wgmma.Desc.decode` and `NV.Async.Tcgen05` decoders, so descriptor bit-packing cannot drift from hardware decoding.
+
+For worked coordinate tables, complement/compose derivations, `SmemStorage` overlays, and 2-CTA TMEM column geometry, read [CuTe layout algebra and TiledProgram](/guides/cute-layouts-and-schedules/).
+
+<BankSwizzle />
+
+## Layer 2: Device-agnostic schedules (`TiledProgram` in `rime-schedule`)
+
+`rime-schedule` (`#![forbid(unsafe_code)]`) layers `TiledProgram` directly over `KernelSchedule` with zero NVIDIA-specific assumptions:
+
+- **`GridRemap`:** bijective logical CTA coordinate remaps including L2-banded tile swizzling (`SwizzleGroup`) for shared weight/KV cache locality and longest-first causal attention scheduling (`CausalBandPartition`).
+- **`ViewTileMap`:** linear global-to-tile window maps over grid axes and loop depths that mechanically verify disjoint output tile ownership across CTAs (unless explicitly combined via `DrainMode::ReduceAdd`) and detect edge tiles requiring tail bounds.
+- **`TileOpAttachment` and `PhysicalSmemLayout`:** attach reductions (`Sum`, `Max`, `OnlineSoftmax`), elementwise prologue/epilogue `Hook` programs, and lifetime-checked physical shared-memory overlays.
+
+Two backends lower the exact same `TiledProgram` IR:
+
+- **NVIDIA GPUs (`rime-ptx::codegen::cute::schedule`):** lowers copies, barriers, and contractions across `sm_80` (`mma.sync` + `cp.async`), `sm_90a` (`wgmma` + TMA), `sm_100a`/`sm_103a` (`tcgen05.mma` + TMEM + 2-CTA), and `sm_120a`.
+- **Google Cloud TPUs (`rime-mosaic-tpu`):** lowers the same `KernelSchedule` / `TiledProgram` IR to XLA:TPU Mosaic MLIR (`v5e`, `v5p`, `v6e`, `tpu7x`) using `rime-facts` TPU specs and `rime-cute` VMEM `(8, 128)` VREG tile layouts.
+
+## Layer 3: Unified SSA/PTX optimizer and `certify_kernel` funnel (`rime-ptx`)
+
+Every NVIDIA kernel across `sm_80` through `sm_120a` constructs a typed `PtxKernel`/`PtxStmt` IR (never hand-concatenated unchecked PTX strings) and exits through **one** function: `certify_kernel`. No kernel can reach `ptxas` or a CUDA launch without passing all three stages inside `certify_kernel`.
+
+### 1. Target-parameterized post-lowering SSA/PTX optimizer (`codegen::opt::optimize_kernel`)
+
+Before printing text, `optimize_kernel` runs `audit_kernel_ir` (so malformed dead statements still surface loudly), lifts the typed body into an SSA CFG (`cfg::Function::lift`), and executes nine passes in fixed order, parameterized solely by `NvidiaTargetFacts` (zero `TargetSm::Sm*` forks):
+
+| Pass | Transformation | Concrete effect on emitted PTX |
+|---|---|---|
+| `analysis::retain_bounds` | Pins bounds/index anchors when scratch buffers are present | Prevents dead-code removal from erasing scratch bounds checks |
+| `memory::idle_barriers` | Eliminates barriers separating zero conflicting memory or register effects | Removes back-to-back or redundant `bar.sync` instructions across fused hooks |
+| `convergence::common_prefixes` | Factors identical prefix statements out of both arms of an `if`/`else` diamond | Cuts duplicated address math and reduces I-cache footprint in divergent tails |
+| `convergence::test_ahead` | Simplifies loop-entry and exit predicate guards | Avoids redundant predicate recomputation on empty/short loops |
+| `placement::loops` | Hoists loop-invariant address bases, strides, and TMA/MMA descriptor updates above loop headers | Keeps inner K-loops focused on tensor-core issue and TMA refills |
+| `gvn::dominated` | Eliminates redundant computations dominated by an identical SSA value | Removes duplicate index divides, masks, and pointer offsets across basic blocks |
+| `gvn::simplify` | Algebraic identities, strength reductions (`mul` by powers of two, affine guard identities), and address folding | Collapses multi-instruction index chains into single `mad`/`add` forms |
+| `analysis::remove_dead` + `placement::sink` | Deletes unused values and sinks definitions closer to their consumer block | Shortens live ranges across K-loops so registers free before MMA accumulators allocate |
+| `coalesce::allocate` | Computes closed live intervals (source and destination at the same instruction overlap) and colors virtual registers onto minimal physical names | Eliminates register spills while preserving exact SSA semantics (`Rime/Ptx/Opt.lean` proves the CFG live-interval allocation and loop-cut invariants) |
+
+### 2. Static IR, ABI, and transaction verification
+
+- **`audit_kernel_ir`:** verifies register declarations, operand widths, and strict PTX vocabulary after optimization.
+- **`static_buffer_starts`:** derives exact per-buffer start alignments statically in $O(|\text{IR}|)$ from TMA interleave modes (16B default, 32B for `B32` interleave) and the widest global transfer (`ld`/`st`/`cp.async`/`red`/`atom`) reachable from each parameter, preserving alias equivalence across `storage_slot`.
+- **`check_transactions`:** verifies every `mbarrier.expect_tx` byte count matches the TMA box transfers feeding that barrier.
+- **`verify_ptx_header_matches_abi`:** binds `formal_abi.ptx_blake3` to the exact emitted PTX text so launch descriptors and binaries cannot disagree.
+
+### 3. Abstract-interpreter protocol and overlap audit (`audit_protocol`, `pipeline.rs`)
+
+Under `cargo test` and `RIME_AUDIT=1`, `certify_kernel` executes the emitted kernel on whole clusters over ABI-derived boundary extents (below, at, and past one tile, across multiple barrier parity wraps) with **unknown tensor values** so synchronization that accidentally depends on tensor data is rejected immediately.
+
+Happens-before race checking tracks generic memory, async proxy memory, and Blackwell TMEM separately, catching wrong mbarrier arrival/byte counts, double-completed barriers before poll, reused ring slots before readers finish, missing proxy or `tcgen05` fences, register reuse under live async ops, and unbalanced TMEM allocations.
+
+Because a kernel that waits for every copy immediately after issuing it is race-free yet slow, `codegen/pipeline.rs` simultaneously enforces **five mandatory overlap rules** with zero exemptions, judged from each issuer's observed happens-before vector clock (`Knowledge`):
+
+| Overlap rule | Passes when | Fails when (rejected as `EmitError::Internal`) |
+|---|---|---|
+| **`needed-waits`** | Every load or MMA waits only on events that free its destination memory, produce its source operands, compute its address, or precede it in queue order | A producer TMA waits on an unrelated epilogue barrier, or an MMA stalls on a stage it does not read |
+| **`loads-in-flight`** | Every tiled load loop keeps at least two batches in flight concurrently whenever a second stage fits in `facts.max_smem_bytes` | A loop issues TMA stage `k`, immediately waits on stage `k`'s mbarrier, and only then issues stage `k + 1` (single-stage serialization) |
+| **`live-buffers`** | Every allocated SMEM ring stage and every rounded TMEM accumulator column range holds live values simultaneously with the rest at some point | A kernel allocates a 4-stage ring or double-buffered TMEM (512 cols) but only ever populates 1 stage or half of TMEM |
+| **`release-before-store`** | A warp releases its TMEM tile immediately after its final `tcgen05.ld` before issuing global epilogue stores | A warp performs global `st.global` writes between its last TMEM load and `tcgen05.commit`/release, holding TMEM hostage across DRAM latency |
+| **`coalesced-stores`** | Contiguous 16-byte-aligned global stores use vector `v4.b32`/`b128` stores (and vector reductions where the target supports them) | A lane issues four back-to-back scalar 4-byte stores covering one 16-byte aligned slice |
+
+Isolated `ptxas` and `nvdisasm` subprocesses then assemble the certified PTX and parse the resulting ELF64 CUBIN for register counts, stack spills, and SASS without build-time CUDA linkage.
+
+<LiveRanges />
+
+<OverlapAudit />
+
+## Workspace crate map
+
+See [Crates, targets, and Python API](/reference/crates-and-targets/) for the complete safe-core vs audited-boundary dependency graph, all 19 workspace crates, explicit `TargetSm` variants, and `_rime` Python exports.
+
+## Next
+
+- Dive into layout math and multi-target lowering in [CuTe layout algebra and TiledProgram](/guides/cute-layouts-and-schedules/).
+- Explore global optimization and optimality certificates in [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/).
+- Read how Stage 5 and Stage 6 execute whole steps on GPUs in [Stage 5 XLA pass and Stage 6 CUDA graphs](/guides/replacing-xla/).

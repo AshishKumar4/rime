@@ -1,0 +1,48 @@
+---
+// The frame every drawing on the docs pages sits in, and the switch between its views.
+// A view is the figure's data-view, so each drawing says in CSS what a view shows and the
+// page already holds them all.
+import '../../styles/diagrams.css';
+
+interface Props {
+	/** What the drawing shows, for a reader who cannot see it. */
+	label: string;
+	/** The views to switch between, by key, and the one shown first. */
+	views?: Record<string, string>;
+	view?: string;
+}
+const { label, views, view } = Astro.props;
+---
+
+<figure class="dg not-content" role="group" aria-label={label} data-view={view}>
+	{
+		views && (
+			<div class="dg-tabs">
+				{Object.entries(views).map(([key, text]) => (
+					<button type="button" data-show={key} aria-pressed={String(key === view)}>
+						{text}
+					</button>
+				))}
+			</div>
+		)
+	}
+	<slot />
+</figure>
+
+<script>
+	// Nothing moves out of sight: a drawing runs only while some of it shows.
+	const seen = new IntersectionObserver(
+		(entries) => entries.forEach(({ target, isIntersecting }) => target.classList.toggle('is-live', isIntersecting)),
+		{ rootMargin: '80px' },
+	);
+	for (const figure of document.querySelectorAll<HTMLElement>('.dg')) {
+		seen.observe(figure);
+		const tabs = [...figure.querySelectorAll<HTMLButtonElement>('.dg-tabs > [data-show]')];
+		for (const tab of tabs) {
+			tab.addEventListener('click', () => {
+				figure.dataset.view = tab.dataset.show;
+				for (const other of tabs) other.setAttribute('aria-pressed', String(other === tab));
+			});
+		}
+	}
+</script>

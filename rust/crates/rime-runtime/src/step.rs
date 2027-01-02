@@ -198,9 +198,20 @@ impl Frame {
 
 #[derive(Clone)]
 pub(crate) struct Node {
-    /// Keep the original ranges for alias checks. Only scheduling and liveness merge views.
+    /// Only this operation's physical accesses, before assembly joins views.
     pub(crate) accesses: Vec<Access>,
+    initialization: Option<Vec<Access>>,
     pub(crate) action: Action,
+}
+
+impl Node {
+    pub(crate) fn for_placement(&self) -> &[Access] {
+        self.initialization.as_deref().unwrap_or(&self.accesses)
+    }
+
+    fn initialization_mut(&mut self) -> &mut Vec<Access> {
+        self.initialization.get_or_insert_with(|| self.accesses.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -731,11 +742,19 @@ impl Step {
         header: Value,
         byte_offset: u64,
     ) -> Result<Value, RuntimeError> {
+        self.dynamic_work_words(header, byte_offset, 1)
+    }
+
+    /// Adjacent header fields are one input for kernels consuming a tuple
+    /// of counters (e.g. active token and expert counts).
+    pub fn dynamic_work_words(
+        &mut self, header: Value, byte_offset: u64, words: u64,
+    ) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[header])?;
         if self.slots[slots[0]].dynamic_slot != DynamicSlot::Header {
             return Err(RuntimeError::OutOfScope);
         }
-        self.view_from(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
+        self.view_from(header, byte_offset, BufferDType::U32, &[words], size_of::<u32>() as u64)
     }
 
     fn dynamic_work_tables_value(&self) -> Result<Value, RuntimeError> {
@@ -773,6 +792,16 @@ impl Step {
         index: u32,
         dtype: BufferDType,
     ) -> Result<Value, RuntimeError> {
+        self.dynamic_work_aux_view(index, 1, dtype)
+    }
+
+    /// A live vector in the same graph-owned auxiliary table as extents.
+    pub fn dynamic_work_aux_view(
+        &mut self, index: u32, count: u32, dtype: BufferDType,
+    ) -> Result<Value, RuntimeError> {
+        if index.checked_add(count).is_none_or(|end| end > self.dynamic_tables.aux) {
+            return Err(RuntimeError::Buffers("dynamic work auxiliary range exceeds the table".into()));
+        }
         if dtype.element_bytes() != size_of::<u32>() as u64 {
             return Err(RuntimeError::Buffers(format!(
                 "dynamic work aux field dtype {dtype:?} is not 4 bytes"
@@ -792,7 +821,7 @@ impl Step {
             ))
         })?;
         let base = self.dynamic_work_tables_value()?;
-        self.view_from(base, offset, dtype, &[1], size_of::<u32>() as u64)
+        self.view_from(base, offset, dtype, &[u64::from(count)], size_of::<u32>() as u64)
     }
 
     /// Views the `U32[rows * 3]` row-KV descriptor table at the start of the dynamic-work tables.
@@ -939,11 +968,12 @@ impl Step {
             }
             views.push((view, spec.needs_initialized));
         }
-        let zeroed: Vec<usize> = kernel.zeroed().map(|index| rets[index]).collect();
-        for &slot in &zeroed {
-            self.push(vec![write(slot)], Action::Fill { slot, byte: 0, span: None });
+        let effects = rime_graph::placement::launch(&args, &rets, kernel.zeroed(), &views, |slot| self.slots[slot].bytes)
+            .map_err(|why| RuntimeError::Buffers(why.into()))?;
+        for edge in effects.initialize {
+            self.push(vec![edge], Action::Fill { slot: edge.tensor, byte: 0, span: None });
         }
-        let accesses = rime_graph::placement::launch(&args, &rets, &zeroed, &views, |slot| self.slots[slot].bytes);
+        let accesses = effects.execute;
         let kernel = kernel.clone();
         let operands = |slots: Vec<usize>, contracts: Vec<BufferContract>| -> Vec<Operand> {
             let pairs = slots.into_iter().zip(contracts);
@@ -1637,7 +1667,7 @@ impl Step {
             }
         }
         let last = last.ok_or(RuntimeError::OutOfScope)?;
-        rime_graph::placement::alternatives(&definite, &mut last.accesses);
+        rime_graph::placement::alternatives(&definite, last.initialization_mut());
         Ok(())
     }
 
@@ -1747,10 +1777,10 @@ impl Step {
         let (_, slots) = self.operands(&stacks.iter().map(|(v, _)| *v).collect::<Vec<_>>())?;
         self.repeat(count, body)?;
         let frame = self.innermost();
-        let Some(Node { accesses, action: Action::Loop { until: Until::Turns(_), .. } }) = frame.nodes.last_mut()
+        let Some(node @ Node { action: Action::Loop { until: Until::Turns(_), .. }, .. }) = frame.nodes.last_mut()
         else { return Err(RuntimeError::OutOfScope) };
         frame.assembly.begin(slots.into_iter().zip(stacks.iter().map(|(_, n)| *n)));
-        frame.assembly.apply(accesses);
+        frame.assembly.apply(node.initialization_mut());
         Ok(())
     }
 
@@ -2038,14 +2068,17 @@ impl Step {
             tokens.dedup();
             accesses.extend(tokens.into_iter().map(read));
         }
-        if !self.innermost().assembly.is_empty()
-            && matches!(action, Action::Launch { .. } | Action::Fill { .. })
-        {
-            accesses = of_whole(&accesses, &self.slots);
-        }
-        let frame = self.innermost();
-        frame.assembly.apply(&mut accesses);
-        frame.nodes.push(Node { accesses, action });
+        let initialization = if frame.assembly.is_empty() {
+            None
+        } else {
+            let mut summary = match action {
+                Action::Launch { .. } | Action::Fill { .. } => of_whole(&accesses, &self.slots),
+                _ => accesses.clone(),
+            };
+            self.innermost().assembly.apply(&mut summary);
+            Some(summary)
+        };
+        self.innermost().nodes.push(Node { accesses, initialization, action });
     }
 
     /// The shapes and slots of `values`, each of which must be of this step and still in scope.
@@ -2089,7 +2122,7 @@ impl Drop for OpenLoop<'_> {
 /// It uses what a slot held before where a turn reads the slot before it has surely written all of it. One
 /// that may take no turns (`runs` false) may write what a turn writes, but surely writes nothing.
 fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
-    let ops: Vec<_> = body.nodes.iter().map(|node| of_whole(&node.accesses, slots)).collect();
+    let ops: Vec<_> = body.nodes.iter().map(|node| of_whole(node.for_placement(), slots)).collect();
     let external = |i: usize| slots[i].frame != body.id || slots[i].tensor.is_some();
     rime_graph::placement::outside(ops.iter().map(Vec::as_slice), external, runs)
 }

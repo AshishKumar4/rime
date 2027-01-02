@@ -1,6 +1,6 @@
 use crate::bound::heaviest_together;
 use crate::order::Order;
-use crate::{Bound, Memory, Plan, Program, aligned};
+use crate::{Arena, Bound, Memory, Plan, Program, aligned};
 
 /// Why a program has no plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,13 +43,17 @@ impl std::error::Error for PlanError {}
 
 /// The plan of `program`. See the crate's documentation for what it guarantees.
 pub fn plan(program: &Program) -> Result<Plan, PlanError> {
-    let users = users(program)?;
-    let waits = waits(program);
-    place_users(program, users, waits)
+    plan_in(program, Arena::default())
 }
 
-pub(super) fn with_waits(program: &Program, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
-    place_users(program, users(program)?, waits)
+pub fn plan_in(program: &Program, arena: Arena) -> Result<Plan, PlanError> {
+    let users = users(program)?;
+    let waits = waits(program);
+    place_users(program, users, waits, arena)
+}
+
+pub(super) fn with_waits(program: &Program, waits: Vec<Vec<usize>>, arena: Arena) -> Result<Plan, PlanError> {
+    place_users(program, users(program)?, waits, arena)
 }
 
 struct WorkspaceTensor {
@@ -60,15 +64,15 @@ struct WorkspaceTensor {
 
 /// Packs workspace offsets with precomputed `waits` without solving Dinic's lower bound, for
 /// candidate comparison where only `(offsets, bytes)` are used.
-pub(super) fn pack_with_waits(program: &Program, waits: &[Vec<usize>]) -> Result<(Vec<u64>, u64), PlanError> {
+pub(super) fn pack_with_waits(program: &Program, waits: &[Vec<usize>], arena: Arena) -> Result<(Vec<u64>, u64), PlanError> {
     let users = users(program)?;
-    let tensors = workspace_tensors(program, &users)?;
+    let tensors = workspace_tensors(program, &users, arena)?;
     let sizes: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.bytes)).collect();
     let after = lifetimes(waits, &users, &sizes);
     pack(program.tensors.len(), sizes, &after)
 }
 
-fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<WorkspaceTensor>, PlanError> {
+fn workspace_tensors(program: &Program, users: &[Vec<usize>], arena: Arena) -> Result<Vec<WorkspaceTensor>, PlanError> {
     let mut tensors = Vec::new();
     for (tensor, memory) in program.tensors.iter().enumerate() {
         let Memory::Workspace { bytes, least } = *memory else {
@@ -78,8 +82,8 @@ fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<Work
             return Err(PlanError::Least { tensor });
         }
         if bytes > 0 && !users[tensor].is_empty() {
-            let (bytes, least) = aligned(bytes)
-                .zip(aligned(least))
+            let (bytes, least) = aligned(bytes, arena.alignment.get())
+                .zip(aligned(least, arena.alignment.get()))
                 .ok_or(PlanError::TooLarge)?;
             tensors.push(WorkspaceTensor { tensor, bytes, least });
         }
@@ -89,8 +93,8 @@ fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<Work
     Ok(tensors)
 }
 
-fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
-    let tensors = workspace_tensors(program, &users)?;
+fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>, arena: Arena) -> Result<Plan, PlanError> {
+    let tensors = workspace_tensors(program, &users, arena)?;
     let least: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.least)).collect();
     let sizes: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.bytes)).collect();
     let after = lifetimes(&waits, &users, &sizes);
@@ -335,7 +339,7 @@ fn gap(bytes: u64, together: &[usize], sizes: &[Option<u64>], offsets: &[u64]) -
 /// lifetimes miss those intervals can use the holes at no additional
 /// registration cost. A child arena reserves a region on both sides
 /// and its local half must keep its own base.
-pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Result<Vec<usize>, PlanError> {
+pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan, arena: Arena) -> Result<Vec<usize>, PlanError> {
     if fixed.bytes == 0 { return Ok(Vec::new()); }
     let mut sizes = vec![None; local.tensors.len()];
     let users = users(local)?;
@@ -345,12 +349,12 @@ pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Resu
         if users[id].is_empty() { continue; }
         let size = match (ordinary, registered) {
             (_, Memory::Workspace { bytes, .. }) if bytes > 0 => {
-                let size = aligned(bytes).ok_or(PlanError::TooLarge)?;
+                let size = aligned(bytes, arena.alignment.get()).ok_or(PlanError::TooLarge)?;
                 sizes[id] = Some(size);
                 size
             }
             (Memory::Workspace { bytes, .. }, Memory::Elsewhere) if bytes > 0 && bytes <= fixed.bytes => {
-                let size = aligned(bytes).ok_or(PlanError::TooLarge)?;
+                let size = aligned(bytes, arena.alignment.get()).ok_or(PlanError::TooLarge)?;
                 movable.push((id, size));
                 size
             }
@@ -379,6 +383,28 @@ pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Resu
 mod tests {
     use crate::placement::{read, write};
     use crate::{ALIGN, Memory, Program, check, plan};
+
+    #[test]
+    fn arenas_check_alignment_and_address_space_before_lending() {
+        use crate::Arena;
+        use crate::placement::{Arenas, Placement};
+
+        let arenas = Arenas {
+            local: Arena { space: 1, alignment: 32u64.try_into().unwrap() },
+            exchanged: Arena { space: 2, alignment: 128u64.try_into().unwrap() },
+        };
+        let ops = vec![vec![write(0)], vec![read(0), write(2)], vec![read(2), write(1)]];
+        let memory = |slot| {
+            let bytes = [41, 100, 0][slot];
+            (Memory::Workspace { bytes, least: bytes }, slot == 1)
+        };
+        let (_, mut local, mut net) = Placement::split(ops, memory, []);
+        let (plan, _) = Placement::make_in(&local, &net, &[], arenas).unwrap();
+        assert!(plan.borrowed.is_empty());
+        assert_eq!((plan.local.bytes, plan.exchanged.bytes), (64, 128));
+        plan.check_in(&mut local, &mut net, arenas).unwrap();
+        assert!(check(&local, &plan.local).is_err());
+    }
 
     #[test]
     fn multi_word_shared_births_and_star_sink_match_exact_bound() {

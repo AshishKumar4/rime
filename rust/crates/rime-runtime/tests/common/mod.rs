@@ -15,7 +15,6 @@ use rime_ptx::codegen::rows::{
     GateActivation, GateForm, ResidualMode, RowChainOp, RowChainReduce, RowChainSpec,
     RowNormEpilogue, RowNormKind, RowNormSpec, emit_row_chain_ptx, emit_row_norm_fwd_ptx,
 };
-use rime_ptx::ptxas::assemble_ptx;
 use rime_runtime::{Gpu, Kernel};
 
 pub mod ranks;
@@ -140,24 +139,10 @@ pub fn load(gpu: &Gpu, kernel: &GeneratedKernel) -> Kernel {
 /// `kernel` compiled by the ptxas `DEW_PTXAS` names, as a bundle holds it, carrying verified
 /// producer/consumer PDL roles derived directly from the emitted PTX entry.
 pub fn image(kernel: &GeneratedKernel) -> ImageEntry {
-    let target = kernel.module.target_sm;
     let ptxas = PathBuf::from(std::env::var_os("DEW_PTXAS").expect("DEW_PTXAS names a ptxas"));
-    let built = assemble_ptx(&kernel.ptx_text, target, &ptxas, &std::env::temp_dir(), &[]).unwrap();
-    let pdl_roles = if rime_ptx::codegen::abi::target_supports_pdl(target) {
-        rime_ptx::codegen::abi::ptx_entry_pdl_roles(&kernel.ptx_text, &kernel.symbol)
-    } else {
-        rime_ptx::codegen::abi::PdlRoles::NONE
-    };
-    ImageEntry::new_with_abi(
-        built.cubin,
-        [0; 32],
-        target,
-        kernel.symbol.clone(),
-        kernel.smem_bytes,
-        pdl_roles,
-        0,
-        0,
-        0,
-        encode_formal_abi(&kernel.formal_abi).unwrap(),
-    )
+    let source = rime_ffi::bundle::CertifiedSource::from_kernel(kernel, encode_formal_abi(&kernel.formal_abi).unwrap()).unwrap();
+    let image = source.assemble([0; 32], &ptxas, &std::env::temp_dir(), &[]).unwrap();
+    assert!(image.record.assembler().is_some());
+    image.verify().unwrap();
+    image
 }

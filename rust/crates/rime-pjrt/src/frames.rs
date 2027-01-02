@@ -85,6 +85,7 @@ pub(crate) enum Doing {
 #[derive(Clone, Debug)]
 pub(crate) enum Turns {
     Count(u32),
+    Extent(usize),
     /// As long as the one result of this frame, a `U32` that it computes of the state, is not zero.
     While(Frame),
 }
@@ -185,6 +186,7 @@ impl Work {
             Doing::Node(Node { op: Op::PartitionId, .. }) => Some(Constant::Device),
             Doing::Node(Node { op: Op::ReplicaId, .. }) => Some(Constant::Replica),
             Doing::Node(Node { op: Op::DynamicDim { slot, .. }, .. }) => Some(Constant::DynamicDim(*slot)),
+            Doing::Node(Node { op: Op::Work(field), .. }) => Some(Constant::Work(*field)),
             _ => None,
         }
     }
@@ -200,6 +202,9 @@ pub enum Constant {
     Replica,
     /// Runtime bounded-dynamic input extent `slot` (`S32[1]`), patched in `DynamicWorkHeader` aux table.
     DynamicDim(usize),
+    /// A trip count bound to the header's loop-pass word.
+    LoopPasses(usize),
+    Work(crate::program::WorkField),
     /// Runtime active CTA count (`U32[1]`) for gated stage `stage`, patched in `DynamicWorkHeader` stages table.
     StageTiles(usize),
 }
@@ -707,6 +712,8 @@ fn unknown_in_frame(program: &Program, frame: &Frame, is_gpu: bool, found: &mut 
 
 fn unknown_in_node(program: &Program, node: &Node, is_gpu: bool, found: &mut BTreeSet<String>) {
     match &node.op {
+        Op::Region(region) => { found.insert(format!("{region:?}")); }
+        Op::Work(field) if !is_gpu => { found.insert(format!("device work input {field:?}")); }
         Op::Unknown(name) => {
             found.insert(name.clone());
         }
@@ -914,9 +921,15 @@ impl Writer<'_> {
                     }
                     let among = self.partners(&[condition, body]);
                     let shared = self.shared.contains(&condition);
-                    let turns = match count {
-                        Some(count) => Turns::Count(count),
-                        None => {
+                    let extent = if self.device.is_some() && count.is_none() && among.iter().all(|group| group.len() == 1) {
+                        crate::flat::extent_turns(self.program, condition, body, &node.operands, &self.fixed)
+                    } else {
+                        None
+                    };
+                    let turns = match (count, extent) {
+                        (Some(count), _) => Turns::Count(count),
+                        (_, Some(slot)) => Turns::Extent(slot),
+                        (None, None) => {
                             let mut condition = self.frame(condition)?;
                             let flag = self.scalar(Op::Convert, &condition.results, Element::U32);
                             condition.results.clone_from(&flag.writes);

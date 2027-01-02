@@ -19,6 +19,7 @@ use rime_ptx::codegen::cost::{
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::loops::{OrderPass, StableOrder};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::scan::{
     ScanDType, ScanExtOp, ScanMode, ScanTerms, emit_channel_scan_with_mode,
@@ -55,17 +56,17 @@ use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, WireCodec, check_compile_target, check_plan_target, device_facts,
     emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi,
-    pack_flags_u8, pack_flags_u16, read_plan_header, wire_dtype_to_io_dtype, wire_enum,
+    pack_flags_u8, plan_codec, read_plan_header, wire_dtype_to_io_dtype, wire_enum, wire_variants, write_bits,
     write_plan_header, write_wire,
 };
-use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest, TensorDesc};
+use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest, ScratchBufferSpec, TensorDesc};
 use crate::XlaError;
 
 /// Binary magic header for encoded Stage 4 `rows` kernel plans in `HloCustomCallInstruction`.
 pub const MAGIC_STAGE4_ROWS_PLAN: &[u8; 4] = b"RXS4";
 
 pub use crate::schema::{
-    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATED_READ,
+    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_EXPERT_ORDER, COMPOSITE_GATED_READ,
     COMPOSITE_GATHER_ROW, COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX,
     COMPOSITE_MIXED_SOURCES, COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_MAP,
     COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD, COMPOSITE_SINKHORN, COMPOSITE_SWIGLU,
@@ -144,76 +145,13 @@ wire_enum!(PrefixScanOp, "PrefixScanOp" => {
     3 => PrefixScanOp::Affine,
 });
 
-macro_rules! row_chain_op_codec {
-    (
-        unit: { $($utag:literal => $uvar:ident),+ $(,)? },
-        u8_arg: { $($btag:literal => $bvar:ident),+ $(,)? },
-        u32_arg: { $($wtag:literal => $wvar:ident),+ $(,)? },
-        clamp: $ctag:literal => $cvar:ident,
-    ) => {
-        impl WireCodec for RowChainOp {
-            fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
-                match *self {
-                    $(RowChainOp::$uvar => out.push($utag),)+
-                    $(RowChainOp::$bvar(v) => {
-                        out.push($btag);
-                        write_wire(out, &v)?;
-                    })+
-                    $(RowChainOp::$wvar(v) => {
-                        out.push($wtag);
-                        write_wire(out, &v)?;
-                    })+
-                    RowChainOp::$cvar { lo_bits, hi_bits } => {
-                        out.push($ctag);
-                        write_wire(out, &lo_bits)?;
-                        write_wire(out, &hi_bits)?;
-                    }
-                }
-                Ok(())
-            }
-
-            fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
-                match cur.read_u8()? {
-                    $($utag => Ok(RowChainOp::$uvar),)+
-                    $($btag => Ok(RowChainOp::$bvar(cur.read_u8()?)),)+
-                    $($wtag => Ok(RowChainOp::$wvar(cur.read_u32()?)),)+
-                    $ctag => Ok(RowChainOp::$cvar {
-                        lo_bits: cur.read_u32()?,
-                        hi_bits: cur.read_u32()?,
-                    }),
-                    other => Err(XlaError::Wire(format!("unknown RowChainOp tag {other}"))),
-                }
-            }
-        }
-    };
-}
-
-row_chain_op_codec!(
-    unit: {
-        5 => Silu,
-        6 => Sigmoid,
-        7 => Gelu,
-        8 => Tanh,
-        9 => ReluSq,
-        10 => Neg,
-        11 => Abs,
-        12 => Exp2,
-        14 => CastRoundIo,
-        16 => PreSubRed,
-        17 => PreDivRed,
-    },
-    u8_arg: {
-        0 => AddSide,
-        1 => SubSide,
-        2 => MulSide,
-        15 => TeeAuxOut,
-    },
-    u32_arg: {
-        3 => ScaleConst,
-        4 => BiasConst,
-    },
-    clamp: 13 => Clamp,
-);
+wire_variants!(RowChainOp {
+    0 => AddSide(side), 1 => SubSide(side), 2 => MulSide(side),
+    3 => ScaleConst(bits), 4 => BiasConst(bits), 5 => Silu, 6 => Sigmoid,
+    7 => Gelu, 8 => Tanh, 9 => ReluSq, 10 => Neg, 11 => Abs, 12 => Exp2,
+    13 => Clamp { lo_bits, hi_bits }, 14 => CastRoundIo,
+    15 => TeeAuxOut(index), 16 => PreSubRed, 17 => PreDivRed,
+});
 
 fn encode_row_chain_ops(out: &mut Vec<u8>, ops: &[RowChainOp]) -> Result<(), XlaError> {
     let count = u16::try_from(ops.len())
@@ -284,6 +222,7 @@ const TAG_CHUNKED_PREFIX_SCAN: u8 = 11;
 const TAG_ROW_CHAIN: u8 = 12;
 const TAG_GATED_READ: u8 = 13;
 const TAG_ROW_MAP: u8 = 14;
+const TAG_EXPERT_ORDER: u8 = 15;
 
 fn hook_dtype_to_io_dtype(dt: HookDtype) -> Option<ReductionIoDType> {
     match dt {
@@ -357,6 +296,7 @@ impl Default for BlockQuantizePlanOpts {
 /// Canonical serialized Stage 4 `rows` kernel plan carried inside `backend_config` (`"RXS4"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4RowsPlan {
+    ExpertOrder { target_sm: TargetSm, experts: u32, slots: u32, uses_pdl: bool },
     RowNorm {
         spec: RowNormSpec,
         backward: bool,
@@ -425,6 +365,11 @@ pub enum Stage4RowsPlan {
     },
 }
 
+enum RowSchedule<'a> {
+    Single(RowsDispatch<'a>),
+    Permutation(StableOrder),
+}
+
 enum RowsDispatch<'a> {
     RowNormFwd(RowNormSpec, RowNormOperands<'a>),
     RowNormBwd(RowNormSpec, RowNormOperands<'a>),
@@ -457,6 +402,7 @@ impl Stage4RowsPlan {
             Self::GatedRead { .. } => COMPOSITE_GATED_READ,
             Self::BlockQuantize { .. } => COMPOSITE_BLOCK_QUANTIZE,
             Self::Router { .. } => COMPOSITE_ROUTER,
+            Self::ExpertOrder { .. } => COMPOSITE_EXPERT_ORDER,
             Self::GatherRow { .. } => COMPOSITE_GATHER_ROW,
             Self::TopKMask { .. } => COMPOSITE_TOP_K_MASK,
             Self::ChunkedPrefixScan { .. } => COMPOSITE_CHUNKED_PREFIX_SCAN,
@@ -476,6 +422,7 @@ impl Stage4RowsPlan {
             Self::GatedRead { spec, .. } => spec.target_sm,
             Self::BlockQuantize { spec, .. } => spec.target_sm,
             Self::Router { spec, .. } => spec.target_sm,
+            Self::ExpertOrder { target_sm, .. } => *target_sm,
             Self::GatherRow { spec } => spec.target_sm,
             Self::TopKMask { spec } => spec.target_sm,
             Self::ChunkedPrefixScan { spec, .. } => spec.target_sm,
@@ -495,6 +442,7 @@ impl Stage4RowsPlan {
             Self::GatedRead { spec, .. } => spec.uses_pdl,
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
             Self::Router { spec, .. } => spec.uses_pdl,
+            Self::ExpertOrder { uses_pdl, .. } => *uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
             Self::TopKMask { spec } => spec.uses_pdl,
             Self::ChunkedPrefixScan { spec, .. } => spec.uses_pdl,
@@ -557,8 +505,9 @@ impl Stage4RowsPlan {
             .map(|(spec, backward, ops)| (spec, backward, row_norm_price_opts(ops, rows, cols)))
     }
 
-    fn threads_per_block_mut(&mut self) -> &mut u32 {
-        match self {
+    fn threads_per_block_mut(&mut self) -> Option<&mut u32> {
+        Some(match self {
+            Self::ExpertOrder { .. } | Self::ChunkedPrefixScan { .. } => return None,
             Self::RowNorm { spec, .. } => &mut spec.threads_per_block,
             Self::Swiglu { spec } => &mut spec.threads_per_block,
             Self::MhcCollapsedNorm { spec, .. } => &mut spec.threads_per_block,
@@ -570,10 +519,9 @@ impl Stage4RowsPlan {
             Self::Router { spec, .. } => &mut spec.threads_per_block,
             Self::GatherRow { spec } => &mut spec.threads_per_block,
             Self::TopKMask { spec } => &mut spec.threads_per_block,
-            Self::ChunkedPrefixScan { spec, .. } => &mut spec.threads_per_block,
             Self::RowChain { spec, .. } => &mut spec.threads_per_block,
             Self::RowMap { spec, .. } => &mut spec.threads_per_block,
-        }
+        })
     }
 
     fn price_spec(&self, operands: &[TensorDesc], results: &[TensorDesc]) -> Option<(RowPriceSpec, u32, u32)> {
@@ -755,7 +703,7 @@ impl Stage4RowsPlan {
                     cols_opt?,
                 ))
             }
-            Self::RowNorm { .. } => None,
+            Self::RowNorm { .. } | Self::ExpertOrder { .. } => None,
         }
     }
 
@@ -766,7 +714,7 @@ impl Stage4RowsPlan {
         facts: &NvidiaTargetFacts,
     ) {
         // `ChunkedPrefixScan` chunk boundaries equal `4 * threads_per_block`; keep default.
-        if matches!(self, Self::ChunkedPrefixScan { .. }) || *self.threads_per_block_mut() != 0 {
+        if self.threads_per_block_mut().as_deref() != Some(&0) {
             return;
         }
         let Some((price_spec, rows, cols)) = self.price_spec(operands, results) else {
@@ -775,7 +723,7 @@ impl Stage4RowsPlan {
         let Ok(chosen) = cheapest_row_spec(price_spec, rows, cols, facts) else {
             return;
         };
-        *self.threads_per_block_mut() = chosen.requested_threads();
+        *self.threads_per_block_mut().expect("a tunable row") = chosen.requested_threads();
     }
 
     fn quote_timing(
@@ -808,11 +756,14 @@ impl Stage4RowsPlan {
         }
     }
 
+}
+
+impl RowsDispatch<'_> {
     fn plan_kernel_with_facts(
-        &self,
+        self,
         facts: NvidiaTargetFacts,
     ) -> Result<PlannedRowKernel, RowSpecError> {
-        match self.dispatch() {
+        match self {
             RowsDispatch::RowNormFwd(spec, ops) => plan_row_norm_fwd_with_operands(spec, ops, facts),
             RowsDispatch::RowNormBwd(spec, ops) => plan_row_norm_bwd_with_operands(spec, ops, facts),
             RowsDispatch::Swiglu(spec) => plan_swiglu_with_facts(spec, facts),
@@ -845,10 +796,10 @@ impl Stage4RowsPlan {
     }
 
     fn emit_kernel_with_facts(
-        &self,
+        self,
         facts: NvidiaTargetFacts,
     ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-        match self.dispatch() {
+        match self {
             RowsDispatch::RowNormFwd(spec, ops) => emit_row_norm_fwd_ptx_with_operands(spec, ops, facts),
             RowsDispatch::RowNormBwd(spec, ops) => emit_row_norm_bwd_ptx_with_operands(spec, ops, facts),
             RowsDispatch::Swiglu(spec) => emit_swiglu_ptx_with_facts(spec, facts),
@@ -879,16 +830,24 @@ impl Stage4RowsPlan {
             RowsDispatch::RowMap(spec, prog, outs) => emit_row_map_ptx_with_facts(spec, prog, outs, facts),
         }
     }
+}
 
-    fn dispatch(&self) -> RowsDispatch<'_> {
+impl Stage4RowsPlan {
+    fn schedule(&self, facts: NvidiaTargetFacts) -> Result<RowSchedule<'_>, XlaError> {
         if let Some((spec, backward, ops)) = self.row_norm_operands() {
-            return if backward {
+            return Ok(RowSchedule::Single(if backward {
                 RowsDispatch::RowNormBwd(spec, ops)
             } else {
                 RowsDispatch::RowNormFwd(spec, ops)
-            };
+            }));
         }
-        match self {
+        Ok(RowSchedule::Single(match self {
+            Self::ExpertOrder { experts, slots, uses_pdl, .. } => {
+                let buckets = experts.checked_add(1).ok_or_else(|| XlaError::Wire("bucket count overflow".into()))?;
+                let order = StableOrder::new(*slots, buckets, *uses_pdl, facts)
+                    .map_err(XlaError::UnsupportedLoops)?;
+                return Ok(RowSchedule::Permutation(order));
+            }
             Self::RowNorm { .. } => unreachable!(),
             Self::Swiglu { spec } => RowsDispatch::Swiglu(*spec),
             Self::MhcCollapsedNorm { spec, opts, formed, epilogue, cotangent, .. } => {
@@ -936,11 +895,16 @@ impl Stage4RowsPlan {
             },
             Self::RowChain { spec, pre_ops, post_ops } => RowsDispatch::RowChain(*spec, pre_ops, post_ops),
             Self::RowMap { spec, program, outputs } => RowsDispatch::RowMap(*spec, program, outputs),
-        }
+        }))
     }
 
     fn validate_self(&self) -> Result<(), String> {
         match self {
+            Self::ExpertOrder { slots, experts, .. } => {
+                if *slots == 0 || *experts == 0 || (*slots).max(*experts) > i32::MAX as u32 {
+                    return Err("expert order requires positive s32 extents".into());
+                }
+            }
             Self::RowNorm { backward, eps_bits, opts, .. } => {
                 if !f32::from_bits(*eps_bits).is_finite() {
                     return Err("rows plan eps must be finite f32".into());
@@ -1033,7 +997,14 @@ impl Stage4RowsPlan {
                             .into(),
                     );
                 }
-                if opts.slice_planes && (opts.slices.is_empty() || opts.slices.as_slice() == [0]) {
+                let sliced = !opts.slices.is_empty() && opts.slices.as_slice() != [0];
+                if opts.per_row_46_mae && !matches!(spec.format, BlockQuantFormat::NvFp4) {
+                    return Err("per-row calibration requires NVFP4".into());
+                }
+                if (opts.per_row_46_mae || opts.ceil_pow2_scale) && (opts.slice_planes || sliced) {
+                    return Err("per-row calibration or power-of-two scales cannot be sliced".into());
+                }
+                if opts.slice_planes && !sliced {
                     return Err("BlockQuantize slice_planes requires non-empty slices".into());
                 }
             }
@@ -1120,7 +1091,11 @@ impl Stage4RowsPlan {
                 validate_scan_mode(spec.op, *mode, channels.unwrap_or_default())
                     .map_err(|_| "invalid chunked_prefix_scan (op, dtype, terms) combination".to_owned())?;
             }
-            Self::Swiglu { .. } => {}
+            Self::Swiglu { spec } => {
+                if spec.is_mixed() && spec.layout == SwigluLayout::Packed {
+                    return Err("packed swiglu requires equal input dtypes".into());
+                }
+            }
         }
         Ok(())
     }
@@ -1128,1301 +1103,430 @@ impl Stage4RowsPlan {
     pub fn encode(&self, max_smem_bytes: u32, sm_count: u32) -> Result<Vec<u8>, XlaError> {
         self.validate_self().map_err(XlaError::Wire)?;
         let mut out = write_plan_header(MAGIC_STAGE4_ROWS_PLAN, self.target_sm(), max_smem_bytes, sm_count);
-        match self {
-            Self::RowNorm { spec, backward, eps_bits, opts } => {
-                out.push(TAG_ROW_NORM);
-                write_wire(&mut out, backward)?;
-                write_wire(&mut out, &spec.kind)?;
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.residual)?;
-                write_wire(&mut out, &spec.gate_form)?;
-                write_wire(&mut out, &spec.gate_activation)?;
-                write_wire(&mut out, &spec.epilogue)?;
-                let has_mixed = opts.out_dtype.is_some()
-                    || opts.weight_dtype.is_some()
-                    || opts.gate_dtype.is_some()
-                    || opts.branch_dtype.is_some();
-                let flags = pack_flags_u16(&[
-                    spec.has_weight,
-                    spec.has_bias,
-                    spec.weight_offset,
-                    spec.after_cast,
-                    spec.inverse_rounded,
-                    spec.weight_first,
-                    spec.has_stream_cotangent,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    opts.cotangent.is_some(),
-                    opts.has_total,
-                    opts.epilogue_hook.is_some(),
-                    has_mixed,
-                    opts.stat_is_inv,
-                    opts.emit_msq,
-                    opts.omit_dx,
-                ]);
-                write_wire(&mut out, &flags)?;
-                write_wire(&mut out, &spec.weight_period)?;
-                write_wire(&mut out, &spec.inject_group_size)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                write_wire(&mut out, eps_bits)?;
-                if let Some(prog) = &opts.cotangent {
-                    write_wire(&mut out, prog)?;
-                }
-                if let Some(ep) = &opts.epilogue_hook {
-                    write_wire(&mut out, ep)?;
-                }
-                if has_mixed {
-                    write_wire(&mut out, &opts.out_dtype)?;
-                    write_wire(&mut out, &opts.weight_dtype)?;
-                    write_wire(&mut out, &opts.gate_dtype)?;
-                    write_wire(&mut out, &opts.branch_dtype)?;
-                }
-            }
-            Self::Swiglu { spec } => {
-                out.push(TAG_SWIGLU);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.layout)?;
-                let mixed = spec.is_mixed();
-                out.push(pack_flags_u8(&[spec.backward, spec.accurate, spec.uses_pdl, mixed]));
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                if mixed {
-                    write_wire(&mut out, &spec.up_dtype)?;
-                }
-            }
-            Self::MhcCollapsedNorm {
-                spec,
-                opts,
-                eps_bits,
-                formed,
-                epilogue,
-                cotangent,
-            } => {
-                out.push(TAG_MHC_COLLAPSED);
-                write_wire(&mut out, &spec.io_dtype)?;
-                let has_opts = opts.out_dtype.is_some()
-                    || opts.weight_dtype.is_some()
-                    || opts.weight_first
-                    || opts.inverse_rounded;
-                let has_ext = formed.is_some() || cotangent.is_some() || epilogue.is_some() || has_opts;
-                out.push(pack_flags_u8(&[
-                    spec.has_weight,
-                    spec.weight_offset,
-                    spec.after_cast,
-                    spec.backward,
-                    spec.has_read_cotangent,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    has_ext,
-                ]));
-                write_wire(&mut out, &spec.streams)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                write_wire(&mut out, eps_bits)?;
-                if has_ext {
-                    out.push(pack_flags_u8(&[
-                        formed.is_some(),
-                        cotangent.is_some(),
-                        epilogue.is_some(),
-                        has_opts,
-                    ]));
-                    if let Some(prog) = formed {
-                        write_wire(&mut out, prog)?;
-                    }
-                    if let Some((prog, outs)) = cotangent {
-                        encode_collapsed_cotangent(&mut out, prog, outs, "mhc_collapsed_norm")?;
-                    }
-                    if let Some(ep) = epilogue {
-                        write_wire(&mut out, ep)?;
-                    }
-                    if has_opts {
-                        write_wire(&mut out, &opts.out_dtype)?;
-                        write_wire(&mut out, &opts.weight_dtype)?;
-                        out.push(pack_flags_u8(&[opts.weight_first, opts.inverse_rounded]));
-                    }
-                }
-            }
-            Self::MhcStreamMix { spec, opts } => {
-                out.push(TAG_MHC_STREAM_MIX);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.kind)?;
-                let mixed_br = spec.branch_dtype != spec.io_dtype;
-                out.push(pack_flags_u8(&[
-                    spec.backward,
-                    spec.uses_pdl,
-                    mixed_br,
-                    opts.emit_squares,
-                    opts.transpose_mix,
-                    opts.emit_param_grads,
-                ]));
-                write_wire(&mut out, &spec.streams)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                if mixed_br {
-                    write_wire(&mut out, &spec.branch_dtype)?;
-                }
-            }
-            Self::Sinkhorn { spec, opts, eps_bits } => {
-                out.push(TAG_SINKHORN);
-                write_wire(&mut out, &spec.io_dtype)?;
-                out.push(pack_flags_u8(&[
-                    spec.backward,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    opts.transpose_output,
-                ]));
-                write_wire(&mut out, &spec.dim)?;
-                write_wire(&mut out, &spec.iters)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, eps_bits)?;
-            }
-            Self::MixedSources { spec, opts, eps_bits } => {
-                out.push(TAG_MIXED_SOURCES);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.kind)?;
-                let opts_byte = pack_flags_u8(&[
-                    opts.backward,
-                    opts.last_partial,
-                    opts.emit_stream,
-                    opts.table_rows > 0,
-                    opts.want_dweights,
-                ]);
-                out.push(pack_flags_u8(&[
-                    spec.scaled,
-                    spec.has_known,
-                    spec.has_valid,
-                    spec.shifted,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    opts_byte != 0,
-                ]));
-                write_wire(&mut out, &spec.sources)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                write_wire(&mut out, eps_bits)?;
-                if opts_byte != 0 {
-                    out.push(opts_byte);
-                    if opts.table_rows > 0 {
-                        write_wire(&mut out, &opts.table_rows)?;
-                    }
-                }
-            }
-            Self::GatedRead {
-                spec,
-                streams_prologue,
-                cotangent,
-            } => {
-                out.push(TAG_GATED_READ);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.up_dtype)?;
-                write_wire(&mut out, &spec.out_dtype)?;
-                out.push(pack_flags_u8(&[
-                    spec.backward,
-                    spec.has_other,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    cotangent.is_some(),
-                    streams_prologue.is_some(),
-                ]));
-                write_wire(&mut out, &spec.ways)?;
-                write_wire(&mut out, &spec.run_cols)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                if let Some(prog) = streams_prologue {
-                    write_wire(&mut out, prog)?;
-                }
-                if let Some((prog, outs)) = cotangent {
-                    encode_collapsed_cotangent(&mut out, prog, outs, "gated_read")?;
-                }
-            }
-            Self::Router { spec, opts } => {
-                out.push(TAG_ROUTER);
-                let has_ext = !opts.is_default();
-                out.push(pack_flags_u8(&[
-                    spec.renormalize,
-                    spec.emit_counts,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    has_ext,
-                ]));
-                write_wire(&mut out, &spec.top_k)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                if has_ext {
-                    write_wire(&mut out, &opts.score_function)?;
-                    out.push(pack_flags_u8(&[
-                        opts.has_bias,
-                        opts.bias_in_weights,
-                        matches!(opts.group_score, RouterGroupScore::Max),
-                        opts.excluded_group_score_bits.is_some(),
-                        opts.atomic_counts,
-                    ]));
-                    write_wire(&mut out, &opts.expert_groups)?;
-                    write_wire(&mut out, &opts.groups_per_token)?;
-                    if let Some(bits) = opts.excluded_group_score_bits {
-                        write_wire(&mut out, &bits)?;
-                    }
-                    write_wire(&mut out, &opts.weight_sum_epsilon_bits)?;
-                    write_wire(&mut out, &opts.weight_sum_min_bits)?;
-                }
-            }
-            Self::GatherRow { spec } => {
-                out.push(TAG_GATHER_ROW);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.kind)?;
-                let default_out_dtype = match spec.kind {
-                    GatherRowKind::GatherDot => ReductionIoDType::F32,
-                    GatherRowKind::GatherSum => spec.io_dtype,
-                };
-                let has_explicit_out = spec.out_dtype != default_out_dtype;
-                out.push(pack_flags_u8(&[
-                    spec.has_weights,
-                    spec.has_initial,
-                    spec.uses_pdl,
-                    has_explicit_out,
-                ]));
-                write_wire(&mut out, &spec.routes)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                if has_explicit_out {
-                    write_wire(&mut out, &spec.out_dtype)?;
-                }
-            }
-            Self::BlockQuantize { spec, tensor_scale_bits, opts } => {
-                let BlockQuantizePlanOpts {
-                    prologue, input_parts, decoded_dtype, kept_dtype,
-                    scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
-                    ceil_pow2_scale,
-                } = opts;
-                out.push(TAG_BLOCK_QUANTIZE);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.format)?;
-                let has_bq_opts = prologue.is_some()
-                    || *input_parts > 1
-                    || decoded_dtype.is_some()
-                    || kept_dtype.is_some()
-                    || *scale_group_blocks > 1;
-                let has_slices = !(slices.is_empty() || slices.as_slice() == [0]);
-                if *slice_planes && !has_slices {
-                    return Err(XlaError::Wire(
-                        "BlockQuantize slice_planes requires non-empty slices".into(),
-                    ));
-                }
-                if *per_row_46_mae && (*slice_planes || has_slices) {
-                    return Err(XlaError::Wire(
-                        "BlockQuantize per_row_46_mae is incompatible with slices".into(),
-                    ));
-                }
-                if *per_row_46_mae && !matches!(spec.format, BlockQuantFormat::NvFp4) {
-                    return Err(XlaError::Wire(
-                        "BlockQuantize per_row_46_mae requires nvfp4 format".into(),
-                    ));
-                }
-                if *ceil_pow2_scale
-                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
-                        || *scale_group_blocks > 1
-                        || *per_row_46_mae
-                        || *slice_planes
-                        || has_slices)
-                {
-                    return Err(XlaError::Wire(
-                        "BlockQuantize ceil_pow2_scale requires mxfp8 with scale_group_blocks == 1"
-                            .into(),
-                    ));
-                }
-                let ext_flags = pack_flags_u8(&[
-                    spec.dual_orientation,
-                    spec.tiled_scales_col,
-                    spec.batched,
-                    spec.has_live,
-                    spec.dynamic_tensor_scale,
-                    has_bq_opts,
-                    has_slices,
-                    *slice_planes,
-                ]);
-                let has_ext = ext_flags != 0 || spec.rounded_to.is_some();
-                out.push(pack_flags_u8(&[
-                    spec.transpose,
-                    spec.tiled_scales,
-                    spec.fused_gated_swiglu,
-                    spec.keep_activation,
-                    spec.accurate,
-                    spec.uses_pdl,
-                    has_ext,
-                    *per_row_46_mae || *ceil_pow2_scale,
-                ]));
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &tensor_scale_bits.is_some())?;
-                if let Some(bits) = tensor_scale_bits {
-                    write_wire(&mut out, bits)?;
-                }
-                if has_ext {
-                    out.push(ext_flags);
-                    write_wire(&mut out, &spec.rounded_to)?;
-                    if has_bq_opts {
-                        write_wire(&mut out, &prologue.is_some())?;
-                        let ip = u8::try_from((*input_parts).max(1))
-                            .map_err(|_| XlaError::Wire(format!("BlockQuantize input_parts {input_parts} exceeds u8")))?;
-                        let sgb = u8::try_from((*scale_group_blocks).max(1)).map_err(|_| {
-                            XlaError::Wire(format!(
-                                "BlockQuantize scale_group_blocks {scale_group_blocks} exceeds u8"
-                            ))
-                        })?;
-                        out.push(ip);
-                        write_wire(&mut out, decoded_dtype)?;
-                        write_wire(&mut out, kept_dtype)?;
-                        out.push(sgb);
-                        if let Some(prog) = prologue {
-                            write_wire(&mut out, prog)?;
-                        }
-                    }
-                    if has_slices {
-                        let n = u16::try_from(slices.len())
-                            .map_err(|_| XlaError::Wire("BlockQuantize slices length overflow".into()))?;
-                        write_wire(&mut out, &n)?;
-                        out.extend_from_slice(slices);
-                    }
-                }
-                if *per_row_46_mae {
-                    write_wire(&mut out, row_width_hint)?;
-                }
-            }
-            Self::TopKMask { spec } => {
-                out.push(TAG_TOP_K_MASK);
-                write_wire(&mut out, &spec.io_dtype)?;
-                out.push(pack_flags_u8(&[
-                    spec.emit_indices,
-                    spec.emit_values,
-                    spec.uses_pdl,
-                    spec.has_keep,
-                    spec.mask_output,
-                ]));
-                write_wire(&mut out, &spec.top_k)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-            }
-            Self::ChunkedPrefixScan { spec, mode, channels } => {
-                let terms = channels.unwrap_or_default();
-                out.push(TAG_CHUNKED_PREFIX_SCAN);
-                write_wire(&mut out, &spec.op)?;
-                out.push(pack_flags_u8(&[
-                    spec.exclusive,
-                    spec.reverse,
-                    spec.emit_chunk_totals,
-                    spec.has_carry_in,
-                    spec.uses_pdl,
-                    channels.is_some(),
-                    terms.addend,
-                    terms.masked,
-                ]));
-                write_wire(&mut out, &spec.threads_per_block)?;
-                if let Some(terms) = channels {
-                    if let Some(mode_byte) = mode.encode_byte() {
-                        out.push(terms.vec_lanes());
-                        out.push(mode_byte);
-                    } else {
-                        if terms.scale_bits() != 1.0f32.to_bits() {
-                            write_wire(&mut out, &terms.scale_bits())?;
-                        }
-                        if terms.vec_lanes() > 1 {
-                            out.push(terms.vec_lanes());
-                        }
-                    }
-                } else if let Some(mode_byte) = mode.encode_byte() {
-                    out.push(mode_byte);
-                }
-            }
-            Self::RowChain {
-                spec,
-                pre_ops,
-                post_ops,
-            } => {
-                out.push(TAG_ROW_CHAIN);
-                write_wire(&mut out, &spec.io_dtype)?;
-                write_wire(&mut out, &spec.out_dtype)?;
-                let (red_tag, red_flags): (u8, u8) = match spec.reduce {
-                    RowChainReduce::None => (0, 0),
-                    RowChainReduce::Sum => (1, 0),
-                    RowChainReduce::Max => (2, 0),
-                    RowChainReduce::Mean => (3, 0),
-                    RowChainReduce::RmsNorm {
-                        has_weight,
-                        weight_offset,
-                    } => (4, pack_flags_u8(&[has_weight, weight_offset])),
-                    RowChainReduce::LayerNorm {
-                        has_weight,
-                        has_bias,
-                    } => (5, pack_flags_u8(&[has_weight, has_bias])),
-                    RowChainReduce::Softmax => (6, 0),
-                };
-                out.push(red_tag);
-                out.push(red_flags);
-                out.push(pack_flags_u8(&[spec.accurate, spec.uses_pdl]));
-                write_wire(&mut out, &spec.num_sides)?;
-                write_wire(&mut out, &spec.num_aux_outs)?;
-                write_wire(&mut out, &spec.eps_bits)?;
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                encode_row_chain_ops(&mut out, pre_ops)?;
-                encode_row_chain_ops(&mut out, post_ops)?;
-            }
-            Self::RowMap {
-                spec,
-                program,
-                outputs,
-            } => {
-                out.push(TAG_ROW_MAP);
-                out.push(pack_flags_u8(&[spec.accurate, spec.uses_pdl]));
-                write_wire(&mut out, &spec.threads_per_block)?;
-                write_wire(&mut out, &spec.row_width_hint)?;
-                write_wire(&mut out, program)?;
-                let n_outs = u8::try_from(outputs.len())
-                    .map_err(|_| XlaError::Wire("row_map outputs count exceeds u8".into()))?;
-                out.push(n_outs);
-                for &o in outputs {
-                    let (otag, cnt) = match o {
-                        RowMapOut::Row(_) => (0u8, 1u16),
-                        RowMapOut::Parted { parts, .. } => (1u8, parts),
-                        RowMapOut::RowSums { count, .. } => (2u8, count),
-                        RowMapOut::RowSumScalar(_) => (3u8, 1u16),
-                    };
-                    out.push(otag);
-                    write_wire(&mut out, &cnt)?;
-                }
-            }
-        }
+        self.write_fields(&mut out)?;
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, u32, u32), XlaError> {
         let (mut cur, target_sm, max_smem_bytes, sm_count) =
             read_plan_header(bytes, MAGIC_STAGE4_ROWS_PLAN, "Stage4RowsPlan")?;
-        let tag = cur.read_u8()?;
-        let plan = match tag {
-            TAG_ROW_NORM => {
-                let backward = cur.read_bool()?;
-                let kind: RowNormKind = cur.read_wire()?;
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let residual: ResidualMode = cur.read_wire()?;
-                let gate_form: GateForm = cur.read_wire()?;
-                let gate_activation: GateActivation = cur.read_wire()?;
-                let epilogue: RowNormEpilogue = cur.read_wire()?;
-                let flags = cur.read_flags_u16(16, "RowNorm")?;
-                let weight_period = cur.read_u32()?;
-                let inject_group_size = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
-                let cotangent = if (flags & (1 << 9)) != 0 {
-                    if !backward {
-                        return Err(XlaError::Wire(
-                            "RowNorm cotangent hook flag set on forward plan".into(),
-                        ));
-                    }
-                    Some(cur.read_wire()?)
-                } else {
-                    None
-                };
-                let has_total = (flags & (1 << 10)) != 0;
-                let stat_is_inv = (flags & (1 << 13)) != 0;
-                let emit_msq = (flags & (1 << 14)) != 0;
-                let omit_dx = (flags & (1 << 15)) != 0;
-                if stat_is_inv && !backward {
-                    return Err(XlaError::Wire(
-                        "RowNorm stat_is_inv flag set on forward plan".into(),
-                    ));
-                }
-                if emit_msq && backward {
-                    return Err(XlaError::Wire(
-                        "RowNorm emit_msq flag set on backward plan".into(),
-                    ));
-                }
-                if omit_dx && (!backward || cotangent.is_none()) {
-                    return Err(XlaError::Wire(
-                        "RowNorm omit_dx flag requires backward plan with cotangent hook".into(),
-                    ));
-                }
-                let mut opts = RowNormPlanOpts {
-                    has_total,
-                    emit_msq,
-                    stat_is_inv,
-                    epilogue_hook: if (flags & (1 << 11)) != 0 {
-                        Some(cur.read_wire()?)
-                    } else {
-                        None
-                    },
-                    cotangent,
-                    omit_dx,
-                    ..Default::default()
-                };
-                if (flags & (1 << 12)) != 0 {
-                    opts.out_dtype = cur.read_wire()?;
-                    opts.weight_dtype = cur.read_wire()?;
-                    opts.gate_dtype = cur.read_wire()?;
-                    opts.branch_dtype = cur.read_wire()?;
-                }
-                Self::RowNorm {
-                    spec: RowNormSpec {
-                        target_sm,
-                        kind,
-                        io_dtype,
-                        residual,
-                        gate_form,
-                        gate_activation,
-                        epilogue,
-                        has_weight: (flags & 1) != 0,
-                        has_bias: (flags & (1 << 1)) != 0,
-                        weight_offset: (flags & (1 << 2)) != 0,
-                        after_cast: (flags & (1 << 3)) != 0,
-                        inverse_rounded: (flags & (1 << 4)) != 0,
-                        weight_first: (flags & (1 << 5)) != 0,
-                        has_stream_cotangent: (flags & (1 << 6)) != 0,
-                        accurate: (flags & (1 << 7)) != 0,
-                        uses_pdl: (flags & (1 << 8)) != 0,
-                        weight_period,
-                        inject_group_size,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    backward,
-                    eps_bits,
-                    opts,
-                }
-            }
-            TAG_SWIGLU => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let layout: SwigluLayout = cur.read_wire()?;
-                let flags = cur.read_flags_u8(4, "Swiglu")?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let has_mixed_up = (flags & (1 << 3)) != 0;
-                let up_dtype = if has_mixed_up {
-                    let dt: ReductionIoDType = cur.read_wire()?;
-                    if dt == io_dtype {
-                        return Err(XlaError::Wire(
-                            "non-canonical Swiglu mixed flag with equal up_dtype".into(),
-                        ));
-                    }
-                    if matches!(layout, SwigluLayout::Packed) {
-                        return Err(XlaError::Wire(
-                            "Swiglu packed layout cannot carry mixed up_dtype".into(),
-                        ));
-                    }
-                    dt
-                } else {
-                    io_dtype
-                };
-                Self::Swiglu {
-                    spec: SwigluSpec {
-                        target_sm,
-                        io_dtype,
-                        up_dtype,
-                        layout,
-                        backward: (flags & 1) != 0,
-                        accurate: (flags & (1 << 1)) != 0,
-                        uses_pdl: (flags & (1 << 2)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                }
-            }
-            TAG_MHC_COLLAPSED => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let flags = cur.read_u8()?;
-                let streams = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
-                let backward = (flags & (1 << 3)) != 0;
-                let (formed, cotangent, epilogue, opts) = if (flags & (1 << 7)) != 0 {
-                    let ext_mask = cur.read_flags_u8(4, "MhcCollapsed ext")?;
-                    if ext_mask == 0 {
-                        return Err(XlaError::Wire(format!(
-                            "invalid MhcCollapsed ext mask {ext_mask:#x}"
-                        )));
-                    }
-                    let formed = if (ext_mask & 1) != 0 {
-                        Some(cur.read_wire()?)
-                    } else {
-                        None
-                    };
-                    let cotangent = if (ext_mask & 2) != 0 {
-                        if !backward {
-                            return Err(XlaError::Wire(
-                                "MhcCollapsed cotangent hook flag set on forward plan".into(),
-                            ));
-                        }
-                        Some(decode_collapsed_cotangent(&mut cur, streams, "MhcCollapsed hook_outs")?)
-                    } else {
-                        None
-                    };
-                    let epilogue = if (ext_mask & 4) != 0 {
-                        Some(cur.read_wire()?)
-                    } else {
-                        None
-                    };
-                    let opts = if (ext_mask & 8) != 0 {
-                        let out_dtype = cur.read_wire()?;
-                        let weight_dtype = cur.read_wire()?;
-                        let of = cur.read_flags_u8(2, "MhcCollapsed opt")?;
-                        MhcCollapsedOptions {
-                            out_dtype,
-                            weight_dtype,
-                            weight_first: (of & 1) != 0,
-                            inverse_rounded: (of & 2) != 0,
-                        }
-                    } else {
-                        MhcCollapsedOptions::default()
-                    };
-                    (formed, cotangent, epilogue, opts)
-                } else {
-                    (None, None, None, MhcCollapsedOptions::default())
-                };
-                Self::MhcCollapsedNorm {
-                    spec: MhcCollapsedNormSpec {
-                        target_sm,
-                        io_dtype,
-                        streams,
-                        has_weight: (flags & 1) != 0,
-                        weight_offset: (flags & (1 << 1)) != 0,
-                        after_cast: (flags & (1 << 2)) != 0,
-                        backward,
-                        has_read_cotangent: (flags & (1 << 4)) != 0,
-                        accurate: (flags & (1 << 5)) != 0,
-                        uses_pdl: (flags & (1 << 6)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    opts,
-                    eps_bits,
-                    formed,
-                    epilogue,
-                    cotangent,
-                }
-            }
-            TAG_MHC_STREAM_MIX => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let kind: StreamMixKind = cur.read_wire()?;
-                let flags = cur.read_flags_u8(6, "MhcStreamMix")?;
-                let streams = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let branch_dtype = if (flags & (1 << 2)) != 0 {
-                    let dt: ReductionIoDType = cur.read_wire()?;
-                    if dt == io_dtype {
-                        return Err(XlaError::Wire(
-                            "non-canonical MhcStreamMix mixed branch flag with equal branch_dtype"
-                                .into(),
-                        ));
-                    }
-                    dt
-                } else {
-                    io_dtype
-                };
-                Self::MhcStreamMix {
-                    spec: MhcStreamMixSpec {
-                        target_sm,
-                        io_dtype,
-                        branch_dtype,
-                        kind,
-                        streams,
-                        backward: (flags & 1) != 0,
-                        uses_pdl: (flags & (1 << 1)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    opts: MhcStreamMixOptions {
-                        emit_squares: (flags & (1 << 3)) != 0,
-                        transpose_mix: (flags & (1 << 4)) != 0,
-                        emit_param_grads: (flags & (1 << 5)) != 0,
-                    },
-                }
-            }
-            TAG_SINKHORN => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let flags = cur.read_flags_u8(4, "Sinkhorn")?;
-                let dim = cur.read_u32()?;
-                let iters = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
-                Self::Sinkhorn {
-                    spec: SinkhornSpec {
-                        target_sm,
-                        io_dtype,
-                        dim,
-                        iters,
-                        backward: (flags & 1) != 0,
-                        accurate: (flags & (1 << 1)) != 0,
-                        uses_pdl: (flags & (1 << 2)) != 0,
-                        threads_per_block,
-                    },
-                    opts: SinkhornOptions { transpose_output: (flags & (1 << 3)) != 0 },
-                    eps_bits,
-                }
-            }
-            TAG_MIXED_SOURCES => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let kind: MixedSourcesKind = cur.read_wire()?;
-                let flags = cur.read_flags_u8(7, "MixedSources")?;
-                let sources = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
-                let opts = if (flags & (1 << 6)) != 0 {
-                    let ob = cur.read_flags_u8(5, "MixedSources opts")?;
-                    if ob == 0 {
-                        return Err(XlaError::Wire(format!("invalid MixedSources opts {ob:#x}")));
-                    }
-                    let table_rows = if (ob & (1 << 3)) != 0 {
-                        let tr = cur.read_u32()?;
-                        if tr == 0 {
-                            return Err(XlaError::Wire("MixedSources table_rows flag set with 0".into()));
-                        }
-                        tr
-                    } else {
-                        0
-                    };
-                    MixedSourcesOptions {
-                        backward: (ob & 1) != 0,
-                        last_partial: (ob & (1 << 1)) != 0,
-                        emit_stream: (ob & (1 << 2)) != 0,
-                        table_rows,
-                        want_dweights: (ob & (1 << 4)) != 0,
-                    }
-                } else {
-                    MixedSourcesOptions::default()
-                };
-                Self::MixedSources {
-                    spec: MixedSourcesSpec {
-                        target_sm,
-                        io_dtype,
-                        kind,
-                        sources,
-                        scaled: (flags & 1) != 0,
-                        has_known: (flags & (1 << 1)) != 0,
-                        has_valid: (flags & (1 << 2)) != 0,
-                        shifted: (flags & (1 << 3)) != 0,
-                        accurate: (flags & (1 << 4)) != 0,
-                        uses_pdl: (flags & (1 << 5)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    opts,
-                    eps_bits,
-                }
-            }
-            TAG_ROUTER => {
-                let flags = cur.read_flags_u8(5, "Router")?;
-                let top_k = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let opts = if (flags & (1 << 4)) != 0 {
-                    let score_function: RouterScore = cur.read_wire()?;
-                    let opt_flags = cur.read_flags_u8(5, "Router opt_flags")?;
-                    let expert_groups = cur.read_u32()?;
-                    let groups_per_token = cur.read_u32()?;
-                    let excluded_group_score_bits = if (opt_flags & (1 << 3)) != 0 {
-                        Some(cur.read_u32()?)
-                    } else {
-                        None
-                    };
-                    let weight_sum_epsilon_bits = cur.read_u32()?;
-                    let weight_sum_min_bits = cur.read_u32()?;
-                    let decoded = RouterOptions {
-                        score_function,
-                        has_bias: (opt_flags & 1) != 0,
-                        bias_in_weights: (opt_flags & (1 << 1)) != 0,
-                        expert_groups,
-                        groups_per_token,
-                        group_score: if (opt_flags & (1 << 2)) != 0 {
-                            RouterGroupScore::Max
-                        } else {
-                            RouterGroupScore::Top2
-                        },
-                        excluded_group_score_bits,
-                        weight_sum_epsilon_bits,
-                        weight_sum_min_bits,
-                        atomic_counts: (opt_flags & (1 << 4)) != 0,
-                    };
-                    if decoded.is_default() {
-                        return Err(XlaError::Wire(
-                            "non-canonical Router extension block with default options".into(),
-                        ));
-                    }
-                    decoded
-                } else {
-                    RouterOptions::default()
-                };
-                Self::Router {
-                    spec: RouterSpec {
-                        target_sm,
-                        top_k,
-                        renormalize: (flags & 1) != 0,
-                        emit_counts: (flags & (1 << 1)) != 0,
-                        accurate: (flags & (1 << 2)) != 0,
-                        uses_pdl: (flags & (1 << 3)) != 0,
-                        threads_per_block,
-                    },
-                    opts,
-                }
-            }
-            TAG_GATHER_ROW => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let kind: GatherRowKind = cur.read_wire()?;
-                let flags = cur.read_flags_u8(4, "GatherRow")?;
-                let routes = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let default_out_dtype = match kind {
-                    GatherRowKind::GatherDot => ReductionIoDType::F32,
-                    GatherRowKind::GatherSum => io_dtype,
-                };
-                let out_dtype = if (flags & (1 << 3)) != 0 {
-                    let dt: ReductionIoDType = cur.read_wire()?;
-                    if dt == default_out_dtype {
-                        return Err(XlaError::Wire(
-                            "non-canonical GatherRow explicit out_dtype == default".into(),
-                        ));
-                    }
-                    dt
-                } else {
-                    default_out_dtype
-                };
-                Self::GatherRow {
-                    spec: GatherRowSpec {
-                        target_sm,
-                        io_dtype,
-                        out_dtype,
-                        kind,
-                        routes,
-                        has_weights: (flags & 1) != 0,
-                        has_initial: (flags & (1 << 1)) != 0,
-                        uses_pdl: (flags & (1 << 2)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                }
-            }
-            TAG_BLOCK_QUANTIZE => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let format: BlockQuantFormat = cur.read_wire()?;
-                let flags = cur.read_flags_u8(8, "BlockQuantize")?;
-                let threads_per_block = cur.read_u32()?;
-                let has_tscale = cur.read_bool()?;
-                let tensor_scale_bits = if has_tscale {
-                    let bits = cur.read_u32()?;
-                    if !f32::from_bits(bits).is_finite() {
-                        return Err(XlaError::Wire(
-                            "BlockQuantize tensor_scale must be finite f32".into(),
-                        ));
-                    }
-                    Some(bits)
-                } else {
-                    None
-                };
-                let (ext_flags, rounded_to, prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks, slices, slice_planes) =
-                    if (flags & (1 << 6)) != 0 {
-                        let ef = cur.read_flags_u8(8, "BlockQuantize ext_flags")?;
-                        let rt: Option<ReductionIoDType> = cur.read_wire()?;
-                        if ef == 0 && rt.is_none() {
-                            return Err(XlaError::Wire(
-                                "non-canonical empty BlockQuantize extension".into(),
-                            ));
-                        }
-                        let (prog, ip, dec_dt, kept_dt, sgb) = if (ef & (1 << 5)) != 0 {
-                            let has_prog = cur.read_bool()?;
-                            let ip = u32::from(cur.read_u8()?);
-                            let dec_dt: Option<ReductionIoDType> = cur.read_wire()?;
-                            let kept_dt: Option<ReductionIoDType> = cur.read_wire()?;
-                            let sgb = u32::from(cur.read_u8()?);
-                            if ip == 0 || sgb == 0 {
-                                return Err(XlaError::Wire(
-                                    "non-canonical zero BlockQuantize input_parts or scale_group_blocks".into(),
-                                ));
-                            }
-                            if !has_prog && ip == 1 && dec_dt.is_none() && kept_dt.is_none() && sgb == 1 {
-                                return Err(XlaError::Wire(
-                                    "non-canonical empty BlockQuantize option record".into(),
-                                ));
-                            }
-                            let prog = if has_prog {
-                                Some(cur.read_wire()?)
-                            } else {
-                                None
-                            };
-                            (prog, ip, dec_dt, kept_dt, sgb)
-                        } else {
-                            (None, 1u32, None, None, 1u32)
-                        };
-                        let slices = if (ef & (1 << 6)) != 0 {
-                            let n = usize::from(cur.read_u16()?);
-                            if n == 0 {
-                                return Err(XlaError::Wire(
-                                    "non-canonical empty BlockQuantize slices".into(),
-                                ));
-                            }
-                            let sl = cur.read_bytes_bounded(n, "BlockQuantize slices")?;
-                            if sl.as_slice() == [0] {
-                                return Err(XlaError::Wire(
-                                    "non-canonical default BlockQuantize slices [0]".into(),
-                                ));
-                            }
-                            sl
-                        } else {
-                            Vec::new()
-                        };
-                        let slice_planes = (ef & (1 << 7)) != 0;
-                        if slice_planes && slices.is_empty() {
-                            return Err(XlaError::Wire(
-                                "non-canonical BlockQuantize slice_planes without slices".into(),
-                            ));
-                        }
-                        (ef, rt, prog, ip, dec_dt, kept_dt, sgb, slices, slice_planes)
-                    } else {
-                        (0u8, None, None, 1u32, None, None, 1u32, Vec::new(), false)
-                    };
-                let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
-                let fmt_flag = (flags & (1 << 7)) != 0;
-                let per_row_46_mae = fmt_flag && matches!(format, BlockQuantFormat::NvFp4);
-                let ceil_pow2_scale = fmt_flag && matches!(format, BlockQuantFormat::MxFp8);
-                let row_width_hint = if per_row_46_mae { cur.read_u32()? } else { 0u32 };
-                if per_row_46_mae && (slice_planes || !slices.is_empty()) {
-                    return Err(XlaError::Wire(
-                        "non-canonical BlockQuantize per_row_46_mae with slices".into(),
-                    ));
-                }
-                if ceil_pow2_scale
-                    && (scale_group_blocks != 1
-                        || slice_planes
-                        || !slices.is_empty())
-                {
-                    return Err(XlaError::Wire(
-                        "non-canonical BlockQuantize ceil_pow2_scale config".into(),
-                    ));
-                }
-                let needs_scalar = matches!(format, BlockQuantFormat::NvFp4)
-                    && !dynamic_tensor_scale
-                    && !per_row_46_mae;
-                if has_tscale != needs_scalar {
-                    return Err(XlaError::Wire(
-                        "BlockQuantize tensor_scale presence disagrees with format/dynamic_tensor_scale".into(),
-                    ));
-                }
-                Self::BlockQuantize {
-                    spec: BlockQuantizeSpec {
-                        target_sm,
-                        io_dtype,
-                        format,
-                        transpose: (flags & 1) != 0,
-                        tiled_scales: (flags & (1 << 1)) != 0,
-                        dual_orientation: (ext_flags & 1) != 0,
-                        tiled_scales_col: (ext_flags & (1 << 1)) != 0,
-                        batched: (ext_flags & (1 << 2)) != 0,
-                        has_live: (ext_flags & (1 << 3)) != 0,
-                        rounded_to,
-                        dynamic_tensor_scale,
-                        fused_gated_swiglu: (flags & (1 << 2)) != 0,
-                        keep_activation: (flags & (1 << 3)) != 0,
-                        accurate: (flags & (1 << 4)) != 0,
-                        uses_pdl: (flags & (1 << 5)) != 0,
-                        threads_per_block,
-                    },
-                    tensor_scale_bits,
-                    opts: BlockQuantizePlanOpts {
-                        prologue, input_parts, decoded_dtype, kept_dtype,
-                        scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
-                        ceil_pow2_scale,
-                    },
-                }
-            }
-            TAG_TOP_K_MASK => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let flags = cur.read_flags_u8(5, "TopKMask")?;
-                let top_k = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                Self::TopKMask {
-                    spec: TopKMaskSpec {
-                        target_sm,
-                        io_dtype,
-                        top_k,
-                        emit_indices: (flags & 1) != 0,
-                        emit_values: (flags & (1 << 1)) != 0,
-                        has_keep: (flags & (1 << 3)) != 0,
-                        mask_output: (flags & (1 << 4)) != 0,
-                        uses_pdl: (flags & (1 << 2)) != 0,
-                        threads_per_block,
-                    },
-                }
-            }
-            TAG_CHUNKED_PREFIX_SCAN => {
-                let op: PrefixScanOp = cur.read_wire()?;
-                let flags = cur.read_u8()?;
-                let threads_per_block = cur.read_u32()?;
-                let (channels, mode) = if flags & (1 << 5) != 0 {
-                    // Canonical trailer layout after `threads_per_block`:
-                    // - 0 bytes: unit scale, scalar (`vec_lanes = 1`), default F32/Spec (legacy RXS4 v6)
-                    // - 1 byte:  unit scale, specialized `vec_lanes` in `{2, 4}`, default F32/Spec
-                    // - 2 bytes: `[vec_lanes in {1, 2, 4}, mode_byte in 1..=8]` (non-default ScanMode)
-                    // - 4 bytes: non-unit f32 scale, scalar (`vec_lanes = 1`), default F32/Spec (legacy RXS4 v6)
-                    // - 5 bytes: non-unit f32 scale + specialized `vec_lanes` in `{2, 4}`, default F32/Spec
-                    let read_wide_lanes = |cur: &mut PlanCursor<'_>| -> Result<u8, XlaError> {
-                        let lanes = cur.read_u8()?;
-                        if !matches!(lanes, 2 | 4) {
-                            return Err(XlaError::Wire(format!(
-                                "non-canonical channel scan vector width {lanes}"
-                            )));
-                        }
-                        Ok(lanes)
-                    };
-                    let (scale, vec_lanes, mode) = match cur.remaining() {
-                        0 => (1.0f32, 1u8, ScanMode::default()),
-                        1 => (1.0f32, read_wide_lanes(&mut cur)?, ScanMode::default()),
-                        2 => {
-                            let lanes = cur.read_u8()?;
-                            if !matches!(lanes, 1 | 2 | 4) {
-                                return Err(XlaError::Wire(format!(
-                                    "invalid channel scan vector width {lanes}"
-                                )));
-                            }
-                            let mode = ScanMode::decode_byte(cur.read_u8()?).ok_or_else(|| {
-                                XlaError::Wire("invalid channel scan mode byte".into())
-                            })?;
-                            (1.0f32, lanes, mode)
-                        }
-                        4 | 5 => {
-                            let scale = f32::from_bits(cur.read_u32()?);
-                            if scale == 1.0 {
-                                return Err(XlaError::Wire(
-                                    "non-canonical unit channel scan scale".into(),
-                                ));
-                            }
-                            let lanes = if cur.remaining() == 1 {
-                                read_wide_lanes(&mut cur)?
-                            } else {
-                                1u8
-                            };
-                            (scale, lanes, ScanMode::default())
-                        }
-                        n => {
-                            return Err(XlaError::Wire(format!(
-                                "unexpected channel scan trailer length {n}"
-                            )));
-                        }
-                    };
-                    (
-                        Some(
-                            ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
-                                .and_then(|t| t.with_vec_lanes(vec_lanes))
-                                .map_err(|e| XlaError::Wire(e.into()))?,
-                        ),
-                        mode,
-                    )
-                } else if flags >> 6 != 0 {
-                    return Err(XlaError::Wire("channel operands on a row scan".into()));
-                } else {
-                    let mode = match cur.remaining() {
-                        0 => ScanMode::default(),
-                        1 => ScanMode::decode_byte(cur.read_u8()?).ok_or_else(|| {
-                            XlaError::Wire("invalid row scan mode byte".into())
-                        })?,
-                        n => {
-                            return Err(XlaError::Wire(format!(
-                                "unexpected row scan trailer length {n}"
-                            )));
-                        }
-                    };
-                    (None, mode)
-                };
-                Self::ChunkedPrefixScan {
-                    channels,
-                    mode,
-                    spec: ChunkedPrefixScanSpec {
-                        target_sm,
-                        op,
-                        exclusive: (flags & 1) != 0,
-                        reverse: (flags & (1 << 1)) != 0,
-                        emit_chunk_totals: (flags & (1 << 2)) != 0,
-                        has_carry_in: (flags & (1 << 3)) != 0,
-                        uses_pdl: (flags & (1 << 4)) != 0,
-                        threads_per_block,
-                    },
-                }
-            }
-            TAG_ROW_CHAIN => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let out_dtype: ReductionIoDType = cur.read_wire()?;
-                let red_tag = cur.read_u8()?;
-                let red_flags = cur.read_u8()?;
-                let reduce = match red_tag {
-                    0 => {
-                        if red_flags != 0 {
-                            return Err(XlaError::Wire("RowChain None has nonzero reduce flags".into()));
-                        }
-                        RowChainReduce::None
-                    }
-                    1 => {
-                        if red_flags != 0 {
-                            return Err(XlaError::Wire("RowChain Sum has nonzero reduce flags".into()));
-                        }
-                        RowChainReduce::Sum
-                    }
-                    2 => {
-                        if red_flags != 0 {
-                            return Err(XlaError::Wire("RowChain Max has nonzero reduce flags".into()));
-                        }
-                        RowChainReduce::Max
-                    }
-                    3 => {
-                        if red_flags != 0 {
-                            return Err(XlaError::Wire("RowChain Mean has nonzero reduce flags".into()));
-                        }
-                        RowChainReduce::Mean
-                    }
-                    4 => {
-                        if (red_flags >> 2) != 0 {
-                            return Err(XlaError::Wire(format!(
-                                "unknown RowChain RmsNorm flags {red_flags:#x}"
-                            )));
-                        }
-                        let has_weight = (red_flags & 1) != 0;
-                        let weight_offset = (red_flags & (1 << 1)) != 0;
-                        if weight_offset && !has_weight {
-                            return Err(XlaError::Wire(
-                                "RowChain RmsNorm weight_offset requires has_weight".into(),
-                            ));
-                        }
-                        RowChainReduce::RmsNorm {
-                            has_weight,
-                            weight_offset,
-                        }
-                    }
-                    5 => {
-                        if (red_flags >> 2) != 0 {
-                            return Err(XlaError::Wire(format!(
-                                "unknown RowChain LayerNorm flags {red_flags:#x}"
-                            )));
-                        }
-                        RowChainReduce::LayerNorm {
-                            has_weight: (red_flags & 1) != 0,
-                            has_bias: (red_flags & (1 << 1)) != 0,
-                        }
-                    }
-                    6 => {
-                        if red_flags != 0 {
-                            return Err(XlaError::Wire(
-                                "RowChain Softmax has nonzero reduce flags".into(),
-                            ));
-                        }
-                        RowChainReduce::Softmax
-                    }
-                    v => return Err(XlaError::Wire(format!("unknown RowChainReduce tag {v}"))),
-                };
-                let flags = cur.read_flags_u8(2, "RowChain")?;
-                let num_sides = cur.read_u32()?;
-                let num_aux_outs = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let pre_ops = decode_row_chain_ops(&mut cur)?;
-                let post_ops = decode_row_chain_ops(&mut cur)?;
-                Self::RowChain {
-                    spec: RowChainSpec {
-                        target_sm,
-                        io_dtype,
-                        out_dtype,
-                        reduce,
-                        num_sides,
-                        num_aux_outs,
-                        eps_bits,
-                        accurate: (flags & 1) != 0,
-                        uses_pdl: (flags & (1 << 1)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    pre_ops,
-                    post_ops,
-                }
-            }
-            TAG_GATED_READ => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let up_dtype: ReductionIoDType = cur.read_wire()?;
-                let out_dtype: ReductionIoDType = cur.read_wire()?;
-                let flags = cur.read_flags_u8(6, "GatedRead")?;
-                let ways = cur.read_u32()?;
-                let run_cols = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let backward = (flags & 1) != 0;
-                let streams_prologue = if (flags & (1 << 5)) != 0 {
-                    Some(cur.read_wire()?)
-                } else {
-                    None
-                };
-                let cotangent = if (flags & (1 << 4)) != 0 {
-                    if !backward {
-                        return Err(XlaError::Wire(
-                            "GatedRead cotangent hook flag set on forward plan".into(),
-                        ));
-                    }
-                    Some(decode_collapsed_cotangent(&mut cur, ways, "GatedRead hook_outs")?)
-                } else {
-                    None
-                };
-                Self::GatedRead {
-                    spec: GatedReadSpec {
-                        target_sm,
-                        io_dtype,
-                        up_dtype,
-                        out_dtype,
-                        ways,
-                        run_cols,
-                        backward,
-                        has_other: (flags & (1 << 1)) != 0,
-                        accurate: (flags & (1 << 2)) != 0,
-                        uses_pdl: (flags & (1 << 3)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    streams_prologue,
-                    cotangent,
-                }
-            }
-            TAG_ROW_MAP => {
-                let flags = cur.read_flags_u8(2, "RowMap")?;
-                let threads_per_block = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let program: Program = cur.read_wire()?;
-                let n_outs = usize::from(cur.read_u8()?);
-                if n_outs.saturating_mul(3) > cur.remaining() {
-                    return Err(XlaError::Wire(format!(
-                        "RowMap outputs count {n_outs} exceeds remaining {} bytes",
-                        cur.remaining()
-                    )));
-                }
-                let mut entries = Vec::with_capacity(n_outs);
-                for _ in 0..n_outs {
-                    let otag = cur.read_u8()?;
-                    let cnt = cur.read_u16()?;
-                    entries.push((otag, cnt));
-                }
-                let outputs = RowMapOut::from_wire(&entries, &program).map_err(XlaError::Wire)?;
-                Self::RowMap {
-                    spec: RowMapSpec {
-                        target_sm,
-                        accurate: (flags & 1) != 0,
-                        uses_pdl: (flags & (1 << 1)) != 0,
-                        threads_per_block,
-                        row_width_hint,
-                    },
-                    program,
-                    outputs,
-                }
-            }
-            v => return Err(XlaError::Wire(format!("unknown Stage4RowsPlan tag {v}"))),
-        };
+        let plan = Self::read_fields(&mut cur, target_sm)?;
         cur.finish()?;
         plan.validate_self().map_err(XlaError::Wire)?;
         Ok((plan, max_smem_bytes, sm_count))
     }
 }
+
+fn gather_dtype(kind: GatherRowKind, io: ReductionIoDType) -> ReductionIoDType {
+    match kind {
+        GatherRowKind::GatherDot => ReductionIoDType::F32,
+        GatherRowKind::GatherSum => io,
+    }
+}
+
+impl WireCodec for RowChainReduce {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        let (tag, flags) = match *self {
+            Self::None => (0, 0),
+            Self::Sum => (1, 0),
+            Self::Max => (2, 0),
+            Self::Mean => (3, 0),
+            Self::RmsNorm { has_weight, weight_offset } => (4, pack_flags_u8(&[has_weight, weight_offset])),
+            Self::LayerNorm { has_weight, has_bias } => (5, pack_flags_u8(&[has_weight, has_bias])),
+            Self::Softmax => (6, 0),
+        };
+        out.extend([tag, flags]);
+        Ok(())
+    }
+
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        Ok(match (cur.read_u8()?, cur.read_u8()?) {
+            (0, 0) => Self::None,
+            (1, 0) => Self::Sum,
+            (2, 0) => Self::Max,
+            (3, 0) => Self::Mean,
+            (4, f @ (0 | 1 | 3)) => Self::RmsNorm { has_weight: f & 1 != 0, weight_offset: f & 2 != 0 },
+            (5, f @ 0..=3) => Self::LayerNorm { has_weight: f & 1 != 0, has_bias: f & 2 != 0 },
+            (6, 0) => Self::Softmax,
+            (tag, flags) => return Err(XlaError::Wire(format!("invalid RowChainReduce {tag} flags {flags}"))),
+        })
+    }
+}
+
+impl WireCodec for RouterOptions {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        write_wire(out, &self.score_function)?;
+        write_bits(out, [
+            self.has_bias, self.bias_in_weights, self.group_score == RouterGroupScore::Max,
+            self.excluded_group_score_bits.is_some(), self.atomic_counts,
+        ]);
+        write_wire(out, &self.expert_groups)?;
+        write_wire(out, &self.groups_per_token)?;
+        if let Some(bits) = self.excluded_group_score_bits { write_wire(out, &bits)?; }
+        write_wire(out, &self.weight_sum_epsilon_bits)?;
+        write_wire(out, &self.weight_sum_min_bits)
+    }
+
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        let score_function = cur.read_wire()?;
+        let [has_bias, bias_in_weights, max, excluded, atomic_counts] = cur.bits()?;
+        Ok(Self {
+            score_function, has_bias, bias_in_weights, atomic_counts,
+            group_score: if max { RouterGroupScore::Max } else { RouterGroupScore::Top2 },
+            expert_groups: cur.read_u32()?, groups_per_token: cur.read_u32()?,
+            excluded_group_score_bits: excluded.then(|| cur.read_u32()).transpose()?,
+            weight_sum_epsilon_bits: cur.read_u32()?, weight_sum_min_bits: cur.read_u32()?,
+        })
+    }
+}
+
+impl WireCodec for MixedSourcesOptions {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        write_bits(out, [self.backward, self.last_partial, self.emit_stream, self.table_rows > 0, self.want_dweights]);
+        if self.table_rows > 0 { write_wire(out, &self.table_rows)?; }
+        Ok(())
+    }
+
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        let [backward, last_partial, emit_stream, table, want_dweights] = cur.bits()?;
+        let table_rows = cur.non_default(table, 0u32)?;
+        Ok(Self { backward, last_partial, emit_stream, table_rows, want_dweights })
+    }
+}
+
+plan_codec!(Stage4RowsPlan(out, cur, target_sm) {
+    TAG_EXPERT_ORDER => ExpertOrder { target_sm, experts, slots, uses_pdl } {
+        fields(experts, slots, uses_pdl)
+    }
+    TAG_ROW_NORM => RowNorm {
+        spec: RowNormSpec {
+            target_sm, kind, io_dtype, residual, gate_form, gate_activation, epilogue, has_weight, has_bias,
+            weight_offset, after_cast, inverse_rounded, weight_first, has_stream_cotangent, accurate, uses_pdl,
+            weight_period, inject_group_size, threads_per_block, row_width_hint,
+        },
+        backward, eps_bits,
+        opts: RowNormPlanOpts {
+            has_total, emit_msq, stat_is_inv, epilogue_hook, cotangent, omit_dx,
+            out_dtype, weight_dtype, gate_dtype, branch_dtype,
+        },
+    } {
+        fields(backward, kind, io_dtype, residual, gate_form, gate_activation, epilogue)
+        write { let mixed = [out_dtype, weight_dtype, gate_dtype, branch_dtype].iter().any(|d| d.is_some()); }
+        bits(has_weight, has_bias, weight_offset, after_cast, inverse_rounded, weight_first, has_stream_cotangent,
+            accurate, uses_pdl, cotangent = cotangent.is_some(), has_total, epilogue_hook = epilogue_hook.is_some(),
+            mixed = mixed, stat_is_inv, emit_msq, omit_dx)
+        fields(weight_period, inject_group_size, threads_per_block, row_width_hint, eps_bits)
+        optional(cotangent, epilogue_hook)
+        write {
+            if mixed {
+                for dtype in [out_dtype, weight_dtype, gate_dtype, branch_dtype] { write_wire(out, dtype)?; }
+            }
+        }
+        read {
+            let [out_dtype, weight_dtype, gate_dtype, branch_dtype] = if mixed {
+                [cur.read_wire()?, cur.read_wire()?, cur.read_wire()?, cur.read_wire()?]
+            } else { [None; 4] };
+        }
+    }
+    TAG_SWIGLU => Swiglu {
+        spec: SwigluSpec {
+            target_sm, io_dtype, up_dtype, layout, backward, accurate, uses_pdl, threads_per_block, row_width_hint,
+        },
+    } {
+        fields(io_dtype, layout)
+        bits(backward, accurate, uses_pdl, mixed = up_dtype != io_dtype)
+        fields(threads_per_block, row_width_hint)
+        write { if up_dtype != io_dtype { write_wire(out, up_dtype)?; } }
+        read { let up_dtype = cur.non_default(mixed, io_dtype)?; }
+    }
+    TAG_MHC_COLLAPSED => MhcCollapsedNorm {
+        spec: MhcCollapsedNormSpec {
+            target_sm, io_dtype, streams, has_weight, weight_offset, after_cast, backward, has_read_cotangent,
+            accurate, uses_pdl, threads_per_block, row_width_hint,
+        },
+        opts, eps_bits, formed, epilogue, cotangent,
+    } {
+        fields(io_dtype)
+        write {
+            let has_opts = *opts != MhcCollapsedOptions::default();
+            let mask = [formed.is_some(), cotangent.is_some(), epilogue.is_some(), has_opts];
+        }
+        bits(has_weight, weight_offset, after_cast, backward, has_read_cotangent, accurate, uses_pdl,
+            ext = mask.contains(&true))
+        fields(streams, threads_per_block, row_width_hint, eps_bits)
+        write {
+            if mask.contains(&true) { write_bits(out, mask); }
+            if let Some(prog) = formed { write_wire(out, prog)?; }
+            if let Some((prog, outs)) = cotangent { encode_collapsed_cotangent(out, prog, outs, "mhc")?; }
+            if let Some(prog) = epilogue { write_wire(out, prog)?; }
+            if has_opts {
+                write_wire(out, &opts.out_dtype)?;
+                write_wire(out, &opts.weight_dtype)?;
+                write_bits(out, [opts.weight_first, opts.inverse_rounded]);
+            }
+        }
+        read {
+            let [f, c, e, o] = if ext {
+                let mask = cur.bits()?;
+                if mask == [false; 4] { return Err(XlaError::Wire("empty MHC extension".into())); }
+                mask
+            } else { [false; 4] };
+            let formed = f.then(|| cur.read_wire()).transpose()?;
+            let cotangent = c.then(|| decode_collapsed_cotangent(cur, streams, "mhc")).transpose()?;
+            let epilogue = e.then(|| cur.read_wire()).transpose()?;
+            let opts = if o {
+                let out_dtype = cur.read_wire()?;
+                let weight_dtype = cur.read_wire()?;
+                let [weight_first, inverse_rounded] = cur.bits()?;
+                MhcCollapsedOptions { out_dtype, weight_dtype, weight_first, inverse_rounded }
+            } else { MhcCollapsedOptions::default() };
+        }
+    }
+    TAG_MHC_STREAM_MIX => MhcStreamMix {
+        spec: MhcStreamMixSpec {
+            target_sm, io_dtype, branch_dtype, kind, streams, backward, uses_pdl, threads_per_block, row_width_hint,
+        },
+        opts: MhcStreamMixOptions { emit_squares, transpose_mix, emit_param_grads },
+    } {
+        fields(io_dtype, kind)
+        bits(backward, uses_pdl, mixed = branch_dtype != io_dtype, emit_squares, transpose_mix, emit_param_grads)
+        fields(streams, threads_per_block, row_width_hint)
+        write { if branch_dtype != io_dtype { write_wire(out, branch_dtype)?; } }
+        read { let branch_dtype = cur.non_default(mixed, io_dtype)?; }
+    }
+    TAG_SINKHORN => Sinkhorn {
+        spec: SinkhornSpec { target_sm, io_dtype, dim, iters, backward, accurate, uses_pdl, threads_per_block },
+        opts: SinkhornOptions { transpose_output }, eps_bits,
+    } {
+        fields(io_dtype)
+        bits(backward, accurate, uses_pdl, transpose_output)
+        fields(dim, iters, threads_per_block, eps_bits)
+    }
+    TAG_MIXED_SOURCES => MixedSources {
+        spec: MixedSourcesSpec {
+            target_sm, io_dtype, kind, sources, scaled, has_known, has_valid, shifted, accurate,
+            uses_pdl, threads_per_block, row_width_hint,
+        },
+        opts, eps_bits,
+    } {
+        fields(io_dtype, kind)
+        bits(scaled, has_known, has_valid, shifted, accurate, uses_pdl, ext = *opts != MixedSourcesOptions::default())
+        fields(sources, threads_per_block, row_width_hint, eps_bits)
+        write { if *opts != MixedSourcesOptions::default() { write_wire(out, opts)?; } }
+        read { let opts = cur.non_default(ext, MixedSourcesOptions::default())?; }
+    }
+    TAG_GATED_READ => GatedRead {
+        spec: GatedReadSpec {
+            target_sm, io_dtype, up_dtype, out_dtype, ways, run_cols, backward, has_other,
+            accurate, uses_pdl, threads_per_block, row_width_hint,
+        },
+        streams_prologue, cotangent,
+    } {
+        fields(io_dtype, up_dtype, out_dtype)
+        bits(backward, has_other, accurate, uses_pdl, cotangent = cotangent.is_some(),
+            streams_prologue = streams_prologue.is_some())
+        fields(ways, run_cols, threads_per_block, row_width_hint)
+        optional(streams_prologue)
+        write { if let Some((prog, outs)) = cotangent { encode_collapsed_cotangent(out, prog, outs, "gated_read")?; } }
+        read { let cotangent = cotangent.then(|| decode_collapsed_cotangent(cur, ways, "gated_read")).transpose()?; }
+    }
+    TAG_ROUTER => Router {
+        spec: RouterSpec { target_sm, top_k, renormalize, emit_counts, accurate, uses_pdl, threads_per_block },
+        opts,
+    } {
+        bits(renormalize, emit_counts, accurate, uses_pdl, ext = !opts.is_default())
+        fields(top_k, threads_per_block)
+        write { if !opts.is_default() { write_wire(out, opts)?; } }
+        read { let opts = cur.non_default(ext, RouterOptions::default())?; }
+    }
+    TAG_GATHER_ROW => GatherRow {
+        spec: GatherRowSpec {
+            target_sm, io_dtype, out_dtype, kind, routes, has_weights, has_initial, uses_pdl,
+            threads_per_block, row_width_hint,
+        },
+    } {
+        fields(io_dtype, kind)
+        write { let explicit = *out_dtype != gather_dtype(*kind, *io_dtype); }
+        bits(has_weights, has_initial, uses_pdl, explicit = explicit)
+        fields(routes, threads_per_block, row_width_hint)
+        write { if explicit { write_wire(out, out_dtype)?; } }
+        read { let out_dtype = cur.non_default(explicit, gather_dtype(kind, io_dtype))?; }
+    }
+    TAG_BLOCK_QUANTIZE => BlockQuantize {
+        spec: BlockQuantizeSpec {
+            target_sm, io_dtype, format, transpose, tiled_scales, dual_orientation, tiled_scales_col, batched,
+            has_live, rounded_to, dynamic_tensor_scale, fused_gated_swiglu, keep_activation, accurate, uses_pdl,
+            threads_per_block,
+        },
+        tensor_scale_bits,
+        opts: BlockQuantizePlanOpts {
+            prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks, slices, slice_planes,
+            per_row_46_mae, row_width_hint, ceil_pow2_scale,
+        },
+    } {
+        fields(io_dtype, format)
+        write {
+            let options = prologue.is_some() || *input_parts > 1 || decoded_dtype.is_some()
+                || kept_dtype.is_some() || *scale_group_blocks > 1;
+            let sliced = !slices.is_empty() && slices.as_slice() != [0];
+            let mask = [*dual_orientation, *tiled_scales_col, *batched, *has_live, *dynamic_tensor_scale,
+                options, sliced, *slice_planes];
+            let ext = mask.contains(&true) || rounded_to.is_some();
+        }
+        bits(transpose, tiled_scales, fused_gated_swiglu, keep_activation, accurate, uses_pdl,
+            ext = ext, special = *per_row_46_mae || *ceil_pow2_scale)
+        fields(threads_per_block, tensor_scale_bits)
+        write {
+            if ext {
+                write_bits(out, mask);
+                write_wire(out, rounded_to)?;
+                if options {
+                    write_wire(out, &prologue.is_some())?;
+                    out.push((*input_parts).max(1) as u8);
+                    write_wire(out, decoded_dtype)?;
+                    write_wire(out, kept_dtype)?;
+                    out.push((*scale_group_blocks).max(1) as u8);
+                    if let Some(prog) = prologue { write_wire(out, prog)?; }
+                }
+                if sliced {
+                    let len = u16::try_from(slices.len()).map_err(|_| XlaError::Wire("too many slices".into()))?;
+                    write_wire(out, &len)?;
+                    out.extend_from_slice(slices);
+                }
+            }
+            if *per_row_46_mae { write_wire(out, row_width_hint)?; }
+        }
+        read {
+            let mask = if ext { cur.bits()? } else { [false; 8] };
+            let [dual_orientation, tiled_scales_col, batched, has_live, dynamic_tensor_scale,
+                options, sliced, slice_planes] = mask;
+            let rounded_to: Option<ReductionIoDType> = if ext { cur.read_wire()? } else { None };
+            if ext && !mask.contains(&true) && rounded_to.is_none() {
+                return Err(XlaError::Wire("empty BlockQuantize extension".into()));
+            }
+            let (prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks) = if options {
+                let has = cur.read_bool()?;
+                let parts = u32::from(cur.read_u8()?);
+                let decoded: Option<ReductionIoDType> = cur.read_wire()?;
+                let kept: Option<ReductionIoDType> = cur.read_wire()?;
+                let group = u32::from(cur.read_u8()?);
+                if parts == 0 || group == 0 || (!has && parts == 1 && decoded.is_none() && kept.is_none() && group == 1) {
+                    return Err(XlaError::Wire("non-canonical BlockQuantize options".into()));
+                }
+                (has.then(|| cur.read_wire()).transpose()?, parts, decoded, kept, group)
+            } else { (None, 1, None, None, 1) };
+            let slices = if sliced {
+                let n = usize::from(cur.read_u16()?);
+                let values = cur.read_bytes_bounded(n, "BlockQuantize slices")?;
+                if values.is_empty() || values == [0] {
+                    return Err(XlaError::Wire("non-canonical BlockQuantize slices".into()));
+                }
+                values
+            } else { Vec::new() };
+            let per_row_46_mae = special && format == BlockQuantFormat::NvFp4;
+            let ceil_pow2_scale = special && format == BlockQuantFormat::MxFp8;
+            let row_width_hint = if per_row_46_mae { cur.read_u32()? } else { 0 };
+        }
+    }
+    TAG_TOP_K_MASK => TopKMask {
+        spec: TopKMaskSpec {
+            target_sm, io_dtype, top_k, emit_indices, emit_values, has_keep, mask_output, uses_pdl, threads_per_block,
+        },
+    } {
+        fields(io_dtype)
+        bits(emit_indices, emit_values, uses_pdl, has_keep, mask_output)
+        fields(top_k, threads_per_block)
+    }
+    TAG_CHUNKED_PREFIX_SCAN => ChunkedPrefixScan {
+        spec: ChunkedPrefixScanSpec {
+            target_sm, op, exclusive, reverse, emit_chunk_totals, has_carry_in, uses_pdl, threads_per_block,
+        },
+        mode, channels,
+    } {
+        fields(op)
+        bits(exclusive, reverse, emit_chunk_totals, has_carry_in, uses_pdl, has_terms = channels.is_some(),
+            addend = channels.is_some_and(|t| t.addend), masked = channels.is_some_and(|t| t.masked))
+        fields(threads_per_block)
+        write {
+            if let Some(terms) = channels {
+                if mode.encode_byte().is_none() && terms.scale_bits() != 1.0f32.to_bits() {
+                    write_wire(out, &terms.scale_bits())?;
+                }
+                if mode.encode_byte().is_some() || terms.vec_lanes() > 1 { out.push(terms.vec_lanes()); }
+            }
+            if let Some(byte) = mode.encode_byte() { out.push(byte); }
+        }
+        read {
+            // Frozen RXS4 encodes a scalar f32 scale in four bytes,
+            // vector lanes in one and non-default mode after the lanes.
+            let mode_byte = |byte| ScanMode::decode_byte(byte).ok_or_else(|| XlaError::Wire("invalid scan mode".into()));
+            let (channels, mode) = if has_terms {
+                let n = cur.remaining();
+                let scale = if n >= 4 {
+                    let scale = f32::from_bits(cur.read_u32()?);
+                    if scale == 1.0 { return Err(XlaError::Wire("non-canonical unit scale".into())); }
+                    scale
+                } else { 1.0 };
+                let lanes = if cur.remaining() > 0 { cur.read_u8()? } else { 1 };
+                if !matches!(lanes, 1 | 2 | 4) || (lanes == 1 && matches!(n, 1 | 5)) {
+                    return Err(XlaError::Wire(format!("invalid scan vector width {lanes}")));
+                }
+                let mode = if n == 2 { mode_byte(cur.read_u8()?)? } else { ScanMode::default() };
+                let terms = ScanTerms::new(scale, addend, masked).and_then(|t| t.with_vec_lanes(lanes))
+                    .map_err(|why| XlaError::Wire(why.into()))?;
+                (Some(terms), mode)
+            } else {
+                if addend || masked { return Err(XlaError::Wire("channel operands on a row scan".into())); }
+                let mode = if cur.remaining() > 0 { mode_byte(cur.read_u8()?)? } else { ScanMode::default() };
+                (None, mode)
+            };
+        }
+    }
+    TAG_ROW_CHAIN => RowChain {
+        spec: RowChainSpec {
+            target_sm, io_dtype, out_dtype, reduce, num_sides, num_aux_outs, eps_bits, accurate,
+            uses_pdl, threads_per_block, row_width_hint,
+        },
+        pre_ops, post_ops,
+    } {
+        fields(io_dtype, out_dtype, reduce)
+        bits(accurate, uses_pdl)
+        fields(num_sides, num_aux_outs, eps_bits, threads_per_block, row_width_hint)
+        write {
+            encode_row_chain_ops(out, pre_ops)?;
+            encode_row_chain_ops(out, post_ops)?;
+        }
+        read {
+            let pre_ops = decode_row_chain_ops(cur)?;
+            let post_ops = decode_row_chain_ops(cur)?;
+        }
+    }
+    TAG_ROW_MAP => RowMap {
+        spec: RowMapSpec { target_sm, accurate, uses_pdl, threads_per_block, row_width_hint },
+        program, outputs,
+    } {
+        bits(accurate, uses_pdl)
+        fields(threads_per_block, row_width_hint, program)
+        write {
+            out.push(u8::try_from(outputs.len()).map_err(|_| XlaError::Wire("too many row_map outputs".into()))?);
+            for &o in outputs {
+                let (tag, count) = match o {
+                    RowMapOut::Row(_) => (0, 1u16),
+                    RowMapOut::Parted { parts, .. } => (1, parts),
+                    RowMapOut::RowSums { count, .. } => (2, count),
+                    RowMapOut::RowSumScalar(_) => (3, 1),
+                };
+                out.push(tag);
+                write_wire(out, &count)?;
+            }
+        }
+        read {
+            let entries = (0..cur.read_u8()?).map(|_| Ok((cur.read_u8()?, cur.read_u16()?)))
+                .collect::<Result<Vec<_>, XlaError>>()?;
+            let outputs = RowMapOut::from_wire(&entries, &program).map_err(XlaError::Wire)?;
+        }
+    }
+});
 
 fn width_hint_from(operands: &[TensorDesc], divisor: u64, explicit: u32) -> u32 {
     if explicit > 0 {
@@ -2520,8 +1624,9 @@ fn build_rows_plan(
         .operands
         .first()
         .and_then(|t| wire_dtype_to_io_dtype(t.dtype));
-    let threads = attrs.take_u32("threads_per_block", 0)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    let threads = if req.composite_name == COMPOSITE_EXPERT_ORDER { 0 }
+        else { attrs.take_u32("threads_per_block", 0)? };
 
     let plan = match req.composite_name.as_str() {
         COMPOSITE_ROW_NORM_FWD | COMPOSITE_ROW_NORM_BWD => {
@@ -3308,6 +2413,20 @@ fn build_rows_plan(
                 },
             }
         }
+        COMPOSITE_EXPERT_ORDER => {
+            let [indices] = req.operands.as_slice() else {
+                return Ok(Err("expert_order requires one vector of indices".into()));
+            };
+            let &[n] = indices.dims.as_slice() else {
+                return Ok(Err("expert_order indices must be a vector".into()));
+            };
+            if indices.dtype != crate::wire::Dtype::S32 {
+                return Ok(Err("expert_order expects s32 indices".into()));
+            }
+            let slots = crate::stage4_bridge::positive_u32_dim(n, "slots").map_err(XlaError::Wire)?;
+            let experts = attrs.take_req_u32("experts")?;
+            Stage4RowsPlan::ExpertOrder { target_sm, experts, slots, uses_pdl }
+        }
         COMPOSITE_ROUTER => {
             let top_k = attrs.take_req_u32("top_k")?;
             let renormalize = attrs.take_req_bool("renormalize")?;
@@ -3704,6 +2823,62 @@ fn build_rows_plan(
     Ok(Ok((plan, Vec::new())))
 }
 
+fn order_scratch(order: StableOrder) -> Vec<ScratchBufferSpec> {
+    let size_bytes = order.scratch_bytes();
+    (size_bytes != 0).then_some(ScratchBufferSpec { size_bytes, align_bytes: 4 }).into_iter().collect()
+}
+
+fn order_bindings(order: StableOrder, pass: OrderPass) -> (&'static [u32], &'static [(u32, u64)]) {
+    let results: &[u32] = if pass.publishes_results() { &[0, 1, 2, 3] } else { &[] };
+    (results, if order.scratch_bytes() > 0 { &[(0, 0)] } else { &[] })
+}
+
+fn plan_order(
+    req: &RegionPlanRequest, facts: NvidiaTargetFacts, order: StableOrder,
+    config: Vec<u8>, results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    use crate::stage4_bridge::{Stage4LaunchPlan, finalize_stage4_plan_launches_with_prices};
+    use rime_ptx::codegen::legalize::IsaLegalityError;
+    let stages = order.passes().map(|pass| pass.plan(facts)).collect::<Result<Vec<_>, _>>();
+    let stages = match stages {
+        Ok(stages) => stages,
+        Err(reason) => return Ok(PlanResult::declined(format!("expert order: {reason:?}"))),
+    };
+    let mut plans = Vec::new();
+    let mut prices = Vec::new();
+    for (pass, (abi, isa)) in order.passes().zip(&stages) {
+        let (result_indices, scratch_bindings) = order_bindings(order, pass);
+        plans.push(Stage4LaunchPlan {
+            formal_abi: abi, ptx_version: isa.ptx_version, operand_indices: &[0], result_indices,
+            scratch_bindings, free_scalars: &[], zeroed_scratch_regions: &[],
+        });
+        prices.push(match pass.seconds(&facts) {
+            Ok(seconds) => Some(seconds),
+            Err(IsaLegalityError::CatalogFactUnavailable) => None,
+            Err(reason) => return Err(XlaError::Verification(format!("expert order pricing: {reason:?}"))),
+        });
+    }
+    finalize_stage4_plan_launches_with_prices(req, facts.target_sm, Vec::new(), order_scratch(order),
+        &plans, &prices, config, b"rime.xla.plan.stage4_rows.v1", COMPOSITE_EXPERT_ORDER, results_optional)
+}
+
+fn compile_order(
+    req: &CompileKernelRequest, facts: NvidiaTargetFacts, order: StableOrder, use_pdl: bool,
+) -> Result<CompiledKernel, XlaError> {
+    use crate::stage4_bridge::{Stage4LaunchInput, finalize_stage4_compile_launches};
+    let mut inputs = Vec::new();
+    for pass in order.passes() {
+        let (results, scratch) = order_bindings(order, pass);
+        let emitted = pass.emit(facts)
+            .map_err(|e| emission_failure(COMPOSITE_EXPERT_ORDER, emit_reason(e)))?;
+        inputs.push(Stage4LaunchInput {
+            emitted, operand_indices: vec![0], result_indices: results.to_vec(), scratch_bindings: scratch.to_vec(),
+            free_scalars: Vec::new(), zeroed_scratch_regions: Vec::new(), use_pdl,
+        });
+    }
+    finalize_stage4_compile_launches(req, facts.target_sm, order_scratch(order), inputs, COMPOSITE_EXPERT_ORDER)
+}
+
 /// Plans one Stage 4 `rows` `stablehlo.composite` request inside XLA:GPU's HLO pass.
 pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     Ok(plan_rows_composite_detailed(req, false)?.outcome)
@@ -3736,7 +2911,12 @@ pub(crate) fn plan_rows_composite_detailed(
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     plan.select_ranked_threads(&req.operands, &req.results, &facts);
-    let planned = match plan.plan_kernel_with_facts(facts) {
+    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
+    let single = match plan.schedule(facts)? {
+        RowSchedule::Permutation(order) => return plan_order(req, facts, order, backend_config, results_optional),
+        RowSchedule::Single(single) => single,
+    };
+    let planned = match single.plan_kernel_with_facts(facts) {
         Ok(planned) => planned,
         Err(reason) => {
             return Ok(PlanResult::declined(format!(
@@ -3759,7 +2939,6 @@ pub(crate) fn plan_rows_composite_detailed(
         None => &[],
     };
     let timing = plan.quote_timing(&req.operands, &req.results, &facts, planned.formal_abi.required_block[0])?;
-    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
@@ -3797,7 +2976,11 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel,
         )));
     }
     facts.multiprocessors = planned_sm_count;
-    let emitted = plan
+    let single = match plan.schedule(facts)? {
+        RowSchedule::Permutation(order) => return compile_order(req, facts, order, plan.uses_pdl()),
+        RowSchedule::Single(single) => single,
+    };
+    let emitted = single
         .emit_kernel_with_facts(facts)
         .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
     let f32_bits = plan.scalar_f32_bits();
@@ -5848,8 +5031,12 @@ mod tests {
             let encoded = plan.encode(facts.max_smem_bytes, facts.multiprocessors).unwrap();
             let (decoded, _, _) = Stage4RowsPlan::decode(&encoded).unwrap();
             assert_eq!(decoded.encode(facts.max_smem_bytes, facts.multiprocessors).unwrap(), encoded);
-            let planned = plan.plan_kernel_with_facts(facts).unwrap();
-            let emitted = plan.emit_kernel_with_facts(facts).unwrap();
+            let single = || match plan.schedule(facts).unwrap() {
+                RowSchedule::Single(single) => single,
+                RowSchedule::Permutation(_) => panic!("expected a single row launch"),
+            };
+            let planned = single().plan_kernel_with_facts(facts).unwrap();
+            let emitted = single().emit_kernel_with_facts(facts).unwrap();
             assert_eq!(planned.isa_plan.ptx_version, emitted.module.ptx_version);
             assert_eq!(planned.formal_abi.param_roles, emitted.formal_abi.param_roles);
             assert_eq!(planned.formal_abi.scalar_rules, emitted.formal_abi.scalar_rules);

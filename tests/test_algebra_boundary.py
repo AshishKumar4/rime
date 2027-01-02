@@ -72,6 +72,35 @@ class Job:
         self.seeds.append((SCHEMA["seed_tags"]["Union"], self.bind(one), self.bind(other)))
 
 
+def test_token_scan_replay_distinguishes_symbolic_premises_from_exact_equality() -> None:
+    job = Job()
+    applied = term("TokenApplied", term("TokenState"), term("TokenValue", 0))
+    job.root("read", term("form_of", applied))
+    result = rime.native_algebra_derive_scan_token(False, job.nodes, job.seeds, job.roots, 3, ["read"])
+    (dag,) = result["dags"]
+    (proof,) = result["replay_verdicts"]
+    assert dag is not None and proof is not None
+    assert proof["claim_levels"] == ["token_symbolic"]
+    assert proof["rule_steps"] > 0 and proof["status"] == "conditional"
+    assert proof["requires_numerical_check"] and not proof["proved"]
+
+
+def test_chunk_scan_reports_optimal_cost_independently_of_the_replay_level() -> None:
+    job = Job()
+    pair = term("ChunkPair", term("ChunkToken", "U"), term("ChunkPrefix"))
+    job.root("root", term("ChunkOutputs", pair))
+    for checked in (False, True):
+        result = rime.native_algebra_derive_scan_chunk(
+            True, False, 1, False, False, False, 64, 32, 32, 1, 1, SM90, "fused", [], True, None,
+            job.nodes, job.seeds, job.roots, 3, checked=checked,
+        )
+        assert result["certified_global"] is checked
+        assert result["total_cost"] and all(math.isfinite(level["valued"]) for level in result["total_cost"])
+        assert result["critical_work"].kernels == 0
+        assert result["replay_verdict"]["claim_levels"] == ["chunk_algebraic"]
+        assert result["replay_verdict"]["requires_numerical_check"]
+
+
 def extracted(job: Job, leaves, params=(), *, rules=("identities",), schedule: str = "fused", **options):
     """`native_algebra_saturate_and_extract` of `job` for an H100, its main root."""
     return rime.native_algebra_saturate_and_extract(

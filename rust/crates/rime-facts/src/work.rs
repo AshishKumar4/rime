@@ -1929,6 +1929,31 @@ impl ResidentWave<'_> {
     }
 }
 
+/// Work local to one independently scheduled program. Converting to
+/// launch totals replicates traffic and operations, while the critical
+/// path and dependency chains remain those of one parallel program.
+pub struct PerProgramWork<'a>(pub &'a Work);
+
+pub struct LaunchWork {
+    pub total: Work,
+    pub programs: i64,
+}
+
+impl PerProgramWork<'_> {
+    pub fn across(self, programs: i64) -> LaunchWork {
+        let mut total = self.0.repeated(programs as f64);
+        total.span = self.0.span;
+        total.chains.clone_from(&self.0.chains);
+        LaunchWork { total, programs }
+    }
+}
+
+impl LaunchWork {
+    pub fn seconds(&self, priced: &PricedTarget, resident: i64, warps: f64, serial: Option<Serial>) -> f64 {
+        launch_seconds(&self.total, self.programs, priced, resident, warps, serial)
+    }
+}
+
 pub fn launch_seconds(
     work: &Work,
     programs: i64,

@@ -1,0 +1,99 @@
+---
+// The same live ranges twice: a name for every value, and the names left once dead ones are
+// handed on. Both run on one clock.
+import { LENGTH, PHYSICAL, RANGES, REGISTERS } from '../../diagrams/registers';
+import Diagram from './Diagram.astro';
+
+const tones = ['ice', 'violet', 'amber'];
+const bar = ([start, end]: number[], row: number, rows: number) =>
+	`left: ${(100 * start) / LENGTH}%; width: ${(100 * (end - start)) / LENGTH}%; top: ${(100 * row) / rows}%; height: calc(${100 / rows}% - 3px)`;
+---
+
+<Diagram label={`Live ranges of ${RANGES.length} virtual registers over a kernel's instructions, and the ${REGISTERS} physical registers that hold them once each register is reused as soon as its value is dead. No two live values share a register and none goes to local memory.`}>
+	<div class="ranges">
+		<section>
+			<p><b class="num">{RANGES.length}</b> virtual registers</p>
+			<div class="field">
+				<div>
+					{RANGES.map((range, i) => <i class={tones[PHYSICAL[i] % tones.length]} style={bar(range, i, RANGES.length)} />)}
+					<span class="clock" />
+				</div>
+			</div>
+		</section>
+		<section>
+			<p><b class="num">{REGISTERS}</b> physical registers, <span class="ice">no spill</span></p>
+			<div class="field lanes" style={`--rows: ${REGISTERS}`}>
+				<div>
+					{RANGES.map((range, i) => <i class={tones[PHYSICAL[i] % tones.length]} style={bar(range, PHYSICAL[i], REGISTERS)} />)}
+					<span class="clock" />
+				</div>
+			</div>
+		</section>
+	</div>
+</Diagram>
+
+<style>
+	.ranges {
+		display: grid;
+		gap: 1.25rem 1.5rem;
+	}
+	@container (min-width: 32rem) {
+		.ranges {
+			grid-template-columns: 1fr 1fr;
+		}
+	}
+	p {
+		margin-bottom: 0.5rem;
+		color: var(--soft);
+	}
+	b {
+		color: var(--ink);
+		font-size: 1.05rem;
+	}
+	.ice:not(i) {
+		color: var(--ice);
+	}
+	.field {
+		height: 11rem;
+		padding: 5px 6px;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.5rem;
+		background: var(--card);
+	}
+	.field > div {
+		position: relative;
+		height: 100%;
+		overflow: hidden;
+	}
+	.lanes > div {
+		background: repeating-linear-gradient(to bottom, color-mix(in srgb, var(--edge) 13%, transparent) 0 calc(100% / var(--rows) - 3px), transparent calc(100% / var(--rows) - 3px) calc(100% / var(--rows)));
+	}
+	i {
+		position: absolute;
+		border-radius: 3px;
+		background: color-mix(in srgb, var(--tone) 42%, var(--card));
+		box-shadow: inset 0 0 0 1px var(--tone);
+	}
+	.clock {
+		position: absolute;
+		inset-block: 0;
+		left: 0;
+		width: 100%;
+		border-left: 1.5px solid var(--ink);
+		opacity: 0;
+	}
+	@media (prefers-reduced-motion: no-preference) {
+		.clock {
+			opacity: 0.7;
+			animation: clock 9s linear infinite;
+		}
+	}
+	@keyframes clock {
+		from {
+			transform: translateX(0);
+		}
+		to {
+			transform: translateX(100%);
+		}
+	}
+</style>

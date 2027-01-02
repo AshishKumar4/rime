@@ -57,7 +57,7 @@ fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
     (params, shared, parse_ptx_body(&body).unwrap_or_else(|why| refused(&code.symbol, why)))
 }
 
-fn launch_kernel(
+pub(crate) fn launch_kernel(
     kernel: &crate::kernel::Kernel,
     reads: &[usize],
     writes: &[usize],
@@ -73,6 +73,7 @@ fn launch_kernel(
     let mut read_bytes: HashMap<usize, u64> = HashMap::new();
     for each in &kernel.launches {
         let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+        for output in each.cleared_results() { memory[results[output]].fill(0); }
         for zero in &each.zeroed_scratch {
             let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
             memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
@@ -173,6 +174,42 @@ fn launch_reads(
 /// A kernel that cannot be launched here, and why.
 fn refused(kernel: &str, why: String) -> ! {
     panic!("{kernel}: {why}")
+}
+
+#[test]
+fn layout_transfer_ptx_matches_signed_tiled_and_subbyte_storage() {
+    use crate::kernel::{Kernel, Plain};
+    use crate::layout::{Layout, LayoutTransfer};
+    let target = rime_xla::loops::LoopTarget::new(&B200, None).unwrap();
+    let check = |shape: &Shape, source: Layout, dest: Layout| {
+        let transfer = LayoutTransfer::new(shape.clone(), source, dest).unwrap();
+        let mut memory = vec![
+            (0..transfer.source.bytes(shape)).map(|i| (53 * i + 5) as u8).collect::<Vec<_>>(),
+            vec![0xac; transfer.bytes()],
+        ];
+        let mut expected = vec![0; transfer.bytes()];
+        transfer.source.convert(&transfer.target, shape, &memory[0], &mut expected);
+        let ty = transfer.word(0x1000, 0x2000);
+        let kernel = Kernel::for_plain(&Plain::Loops(transfer.loops(ty)), &B200, &target).unwrap();
+        launch_kernel(&kernel, &[0], &[1], &mut memory);
+        assert_eq!(memory[1], expected, "{transfer:?}");
+    };
+    for element in [Element::F32, Element::U64, Element::U4, Element::S2] {
+        let shape = Shape { element, dims: vec![7, 5] };
+        let width = element.bytes() as i64;
+        let dense = Layout::dense(Some(vec![0, 1]));
+        for strides in [[-7 * width, width], [0, -width], [5 * width + 1, width]] {
+            let layout = Layout::strided(&shape, &strides).unwrap();
+            assert!(LayoutTransfer::new(shape.clone(), dense.clone(), layout.clone()).is_err());
+            check(&shape, layout, dense.clone());
+        }
+        let tiled = Layout::tiled(&shape, &[1, 0], &[2, 1], &[4, 3, 2]).unwrap()
+            .packed(&shape, element.width(), 32).unwrap();
+        check(&shape, tiled.clone(), dense.clone());
+        check(&shape, dense.clone(), tiled);
+        let aligned = Layout::default().packed(&shape, element.width(), 8).unwrap();
+        check(&shape, dense, aligned);
+    }
 }
 
 /// What a device gets of `mine` by an exchange of rows of elements.
@@ -297,6 +334,7 @@ fn steps(
                 loop {
                     let goes_on = match until {
                         Until::Count(count) => taken < *count,
+                        Until::Extent(limit) => taken < u32::from_le_bytes(memory[*limit].as_slice().try_into().unwrap()),
                         Until::Zero(flag) => memory[*flag].iter().any(|byte| *byte != 0),
                         Until::Choice | Until::Arm => taken == 0,
                         Until::Select(_) => unreachable!(),
@@ -339,12 +377,23 @@ pub(crate) fn run_with_dynamic_extents(
     extents: &[u32],
     transfers: Option<&dyn Transfers>,
 ) -> Result<Held, Error> {
+    run_with_rows(compiled, inputs, extents, transfers, &[])
+}
+
+fn run_with_rows(
+    compiled: &Compiled, inputs: &Held, extents: &[u32], transfers: Option<&dyn Transfers>, rows: &[[u32; 3]],
+) -> Result<Held, Error> {
     Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             let bytes = match &tensor.constant {
-                Some(crate::frames::Constant::DynamicDim(slot)) => {
+                Some(crate::frames::Constant::DynamicDim(slot) | crate::frames::Constant::LoopPasses(slot)) => {
                     extents.get(*slot).copied().unwrap_or(0).to_le_bytes().to_vec()
+                }
+                Some(crate::frames::Constant::Work(crate::program::WorkField::Destinations(cache))) => {
+                    let mut addresses = vec![0; tensor.shape.count()];
+                    cache.destinations(rows, &mut addresses).map_err(Error::invalid)?;
+                    addresses.into_iter().flat_map(u32::to_le_bytes).collect()
                 }
                 Some(crate::frames::Constant::StageTiles(stage)) => {
                     compiled.stage_tiles[*stage].eval(extents).to_le_bytes().to_vec()
@@ -1560,8 +1609,41 @@ fn nothing_computes_with_what_is_in_the_hosts_memory() {
     let found = maker.op(0, Op::Unary(Unary::Tanh), &[away], (Element::F32, &[8, 16]));
     let program = maker.returns(&[found]);
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let refused = compile(program, &Options::default(), &on).expect_err("a refusal");
-    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    let compiled = compile(program.clone(), &Options::default(), &on).unwrap();
+    let host = compile(program, &Options::default(), &Target::default()).unwrap();
+    let inputs = vec![vec![maker.random.tensor(&compiled.tensors[compiled.inputs[0]].shape)]];
+    near(&run(&compiled, &inputs), &run(&host, &inputs), &compiled);
+    let mut arithmetic = false;
+    for step in &compiled.steps {
+        if matches!(step.action, Action::Launch(_)) {
+            arithmetic = true;
+            for &input in &step.reads {
+                assert_eq!(compiled.tensors[input].space, Space::Device);
+            }
+        }
+    }
+    assert!(arithmetic);
+}
+
+/// Both the transform and the consumer need their own output. One thread
+/// already has everything it needs to return the two corresponding elements.
+#[test]
+fn an_exported_producer_and_its_bijective_consumer_share_a_launch() {
+    let mut m = Maker::new(2015);
+    let shape = (Element::F32, &[32, 64][..]);
+    let x = m.param(shape.0, shape.1);
+    let gate = m.param(shape.0, shape.1);
+    let bias = m.param(shape.0, shape.1);
+    let sigmoid = m.op(0, Op::Unary(Unary::Logistic), &[x], shape);
+    let silu = m.op(0, Op::Binary(Binary::Multiply), &[x, sigmoid], shape);
+    let gated = m.op(0, Op::Binary(Binary::Multiply), &[silu, gate], shape);
+    let result = m.op(0, Op::Binary(Binary::Add), &[gated, bias], shape);
+    let downstream = m.op(0, Op::Binary(Binary::Multiply), &[result, bias], shape);
+    let y = m.op(0, Op::Unary(Unary::Tanh), &[downstream], shape);
+    let (compiled, got, want) = both_on(&m.returns(&[result, y]), &mut m.random, B200);
+    near(&got, &want, &compiled);
+    assert_eq!(launch_names(&compiled), ["loops"]);
+    assert_eq!(compiled.workspace, 0);
 }
 
 /// What nothing here computes is refused only where it would run: in the definition of a composite a kernel takes,
@@ -2820,10 +2902,14 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let scatter = Scatter { unique: false, to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
     let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
     let program = maker.returns(&[found]);
-    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let options = Options { deterministic: true, ..Options::default() };
-    let refused = compile(program, &options, &on).expect_err("a refusal");
-    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    let (compiled, found, want) = compare_runs(&program, B200, true, |_| {
+        let starts = [1_i32, 1, 1, 2, 1, 8].into_iter().flat_map(i32::to_le_bytes).collect();
+        let values = [33_554_432.0f32, 1.0, -33_554_432.0, 2.0, 1.0, 3.0];
+        let updates = values.into_iter().flat_map(|x| x.to_le_bytes().repeat(4)).collect();
+        vec![vec![1.0f32.to_le_bytes().repeat(32), starts, updates]]
+    });
+    assert_eq!(found, want);
+    assert!(!adds_into_memory(&compiled));
 }
 
 /// Disjoint windows may subtract in place. An invalid index clamped onto a valid window
@@ -4153,6 +4239,22 @@ fn cross_width_bitcast_convert_runs_on_gpu_and_shards_leading_axes() {
     let inputs = vec![vec![x_bytes.clone(), vec![0u8; 32]]];
     assert_eq!(run(&compiled, &inputs), run(&host, &inputs));
     assert_eq!(run(&compiled, &inputs)[0][0], x_bytes);
+
+    let dynamic = mlir.replace("tensor<8xf32>", "tensor<?xf32, #stablehlo.bounds<8>>")
+        .replace("tensor<8x4xui8>", "tensor<?x4xui8, #stablehlo.bounds<8, ?>>");
+    let host = crate::client::Client::new(Box::new(crate::host::Host::new(1)));
+    let live = host.compile(dynamic.as_bytes(), &[]).unwrap();
+    let argument = |element, dims, sizes, data: &[u8]| host.buffer_with_dynamic_dims(
+        0, Space::Device, Shape { element, dims }, sizes, vec![0], data,
+    ).unwrap();
+    let x = argument(Element::F32, vec![8], vec![3], &x_bytes);
+    let mask = argument(Element::U8, vec![8, 4], vec![3, 4], &[0; 32]);
+    let (outputs, ready) = live.execute(&[&x, &mask], &[], &[]).unwrap().pop().unwrap();
+    ready.wait().unwrap();
+    assert_eq!(outputs[0].unpadded_dims(), [3]);
+    let mut bytes = [0; 12];
+    outputs[0].read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, x_bytes[..12]);
 
     // Multi-device sharding: split leading dim across 2 devices, keeping the trailing 4-byte axis whole.
     let sharded_mlir = r#"
@@ -5971,6 +6073,39 @@ fn narrowed_composite_epilogue_and_split_guard() {
     }
 }
 
+#[test]
+fn initialized_scatter_and_product_assemble_a_workspace_consumed_by_a_product() {
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    for first in [false, true] {
+        let mut maker = Maker::new(56);
+        let dims: &[u64] = &[128, 128];
+        let values = maker.param(Element::Bf16, dims);
+        let indices = maker.param(Element::S32, &[128]);
+        let a = maker.param(Element::Bf16, dims);
+        let b = maker.param(Element::Bf16, dims);
+        let w = maker.param(Element::Bf16, &[128, 64]);
+        let seed = maker.splat(0, Element::Bf16, dims, 0);
+        let add = Op::Scatter(Scatter {
+            unique: false, by: Some(Binary::Add), starts: vec![Some(0)],
+            to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 128 }],
+        });
+        let sum = maker.op(0, add, &[seed, indices, values], (Element::Bf16, dims));
+        let product = maker.op(0, Op::Dot(dot.clone()), &[a, b], (Element::Bf16, dims));
+        let pieces = if first { [sum, product] } else { [product, sum] };
+        let cat = maker.op(0, Op::Concatenate { dim: 0 }, &pieces, (Element::Bf16, &[256, 128]));
+        let out = maker.op(0, Op::Dot(dot.clone()), &[cat, w], (Element::Bf16, &[256, 64]));
+        let program = maker.returns(&[out]);
+        let (plan, found, expected) = compare_runs(&program, B200, false, |_| {
+            let ones = |n| 0x3f80u16.to_le_bytes().repeat(n);
+            let ids = (0..128i32).flat_map(|i| (i / 2).to_le_bytes()).collect();
+            vec![vec![ones(128 * 128), ids, ones(128 * 128), ones(128 * 128), ones(128 * 64)]]
+        });
+        assert_eq!(found, expected);
+        assert_eq!(initialized_bytes(&plan), [128 * 128 * 2]);
+        assert_eq!(plan.steps.iter().flat_map(|s| &s.assembling).count(), 1);
+    }
+}
+
 /// Direct static `within` write views eliminate DUS and `Concatenate` copies across:
 /// (1) mixed direct `rime.gemm` + retained DUS in reverse physical order across an `Op::Barrier`
 /// (zero seed elided, barrier ordering preserved, exact under `0xa5` poison memory),
@@ -7362,6 +7497,111 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
             2,
             "nested Case capturing outer Barrier starts must retain both Gather nodes: {arm_gathers:?}"
         );
+    }
+}
+
+#[test]
+fn ordered_overlapping_windows_apply_nonassociative_updates_in_input_order() {
+    for indexed in [true, false] {
+        let mut m = Maker::new(73);
+        let into = m.param(Element::S32, &[3]);
+        let width = usize::from(indexed) as u64;
+        let starts = m.param(Element::S32, &[3, width]);
+        let updates = m.param(Element::S32, &[3, 2]);
+        let scatter = Scatter {
+            unique: false, by: Some(Binary::Divide), starts: vec![Some(0), None],
+            to: vec![Along { start: indexed.then_some(0), at: Some(1), size: 2 }],
+        };
+        let out = m.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::S32, &[3]));
+        let program = m.returns(&[out]);
+        let opts = Options { deterministic: true, ..Options::default() };
+        let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let bytes = |xs: &[i32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let input = vec![vec![bytes(&[48, 108, 120]), if indexed { bytes(&[0, 1, 0]) } else { vec![] },
+            bytes(&[2, 3, 2, 5, 4, 2])]];
+        let expected = if indexed { [6, 9, 24] } else { [3, 3, 120] };
+        for target in [Target::default(), on] {
+            let plan = compile(program.clone(), &opts, &target).unwrap();
+            assert_eq!(run(&plan, &input), vec![vec![bytes(&expected)]]);
+        }
+    }
+}
+
+fn initialized_bytes(plan: &Compiled) -> Vec<usize> {
+    let mut fills = Vec::new();
+    for s in &plan.steps {
+        let mut fill = |id: usize| fills.push(plan.tensors[id].shape.bytes());
+        match &s.action {
+            Action::Zero => s.writes.iter().copied().for_each(fill),
+            Action::Launch(k) => for i in k.launches.iter().flat_map(Launch::cleared_results) {
+                fill(s.writes[i]);
+            },
+            _ => {}
+        }
+    }
+    fills
+}
+
+#[test]
+fn routed_slots_accumulate_into_the_smaller_token_allocation() {
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    for width in [4_u64, 4096] {
+        let mut make = Maker::new(87);
+        let slots = make.param(Element::F32, &[9, width]);
+        let ids = make.param(Element::S32, &[9]);
+        let zero = make.splat(0, Element::F32, &[3, width], 0);
+        let op = Op::Scatter(Scatter {
+            unique: false, starts: vec![Some(0)], by: Some(Binary::Add),
+            to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: width }],
+        });
+        let tokens = make.op(0, op, &[zero, ids, slots], (Element::F32, &[3, width]));
+        let program = make.returns(&[tokens]);
+        let plan = compile(program, &Options::default(), &target).unwrap();
+        let inputs = vec![vec![
+            (0..9 * width).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+            [0i32, 1, 1, 0, 3, 0, 3, 1, 1].into_iter().flat_map(i32::to_le_bytes).collect(),
+        ]];
+        let expected: Vec<_> = [(8u64, 3u64), (18, 4), (0, 0)].into_iter().flat_map(|(sum, count)| {
+            (0..width).flat_map(move |i| ((sum * width + count * i) as f32).to_le_bytes())
+        }).collect();
+        assert_eq!(run(&plan, &inputs), vec![vec![expected]]);
+        if width == 4 {
+            assert!(initialized_bytes(&plan).is_empty());
+        } else {
+            assert_eq!(initialized_bytes(&plan), [3 * width as usize * 4]);
+            assert_eq!(plan.steps.iter().filter(|s| matches!(s.action, Action::Launch(_))).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn cache_updates_wrap_and_follow_pages_without_touching_inactive_rows() {
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    for (name, addresses) in [("ring_step", [1, 7]), ("paged_kv_write", [9, 3])] {
+        let mlir = format!(r#""builtin.module"() ({{
+          "func.func"() <{{sym_name = "main", arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{}}],
+            function_type = (tensor<3x4x2xi32>, tensor<3x2xi32>) -> tensor<3x4x2xi32>}}> ({{
+          ^bb0(%cache: tensor<3x4x2xi32>, %in: tensor<3x2xi32>):
+            %updated = "stablehlo.custom_call"(%cache, %in) <{{api_version = 4 : i32,
+              call_target_name = "rime.{name}", backend_config = {{}}}}> :
+                (tensor<3x4x2xi32>, tensor<3x2xi32>) -> tensor<3x4x2xi32>
+            "func.return"(%updated) : (tensor<3x4x2xi32>) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let plan = compile(Program::read(mlir.as_bytes()).unwrap(), &Options::default(), &target).unwrap();
+        let cache: Vec<u8> = (1..=24i32).flat_map(i32::to_le_bytes).collect();
+        let updates: Vec<_> = (51..=56i32).flat_map(i32::to_le_bytes).collect();
+        let inp = vec![vec![cache.clone(), updates.clone()]];
+        let mut expected = cache.clone();
+        for (i, at) in addresses.into_iter().enumerate() {
+            expected[at * 8..][..8].copy_from_slice(&updates[i * 8..][..8]);
+        }
+        assert_eq!(run_with_rows(&plan, &inp, &[], None, &[[2, 3, 2], [3, 0, 0]]).unwrap(), vec![vec![expected]]);
+        assert_eq!(run_with_rows(&plan, &inp, &[], None, &[]).unwrap(), vec![vec![cache]]);
+        assert_eq!(plan.aliases[0], Some(0));
+        if name == "paged_kv_write" {
+            assert!(run_with_rows(&plan, &inp, &[], None, &[[0, 1, 1], [0, 5, 1]]).is_err());
+        }
     }
 }
 
@@ -13199,7 +13439,7 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
     let mut local = crate::partition::partition(program, &opts, target, true).expect("partition");
     crate::simplify::simplify(&mut local.program).expect("simplify");
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+    let hosted = crate::spaces::pinned(&local.program);
     let mut fresh = HashMap::new();
     let main = crate::frames::frames(
         &mut local,
@@ -13217,7 +13457,6 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
         .iter()
         .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
         .collect();
-    let empty_winners = HashMap::new();
     let mut fuser = Fuser {
         program: &mut local.program,
         parallel: loop_target.parallelism(),
@@ -13228,7 +13467,6 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
         refused: BTreeSet::new(),
         hosted: &hosted,
         fresh: &mut fresh,
-        winning_group_of: &empty_winners,
     };
     fuser.frame(main, &aliases)
 }
@@ -13424,11 +13662,7 @@ fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
         let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
         let prog = m.returns(&[out_a, out_b]);
         let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
-        assert_eq!(
-            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
-            0,
-            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
-        );
+        assert!(initialized_bytes(&compiled).is_empty(), "small scatter fills belong in their block");
         assert!(
             compiled.steps.len() <= 2,
             "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",
@@ -13816,9 +14050,8 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     assert_eq!(sdy_dev.tensors[sdy_dev.outputs[1]].shape.dims, vec![4, 4]);
     assert_eq!(s_found[0][1], s_found[1][1]);
 
-    // Unsupported legacy GSPMD `mhlo.sharding` without `sdy.sharding` remains explicitly
-    // `Op::Unknown`, while malformed `xla.sdy.sharding` or `BOTH` propagation barrier fails
-    // parsing as `InvalidArgument`.
+    // A legacy GSPMD constraint and equivalent parameter/result
+    // annotations give the same partitioned values.
     let legacy_gspmd = r#""builtin.module"() ({
       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
       ^bb0(%x: tensor<4xf32>):
@@ -13826,10 +14059,20 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         "func.return"(%y) : (tensor<4xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    assert_eq!(
-        Program::read(legacy_gspmd.as_bytes()).unwrap().unknown(),
-        vec!["stablehlo.custom_call that asks for a sharding"]
+    let legacy = Program::read(legacy_gspmd.as_bytes()).unwrap();
+    assert!(legacy.unknown().is_empty());
+    let (_, found, wanted) = both_as(&legacy, &mut Random(106), B200, true);
+    assert_eq!(found, wanted);
+    let annotated = legacy_gspmd.replace(
+        "sym_name = \"main\"",
+        r#"sym_name = "main", arg_attrs = [{mhlo.sharding = "{devices=[2]<=[2]}"}], res_attrs = [{mhlo.sharding = "{devices=[2]0,1}"}]"#,
     );
+    let program = Program::read(annotated.as_bytes()).unwrap();
+    let (dev, found, wanted) = both_as(&program, &mut Random(107), B200, true);
+    assert_eq!(found, wanted);
+    assert_eq!(dev.tensors[dev.inputs[0]].shape.dims, [2]);
+    assert_eq!(dev.tensors[dev.outputs[0]].shape.dims, [2]);
+    assert!(Program::read(annotated.replace("[2]0,1", "[2]0,0").as_bytes()).is_err());
     let bad_fa = sdy_mlir.replace(
         r##"xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>""##,
         r#"xla.sdy.sharding = "not_a_sharding""#,
@@ -16066,17 +16309,9 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
             let out = ms.op(0, Op::Unary(Unary::Tanh), &[b], (Element::F32, &[rows, cols]));
             outs.push(out);
         }
-        let mut prog_s = ms.returns(&outs);
+        let prog_s = ms.returns(&outs);
         let parallel = rime_xla::loops::LoopTarget::new(&B200, None).unwrap().parallelism();
-        let proposals = propose_tile_loops(
-            &mut prog_s,
-            0,
-            parallel,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &HashMap::new(),
-        );
+        let proposals = propose_tile_loops(&prog_s, 0, parallel, &HashSet::new());
         assert_eq!(
             proposals.len(),
             8,
@@ -16475,6 +16710,49 @@ fn stage6_xla_parity_ops_end_to_end() {
     }
 }
 
+#[test]
+fn broadcast_is_replica_local_and_nonmembers_receive_zero() {
+    let program = Program::read(br#""builtin.module"() ({
+      "func.func"() <{function_type = (tensor<2xi32>) -> tensor<2xi32>, sym_name = "main"}> ({
+      ^bb0(%x: tensor<2xi32>):
+        %r = "stablehlo.collective_broadcast"(%x) <{
+            replica_groups = dense<[[1,0]]> : tensor<1x2xi64>,
+            channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>
+        }> : (tensor<2xi32>) -> tensor<2xi32>
+        "func.return"(%r) : (tensor<2xi32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 3 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#).unwrap();
+    let (_, device, host) = compare_runs(&program, B200, false, |_| (1..=6).map(|r| vec![vec![r; 8]]).collect());
+    let expected: Held = [2, 2, 0, 5, 5, 0].into_iter().map(|v| vec![vec![v; 8]]).collect();
+    assert_eq!(host, expected);
+    assert_eq!(device, expected);
+}
+
+#[test]
+fn weak_float_comparisons_preserve_nan_equivalence_and_signed_zero() {
+    for (direction, expected) in [
+        ("EQ", [1, 0, 0, 1, 0]), ("NE", [0, 1, 1, 0, 1]),
+        ("LT", [0, 1, 0, 0, 1]), ("LE", [1, 1, 0, 1, 1]),
+        ("GT", [0, 0, 1, 0, 0]), ("GE", [1, 0, 1, 1, 0]),
+    ] {
+        let text = format!(r#""builtin.module"() ({{
+          "func.func"() <{{function_type = (tensor<5xf32>, tensor<5xf32>) -> tensor<5xi1>, sym_name = "main"}}> ({{
+          ^bb0(%x: tensor<5xf32>, %y: tensor<5xf32>):
+            %r = "stablehlo.compare"(%x,%y) <{{comparison_direction = #stablehlo<comparison_direction {direction}>,
+              compare_type = #stablehlo<comparison_type WEAKORDER>}}> : (tensor<5xf32>, tensor<5xf32>) -> tensor<5xi1>
+            "func.return"(%r) : (tensor<5xi1>) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let program = Program::read(text.as_bytes()).unwrap();
+        let (_, device, host) = compare_runs(&program, B200, false, |_| vec![vec![
+            f32_le_bytes(&[f32::NAN, 1., f32::NAN, -0., -1.]),
+            f32_le_bytes(&[-f32::NAN, f32::NAN, 1., 0., 2.]),
+        ]]);
+        assert_eq!(host[0][0], expected);
+        assert_eq!(device[0][0], expected);
+    }
+}
+
 fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -16847,7 +17125,11 @@ fn bounded_dynamic_device_side_gating_ptx_execution() {
             _ => None,
         })
         .flat_map(|k| &k.launches)
-        .filter(|l| l.code.ptx.contains("p_dyn_extent") && l.code.ptx.contains("griddepcontrol.launch_dependents"))
+        .filter(|l| {
+            let code = &l.code;
+            let roles = rime_ptx::codegen::abi::ptx_entry_pdl_roles(&code.ptx, &code.symbol);
+            roles == rime_ptx::codegen::abi::PdlRoles::BOTH && code.abi.zeroed_ret_indices.is_empty()
+        })
         .count();
     assert!(gated_kernels >= 2, "expected >=2 linear-gated PDL kernels, got {gated_kernels}");
 
@@ -17085,6 +17367,26 @@ fn bounded_dynamic_round2_witnesses_reshape_bcast_control_and_sharded() {
         ev_s.wait().unwrap();
         assert_eq!(read_f32s(&outs_s[0])[0], want_sum, "chained direct If output pred={pred}");
     }
+    // No producer or consumer may wait for the caller to fulfill the alias.
+    let (alias, fulfill) = client.create_alias_buffer(0, Space::Device, bvals.shape().clone());
+    let pred = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[1]).unwrap();
+    let (pending, _) = exec_if.execute(&[&alias, &pred], &[], &[]).unwrap().pop().unwrap();
+    let (through, link) = client.create_alias_buffer(0, Space::Device, bvals.shape().clone());
+    link.fulfill_buffer(&pending[0]).unwrap();
+    let (sum, end) = exec_sum.execute(&[&through], &[], &[]).unwrap().pop().unwrap();
+    let short = client.buffer_with_dynamic_dims(
+        0, Space::Device, bvals.shape().clone(), vec![3], vec![0],
+        &f32_bytes(&[10., 20., 30., 999., 999., 999., 999., 999.]),
+    ).unwrap();
+    fulfill.fulfill_buffer(&short).unwrap();
+    end.wait().unwrap();
+    assert_eq!(alias.dynamic_dim_indices(), &[0]);
+    assert_eq!(alias.unpadded_dims_result().unwrap(), &[3]);
+    assert_eq!(through.unpadded_dims_result().unwrap(), &[2]);
+    assert_eq!(read_f32s(&sum[0]), vec![30.]);
+    let (sum, end) = exec_sum.execute(&[&alias], &[], &[]).unwrap().pop().unwrap();
+    end.wait().unwrap();
+    assert_eq!(read_f32s(&sum[0]), vec![60.]);
     let (outs_w, ev_w) = exec_while.execute(&[&bvals], &[], &[]).unwrap().pop().unwrap();
     assert_eq!(outs_w.len(), 1);
     assert_eq!(outs_w[0].unpadded_dims_result().unwrap(), &[6]);
@@ -17123,6 +17425,30 @@ fn bounded_dynamic_round2_witnesses_reshape_bcast_control_and_sharded() {
     let mut opts_2p = Vec::new();
     crate::options::write_bytes_field(&mut opts_2p, 3, &build_opts);
     let exec_sh = client2.compile(mlir_sharded.as_bytes(), &opts_2p).expect("compile 2-device sharded dynamic");
+    let four = crate::client::Client::new(Box::new(crate::host::Host::new(4)));
+    let replicated = mlir_sharded.replace("mhlo.num_replicas = 1", "mhlo.num_replicas = 2");
+    let mut build = build_opts.clone();
+    crate::options::write_varint_field(&mut build, 4, 2);
+    let mut opts = Vec::new();
+    crate::options::write_bytes_field(&mut opts, 3, &build);
+    let exe = four.compile(replicated.as_bytes(), &opts).unwrap();
+    let local = [4, 2, 3, 0];
+    let args: Vec<_> = local.iter().enumerate().map(|(rank, &size)| {
+        let mut vals = [999.; 4];
+        vals[..size as usize].fill(1.);
+        four.buffer_with_dynamic_dims(
+            rank as i64, Space::Device, Shape { element: Element::F32, dims: vec![4] },
+            vec![size], vec![0], &f32_bytes(&vals),
+        ).unwrap()
+    }).collect();
+    let out = exe.execute(&args.iter().collect::<Vec<_>>(), &[], &[]).unwrap();
+    for (rank, (buffers, end)) in out.iter().enumerate() {
+        end.wait().unwrap();
+        let global = if rank < 2 { 6 } else { 3 };
+        assert_eq!(buffers[0].unpadded_dims_result().unwrap(), &[local[rank]]);
+        assert_eq!(read_f32s(&buffers[1]), vec![global as f32]);
+        assert_eq!(read_i32(&buffers[2]), global);
+    }
     let r0 = client2
         .buffer_with_dynamic_dims(
             0,
@@ -17908,8 +18234,8 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         "func.return"(%out) : (tuple<tensor<2x3xf32>, tensor<2x3xf32>>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let col_sh = write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
-    let row_sh = write_shape_proto_with_layout(11, &[2, 3], None, Some(0));
+    let col_sh = write_shape_proto_with_layout(11, &[2, 3], Some(&crate::options::BoundaryLayout { order: Some(vec![0, 1]), ..Default::default() }));
+    let row_sh = write_shape_proto_with_layout(11, &[2, 3], Some(&crate::options::BoundaryLayout::default()));
     let mut arg_tuple_sh = Vec::new();
     write_varint_field(&mut arg_tuple_sh, 2, 13);
     write_bytes_field(&mut arg_tuple_sh, 4, &col_sh);
@@ -18328,7 +18654,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     let mut bad_layout_maker = Maker::new(207399);
     let bl_x = bad_layout_maker.param(Element::F32, &[2, 3]);
     let bl_prog = bad_layout_maker.returns(&[bl_x]);
-    let bad_opts = Options { argument_layouts: vec![Some(vec![0, 2])], ..Options::default() };
+    let bad_opts = Options { argument_layouts: vec![crate::options::BoundaryLayout { order: Some(vec![0, 2]), ..Default::default() }], ..Options::default() };
     assert_eq!(compile(bl_prog, &bad_opts, &b200_target()).err().map(|e| e.code), Some(crate::Code::InvalidArgument));
 
     // 7. Serializing and reloading an executable with BOTH hidden dynamic-extent outputs
@@ -18343,7 +18669,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         "func.return"(%y) : (tensor<?x3xf32, #stablehlo.bounds<4, 3>>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let dyn_res_shape = write_shape_proto_with_layout(11, &[4, 3], Some(&[0, 1]), Some(0));
+    let dyn_res_shape = write_shape_proto_with_layout(11, &[4, 3], Some(&crate::options::BoundaryLayout { order: Some(vec![0, 1]), ..Default::default() }));
     let mut dyn_build = Vec::new();
     write_bytes_field(&mut dyn_build, 2, &dyn_res_shape);
     let mut dyn_opts = Vec::new();

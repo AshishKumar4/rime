@@ -1413,10 +1413,11 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
                     s.spawn(move || {
                         let mut step = Step::new();
                         let (vi, vo) = (step.tensor(inp), step.tensor(out));
-                        // Include a host transfer boundary so `compile_among` builds a hosted graph
-                        // exercised through `Graph::coordinate` and `Rendezvous::submit`.
-                        step.transfer(1, None, true).unwrap();
+                        // One rank has an empty graph before its callback,
+                        // the other after it. Both reach the same collective.
+                        if r == 1 { step.transfer(1, None, true).unwrap(); }
                         step.collective(comm, SUM, &[(vi, vo)]).unwrap();
+                        if r == 0 { step.transfer(1, None, true).unwrap(); }
                         let mut st = stream.lock().unwrap();
                         gpu.compile_among(&mut st, step, |mine| {
                             tx.send(mine.to_vec()).unwrap();

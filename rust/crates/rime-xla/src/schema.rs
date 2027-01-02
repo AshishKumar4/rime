@@ -22,6 +22,7 @@ pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
 pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
 pub const COMPOSITE_GATED_READ: &str = "rime.gated_read";
 pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
+pub const COMPOSITE_EXPERT_ORDER: &str = "rime.expert_order";
 pub const COMPOSITE_ROUTER: &str = "rime.router";
 pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
 pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
@@ -1389,6 +1390,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("row_scales", "per_row_46_mae"),
             opt_slot("activation", "keep_activation || kept_dtype != none"),
         ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_EXPERT_ORDER,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: &[req_u32("experts"), opt_bool("uses_pdl", false)],
+        operands: &[req_slot("indices")],
+        results: &[req_slot("slots_order"), req_slot("sorted_ids"), req_slot("bounds"), req_slot("inverse")],
     },
     CompositeSchema {
         name: COMPOSITE_ROUTER,

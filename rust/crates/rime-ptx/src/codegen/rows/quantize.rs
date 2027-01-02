@@ -647,6 +647,32 @@ fn validate_block_quant_with_options(
     Ok((threads, smem_bytes))
 }
 
+/// Keep scalar roles, storage dimensions and the iteration bound
+/// in lockstep for both single- and dual-orientation launches.
+fn quantization_dimensions(
+    params: &mut Vec<PtxParam>, param_roles: &mut Vec<FormalParamRole>, scalar_rules: &mut Vec<ScalarParamRule>,
+    row_dim: u8, col_dim: u8, parts: u32,
+) -> usize {
+    if row_dim != 0 {
+        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    }
+    let extent = params.len();
+    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+    scalar_rules.extend([
+        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
+        if parts > 1 {
+            ScalarParamRule::EqArgDiv { arg: 0, dim: col_dim, div: parts }
+        } else {
+            ScalarParamRule::EqArgDim { arg: 0, dim: col_dim }
+        },
+    ]);
+    extent
+}
+
 fn plan_block_quantize_single_inner(
     spec: BlockQuantizeSpec,
     opts: BlockQuantizeOptions<'_>,
@@ -884,22 +910,7 @@ fn plan_block_quantize_single_inner(
             });
         }
     }
-    if spec.batched {
-        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    }
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
-        if parts > 1 {
-            ScalarParamRule::EqArgDiv { arg: 0, dim: col_dim, div: parts }
-        } else {
-            ScalarParamRule::EqArgDim { arg: 0, dim: col_dim }
-        },
-    ]);
+    let extent = quantization_dimensions(&mut params, &mut param_roles, &mut scalar_rules, row_dim, col_dim, parts);
     if is_fp4 && !spec.dynamic_tensor_scale && !opts.per_row_46_mae {
         params.push(PtxParam { name: "p_tensor_scale".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
         param_roles.push(FormalParamRole::ScalarF32);
@@ -968,14 +979,8 @@ fn plan_block_quantize_single_inner(
         ],
     );
     plan_row_kernel(
-        spec.target_sm,
-        legalize_dt,
-        threads,
-        min_cta,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, legalize_dt, min_cta, spec.uses_pdl, facts, (params, formal_abi),
+        super::primitives::RowDomain::Rows { operand: extent, axis: if spec.transpose { rime_schedule::tile_graph::GridAxis::Y } else { rime_schedule::tile_graph::GridAxis::X } },
     )
 }
 
@@ -1065,18 +1070,7 @@ fn plan_block_quantize_dual_inner(
         mk_scale_spec(col_dim, row_dim, spec.tiled_scales_col),
     ];
 
-    if spec.batched {
-        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    }
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
-        ScalarParamRule::EqArgDim { arg: 0, dim: col_dim },
-    ]);
+    let extent = quantization_dimensions(&mut params, &mut param_roles, &mut scalar_rules, row_dim, col_dim, 1);
 
     let grid2 = if spec.batched {
         GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 }
@@ -1097,14 +1091,8 @@ fn plan_block_quantize_dual_inner(
         && threads <= 512
         && threads * 2 <= facts.resident_threads;
     plan_row_kernel(
-        spec.target_sm,
-        spec.io_dtype,
-        threads,
-        if fits_two { 2 } else { 1 },
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, spec.io_dtype, if fits_two { 2 } else { 1 }, spec.uses_pdl, facts, (params, formal_abi),
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )
 }
 
@@ -3306,6 +3294,7 @@ fn plan_router_inner(
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_e, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
+    let extent = params.len();
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_experts".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
@@ -3331,14 +3320,8 @@ fn plan_router_inner(
         formal_abi.zeroed_ret_indices = vec![3];
     }
     let planned = plan_row_kernel(
-        spec.target_sm,
-        ReductionIoDType::F32,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, ReductionIoDType::F32, plan.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, base_total_smem, planned))
 }
@@ -4483,6 +4466,7 @@ fn plan_gather_row_inner(
 
     params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     params.push(PtxParam { name: "p_src_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    let extent = params.len();
     params.push(PtxParam { name: "p_tokens".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([
@@ -4510,14 +4494,8 @@ fn plan_gather_row_inner(
     });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.out_dtype]);
     let planned = plan_row_kernel(
-        spec.target_sm,
-        legalize_dtype,
-        plan.threads_per_block,
-        cfg.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
+        spec.target_sm, legalize_dtype, cfg.min_cta_per_sm, spec.uses_pdl, facts, (params, formal_abi),
+        super::primitives::RowDomain::Rows { operand: extent, axis: rime_schedule::tile_graph::GridAxis::X },
     )?;
     Ok((plan, cfg, planned))
 }

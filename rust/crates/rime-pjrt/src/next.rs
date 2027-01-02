@@ -227,7 +227,7 @@ fn pipeline(
     };
     let same: HashMap<Value, Value> = node.results.iter().copied().zip(left).collect();
     let new_bodies = new_bodies.into_inner();
-    crate::program::populate_captures(program, &mut before, &new_bodies);
+    crate::program::populate_captures(&mut program.bodies, &mut before, new_bodies.iter().map(|&(_, id)| id));
     crate::flat::record_constants(program, &before, fixed);
     for b in prev_bodies..program.bodies.len() {
         crate::flat::record_constants(program, &program.bodies[b].nodes, fixed);

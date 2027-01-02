@@ -20,7 +20,7 @@ use crate::program::{
     Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Origin, Program, Scatter, Shape, Value,
     is_worth_nothing, nothing,
 };
-use crate::sharding::{Grid, name};
+use crate::sharding::{Grid, Placement, Sharding, name};
 
 /// `program`, which is flat, as each device does it, and the conditions that are the same on all devices because the
 /// program says so and not each device: by the first body of the loop or branch.
@@ -154,7 +154,16 @@ impl Writer<'_> {
     fn body(&mut self, of: usize, results: &dyn Fn(usize) -> usize) -> Result<usize, Error> {
         let Body { args, results: ends, .. } = &self.from.bodies[of];
         self.scopes.push(Scope::default());
-        let args = args.iter().map(|arg| self.define(*arg)).collect();
+        let entry = of == self.from.main().body;
+        let args = args.iter().enumerate().map(|(nth, &arg)| {
+            let own = self.define(arg);
+            if entry {
+                let decl = self.from.main().params[nth].sharding.as_ref();
+                let distributed = self.broadcast_owner(own, decl)?;
+                if distributed != own { self.know(arg, self.held(arg).clone(), distributed); }
+            }
+            Ok(own)
+        }).collect::<Result<Vec<_>, Error>>()?;
         self.nodes(of)?;
         let ends = ends.iter().enumerate().map(|(nth, value)| {
             let class = results(nth);
@@ -178,7 +187,11 @@ impl Writer<'_> {
                 let shares = places(&held.shares.keys().copied().collect::<Vec<_>>());
                 return self.first_share(0, tile, shares);
             }
-            self.get(*value, &held)
+            let own = self.get(*value, &held)?;
+            if entry && self.layout.local_results.contains_key(&class) {
+                return self.broadcast_owner(own, self.from.main().results[nth].as_ref());
+            }
+            Ok(own)
         });
         let results = ends.collect::<Result<_, _>>()?;
         let Scope { nodes, .. } = self.scopes.pop().unwrap_or_default();
@@ -249,6 +262,30 @@ impl Writer<'_> {
             return Ok(value);
         }
         self.first_share(scope, value, self.grid.places(&new))
+    }
+
+    /// A maximal value is supplied by one partition of each replica.
+    /// Select integer payloads before reducing, preserving NaNs and
+    /// negative zero, including for byte widths without a collective.
+    fn broadcast_owner(&mut self, value: Value, decl: Option<&Sharding>) -> Result<Value, Error> {
+        let Some(Placement::Maximal(owner)) = decl.map(|s| s.placement) else { return Ok(value) };
+        let n = self.from.partitions;
+        if n == 1 || self.to.values[value].bytes() == 0 { return Ok(value); }
+        let scope = self.innermost();
+        let Shape { element, dims } = self.to.values[value].clone();
+        let (word, cast, mut shape) = match element.bytes() {
+            4 => (Element::U32, Op::Bitcast, dims.clone()),
+            1 if element.width() == 8 => (Element::U8, Op::Bitcast, dims.clone()),
+            _ => (Element::U8, Op::BitcastBytes, dims.clone()),
+        };
+        if matches!(cast, Op::BitcastBytes) { shape.push(element.bytes() as u64); }
+        let raw = self.op(scope, cast.clone(), &[value], (word, shape.clone()));
+        let places = (0..n).map(|p| u64::from(p != owner)).collect();
+        let masked = self.first_share(scope, raw, places)?;
+        let groups = crate::exchange::replicate_groups(vec![(0..n).collect()], self.from.replicas, n);
+        let sum = Op::Exchange(Exchange { kind: Kind::AllReduce(Binary::Add), groups });
+        let received = self.op(scope, sum, &[masked], (word, shape));
+        Ok(self.op(scope, cast, &[received], (element, dims)))
     }
 
     fn first_share(&mut self, scope: usize, value: Value, places: Vec<u64>) -> Result<Value, Error> {
@@ -396,6 +433,10 @@ impl Writer<'_> {
                 Op::Constrain(_) | Op::PropagationBarrier { .. } => {
                     let held = self.held(node.results[0]).clone();
                     let own = self.get(node.operands[0], &held)?;
+                    let own = match &node.op {
+                        Op::Constrain(decl) => self.broadcast_owner(own, Some(decl))?,
+                        _ => own,
+                    };
                     self.know(node.results[0], held, own);
                 }
                 Op::Barrier => {

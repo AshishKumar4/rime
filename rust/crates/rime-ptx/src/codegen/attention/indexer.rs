@@ -1966,7 +1966,7 @@ fn build_ws_indexer_kernel(
     facts: &NvidiaTargetFacts,
     planned: &PlannedAttentionKernel,
     is_blackwell: bool,
-) -> PtxKernel {
+) -> Result<PtxKernel, AttentionPlanError> {
     let prod_threads = if is_blackwell { 96u32 } else { 128u32 };
     let (q_tma, vec8, q_refills, need_k_full, k_stream_bar, q_full_arrivals, total_steps) =
         ws_indexer_flags(spec, lay, prod_threads);
@@ -2036,7 +2036,7 @@ fn build_ws_indexer_kernel(
             [1, 1, 1],
             [1, 1, k_steps],
         )
-        .expect("indexer tcgen05 tiled mma");
+        .ok_or(AttentionPlanError::TileUnsupportedOnFamily)?;
         let idesc = cute::tcgen05_idesc(mma.atom, spec.dtype, false, false, None);
         body.extend([
             "L_MMA:".into(),
@@ -2328,7 +2328,7 @@ fn build_ws_indexer_kernel(
         ]);
     }
     reg_decls.extend([PtxRegDecl::named(PtxType::Pred, &preds), PtxRegDecl::named(PtxType::U32, &u32s)]);
-    finish_ws_indexer_kernel(lay, facts, planned, vec8, reg_decls, body)
+    Ok(finish_ws_indexer_kernel(lay, facts, planned, vec8, reg_decls, body))
 }
 
 /// Emits and certifies PTX for `spec` on `facts` by ranking candidates and emitting the winner.
@@ -2360,7 +2360,7 @@ fn emit_indexer_scores_ptx_for_layout(
     let eff_facts = backend_facts(facts, lay.backend);
     if !matches!(lay.backend, IndexerBackend::MmaSync) {
         let is_bw = matches!(lay.backend, IndexerBackend::BlackwellTcgen05);
-        let kernel = build_ws_indexer_kernel(spec, lay, &eff_facts, &planned, is_bw);
+        let kernel = build_ws_indexer_kernel(spec, lay, &eff_facts, &planned, is_bw)?;
         return certify_kernel(
             Emitter::AttentionForward,
             eff_facts,

@@ -522,7 +522,7 @@ pub(super) fn product_attachment_flags(
 const NON_RBS_TMEM_DRAIN_CHUNK: u32 = 16;
 
 /// Optimal power-of-two `tcgen05.ld.sync.aligned.32x32b.x{rep}` chunk width for `n_cols` columns.
-pub(super) const fn tmem_drain_chunk(n_cols: u32, max_chunk: u32) -> u32 {
+pub(crate) const fn tmem_drain_chunk(n_cols: u32, max_chunk: u32) -> u32 {
     let mut c = max_chunk;
     while c > 1 {
         if n_cols.is_multiple_of(c) {
@@ -535,7 +535,7 @@ pub(super) const fn tmem_drain_chunk(n_cols: u32, max_chunk: u32) -> u32 {
 
 /// A tcgen05 instruction owns at most 256 columns, in eight-column
 /// increments per CTA. Each final instruction owns exactly its tail.
-fn tcgen_n_atoms(n: u32) -> impl Iterator<Item = (u32, u32)> {
+pub(crate) fn tcgen_n_atoms(n: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..n).step_by(256).map(move |col| (col, (n - col).min(256)))
 }
 
@@ -543,7 +543,7 @@ fn tcgen_n_atoms(n: u32) -> impl Iterator<Item = (u32, u32)> {
 /// multi-atom paired `cta_group::2` wide-N (`N ∈ {384, 512}`) explicit TMEM accumulators:
 /// each atom `(col_off, atom_w)` stores CTA-0 half `col_off/2..` in TMEM `col_off..col_off+atom_w/2`
 /// and CTA-1 half `n/2 + col_off/2..` in TMEM `col_off+atom_w/2..col_off+atom_w`.
-fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
+pub(crate) fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
     let mut segs = Vec::new();
     for (col_off, atom_w) in tcgen_n_atoms(n) {
         let half_w = atom_w / 2;

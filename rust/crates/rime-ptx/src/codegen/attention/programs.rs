@@ -14,7 +14,7 @@ use rime_schedule::tile_graph::{
 
 use crate::codegen::attention::bwd::{
     self, GAPPED_HALF_K_128, KF_STATS_STAGE_BYTES, Pair64qTileSizes,
-    blackwell_bwd_keys_first_for, blackwell_bwd_paired_keys64_for, blackwell_pair_64q_smem_for,
+    blackwell_bwd_keys_first_for, blackwell_bwd_paired_keys64_for, blackwell_pair_64q_sizes,
     blackwell_ws_dq_for, hopper_fa3_bwd_for, hopper_fa3_d256_smem_for, kf_loop_mode,
 };
 use crate::codegen::attention::{AttentionCodegenSpec, AttentionDirection};
@@ -23,7 +23,7 @@ use crate::codegen::tma::TileRows;
 
 pub(super) type PlannedTiledSchedule = crate::codegen::cute::schedule::builder::PlannedTiledSchedule<5, super::projection::Outputs>;
 use crate::codegen::cute::schedule::fragment::SparseIndexRing;
-use crate::codegen::cute::schedule::{BoundGmemView, TensorWindow};
+use crate::codegen::cute::schedule::{BoundGmemView, ScheduleLowerError, TensorWindow};
 use crate::codegen::ir::align_up;
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 
@@ -107,16 +107,16 @@ pub(super) fn plan_tiled_exec_program(
     spec: &AttentionCodegenSpec,
     family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
-) -> Option<PlannedTiledSchedule> {
+) -> Result<Option<PlannedTiledSchedule>, ScheduleLowerError> {
     match (spec.direction, family) {
         (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            blackwell_ws_dq_for(spec, facts.max_smem_bytes).map(|_| build_blackwell_ws_dq_tiled(spec, facts.max_smem_bytes))
+            blackwell_ws_dq_for(spec, facts.max_smem_bytes).map(|size| build_blackwell_ws_dq_tiled(spec, size, facts.max_smem_bytes))
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             if blackwell_bwd_paired_keys64_for(spec, facts.max_smem_bytes).is_some() {
                 Some(build_blackwell_pk64_bwd_tiled(spec))
-            } else if blackwell_pair_64q_smem_for(spec, facts.max_smem_bytes).is_some() {
-                Some(build_blackwell_pair_64q_bwd_tiled(spec, facts.max_smem_bytes))
+            } else if let Some(sizes) = blackwell_pair_64q_sizes(spec, facts.max_smem_bytes) {
+                Some(build_blackwell_pair_64q_bwd_tiled(spec, sizes))
             } else if blackwell_bwd_keys_first_for(spec, facts.max_smem_bytes).is_some() {
                 Some(build_blackwell_128x128_bwd_tiled(spec))
             } else {
@@ -133,11 +133,11 @@ pub(super) fn plan_tiled_exec_program(
             }
         }
         _ => None,
-    }
+    }.transpose()
 }
 
 /// Blackwell 1-CTA 4-WG (`512t`, `160/160/112/80`) `128Q × 128K` backward (`D ∈ {64, 128}`).
-pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
+pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let head_cols = spec.head_cols();
     let d = u64::from(head_cols);
     let (tile_bytes, ds_bytes, dq_half_bytes) = (128 * d * 2, 128 * 128 * 2, 64 * d * 4);
@@ -332,9 +332,8 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
 }
 
 /// Blackwell 1-CTA 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) warp-specialized `BackwardDq` (`D ∈ {64, 128, 256}`).
-pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> PlannedTiledSchedule {
+pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_smem, tmem_columns): (u32, u32), max_smem_bytes: u32) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let head_cols = spec.head_cols();
-    let (total_smem, tmem_columns) = blackwell_ws_dq_for(spec, max_smem_bytes).expect("legalized WS BackwardDq fits");
     let two_cta_ws = total_smem.saturating_mul(2) <= max_smem_bytes && tmem_columns.saturating_mul(2) <= 512;
     let (prod_regs, cons_regs, minnctapersm) = if two_cta_ws { (40u32, 208u32, Some(2u32)) } else { (48u32, 256u32, Some(1u32)) };
     let d = u64::from(head_cols);
@@ -462,9 +461,8 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, max_smem_
 }
 
 /// Blackwell 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) 5-MMA single-pass `128K × 64Q`-turn backward.
-pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> PlannedTiledSchedule {
+pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz: Pair64qTileSizes) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
-    let sz = Pair64qTileSizes::try_of(head_cols, value_cols, spec.stages, max_smem_bytes).expect("legalized pair 64Q SMEM fits");
     let (d, dv, hd, hdv) = (u64::from(head_cols), u64::from(value_cols), u64::from(sz.half_d), u64::from(sz.half_dv));
     let stats_bytes = u64::from(KF_STATS_STAGE_BYTES);
     let aux_bytes = u64::from(super::projection::scratch_bytes(spec, 384));
@@ -735,7 +733,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
 }
 
 /// Blackwell 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) two-pass `dK+dV` `Tcgen05PairedKeys64`.
-pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
+pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let (pk_sparse_bits, tile_tokens) = (spec.pk64_sparse_bits(), spec.tile_tokens());
     let (head_cols, value_cols, pk_stages) = (spec.head_cols(), spec.value_cols(), spec.stages);
     let (half_d, half_dv) = (head_cols / 2, value_cols / 2);
@@ -954,7 +952,7 @@ fn hopper_fa3_base_bindings(spec: &AttentionCodegenSpec, c: &HopperFa3Common) ->
 }
 
 /// Hopper FA3 (`sm_90a`, `D ∈ {64, 128}`, `128K × block_q`, `384t`, `32/232`) backward.
-pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages: u32) -> PlannedTiledSchedule {
+pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages: u32) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let (head_cols, block_q) = (spec.head_cols(), spec.block_q);
     let (d, bq) = (u64::from(head_cols), u64::from(block_q));
     let (kv_tile_bytes, q_tile_bytes, ds_bytes, dq_bytes) = (128 * d * 2, bq * d * 2, bq * 128 * 2, bq * d * 4);
@@ -1041,7 +1039,7 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
 }
 
 /// Hopper (`sm_90a`, `D = 256`, `64Q × 64K`, `stages = 2`, `384t`) WG1-`dV` / WG2-`dK` backward.
-pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
+pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Result<PlannedTiledSchedule, ScheduleLowerError> {
     let adds_dq = bwd::walk_adds_dq(spec);
     let mut b = TiledScheduleBuilder::new(spec.symbol.clone(), KernelFamily::Attention, LaunchVariant::Backward, 384, 1, 1);
     let c = init_hopper_fa3_common(&mut b, spec, (64, 64, 256, 2));

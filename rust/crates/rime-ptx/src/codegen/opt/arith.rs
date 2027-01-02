@@ -5,7 +5,6 @@ use super::analysis::Values;
 use super::ir::{Arg, Id, Inst, Op, Registers};
 use crate::codegen::inst::{Imm, ScalarOp as S, SpecialReg};
 use crate::codegen::ir::PtxType;
-use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::semantics::{int_add, int_sub, low, mul_lo, prmt, shl, shr};
 
 fn integer(op: S, a: u64, b: u64) -> Option<u64> {
@@ -56,20 +55,20 @@ impl Values {
         (inner == outer).then(|| x.clone())
     }
 
-    fn mask(&self, arg: &Arg, facts: NvidiaTargetFacts) -> u64 {
+    fn mask(&self, arg: &Arg, max_threads_per_block: u32) -> u64 {
         match self.expression(arg) {
             Some((S::AndB32 | S::AndB64, [_, Arg::Imm(mask)])) => mask.bits(),
             Some((S::CvtU32U16, _)) => u64::from(u16::MAX),
             Some((S::CvtU64U32, _)) => u64::from(u32::MAX),
             Some((S::ShrU32, [_, Arg::Imm(n)])) => shr(false, 32, u64::MAX, n.bits()),
             Some((S::MovU32 | S::MovB32, [Arg::Special(SpecialReg::Tid(_))])) => {
-                u64::from(facts.max_threads_per_block).next_power_of_two() - 1
+                u64::from(max_threads_per_block).next_power_of_two() - 1
             }
             _ => u64::MAX,
         }
     }
 
-    pub fn arithmetic(&self, s: &Op, regs: &Registers, facts: NvidiaTargetFacts) -> Option<Op> {
+    pub fn arithmetic(&self, s: &Op, regs: &Registers, max_threads_per_block: u32) -> Option<Op> {
         if let Inst::Pack { wide, dst, srcs } = &s.inst
             && let Some(Inst::Unpack { wide: from, dst: fields, src }) = srcs.first().and_then(|&r| self.source(r)).map(|s| &s.inst)
             && wide == from && srcs == fields && regs.ty[*src] == regs.ty[*dst]
@@ -127,7 +126,7 @@ impl Values {
                 let n = low(width, i.bits());
                 match op {
                     S::AddU32 | S::AddU64 | S::SubU32 | S::SubU64 | S::OrB32 | S::OrB64 | S::XorB32 | S::XorB64 if n == 0 => copy(a),
-                    S::AndB32 | S::AndB64 if low(width, self.mask(a, facts)) & !n == 0 => copy(a),
+                    S::AndB32 | S::AndB64 if low(width, self.mask(a, max_threads_per_block)) & !n == 0 => copy(a),
                     _ => None,
                 }
             }

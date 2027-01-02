@@ -120,7 +120,7 @@ pub fn mask_may_walk_multiple_tiles(
     if block == 0 || tile == 0 || window_size == 0 {
         return true;
     }
-    heads > 1 || window_size > 1 || block > tile || !tile.is_multiple_of(block)
+    heads != 1 || window_size > 1 || !tile.is_multiple_of(block)
 }
 
 /// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
@@ -141,15 +141,11 @@ pub fn max_walked_tiles_for_mask(
     if block == 0 || tile == 0 || window == 0 {
         return u32::MAX;
     }
-    // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
-    let first = window.next_multiple_of(block * tile);
-    let tiles_of = |place: u64| {
-        let start = first + place * block;
-        let (from, to) =
-            if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
-        to.div_ceil(tile) - from / tile
-    };
-    let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
+    // The block boundary visits precisely the residues spaced by
+    // gcd(block, tile). Measuring from the trailing boundary for a
+    // forward walk gives the same worst offset as a backward walk.
+    let spacing = rime_facts::bounds::gcd_u128(block.into(), tile.into()) as u64;
+    let tiles = (block + window - 1 + tile - spacing).div_ceil(tile).saturating_mul(u64::from(heads));
     tiles.min(u32::MAX.into()) as u32
 }
 
@@ -359,7 +355,7 @@ impl AttentionCodegenSpec {
         if !self.backward() || self.uses_cta_group_2 || self.surface.delta || bwd::walk_adds_dq(self) {
             return None;
         }
-        SingleVisit::of(self.walks_keys(), self.makes_key_grads(), self.most_tiles(), self.dtype,
+        SingleVisit::of(self.walks_keys(), self.makes_key_grads(), self.walks_at_most_one_tile(), self.dtype,
             self.block_kv, self.head_cols(), self.value_cols())
     }
 
@@ -799,8 +795,8 @@ impl AttentionCodegenSpec {
                 res.smem_bytes = pk64_smem;
                 res.threads_per_block = 384;
                 is_pk64 = true;
-            } else if let Some(pair_smem) = bwd::blackwell_pair_64q_smem_for(self, facts.max_smem_bytes) {
-                res.smem_bytes = pair_smem;
+            } else if let Some(pair) = bwd::blackwell_pair_64q_sizes(self, facts.max_smem_bytes) {
+                res.smem_bytes = pair.total_bytes;
                 res.tmem_columns = 512;
                 res.threads_per_block = 384;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
@@ -1088,9 +1084,9 @@ pub(crate) struct SingleVisit {
 
 impl SingleVisit {
     pub(crate) fn of(
-        walks_keys: bool, key_grads: bool, visits: u32, dtype: MmaDType, kv: u32, d: u32, v: u32,
+        walks_keys: bool, key_grads: bool, single: bool, dtype: MmaDType, kv: u32, d: u32, v: u32,
     ) -> Option<Self> {
-        if visits != 1 { return None; }
+        if !single { return None; }
         let (dq, live) = if walks_keys {
             let packed = plan::dq_packs_ds_in_tmem(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, kv, d);
             let start = if packed { kv * dtype.element_bits() / 32 } else { 0 };
@@ -1491,7 +1487,16 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts);
+    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts)
+        .map_err(|error| {
+            use crate::codegen::cute::schedule::ScheduleLowerError;
+            match error {
+                ScheduleLowerError::SmemOverflow { .. } => AttentionPlanError::SmemBudgetExceeded,
+                ScheduleLowerError::TargetLookup(_) => AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable),
+                ScheduleLowerError::Verify(_) | ScheduleLowerError::OpContract(_) | ScheduleLowerError::Tiled(_)
+                    | ScheduleLowerError::UnsupportedFeature(_) | ScheduleLowerError::Emit(_) => AttentionPlanError::TileUnsupportedOnFamily,
+            }
+        })?;
     let smem_bytes = tiled_exec
         .as_ref()
         .map(|t| t.smem_bytes)
@@ -1589,6 +1594,20 @@ pub fn emit_attention_ptx_with_facts(
 
     let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
     kernel.body.samples = planned.samples;
+    let banded_backward = planned.tiled_exec.is_some()
+        || matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    kernel.body.samples.tile_order = match spec.direction {
+        AttentionDirection::Forward => Some(forward_order(spec)),
+        AttentionDirection::BackwardDq if bwd::causal_tile_view(spec)
+            && banded_backward =>
+            Some(bwd::causal_order(spec, 1, true)),
+        AttentionDirection::BackwardDkvDq if bwd::can_causal_bwd_grid_remap(spec)
+            && banded_backward => {
+                let peers = if spec.splits_key_gradients() || spec.uses_cta_group_2 { 2 } else { 1 };
+                Some(bwd::causal_order(spec, peers, false))
+            }
+        _ => None,
+    };
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
@@ -5287,7 +5306,7 @@ pub(crate) fn fwd_causal_l2_band_params(
 
 pub(crate) use surface::CausalBandPartition;
 
-/// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
+/// Exact balanced head-band partition emitted by [`crate::codegen::cute::schedule::order::emit_causal_tile_outer_remap_banded`]
 /// for forward causal grids with half-L2 KV-head banding.
 pub(crate) fn fwd_causal_l2_bands(
     params: Option<(u32, u32)>,
@@ -5303,6 +5322,21 @@ pub(crate) fn fwd_causal_l2_bands(
     )
 }
 
+fn forward_order(spec: &AttentionCodegenSpec) -> crate::codegen::cute::schedule::order::TileOrder {
+    use crate::codegen::cute::schedule::order::TileOrder;
+    use rime_schedule::tile_graph::GridAxis;
+    let peers = if spec.uses_cta_group_2 { 2 } else { 1 };
+    let copies = fwd_packed_groups(spec);
+    if can_causal_fwd_grid_remap(spec) {
+        TileOrder::Banded { peers, copies, reverse: true, band: fwd_causal_l2_band(spec) }
+    } else {
+        TileOrder::Linear {
+            axis: if spec.swaps_decode_grid() { GridAxis::Y } else { GridAxis::X },
+            peers, copies, reverse: spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1,
+        }
+    }
+}
+
 fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
     let (max_kv_rows, cpk) = fwd_causal_l2_band_params(
         spec.target_sm,
@@ -5315,7 +5349,7 @@ fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32,
         spec.kv_splits,
         spec.part_ctas(),
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
+    Some(("seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Emits forward head coordinates from remapped `(%r_bid_q, %r_cg_y, %r_cg_z)` or raw `%ctaid.{x,y,z}`.
@@ -6005,29 +6039,13 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.push("griddepcontrol.wait;".into());
     }
     let causal_remap = can_causal_fwd_grid_remap(spec);
-    let (q_axis, q_naxis) = if spec.swaps_decode_grid() { ("%ctaid.y", "%nctaid.y") } else { ("%ctaid.x", "%nctaid.x") };
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
-    if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(
-            &mut body,
-            if pair { 2 } else { 1 },
-            fwd_packed_groups(spec),
-            true,
-            "%r_bid_q",
-            fwd_causal_l2_band(spec),
-        );
-    } else {
-        body.push(format!("mov.u32 %r_bid_q, {q_axis};"));
-        emit_causal_q_reverse(&mut body, spec, q_naxis);
-        if pair {
-            body.push("shr.u32 %r_bid_q, %r_bid_q, 1;".into());
-        }
-    }
+    forward_order(spec).emit(&mut body, "%r_bid_q", Some("%r_seq_kv"));
     if pair {
         // Two peer CTAs in a cluster share ONE `block_q` tile (`cluster_q`), so both compute
         // the same `%r_q_row_base` and bounds of keys while splitting rows of `Q`/`K` and columns of `V` by `%cluster_ctarank`.
@@ -8995,17 +9013,6 @@ fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32, word: u32) ->
     }
 }
 
-/// Reverses causal Q-tile launch order so the longest (bottom) query tiles launch first and hide wave tails.
-fn emit_causal_q_reverse(body: &mut Vec<String>, spec: &AttentionCodegenSpec, q_naxis: &str) {
-    if spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1 {
-        body.extend([
-            format!("mov.u32 %r_q_last, {q_naxis};"),
-            "sub.u32 %r_q_last, %r_q_last, 1;".into(),
-            "sub.u32 %r_bid_q, %r_q_last, %r_bid_q;".into(),
-        ]);
-    }
-}
-
 /// Shared prologue for 2-row forward kernels (Hopper WGMMA and `mma.sync`): PDL wait, CTA/lane setup,
 /// causal global longest-first remap (or per-head Q reversal), query-block origin, sequence extents,
 /// and effective softmax scale. Returns whether `(%r_cg_y, %r_cg_z)` holds remapped `(y, z)` coordinates.
@@ -9015,20 +9022,7 @@ fn emit_two_row_fwd_prologue(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     }
     let causal_remap = can_causal_fwd_grid_remap(spec);
     body.extend(["mov.u32 %r_tid, %tid.x;".into(), "ld.param.u32 %r_seq_kv, [seq_kv];".into()]);
-    if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(
-            body,
-            1,
-            fwd_packed_groups(spec),
-            true,
-            "%r_bid_q",
-            fwd_causal_l2_band(spec),
-        );
-    } else {
-        let (q_axis, q_naxis) = if spec.swaps_decode_grid() { ("%ctaid.y", "%nctaid.y") } else { ("%ctaid.x", "%nctaid.x") };
-        body.push(format!("mov.u32 %r_bid_q, {q_axis};"));
-        emit_causal_q_reverse(body, spec, q_naxis);
-    }
+    forward_order(spec).emit(body, "%r_bid_q", Some("%r_seq_kv"));
     if spec.packed_heads <= 1 {
         body.push(format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q));
     }
@@ -12328,6 +12322,7 @@ pub(crate) mod tests {
                 ..prefill_fixture()
             };
             let generated = emit_attention_ptx(&spec).unwrap();
+            generated.check_idle_launch(rime_schedule::dynamic_work::WorkSource::RowReads(2));
             for k in &generated.module.kernels {
                 audit_kernel_ir(k).unwrap();
             }
@@ -12861,6 +12856,84 @@ pub(crate) mod tests {
     /// (`Sm103a`, including `block_q=128` 2-consumer interleaved forward) and Hopper (`Sm90a`):
     /// unaligned span start (`19`, crossing 32-bit word boundaries), empty/all-zero query rows,
     /// empty/all-zero key tiles, GQA (`H_q=4, H_kv=2`), and multi-chunk (`>32` Q-tiles) backward.
+    #[test]
+    fn causal_replay_selects_the_logical_query_prefix_for_each_head() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, run_ptx_grid_3d};
+        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader, WorkLaunch, WorkSource};
+        let spec = AttentionCodegenSpec {
+            symbol: "causal_replay".into(), target_sm: TargetSm::Sm90a,
+            surface: AttentionSurface { heads: 2, ..Default::default() },
+            ..prefill_fixture()
+        };
+        let generated = emit_attention_ptx(&spec).unwrap();
+        let work = WorkLaunch::tiles(WorkSource::Header(DynamicWorkBinding::global_tiles())).active_only();
+        let replay = generated.clone().with_work_launch(work).unwrap();
+        let run = |g: &crate::codegen::ir::GeneratedKernel, bounded: bool| {
+            let map = |buf| ParamVal::Tma3d { buf, batches: 2, rows: 128, cols: 64, box_rows: 64, box_cols: 64, elem_bytes: 2 };
+            let mut params = vec![("tmap_q", map(0)), ("tmap_k", map(1)), ("tmap_v", map(2)),
+                ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                ("seq_q", ParamVal::U32(128)), ("seq_kv", ParamVal::U32(128)), ("scale_log2e", ParamVal::F32(0.125))];
+            if bounded { params.push(("p_dyn_hdr", ParamVal::Buf(6))); }
+            let mut header = DynamicWorkHeader::new();
+            header.num_tiles_x = 1;
+            run_ptx_grid_3d(&g.ptx_text, [2, 2, 1], g.threads_per_block, g.smem_bytes, &params,
+                vec![vec![0; 256*64*2], vec![0; 256*64*2], bf16_bytes(&vec![1.0; 256*64]),
+                     vec![0xad; 256*64*4], vec![0xad; 256*4], vec![0xad; 256*4], header.to_le_bytes().to_vec()]).buffers
+        };
+        let full = run(&generated, false);
+        let limited = run(&replay, true);
+        for (buffer, row_bytes) in [(3, 64*4), (4, 4), (5, 4)] {
+            for head in 0..2 {
+                let start = head * 128 * row_bytes;
+                let mid = start + 64 * row_bytes;
+                assert_eq!(&limited[buffer][start..mid], &full[buffer][start..mid]);
+                assert!(limited[buffer][mid..mid + 64*row_bytes].iter().all(|&x| x == 0xad));
+            }
+        }
+        assert!(full[3].iter().any(|&x| x != 0xad));
+    }
+
+    #[test]
+    fn packed_bitmap_views_keep_batch_heads_splits_and_peers() {
+        use crate::codegen::inst::parse_ptx_body;
+        use crate::codegen::numbers::{self, Argument, Shape};
+        use rime_schedule::tile_graph::GridRemap;
+        for (peers, splits, reverse) in [(1, 3, false), (2, 1, true), (2, 2, false)] {
+            let grid = [5 * peers, 3, 4 * splits];
+            let plane = GridRemap::support_plane(peers, reverse);
+            let mut code = vec!["ld.param.u64 %out, [out];".into()];
+            surface::emit_support_plane(&mut code, plane, "%tile");
+            code.extend([
+                "mov.u32 %x, %ctaid.x;".into(),
+                "mov.u32 %y, %ctaid.y;".into(),
+                "mov.u32 %z, %ctaid.z;".into(),
+                format!("mad.lo.u32 %row, %z, {}, %y;", grid[1]),
+                format!("mad.lo.u32 %row, %row, {}, %x;", grid[0]),
+                "mad.wide.u32 %ptr, %row, 12, %out;".into(),
+                "st.global.u32 [%ptr], %tile;".into(),
+                "st.global.u32 [%ptr+4], %r_cg_y;".into(),
+                "st.global.u32 [%ptr+8], %r_cg_z;".into(),
+                "ret;".into(),
+            ]);
+            let shape = Shape { grid, block: [1; 3], cluster: [peers, 1, 1], shared_bytes: 0, turns: 1 };
+            let n = grid.into_iter().product::<u32>() as usize;
+            let result = numbers::run(&parse_ptx_body(&code).unwrap(), None, shape,
+                &[("out", Argument::Buffer { buffer: 0, first: 0 })], vec![vec![0xff; n * 12]]).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, bytes) in result.buffers[0].as_chunks::<12>().0.iter().enumerate() {
+                let x = i as u32 % grid[0];
+                let y = i as u32 / grid[0] % grid[1];
+                let z = i as u32 / (grid[0] * grid[1]);
+                let get = |offset: usize| u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap());
+                let got = [get(4), get(8) / splits, get(8) % splits, get(0), x % peers];
+                assert_eq!(Some(got), plane.project(grid, [x,y,z], splits));
+                assert_eq!(got[0], y);
+                assert!(seen.insert(got));
+            }
+            assert_eq!(seen.len(), n);
+        }
+    }
+
     #[test]
     fn spans_bits_tile_skipping_matches_f64_forward_and_backward_on_blackwell_and_hopper() {
         use crate::codegen::machine::launch::{
@@ -17571,6 +17644,26 @@ pub(crate) mod tests {
                         entry.min_stack_bytes,
                         entry.registers
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_tile_count_matches_all_boundary_residues() {
+        for block in 1u32..=17 {
+            for tile in 1u32..=17 {
+                for window_size in [1, 2, block, tile, tile + 1, 39] {
+                    let mask = AttentionMask::SlidingWindow { window_size };
+                    for (forward, q, kv) in [(true, block, tile), (false, tile, block)] {
+                        let expected = (0..tile).map(|phase| {
+                            let start = (phase + 40 * tile) * block;
+                            let from = if forward { start + 1 - window_size } else { start };
+                            (from + block + window_size - 1).div_ceil(tile) - from / tile
+                        }).max().unwrap();
+                        assert_eq!(max_walked_tiles_for_mask(forward, mask, q, kv, 1), expected);
+                        assert_eq!(mask_may_walk_multiple_tiles(forward, mask, q, kv, 1), expected > 1);
+                    }
                 }
             }
         }

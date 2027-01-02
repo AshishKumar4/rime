@@ -37,9 +37,23 @@ pub struct Axis {
     pub size: u64,
 }
 
+/// Execution placement, separate from the mixed-radix data axes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Placement {
+    #[default]
+    Distributed,
+    Maximal(u32),
+    Manual,
+    Unknown,
+    Subgroups,
+}
+
 /// How a tensor is split over devices, as far as that is said.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Sharding {
+    pub placement: Placement,
+    /// Subgroup axes on which the caller independently supplies each rank's value.
+    pub manual: Vec<Axis>,
     /// The device of each number that axes count by. Empty where that is the number itself.
     pub devices: Vec<u32>,
     pub dims: Vec<Dim>,
@@ -47,6 +61,17 @@ pub struct Sharding {
     pub replicated: Vec<Axis>,
     /// Each device holds a summand of the same logical elements.
     pub unreduced: Vec<Axis>,
+}
+
+/// Caller placement information which cannot be recovered from a
+/// physical split. These annotations refer to the original, global
+/// tensor shapes and must never constrain the per-device program.
+pub(crate) type Placements = BTreeMap<usize, Sharding>;
+
+pub(crate) fn placements<'a>(decls: impl Iterator<Item = &'a Option<Sharding>>) -> Placements {
+    decls.enumerate().filter_map(|(i, s)| {
+        s.as_ref().filter(|s| s.placement != Placement::Distributed).map(|s| (i, s.clone()))
+    }).collect()
 }
 
 /// How one dimension is split.
@@ -139,6 +164,110 @@ impl Meshes {
         Err(Error::unimplemented(format!("a mesh of {sizes:?} in a program for {} devices", self.devices)))
     }
 
+    /// Normalize GSPMD's text form onto the same row-major modes as a
+    /// Shardy mesh. A reshape/transpose iota is equivalent to its explicit
+    /// tile device list. A replication mode is minor to all data modes.
+    pub(crate) fn legacy(&self, text: &str, rank: usize) -> Result<Sharding, Error> {
+        let bad = || Error::invalid(format!("invalid mhlo.sharding {text:?} for rank {rank}"));
+        let text = text.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(bad)?.trim();
+        let fixed = |placement| Sharding {
+            placement,
+            dims: vec![Dim { open: placement == Placement::Unknown, ..Dim::default() }; rank],
+            ..Sharding::default()
+        };
+        match text {
+            "replicated" => return Ok(fixed(Placement::Distributed)),
+            "manual" => return Ok(fixed(Placement::Manual)),
+            "unknown" => return Ok(fixed(Placement::Unknown)),
+            "unreduced" => {
+                let mut s = fixed(Placement::Distributed);
+                s.unreduced.push(Axis { stride: 1, size: self.devices.into() });
+                return Ok(s);
+            }
+            _ => {}
+        }
+        if let Some(id) = text.strip_prefix("maximal device=") {
+            let device = id.parse::<u32>().map_err(|_| bad())?;
+            if self.devices > 1 && device >= self.devices { return Err(bad()); }
+            return Ok(fixed(Placement::Maximal(device)));
+        }
+        let raw = text.strip_prefix("devices=").ok_or_else(bad)?;
+        let (raw, kinds) = if let Some(s) = raw.strip_suffix("last_tile_dim_replicate") {
+            (s.trim_end(), vec!["replicated"])
+        } else if let Some((s, group)) = raw.split_once("last_tile_dims=") {
+            let names = group.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(bad)?;
+            (s.trim_end(), names.split(',').map(str::trim).collect())
+        } else {
+            (raw, Vec::new())
+        };
+        let list = |text: &str| text.split(',').map(|s| s.trim().parse::<u32>().map_err(|_| bad()))
+            .collect::<Result<Vec<_>, Error>>();
+        let modes = |text: &str| {
+            let dims: Vec<_> = list(text)?.into_iter().map(u64::from).collect();
+            let layout = FlatLayout::compact_row_major(&dims).map_err(|_| bad())?;
+            if layout.size().map_err(|_| bad())? != u64::from(self.devices) { return Err(bad()); }
+            Ok(layout.modes)
+        };
+        let (shape, order) = raw.strip_prefix('[').and_then(|s| s.split_once(']')).ok_or_else(bad)?;
+        let assignment = modes(shape)?;
+        if assignment.len() != rank + kinds.len() { return Err(bad()); }
+        let order = order.trim();
+        let devices = if let Some(spec) = order.strip_prefix("<=[") {
+            let (dims, tail) = spec.split_once(']').ok_or_else(bad)?;
+            let source = modes(dims)?;
+            if tail.trim().is_empty() {
+                Vec::new()
+            } else {
+                let axes = list(tail.trim().strip_prefix("T(").and_then(|s| s.strip_suffix(')')).ok_or_else(bad)?)?;
+                if axes.len() != source.len()
+                    || !axes.iter().copied().collect::<BTreeSet<_>>().into_iter().eq(0..source.len() as u32)
+                {
+                    return Err(bad());
+                }
+                (0..self.devices).map(|index| {
+                    let mut pos = u64::from(index);
+                    let mut device = 0;
+                    for &axis in axes.iter().rev() {
+                        let mode = &source[axis as usize];
+                        device += (pos % mode.shape) * mode.stride;
+                        pos /= mode.shape;
+                    }
+                    device as u32
+                }).collect()
+            }
+        } else {
+            let ids = list(order)?;
+            if ids.len() != self.devices as usize
+                || !ids.iter().copied().collect::<BTreeSet<_>>().into_iter().eq(0..self.devices)
+            {
+                return Err(bad());
+            }
+            ids
+        };
+        let devices = if devices.iter().copied().eq(0..self.devices) { Vec::new() } else { devices };
+        let axes = |mode: &Mode| (mode.shape > 1).then_some(Axis { size: mode.shape, stride: mode.stride })
+            .into_iter().collect::<Vec<_>>();
+        let dims = assignment[..rank].iter().map(|m| Dim { axes: axes(m), ..Dim::default() }).collect();
+        let mut sharding = Sharding { dims, devices, ..Sharding::default() };
+        if kinds.len() > 1 || matches!(kinds.as_slice(), ["manual" | "unreduced"]) {
+            sharding.placement = Placement::Subgroups;
+        }
+        for (mode, &kind) in assignment[rank..].iter().zip(&kinds) {
+            let axis = Axis { size: mode.shape, stride: mode.stride };
+            match kind {
+                // One final replication factor on a closed mesh is
+                // implicit in Shardy. Retain explicit subgroup order for
+                // mixed or repeated factors, including manual lanes.
+                "replicated" if kinds.len() == 1 => {}
+                "replicated" => sharding.replicated.push(axis),
+                "manual" => sharding.manual.push(axis),
+                "unreduced" => sharding.unreduced.push(axis),
+                _ => return Err(bad()),
+            }
+        }
+        Ok(sharding)
+    }
+
     pub(crate) fn sharding(&self, module: &Module, attr: AttrId) -> Result<Sharding, Error> {
         let Attr::Sharding { mesh, dims, replicated, unreduced } = &module.attrs[attr] else {
             return unfit("sharding");
@@ -155,6 +284,7 @@ impl Meshes {
             replicated: mesh.axes(module, replicated)?,
             unreduced: mesh.axes(module, unreduced)?,
             devices: mesh.devices,
+            ..Sharding::default()
         };
         let mut axes: Vec<Axis> = sharding.axes().collect();
         axes.sort_unstable();
@@ -393,9 +523,13 @@ impl Mesh {
 }
 
 impl Sharding {
+    pub(crate) fn rank_local(&self) -> bool {
+        self.placement == Placement::Manual || !self.manual.is_empty()
+    }
+
     /// All axes it names.
     pub(crate) fn axes(&self) -> impl Iterator<Item = Axis> {
-        self.dims.iter().flat_map(|dim| &dim.axes).chain(&self.replicated).chain(&self.unreduced).copied()
+        self.dims.iter().flat_map(|dim| &dim.axes).chain(&self.replicated).chain(&self.unreduced).chain(&self.manual).copied()
     }
 
     /// The same by axes of the numbers that `order` gives the devices, where there are such.
@@ -405,6 +539,7 @@ impl Sharding {
         Some(Self {
             devices: order.to_vec(), dims: dims.collect::<Option<_>>()?,
             replicated: moved(&self.replicated)?, unreduced: moved(&self.unreduced)?,
+            placement: self.placement, manual: moved(&self.manual)?,
         })
     }
 
@@ -480,6 +615,7 @@ impl Basis {
         for dim in &mut sharding.dims { dim.axes = self.axes(&dim.axes); }
         sharding.unreduced = self.axes(&sharding.unreduced);
         sharding.replicated = self.axes(&sharding.replicated);
+        sharding.manual = self.axes(&sharding.manual);
         sharding.devices = order.to_vec();
     }
 }

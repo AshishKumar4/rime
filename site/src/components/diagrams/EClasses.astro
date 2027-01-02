@@ -1,0 +1,271 @@
+---
+// One e-graph, and the DAG picked out of it. Every class lists its equal nodes and every node
+// points at classes, so x and W are stored once. Picking a node per class lights one DAG; the
+// bars price it in activation words moved for a row, where W takes a row of d to 4d.
+import Diagram from './Diagram.astro';
+
+/** What each form moves, in units of d: every kernel reads its inputs and writes its output. */
+const forms = {
+	y: [
+		{ key: 'written', code: 'dot(n·x, W)', name: 'as written', moves: { 'n reads x': 1, 'n·x reads x': 1, 'writes n·x': 1, 'dot reads n·x': 1, 'writes y': 4 } },
+		{ key: 'pulled', code: 'n·dot(x, W)', name: 'n pulled out', moves: { 'n reads x': 1, 'dot reads x': 1, 'writes x·W': 4, 'scale reads x·W': 4, 'writes y': 4 } },
+		{ key: 'fused', code: 'gemm(x, W, ·n)', name: 'n in the epilogue', moves: { 'n reads x': 1, 'gemm reads x': 1, 'writes y': 4 } },
+	],
+	ms: [
+		{ key: 'two', code: 'max, then Σ', name: 'two passes', moves: { 'max reads x': 1, 'sum reads x': 1 } },
+		{ key: 'walk', code: 'one walk', name: 'one walk', moves: { 'the walk reads x': 1 } },
+	],
+};
+const cost = (moves: Record<string, number>) => Object.values(moves).reduce((sum, words) => sum + words, 0);
+const picked = { y: 'fused', ms: 'walk' };
+const total = cost(forms.y[2].moves) + cost(forms.ms[1].moves);
+const most = Math.max(...forms.y.map(({ moves }) => cost(moves)));
+
+const Y = { written: 58, pulled: 170, fused: 282 } as Record<string, number>;
+/** Edges from a node to the classes it reads; `in` names the forms whose DAG holds the edge. */
+const edges = [
+	{ in: 'written', d: 'M58 54V112' },
+	{ in: 'written', d: 'M78 54C96 92 232 76 262 112' },
+	{ in: 'written', d: 'M58 158V206' },
+	{ in: 'written', d: 'M92 158C142 190 158 250 163 318' },
+	{ in: 'pulled', d: 'M154 54C140 92 114 84 114 130C114 168 104 176 98 206' },
+	{ in: 'pulled', d: 'M172 54V112' },
+	{ in: 'pulled', d: 'M214 135H248' },
+	{ in: 'pulled', d: 'M172 158V318' },
+	{ in: 'fused', d: 'M258 54C232 88 120 72 118 130C117 168 112 178 106 206' },
+	{ in: 'fused', d: 'M272 54C262 88 230 84 230 132C230 232 190 252 181 318' },
+	{ in: 'fused', d: 'M284 54V112' },
+	{ in: 'every', d: 'M70 252C78 300 112 330 143 333' },
+	{ in: 'two', d: 'M252 236C216 240 198 284 190 318' },
+	{ in: 'walk', d: 'M252 268C232 272 212 300 197 322' },
+];
+const classes = [
+	{ name: 'y', x: 2, y: 6, width: 336, height: 48, in: 'every' },
+	{ name: '', x: 14, y: 112, width: 88, height: 46, code: 'n · x', in: 'written' },
+	{ name: '', x: 128, y: 112, width: 86, height: 46, code: 'dot(x, W)', in: 'pulled' },
+	{ name: '', x: 2, y: 206, width: 124, height: 46, code: 'rsqrt(Σx² + ε)', in: 'every' },
+	{ name: '', x: 250, y: 112, width: 68, height: 46, code: 'W', in: 'every' },
+	{ name: '', x: 143, y: 318, width: 54, height: 32, code: 'x', in: 'every' },
+];
+const nodes = forms.y.length + forms.ms.length + classes.filter(({ code }) => code).length;
+---
+
+<Diagram label={`An e-graph of a normalized projection and a softmax over the same x. The class y holds three equal nodes: the projection as written, the norm's scalar n pulled out of it, and one GEMM that scales by n in its epilogue. The class of the softmax's maximum and sum holds two: two passes, or one walk. x and W are stored once. Pulled out, the scalar moves ${cost(forms.y[1].moves)} words a row, more than the ${cost(forms.y[0].moves)} as written, which is where a greedy rewriter stops; in the epilogue it moves ${cost(forms.y[2].moves)}. The ${nodes} nodes hold ${forms.y.length * forms.ms.length} plans.`}>
+	<div class="egraph" data-egraph data-y={picked.y} data-ms={picked.ms}>
+		<svg viewBox="0 0 340 354" aria-hidden="true">
+			{edges.map((edge) => <path class={`wire edge in-${edge.in}`} d={edge.d} />)}
+			{classes.map(({ x, y, width, height, code, in: of }) => (
+				<g class={`class in-${of}`}>
+					<rect class="ring" x={x} y={y} width={width} height={height} rx="12" />
+					{code && <rect class="shape node" x={x + 7} y={y + 9} width={width - 14} height={height - 18} rx="6" />}
+					{code && <text class="mono mid" x={x + width / 2} y={y + height / 2 + 4}>{code}</text>}
+				</g>
+			))}
+			<rect class="ring lit" x="244" y="206" width="94" height="88" rx="12" />
+			{forms.y.map(({ key, code }) => (
+				<g class={`pick class in-${key}`} data-pick="y" data-key={key}>
+					<rect class="shape node" x={Y[key] - 51} y="15" width="102" height="30" rx="6" />
+					<text class="mono mid tight" x={Y[key]} y="34">{code}</text>
+				</g>
+			))}
+			{forms.ms.map(({ key, code }, i) => (
+				<g class={`pick class in-${key}`} data-pick="ms" data-key={key}>
+					<rect class="shape node" x="252" y={222 + 32 * i - 7} width="78" height="28" rx="6" />
+					<text class="small mid" x="291" y={222 + 32 * i + 11}>{code}</text>
+				</g>
+			))}
+		</svg>
+
+		<div class="price">
+			{
+				Object.entries(forms).map(([of, list]) => (
+					<div class="bars" data-of={of}>
+						<p class="mono">{of === 'y' ? 'y = dot(n·x, W)' : 'm, s of softmax(x)'}</p>
+						<div class="columns" style={`--count: ${list.length}`}>
+							{list.map(({ key, name, moves }) => (
+								<button type="button" data-pick={of} data-key={key} data-cost={cost(moves)} aria-pressed={String(picked[of as keyof typeof picked] === key)}>
+									<span class="stack" style={`height: ${(cost(moves) / most) * 8.4}rem`}>
+										<span class="value">{cost(moves)}d</span>
+										{Object.entries(moves).map(([move, words]) => <i title={`${move}: ${words}d`} style={`flex: ${words}`} />)}
+									</span>
+									<span class="name">{name}{key === 'written' && <em>greedy stops</em>}</span>
+								</button>
+							))}
+						</div>
+					</div>
+				))
+			}
+			<dl>
+				<div><dt>words moved a row</dt><dd class="num" data-total>{total}d</dd></div>
+				<div><dt>plans held</dt><dd class="num">{forms.y.length * forms.ms.length}</dd></div>
+				<div><dt>nodes stored</dt><dd class="num">{nodes}</dd></div>
+			</dl>
+		</div>
+	</div>
+</Diagram>
+
+<script>
+	for (const root of document.querySelectorAll<HTMLElement>('[data-egraph]')) {
+		const buttons = [...root.querySelectorAll<HTMLButtonElement>('button[data-pick]')];
+		const total = root.querySelector('[data-total]')!;
+		for (const target of root.querySelectorAll<HTMLElement>('[data-pick]')) {
+			target.addEventListener('click', () => {
+				const { pick, key } = target.dataset;
+				root.setAttribute(`data-${pick}`, key!);
+				for (const button of buttons) if (button.dataset.pick === pick) button.setAttribute('aria-pressed', String(button.dataset.key === key));
+				const words = buttons.filter((button) => button.getAttribute('aria-pressed') === 'true').map((button) => Number(button.dataset.cost));
+				total.textContent = `${words.reduce((sum, next) => sum + next, 0)}d`;
+			});
+		}
+	}
+</script>
+
+<style>
+	.egraph {
+		display: grid;
+		gap: 1.5rem;
+	}
+	@container (min-width: 38rem) {
+		.egraph {
+			grid-template-columns: 1.16fr 1fr;
+			align-items: center;
+			gap: 1.75rem;
+		}
+	}
+	svg {
+		width: 100%;
+	}
+	.ring {
+		fill: color-mix(in srgb, var(--edge) 12%, transparent);
+		stroke: var(--edge);
+		stroke-dasharray: 3 4;
+	}
+	.edge,
+	.node,
+	.class text {
+		transition: stroke 260ms ease, fill 260ms ease, opacity 260ms ease;
+	}
+	.edge {
+		opacity: 0.4;
+	}
+	.class {
+		--tone: var(--edge);
+	}
+	.class text {
+		fill: var(--mute);
+	}
+	.egraph text.tight {
+		font-size: 11px;
+	}
+	.pick {
+		cursor: pointer;
+	}
+	.pick:hover .node {
+		stroke: var(--ice);
+	}
+	.in-every,
+	.egraph[data-y='written'] .in-written,
+	.egraph[data-y='pulled'] .in-pulled,
+	.egraph[data-y='fused'] .in-fused,
+	.egraph[data-ms='two'] .in-two,
+	.egraph[data-ms='walk'] .in-walk {
+		--tone: var(--ice);
+		--fill: var(--ice-fill);
+		opacity: 1;
+	}
+	.in-every text,
+	.egraph[data-y='written'] .in-written text,
+	.egraph[data-y='pulled'] .in-pulled text,
+	.egraph[data-y='fused'] .in-fused text,
+	.egraph[data-ms='two'] .in-two text,
+	.egraph[data-ms='walk'] .in-walk text {
+		fill: var(--ink);
+	}
+	.price {
+		display: grid;
+		grid-template-columns: 3fr 2fr;
+		gap: 1rem 1.25rem;
+		align-items: end;
+	}
+	.columns {
+		display: grid;
+		grid-template-columns: repeat(var(--count), 1fr);
+		gap: 0.4rem;
+		align-items: end;
+		margin-top: 0.5rem;
+	}
+	.bars p {
+		color: var(--soft);
+	}
+	button {
+		display: flex;
+		flex-direction: column;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: var(--mute);
+		font: inherit;
+		cursor: pointer;
+	}
+	.stack {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		width: 100%;
+		margin-top: 1.4rem;
+	}
+	.stack i {
+		border-radius: 3px;
+		background: color-mix(in srgb, var(--edge) 55%, transparent);
+		transition: background 200ms ease;
+	}
+	.value {
+		position: absolute;
+		inset: -1.35rem 0 auto;
+		font-variant-numeric: tabular-nums;
+		text-align: center;
+	}
+	.name {
+		min-height: 5em;
+		margin-top: 0.4rem;
+		font-size: 0.74rem;
+		line-height: 1.25;
+		width: 100%;
+		text-align: center;
+	}
+	.name em {
+		display: block;
+		color: var(--coral);
+		font-style: normal;
+	}
+	button:hover .stack i {
+		background: color-mix(in srgb, var(--ice) 45%, var(--card));
+	}
+	button[aria-pressed='true'] {
+		color: var(--ink);
+	}
+	button[aria-pressed='true'] .stack i {
+		background: var(--ice);
+	}
+	button[aria-pressed='true'] .value {
+		font-weight: 650;
+	}
+	dl {
+		grid-column: 1 / -1;
+		display: grid;
+		grid-template-columns: repeat(3, auto);
+		justify-content: space-between;
+		gap: 0.75rem;
+		padding-top: 0.8rem;
+		border-top: 1px solid var(--rime-rule);
+	}
+	dt {
+		color: var(--mute);
+		font-size: 0.74rem;
+	}
+	dd {
+		font-size: 1.15rem;
+		font-weight: 620;
+	}
+</style>
