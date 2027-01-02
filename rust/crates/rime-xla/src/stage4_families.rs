@@ -6760,7 +6760,7 @@ mod tests {
         let b300 = DeviceTarget { sm_count: 148, ..target(10, 3, true, 232_448, 8) };
         let (b, s, hq, hkv, d) = (1u64, 4096u64, 32u64, 4u64, 256u64);
         let words = s.div_ceil(32);
-        let run_case = |dir: &str, heads_q: u64, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
+        let plan_case = |dir: &str, heads_q: u64, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
             let mut attrs = vec![
                 ("direction".into(), AttrValue::Str(dir.into())),
                 ("layout".into(), AttrValue::Str("bshd".into())),
@@ -6786,7 +6786,7 @@ mod tests {
             let with_layout = |v: Vec<TensorDesc>| {
                 v.into_iter().map(|t| tensor(t.dtype, &t.dims, true)).collect()
             };
-            let compiled = compile_kernel(&CompileKernelRequest {
+            let request = CompileKernelRequest {
                 backend_config: plan.backend_config,
                 target: b300,
                 operands: with_layout(ops),
@@ -6794,8 +6794,12 @@ mod tests {
                 output_aliases: plan.output_aliases,
                 ptxas_path: None,
                 scratch_dir: None,
-            })
-            .unwrap_or_else(|e| panic!("compile {dir} failed: {e:?}"));
+            };
+            (decoded, request)
+        };
+        let run_case = |dir, heads_q, extra_attrs: &[(&str, AttrValue)], ops, res| {
+            let (decoded, request) = plan_case(dir, heads_q, extra_attrs, ops, res);
+            let compiled = compile_kernel(&request).unwrap_or_else(|e| panic!("compile {dir} failed: {e:?}"));
             (decoded, compiled)
         };
 
@@ -6867,7 +6871,7 @@ mod tests {
         assert!(bwd256_comp.launches.len() >= 2, "two-pass B300 D=256 backward must emit dQ + paired dKV launches");
 
         // 2. Bitmask-sparse GQA=8 QSA on B300 selects `packed_heads = 8` on forward (128x64 `fwd_sparse_meta`)
-        //    and two-pass backward (`dQ` + `dKV`, 2 launches).
+        //    and accumulates dQ while computing dK and dV on backward.
         let span_attrs = [
             ("spans", AttrValue::Bool(true)),
             ("runs", AttrValue::I64(1)),
@@ -6904,13 +6908,36 @@ mod tests {
             tensor(Dtype::F32, &[b, s, hkv, d], false),
             tensor(Dtype::F32, &[b, s, hkv, d], false),
         ];
-        let (qsa_bwd_plan, qsa_bwd_comp) = run_case("backward", hq, &span_attrs, qsa_bwd_ops, qsa_bwd_res);
-        let Stage4FamilyPlan::Attention { packed_heads: bwd_pk, surface: bwd_surf, .. } = qsa_bwd_plan else {
+        let (mut backward, mut request) = plan_case("backward", hq, &span_attrs, qsa_bwd_ops, qsa_bwd_res);
+        let Stage4FamilyPlan::Attention {
+            packed_heads, block_q, block_kv, stages, surface, dq_tile, ..
+        } = &mut backward else {
             panic!("expected Attention");
         };
-        assert!(bwd_surf.separate_dq, "B300 QSA D=256 backward uses two-pass separate_dq");
-        assert_eq!(bwd_pk, 8, "sparse QSA GQA=8 two-pass backward must pack all 8 heads");
-        assert_eq!(qsa_bwd_comp.launches.len(), 2);
+        assert_eq!((*packed_heads, *block_q, *block_kv, *stages), (1, 128, 64, 1));
+        assert!(!surface.separate_dq && dq_tile.is_none());
+        assert_eq!(request.output_aliases, [OutputAlias { result_index: 0, operand_index: 7 }]);
+        let one = compile_kernel(&request).unwrap();
+        assert_eq!(one.launches.len(), 1);
+        assert_eq!(one.launches[0].grid_dims, [128, 1, 4]);
+
+        // Exercise the packed alternative on the same signature. The dQ pass
+        // writes its entire result, so neither pass consumes dQ_zeros.
+        *packed_heads = 8;
+        *dq_tile = Some((*block_q, *block_kv, *stages));
+        *block_q = 64;
+        *block_kv = 128;
+        surface.separate_dq = true;
+        surface.gqa_splits = 0;
+        request.backend_config = backward.encode();
+        request.output_aliases.clear();
+        let two = compile_kernel(&request).unwrap();
+        assert_eq!(two.launches.len(), 2);
+        assert_eq!(two.launches[0].grid_dims, [256, 1, 4]);
+        assert_eq!(two.launches[1].grid_dims, [64, 1, 4]);
+        for launch in &two.launches {
+            assert!(!launch.arg_bindings.contains(&KernelArgBinding::Operand(7)));
+        }
 
         // 2b. Long-context B300 QSA (`B=2, S=32768, Hq=16, Hkv=2, D=256`, `spans.bits` without `ids`,
         //     `query_prologue` norm+rope + `gate` on forward, `rope_pullback` query+key on backward):
