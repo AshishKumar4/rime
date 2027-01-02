@@ -743,7 +743,7 @@ theorem legalize_nvidia_request_with_facts_sound
       cases hsm : req.target_sm <;> simp [hsm, codegen.legalize.isa_family_for, rime_facts.TargetSm.supports_mma_sync,
         rime_facts.TargetSm.supports_wgmma, rime_facts.TargetSm.supports_tcgen05,
         rime_facts.TargetSm.supports_tma, rime_ptx.rime_facts.TargetSm.compute_capability] at hr ⊢ <;>
-        first | (cases hr; rfl) | cases hr
+        cases hr <;> rfl
     step as ⟨rf, hrf⟩
     cases rf with
     | Err e =>
