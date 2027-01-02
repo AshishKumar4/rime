@@ -32,6 +32,8 @@ pub mod legalize;
 #[cfg(not(rime_auditor))]
 pub mod loops;
 mod machine;
+#[cfg(not(rime_auditor))]
+pub mod opt;
 pub mod pipeline;
 #[cfg(not(rime_auditor))]
 mod prefetch;

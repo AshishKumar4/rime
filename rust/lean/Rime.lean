@@ -10,6 +10,7 @@ import Rime.AttentionWork
 import Rime.Flight
 import Rime.Ptx.Semantics
 import Rime.Ptx.Floats
+import Rime.Ptx.Opt
 import Rime.Semantics.GraphToTiled
 import Rime.Semantics.GraphPruning
 import Rime.Semantics.TiledToPtx
