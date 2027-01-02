@@ -121,6 +121,7 @@ if (( status )); then
 fi
 "$work/offline-base" --nocapture --test-threads=1 > "$REPORT/assembly-base.txt" 2>&1 & asm_base=$!
 "$work/offline-head" --nocapture --test-threads=1 > "$REPORT/assembly-head.txt" 2>&1 & asm_head=$!
+bash "$harness/mixed.sh" "$head" > "$REPORT/mixed.txt" 2>&1 & mixed=$!
 if [[ -x $work/bench-base && -x $work/bench-head && -f $work/nvgpu-lean/env.sh ]]; then
     ( . "$work/nvgpu-lean/env.sh"; python3 "$harness/matrix.py" "$work/bench-base" "$work/bench-head" ) > "$REPORT/matrix.txt" 2>&1 & cycles=$!
 else
@@ -132,7 +133,7 @@ for name in asm_base asm_head; do
     if (( result )); then status=1; fi
 done
 python3 "$harness/assembly.py" > "$REPORT/assembly.txt" 2>&1 & assembly=$!
-for name in dup lint audit workspace runtime lean assembly cycles; do
+for name in dup lint audit workspace runtime lean assembly cycles mixed; do
     result=0; wait "${!name}" || result=$?
     echo "$name $result" | tee -a "$REPORT/status.txt"
     if (( result )); then status=1; fi
