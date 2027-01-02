@@ -1,6 +1,6 @@
 ---
 title: Driving Rime from scripts and agents
-description: Drive Rime programmatically via content-addressed keys, typed errors, isolated ptxas/nvdisasm inspection, certify_kernel protocol audits, and nvgpu-lean emulation.
+description: Drive Rime programmatically via content-addressed keys, typed errors, isolated ptxas/nvdisasm inspection, certify_kernel protocol audits, and nvgpu-lean timing oracles.
 ---
 
 Rime returns deterministic keys, typed Rust error enums, register/spill counts read from real ELF64 CUBINs, and protocol audit diagnostics with no GPU attached. Both engineers and automated search scripts can iterate on CPU before booking physical silicon.
@@ -22,7 +22,7 @@ Illegal targets, resource overflows, and rejected solver choices return typed er
 - `EmitError::Plan(P)` means the target or planner rejects a request (for example, requesting `wgmma` on `sm_80` or exceeding per-CTA shared memory); a caller may choose a different tile or fall back to a reference kernel.
 - `EmitError::Internal(String)` means an emitted kernel failed static IR checks, transaction checks, or the protocol/overlap audit inside `certify_kernel`; callers treat this as a compiler defect, never as an unsupported shape.
 
-`rime-facts` also exposes the `Work` and `Rates` breakdown behind every price so scripts can inspect which hardware unit (tensor pipe, L2, DRAM, TMA, launch overhead) bounds a candidate.
+`rime-facts` exposes the `Work` and `Rates` breakdown behind every price, plus Monte Carlo finalist pruning (`bounds::select_candidates`), so scripts can inspect which hardware pipe bounds a candidate and spend simulation budget only on overlapping finalists.
 
 ## 3. Assemble and inspect real CUBINs without a GPU
 
@@ -43,4 +43,4 @@ NVGPU_LEAN_GPU=b300 NVGPU_LEAN_TIMED=1 NVGPU_LEAN_TSIM=$NVGPU_LEAN_HOME/bin/tsim
   python validate_kernel.py
 ```
 
-Once outputs match references, races are clear, and emulated cycle counts improve over the baseline, move the exact `TargetArtifactKey` candidate to physical hardware for silicon measurement.
+Once outputs match references, races are clear, and emulated cycle counts improve over the baseline, move the exact `TargetArtifactKey` candidate to physical hardware (optionally calibrated to the node via a 2-second `online_cal` probe; see [Physics-bounded cost model and calibration](/guides/cost-model-calibration/)).

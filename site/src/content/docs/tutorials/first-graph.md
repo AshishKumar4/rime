@@ -19,8 +19,8 @@ The workspace pins Rust in `rust-toolchain.toml` (Edition 2024) and builds ident
 
 `rime-canon` keeps three identities disjoint so mathematical equivalence, compiled artifacts, and process-local handles never alias:
 
-- `SemanticKey`: canonical BLAKE3 Merkle digest of the tensor graph and numerics policy.
-- `TargetArtifactKey`: `SemanticKey` bound to an exact `TargetSm`, hardware facts digest, schedule/layout digest, compiler options digest, ABI/schema/rule revisions, and `AssemblerFingerprint`.
+- `SemanticKey`: canonical BLAKE3 Merkle digest of the tensor graph and numerics policy. Two graphs with the same computation produce the same `SemanticKey` regardless of node allocation order or unordered map-entry order.
+- `TargetArtifactKey`: `SemanticKey` bound to an exact `TargetSm`, hardware facts digest, schedule/layout digest, compiler options digest, ABI/schema/rule revisions, and `AssemblerFingerprint`. Changing `ptxas` version or target SKU produces a new artifact key automatically so stale CUBINs can never poison a cache.
 - `LocalExecKey`: non-serializable process-local handle (`LocalExecKey::fresh()`).
 
 `rime-facts` refuses silent target promotion: `target_by_generation("sm103")` or `target_for_sm(TargetSm::Sm103a)` selects Blackwell Ultra explicitly, while `Sm90` never promotes to `Sm90a`.
@@ -97,5 +97,6 @@ From Python, `CanonSession` and `RegionBuilder` construct canonical graphs and t
 
 ## Next steps
 
-- Learn how Rime rewrites graphs and validates HiGHS extractions in [E-graph fusion and MILP extraction](/tutorials/verified-extraction/).
-- Inspect compiled binaries and run race checks on `nvgpu-lean` in [Driving Rime from scripts and agents](/tutorials/agent-workflow/).
+- Understand why Rime pairs equality saturation with MILP and Lean-proved optimality certificates in [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/).
+- Learn how physics-bounded pricing and `nvgpu-lean` tie-breaking work in [Physics-bounded cost model and calibration](/guides/cost-model-calibration/).
+- Walk through e-graph extraction in code in [E-graph fusion and MILP extraction](/tutorials/verified-extraction/).
