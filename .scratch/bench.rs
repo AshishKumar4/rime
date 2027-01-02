@@ -89,9 +89,9 @@ impl Launch {
    }
  }
  fn rec(&mut self,mode:&str,stage:&str) {
-   let (b,t,hk,hv,d) = if mode=="gdn" {(1,512,16,32,128)} else {(1,256,16,16,128)};
+   let (b,t,hk,hv,d) = if mode=="gdn" {(1,64,1,2,128)} else {(1,256,16,16,128)};
    let decay=if mode=="gdn" {DecayKind::PerHead}else{DecayKind::PerKeyDim};
-   let spec=|kind|ChunkRecurrenceBwdSpec{requested_key_heads:hk as u32,token_tape:true,..ChunkRecurrenceBwdSpec::plain(self.sm,ReductionIoDType::Bf16,RecurrencePlanRequest{kind,dtype:MmaDType::Bf16,decay,delta_rule:true,batch:b as u32,seq_len:t as u32,num_heads:hv as u32,key_dim:d as u32,value_dim:d as u32,conv_width:0,has_skip:false,has_state_in:false,has_state_out:false,has_silu:false,has_bias:false,accurate:false,uses_pdl:false,requested_chunk_size:64,requested_value_block:0})};
+   let spec=|kind|ChunkRecurrenceBwdSpec{requested_key_heads:hk as u32,token_tape:!matches!(kind,RecurrenceKernelKind::ChunkIntra),..ChunkRecurrenceBwdSpec::plain(self.sm,ReductionIoDType::Bf16,RecurrencePlanRequest{kind,dtype:MmaDType::Bf16,decay,delta_rule:true,batch:b as u32,seq_len:t as u32,num_heads: hv as u32,key_dim:d as u32,value_dim:d as u32,conv_width:0,has_skip:false,has_state_in:false,has_state_out:false,has_silu:false,has_bias:false,accurate:false,uses_pdl:false,requested_chunk_size:64,requested_value_block:0})};
    use RecurrenceKernelKind::*;
    let code=match stage {
       "wu"=>emit_recurrence_chunk_fwd_wu_ptx(spec(ChunkIntra)).unwrap(),
