@@ -2539,7 +2539,7 @@ mod tests {
     use rime_ptx::codegen::tma::BufferDType;
     use rime_ptx::codegen::ir::{PtxParam, PtxParamKind, PtxRegDecl, PtxType};
     use rime_ptx::codegen::ratchet::Emitter;
-    use rime_ptx::codegen::rows::primitives::{finalize_planned_row_kernel, plan_row_kernel};
+    use rime_ptx::codegen::rows::primitives::{finalize_planned_row_kernel, plan_row_kernel, PlannedRowKernel, RowDomain};
 
     fn b300_target() -> DeviceTarget {
         DeviceTarget {
@@ -2557,6 +2557,17 @@ mod tests {
             dims: vec![128],
             minor_to_major: if with_layout { vec![0] } else { Vec::new() },
         }
+    }
+
+    fn scratch_plan(abi: FormalKernelAbi, names: &[&str]) -> (NvidiaTargetFacts, PlannedRowKernel) {
+        let params = names.iter().map(|&name| PtxParam {
+            name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64),
+        }).collect();
+        let facts = device_facts(TargetSm::Sm103a, 232_448, 148).unwrap();
+        let launch = plan_row_kernel(
+            facts.target_sm, ReductionIoDType::F32, 1, false, facts, (params, abi), RowDomain::Fixed,
+        ).unwrap();
+        (facts, launch)
     }
 
     /// A block of 32 threads writing 128 floats (512 B) from `p_in` to `p_scratch` and `p_out`.
@@ -2589,13 +2600,7 @@ mod tests {
             starts: Default::default(),
             ptx_blake3: [0; 32],
         };
-        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
-        let facts = device_facts(TargetSm::Sm103a, 232_448, 148).unwrap();
-        let planned = plan_row_kernel(
-            TargetSm::Sm103a, ReductionIoDType::F32, 1, false, facts,
-            (vec![param("p_in"), param("p_scratch"), param("p_out")], abi), rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
-        )
-        .expect("plan scratch producer kernel");
+        let (facts, planned) = scratch_plan(abi, &["p_in", "p_scratch", "p_out"]);
         let body = "
             ld.param.u64 %rd0, [p_in];
             ld.param.u64 %rd1, [p_scratch];
@@ -2643,13 +2648,7 @@ mod tests {
             starts: Default::default(),
             ptx_blake3: [0; 32],
         };
-        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
-        let facts = device_facts(TargetSm::Sm103a, 232_448, 148).unwrap();
-        let planned = plan_row_kernel(
-            TargetSm::Sm103a, ReductionIoDType::F32, 1, false, facts,
-            (vec![param("p_scratch"), param("p_out")], abi), rime_ptx::codegen::rows::primitives::RowDomain::Fixed,
-        )
-        .expect("plan scratch consumer kernel");
+        let (facts, planned) = scratch_plan(abi, &["p_scratch", "p_out"]);
         let body = "
             ld.param.u64 %rd0, [p_scratch];
             ld.param.u64 %rd1, [p_out];
