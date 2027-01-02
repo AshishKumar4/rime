@@ -15320,7 +15320,7 @@ pub(crate) mod tests {
 
             // 3-WG `Tcgen05PairedKeys64` sparse-bits + GQA `packed_heads = 8` + `rope_pullback` (both `query` and `key`)
             // + companion `BackwardDq` (`packed_heads = 8` + `rope_pullback.query`) + `packed_heads = 1` sparse-bits
-            // (`q_iters = 2`, rolled `L_PK64_SV`, `232,448 B`): covers bitmask Q-tile skipping, ring wrap (`act_cnt = 3 > 2`),
+            // (`q_iters = 2`, rolled sparse visibility, `232,320 B`): covers bitmask Q-tile skipping, ring wrap (`act_cnt = 3 > 2`),
             // and all-empty KV pair (`r_tiles > 0 && act_cnt == 0`) sentinel exit + exact zeroing.
             let (b_qsa, sq_qsa, skv_qsa, hq_qsa, rot_dim) = (2usize, 32usize, 256usize, 8usize, 64usize);
             let rot_half = rot_dim / 2;
@@ -15642,7 +15642,11 @@ pub(crate) mod tests {
                 },
             );
             let k_pk64_p1 = emit_attention_ptx(&pk64_p1_spec).expect("pk64 sparse pk1 emit");
-            assert_eq!(k_pk64_p1.smem_bytes, 232_448);
+            assert_eq!(k_pk64_p1.smem_bytes, 232_320);
+            assert_eq!(
+                bwd::blackwell_bwd_paired_keys64_smem(256, 256, 2, true, 64, k_pk64_p1.smem_bytes),
+                Some(k_pk64_p1.smem_bytes),
+            );
             let res_pk64_p1 = run_ptx_grid_3d(
                 &k_pk64_p1.ptx_text,
                 [2, 1, 1],

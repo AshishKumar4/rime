@@ -1964,8 +1964,8 @@ def TargetSm.min_ptx_isa
   | TargetSm.Sm103a => ok (some (8#u32, 8#u32))
   | TargetSm.Sm110 => ok (some (9#u32, 0#u32))
   | TargetSm.Sm110a => ok (some (9#u32, 0#u32))
-  | TargetSm.Sm120 => ok (some (8#u32, 6#u32))
-  | TargetSm.Sm120a => ok (some (8#u32, 6#u32))
+  | TargetSm.Sm120 => ok (some (8#u32, 7#u32))
+  | TargetSm.Sm120a => ok (some (8#u32, 7#u32))
   | TargetSm.Sm121 => ok (some (8#u32, 8#u32))
   | TargetSm.Sm121a => ok (some (8#u32, 8#u32))
   | TargetSm.TpuV2 => ok none

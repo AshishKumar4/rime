@@ -1250,8 +1250,8 @@ def rime_facts.TargetSm.min_ptx_isa
   | rime_facts.TargetSm.Sm103a => ok (some (8#u32, 8#u32))
   | rime_facts.TargetSm.Sm110 => ok (some (9#u32, 0#u32))
   | rime_facts.TargetSm.Sm110a => ok (some (9#u32, 0#u32))
-  | rime_facts.TargetSm.Sm120 => ok (some (8#u32, 6#u32))
-  | rime_facts.TargetSm.Sm120a => ok (some (8#u32, 6#u32))
+  | rime_facts.TargetSm.Sm120 => ok (some (8#u32, 7#u32))
+  | rime_facts.TargetSm.Sm120a => ok (some (8#u32, 7#u32))
   | rime_facts.TargetSm.Sm121 => ok (some (8#u32, 8#u32))
   | rime_facts.TargetSm.Sm121a => ok (some (8#u32, 8#u32))
   | rime_facts.TargetSm.TpuV2 => ok none

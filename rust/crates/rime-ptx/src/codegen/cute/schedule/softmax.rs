@@ -675,53 +675,49 @@ pub(super) fn emit_softmax_gradient(
             );
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
             emit_stats_wg_addr(body, "%r_d_addr", d_ring);
-            // Retain the FP32 probabilities and fetch one 16-column dP
-            // panel ahead, so the full dP tile never overlaps them.
-            emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 16, ("%f_s", 0));
-            for panel in 0..4u32 {
-                let col_base = panel * 16;
+            // One dP vector matches one eight-column statistics panel.
+            // Issue its successor while evaluating the current pullback.
+            emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 8, ("%f_s", 0));
+            for c8 in (0..64u32).step_by(8) {
                 cute::emit_tcgen05_wait_ld(body);
-                if panel + 1 < 4 {
-                    emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", col_base + 16, 16, ("%f_s", col_base + 16));
+                if c8 + 8 < 64 {
+                    emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", c8 + 8, 8, ("%f_s", c8 + 8));
                 }
-                for g8 in 0..2u32 {
-                    let c8 = col_base + g8 * 8;
-                    emit_load_stats_v2_b64(body, "%rd_l", "%r_d_addr", c8);
+                emit_load_stats_v2_b64(body, "%rd_l", "%r_d_addr", c8);
+                for p in 0..4u32 {
+                    let c = c8 + p * 2;
+                    body.extend([
+                        format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1),
+                        format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_l{p};"),
+                    ]);
+                }
+                if spec.output_only {
+                    let skip_lbl = format!("L_128_SG_{op_idx}_{c8}");
+                    body.push(format!("@%p_vm bra {skip_lbl};"));
                     for p in 0..4u32 {
                         let c = c8 + p * 2;
-                        body.extend([
-                            format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1),
-                            format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_l{p};"),
-                        ]);
+                        body.push(format!("mov.b64 {{%f_s{c}, %f_s{}}}, %rd_v{p};", c + 1));
                     }
-                    if spec.output_only {
-                        let skip_lbl = format!("L_128_SG_{op_idx}_{panel}_{g8}");
-                        body.push(format!("@%p_vm bra {skip_lbl};"));
-                        for p in 0..4u32 {
-                            let c = c8 + p * 2;
-                            body.push(format!("mov.b64 {{%f_s{c}, %f_s{}}}, %rd_v{p};", c + 1));
-                        }
-                        for i in 0..8u32 {
-                            let col = c8 + i;
-                            zero_singleton_gradient(body, spec.mask, "%r_q_tok", col, &format!("%f_s{col}"));
-                        }
-                        for p in 0..4u32 {
-                            let c = c8 + p * 2;
-                            body.push(format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1));
-                        }
-                        body.push(format!("{skip_lbl}:"));
+                    for i in 0..8u32 {
+                        let col = c8 + i;
+                        zero_singleton_gradient(body, spec.mask, "%r_q_tok", col, &format!("%f_s{col}"));
                     }
                     for p in 0..4u32 {
-                        let c0 = c8 + p * 2;
-                        let c1 = c0 + 1;
-                        body.extend([
-                            format!("mov.b64 %rd_l{p}, {{%f_p{c0}, %f_p{c1}}};"),
-                            format!("mul.rn.f32x2 %rd_l{p}, %rd_l{p}, %rd_scale_ln2;"),
-                            format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"),
-                        ]);
-                        emit_masked_gradient_pair(body, p, c0);
-                        body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", c8 / 2 + p));
+                        let c = c8 + p * 2;
+                        body.push(format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1));
                     }
+                    body.push(format!("{skip_lbl}:"));
+                }
+                for p in 0..4u32 {
+                    let c0 = c8 + p * 2;
+                    let c1 = c0 + 1;
+                    body.extend([
+                        format!("mov.b64 %rd_l{p}, {{%f_p{c0}, %f_p{c1}}};"),
+                        format!("mul.rn.f32x2 %rd_l{p}, %rd_l{p}, %rd_scale_ln2;"),
+                        format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"),
+                    ]);
+                    emit_masked_gradient_pair(body, p, c0);
+                    body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{c1}, %f_s{c0};", c8 / 2 + p));
                 }
             }
             emit_tmem_st_p32(body, dp_col, dst_col, "%r_tmem_dp_row", true, &r_p32_ref);
