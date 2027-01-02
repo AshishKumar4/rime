@@ -152,12 +152,6 @@ fn coordinate_arg(term: &str) -> Operand {
     }
 }
 
-/// A program that cannot be built or run where a family's kernel needs it, as a statement no PTX parses:
-/// the defect travels with the kernel to its certification (`inst::PtxBody`), which reports it.
-pub fn defect(body: &mut Vec<String>, what: &str) {
-    body.push(format!("hook.defect \"{what}\";"));
-}
-
 /// The program at `site`: each node in its order, into its own register; each output's FP32 register.
 pub fn emit(
     body: &mut impl EmitPtx,
@@ -694,23 +688,7 @@ pub(crate) fn emit_stored_address(
 }
 
 /// Stores `value` (an FP32 register, or a predicate register for `Dtype::Pred`) as `dtype` to `address`.
-pub(crate) trait HookBody: EmitPtx {
-    fn invalid_output(&mut self, reason: &str);
-}
-
-impl HookBody for ins::PtxBody {
-    fn invalid_output(&mut self, reason: &str) {
-        self.record_defect(reason.to_owned());
-    }
-}
-
-impl HookBody for Vec<String> {
-    fn invalid_output(&mut self, reason: &str) {
-        defect(self, reason);
-    }
-}
-
-pub(crate) fn emit_store(body: &mut impl HookBody, value: &str, dtype: Dtype, address: &str) {
+pub(crate) fn emit_store(body: &mut ins::PtxBody, value: &str, dtype: Dtype, address: &str) {
     match dtype {
         Dtype::F32 => body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::F32, src: vec![vreg_op(value)], addr: address.into() })),
         Dtype::Pred => {
@@ -736,7 +714,7 @@ pub(crate) fn emit_store(body: &mut impl HookBody, value: &str, dtype: Dtype, ad
             body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::U8, src: vec![vreg_op(&format!("{INDEX}3"))], addr: address.into() }));
         }
         Dtype::F8E8M0 | Dtype::U8 | Dtype::U32 => {
-            body.invalid_output("an unsigned or e8m0 hook output cannot be stored");
+            body.record_defect("an unsigned or e8m0 hook output cannot be stored".into());
         }
     }
 }

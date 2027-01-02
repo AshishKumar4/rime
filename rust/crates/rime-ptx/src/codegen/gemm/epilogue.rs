@@ -3036,7 +3036,7 @@ pub fn emit_epilogue_elem_f32(
         sides: &sides,
         accurate,
     };
-    // A program that cannot be built or run travels with the kernel as its defect (`hooks::emit::defect`).
+    // Certification reports the originating hook error before validating any partial body.
     match epilogue_program(epilogue, out_dtype, bias.is_some(), residual.is_some()) {
         Ok(program) => match emit(body, &program, &site) {
             Ok(outputs) => body.emit(Line::scalar(Alu::MovF32, val_f32, [vreg_op(&outputs[0])])),

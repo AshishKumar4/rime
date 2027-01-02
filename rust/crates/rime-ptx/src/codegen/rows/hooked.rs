@@ -31,7 +31,7 @@ pub(crate) const fn persistent_reduce_scratch(
     }
 }
 
-use crate::codegen::inst::{self as ins, PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, register as vreg_op, immediate as imm};
+use crate::codegen::inst::{self as ins, EmitPtx as _, PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, register as vreg_op, immediate as imm};
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
@@ -474,7 +474,7 @@ impl<'a> RowHookSite<'a> {
 /// (or predicate) register name.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_program_at(
-    body: &mut impl crate::codegen::hooks::emit::HookBody, program: &Program, role: RowHookRole, lanes: &[&str],
+    body: &mut ins::PtxBody, program: &Program, role: RowHookRole, lanes: &[&str],
     row: &str, col: &str, rows: &str, cols: &str, accurate: bool,
 ) -> Vec<String> {
     let site = RowHookSite { role, row, col, rows, cols, accurate };
@@ -484,7 +484,7 @@ pub(crate) fn emit_program_at(
 /// Runs the subset of `program` nodes selected by `wanted` at `site`, reading any sides in
 /// `preloaded` from `%hkv*`/`%hkvp*` at `elem_idx`.
 pub(crate) fn emit_program_where_preloaded(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     program: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],
@@ -498,7 +498,7 @@ pub(crate) fn emit_program_where_preloaded(
     match emit_where_preloaded(body, program, &hook_site, wanted, preloaded, elem_idx) {
         Ok(outputs) => outputs,
         Err(err) => {
-            body.invalid_output(&err.to_string());
+            body.record_defect(err.to_string());
             Vec::new()
         }
     }
@@ -507,7 +507,7 @@ pub(crate) fn emit_program_where_preloaded(
 /// Emits 128-bit vector loads for all `preloaded` column-contiguous sides of `program` at `site`
 /// whose hardware vector (`16 / side.dtype.bytes()`) starts at `elem_idx`.
 pub(crate) fn emit_load_row_col_vector_sides(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     program: &Program,
     site: RowHookSite<'_>,
     preloaded: &[ColumnWindow],
@@ -526,7 +526,7 @@ pub(crate) fn emit_load_row_col_vector_sides(
 /// Loads any vector-aligned side chunks starting at `elem_idx` and evaluates `program` at `site`
 /// using those preloaded registers.
 pub(crate) fn emit_program_preloaded_at(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     program: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],
@@ -540,7 +540,7 @@ pub(crate) fn emit_program_preloaded_at(
 
 /// Stores `value` as `dtype` to extra output `out_idx` at `(row, col)` in a `[_, cols]` buffer.
 pub(crate) fn emit_store_row_output(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -557,7 +557,7 @@ pub(crate) fn emit_store_row_output(
 /// `[_, streams * cols]` buffer in 64 bits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_store_parted_output(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -586,7 +586,7 @@ pub(crate) fn emit_store_parted_output(
 
 /// Stores scalar `value` as `dtype` to extra output `out_idx` at `(row, slot)` in a `[_, streams]` buffer.
 pub(crate) fn emit_store_rowsum_output(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -601,7 +601,7 @@ pub(crate) fn emit_store_rowsum_output(
 /// `[_, streams]` buffer, letting warp-0 lanes write up to 32 contiguous row-sums convergently.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_store_rowsum_lane(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
@@ -615,7 +615,7 @@ pub(crate) fn emit_store_rowsum_lane(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_store_rowsum_at(
-    body: &mut impl crate::codegen::hooks::emit::HookBody,
+    body: &mut ins::PtxBody,
     out_idx: usize,
     value: &str,
     dtype: Dtype,
