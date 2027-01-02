@@ -1028,7 +1028,7 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
         assert_eq!(outcome(STATS_API.0.Client_Destroy.unwrap()(&raw mut destroy)), Ok(()));
     }
     // Default Host backend has no configured memory cap: `bytes_limit_is_set` must stay false.
-    let host_client = client();
+    let host_client = open();
     let host_devs = get!(Client_Devices(PJRT_Client_Devices_Args { client: host_client }));
     let host_dev = list(host_devs.devices, host_devs.num_devices)[0];
     let host_stats = get!(Device_MemoryStats(PJRT_Device_MemoryStats_Args { device: host_dev }));
