@@ -163,6 +163,7 @@ impl PlanResult {
 #[cfg(not(miri))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PlanCacheKey {
+    context: u64,
     digest: [u8; 32],
     results_optional: bool,
     defer_to_xla_reference: bool,
@@ -180,7 +181,8 @@ fn dispatch_plan(
     #[cfg(not(miri))]
     {
         let digest = rime_canon::framing::blake3_domain(b"rime.xla.plan_req.v1", &req.encode()?);
-        let key = PlanCacheKey { digest, results_optional, defer_to_xla_reference };
+        let context = rime_facts::quote::PlanningContext::cache_id();
+        let key = PlanCacheKey { context, digest, results_optional, defer_to_xla_reference };
         PLAN_CACHE.get_or_try_build(key, || {
             dispatch_plan_uncached(req, results_optional, defer_to_xla_reference)
         })
@@ -214,7 +216,7 @@ fn dispatch_plan_uncached(
         CompositeFamily::Gemm => {
             plan_stage4_gemm_composite_detailed(req, results_optional, defer_to_xla_reference)
         }
-        CompositeFamily::GemmExt => plan_stage4_gemm_ext_composite_detailed(req, results_optional),
+        CompositeFamily::GemmExt => plan_stage4_gemm_ext_composite_detailed(req, results_optional, defer_to_xla_reference),
         CompositeFamily::ChannelWalk => {
             crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
         }

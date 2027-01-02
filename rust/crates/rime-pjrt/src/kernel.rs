@@ -315,9 +315,15 @@ pub enum Plain {
 }
 
 type PlainKey = (DeviceTarget, Option<String>, Plain);
-type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
-type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
-type AdmitCache = Cache<Vec<u8>, rime_fusion::AdmitOutcome, Error>;
+type Scoped<K> = (u64, K);
+
+fn scoped<K>(key: K) -> Scoped<K> {
+    (rime_facts::quote::PlanningContext::cache_id(), key)
+}
+type NodeCache = Cache<Scoped<(Vec<u8>, FoldHint)>, Found, Error>;
+type PlainCache = Cache<Scoped<PlainKey>, Arc<Kernel>, Error>;
+type NarrowCache = Cache<Scoped<(Vec<u8>, Vec<u8>, bool)>, bool, Error>;
+type AdmitCache = Cache<Scoped<Vec<u8>>, rime_fusion::AdmitOutcome, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -336,7 +342,7 @@ pub(crate) enum FoldHint {
 
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
-    nodes: Arc<Cache<(Vec<u8>, FoldHint), Found, Error>>,
+    nodes: Arc<NodeCache>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
     admitted: Arc<AdmitCache>,
@@ -353,7 +359,7 @@ impl Kernels {
     ) -> Result<Arc<Kernel>, Error> {
         let key = (device, sku, plain.clone());
         self.plains
-            .get_or_build(key, move || Kernel::for_plain(&plain, &device, target).map(Arc::new))
+            .get_or_build(scoped(key), move || Kernel::for_plain(&plain, &device, target).map(Arc::new))
     }
 
     /// Returns Stage 4 standalone admission and calibrated `PlanResult::plan_seconds()` for
@@ -365,7 +371,7 @@ impl Kernels {
         let key = request
             .encode()
             .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
-        self.admitted.get_or_build(key, || {
+        self.admitted.get_or_build(scoped(key), || {
             let res = rime_xla::plan::plan_region_standalone_with_output_dims(request)
                 .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
             let timing = res
@@ -1007,7 +1013,7 @@ impl Kernel {
             let key = request
                 .encode()
                 .map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-            match kernels.nodes.get_or_build((key, FoldHint::SyrkDot), move || {
+            match kernels.nodes.get_or_build(scoped((key, FoldHint::SyrkDot)), move || {
                 Self::planned(request, FoldHint::SyrkDot)
             })? {
                 found @ (Found::Kernel(_) | Found::Loops) => return Ok(found),
@@ -1022,7 +1028,7 @@ impl Kernel {
             Err(why) => return Ok(Found::Nothing(Some(why))),
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.nodes.get_or_build((key, hint), move || Self::planned(request, hint))
+        kernels.nodes.get_or_build(scoped((key, hint)), move || Self::planned(request, hint))
     }
 
     /// Attempts to absorb a single-use `Convert(f32 -> bf16|f16)` directly into a plain `f32`-output
@@ -1064,7 +1070,7 @@ impl Kernel {
             .encode()
             .map_err(|why| Error::invalid(format!("{}: {why}", narrow_req.composite_name)))?;
         let target_copy = *target;
-        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key, deterministic), move || {
+        let eligible = kernels.narrowed.get_or_build(scoped((wide_key, narrow_key, deterministic)), move || {
             let wide_admitted = plan_region_standalone_with_output_dims(&wide_req)
                 .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
@@ -1579,6 +1585,35 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64, Ke
             (products, 0.0, cost)
         }
     }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn admission_times_follow_the_planning_scope() {
+    use rime_facts::{online_cal::{NodeSiliconProfile, SiliconProbeReading}, quote::PlanningContext};
+    let kernels = Kernels::default();
+    let mat = TensorDesc { dtype: Dtype::Bf16, dims: vec![2048, 2048], minor_to_major: vec![1, 0] };
+    let req = RegionPlanRequest {
+        composite_name: COMPOSITE_STAGE4_GEMM.into(), composite_version: 1,
+        target: DeviceTarget {
+            sm_major: 9, sm_minor: 0, arch_suffix: rime_xla::wire::ArchSuffix::Accelerated,
+            sm_count: 132, clock_mhz: 1980, smem_per_block_optin: 232_448,
+            l2_bytes: 64 * 1024 * 1024, driver_ptx_major: 8, driver_ptx_minor: 6,
+        },
+        operands: vec![mat.clone(), mat.clone()], results: vec![mat],
+        attrs: vec![], has_inplace_accumulator: false,
+    };
+    let price = || kernels.admit_standalone(&req).unwrap().planned_seconds().unwrap();
+    let offline = price();
+    let gpu = NodeSiliconProfile::catalog("h100").unwrap();
+    let measured = NodeSiliconProfile::from_probe(&SiliconProbeReading {
+        sku: "h100".into(), sm_clock_mhz: gpu.spec_clock_mhz() * 0.75,
+        dram_bytes_per_s: None, l2_bytes_per_s: None, tensor16_flops_per_s: None,
+        launch_gap_seconds: Some(gpu.launch_gap_seconds() * 2.0),
+    }).unwrap();
+    let live = PlanningContext::new(measured, None).run(price);
+    assert!(live > offline, "live {live}, offline {offline}");
+    assert_eq!(price(), offline);
 }
 
 /// Even when the partial sums are in private scratch, a second

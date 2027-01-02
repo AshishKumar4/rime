@@ -81,7 +81,10 @@ where
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let (order, cursor, first_err, slots, work) = (&order, &cursor, &first_err, &slots, &work);
-                scope.spawn(move || {
+                // Both PJRT fusion and frame prewarming enter here. Preserve
+                // the caller's timing scope for the whole worker, as in serial.
+                let planning = rime_facts::quote::PlanningContext::current();
+                scope.spawn(move || planning.run(|| {
                     loop {
                         let pos = cursor.fetch_add(1, Ordering::Relaxed);
                         let Some(&idx) = order.get(pos) else {
@@ -96,7 +99,7 @@ where
                         }
                         *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     }
-                });
+                }));
             }
         });
         slots
@@ -3632,6 +3635,20 @@ mod tests {
             assert!(matches!(err, XlaError::Ptx(_)), "expected XlaError::Ptx, got {err:?}");
             assert!(!bad_capture.exists(), "must abort before invoking assemble_ptx");
         }
+    }
+
+    #[test]
+    fn worker_prices_keep_the_callers_calibration() {
+        use rime_facts::{online_cal::NodeSiliconProfile, quote::PlanningContext};
+        let scope = PlanningContext::new(NodeSiliconProfile::catalog("h100").unwrap(), None);
+        scope.run(|| {
+            let expected = PlanningContext::cache_id();
+            let run = |workers| try_map_lpt(
+                &[0, 1, 2], workers, |&n| n, |_| Ok::<_, ()>(PlanningContext::cache_id()),
+            ).unwrap();
+            assert_eq!(run(1), [expected; 3]);
+            assert_eq!(run(3), [expected; 3]);
+        });
     }
 
     #[test]

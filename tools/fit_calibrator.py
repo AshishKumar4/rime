@@ -1,26 +1,29 @@
 """Fits the residual calibrator Rime ships to GPU receipts, and scores it on groups it was not fitted on.
 
-Each row is one kernel family's launches on one SKU at one config, with the device time they took; rows of one
-workload compete as a group. The calibrator quotes Rime's analytic price times e to a residual it predicts from 23
-dimensionless features of the launches, fitted with a within-group pairwise ranking loss. Leaving each group out in
-turn, it is scored by within-group Spearman correlation and top-1 regret, against the order of the analytic price.
+Label rows with device time, operation, phase and semantic shape shared across GPUs.
+Use each timed kernel's actual phase, including separate dQ and dKV passes.
+The five arms and the deployed selection rule use identical leave-one-workload, leave-one-SKU and leave-one-cell
+folds. Every estimate is bounded by the compulsory service time. Correlations
+exclude constant ranks. Regret uses the best measured time among the first K.
+Fused regions without native launches contribute only to the final scalar fit.
 
     python tools/fit_calibrator.py rows.jsonl residual_calibrator.bin
 """
 
 import json
+import math
+import os
+import statistics
 import sys
+from pathlib import Path
 from collections import Counter, defaultdict
-
-import numpy as np
 
 import rime
 
-# Report the ranking loss beside its regression-only control on identical held-out groups.
-RANKED_OPTIONS = {"gbdt_ranking_weight": 1.0}
+OPTIONS = {"min_gbdt_cell_rows": 4, "gbdt_min_samples_leaf": 4}
 
 # The kernel families the calibration and Rime's planners name, of those the receipts do.
-FAMILIES = {"gemm_tcgen05": "gemm", "gemm_wgmma": "gemm", "attention": "attention", "recurrence": "recurrence",
+FAMILIES = {"gemm": "gemm", "gemm_tcgen05": "gemm", "gemm_wgmma": "gemm", "attention": "attention", "recurrence": "recurrence",
             "rows": "rows", "fused": "fused"}
 
 
@@ -53,7 +56,7 @@ def observation(row):
     if family == "fused":
         return {"sku": sku, "family": "fused", "physics_seconds": base,
                 "observed_seconds": row["measured_us"] * 1e-6, "features": None, "base_is_rime": False,
-                "group_id": row.get("group"), "floor": base}
+                "group_id": None, "floor": base}
     launches = [{
         **launch,
         "work": rime.Work(**launch["work"]),
@@ -64,9 +67,31 @@ def observation(row):
     # The device clock is known only after running the candidate. Use the same
     # catalog clock as the selector and preserve the emitted launch geometry.
     physics, features = rime.facts_extract_residual_features(sku, launches, base, None)
+    nodes = [rime.facts_extract_residual_features(sku, [launch], None, None)[1] for launch in launches]
+    edges = row.get("edges", [(i - 1, i) for i in range(1, len(nodes))])
     return {"sku": sku, "family": family, "physics_seconds": base or physics,
             "observed_seconds": row["measured_us"] * 1e-6, "features": features, "base_is_rime": base is not None,
-            "group_id": row["group"], "floor": physics}
+            "group_id": None, "floor": physics, "node_features": nodes, "edges": edges}
+
+
+def workload(row):
+    """The operator and phase at this exact shape, independent of the benchmark or receipt."""
+    return row["operation"], row["phase"], json.dumps(row["shape"], sort_keys=True, separators=(",", ":"))
+
+
+def schedules(rows):
+    """Collapse repeated timings of an indistinguishable candidate before fitting or scoring."""
+    by_candidate = defaultdict(list)
+    for row in rows:
+        identity = workload(row)
+        sample = dict(row) if "node_features" in row else observation(row)
+        sample["workload"] = identity
+        sample["group_id"] = json.dumps(identity)
+        key = (sample["sku"], sample["family"], identity, sample["physics_seconds"],
+               tuple(sample["features"]), tuple(map(tuple, sample["node_features"])), tuple(map(tuple, sample["edges"])))
+        by_candidate[key].append(sample)
+    for repeats in by_candidate.values():
+        yield dict(repeats[0], observed_seconds=statistics.median(r["observed_seconds"] for r in repeats))
 
 
 def fields(obs):
@@ -76,83 +101,132 @@ def fields(obs):
 
 
 def ranks(values):
-    order = np.argsort(values, kind="stable")
-    found = np.empty(len(values))
-    found[order] = np.arange(len(values))
-    for value in set(values):
-        tied = [at for at, other in enumerate(values) if other == value]
-        found[tied] = np.mean(found[tied])
-    return found
+    """Average ranks, including tied predictions."""
+    order = sorted(range(len(values)), key=values.__getitem__)
+    result = [0.0] * len(order)
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and values[order[start]] == values[order[end]]:
+            end += 1
+        for idx in order[start:end]:
+            result[idx] = (start + end - 1) / 2
+        start = end
+    return result
 
 
-def ranking(observations, predicted, family=None):
-    """Mean within-group Spearman correlation, and top-1 regret's mean and 95th percentile, over groups of two or more
-    whose times differ."""
+def correlations(predicted, observed):
+    """Spearman rho and Kendall tau-b on a group with nonconstant values."""
+    a, b = ranks(predicted), ranks(observed)
+    mid = (len(a) - 1) / 2
+    denom = math.sqrt(sum((x - mid) ** 2 for x in a) * sum((y - mid) ** 2 for y in b))
+    if not denom:
+        return None
+    rho = sum((x - mid) * (y - mid) for x, y in zip(a, b, strict=True)) / denom
+    delta = left = right = 0
+    for i, (x, y) in enumerate(zip(a, b, strict=True)):
+        for j in range(i):
+            left += x != a[j]
+            right += y != b[j]
+            if x != a[j] and y != b[j]:
+                delta += 1 if (x < a[j]) == (y < b[j]) else -1
+    return rho, delta / math.sqrt(left * right)
+
+
+def metrics(rows, predicted):
     groups = defaultdict(list)
-    for obs, guess in zip(observations, predicted, strict=True):
-        if family is not None and obs["family"] != family:
+    errors = []
+    for row, seconds in zip(rows, predicted, strict=True):
+        measured = row["observed_seconds"]
+        errors.append(abs(seconds / measured - 1))
+        if row["group_id"] is not None:
+            groups[row["sku"], row["family"], row["group_id"]].append((seconds, measured))
+    rhos, taus = [], []
+    regrets = {k: [] for k in (1, 3, 5)}
+    for group in groups.values():
+        guesses, times = zip(*group, strict=True)
+        if len(set(times)) < 2:
             continue
-        groups[(obs["sku"], obs["family"], obs["group_id"])].append((guess, obs["observed_seconds"]))
-    rhos, regrets = [], []
-    for members in groups.values():
-        guesses, times = zip(*members, strict=True)
-        if len(members) < 2 or len(set(times)) < 2:
-            continue
-        a, b = ranks(list(guesses)), ranks(list(times))
-        if np.std(a) > 0:
-            rhos.append(float(np.corrcoef(a, b)[0, 1]))
-        picked = times[int(np.argmin(guesses))]
-        regrets.append(picked / min(times) - 1)
-    if not regrets:
-        return 0, float("nan"), float("nan"), float("nan")
-    return len(regrets), float(np.mean(rhos)), float(np.mean(regrets)), float(np.percentile(regrets, 95))
+        pair = correlations(guesses, times)
+        if pair is not None:
+            rhos.append(pair[0])
+            taus.append(pair[1])
+        order = sorted(range(len(times)), key=guesses.__getitem__)
+        for k, values in regrets.items():
+            values.append(min(times[i] for i in order[:k]) / min(times) - 1)
+    top = sorted(regrets[1])
+    pos = 0.95 * (len(top) - 1)
+    tail = None if not top else top[int(pos)] + (pos % 1) * (top[math.ceil(pos)] - top[int(pos)])
+    return {"rows": len(rows), "groups": len(top), "correlated": len(rhos),
+            "mape": statistics.fmean(errors),
+            "spearman": statistics.fmean(rhos) if rhos else None,
+            "kendall": statistics.fmean(taus) if taus else None,
+            "p95_regret": tail,
+            **{f"top{k}_regret": statistics.fmean(values) if values else None for k, values in regrets.items()}}
 
 
-def main(rows_path, out_path):
-    rows = [json.loads(line) for line in open(rows_path)]
-    dropped, observations = Counter(), []
+ARMS = ("analytic", "regression", "ranking", "graph", "hybrid", "deployed")
+
+
+def report(rows, estimates):
+    return {arm: metrics(rows, values) for arm, values in zip(ARMS, zip(*estimates, strict=True), strict=True)}
+
+
+def main(rows_path, out_path, graph_path=None):
+    with open(rows_path, encoding="utf-8") as data:
+        rows = [json.loads(line) for line in data]
+    dropped, observations, candidates = Counter(), [], []
     for row in rows:
-        is_fused = row.get("family") == "fused"
-        if not row.get("measured_us") or row.get("absolute") is False:
-            dropped["not an absolute time"] += 1
-        elif is_fused and analytic(row) is None:
+        if "node_features" in row:
+            # A retained launch graph must include the compulsory floor.
+            # Feature 22 contains total L2 demand, which may be larger.
+            candidates.append(row)
+        elif not row.get("measured_us") or row.get("absolute") is False:
+            dropped["non-absolute timing"] += 1
+        elif row["family"] == "fused" and analytic(row) is None:
             dropped["fused row missing price"] += 1
-        elif not is_fused and not row.get("launches"):
-            dropped["not an absolute time of launches"] += 1
+        elif row["family"] != "fused" and not row.get("launches"):
+            dropped["no launches"] += 1
         elif drifted(row):
-            dropped["rebuilt another config"] += 1
-        else:
+            dropped["different configuration"] += 1
+        elif row["family"] == "fused":
             observations.append(observation(row))
-    print(f"{len(observations)} rows kept of {len(rows)}; dropped: {dict(dropped)}")
-    priced = [obs for obs in observations if obs["base_is_rime"]]
-    print(f"{len(priced)} rows have Rime's analytic price")
-    print("model | groups | Spearman | top-1 regret | top-1 regret P95")
-    groups, rho, regret, tail = ranking(priced, [obs["physics_seconds"] for obs in priced])
-    print(f"analytic | {groups} | {rho:.3f} | {regret:.3f} | {tail:.3f}")
-    examples = [fields(obs) for obs in observations]
-    held_out = {}
-    for weight in dict.fromkeys((0.0, RANKED_OPTIONS["gbdt_ranking_weight"], 4.0)):
-        options = {"gbdt_ranking_weight": weight}
-        report, estimates = rime.ResidualCalibrator.cross_validate(examples, None, **options)
-        # As Rime quotes: never less than the physics bound.
-        quoted = [max(estimate.mu_seconds, obs["floor"])
-                  for obs, estimate in zip(observations, estimates, strict=True) if obs["base_is_rime"]]
-        held_out[weight] = quoted
-        groups, rho, regret, tail = ranking(priced, quoted)
-        print(f"calibrated, ranking weight {weight} | {groups} | {rho:.3f} | {regret:.3f} | {tail:.3f}"
-              f" (MAPE {report.mape:.3f}, log RMSE {report.log_rmse:.3f})")
-    print(f"fitting: {RANKED_OPTIONS}")
-    calibrator = rime.ResidualCalibrator.fit(examples, **RANKED_OPTIONS)
-    quoted = held_out[RANKED_OPTIONS["gbdt_ranking_weight"]]
-    print("family | SKUs with the learnt residual | groups | analytic Spearman / regret | quoted Spearman / regret")
-    for family in sorted({obs["family"] for obs in priced}):
-        skus = sorted({obs["sku"] for obs in priced if obs["family"] == family})
-        active = [sku for sku in skus if calibrator.gbdt_active_for(sku=sku, family=family)]
-        before = ranking(priced, [obs["physics_seconds"] for obs in priced], family)
-        after = ranking(priced, quoted, family)
-        print(f"{family} | {active} of {skus} | {before[0]} | {before[1]:.3f} / {before[2]:.3f} | {after[1]:.3f} / {after[2]:.3f}")
-    with open(out_path, "wb") as out:
-        out.write(calibrator.to_bytes())
+        else:
+            candidates.append(row)
+    native = list(schedules(candidates))
+    observations.extend(native)
+    dropped["repeat measurements pooled"] = len(candidates) - len(native)
+    print(json.dumps(dict(kept=len(observations), compared=len(native), dropped=dropped)))
+    examples = [fields(obs) for obs in native]
+    graphs = [
+        dict(node_features=obs["node_features"], global_features=obs["features"],
+             edges=[(source, destination) for source, destination in obs["edges"]])
+        for obs in native
+    ]
+    workers = len(os.sched_getaffinity(0))
+    for split in ("group", "sku", "cell"):
+        estimates = rime.ResidualCalibrator.compare_schedules(
+            examples, graphs, [row["floor"] for row in native], [row["workload"] for row in native], split, workers,
+            gbdt_ranking_weight=1.0, **OPTIONS,
+        )
+        print(json.dumps({split: report(native, estimates)}, allow_nan=False))
+    model = rime.ResidualCalibrator.fit(
+        [fields(obs) for obs in observations], gbdt_ranking_weight=1.0, **OPTIONS
+    )
+    groups = {}
+    training = []
+    for sample, graph in zip(native, graphs, strict=True):
+        base = math.log(sample["physics_seconds"])
+        key = (sample["sku"], sample["family"], sample["group_id"])
+        group = None if key[-1] is None else str(groups.setdefault(key, len(groups)))
+        training.append((graph, base, math.log(sample["observed_seconds"]) - base, group))
+    ranker = rime.GraphScheduleRanker.fit_listwise(training, hidden_dim=32, num_mp_layers=1, epochs=100)
+    tree_path = Path(out_path)
+    graph_path = Path(graph_path) if graph_path else tree_path.with_name("schedule_ranker.bin")
+    if tree_path.resolve() == graph_path.resolve():
+        raise ValueError("graph and tree weights require separate paths")
+    tree_path.write_bytes(model.to_bytes())
+    graph_path.write_bytes(ranker.to_bytes())
 
 
 if __name__ == "__main__":

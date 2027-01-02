@@ -440,6 +440,17 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
     }
 }
 
+/// Certify a structural alternative even when a library kernel wins in
+/// post-fusion planning. The native plan still has to satisfy the full ABI.
+fn compile_native(
+    target: DeviceTarget, rep: &rime_fusion::ir::Replacement,
+) -> Vec<rime_xla::wire::KernelLaunchSpec> {
+    use rime_xla::fusion_wire::{FusionMode, plan_replacement_for, replacement_request};
+    let req = replacement_request(target, rep).unwrap();
+    let native = plan_replacement_for(target, rep, FusionMode::Standalone).unwrap().unwrap();
+    compile_planned_region(&rep.composite_name, target, native, req.operands, req.results)
+}
+
 #[test]
 fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e2e() {
     use rime_ptx::codegen::hooks::{Binary as HookBin, Builder as HookBuilder, Dtype as HookDt, Unary as HookUn};
@@ -682,7 +693,9 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         };
         let (g3, sum3) = build_add_norm_dot(256);
         let opts_no_row_hooks = RewriteOptions { fuse_row_hooks: false, ..opts.clone() };
-        let plan3_split = rewrite_graph_admitted(&g3, target, &opts_no_row_hooks)
+        let plan3_split = rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with(
+            &g3, target, &RewriteOptions { use_cost_gate: false, ..opts_no_row_hooks }, |_, _| true,
+        )
             .expect("admit split norm + residual add when row_hook_fusion is disabled");
         assert_eq!(plan3_split.replacements.len(), 2);
         let norm_rep = plan3_split.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
@@ -691,20 +704,23 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
         assert_eq!(norm_rep.results[0].value, Some(sum3));
         assert_eq!(gemm_rep.operands[0].value, Some(sum3));
-        compile_admitted_replacement(target, norm_rep);
-        compile_admitted_replacement(target, gemm_rep);
+        compile_native(target, norm_rep);
+        compile_native(target, gemm_rep);
 
         for n_cols in [256u64, 2048u64] {
             let (g3_honest, sum3_honest) = build_add_norm_dot(n_cols);
             let plan3_honest = rewrite_graph_admitted(&g3_honest, target, &opts)
                 .expect("honest Plain+Add baseline keeps unhooked TMA dot");
-            assert_eq!(
-                plan3_honest.replacements.len(),
-                1,
-                "n_cols={n_cols}: must not falsely split norm into hooked GEMM against Plain+Add"
-            );
-            let keep_norm = &plan3_honest.replacements[0];
-            assert_eq!(keep_norm.composite_name, "rime.row_norm_fwd");
+            let mut norms = plan3_honest.replacements.iter().filter(|rep| rep.composite_name == "rime.row_norm_fwd");
+            let keep_norm = norms.next().expect("the residual add is absorbed by the norm");
+            assert!(norms.next().is_none());
+            for product in plan3_honest.replacements.iter().filter(|rep| rep.composite_name != "rime.row_norm_fwd") {
+                assert_eq!(product.composite_name, "rime.gemm");
+                assert!(!product.attrs.iter().any(|(k, _)| k == "prologue_a"),
+                    "n_cols={n_cols}: materialized norm must keep a bare TMA product");
+                let launches = compile_admitted_replacement(target, product);
+                assert!(launches.iter().any(|l| l.tma_descriptors.iter().any(|d| !d.is_result && d.buffer_index == 0)));
+            }
             assert!(keep_norm.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
             assert!(!keep_norm.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
             assert_eq!(keep_norm.results[1].value, Some(sum3_honest));
@@ -1405,6 +1421,27 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         )[0]
     };
 
+    let batched = |g: &Graph, target, options: &RewriteOptions| {
+        use rime_xla::fusion_wire::{replacement_request, rewrite_graph_admitted_standalone_with};
+        use rime_xla::plan::{PlanOutcome, plan_region};
+        let plan = rewrite_graph_admitted_standalone_with(g, target, options, |_, _| true)?;
+        let actual = rewrite_graph_admitted(g, target, options)?;
+        let [rep] = &plan.replacements[..] else { panic!("expected one legal native product") };
+        let request = replacement_request(target, rep).unwrap();
+        match plan_region(&request).unwrap() {
+            PlanOutcome::Reference(_) => assert!(!actual.replacements.iter().any(|r|
+                r.composite_name == rep.composite_name && r.replaced_nodes == rep.replaced_nodes)),
+            PlanOutcome::Accepted(_) => {
+                let [chosen] = &actual.replacements[..] else { panic!("expected the admitted product") };
+                assert_eq!(chosen.replaced_nodes, rep.replaced_nodes);
+                assert_eq!(replacement_request(target, chosen).unwrap(), request);
+                return Ok(actual);
+            }
+            PlanOutcome::Declined(reason) => panic!("legal batched product declined: {reason}"),
+        }
+        Ok::<_, rime_xla::XlaError>(plan)
+    };
+
     // 1a. Batched `Op::Dot` with private trailing-axis A/B transposes + trailing `Convert(F32 -> Bf16)`
     //     fuses into ONE `rime.batched_gemm(a_layout="km", b_layout="kn", output_dtype="bf16")`.
     {
@@ -1417,7 +1454,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         let conv = add_node(&mut g, Op::Convert, vec![dot], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
         g.outputs = vec![conv];
 
-        let plan = rewrite_graph_admitted(&g, target, &opts).expect("batched tr + narrow cast");
+        let plan = batched(&g, target, &opts).expect("batched tr + narrow cast");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert_eq!(rep.composite_name, "rime.batched_gemm");
@@ -1426,7 +1463,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
         assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
         assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(a_src), Some(b_src)]);
-        compile_admitted_replacement(target, rep);
+        compile_native(target, rep);
     }
 
     // 1b. Symmetric batched self-dot with private transpose + trailing narrow cast -> `rime.syrk`.
@@ -1438,7 +1475,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         let conv = add_node(&mut g, Op::Convert, vec![dot], vec![Shape::new(FusionDtype::Bf16, [4, 64, 64])])[0];
         g.outputs = vec![conv];
 
-        let plan = rewrite_graph_admitted(&g, target, &opts).expect("batched syrk tr + narrow");
+        let plan = batched(&g, target, &opts).expect("batched syrk tr + narrow");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert_eq!(rep.composite_name, "rime.syrk");
@@ -1446,7 +1483,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())));
         assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
         assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(x_src)]);
-        compile_admitted_replacement(target, rep);
+        compile_native(target, rep);
     }
 
     // 1c & 1d. Narrowed residual `Convert_bf16(dot_f32 + Convert_f32(res_bf16))` fuses to BF16
@@ -1470,7 +1507,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         let conv = add_node(&mut g, Op::Convert, vec![add], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
         g.outputs = vec![conv];
 
-        let plan = rewrite_graph_admitted(&g, target, &opts).expect("batched residual narrow");
+        let plan = batched(&g, target, &opts).expect("batched residual narrow");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert_eq!(rep.composite_name, "rime.batched_gemm");
@@ -1479,7 +1516,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str(want_dt.into())));
         assert_eq!(rep.replaced_nodes.len(), if raw_f32_res { 2 } else { 4 });
         assert_eq!(rep.operands[2].value, Some(res_param));
-        compile_admitted_replacement(target, rep);
+        compile_native(target, rep);
     }
 
     // 1e. Escaping transpose on B must NOT be deleted or flip `b_layout`.
@@ -1490,7 +1527,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         let b_tr = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1] }, vec![b_src], vec![Shape::new(FusionDtype::Bf16, [4, 96, 128])])[0];
         let dot = dot_3d(&mut g, a, b_tr, [4, 64, 96], 2, 2);
         g.outputs = vec![dot, b_tr];
-        let plan = rewrite_graph_admitted(&g, target, &opts).expect("escaping batched transpose");
+        let plan = batched(&g, target, &opts).expect("escaping batched transpose");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert_eq!(rep.operands[1].value, Some(b_tr));
@@ -1530,17 +1567,19 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
                 _ => unreachable!(),
             };
             g.outputs = vec![out];
-            let plan = rewrite_graph_admitted(&g, target, &opts).expect(mode);
+            let plan = batched(&g, target, &opts).expect(mode);
             let [rep] = &plan.replacements[..] else { panic!("{mode}: expected 1 replacement") };
             assert_eq!(rep.composite_name, "rime.batched_gemm");
             assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
             assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
-            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            let planned = rime_xla::fusion_wire::plan_replacement_for(
+                target, rep, rime_xla::fusion_wire::FusionMode::Standalone,
+            ).unwrap().unwrap();
             assert_eq!(
                 planned.output_aliases,
                 expect_alias.map_or_else(Vec::new, |op| vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: op }])
             );
-            compile_admitted_replacement(target, rep);
+            compile_native(target, rep);
         }
     }
 
@@ -1575,17 +1614,19 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
                 _ => unreachable!(),
             };
             g.outputs = vec![out];
-            let plan = rewrite_graph_admitted(&g, target, &opts).expect(mode);
+            let plan = batched(&g, target, &opts).expect(mode);
             let [rep] = &plan.replacements[..] else { panic!("{mode}: expected 1 replacement") };
             assert_eq!(rep.composite_name, "rime.batched_gemm");
             assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
-            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            let planned = rime_xla::fusion_wire::plan_replacement_for(
+                target, rep, rime_xla::fusion_wire::FusionMode::Standalone,
+            ).unwrap().unwrap();
             if mode == "silu_acc" {
                 assert_eq!(planned.output_aliases, vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: 2 }]);
             } else {
                 assert!(planned.output_aliases.is_empty());
             }
-            compile_admitted_replacement(target, rep);
+            compile_native(target, rep);
         }
 
         for dead_acc in [false, true] {
@@ -1602,17 +1643,19 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
             let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dot, acc_f32], vec![Shape::new(FusionDtype::F32, [4, 64, 64])])[0];
             let out = add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 64])])[0];
             g.outputs = vec![out];
-            let plan = rewrite_graph_admitted(&g, target, &opts).expect("syrk accumulate");
+            let plan = batched(&g, target, &opts).expect("syrk accumulate");
             let [rep] = &plan.replacements[..] else { panic!("syrk accumulate: expected 1 replacement") };
             assert_eq!(rep.composite_name, "rime.syrk");
             assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
             assert_eq!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)), dead_acc);
-            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            let planned = rime_xla::fusion_wire::plan_replacement_for(
+                target, rep, rime_xla::fusion_wire::FusionMode::Standalone,
+            ).unwrap().unwrap();
             assert_eq!(
                 planned.output_aliases,
                 if dead_acc { vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: 1 }] } else { Vec::new() }
             );
-            compile_admitted_replacement(target, rep);
+            compile_native(target, rep);
         }
     }
 

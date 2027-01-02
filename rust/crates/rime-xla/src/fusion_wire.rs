@@ -455,6 +455,23 @@ mod tests {
         (plan_req, planned, compiled)
     }
 
+    /// XLA rewrites the very product its post-fusion planner admits.
+    /// A reference choice cannot hide an unsupported contract.
+    fn check_product_selection(target: DeviceTarget, native: &Replacement, xla: &RewritePlan) {
+        let request = replacement_request(target, native).unwrap();
+        let products: Vec<_> = xla.replacements.iter()
+            .filter(|r| r.composite_name == native.composite_name)
+            .collect();
+        match plan_region(&request).unwrap() {
+            PlanOutcome::Reference(_) => assert!(products.is_empty()),
+            PlanOutcome::Declined(why) => panic!("valid product declined: {why}"),
+            PlanOutcome::Accepted(accepted) => {
+                assert_eq!(products.len(), 1);
+                assert_eq!(accepted, plan_replacement(target, products[0]).unwrap().unwrap());
+            }
+        }
+    }
+
     #[test]
     fn wire_roundtrip_and_ssa_validation() {
         let target = sm103_target();
@@ -508,10 +525,10 @@ mod tests {
         g_dot.outputs = vec![gd[0]];
         assert_eq!(g_dot.replaced_dot_flops(&[dot_id]), 2.0 * 128.0 * 256.0 * 512.0);
         let plan_dot_xla = rewrite_graph_admitted(&g_dot, target, &RewriteOptions::default()).expect("rewrite dot xla");
-        assert!(plan_dot_xla.replacements.is_empty(), "plain BF16 dot on sm_103a defers to XLA reference");
         let plan_dot = rewrite_graph_admitted_standalone_with(&g_dot, target, &RewriteOptions::default(), |_, _| true)
             .expect("rewrite dot standalone");
         assert_eq!(plan_dot.replacements.len(), 1);
+        check_product_selection(target, &plan_dot.replacements[0], &plan_dot_xla);
         assert_eq!(plan_dot.replacements[0].model_flops, 2.0 * 128.0 * 256.0 * 512.0);
         assert_eq!(plan_dot.replacements[0].hardware_flops, 2.0 * 128.0 * 256.0 * 512.0);
 
@@ -898,13 +915,14 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [128, 256])],
         );
         hg.outputs = vec![r17_s[0], hdot[0]];
-        // Plain BF16 Op::Dot on sm_103a defers to XLA's reference (0 replacements), while the same
-        // rank-17 RXGW payload rewrites to `rime.gemm` on Hopper (`sm_90a`).
+        // Both targets price the same dot after the rank-17 round trip.
         let hreq_b300 = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: hg.clone() };
         let henc = hreq_b300.encode().expect("encode rank-17 RXGW");
         let hdec = GraphRewriteRequest::decode(&henc).expect("decode rank-17 RXGW without static cap");
         let hresp_b300 = rewrite_computation(&hdec).expect("rewrite rank-17 computation on sm_103a");
-        assert!(hresp_b300.plan.replacements.is_empty(), "plain BF16 dot on sm_103a must defer to XLA");
+        let native = rewrite_graph_admitted_standalone_with(&hg, target, &RewriteOptions::default(), |_, _| true).unwrap();
+        assert_eq!(native.replacements.len(), 1);
+        check_product_selection(target, &native.replacements[0], &hresp_b300.plan);
 
         let hresp = rewrite_computation(&GraphRewriteRequest {
             target: sm90_target(),
@@ -912,8 +930,8 @@ mod tests {
             graph: hg,
         })
         .expect("rewrite rank-17 computation on sm_90a");
-        assert_eq!(hresp.plan.replacements.len(), 1);
-        assert_eq!(hresp.plan.replacements[0].composite_name, "rime.gemm");
+        assert_eq!(native.replacements[0].composite_name, "rime.gemm");
+        check_product_selection(sm90_target(), &native.replacements[0], &hresp.plan);
 
         // End-to-end `rewrite_graph_admitted` -> `plan_replacement` -> `compile_kernel`
         // for gated_read bwd hook, row_norm_fwd epilogue hook, mhc_collapsed_norm fwd epilogue hook,
@@ -1361,12 +1379,19 @@ mod tests {
         // escaped-`msq` training (`emit_msq=true`), and HC `residual="injected"` fan-out into
         // both `down+inject` `rime.gemm` and `rime.gated_read(streams_prologue=...)`.
         let assert_all_plan_and_compile_with = |label: &str, graph: &Graph, want_names: &[&str], use_cost_gate: bool| -> RewritePlan {
-            let plan = rewrite_graph_admitted(
-                graph,
-                target,
-                &RewriteOptions { use_cost_gate, ..RewriteOptions::default() },
-            )
-            .expect("rms split rewrite");
+            // Prove structural legality without a separate library selecting away
+            // an otherwise valid product. Exercise the fusion cost gate itself.
+            let run = |gate| rewrite_graph_admitted_standalone_with(
+                graph, target, &RewriteOptions { use_cost_gate: gate, ..RewriteOptions::default() },
+                |_, _| true,
+            ).expect("rms split rewrite");
+            let plan = run(false);
+            if use_cost_gate {
+                let actual = run(true);
+                let split = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
+                let saved: f64 = actual.replacements.iter().map(|r| r.estimated_saved_seconds).sum();
+                assert!(saved >= split.estimated_saved_seconds.max(0.0), "{label}: saved {saved} vs {}", split.estimated_saved_seconds);
+            }
             for &name in want_names {
                 if !plan.replacements.iter().any(|r| r.composite_name == name) {
                     let nogate = rewrite_graph_admitted(
@@ -1388,7 +1413,7 @@ mod tests {
                 }
             }
             for rep in &plan.replacements {
-                let plan_resp = plan_replacement(target, rep).unwrap().expect("rms split replacement must plan");
+                let plan_resp = plan_replacement_for(target, rep, FusionMode::Standalone).unwrap().expect("rms split replacement must plan");
                 #[cfg(not(miri))]
                 {
                     let creq = CompileKernelRequest {
@@ -2613,12 +2638,16 @@ mod tests {
             "unprofitable 4-way wide-GEMM fan-out split must be rejected by whole-group cost gate: {:?}",
             lplan_gated.replacements
         );
-        let lplan_ungated = rewrite_graph_admitted(
-            &lg,
-            target,
-            &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-        )
-        .unwrap();
+        // Isolate the group cost gate. Standalone admission has no
+        // independent library deferral that could hide a legal fusion.
+        let structural = |graph: &Graph, device, use_cost_gate| {
+            rewrite_graph_admitted_standalone_with(
+                graph, device, &RewriteOptions { use_cost_gate, ..RewriteOptions::default() },
+                |_, _| true,
+            ).unwrap()
+        };
+        assert!(structural(&lg, target, true).replacements.is_empty());
+        let lplan_ungated = structural(&lg, target, false);
         assert_eq!(lplan_ungated.replacements.len(), 5);
 
         // (vi) Row 20591: wide Hopper 32768x2560x4096 RMSNorm (`weight_offset=true`,
@@ -2686,12 +2715,8 @@ mod tests {
         );
         // Paired ungated positive proves the wide Hopper graph is structurally admissible and
         // rejected specifically by the cost gate.
-        let hplan_ungated = rewrite_graph_admitted(
-            &hg,
-            h100_target,
-            &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-        )
-        .unwrap();
+        assert!(structural(&hg, h100_target, true).replacements.is_empty());
+        let hplan_ungated = structural(&hg, h100_target, false);
         let ungated_names: Vec<&str> = hplan_ungated
             .replacements
             .iter()
@@ -3582,12 +3607,9 @@ mod tests {
             let attn_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.attention").expect("fused attention");
             assert!(attn_rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
             assert_eq!(attn_rep.results[0].dtype, FusionDtype::Bf16);
-            assert!(
-                !plan.replacements.iter().any(|r| r.composite_name == "rime.gemm"),
-                "plain BF16 W_o on sm_103a defers to XLA reference while keeping narrowed BF16 attention"
-            );
             let standalone = rewrite_graph_admitted_standalone_with(&g, target, &opts, |_, _| true).unwrap();
             let gemm_rep = standalone.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("standalone W_o gemm");
+            check_product_selection(target, gemm_rep, &plan);
             assert!(!gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "W_o must stay TMA-clean without prologue_a");
             let (_, gemm_k) = compile_rep_mode(gemm_rep, true);
             assert!(
@@ -3992,24 +4014,23 @@ mod tests {
                 compile_rep(b300_norm);
                 compile_rep(b300_gemm);
             };
-            // Default-cost (`use_cost_gate: true`) Blackwell B300 qualification verifying that the
-            // production cost gate splits `row_norm_fwd` into `stats_only` (no materialized norm
-            // activation), wires `msq` directly into `rime.gemm`'s `prologue_a` operands, and
-            // compiles both emitted B300 kernels cleanly.
+            // A structurally valid split can lose to an unsplit product.
+            // Check the gate against its saving before examining the full
+            // split dataflow and compiling each emitted kernel.
+            let qualify_split = |g: &Graph, device, tag: &str| {
+                let run = |options| rewrite_graph_admitted_standalone_with(g, device, options, |_, _| true).unwrap();
+                let default = run(&opts);
+                let plan = run(&opts_nogate);
+                let split = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd")
+                    .expect("RMSNorm split must be structurally feasible");
+                let saved: f64 = default.replacements.iter().map(|r| r.estimated_saved_seconds).sum();
+                assert!(saved >= split.estimated_saved_seconds.max(0.0),
+                    "{tag}: {saved} must at least match the feasible split's saving {}", split.estimated_saved_seconds);
+                plan
+            };
             let qualify_b300_split_norm_default = |g: &Graph, tag: &str, msq_val: rime_fusion::ir::ValueId, expected_operands: &[Option<rime_fusion::ir::ValueId>], expected_b_parts: u8, expect_hook: bool| {
-                let plan = rewrite_graph_admitted(g, target, &opts).unwrap();
-                let norm_rep = plan
-                    .replacements
-                    .iter()
-                    .find(|r| r.composite_name == "rime.row_norm_fwd")
-                    .unwrap_or_else(|| {
-                        let diag = rewrite_graph_admitted(g, target, &opts_nogate).ok();
-                        let saved = diag.as_ref().and_then(|p| {
-                            p.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").map(|r| r.estimated_saved_seconds)
-                        });
-                        panic!("{tag}: B300 default-cost gate declined RMSNorm->SwiGLU (net_saved_s={saved:?}): {plan:?}");
-                    });
-                assert!(norm_rep.estimated_saved_seconds > 0.0, "{tag}: B300 default-cost split must save positive time");
+                let plan = qualify_split(g, target, tag);
+                let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
                 assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
                 assert!(norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                 assert_eq!(norm_rep.results.len(), 2, "{tag}: stats_only norm must emit only [inv(aux), msq]");
@@ -4028,8 +4049,8 @@ mod tests {
                     expected_operands,
                     "{tag}: B300 default-cost gemm must consume raw x and norm's msq directly"
                 );
-                let _ = compile_rep(norm_rep);
-                let (admitted_gemm, _) = compile_rep(gemm_rep);
+                let _ = compile_rep_mode(norm_rep, true);
+                let (admitted_gemm, _) = compile_rep_mode(gemm_rep, true);
                 let dec = crate::stage4_gemm::Stage4GemmPlan::decode(&admitted_gemm.backend_config).unwrap();
                 assert_eq!(dec.target_sm, rime_facts::TargetSm::Sm103a);
                 assert_eq!(dec.req.epilogue, rime_ptx::codegen::gemm::plan::GemmEpilogue::SwigluPacked);
@@ -4527,7 +4548,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::U8, [rows, code_cols]), Shape::new(FusionDtype::U8, [rows, scale_cols])],
                     );
                     g.outputs = vec![qg[0], qg[1], norm_msq];
-                    let plan = rewrite_graph_admitted(&g, gate_dev, &opts).unwrap();
+                    let plan = qualify_split(&g, gate_dev, tag);
                     let rep = plan
                         .replacements
                         .iter()
@@ -4562,11 +4583,8 @@ mod tests {
                     );
                 }
 
-                // 10e. Post-fusion deferral seam on sm_103a: a plain BF16 `rime.gemm` after
-                //      `rime.row_norm_fwd` still fuses into `prologue_a` by default (`plan_region`
-                //      accepts the fused launch) on 2-wave `[18944, 1024]`, while the same plain
-                //      product alone defers to XLA (`Op::Dot` emits 0 rewrites; standalone
-                //      `rime.gemm` is declined) unless `explicit=true` keeps it on Rime.
+                // 10e. A norm prologue and a bare dot have different materialization costs.
+                // Only the post-fusion comparison selects between the native and library schedules.
                 {
                     let mut g = Graph::default();
                     let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [18944, 1024])]);
@@ -4586,7 +4604,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [18944, 128])],
                     );
                     g.outputs = vec![proj[0], norm[1]];
-                    let fused = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    let fused = qualify_split(&g, target, "norm to plain product");
                     let gemm_rep = fused
                         .replacements
                         .iter()
@@ -4594,9 +4612,9 @@ mod tests {
                         .unwrap_or_else(|| panic!("norm + plain BF16 rime.gemm must fuse on sm_103a: {fused:?}"));
                     assert!(gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert!(fused.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"));
-                    compile_rep(gemm_rep);
+                    compile_rep_mode(gemm_rep, true);
 
-                    // Same product alone (`Op::Dot`) defers to XLA.
+                    // Check the library decision for the bare product as well.
                     let mut g_dot = Graph::default();
                     let (_, a) = g_dot.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
                     let (_, b) = g_dot.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
@@ -4607,12 +4625,11 @@ mod tests {
                     );
                     g_dot.outputs = vec![dot[0]];
                     let plain_plan = rewrite_graph_admitted(&g_dot, target, &opts).unwrap();
-                    assert!(
-                        plain_plan.replacements.is_empty(),
-                        "standalone plain BF16 dot must defer to XLA on sm_103a: {plain_plan:?}"
-                    );
+                    let native = rewrite_graph_admitted_standalone_with(&g_dot, target, &opts, |_, _| true).unwrap();
+                    assert_eq!(native.replacements.len(), 1);
+                    check_product_selection(target, &native.replacements[0], &plain_plan);
 
-                    // Same standalone `rime.gemm` defers in `plan_region`, stays with `explicit=true`.
+                    // The same direct request must follow the selected rewrite unless pinned.
                     let standalone_req = |explicit: bool| RegionPlanRequest {
                         composite_name: "rime.gemm".into(),
                         composite_version: 1,
@@ -4629,9 +4646,9 @@ mod tests {
                         },
                         has_inplace_accumulator: false,
                     };
-                    assert!(
-                        matches!(plan_region(&standalone_req(false)).unwrap(), PlanOutcome::Reference(_)),
-                        "standalone plain BF16 rime.gemm must defer to XLA on sm_103a"
+                    assert_eq!(
+                        plan_region(&standalone_req(false)).unwrap(),
+                        plan_region(&replacement_request(target, &native.replacements[0]).unwrap()).unwrap()
                     );
                     assert!(
                         matches!(plan_region(&standalone_req(true)).unwrap(), PlanOutcome::Accepted(_)),
@@ -4799,13 +4816,13 @@ mod tests {
                     vec![Shape::new(FusionDtype::Bf16, [18944, 128])],
                 );
                 g.outputs = vec![gm[0], norm[1]];
-                let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                let plan = qualify_split(&g, target, "transposed weight");
                 let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused gemm");
                 assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "existing_hook={existing_hook}");
                 assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())), "existing_hook={existing_hook}");
                 assert!(rep.replaced_nodes.contains(&tr_id), "existing_hook={existing_hook}: must absorb weight transpose: {rep:?}");
                 assert_eq!(rep.operands[1].value, Some(w_nk[0]), "existing_hook={existing_hook}");
-                compile_rep(rep);
+                compile_rep_mode(rep, true);
             }
 
             // 13. P0 product-boundary & RMSNorm-split CM02 cost gate (`use_cost_gate=true`):

@@ -46,7 +46,7 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_f64(out: &mut Vec<u8>, value: f64) {
+pub(crate) fn put_f64(out: &mut Vec<u8>, value: f64) {
     put_u64(out, value.to_bits());
 }
 
@@ -162,9 +162,68 @@ fn read_u64(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     Some((value, at + 8))
 }
 
-fn read_f64(bytes: &[u8], at: usize) -> Option<(f64, usize)> {
+pub(crate) fn read_f64(bytes: &[u8], at: usize) -> Option<(f64, usize)> {
     let (bits, at) = read_u64(bytes, at)?;
     Some((f64::from_bits(bits), at))
+}
+
+/// Dimensions and output bound of the graph residual. The existing
+/// `rimerk1\0` wire stores these before the first matrix, with the matrix
+/// extents (and therefore the weight count) determined by the dimensions.
+const RANKER_FORMAT: u64 = 0x0031_6b72_656d_6972;
+
+pub(crate) struct RankerHeader {
+    pub nodes: u64,
+    pub globals: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub bound: f64,
+}
+
+pub(crate) fn put_header(out: &mut Vec<u8>, header: &RankerHeader) {
+    put_u64(out, RANKER_FORMAT);
+    put_u64(out, header.nodes);
+    put_u64(out, header.globals);
+    put_u64(out, header.hidden);
+    put_u64(out, header.layers);
+    put_f64(out, header.bound);
+}
+
+pub(crate) fn put_weights(out: &mut Vec<u8>, values: &[f64]) {
+    let mut index = 0usize;
+    while index < values.len() {
+        put_f64(out, values[index]);
+        index += 1;
+    }
+}
+
+pub(crate) fn read_header(bytes: &[u8]) -> Option<(RankerHeader, usize)> {
+    let (format, at) = read_u64(bytes, 0)?;
+    if format != RANKER_FORMAT {
+        return None;
+    }
+    let (nodes, at) = read_u64(bytes, at)?;
+    let (globals, at) = read_u64(bytes, at)?;
+    let (hidden, at) = read_u64(bytes, at)?;
+    let (layers, at) = read_u64(bytes, at)?;
+    let (bound, at) = read_f64(bytes, at)?;
+    Some((RankerHeader { nodes, globals, hidden, layers, bound }, at))
+}
+
+pub(crate) fn read_weights(bytes: &[u8], mut at: usize, count: u64) -> Option<(Vec<f64>, usize)> {
+    let mut values = Vec::new();
+    let mut index = 0u64;
+    while index < count {
+        match read_f64(bytes, at) {
+            Some((value, next)) => {
+                values.push(value);
+                at = next;
+            }
+            None => return None,
+        }
+        index += 1;
+    }
+    Some((values, at))
 }
 
 fn read_text(bytes: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {

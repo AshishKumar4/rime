@@ -403,6 +403,13 @@ def guarantees : List Guarantee := [
     domain := "every fitted state and ensemble holding no NaN, the ensemble of at most 65535 features, whose \
       bytes fit a usize: no panic, and decode returns both, bit for bit"
     trusts := [`core.f64.F64.to_bits] ++ optionTry },
+  { entry := `rime_facts.calibrator_bytes.put_header
+    proof := `Rime.Facts.Bytes.ranker_bytes_round_trip
+    runs := [`rime_facts.calibrator_bytes.put_weights, `rime_facts.calibrator_bytes.read_header,
+      `rime_facts.calibrator_bytes.read_weights]
+    domain := "every graph ranker header and parameter stream without NaNs, with the stated parameter count \
+      and bytes fitting a usize: the header and weights read back bit for bit"
+    trusts := [`core.f64.F64.to_bits] ++ optionTry },
   -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
   { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
     domain := "the empty sum: limbs holding 0, the non-finite sum +0" },

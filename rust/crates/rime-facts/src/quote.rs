@@ -1,13 +1,13 @@
 //! What Rime quotes a launch plan at: Rime's analytic price, calibrated on GPU receipts, and never less than the
 //! physics bound of the same launches (`#![forbid(unsafe_code)]`).
 //!
-//! The calibration is CM02's fit (December 2026) of every GPU timing Dew held that its launches could be priced for:
-//! the CM01 receipts, the multi-GPU boards (A100, H100, GH200, B200, B300, RTX PRO 6000: GEMM, attention, recurrence,
-//! rows) and the dispatch windows' kernels joined to the launches they make, 1396 timings of 23 (SKU, family) cells,
-//! at the settings whose held-out MAPE and within-group top-1 regret were least over 48, without the ranking loss.
+//! The calibrated runtime combines a pairwise tree ensemble and a bounded
+//! listwise graph residual trained on 1,278 pooled GPU observations in 25 device and
+//! family cells. Each launch is one graph node. Held-out decisions and live
+//! selection use the same compulsory service floor.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bounds::{BoundsError, ResidualCalibrator, ResidualEstimate};
 use crate::TargetSm;
@@ -17,10 +17,179 @@ use crate::catalog::{
 };
 use crate::gbdt::{
     LaunchFeatureInput, LaunchFeatureRef, LaunchFeatureView, RESIDUAL_FEATURE_COUNT,
-    launch_features_from,
+    launch_features_at, RIME_PRICED_FEATURE_IDX, SkuFeatureRates,
 };
-use crate::online_cal::NodeSiliconProfile;
+use crate::neural_ranker::{GraphScheduleRanker, RankerScratch, ScheduleGraph};
+use crate::online_cal::{NodeSiliconProfile, OracleTiming, fuse_oracle_estimate};
 use crate::work::{self, PricedTarget, Work};
+
+/// A shortlisted executable configuration. Dimensions and tile overrides
+/// belong to the supplied workload, so a timing provider can export and run
+/// precisely these programs in one simulator invocation.
+#[derive(Debug, Clone)]
+pub struct Finalist {
+    pub family: &'static str,
+    /// An exact launch's pricing identity where the caller will need the
+    /// measurement again in a separate outer comparison.
+    pub fingerprint: Option<u64>,
+    pub dimensions: Vec<u32>,
+    pub tile: Vec<u32>,
+    pub launch_count: u64,
+    /// Work outside the timed program, e.g. clearing a split product.
+    pub auxiliary: f64,
+    pub prior: ResidualEstimate,
+    pub floor: f64,
+    pub features: [f64; RESIDUAL_FEATURE_COUNT],
+}
+
+pub type TimingOracle = dyn Fn(&[Finalist]) -> Result<Vec<Option<OracleTiming>>, BoundsError> + Send + Sync;
+
+struct PlanningState {
+    // Each scope belongs to one SKU. Workers share its observations,
+    // and the last handle to this scope releases all of them.
+    posteriors: Mutex<BTreeMap<(&'static str, u64), f64>>,
+    id: u64,
+    profile: NodeSiliconProfile,
+    oracle: Option<(std::num::NonZeroUsize, Arc<TimingOracle>)>,
+}
+
+/// An immutable compilation scope. The caller binds the target at compile
+/// entry and passes this handle to ranking workers. No profile is serialized
+/// in a plan or substituted into catalog facts.
+#[derive(Clone, Default)]
+pub struct PlanningContext(Option<Arc<PlanningState>>, Option<std::num::NonZeroU32>, Option<u64>);
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<PlanningContext> = const {
+        std::cell::RefCell::new(PlanningContext(None, None, None))
+    };
+}
+
+impl PlanningContext {
+    pub fn new(profile: NodeSiliconProfile, oracle: Option<(std::num::NonZeroUsize, Arc<TimingOracle>)>) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        Self(Some(Arc::new(PlanningState {
+            id: IDS.fetch_add(1, Ordering::Relaxed), profile, oracle, posteriors: Mutex::default(),
+        })), None, None)
+    }
+
+    /// Replay the admitted cluster when compiling the selected GEMM on
+    /// another thread. Like the tile, this is a launch constraint, not a
+    /// prediction or a copy of a node profile.
+    pub fn replay_cluster<R>(chosen: Option<std::num::NonZeroU32>, run: impl FnOnce() -> R) -> R {
+        // Emission replays the serialized plan, even when an offline
+        // request has no explicit cluster. Never consult the caller's oracle.
+        Self(None, chosen, None).run(run)
+    }
+
+    /// Only fresh admission may consult the active calibration.
+    pub fn admission(chosen: Option<std::num::NonZeroU32>) -> Self {
+        match chosen {
+            Some(cluster) => Self(None, Some(cluster), None),
+            None => Self::current(),
+        }
+    }
+
+    /// Carry the caller's execution options through the unchanged tile
+    /// planner, including scoped ranking workers and re-entrant exports.
+    pub fn with_variant<R>(variant: Option<u64>, run: impl FnOnce() -> R) -> R {
+        let mut context = Self::current();
+        context.2 = variant;
+        context.run(run)
+    }
+
+    pub fn variant() -> Option<u64> {
+        CURRENT.with_borrow(|ctx| ctx.2)
+    }
+
+    pub fn cluster() -> Option<u32> {
+        CURRENT.with_borrow(|ctx| ctx.1.map(std::num::NonZeroU32::get))
+    }
+
+    pub fn current() -> Self {
+        CURRENT.with_borrow(Clone::clone)
+    }
+
+    pub fn cache_id() -> u64 {
+        CURRENT.with_borrow(|ctx| ctx.0.as_ref().map_or(0, |state| state.id))
+    }
+
+    pub fn run<R>(&self, plan: impl FnOnce() -> R) -> R {
+        struct Restore(PlanningContext);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT.replace(std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(CURRENT.replace(self.clone()));
+        plan()
+    }
+
+    pub fn profile(&self) -> Option<&NodeSiliconProfile> {
+        self.0.as_ref().map(|s| &s.profile)
+    }
+
+    pub fn finalist_count(&self, sku: &str) -> Option<usize> {
+        let state = self.0.as_ref()?;
+        let (count, _) = state.oracle.as_ref()?;
+        state.profile.sku().eq_ignore_ascii_case(sku).then_some(count.get())
+    }
+
+    /// Retrieve a measured launch, excluding auxiliary work, only for the
+    /// same executable on the profile's device. Never memoize a prior.
+    pub fn posterior(&self, sku: &str, family: &'static str, fingerprint: impl FnOnce() -> u64) -> Option<f64> {
+        self.finalist_count(sku)?;
+        let key = (family, fingerprint());
+        self.0.as_ref()?.posteriors.lock().expect("posterior cache").get(&key).copied()
+    }
+
+    /// Time the first admitted alternatives and rank their posteriors on
+    /// the same node clock. Clear the scope while an export re-enters Rime.
+    pub fn select(&self, candidates: &[Finalist]) -> Result<(usize, Option<f64>), BoundsError> {
+        let state = self.0.as_ref().ok_or_else(|| invalid("missing live planning scope"))?;
+        let (_, time) = state.oracle.as_ref().ok_or_else(|| invalid("missing finalist oracle"))?;
+        let timings = Self::default().run(|| time(candidates))?;
+        if timings.len() != candidates.len() || candidates.is_empty() {
+            return Err(invalid("one oracle result is required for each admitted finalist"));
+        }
+        // Decode uses an analytic shortlist. An unavailable oracle
+        // must leave both its order and its analytic price intact.
+        if timings.iter().all(Option::is_none) {
+            return Ok((0, None));
+        }
+        let mut winner = 0;
+        let mut fastest = f64::INFINITY;
+        let mut timed_launch = None;
+        for (index, (entry, timing)) in candidates.iter().zip(&timings).enumerate() {
+            let profile = &state.profile;
+            let features = Some(entry.features.as_slice());
+            let count = entry.launch_count;
+            let estimate = match timing {
+                Some(measured) => fuse_oracle_estimate(
+                    Some(&entry.prior), measured, Some(profile), features, count,
+                )?,
+                None => profile.adjust_estimate(&entry.prior, features, count)?,
+            };
+            let seconds = estimate.mu_seconds.max(entry.floor);
+            let price = seconds + entry.auxiliary;
+            if price < fastest {
+                fastest = price;
+                timed_launch = timing.as_ref().map(|_| seconds);
+                winner = index;
+            }
+        }
+        let selected = &candidates[winner];
+        if let (Some(key), Some(price)) = (selected.fingerprint, timed_launch) {
+            state.posteriors.lock().expect("posterior cache").insert((selected.family, key), price);
+        }
+        Ok((winner, timed_launch.map(|_| fastest)))
+    }
+}
+
+fn invalid(message: &str) -> BoundsError {
+    BoundsError::InvalidModel(message.into())
+}
 
 /// The calibration Rime ships.
 pub fn shipped() -> &'static ResidualCalibrator {
@@ -33,7 +202,21 @@ pub fn shipped() -> &'static ResidualCalibrator {
 
 /// The SKU the catalog prices `sm` as, which the calibration and the physics bound name.
 pub fn sku_of(sm: TargetSm) -> Option<&'static str> {
-    sm.catalog_generation().and_then(default_sku)
+    default_sku(sm.catalog_generation()?)
+}
+
+/// A live price may use a more specific part than the offline identity.
+/// Catalog lookup, legality, wire identities and fingerprints stay canonical.
+pub fn pricing_sku(sm: TargetSm) -> Option<&'static str> {
+    let generation = sm.catalog_generation()?;
+    if let Some(device) = PlanningContext::current().profile()
+        && let Some(entry) = sku_entries().iter().find(|e| {
+            e.generation == generation && e.sku.eq_ignore_ascii_case(device.sku())
+        })
+    {
+        return Some(entry.sku.as_str());
+    }
+    default_sku(generation)
 }
 
 /// Whether `sku` (case-insensitive) has pinned `nvgpu-lean` hardware facts.
@@ -148,26 +331,137 @@ pub fn fused_scale(spec: &TargetSpec) -> f64 {
     fused_scale_for_calibrator(shipped(), &sku)
 }
 
-/// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
-/// the residual the calibration predicts from the launches, and never less than their physics bound (using each
-/// launch's [`Work::compulsory_l2`] for compulsory L2 demand while keeping full `l2_bytes` in the features). A SKU
-/// that `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.
-pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
-    Ok(quote_demand_with_features_from(sku, family, launches, analytic)?.0)
+/// The tree fit supplies a calibrated variance even for a new device. Only
+/// an eligible tree cell participates in the geometric mean. In the absence
+/// of such a cell the full graph correction transfers to the new target.
+pub(crate) fn combine_predictions(tree_seconds: f64, graph_seconds: f64, active: bool) -> f64 {
+    if active {
+        ((tree_seconds.ln() + graph_seconds.ln()) * 0.5).exp()
+    } else {
+        graph_seconds
+    }
 }
 
-fn quote_demand_with_features_from<T: LaunchFeatureView>(
-    sku: &str,
-    family: &str,
-    launches: &[T],
-    analytic: f64,
-) -> Result<(f64, Option<[f64; RESIDUAL_FEATURE_COUNT]>), BoundsError> {
-    let Some(facts) = pinned_facts_for(sku) else {
-        return Ok((analytic, None));
+fn graph_model() -> &'static GraphScheduleRanker {
+    static MODEL: OnceLock<GraphScheduleRanker> = OnceLock::new();
+    MODEL.get_or_init(|| GraphScheduleRanker::from_bytes(include_bytes!("../data/schedule_ranker.bin"))
+        .expect("validated graph schedule weights"))
+}
+
+#[derive(Default)]
+struct Inference {
+    graph: ScheduleGraph,
+    scratch: RankerScratch,
+}
+
+impl Inference {
+    fn predict<T: LaunchFeatureView>(
+        &mut self, launches: &[T], features: &[f64; RESIDUAL_FEATURE_COUNT],
+        mut node: impl FnMut(&T) -> Result<[f64; RESIDUAL_FEATURE_COUNT], BoundsError>,
+    ) -> Result<f64, BoundsError> {
+        self.graph.global_features.clear();
+        self.graph.global_features.extend_from_slice(features);
+        self.graph.edges.clear();
+        self.graph.edges.extend((1..launches.len()).map(|i| (i - 1, i)));
+        self.graph.node_features.resize_with(launches.len(), Vec::new);
+        for (entry, values) in launches.iter().zip(&mut self.graph.node_features) {
+            values.clear();
+            if launches.len() == 1 {
+                // The same features, without the graph-level analytic price.
+                values.extend_from_slice(features);
+                values[RIME_PRICED_FEATURE_IDX - 1] = 0.0;
+                values[RIME_PRICED_FEATURE_IDX] = 0.0;
+            } else {
+                values.extend_from_slice(&node(entry)?);
+            }
+        }
+        graph_model().predict_log_residual_with_scratch(&self.graph, &mut self.scratch)
+    }
+}
+
+thread_local! {
+    static INFERENCE: std::cell::RefCell<Inference> = std::cell::RefCell::new(Inference::default());
+}
+
+/// The catalog prior keeps its calibrated spread for finalist refinement.
+/// The floor is always expressed on the same clock as the returned seconds.
+struct Forecast {
+    prior: ResidualEstimate,
+    floor: f64,
+    features: [f64; RESIDUAL_FEATURE_COUNT],
+}
+
+fn forecast<T: LaunchFeatureView>(
+    sku: &str, family: &str, launches: &[T], analytic: f64, profile: Option<&NodeSiliconProfile>,
+) -> Result<Option<Forecast>, BoundsError> {
+    let rates = if let Some(profile) = profile {
+        if !profile.sku().eq_ignore_ascii_case(sku) {
+            return Err(invalid("device and silicon profile do not match"));
+        }
+        profile.rates
+    } else {
+        let Some((_, rates)) = SkuFeatureRates::for_sku(sku)? else { return Ok(None) };
+        rates
     };
-    let (physics, features) = launch_features_from(facts, launches, Some(analytic), None)?;
-    let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
-    Ok((estimate.mu_seconds.max(physics), Some(features)))
+    let (floor, features) = launch_features_at(&rates, sku, launches, Some(analytic), None, profile)?;
+    let fit = shipped();
+    let tree = fit.predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
+    let delta = INFERENCE.with_borrow_mut(|model| model.predict(launches, &features, |launch| {
+        launch_features_at(&rates, sku, std::slice::from_ref(launch), None, None, profile).map(|(_, x)| x)
+    }))?;
+    let seconds = combine_predictions(
+        tree.mu_seconds, analytic * delta.exp(), fit.gbdt_active_for(Some(sku), Some(family)),
+    );
+    // Keep the catalog spread for Bayesian timing. Center the lognormal
+    // so that its mean is the very prediction that competed in validation.
+    let prior = ResidualEstimate::from_lognormal(
+        analytic, seconds.ln() - 0.5 * tree.log_sigma * tree.log_sigma, tree.log_sigma,
+    )?;
+    Ok(Some(Forecast { prior, floor, features }))
+}
+
+fn score<T: LaunchFeatureView>(
+    sku: &str, family: &str, launches: &[T], analytic: f64, explicit: Option<&NodeSiliconProfile>,
+) -> Result<f64, BoundsError> {
+    let context = PlanningContext::current();
+    let profile = explicit.or_else(|| context.profile().filter(|p| p.sku().eq_ignore_ascii_case(sku)));
+    let Some(estimate) = forecast(sku, family, launches, analytic, profile)? else {
+        return Ok(analytic);
+    };
+    let prior = match profile {
+        Some(p) => p.adjust_estimate(&estimate.prior, Some(&estimate.features), launches.len() as u64)?,
+        None => estimate.prior,
+    };
+    Ok(prior.mu_seconds.max(estimate.floor))
+}
+
+/// Price an external implementation without applying a native residual.
+pub fn analytic_on_node(
+    profile: &NodeSiliconProfile, launches: &[LaunchFeatureInput], analytic: f64,
+) -> Result<f64, BoundsError> {
+    let (floor, features) = launch_features_at(
+        &profile.rates, profile.sku(), launches, Some(analytic), None, Some(profile),
+    )?;
+    let count = launches.len() as u64;
+    let work = (analytic - profile.spec_launch_gap_seconds() * count as f64).max(0.0);
+    Ok(profile.adjust_work_seconds(work, profile.spec_clock_mhz(), Some(&features), count)?.max(floor))
+}
+
+pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
+    score(sku, family, launches, analytic, None)
+}
+
+pub fn finalist(
+    sku: &str, family: &'static str, launches: &[LaunchFeatureInput], analytic: f64,
+    dimensions: Vec<u32>, tile: Vec<u32>,
+) -> Result<Finalist, BoundsError> {
+    let context = PlanningContext::current();
+    let estimate = forecast(sku, family, launches, analytic, context.profile())?
+        .ok_or_else(|| invalid("finalist needs GPU throughput rates"))?;
+    Ok(Finalist {
+        family, fingerprint: None, dimensions, tile, auxiliary: 0.0, launch_count: launches.len() as u64,
+        prior: estimate.prior, features: estimate.features, floor: estimate.floor,
+    })
 }
 
 /// What a planner ranks `launches` by among the other candidates of one decision, the lowest first: comparable within
@@ -260,21 +554,7 @@ pub fn quote_calibrated_from<T: LaunchFeatureView>(
     if physics_seconds <= 0.0 || launches.is_empty() {
         return Ok(physics_seconds);
     }
-    let (seconds, extracted_features) =
-        quote_demand_with_features_from(&sku, family, launches, physics_seconds)?;
-    let Some(prof) = profile else {
-        return Ok(seconds);
-    };
-    let features = extracted_features
-        .filter(|_| launches.iter().any(|l| l.as_feature_ref().work.has_lean_work()));
-    let estimate = ResidualEstimate::from_lognormal(seconds, seconds.ln(), 0.0)?;
-    Ok(prof
-        .adjust_estimate(
-            &estimate,
-            features.as_ref().map(|f| f.as_slice()),
-            launches.len() as u64,
-        )?
-        .mu_seconds)
+    score(&sku, family, launches, physics_seconds, profile)
 }
 
 /// Calibrated seconds for `launches` of `family` on `device_kind` given their analytic
@@ -502,6 +782,118 @@ mod tests {
         assert_eq!(resolve_generation("NVIDIA GB200").as_deref(), Some("sm100"));
         assert_eq!(resolve_generation("NVIDIA GB300").as_deref(), Some("sm103"));
         assert_eq!(resolve_generation("gpu:g4").as_deref(), Some("sm120"));
+    }
+
+    #[test]
+    fn hybrid_prices_match_the_training_graph_and_cell_coverage() {
+        use crate::neural_ranker::schedule_graph_from_launches;
+        let sku = "h100";
+        let launch = |bytes| LaunchFeatureInput {
+            work: Work { device_bytes: bytes, flops: 1e10, kernels: 1.0, ..Work::default() },
+            programs: 132, resident: 1, warps: 4.0, live_regs: 64.0, shared_bytes_cta: 0, wave_slots: None,
+        };
+        let batch = [launch(2e7), launch(1e7)];
+        let analytic = 3e-4;
+        for launches in [&batch[..1], &batch[..]] {
+            let edges = if launches.len() == 1 { vec![] } else { vec![(0, 1)] };
+            let (floor, graph) = schedule_graph_from_launches(
+                pinned_facts_for(sku).unwrap(), launches, &edges, Some(analytic), None,
+            ).unwrap();
+            let graph_time = analytic * graph_model().predict_log_residual(&graph).unwrap().exp();
+            for (family, calibrated) in [("gemm", true), ("unmeasured", false)] {
+                assert_eq!(shipped().gbdt_active_for(Some(sku), Some(family)), calibrated);
+                let tree = shipped().predict_with_features(
+                    analytic, Some(sku), Some(family), Some(&graph.global_features), true,
+                ).unwrap();
+                let price = if calibrated { (tree.mu_seconds * graph_time).sqrt() } else { graph_time };
+                let ranked = rank_key(sku, family, launches, analytic).unwrap();
+                assert!((ranked / price.max(floor) - 1.0).abs() < 1e-12);
+                let estimate = forecast(sku, family, launches, analytic, None).unwrap().unwrap();
+                assert_eq!(estimate.prior.log_sigma, tree.log_sigma);
+            }
+        }
+        assert_eq!(graph_model().to_bytes(), include_bytes!("../data/schedule_ranker.bin").as_slice());
+        assert_eq!(shipped().to_bytes(), include_bytes!("../data/residual_calibrator.bin").as_slice());
+    }
+
+    #[test]
+    fn live_sku_does_not_change_the_canonical_part() {
+        let sm = TargetSm::Sm90a;
+        let part = sku_of(sm);
+        let profile = NodeSiliconProfile::catalog("gh200").unwrap();
+        PlanningContext::new(profile, None).run(|| {
+            assert_eq!(sku_of(sm), part);
+            assert_eq!(pricing_sku(sm), Some("gh200"));
+        });
+    }
+
+    #[test]
+    fn analytic_targets_keep_their_price_without_gpu_model_rates() {
+        let launches = [LaunchFeatureInput {
+            work: Work { device_bytes: 1e6, flops: 1e9, kernels: 1.0, ..Work::default() },
+            programs: 256, resident: 2, warps: 4.0, live_regs: 48.0,
+            shared_bytes_cta: 16384, wave_slots: None,
+        }];
+        for (sku, kind) in [("v6e", "TPU v6 lite"), ("t4", "Tesla T4")] {
+            assert_eq!(sku_of_device(kind, None, false).as_deref(), Some(sku));
+            assert_eq!(quote_calibrated(kind, "gemm", &launches, 1e-3, None).unwrap(), 1e-3);
+            assert_eq!(quote(sku, "gemm", &launches, 1e-3).unwrap(), 1e-3);
+        }
+        for sku in ["a10", "l4"] {
+            assert_ne!(quote(sku, "gemm", &launches, 1e-3).unwrap(), 1e-3);
+        }
+    }
+
+    #[test]
+    fn catalog_parts_use_the_graph_without_a_live_profile() {
+        let batch = [LaunchFeatureInput {
+            work: Work { device_bytes: 1e6, flops: 1e9, kernels: 1.0, ..Work::default() },
+            programs: 256, resident: 2, warps: 4.0, live_regs: 48.0,
+            shared_bytes_cta: 16384, wave_slots: None,
+        }];
+        for sku in ["l4", "a10"] {
+            let profile = NodeSiliconProfile::catalog(sku).unwrap();
+            let predict = || quote(sku, "gemm", &batch, 1e-3).unwrap();
+            let reference = PlanningContext::new(profile, None).run(predict);
+            assert!((reference / 1e-3 - 1.0).abs() > 1e-6);
+            assert!((predict() / reference - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn live_floor_reprices_bottlenecks_and_restores_outer_scope() {
+        let catalog = NodeSiliconProfile::catalog("a10").unwrap();
+        let (node, rejected) = NodeSiliconProfile::from_validated_probe(
+            "a10", None, Some(&catalog), Some(0.5 * catalog.rates.dram_per_s),
+            Some(1e12), None, Some(1e-6),
+        ).unwrap();
+        assert!(rejected.is_empty());
+        assert_eq!(node.l2_reference(), Some(1e12));
+        let batch = [LaunchFeatureInput {
+            work: Work {
+                device_bytes: catalog.rates.dram_per_s * 1e-3,
+                flops: catalog.rates.tensor16_flops_per_s * 1.5e-3,
+                l2_bytes: 1e9,
+                ..Work::default()
+            },
+            programs: catalog.rates.sms.get().into(), resident: 1, warps: 4.0, live_regs: 0.0,
+            shared_bytes_cta: 0, wave_slots: None,
+        }];
+        let rank = || rank_key("a10", "gemm", &batch, 1.5e-3).unwrap();
+        let offline = rank();
+        let scoped = PlanningContext::new(node.clone(), None);
+        scoped.run(|| {
+            let id = PlanningContext::cache_id();
+            assert_ne!(id, 0);
+            let at = rank();
+            assert!(at >= 2.001e-3 && at > offline);
+            assert_eq!(at, quote_calibrated("NVIDIA A10", "gemm", &batch, 1.5e-3, Some(&node)).unwrap());
+            assert_eq!(PlanningContext::default().run(rank), offline);
+            assert_eq!(PlanningContext::cache_id(), id);
+            assert!(quote_calibrated("NVIDIA H100 80GB HBM3", "gemm", &batch, 1.5e-3, Some(&node)).is_err());
+        });
+        assert_eq!(PlanningContext::cache_id(), 0);
+        assert_eq!(rank(), offline);
     }
 
     /// On every SKU the calibration names, a quote is finite and never less than the physics bound of its launches.

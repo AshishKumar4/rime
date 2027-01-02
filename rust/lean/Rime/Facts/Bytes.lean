@@ -916,4 +916,129 @@ theorem calibratorEnc_injective {f f' : calibrator_bytes.Fitted} {e e' : Option 
     (decode_spec _ f' e' hf' he' (by rw [hv]; exact heq)))
   simpa using h1.symm.trans h2
 
+/-! ## The graph residual
+
+The header gives the dimensions of the matrices. Each matrix, vector or
+bias is a consecutive stream of IEEE values. The stream lemma keeps an
+arbitrary suffix, so a block reads back without consuming the next one.
+-/
+
+def rankerHeader (r : calibrator_bytes.RankerHeader) : List ℕ :=
+  le 8 calibrator_bytes.RANKER_FORMAT.val ++ (le 8 r.nodes.val ++ (le 8 r.globals.val ++
+    (le 8 r.hidden.val ++ (le 8 r.layers.val ++ f64Enc r.bound))))
+
+theorem put_header_spec (out : alloc.vec.Vec Std.U8) (r : calibrator_bytes.RankerHeader)
+    (h : out.val.length + (rankerHeader r).length ≤ Usize.max) :
+    calibrator_bytes.put_header out r ⦃ o => Put out (rankerHeader r) o ⦄ := by
+  simp only [rankerHeader, List.length_append, le_length] at h
+  unfold calibrator_bytes.put_header
+  put_next (put_u64_spec out calibrator_bytes.RANKER_FORMAT (by omega)) as o0 p0 lo0
+  rw [le_length] at lo0
+  put_next (put_u64_spec o0 r.nodes (by omega)) as o1 p1 lo1
+  rw [le_length] at lo1
+  put_next (put_u64_spec o1 r.globals (by omega)) as o2 p2 lo2
+  rw [le_length] at lo2
+  put_next (put_u64_spec o2 r.hidden (by omega)) as o3 p3 lo3
+  rw [le_length] at lo3
+  put_next (put_u64_spec o3 r.layers (by omega)) as o4 p4 lo4
+  rw [le_length] at lo4
+  apply WP.spec_mono (put_f64_spec o4 r.bound (by omega))
+  intro o p
+  exact p0.trans (p1.trans (p2.trans (p3.trans (p4.trans p))))
+
+theorem read_header_spec (bytes : Slice Std.U8) (r : calibrator_bytes.RankerHeader)
+    (hr : r.bound.isNaN = false) (rest : List ℕ) (h : Tail bytes (0#usize).val (rankerHeader r ++ rest)) :
+    calibrator_bytes.read_header bytes ⦃ o => ∃ a : Std.Usize, o = some (r, a) ∧
+      Tail bytes a.val rest ⦄ := by
+  simp only [rankerHeader, List.append_assoc] at h
+  unfold calibrator_bytes.read_header
+  read_next (read_u64_spec bytes 0#usize calibrator_bytes.RANKER_FORMAT _ h) as a0 h0
+  rw [if_neg' (by simp)]
+  read_next (read_u64_spec bytes a0 r.nodes _ h0) as a1 h1
+  read_next (read_u64_spec bytes a1 r.globals _ h1) as a2 h2
+  read_next (read_u64_spec bytes a2 r.hidden _ h2) as a3 h3
+  read_next (read_u64_spec bytes a3 r.layers _ h3) as a4 h4
+  read_next (read_f64_spec bytes a4 r.bound hr _ h4) as a5 h5
+  simp only [WP.spec_ok]
+  exact ⟨a5, rfl, h5⟩
+
+def parameters (ws : alloc.vec.Vec F64) := (ws.val.map f64Enc).flatten
+
+theorem put_weights_spec (out : alloc.vec.Vec Std.U8) (ws : alloc.vec.Vec F64)
+    (h : out.val.length + (parameters ws).length ≤ Usize.max) :
+    calibrator_bytes.put_weights out (alloc.vec.Vec.deref ws) ⦃ o => Put out (parameters ws) o ⦄ := by
+  unfold calibrator_bytes.put_weights calibrator_bytes.put_weights_loop
+  apply put_loop f64Enc ws.val _ ?_ ?_ out h
+  · intro o i hi hr
+    dsimp only
+    unfold calibrator_bytes.put_weights_loop.body
+    dsimp only
+    rw [if_pos' (len_lt.mpr (by rw [deref_val]; exact hi))]
+    have hb : i.val < (alloc.vec.Vec.deref ws).length := by rw [deref_length]; exact hi
+    step with Slice.index_usize_spec as ⟨r, hrr⟩
+    have hr' : r = ws.val[i.val] := by rw [hrr]; simp only [deref_val]
+    rw [← hr'] at hr ⊢
+    put_next (put_f64_spec o r hr) as o2 p2 lo2
+    step with Usize.add_spec as ⟨i2, hi2⟩
+    exact ⟨o2, i2, rfl, hi2, p2⟩
+  · intro o i hi
+    dsimp only
+    unfold calibrator_bytes.put_weights_loop.body
+    dsimp only
+    rw [if_neg' (fun hlt => by have := len_lt.mp hlt; rw [deref_val] at this; omega)]
+
+theorem read_weights_spec (bytes : Slice Std.U8) (a : Std.Usize) (ws : alloc.vec.Vec F64)
+    (count : Std.U64) (hlen : count.val = ws.val.length) (hw : ∀ x ∈ ws.val, x.isNaN = false)
+    (rest : List ℕ) (h : Tail bytes a.val (parameters ws ++ rest)) :
+    calibrator_bytes.read_weights bytes a count ⦃ o => ∃ a' : Std.Usize, o = some (ws, a') ∧
+      Tail bytes a'.val rest ⦄ := by
+  have hc := vec_fits ws
+  have hcap := usize_max_lt
+  unfold calibrator_bytes.read_weights calibrator_bytes.read_weights_loop
+  apply WP.spec_mono (read_loop bytes f64Enc ws.val (fun v => v) rest _ ?_ ?_ a h)
+  · rintro _ ⟨out, a2, rfl, ho, h2⟩
+    exact ⟨a2, by rw [vec_ext ho], h2⟩
+  · intro a2 out i x tl hx hi ho ht
+    dsimp only
+    unfold calibrator_bytes.read_weights_loop.body
+    rw [if_pos' (by scalar_tac)]
+    apply WP.spec_bind (read_f64_spec bytes a2 x (hw x hx) tl ht)
+    rintro _ ⟨a3, rfl, h3⟩
+    dsimp only
+    step with alloc.vec.Vec.push_spec as ⟨o1, ho1⟩
+    step with U64.add_spec as ⟨i1, hi1⟩
+    exact ⟨a3, o1, i1, rfl, hi1, ho1, h3⟩
+  · intro a2 out i hi
+    dsimp only
+    unfold calibrator_bytes.read_weights_loop.body
+    rw [if_neg' (by scalar_tac)]
+
+/-- The header and all the parameters it describes read back exactly, including signed zeros. -/
+theorem ranker_bytes_round_trip (r : calibrator_bytes.RankerHeader) (ws : alloc.vec.Vec F64)
+    (count : Std.U64) (hlen : count.val = ws.val.length)
+    (hr : r.bound.isNaN = false) (hw : ∀ x ∈ ws.val, x.isNaN = false)
+    (h : (rankerHeader r).length + (parameters ws).length ≤ Usize.max) :
+    calibrator_bytes.put_header (alloc.vec.Vec.new Std.U8) r ⦃ out =>
+      calibrator_bytes.put_weights out (alloc.vec.Vec.deref ws) ⦃ data =>
+        calibrator_bytes.read_header (alloc.vec.Vec.deref data) ⦃ first =>
+          ∃ start : Std.Usize, first = some (r, start) ∧
+          (calibrator_bytes.read_weights (alloc.vec.Vec.deref data) start count ⦃ last =>
+            ∃ stop : Std.Usize, last = some (ws, stop) ∧ Tail (alloc.vec.Vec.deref data) stop.val [] ⦄) ⦄ ⦄ ⦄ := by
+  have h0 : (alloc.vec.Vec.new Std.U8).val.length = 0 := by simp
+  apply WP.spec_mono (put_header_spec _ r (by omega))
+  intro out p
+  have hl := p.len
+  apply WP.spec_mono (put_weights_spec out ws (by omega))
+  intro data q
+  have both := p.trans q
+  unfold Put at both
+  have init : vals (alloc.vec.Vec.new Std.U8).val = [] := by simp [vals]
+  rw [init, List.nil_append] at both
+  have tail : Tail (alloc.vec.Vec.deref data) (0#usize).val (rankerHeader r ++ parameters ws) := by
+    exact ⟨by simp, by simpa [deref_val] using both⟩
+  apply WP.spec_mono (read_header_spec _ r hr _ tail)
+  rintro _ ⟨at', rfl, rest⟩
+  refine ⟨at', rfl, read_weights_spec _ _ ws count hlen hw [] ?_⟩
+  simpa using rest
+
 end Rime.Facts.Bytes

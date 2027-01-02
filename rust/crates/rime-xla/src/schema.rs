@@ -740,6 +740,7 @@ const LINEAR_CE_MERGE_ATTRS: &[AttrSpec] = &[
 ];
 
 const SYRK_ATTRS: &[AttrSpec] = &[
+    opt_bool("explicit", false),
     opt_str_none("output_dtype", IO_DTYPE_NAMES),
     opt_str("a_layout", "mk", &["mk", "km"]),
     opt_bool_inferred("accumulate"),
@@ -755,6 +756,7 @@ const CHAINED_GEMM_ATTRS: &[AttrSpec] = &[
 ];
 
 const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
+    opt_bool("explicit", false),
     opt_str_none("output_dtype", GEMM_OUT_DTYPES),
     opt_str("epilogue", "plain", GEMM_EPILOGUES),
     opt_str("a_layout", "mk", &["mk", "km"]),
