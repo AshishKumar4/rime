@@ -247,7 +247,7 @@ private theorem mma_tiles_invalid_spec
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
 
 unseal Result in
-private theorem dtype_supported_on_eq_ok (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
+theorem dtype_supported_on_eq_ok (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
     ∃ b, codegen.legalize.dtype_supported_on sm dt = ok b := by
   have h := dtype_supported_on_spec sm dt
   cases he : codegen.legalize.dtype_supported_on sm dt using Result.cases with

@@ -63,7 +63,8 @@ private theorem align_up_128_spec (v : U32) (hv : v.val ≤ 256) :
 private theorem supports_fp8_cvt_eq_ok (sm : rime_ptx.rime_facts.TargetSm) :
     ∃ b, codegen.reduction.supports_fp8_cvt sm = ok b ∧
       (b = true → codegen.legalize.dtype_supported_on sm .F8E4M3 = ok true) := by
-  cases sm <;> (refine ⟨_, rfl, fun h => ?_⟩; first | exact absurd h (by decide) | simp [codegen.legalize.dtype_supported_on])
+  obtain ⟨b, hb⟩ := dtype_supported_on_eq_ok sm .F8E4M3
+  exact ⟨b, hb, fun h => hb.trans (congrArg ok h)⟩
 
 /-- `validate_reduction_spec` never panics, and every accepted `ReductionLayout` satisfies every
 thread, warp, SMEM, weight/bias, epilogue, and FP8 target-SM hardware invariant. -/
