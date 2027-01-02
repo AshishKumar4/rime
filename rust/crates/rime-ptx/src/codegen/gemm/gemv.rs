@@ -737,8 +737,8 @@ pub fn emit_splitk_gemv_ptx_hooked(
             for half in 0..2usize {
                 for (at, (row, _)) in rows_of_w.iter().enumerate() {
                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(row), vreg_op("%rd_woff")]));
-                    let off = if half == 0 { "" } else { " + 16" };
-                    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![format!("%b_wv{}", at * 4).into(), format!("%b_wv{}", at * 4 + 1).into(), format!("%b_wv{}", at * 4 + 2).into(), format!("%b_wv{}", at * 4 + 3).into()], addr: ins::Addr::from(format!("%rd_ptr{off}").as_str()) }));
+                    let dst: [String; 4] = std::array::from_fn(|i| format!("%b_wv{}", at * 4 + i));
+                    body.emit(Line::instruction(Typed::read(ins::Space::Global, PtxTy::B32, ("%rd_ptr", half as u32 * 16), &dst)));
                 }
                 for sub in 0..2usize {
                     let x_off = (half * 16 + sub * 8) * elem_bytes as usize;

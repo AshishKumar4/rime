@@ -326,19 +326,12 @@ pub(crate) fn emit_gmm_tma_atoms(
     body: &mut ins::PtxBody,
     dtype: MmaDType,
     swizzle: SwizzleMode,
-    tile_k: u32,
-    rows_a: u32,
-    rows_b: u32,
+    (rows_a, rows_b, tile_k): (u32, u32, u32),
     (load_a, load_b): (bool, bool),
-    a_base_reg: &str,
-    b_base_reg: &str,
-    k_reg: &str,
-    m_reg: &str,
-    n_reg: &str,
-    g_reg: &str,
-    a_map: &str,
-    b_map: &str,
-    (up_map, up_rows): (&str, &str),
+    (a_base_reg, b_base_reg): (&str, &str),
+    (m_reg, n_reg, k_reg, g_reg): (&str, &str, &str, &str),
+    (a_map, b_map): (&str, &str),
+    (up_map, up_rows): (&str, Option<&str>),
     bar_reg: &str,
     a_bytes: u32,
     swiglu_b_segments: u32,
@@ -347,17 +340,8 @@ pub(crate) fn emit_gmm_tma_atoms(
     loop_tag: Option<&str>,
 ) {
     let tma_mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
-    let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
-    let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
-    let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
-    let tma_k_step = if dtype.is_block_scaled_fp4() {
-        tile_k / 2
-    } else {
-        tile_k
-    };
-    let atom_elems = tma_k_step / num_atoms.max(1);
-    let a_atom_bytes = rows_a * atom_bytes;
-    let b_atom_bytes = rows_b * atom_bytes;
+    let [atom_bytes, num_atoms, atom_elems, a_atom_bytes, b_atom_bytes] =
+        super::epilogue::tma_atom_geometry(dtype, swizzle, (rows_a, rows_b, tile_k));
     body.emit(Line::scalar(Alu::AddU32, b_base_reg, [vreg_op(a_base_reg), imm(a_bytes as u64)]));
     if let Some(b_swz) = b_kn_swz.filter(|_| load_b) {
         emit_tma_kn_b_atoms(
@@ -377,12 +361,12 @@ pub(crate) fn emit_gmm_tma_atoms(
             cluster,
         );
     } else if swiglu_b_segments == 2 {
-        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_rows.map_or(imm(0), vreg_op)]));
     } else if swiglu_b_segments == 4 {
         let q = rows_b / 4;
-        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_rows.map_or(imm(0), vreg_op)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_bcol_g1", [vreg_op(n_reg), imm(q as u64)]));
-        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), vreg_op(up_rows)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), up_rows.map_or(imm(0), vreg_op)]));
     }
     let emit_atom_loads = |body: &mut ins::PtxBody, a_dst: crate::codegen::inst::Addr, b_dst: &str| {
         if load_a {
@@ -467,18 +451,11 @@ fn emit_local_gmm_tma_atoms(
         body,
         dtype,
         swizzle,
-        tile.2,
-        tile.0,
-        tile.1,
+        (tile.0, tile.1, tile.2),
         loads,
-        sbase,
-        "%r_bbase",
-        "%r_kcoord",
-        "%r_arow",
-        "%r_bcol",
-        gw,
-        "%rd_tmap_a",
-        "%rd_tmap_w",
+        (sbase, "%r_bbase"),
+        ("%r_arow", "%r_bcol", "%r_kcoord", gw),
+        ("%rd_tmap_a", "%rd_tmap_w"),
         tma_up(b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
         bar,
         a_bytes,
@@ -4903,14 +4880,14 @@ fn build_tgmm_hopper(
                 if a.tma {
                     emit_tma_kn_b_atoms(
                         body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", sbase, "%r_nbase", "%r_tld", None,
-                        ("%rd_tmap_a", "%r_nbase"), bar, false, TmaLoadCluster::Local,
+                        ("%rd_tmap_a", Some("%r_nbase")), bar, false, TmaLoadCluster::Local,
                     );
                 }
                 if b.tma {
                     body.emit(Line::scalar(Alu::AddU32, "%r_bbase", [vreg_op(sbase), imm(a_bytes as u64)]));
                     emit_tma_kn_b_atoms(
                         body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
-                        ("%rd_tmap_b", "%r_kbase"), bar, false, TmaLoadCluster::Local,
+                        ("%rd_tmap_b", Some("%r_kbase")), bar, false, TmaLoadCluster::Local,
                     );
                 }
             };

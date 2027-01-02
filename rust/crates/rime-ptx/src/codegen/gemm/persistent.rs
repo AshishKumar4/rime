@@ -59,7 +59,6 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::{ProductPath, NvidiaTargetFacts};
 use crate::codegen::tma::{
     BufferDType, TmaDataType, emit_elected_tma_issue, emit_tma_swizzle, tma_atom_bytes,
-    tma_physical_inner_elems,
 };
 
 /// Hopper epilogue SMEM staging geometry derived directly from the planner's reserved epilogue SMEM.
@@ -639,8 +638,8 @@ fn output_buffer_dtype_mask(out: GemmOutputDType) -> u16 {
 /// Where a gated pair's values lie for a TMA load of B (`emit_tma_2d_atoms_stage4`'s `up`): `map`'s
 /// `%r_ldo` rows past the gates' where B is one buffer, or the gates' own rows of the values' own map
 /// (`parted`) where B lies in two parts (`Stage4GemmSpec::b_parts`).
-pub(crate) const fn tma_up(b_parts: u8, map: &'static str, parted: &'static str) -> (&'static str, &'static str) {
-    if b_parts == 2 { (parted, "0") } else { (map, "%r_ldo") }
+pub(crate) const fn tma_up(b_parts: u8, map: &'static str, parted: &'static str) -> (&'static str, Option<&'static str>) {
+    if b_parts == 2 { (parted, None) } else { (map, Some("%r_ldo")) }
 }
 
 /// Loads B's second part where it lies in two (`b_parts == 2`, a gated pair's values apart from its gates):
@@ -784,9 +783,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     body: &mut ins::PtxBody,
     dtype: MmaDType,
     swizzle: SwizzleMode,
-    tile_k: u32,
-    rows_a: u32,
-    rows_b: u32,
+    (rows_a, rows_b, tile_k): (u32, u32, u32),
     (load_a, load_b): (bool, bool),
     a_base_reg: &str,
     b_base_reg: &str,
@@ -794,20 +791,15 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     m_reg: &str,
     n_reg: &str,
     b_map: &str,
-    (up_map, up_rows): (&str, &str),
+    (up_map, up_rows): (&str, Option<&str>),
     bar_reg: &str,
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
     cluster: TmaLoadCluster<'_>,
 ) {
-    let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
-    let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
-    let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
-    let tma_k_step = tma_physical_inner_elems(dtype, tile_k);
-    let atom_elems = tma_k_step / num_atoms.max(1);
-    let a_atom_bytes = rows_a * atom_bytes;
-    let b_atom_bytes = rows_b * atom_bytes;
+    let [atom_bytes, num_atoms, atom_elems, a_atom_bytes, b_atom_bytes] =
+        super::epilogue::tma_atom_geometry(dtype, swizzle, (rows_a, rows_b, tile_k));
     body.emit(Line::scalar(Alu::AddU32, b_base_reg, [vreg_op(a_base_reg), imm(a_bytes as u64)]));
     let a_cluster = match cluster {
         TmaLoadCluster::Paired2Cta => TmaLoadCluster::Paired2Cta,
@@ -855,12 +847,12 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, cl,
             );
         } else if swiglu_b_segments == 2 {
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_rows.map_or(imm(0), vreg_op)]));
         } else if swiglu_b_segments == 4 {
             let q = rows_b / 4;
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_rows.map_or(imm(0), vreg_op)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_bcol_g1", [vreg_op(n_reg), imm(q as u64)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), vreg_op(up_rows)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u1", [vreg_op("%r_bcol_g1"), up_rows.map_or(imm(0), vreg_op)]));
         }
     };
     let emit_mcast_a = |body: &mut ins::PtxBody| -> &str {
@@ -907,7 +899,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             }
             body.emit(Line::instruction(Typed::Bra { target: "L_MCAST_B_DONE".into() }));
             body.emit(Line::Label("L_MCAST_B_UP".into()));
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_rows)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_rows.map_or(imm(0), vreg_op)]));
             for atom in 0..num_atoms {
                 if atom > 0 {
                     body.emit(Line::scalar(Alu::AddU32, b_k_reg, [vreg_op(b_k_reg), imm(atom_elems as u64)]));
@@ -1913,9 +1905,7 @@ fn build_stage4_hopper_wgmma(
             body,
             req.dtype,
             plan.swizzle,
-            plan.tile_k,
-            local_m,
-            plan.tile_n,
+            (local_m, plan.tile_n, plan.tile_k),
             (a_uses_tma, b_uses_tma),
             sbase,
             "%r_bbase",
@@ -3911,9 +3901,7 @@ fn build_stage4_mma_sync(
                 body,
                 req.dtype,
                 plan.swizzle,
-                plan.tile_k,
-                plan.tile_m,
-                plan.tile_n,
+                (plan.tile_m, plan.tile_n, plan.tile_k),
                 (true, true),
                 psbase,
                 "%r_bbase",

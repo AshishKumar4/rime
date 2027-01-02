@@ -9091,7 +9091,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
             let tile_token = if keys_walk { "%r_kv_base" } else { "%r_q" };
             body.emit(Line::scalar(Alu::AddU32, "%r_boff", [vreg_op("%r_smem32"), vreg_op("%r_boff")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec![tile_token.to_string().into()], addr: ins::Addr { base: vreg_op("%r_boff"), offset: (stage_meta_off) as i64 } }));
-            body.emit(Line::scalar(Alu::SetpEqU32, "%p_kdone", [vreg_op(tile_token), vreg_op("0xFFFFFFFF")]));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%p_kdone", [vreg_op(tile_token), ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
             body.emit(Line::guarded("%p_kdone", false, Typed::Bra { target: exit_lbl.to_string() }));
             if !keys_walk {
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_bid_bh".into()], addr: ins::Addr { base: vreg_op("%r_boff"), offset: (stage_meta_off + 4) as i64 } }));

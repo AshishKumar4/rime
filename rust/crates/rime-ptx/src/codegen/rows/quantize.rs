@@ -428,7 +428,7 @@ fn emit_nvfp4_default_scale(body: &mut ins::PtxBody) {
     emit_nvfp4_scale_from_peak(
         body,
         "%r_peak",
-        "%f_tscale",
+        Some("%f_tscale"),
         "%r_stored",
         "%f_inv",
         "%p_pos",
@@ -2120,7 +2120,7 @@ pub fn emit_block_quantize_ptx_with_options(
                     emit_nvfp4_accurate_quotient_peak_entry(
                         &mut body,
                         &vreg,
-                        "%f_tscale",
+                        Some("%f_tscale"),
                         &vreg,
                         "%r_abs",
                         "%r_biased",
@@ -2135,7 +2135,7 @@ pub fn emit_block_quantize_ptx_with_options(
                 emit_nvfp4_accurate_scale_from_peak(
                     &mut body,
                     "%r_peak",
-                    "%f_tscale",
+                    Some("%f_tscale"),
                     "%r_stored",
                     "%f_dec",
                     "%f_den",

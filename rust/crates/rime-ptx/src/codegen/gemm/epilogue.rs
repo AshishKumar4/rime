@@ -709,6 +709,15 @@ pub(crate) fn emit_stage_block_scales_to_smem(
     }
 }
 
+pub(super) fn tma_atom_geometry(
+    dtype: MmaDType, swizzle: SwizzleMode, (m, n, k): (u32, u32, u32),
+) -> [u32; 5] {
+    let bytes = tma_atom_bytes(dtype, swizzle, k);
+    let elems = bytes * 8 / dtype.element_bits().max(8);
+    let steps = crate::codegen::tma::tma_physical_inner_elems(dtype, k) / elems;
+    [bytes, steps, elems, m * bytes, n * bytes]
+}
+
 pub(super) fn emit_matrix_byte_offsets(body: &mut impl ins::EmitPtx, [a_bytes, b_bytes]: [u32; 2]) {
     body.emit(Line::scalar(Alu::AndB32, "%r_l0", [vreg_op("%r_tid"), imm(15)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_l1", [vreg_op("%r_tid"), imm(16)]));
@@ -1537,7 +1546,7 @@ impl KnTmaBAtoms {
         n_reg: &str,
         k_reg: &str,
         g_reg: Option<&str>,
-        (up_map, up_cols): (&str, &str),
+        (up_map, up_cols): (&str, Option<&str>),
         bar_reg: &str,
         cluster: TmaLoadCluster<'_>,
     ) {
@@ -1548,7 +1557,7 @@ impl KnTmaBAtoms {
             if seg == 0 {
                 body.emit(Line::scalar(Alu::MovU32, "%r_bcol_u", [vreg_op(n_reg)]));
             } else {
-                body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_cols)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_cols.map_or(imm(0), vreg_op)]));
             }
         } else {
             body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op("%r_bcol_u"), imm(self.b_atom_elems as u64)]));
@@ -1591,7 +1600,7 @@ pub fn emit_tma_kn_b_atoms(
     n_reg: &str,
     k_reg: &str,
     g_reg: Option<&str>,
-    (up_map, up_cols): (&str, &str),
+    (up_map, up_cols): (&str, Option<&str>),
     bar_reg: &str,
     is_gated: bool,
     cluster: TmaLoadCluster<'_>,
@@ -1615,7 +1624,7 @@ pub fn emit_tma_kn_b_atoms(
             }
             body.emit(Line::instruction(Typed::Bra { target: "L_MCAST_B_DONE".into() }));
             body.emit(Line::Label("L_MCAST_B_UP".into()));
-            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), vreg_op(up_cols)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op(n_reg), up_cols.map_or(imm(0), vreg_op)]));
             for atom in 0..kn.b_seg_atoms {
                 if atom > 0 {
                     body.emit(Line::scalar(Alu::AddU32, "%r_bcol_u", [vreg_op("%r_bcol_u"), imm((kn.b_atom_elems) as u64)]));
@@ -4043,7 +4052,7 @@ fn emit_block_quantize_regs_peak(
     regs_f32: &[String],
     is_fp4: bool,
     accurate: bool,
-    tscale: &str,
+    tscale: Option<&str>,
 ) {
     body.emit(Line::scalar(Alu::MovU32, "%r_qpeak", [imm(0)]));
     if is_fp4 && accurate {
@@ -4089,7 +4098,7 @@ fn emit_nvfp4_pair_pack_u8(
     body.emit(Line::scalar(Alu::MovB32, "%r_cvt", [vreg_op("%b_qpair")]));
 }
 
-fn emit_nvfp4_scale_select(body: &mut ins::PtxBody, accurate: bool, tscale: &str) {
+fn emit_nvfp4_scale_select(body: &mut ins::PtxBody, accurate: bool, tscale: Option<&str>) {
     if accurate {
         emit_nvfp4_accurate_scale_from_peak(
             body, "%r_qpeak", tscale, "%r_qst", "%f_qdec", "%f_qden", "%f_qsc", "%f_qheld6",
@@ -4144,15 +4153,11 @@ pub fn emit_thread_block_quantize_store(
     out_dtype: GemmOutputDType,
     tiled_scales: bool,
     accurate: bool,
-    out_ptr: &str,
-    scales_ptr: &str,
-    tensor_scale_f32: Option<&str>,
-    row_u32: &str,
-    col_base_u32: &str,
-    ld_out_u32: &str,
+    (out_ptr, scales_ptr): (&str, &str),
+    tscale: Option<&str>,
+    (row_u32, col_base_u32, ld_out_u32): (&str, &str, &str),
 ) {
     let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
-    let tscale = tensor_scale_f32.unwrap_or("0f3f800000");
     debug_assert_eq!(regs_f32.len(), if is_fp4 { 16 } else { 32 });
     emit_block_quantize_regs_peak(body, regs_f32, is_fp4, accurate, tscale);
     if !is_fp4 {
@@ -4230,12 +4235,11 @@ pub(crate) fn emit_warp_block_quantize_store(
     tiled_scales: bool,
     accurate: bool,
     (out_ptr, scales_ptr): (&str, &str),
-    tensor_scale_f32: Option<&str>,
+    tscale: Option<&str>,
     (row_u32, col_u32, ld_out_u32): (&str, &str, &str),
     in_pred: &str,
 ) {
     let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
-    let tscale = tensor_scale_f32.unwrap_or("0f3f800000");
     let block = if is_fp4 { 16u32 } else { 32 };
     if is_fp4 && accurate {
         emit_nvfp4_accurate_quotient_peak_entry(
@@ -4312,9 +4316,8 @@ pub fn emit_quadlane_block_quantize_store(
     out_dtype: GemmOutputDType,
     tiled_scales: bool,
     accurate: bool,
-    out_ptr: &str,
-    scales_ptr: &str,
-    tensor_scale_f32: Option<&str>,
+    (out_ptr, scales_ptr): (&str, &str),
+    tscale: Option<&str>,
     row_u32: &str,
     row_ok_pred: &str,
     block_col_base_u32: &str,
@@ -4323,7 +4326,6 @@ pub fn emit_quadlane_block_quantize_store(
     tag: &str,
 ) {
     let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
-    let tscale = tensor_scale_f32.unwrap_or("0f3f800000");
     debug_assert_eq!(regs_f32.len(), if is_fp4 { 4 } else { 8 });
     emit_block_quantize_regs_peak(body, regs_f32, is_fp4, accurate, tscale);
     for delta in [2u32, 1] {
@@ -5375,8 +5377,7 @@ pub(crate) fn emit_fragment_block_quant_epilogue(
                 req.output_dtype,
                 req.tiled_scales,
                 req.accurate,
-                "%rd_out",
-                "%rd_os",
+                ("%rd_out", "%rd_os"),
                 out_tscale,
                 row_reg,
                 rok,

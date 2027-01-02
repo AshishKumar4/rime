@@ -3138,7 +3138,7 @@ where
             let regs: Vec<String> = (0..blk).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
                 body, &regs, req.output_dtype, req.tiled_scales, req.accurate,
-                "%rd_out", "%rd_os", tscale, element.stored, "%r_gcol", "%r_ldo",
+                ("%rd_out", "%rd_os"), tscale, (element.stored, "%r_gcol", "%r_ldo"),
             );
             store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, blk, &format!("Q{cc}"));
             body.emit(Line::Label(format!("L_EPQ_{cc}")));
@@ -3160,7 +3160,7 @@ where
             body.emit(Line::guarded("%p_store", true, Typed::Bra { target: "L_EPSWQ_SKIP".into() }));
             emit_thread_block_quantize_store(
                 body, &gate_regs, req.output_dtype, req.tiled_scales, req.accurate,
-                "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
+                ("%rd_out", "%rd_os"), out_tscale, (element.stored, "%r_gcol", "%r_ldo"),
             );
             store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, blk_elems, "SWQ");
             body.emit(Line::Label("L_EPSWQ_SKIP".into()));
@@ -3195,7 +3195,7 @@ where
                     let regs: Vec<String> = (0..blk_elems).map(|c| format!("%f{c}")).collect();
                     emit_thread_block_quantize_store(
                         body, &regs, req.output_dtype, req.tiled_scales, req.accurate,
-                        "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
+                        ("%rd_out", "%rd_os"), out_tscale, (element.stored, "%r_gcol", "%r_ldo"),
                     );
                     store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, blk_elems, &format!("SWQ_{p}_{b}"));
                     body.emit(Line::Label(format!("L_EPSWQ_{p}_{b}")));
@@ -5278,18 +5278,11 @@ fn build_ws_tcgen05_kernel(
                     body,
                     req.dtype,
                     plan.swizzle,
-                    plan.tile_k,
-                    local_m,
-                    local_n,
+                    (local_m, local_n, plan.tile_k),
                     (a_uses_tma && !a_gather4, b_uses_tma),
-                    "%r_sbase",
-                    "%r_bbase",
-                    b_kreg,
-                    "%r_arow",
-                    bcol_reg,
-                    gw,
-                    a_map,
-                    b_map,
+                    ("%r_sbase", "%r_bbase"),
+                    ("%r_arow", bcol_reg, b_kreg, gw),
+                    (a_map, b_map),
                     tma_up(cfg.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
                     "%r_bar",
                     a_bytes,
@@ -5341,9 +5334,7 @@ fn build_ws_tcgen05_kernel(
                     body,
                     req.dtype,
                     plan.swizzle,
-                    plan.tile_k,
-                    local_m,
-                    local_n,
+                    (local_m, local_n, plan.tile_k),
                     (a_uses_tma, b_uses_tma),
                     sbase,
                     "%r_bbase",
@@ -6328,8 +6319,7 @@ fn dense_ws_config(
     facts: NvidiaTargetFacts,
     spec: Stage4GemmSpec,
     b_kn_swz: Option<SwizzleMode>,
-    dense_split_k: bool,
-    ordered_planes: bool,
+    (dense_split_k, ordered_planes): (bool, bool),
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     residual_slices: u8,
@@ -6370,7 +6360,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
-        dense_ws_config(facts, spec, b_kn_swz, dense_split_k, ordered_planes, legacy_params, tma_ep, 1),
+        dense_ws_config(facts, spec, b_kn_swz, (dense_split_k, ordered_planes), legacy_params, tma_ep, 1),
         plan,
         kernel_name,
         params,
@@ -6390,7 +6380,7 @@ pub(crate) fn build_ws_tcgen05_dense_residual2_kernel(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
-        dense_ws_config(facts, spec, None, false, false, false, tma_ep, 2),
+        dense_ws_config(facts, spec, None, (false, false), false, tma_ep, 2),
         plan,
         kernel_name,
         params,
@@ -6982,7 +6972,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                     }
                     emit_tma_kn_b_atoms(
                         body, req.dtype, rows.swizzle, tile_k, columns, map, base, first, "%r_t", None,
-                        (map, first), "%r_bar", false, cluster,
+                        (map, Some(first)), "%r_bar", false, cluster,
                     );
                     if has_g4 {
                         body.emit(Line::Label(format!("L_TMA2D_{pfx}{tag}")));
@@ -7050,9 +7040,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                     &mut body,
                     req.dtype,
                     plan.swizzle,
-                    tile_k,
-                    local_m,
-                    local_n,
+                    (local_m, local_n, tile_k),
                     (true, true),
                     "%r_sbase",
                     "%r_bbase",
@@ -7060,7 +7048,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                     "%r_my_nbase",
                     "%r_my_kbase",
                     "%rd_tmap_b",
-                    ("%rd_tmap_b", "%r_K"),
+                    ("%rd_tmap_b", Some("%r_K")),
                     "%r_bar",
                     a_bytes,
                     0,

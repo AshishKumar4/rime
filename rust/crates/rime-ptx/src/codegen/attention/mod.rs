@@ -9915,9 +9915,9 @@ fn build_mma_sync_attn_kernel(
                     0
                 } else { step * 4 };
                 let words: [String; 4] = std::array::from_fn(|i| format!("%r_p{}", p_base + i as u32));
-                let p = words.each_ref().map(String::as_str);
+                let p_fragment = words.each_ref().map(String::as_str);
                 if spec.dtype == MmaDType::Tf32 {
-                    crate::codegen::cute::mma::emit_tf32_nearest(body, &p);
+                    crate::codegen::cute::mma::emit_tf32_nearest(body, &p_fragment);
                 }
                 // A `tf32` call's loads below place their own rows.
                 if spec.dtype != MmaDType::Tf32 {
@@ -9978,7 +9978,7 @@ fn build_mma_sync_attn_kernel(
                             let d1 = format!("%f_o{}", n_tile * 4 + 1);
                             let d2 = format!("%f_o{}", n_tile * 4 + 2);
                             let d3 = format!("%f_o{}", n_tile * 4 + 3);
-                            emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p, &b_regs, &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
+                            emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p_fragment, &b_regs, &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
                         }
                     }
                 } else {
@@ -10029,7 +10029,7 @@ fn build_mma_sync_attn_kernel(
                                 "%r_ld_b",
                             );
                         }
-                        emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p, &["%r_b0", "%r_b1"], &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
+                        emit_mma_sync_atom(body, spec.dtype, &[&d0, &d1, &d2, &d3], &p_fragment, &["%r_b0", "%r_b1"], &[&d0, &d1, &d2, &d3], MmaSyncScale::None);
                     }
                 }
             }

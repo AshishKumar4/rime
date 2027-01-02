@@ -691,7 +691,7 @@ pub(crate) fn emit_row_coordinates(body: &mut impl ins::EmitPtx) {
 pub fn emit_nvfp4_scale_from_peak(
     body: &mut impl ins::EmitPtx,
     peak_u32: &str,
-    tscale_f32: &str,
+    tscale_f32: Option<&str>,
     stored_u32: &str,
     inv_f32: &str,
     p_pos: &str,
@@ -708,12 +708,7 @@ pub fn emit_nvfp4_scale_from_peak(
     p_inv: &str,
     accurate: bool,
 ) {
-    let unit_tscale = tscale_f32 == "0f3f800000";
-    if unit_tscale {
-        body.emit(Line::scalar(Alu::SetpGtU32, p_inv, [vreg_op(peak_u32), ins::Operand::Imm(ins::Imm::Hex(0x7f800000))]));
-        body.emit(Line::scalar(Alu::MovB32, f_tmp, [vreg_op(peak_u32)]));
-        body.emit(Line::scalar(Alu::MulF32, f_tmp, [vreg_op(f_tmp), ins::Operand::Imm(ins::Imm::F32(0x3e2aaaab))])); // peak * fp32(1/6)
-    } else {
+    if let Some(tscale_f32) = tscale_f32 {
         if accurate {
             body.emit(Line::scalar(Alu::DivF32, f_enc, [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(tscale_f32)]));
         } else {
@@ -731,13 +726,17 @@ pub fn emit_nvfp4_scale_from_peak(
         body.emit(Line::scalar(Alu::MulRnF32, f_held6, [vreg_op(f_held), ins::Operand::Imm(ins::Imm::F32(0x3e2aaaab))])); // held * fp32(1/6)
         body.emit(Line::scalar(Alu::MovB32, f_tmp, [vreg_op(peak_u32)]));
         body.emit(Line::scalar(Alu::MulF32, f_tmp, [vreg_op(f_tmp), vreg_op(f_held6)]));
+    } else {
+        body.emit(Line::scalar(Alu::SetpGtU32, p_inv, [vreg_op(peak_u32), ins::Operand::Imm(ins::Imm::Hex(0x7f800000))]));
+        body.emit(Line::scalar(Alu::MovB32, f_tmp, [vreg_op(peak_u32)]));
+        body.emit(Line::scalar(Alu::MulF32, f_tmp, [vreg_op(f_tmp), ins::Operand::Imm(ins::Imm::F32(0x3e2aaaab))])); // peak * fp32(1/6)
     }
     body.emit(Line::scalar(Alu::CvtE4m3x2F32, "%h0", [vreg_op(f_tmp), vreg_op(f_tmp)]));
     body.emit(Line::scalar(Alu::MovB16, "%uh0", [vreg_op("%h0")]));
     body.emit(Line::scalar(Alu::CvtU32U16, stored_u32, [vreg_op("%uh0")]));
     body.emit(Line::scalar(Alu::AndB32, stored_u32, [vreg_op(stored_u32), imm(255)]));
     emit_scale_denominator(body, stored_u32, b_f16x2, (f_dec, f_den), (p_inv, p_pos));
-    if unit_tscale {
+    if tscale_f32.is_none() {
         if accurate {
             body.emit(Line::scalar(Alu::DivF32, inv_f32, [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(f_den)]));
         } else {
@@ -758,7 +757,7 @@ pub fn emit_nvfp4_scale_from_peak(
 pub fn emit_nvfp4_accurate_quotient_peak_entry(
     body: &mut impl ins::EmitPtx,
     val_f32: &str,
-    tscale_f32: &str,
+    tscale_f32: Option<&str>,
     quot_f32: &str,
     r_abs: &str,
     r_entry: &str,
@@ -770,7 +769,11 @@ pub fn emit_nvfp4_accurate_quotient_peak_entry(
     body.emit(Line::scalar(Alu::MovB32, r_tmp, [vreg_op(val_f32)]));
     body.emit(Line::scalar(Alu::AndB32, r_tmp, [vreg_op(r_tmp), ins::Operand::Imm(ins::Imm::Hex(0x7fffffff))]));
     body.emit(Line::scalar(Alu::SetpLtU32, p_fin, [vreg_op(r_tmp), ins::Operand::Imm(ins::Imm::Hex(0x7f800000))]));
-    body.emit(Line::scalar(Alu::DivF32, quot_f32, [vreg_op(val_f32), vreg_op(tscale_f32)]));
+    if let Some(scale) = tscale_f32 {
+        body.emit(Line::scalar(Alu::DivF32, quot_f32, [vreg_op(val_f32), vreg_op(scale)]));
+    } else if val_f32 != quot_f32 {
+        body.emit(Line::scalar(Alu::MovF32, quot_f32, [vreg_op(val_f32)]));
+    }
     body.emit(Line::scalar(Alu::MovB32, r_abs, [vreg_op(quot_f32)]));
     body.emit(Line::scalar(Alu::AndB32, r_abs, [vreg_op(r_abs), ins::Operand::Imm(ins::Imm::Hex(0x7fffffff))]));
     body.emit(Line::scalar(Alu::SetpGtU32, p_nan_q, [vreg_op(r_abs), ins::Operand::Imm(ins::Imm::Hex(0x7f800000))]));
@@ -784,7 +787,7 @@ pub fn emit_nvfp4_accurate_quotient_peak_entry(
 pub fn emit_nvfp4_accurate_scale_from_peak(
     body: &mut impl ins::EmitPtx,
     peak_u32: &str,
-    tscale_f32: &str,
+    tscale_f32: Option<&str>,
     stored_u32: &str,
     dec_f32: &str,
     den_f32: &str,
@@ -798,7 +801,7 @@ pub fn emit_nvfp4_accurate_scale_from_peak(
     p_inv: &str,
     p_pos: &str,
 ) {
-    body.emit(Line::scalar(Alu::MovB32, r_tmp, [vreg_op(tscale_f32)]));
+    body.emit(Line::scalar(Alu::MovB32, r_tmp, [tscale_f32.map_or(imm(1.0f32.to_bits().into()), vreg_op)]));
     body.emit(Line::scalar(Alu::SetpGtU32, p_inv, [vreg_op(r_tmp), ins::Operand::Imm(ins::Imm::Hex(0x7f800000))]));
     body.emit(Line::scalar(Alu::SetpEqU32, p_i0, [vreg_op(peak_u32), imm(0)]));
     body.emit(Line::scalar(Alu::SetpEqU32, p_i1, [vreg_op(r_tmp), imm(0)]));
@@ -872,11 +875,11 @@ pub fn emit_nvfp4_accurate_block(
     p_pos: &str,
 ) {
     emit_nvfp4_accurate_quotient_peak_entry(
-        body, val_f32, tscale_f32, f_quot, r_abs, r_peak_in, r_tmp, p_fin, p_nan_q, p_i1,
+        body, val_f32, Some(tscale_f32), f_quot, r_abs, r_peak_in, r_tmp, p_fin, p_nan_q, p_i1,
     );
     emit_subwarp_max_u32(body, r_peak_in, peak_u32, true);
     emit_nvfp4_accurate_scale_from_peak(
-        body, peak_u32, tscale_f32, stored_u32, dec_f32, f_den, f_tmp, f_held6, r_st_bits, r_tmp,
+        body, peak_u32, Some(tscale_f32), stored_u32, dec_f32, f_den, f_tmp, f_held6, r_st_bits, r_tmp,
         b_f16x2, p_i0, p_i1, p_inv, p_pos,
     );
     emit_nvfp4_accurate_scale_lane(body, f_quot, f_den, p_pos, sc_f32, r_abs, p_nan_q);

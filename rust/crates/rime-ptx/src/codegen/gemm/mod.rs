@@ -5127,12 +5127,9 @@ mod tests {
             GemmOutputDType::NvFp4,
             false,
             false,
-            "%rd_out",
-            "%rd_os",
+            ("%rd_out", "%rd_os"),
             Some("%f_ts"),
-            "%r_row",
-            "%r_col0",
-            "%r_ld",
+            ("%r_row", "%r_col0", "%r_ld"),
         );
         tbody.emit_all([Line::Label("L_DONE".into()), Line::instruction(Typed::Ret)]);
         let emit_quant_test = |sm: TargetSm, name: &str, extra_bias: bool, mut reg_decls: Vec<PtxRegDecl>, body: ins::PtxBody| {
@@ -5208,8 +5205,7 @@ mod tests {
             GemmOutputDType::NvFp4,
             false,
             false,
-            "%rd_out",
-            "%rd_os",
+            ("%rd_out", "%rd_os"),
             Some("%f_ts"),
             "%r_row",
             "%p_rok",
@@ -5260,7 +5256,7 @@ mod tests {
             }
             emit_thread_block_quantize_store(
                 &mut b, &regs16, GemmOutputDType::NvFp4, false, accurate,
-                "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%r_col0", "%r_ld",
+                ("%rd_out", "%rd_os"), Some("%f_ts"), ("%r_row", "%r_col0", "%r_ld"),
             );
             b.emit_all([Line::Label("L_DONE".into()), Line::instruction(Typed::Ret)]);
             let k = emit_quant_test(
@@ -5286,7 +5282,7 @@ mod tests {
             let mut b = probe(false, quad_input());
             emit_quadlane_block_quantize_store(
                 &mut b, &qregs, GemmOutputDType::NvFp4, false, accurate,
-                "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%p_rok", "%r_col0", "%r_pr", "%r_ld", "qa",
+                ("%rd_out", "%rd_os"), Some("%f_ts"), "%r_row", "%p_rok", "%r_col0", "%r_pr", "%r_ld", "qa",
             );
             b.emit(Line::instruction(Typed::Ret));
             let k = emit_quant_test(
