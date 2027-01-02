@@ -80,7 +80,7 @@ pub(crate) struct Pair<'a> {
 }
 
 /// Emits code given the register that holds its step and a suffix that keeps its labels apart.
-pub(crate) type EmitLoad<'e> = &'e dyn Fn(&mut Vec<String>, &str, &str);
+pub(crate) type EmitLoad<'e, B> = &'e dyn Fn(&mut B, &str, &str);
 
 /// Issues a ring step's loads given the register that holds its step, the slot's base and the barrier they complete.
 pub(crate) type EmitIssue<'e> = &'e dyn Fn(&mut Vec<String>, &str, &str, &str);
@@ -101,16 +101,16 @@ pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDec
     kernels
 }
 
-fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: crate::codegen::inst::Operand, scope: Scope) {
+fn emit_spin(body: &mut impl ins::EmitPtx, label: &str, bar: &str, parity: crate::codegen::inst::Operand, scope: Scope) {
     crate::codegen::cute::schedule::builder::emit_mbar_wait(body, label, "%p_wait", bar, parity, scope == Scope::Cluster);
 }
 
 impl StepRing<'_> {
-    pub(crate) fn emit_stage_address(&self, body: &mut Vec<String>) {
+    pub(crate) fn emit_stage_address(&self, body: &mut impl ins::EmitPtx) {
         body.emit(Line::scalar(Alu::MadLoU32, "%r_sbase", [vreg_op("%r_stage"), imm(self.stage_stride.into()), vreg_op(self.smem)]));
     }
 
-    fn emit_stage(&self, body: &mut Vec<String>, copies: Copies<'_>) {
+    fn emit_stage(&self, body: &mut impl ins::EmitPtx, copies: Copies<'_>) {
         self.emit_stage_address(body);
         if let Copies::Tma { bars, bar } | Copies::TmaWithScalar { bars, bar, .. } = copies {
             body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
@@ -119,9 +119,9 @@ impl StepRing<'_> {
     }
 
     /// Loads step `%r_ring_step`, if there is one, into the current stage.
-    fn emit_load(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, suffix: &str) {
+    fn emit_load<B: ins::EmitPtx>(&self, body: &mut B, copies: Copies<'_>, load: EmitLoad<'_, B>, suffix: &str) {
         let done = format!("L_LOADED_{suffix}");
-        let issue = |body: &mut Vec<String>| {
+        let issue = |body: &mut B| {
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_ring_skip", [vreg_op("%r_ring_step"), vreg_op(self.steps)]));
             body.emit(Line::guarded("%p_ring_skip", true, Typed::Bra { target: done.to_string() }));
             load(body, "%r_ring_step", suffix);
@@ -141,7 +141,7 @@ impl StepRing<'_> {
     }
 
     /// Loads step `%r_ring_step` into the stage just used, where there can be one (its labels tagged `tag`).
-    fn emit_refill(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, tag: &str) {
+    fn emit_refill<B: ins::EmitPtx>(&self, body: &mut B, copies: Copies<'_>, load: EmitLoad<'_, B>, tag: &str) {
         if self.refills {
             self.emit_load(body, copies, load, &format!("NEXT{tag}"));
         } else if matches!(copies, Copies::CpAsync { .. } | Copies::TmaWithScalar { async_scalar: true, .. }) {
@@ -151,7 +151,7 @@ impl StepRing<'_> {
     }
 
     /// Loads the first steps, one into each stage, and moves to step 0.
-    fn emit_prefill(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>) {
+    fn emit_prefill<B: ins::EmitPtx>(&self, body: &mut B, copies: Copies<'_>, load: EmitLoad<'_, B>) {
         body.emit(Line::scalar(Alu::MovU32, "%r_ring_step", [imm(0)]));
         body.emit(Line::Label("L_PREFILL".into()));
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_ring_step"), imm(self.stages.into())]));
@@ -167,7 +167,7 @@ impl StepRing<'_> {
     }
 
     /// Moves to the next step; the parity in `%r_par` flips as the ring wraps.
-    pub(crate) fn emit_next_step(&self, body: &mut Vec<String>) {
+    pub(crate) fn emit_next_step(&self, body: &mut impl ins::EmitPtx) {
         emit_ring_advance(body, "%r_stage", "%r_par", "%p_wrap", self.stages);
         body.emit(Line::scalar(Alu::AddU32, "%r_kidx", [vreg_op("%r_kidx"), imm(1)]));
     }
@@ -221,7 +221,7 @@ pub(crate) fn emit_split_ring(
     ring: StepRing<'_>,
     bars: SplitBarriers<'_>,
     staging: &Staging<'_>,
-    load: EmitLoad<'_>,
+    load: EmitLoad<'_, Vec<String>>,
     product: &dyn Fn(&mut Vec<String>),
 ) {
     let emit_stage = |body: &mut Vec<String>| {
@@ -363,14 +363,14 @@ const fn pending_groups(pending: u32) -> u32 {
 /// Emits a step loop all threads run. `step` multiplies step `%r_kidx` from stage `%r_sbase` and must have
 /// finished reading the stage, and tensor memory, when it ends; `store` then writes what need not hold either
 /// up. The loop leaves through `exit`.
-pub(crate) fn emit_shared_ring(
-    body: &mut Vec<String>,
+pub(crate) fn emit_shared_ring<B: ins::EmitPtx>(
+    body: &mut B,
     ring: StepRing<'_>,
     copies: Copies<'_>,
     exit: &str,
-    load: EmitLoad<'_>,
-    step: &dyn Fn(&mut Vec<String>),
-    store: &dyn Fn(&mut Vec<String>),
+    load: EmitLoad<'_, B>,
+    step: &dyn Fn(&mut B),
+    store: &dyn Fn(&mut B),
 ) {
     ring.emit_prefill(body, copies, load);
     emit_ring_walk(body, ring, copies, ("", ring.steps, exit), load, (step, store));
@@ -379,13 +379,13 @@ pub(crate) fn emit_shared_ring(
 /// Emits the steps of a walk of a shared ring, its labels tagged `tag`, until `%r_kidx` reaches `end`, then leaves through
 /// `exit`: each waits for its stage, multiplies it (`step`), frees it, loads the step a ring ahead into it, writes what
 /// holds neither up (`store`) and moves on.
-fn emit_ring_walk(
-    body: &mut Vec<String>,
+fn emit_ring_walk<B: ins::EmitPtx>(
+    body: &mut B,
     ring: StepRing<'_>,
     copies: Copies<'_>,
     (tag, end, exit): (&str, &str, &str),
-    load: EmitLoad<'_>,
-    (step, store): (&Emit<'_>, &Emit<'_>),
+    load: EmitLoad<'_, B>,
+    (step, store): (&Emit<'_, B>, &Emit<'_, B>),
 ) {
     body.emit(Line::Label(format!("L_K_LOOP{tag}")));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_kdone", [vreg_op("%r_kidx"), vreg_op(end)]));
@@ -426,7 +426,7 @@ fn emit_ring_walk(
 }
 
 /// What emits a part of a kernel's body.
-pub(crate) type Emit<'e> = dyn Fn(&mut Vec<String>) + 'e;
+pub(crate) type Emit<'e, B> = dyn Fn(&mut B) + 'e;
 
 /// `plan` for a kernel that runs one tile and exits, which never needs a second turn of tensor memory.
 pub(crate) fn one_tile(

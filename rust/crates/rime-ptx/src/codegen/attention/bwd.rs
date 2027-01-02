@@ -2280,8 +2280,8 @@ pub(crate) fn emit_query_ring(
     (q_off, q_bars_off): (u32, u32),
     (threads, slots_off): (u32, u32),
     copy: Option<CopyTile<'_>>,
-    step: &Emit<'_>,
-    store: &Emit<'_>,
+    step: &Emit<'_, Vec<String>>,
+    store: &Emit<'_, Vec<String>>,
 ) {
     let uses_tma = copy.is_none();
     let skip_bits = bwd_skips_bits(spec);

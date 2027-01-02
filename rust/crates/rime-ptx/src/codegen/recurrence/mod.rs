@@ -2965,38 +2965,41 @@ mod tests {
             check_wide_muls(&wy_body, head_bytes, 1);
 
             let (mid_dv, wide_dv) = (1u32 << 29, 1u32 << 30);
-            let mut probe = vec![
-                ".version 8.0".to_string(),
-                ".target sm_90a".to_string(),
-                ".address_size 64".to_string(),
-                ".visible .entry probe_wide(.param .u64 p_out)".to_string(),
-                "{".to_string(),
-                ".reg .u32 %r_b, %r_h, %r_hk, %r_bh, %r_lr, %r_lc, %r_stripe;".to_string(),
-                ".reg .u64 %rd_out, %rd_tmp, %rd_ptr, %rd_off_mid, %rd_off_wide, %rd_head, %rd_state, %rd_stripe;".to_string(),
-                "ld.param.u64 %rd_out, [p_out];".to_string(),
-                "cvta.to.global.u64 %rd_out, %rd_out;".to_string(),
-                "mov.u32 %r_bh, 3;".to_string(),
-                "mov.u32 %r_lr, 255;".to_string(),
-                "mov.u32 %r_lc, 128;".to_string(),
-                "mov.u32 %r_stripe, 128;".to_string(),
-                "mov.u64 %rd_head, 0;".to_string(),
-            ];
+            use crate::codegen::ir::{PtxKernel, PtxModule, PtxParamKind};
+            let mut probe = Vec::<Line>::new();
+            emit_load_global_ptrs(&mut probe, &[("%rd_out", "p_out")]);
+            for (reg, value) in [("%r_bh", 3), ("%r_lr", 255), ("%r_lc", 128), ("%r_stripe", 128)] {
+                probe.emit(Line::scalar(Alu::MovU32, reg, [imm(value)]));
+            }
+            probe.emit(Line::scalar(Alu::MovU64, "%rd_head", [imm(0)]));
             heads::emit_heads(&mut probe, base_spec(wide_stride), &[("%rd_head", "%r_h", u64::from(wide_stride.value_dim) * 2)]);
             heads::emit_wide_index_bytes(&mut probe, "%rd_state", "%r_bh", head_bytes);
             heads::emit_wide_index_bytes(&mut probe, "%rd_stripe", "%r_stripe", u64::from(wide_stride.value_dim) * 4);
             heads::emit_block_offset(&mut probe, "%rd_off_mid", "%rd_ptr", "%r_lr", mid_dv, "%r_lc", 4);
             heads::emit_block_offset(&mut probe, "%rd_off_wide", "%rd_ptr", "%r_lr", wide_dv, "%r_lc", 4);
-            probe.extend([
-                "st.global.u64 [%rd_out], %rd_head;".to_string(),
-                "st.global.u64 [%rd_out + 8], %rd_state;".to_string(),
-                "st.global.u64 [%rd_out + 16], %rd_stripe;".to_string(),
-                "st.global.u64 [%rd_out + 24], %rd_off_mid;".to_string(),
-                "st.global.u64 [%rd_out + 32], %rd_off_wide;".to_string(),
-                "ret;".to_string(),
-                "}".to_string(),
-            ]);
+            for (i, src) in ["%rd_head", "%rd_state", "%rd_stripe", "%rd_off_mid", "%rd_off_wide"].into_iter().enumerate() {
+                let addr = ("%rd_out", i as u32 * 8);
+                probe.emit(Line::instruction(Typed::write(Space::Global, PtxType::U64, addr, &[src])));
+            }
+            probe.emit(Line::instruction(Typed::Ret));
+            let module = PtxModule {
+                ptx_version: (8, 0),
+                target_sm: sm90.target_sm,
+                mma_throughput: false,
+                kernels: vec![PtxKernel {
+                    name: "probe_wide".into(),
+                    params: vec![PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
+                    directives: Default::default(),
+                    extern_shared_sym: None,
+                    reg_decls: vec![
+                        PtxRegDecl::named(PtxType::U32, &["%r_b", "%r_h", "%r_hk", "%r_bh", "%r_lr", "%r_lc", "%r_stripe"]),
+                        PtxRegDecl::named(PtxType::U64, &["%rd_out", "%rd_tmp", "%rd_ptr", "%rd_off_mid", "%rd_off_wide", "%rd_head", "%rd_state", "%rd_stripe"]),
+                    ],
+                    body: probe.into(),
+                }],
+            };
             let ran = crate::codegen::machine::launch::run_ptx_grid(
-                &probe.join("\n"),
+                &module.emit_text().unwrap(),
                 [1, 1],
                 1,
                 0,

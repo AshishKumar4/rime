@@ -5384,7 +5384,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // Derive each token stream's base from the stripe when the stream
     // becomes live. The decay and its gradient need no loop-carried
     // 64-bit pointers across the state products.
-    let head = |body: &mut Vec<Line>, heads, index, cols: u32, bytes: u32, names: &[&str]| {
+    let head = |body: &mut Vec<Line>, heads, index: &str, cols: u32, bytes: u32, names: &[&str]| {
         body.emit(Line::scalar(Alu::MulLoU64, "%rd_col_off", [vreg_op("%rd_bht"), imm(token_stride(heads, cols) * u64::from(bytes))]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_tmp", [vreg_op(&index), imm((cols * bytes) as u64)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_col_off", [vreg_op("%rd_col_off"), vreg_op("%rd_tmp")]));
