@@ -92,53 +92,9 @@ fn wait_cycled_all(b: &mut TiledScheduleBuilder, entries: &[(BarrierId, RoleId, 
     }
 }
 
-/// A projection covers one accepted tile. The host supplies the score
-/// transform, dynamic tile bounds and physical address bindings. The
-/// reduction dataflow supplies both contractions and the running output.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct OnlineTile {
-    pub products: [rime_schedule::tile_graph::ProductTile; 2],
-    pub raw_q_bytes: u32,
-    pub q_tx_bytes: u32,
-    pub q_bytes: u32,
-    pub kv_tile_bytes: u32,
-    pub v_tile_bytes: u32,
-    pub kv_stage_stride: u32,
-    pub shares: bool,
-}
-
-impl OnlineTile {
-    fn project(
-        program: &rime_schedule::tile_graph::TiledProgram, valid_rows: u32, peers: u32, shares: bool,
-    ) -> Result<Self, ScheduleLowerError> {
-        let products = program.online_products().next().ok_or_else(||
-            ScheduleLowerError::Emit("online reduction is disconnected from its accumulator".into()))?;
-        let [scores, values] = products;
-        let bytes = |id| program.schedule.views.iter().find(|v| v.id == id)
-            .and_then(|v| v.checked_bytes()).and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| ScheduleLowerError::Emit(format!("invalid staged matrix {id}")));
-        // The query and key streams partition rows. The weighted
-        // product partitions columns of its right operand instead.
-        let q = bytes(scores.lhs)?;
-        let raw_q_bytes = q / peers;
-        let q_tx_bytes = (q / scores.m).checked_mul(valid_rows)
-            .ok_or_else(|| ScheduleLowerError::Emit("query transfer exceeds u32".into()))?;
-        let kv_tile_bytes = bytes(scores.rhs)? / peers;
-        let v_tile_bytes = if shares { 0 } else { bytes(values.rhs)? / peers };
-        let aligned = |n: u64| {
-            let bytes = n.next_multiple_of(1024);
-            u32::try_from(bytes).map_err(|_| ScheduleLowerError::SmemOverflow { needed: bytes, limit: u32::MAX.into() })
-        };
-        Ok(Self {
-            products, raw_q_bytes, q_tx_bytes, q_bytes: aligned(raw_q_bytes.into())?, kv_tile_bytes, v_tile_bytes,
-            kv_stage_stride: aligned(u64::from(kv_tile_bytes) + u64::from(v_tile_bytes))?, shares,
-        })
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) enum Execution {
-    Online(OnlineTile),
+    Online(Box<rime_schedule::tile_graph::TiledProgram>),
     Placed(Box<PlannedTiledSchedule>),
     Backward,
     Query,
@@ -170,16 +126,29 @@ pub(super) fn plan_tiled_exec_program(
             let mut program = build_tiled_online_product(
                 &spec.symbol,
                 [spec.block_q.into(), spec.block_kv.into(), spec.head_cols().into(), spec.pv_cols(cta_group).into()],
-                [spec.block_q, spec.block_kv], spec.dtype.scalar_type(), rime_schedule::ir::MemorySpace::Smem,
+                [spec.block_q, spec.block_kv], spec.dtype.scalar_type(), rime_schedule::ir::MemorySpace::Reg,
                 threads, GridRemap::Identity, 1.0,
-                [spec.mask != super::AttentionMask::Full || spec.surface.spans.is_some(), spec.surface.bias.is_some()],
+                // Procedural predicates and bias are in the row transform, not dense global operands.
+                [false, false],
             )?;
+            let start = program.schedule.ops.iter().position(|op| matches!(op, rime_schedule::ir::ScheduleOp::LoopStart { .. }))
+                .ok_or_else(|| ScheduleLowerError::Emit("missing streaming loop".into()))?;
+            let mut axes = super::projection::axes(spec);
+            axes.tile_rows = spec.valid_q_rows();
+            axes.group = 1;
+            program.op_attachments.insert(start, rime_schedule::tile_graph::TileOpAttachment::LoopDomain(LoopDomain {
+                axes, walk_order: LoopWalkOrder::Forward, tile_step: spec.block_kv,
+                runtime_bounded: true, sparse: None, ping_pong_wgs: false,
+                stream: Some(rime_schedule::tile_graph::StreamWindow {
+                    stages: spec.stages, passes: 1 + u32::from(spec.surface.rounds.is_some()),
+                    peers: cta_group, resident_rows: if spec.packed_heads > 1 { axes.tile_rows } else { spec.block_q / cta_group },
+                    reuse_right_panel: spec.values_share_keys_for(family, cta_group),
+                }),
+            }));
             if spec.surface.accurate { program.schedule.precision = rime_schedule::ir::PrecisionMode::Accurate; }
             rime_schedule::ir::validate_schedule_op_contracts_with_attachments(&program.schedule, &program.op_attachments)
                 .map_err(ScheduleLowerError::OpContract)?;
-            let rows = if spec.packed_heads > 1 { spec.valid_q_rows() } else { spec.block_q / cta_group };
-            return OnlineTile::project(&program, rows, cta_group, spec.values_share_keys_for(family, cta_group))
-                .map(Execution::Online);
+            return Ok(Execution::Online(Box::new(program)));
         }
         (AttentionDirection::BackwardDq, ProductPath::Tcgen05) => {
             blackwell_ws_dq_for(spec, facts.max_smem_bytes).map(|size| build_blackwell_ws_dq_tiled(spec, size, facts))
@@ -207,7 +176,12 @@ pub(super) fn plan_tiled_exec_program(
         _ => None,
     }.transpose()?;
     Ok(match placed {
-        Some(plan) => Execution::Placed(Box::new(plan)),
+        Some(mut plan) => {
+            if spec.surface.accurate {
+                plan.program.schedule.precision = rime_schedule::ir::PrecisionMode::Accurate;
+            }
+            Execution::Placed(Box::new(plan))
+        }
         None if spec.direction == AttentionDirection::BackwardDq => Execution::Query,
         None => Execution::Backward,
     })
@@ -269,7 +243,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec, fac
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(r_comp, 2, LoopDomain { axes: super::projection::axes(spec), stream: None, walk_order: tile_walk_order(spec), tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(r_q, Cycling(0), &[(q_g, q_s, None)]);
     b.fill(r_do, Cycling(0), &[(do_g, do_s, None)]);
     let mut lse_copies = vec![(lse_g, lse_s, Some(FragmentMap::Negate { normalize_infinity: true }))];
@@ -471,7 +445,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, (total_sm
     b.consume(r_q_held, Fixed(0));
     b.bar_wait(b_do_tmem_ready, r_mma, Scope::Cta);
 
-    b.loop_start_domain(r_wg0, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: LoopWalkOrder::Forward, tile_step: 64, runtime_bounded: true, sparse: skip_bits.then_some(SparseTraversal { ring: r_k, completion: Some([b_s_full, b_dp_full]) }), ping_pong_wgs: false });
+    b.loop_start_domain(r_wg0, 2, LoopDomain { axes: super::projection::axes(spec), stream: None, walk_order: LoopWalkOrder::Forward, tile_step: 64, runtime_bounded: true, sparse: skip_bits.then_some(SparseTraversal { ring: r_k, completion: Some([b_s_full, b_dp_full]) }), ping_pong_wgs: false });
     b.fill(r_k, Cycling(0), &[(k_g, k_s, None)]);
     b.fill(r_v, Cycling(0), &[(v_g, v_s, None)]);
 
@@ -623,7 +597,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (k_dq_g, k_dq_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(r_comp, 2, LoopDomain { axes: super::projection::axes(spec), stream: None, walk_order: tile_walk_order(spec), tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     for (r_qr, q_rg, q_rs, do_rg, do_rs) in [
         (r_qr0, q_row0_g, q_row0_s, do_row0_g, do_row0_s),
         (r_qr1, q_row1_g, q_row1_s, do_row1_g, do_row1_s),
@@ -872,7 +846,7 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec, facts:
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: tile_tokens, runtime_bounded: true, sparse: pk_sparse_bits.then_some(SparseTraversal { ring: r_qr, completion: None }), ping_pong_wgs: true });
+    b.loop_start_domain(r_comp, 2, LoopDomain { axes: super::projection::axes(spec), stream: None, walk_order: tile_walk_order(spec), tile_step: tile_tokens, runtime_bounded: true, sparse: pk_sparse_bits.then_some(SparseTraversal { ring: r_qr, completion: None }), ping_pong_wgs: true });
     b.fill(r_qr, Cycling(0), &[(q_row_g, q_row_s, None), (do_row_g, do_row_s, None)]);
     b.fill(r_qc, Cycling(0), &[(q_col_g, q_col_s, None), (do_col_g, do_col_s, None)]);
     b.fill(r_stats, Cycling(0), &[(stats_g, st_s, Some(FragmentMap::InterleaveRows { offset: 0 }))]);
@@ -1008,7 +982,7 @@ fn emit_hopper_fa3_loop_prologue(
     b.init_all_bars(c.r_comp);
     b.fill(c.r_kv_held, Fixed(0), &[(c.k_g, c.k_s, None), (c.v_g, c.v_s, None)]);
     b.consume(c.r_kv_held, Fixed(0));
-    b.loop_start_domain(c.r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: block_q, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(c.r_comp, 2, LoopDomain { axes: super::projection::axes(spec), stream: None, walk_order: tile_walk_order(spec), tile_step: block_q, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(c.r_q, Cycling(0), &[(c.q_g, c.q_s, None), (c.do_g, c.do_s, None)]);
     let mut st_copies = vec![
         (c.lse_g, c.lse_s, Some(FragmentMap::Negate { normalize_infinity: true })),

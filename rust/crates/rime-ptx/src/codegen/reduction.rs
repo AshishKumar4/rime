@@ -9,6 +9,10 @@
 //! strict `FastDefault` vs `Accurate` instruction isolation.
 
 use rime_facts::TargetSm;
+use crate::codegen::inst::{
+    self as ins, EmitPtx as _, PtxInst as Typed, PtxStmt as Line, ScalarOp as Alu,
+    immediate as imm, register as vreg_op,
+};
 
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
@@ -325,73 +329,72 @@ pub fn emit_reduction_kernel_with_facts(
     let elem_bytes = spec.io_dtype.element_bytes();
     let has_fp8_quant = matches!(spec.epilogue, ReductionEpilogue::RowQuantizeFp8E4M3);
     // Helper closure for loading x[row, col] (+ optional residual).
-    let emit_load_x = |body: &mut Vec<String>, dst: &str| {
-        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_x_row, %rd_coff;".into());
+    let emit_load_x = |body: &mut ins::PtxBody, dst: &str| {
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_coff", [vreg_op("%r_col"), imm(elem_bytes as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_x_row"), vreg_op("%rd_coff")]));
         emit_load_to_f32(body, dst, "%rd_ptr", spec.io_dtype);
         if spec.has_residual {
-            body.push("add.u64 %rd_rptr, %rd_res_row, %rd_coff;".into());
+            body.emit(Line::scalar(Alu::AddU64, "%rd_rptr", [vreg_op("%rd_res_row"), vreg_op("%rd_coff")]));
             emit_load_to_f32(body, "%f_res", "%rd_rptr", spec.io_dtype);
-            body.push(format!("add.f32 {dst}, {dst}, %f_res;"));
+            body.emit(Line::scalar(Alu::AddF32, dst, [vreg_op(dst), vreg_op("%f_res")]));
         }
     };
-    let mut body: Vec<String> = Vec::with_capacity(256);
-    body.push("// Shared All-NVIDIA Rime row/block reduction kernel".into());
+    let mut body = ins::PtxBody::from(Vec::<Line>::new());
     if spec.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
+        body.emit(Line::instruction(Typed::DependencyWait));
     }
-    body.push("ld.param.u64 %rd_x, [p_x];".into());
-    body.push("cvta.to.global.u64 %rd_x, %rd_x;".into());
-    body.push("ld.param.u64 %rd_out, [p_out];".into());
-    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_x".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_x".into()), offset: 0 } }));
+    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_x", [vreg_op("%rd_x")]));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_out".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_out".into()), offset: 0 } }));
+    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_out", [vreg_op("%rd_out")]));
     if spec.has_weight {
-        body.push("ld.param.u64 %rd_w, [p_w];".into());
-        body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_w".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_w".into()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_w", [vreg_op("%rd_w")]));
     }
     if spec.has_bias {
-        body.push("ld.param.u64 %rd_b, [p_b];".into());
-        body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_b".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_b".into()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_b", [vreg_op("%rd_b")]));
     }
     if spec.has_residual {
-        body.push("ld.param.u64 %rd_res, [p_res];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_res".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_res".into()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_res", [vreg_op("%rd_res")]));
     }
     if matches!(spec.epilogue, ReductionEpilogue::SiluGate) {
-        body.push("ld.param.u64 %rd_gate, [p_gate];".into());
-        body.push("cvta.to.global.u64 %rd_gate, %rd_gate;".into());
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_gate".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_gate".into()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_gate", [vreg_op("%rd_gate")]));
     }
     if matches!(spec.epilogue, ReductionEpilogue::RowQuantizeFp8E4M3) {
-        body.push("ld.param.u64 %rd_scale_out, [p_scale_out];".into());
-        body.push("cvta.to.global.u64 %rd_scale_out, %rd_scale_out;".into());
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_scale_out".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_scale_out".into()), offset: 0 } }));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_scale_out", [vreg_op("%rd_scale_out")]));
     }
-    body.push("ld.param.u32 %r_rows, [p_rows];".into());
-    body.push("ld.param.u32 %r_cols, [p_cols];".into());
-    body.push("ld.param.f32 %f_param, [p_eps_or_scale];".into());
-    body.push("mov.u32 %r_row, %ctaid.x;".into());
-    body.push("setp.ge.u32 %p_oob, %r_row, %r_rows;".into());
-    body.push("@%p_oob bra L_exit;".into());
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U32, dst: vec!["%r_rows".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_rows".into()), offset: 0 } }));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::U32, dst: vec!["%r_cols".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_cols".into()), offset: 0 } }));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxType::F32, dst: vec!["%f_param".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_eps_or_scale".into()), offset: 0 } }));
+    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
+    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
     if !matches!(spec.kind, ReductionKind::RowSum | ReductionKind::RowMax) {
-        body.push("setp.eq.u32 %p_oob, %r_cols, 0;".into());
-        body.push("@%p_oob bra L_exit;".into());
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_oob", [vreg_op("%r_cols"), imm(0)]));
+        body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
     }
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("and.b32 %r_lane, %r_tid, 31;".into());
-    body.push("shr.u32 %r_warp, %r_tid, 5;".into());
-    body.push("mov.u64 %rd_smem_tmp, smem_reduce;".into());
-    body.push("cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
+    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_lane", [vreg_op("%r_tid"), imm(31)]));
+    body.emit(Line::scalar(Alu::ShrU32, "%r_warp", [vreg_op("%r_tid"), imm(5)]));
+    body.emit(Line::scalar(Alu::MovU64, "%rd_smem_tmp", [ins::Operand::Symbol("smem_reduce".into())]));
+    body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem_base", [vreg_op("%rd_smem_tmp")]));
 
     // Compute row byte offset: row * cols * elem_bytes
-    body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
-    body.push(format!("mul.lo.u64 %rd_row_off, %rd_row_el, {elem_bytes};"));
-    body.push("add.u64 %rd_x_row, %rd_x, %rd_row_off;".into());
-    body.push("add.u64 %rd_out_row, %rd_out, %rd_row_off;".into());
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_row_el", [vreg_op("%r_row"), vreg_op("%r_cols")]));
+    body.emit(Line::scalar(Alu::MulLoU64, "%rd_row_off", [vreg_op("%rd_row_el"), imm(elem_bytes as u64)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_x_row", [vreg_op("%rd_x"), vreg_op("%rd_row_off")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_out_row", [vreg_op("%rd_out"), vreg_op("%rd_row_off")]));
     if spec.has_residual {
-        body.push("add.u64 %rd_res_row, %rd_res, %rd_row_off;".into());
+        body.emit(Line::scalar(Alu::AddU64, "%rd_res_row", [vreg_op("%rd_res"), vreg_op("%rd_row_off")]));
     }
     if matches!(spec.epilogue, ReductionEpilogue::SiluGate) {
-        body.push("add.u64 %rd_gate_row, %rd_gate, %rd_row_off;".into());
+        body.emit(Line::scalar(Alu::AddU64, "%rd_gate_row", [vreg_op("%rd_gate"), vreg_op("%rd_row_off")]));
     }
-    body.push("cvt.rn.f32.u32 %f_cols, %r_cols;".into());
+    body.emit(Line::scalar(Alu::CvtF32U32, "%f_cols", [vreg_op("%r_cols")]));
 
     let stride = layout.threads_per_block;
     let slot_b = layout.warps_per_block * 4;
@@ -399,20 +402,20 @@ pub fn emit_reduction_kernel_with_facts(
     // For `RowQuantizeFp8E4M3`, compute dynamic per-row absmax scale `max(|y|) / 448.0` and write
     // `scale_out[row]` before quantizing, rather than reading an uninitialized output buffer.
     let emit_fp8_dynamic_scale =
-        |body: &mut Vec<String>,
+        |body: &mut ins::PtxBody,
          tag: &str,
-         emit_normalized_val: &dyn Fn(&mut Vec<String>)| {
-            body.push("mov.f32 %f_absmax, 0f00000000;".into());
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push(format!("L_{tag}_fp8_absmax:"));
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push(format!("@%p_done bra L_{tag}_fp8_absmax_end;"));
+         emit_normalized_val: &dyn Fn(&mut ins::PtxBody)| {
+            body.emit(Line::scalar(Alu::MovF32, "%f_absmax", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label(format!("L_{tag}_fp8_absmax")));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_{tag}_fp8_absmax_end") }));
             emit_normalized_val(body);
-            body.push("abs.f32 %f_aval, %f_val;".into());
-            body.push("max.f32 %f_absmax, %f_absmax, %f_aval;".into());
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push(format!("bra L_{tag}_fp8_absmax;"));
-            body.push(format!("L_{tag}_fp8_absmax_end:"));
+            body.emit(Line::scalar(Alu::AbsF32, "%f_aval", [vreg_op("%f_val")]));
+            body.emit(Line::scalar(Alu::MaxF32, "%f_absmax", [vreg_op("%f_absmax"), vreg_op("%f_aval")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: format!("L_{tag}_fp8_absmax") }));
+            body.emit(Line::Label(format!("L_{tag}_fp8_absmax_end")));
             emit_block_reduce_f32(
                 body,
                 "%f_absmax",
@@ -423,35 +426,35 @@ pub fn emit_reduction_kernel_with_facts(
                 &format!("{tag}_fp8"),
             );
             // FP8 E4M3 max finite value is 448.0 (0f43e00000); guard empty/zero rows with 1e-12 (0f2b8cbccc).
-            body.push("max.f32 %f_row_absmax, %f_row_absmax, 0f2b8cbccc;".into());
+            body.emit(Line::scalar(Alu::MaxF32, "%f_row_absmax", [vreg_op("%f_row_absmax"), ins::Operand::Imm(ins::Imm::F32(0x2b8cbccc))]));
             if spec.accurate {
-                body.push("div.rn.f32 %f_scale_val, %f_row_absmax, 0f43e00000;".into());
-                body.push("div.rn.f32 %f_qscale, 0f43e00000, %f_row_absmax;".into());
+                body.emit(Line::scalar(Alu::DivF32, "%f_scale_val", [vreg_op("%f_row_absmax"), ins::Operand::Imm(ins::Imm::F32(0x43e00000))]));
+                body.emit(Line::scalar(Alu::DivF32, "%f_qscale", [ins::Operand::Imm(ins::Imm::F32(0x43e00000)), vreg_op("%f_row_absmax")]));
             } else {
                 // 1 / 448.0 = 0.002232142857... = 0f3b124925
-                body.push("mul.f32 %f_scale_val, %f_row_absmax, 0f3b124925;".into());
-                body.push("rcp.approx.ftz.f32 %f_qscale, %f_scale_val;".into());
+                body.emit(Line::scalar(Alu::MulF32, "%f_scale_val", [vreg_op("%f_row_absmax"), ins::Operand::Imm(ins::Imm::F32(0x3b124925))]));
+                body.emit(Line::scalar(Alu::RcpFtzF32, "%f_qscale", [vreg_op("%f_scale_val")]));
             }
-            body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-            body.push(format!("@!%p_t0 bra L_{tag}_fp8_after_scale_store;"));
-            body.push("mul.wide.u32 %rd_row_out_off, %r_row, 4;".into());
-            body.push("add.u64 %rd_optr, %rd_scale_out, %rd_row_out_off;".into());
-            body.push("st.global.f32 [%rd_optr], %f_scale_val;".into());
-            body.push(format!("L_{tag}_fp8_after_scale_store:"));
+            body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
+            body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: format!("L_{tag}_fp8_after_scale_store") }));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_row_out_off", [vreg_op("%r_row"), imm(4)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_optr", [vreg_op("%rd_scale_out"), vreg_op("%rd_row_out_off")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::F32, src: vec![vreg_op("%f_scale_val")], addr: ins::Addr::from("%rd_optr") }));
+            body.emit(Line::Label(format!("L_{tag}_fp8_after_scale_store")));
         };
 
     match spec.kind {
         ReductionKind::RmsNorm => {
-            body.push("mov.f32 %f_acc0, 0f00000000;".into());
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_pass1:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_pass1_end;".into());
+            body.emit(Line::scalar(Alu::MovF32, "%f_acc0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_pass1".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_pass1_end".into() }));
             emit_load_x(&mut body, "%f_val");
-            body.push("fma.rn.f32 %f_acc0, %f_val, %f_val, %f_acc0;".into());
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_pass1;".into());
-            body.push("L_pass1_end:".into());
+            body.emit(Line::scalar(Alu::FmaF32, "%f_acc0", [vreg_op("%f_val"), vreg_op("%f_val"), vreg_op("%f_acc0")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_pass1".into() }));
+            body.emit(Line::Label("L_pass1_end".into()));
 
             emit_block_reduce_f32(
                 &mut body,
@@ -463,23 +466,23 @@ pub fn emit_reduction_kernel_with_facts(
                 "rms",
             );
             if spec.accurate {
-                body.push("div.rn.f32 %f_mean, %f_sumsq, %f_cols;".into());
-                body.push("add.f32 %f_mean, %f_mean, %f_param;".into());
-                body.push("sqrt.rn.f32 %f_std, %f_mean;".into());
-                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_std;".into());
+                body.emit(Line::scalar(Alu::DivF32, "%f_mean", [vreg_op("%f_sumsq"), vreg_op("%f_cols")]));
+                body.emit(Line::scalar(Alu::AddF32, "%f_mean", [vreg_op("%f_mean"), vreg_op("%f_param")]));
+                body.emit(Line::scalar(Alu::SqrtF32, "%f_std", [vreg_op("%f_mean")]));
+                body.emit(Line::scalar(Alu::DivF32, "%f_inv", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_std")]));
             } else {
-                body.push("rcp.approx.ftz.f32 %f_inv_cols, %f_cols;".into());
-                body.push("fma.rn.f32 %f_mean, %f_sumsq, %f_inv_cols, %f_param;".into());
-                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_mean;".into());
+                body.emit(Line::scalar(Alu::RcpFtzF32, "%f_inv_cols", [vreg_op("%f_cols")]));
+                body.emit(Line::scalar(Alu::FmaF32, "%f_mean", [vreg_op("%f_sumsq"), vreg_op("%f_inv_cols"), vreg_op("%f_param")]));
+                body.emit(Line::scalar(Alu::RsqrtFtzF32, "%f_inv", [vreg_op("%f_mean")]));
             }
 
-            let emit_rms_norm_val = |body: &mut Vec<String>| {
+            let emit_rms_norm_val = |body: &mut ins::PtxBody| {
                 emit_load_x(body, "%f_val");
-                body.push("mul.f32 %f_val, %f_val, %f_inv;".into());
+                body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_inv")]));
                 if spec.has_weight {
-                    body.push("add.u64 %rd_wptr, %rd_w, %rd_coff;".into());
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_wptr", [vreg_op("%rd_w"), vreg_op("%rd_coff")]));
                     emit_load_to_f32(body, "%f_w", "%rd_wptr", spec.io_dtype);
-                    body.push("mul.f32 %f_val, %f_val, %f_w;".into());
+                    body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_w")]));
                 }
             };
             if has_fp8_quant {
@@ -487,29 +490,29 @@ pub fn emit_reduction_kernel_with_facts(
             }
 
             // Final pass: normalize (+ optional weight / SiLU gate / dynamic FP8 quantize) and store.
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_pass2:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_exit;".into());
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_pass2".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_exit".into() }));
             emit_rms_norm_val(&mut body);
             emit_epilogue_and_store(&mut body, spec, "%f_val", "%rd_out_row", "%rd_coff");
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_pass2;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_pass2".into() }));
         }
         ReductionKind::LayerNorm => {
             if spec.accurate {
                 // Accurate two-pass centered variance `E[(x - mean)^2]` avoids catastrophic
                 // cancellation in `E[x^2] - E[x]^2` when `|mean| >> std`.
-                body.push("mov.f32 %f_acc0, 0f00000000;".into());
-                body.push("mov.u32 %r_col, %r_tid;".into());
-                body.push("L_ln_mean:".into());
-                body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-                body.push("@%p_done bra L_ln_mean_end;".into());
+                body.emit(Line::scalar(Alu::MovF32, "%f_acc0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+                body.emit(Line::Label("L_ln_mean".into()));
+                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+                body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_ln_mean_end".into() }));
                 emit_load_x(&mut body, "%f_val");
-                body.push("add.f32 %f_acc0, %f_acc0, %f_val;".into());
-                body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-                body.push("bra L_ln_mean;".into());
-                body.push("L_ln_mean_end:".into());
+                body.emit(Line::scalar(Alu::AddF32, "%f_acc0", [vreg_op("%f_acc0"), vreg_op("%f_val")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+                body.emit(Line::instruction(Typed::Bra { target: "L_ln_mean".into() }));
+                body.emit(Line::Label("L_ln_mean_end".into()));
 
                 emit_block_reduce_f32(
                     &mut body,
@@ -520,19 +523,19 @@ pub fn emit_reduction_kernel_with_facts(
                     0,
                     "ln_sum",
                 );
-                body.push("div.rn.f32 %f_mean, %f_sum, %f_cols;".into());
+                body.emit(Line::scalar(Alu::DivF32, "%f_mean", [vreg_op("%f_sum"), vreg_op("%f_cols")]));
 
-                body.push("mov.f32 %f_acc1, 0f00000000;".into());
-                body.push("mov.u32 %r_col, %r_tid;".into());
-                body.push("L_ln_var:".into());
-                body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-                body.push("@%p_done bra L_ln_var_end;".into());
+                body.emit(Line::scalar(Alu::MovF32, "%f_acc1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+                body.emit(Line::Label("L_ln_var".into()));
+                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+                body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_ln_var_end".into() }));
                 emit_load_x(&mut body, "%f_val");
-                body.push("sub.f32 %f_val, %f_val, %f_mean;".into());
-                body.push("fma.rn.f32 %f_acc1, %f_val, %f_val, %f_acc1;".into());
-                body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-                body.push("bra L_ln_var;".into());
-                body.push("L_ln_var_end:".into());
+                body.emit(Line::scalar(Alu::SubF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_mean")]));
+                body.emit(Line::scalar(Alu::FmaF32, "%f_acc1", [vreg_op("%f_val"), vreg_op("%f_val"), vreg_op("%f_acc1")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+                body.emit(Line::instruction(Typed::Bra { target: "L_ln_var".into() }));
+                body.emit(Line::Label("L_ln_var_end".into()));
 
                 emit_block_reduce_f32(
                     &mut body,
@@ -543,23 +546,23 @@ pub fn emit_reduction_kernel_with_facts(
                     slot_b,
                     "ln_sq",
                 );
-                body.push("div.rn.f32 %f_var, %f_sumsq, %f_cols;".into());
-                body.push("add.f32 %f_var, %f_var, %f_param;".into());
-                body.push("sqrt.rn.f32 %f_std, %f_var;".into());
-                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_std;".into());
+                body.emit(Line::scalar(Alu::DivF32, "%f_var", [vreg_op("%f_sumsq"), vreg_op("%f_cols")]));
+                body.emit(Line::scalar(Alu::AddF32, "%f_var", [vreg_op("%f_var"), vreg_op("%f_param")]));
+                body.emit(Line::scalar(Alu::SqrtF32, "%f_std", [vreg_op("%f_var")]));
+                body.emit(Line::scalar(Alu::DivF32, "%f_inv", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_std")]));
             } else {
-                body.push("mov.f32 %f_acc0, 0f00000000;".into());
-                body.push("mov.f32 %f_acc1, 0f00000000;".into());
-                body.push("mov.u32 %r_col, %r_tid;".into());
-                body.push("L_ln_p1:".into());
-                body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-                body.push("@%p_done bra L_ln_p1_end;".into());
+                body.emit(Line::scalar(Alu::MovF32, "%f_acc0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovF32, "%f_acc1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+                body.emit(Line::Label("L_ln_p1".into()));
+                body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+                body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_ln_p1_end".into() }));
                 emit_load_x(&mut body, "%f_val");
-                body.push("add.f32 %f_acc0, %f_acc0, %f_val;".into());
-                body.push("fma.rn.f32 %f_acc1, %f_val, %f_val, %f_acc1;".into());
-                body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-                body.push("bra L_ln_p1;".into());
-                body.push("L_ln_p1_end:".into());
+                body.emit(Line::scalar(Alu::AddF32, "%f_acc0", [vreg_op("%f_acc0"), vreg_op("%f_val")]));
+                body.emit(Line::scalar(Alu::FmaF32, "%f_acc1", [vreg_op("%f_val"), vreg_op("%f_val"), vreg_op("%f_acc1")]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+                body.emit(Line::instruction(Typed::Bra { target: "L_ln_p1".into() }));
+                body.emit(Line::Label("L_ln_p1_end".into()));
 
                 emit_block_reduce_f32(
                     &mut body,
@@ -579,57 +582,57 @@ pub fn emit_reduction_kernel_with_facts(
                     slot_b,
                     "ln_sq",
                 );
-                body.push("rcp.approx.ftz.f32 %f_inv_cols, %f_cols;".into());
-                body.push("mul.f32 %f_mean, %f_sum, %f_inv_cols;".into());
-                body.push("mul.f32 %f_ex2, %f_sumsq, %f_inv_cols;".into());
-                body.push("neg.f32 %f_neg_m, %f_mean;".into());
-                body.push("fma.rn.f32 %f_var, %f_neg_m, %f_mean, %f_ex2;".into());
-                body.push("max.f32 %f_var, %f_var, 0f00000000;".into());
-                body.push("add.f32 %f_var, %f_var, %f_param;".into());
-                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_var;".into());
+                body.emit(Line::scalar(Alu::RcpFtzF32, "%f_inv_cols", [vreg_op("%f_cols")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_mean", [vreg_op("%f_sum"), vreg_op("%f_inv_cols")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_ex2", [vreg_op("%f_sumsq"), vreg_op("%f_inv_cols")]));
+                body.emit(Line::scalar(Alu::NegF32, "%f_neg_m", [vreg_op("%f_mean")]));
+                body.emit(Line::scalar(Alu::FmaF32, "%f_var", [vreg_op("%f_neg_m"), vreg_op("%f_mean"), vreg_op("%f_ex2")]));
+                body.emit(Line::scalar(Alu::MaxF32, "%f_var", [vreg_op("%f_var"), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+                body.emit(Line::scalar(Alu::AddF32, "%f_var", [vreg_op("%f_var"), vreg_op("%f_param")]));
+                body.emit(Line::scalar(Alu::RsqrtFtzF32, "%f_inv", [vreg_op("%f_var")]));
             }
 
-            let emit_ln_norm_val = |body: &mut Vec<String>| {
+            let emit_ln_norm_val = |body: &mut ins::PtxBody| {
                 emit_load_x(body, "%f_val");
-                body.push("sub.f32 %f_val, %f_val, %f_mean;".into());
-                body.push("mul.f32 %f_val, %f_val, %f_inv;".into());
+                body.emit(Line::scalar(Alu::SubF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_mean")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_inv")]));
                 if spec.has_weight {
-                    body.push("add.u64 %rd_wptr, %rd_w, %rd_coff;".into());
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_wptr", [vreg_op("%rd_w"), vreg_op("%rd_coff")]));
                     emit_load_to_f32(body, "%f_w", "%rd_wptr", spec.io_dtype);
-                    body.push("mul.f32 %f_val, %f_val, %f_w;".into());
+                    body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_w")]));
                 }
                 if spec.has_bias {
-                    body.push("add.u64 %rd_bptr, %rd_b, %rd_coff;".into());
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_bptr", [vreg_op("%rd_b"), vreg_op("%rd_coff")]));
                     emit_load_to_f32(body, "%f_b", "%rd_bptr", spec.io_dtype);
-                    body.push("add.f32 %f_val, %f_val, %f_b;".into());
+                    body.emit(Line::scalar(Alu::AddF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_b")]));
                 }
             };
             if has_fp8_quant {
                 emit_fp8_dynamic_scale(&mut body, "ln", &emit_ln_norm_val);
             }
 
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_ln_p2:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_exit;".into());
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_ln_p2".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_exit".into() }));
             emit_ln_norm_val(&mut body);
             emit_epilogue_and_store(&mut body, spec, "%f_val", "%rd_out_row", "%rd_coff");
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_ln_p2;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_ln_p2".into() }));
         }
         ReductionKind::RowSoftmax => {
             // Pass 1: row max.
-            body.push("mov.f32 %f_acc0, 0fff800000;".into()); // -inf
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_sm_max:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_sm_max_end;".into());
+            body.emit(Line::scalar(Alu::MovF32, "%f_acc0", [ins::Operand::Imm(ins::Imm::F32(0xff800000))])); // -inf
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_sm_max".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_sm_max_end".into() }));
             emit_load_x(&mut body, "%f_val");
-            body.push("mul.f32 %f_val, %f_val, %f_param;".into());
-            body.push("max.f32 %f_acc0, %f_acc0, %f_val;".into());
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_sm_max;".into());
-            body.push("L_sm_max_end:".into());
+            body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_param")]));
+            body.emit(Line::scalar(Alu::MaxF32, "%f_acc0", [vreg_op("%f_acc0"), vreg_op("%f_val")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_sm_max".into() }));
+            body.emit(Line::Label("L_sm_max_end".into()));
 
             emit_block_reduce_f32(
                 &mut body,
@@ -641,28 +644,28 @@ pub fn emit_reduction_kernel_with_facts(
                 "sm_max",
             );
             // Guard fully-masked rows (`rmax == -inf`) so `(-inf) - (-inf)` never yields NaN.
-            body.push("setp.eq.f32 %p_all_masked, %f_rmax, 0fff800000;".into());
+            body.emit(Line::scalar(Alu::SetpEqF32, "%p_all_masked", [vreg_op("%f_rmax"), ins::Operand::Imm(ins::Imm::F32(0xff800000))]));
 
             // Pass 2: sum(exp2((val - rmax) * log2(e))).
-            body.push("mov.f32 %f_acc1, 0f00000000;".into());
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_sm_sum:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_sm_sum_end;".into());
+            body.emit(Line::scalar(Alu::MovF32, "%f_acc1", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_sm_sum".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_sm_sum_end".into() }));
             emit_load_x(&mut body, "%f_val");
-            body.push("mul.f32 %f_val, %f_val, %f_param;".into());
-            body.push("sub.f32 %f_val, %f_val, %f_rmax;".into());
-            body.push("selp.f32 %f_val, 0fff800000, %f_val, %p_all_masked;".into());
-            body.push("mul.f32 %f_val, %f_val, 0f3fb8aa3b;".into()); // log2(e)
+            body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_param")]));
+            body.emit(Line::scalar(Alu::SubF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_rmax")]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_val", [ins::Operand::Imm(ins::Imm::F32(0xff800000)), vreg_op("%f_val"), vreg_op("%p_all_masked")]));
+            body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))])); // log2(e)
             if spec.accurate {
-                body.push("ex2.approx.f32 %f_e, %f_val;".into());
+                body.emit(Line::scalar(Alu::Ex2F32, "%f_e", [vreg_op("%f_val")]));
             } else {
-                body.push("ex2.approx.ftz.f32 %f_e, %f_val;".into());
+                body.emit(Line::scalar(Alu::Ex2FtzF32, "%f_e", [vreg_op("%f_val")]));
             }
-            body.push("add.f32 %f_acc1, %f_acc1, %f_e;".into());
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_sm_sum;".into());
-            body.push("L_sm_sum_end:".into());
+            body.emit(Line::scalar(Alu::AddF32, "%f_acc1", [vreg_op("%f_acc1"), vreg_op("%f_e")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_sm_sum".into() }));
+            body.emit(Line::Label("L_sm_sum_end".into()));
 
             emit_block_reduce_f32(
                 &mut body,
@@ -673,24 +676,24 @@ pub fn emit_reduction_kernel_with_facts(
                 slot_b,
                 "sm_sum",
             );
-            body.push("setp.eq.f32 %p_zero_sum, %f_rsum, 0f00000000;".into());
-            body.push("selp.f32 %f_rsum_safe, 0f3f800000, %f_rsum, %p_zero_sum;".into());
+            body.emit(Line::scalar(Alu::SetpEqF32, "%p_zero_sum", [vreg_op("%f_rsum"), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_rsum_safe", [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%f_rsum"), vreg_op("%p_zero_sum")]));
             if !spec.accurate {
-                body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum_safe;".into());
+                body.emit(Line::scalar(Alu::RcpFtzF32, "%f_inv", [vreg_op("%f_rsum_safe")]));
             }
 
-            let emit_sm_norm_val = |body: &mut Vec<String>| {
+            let emit_sm_norm_val = |body: &mut ins::PtxBody| {
                 emit_load_x(body, "%f_val");
-                body.push("mul.f32 %f_val, %f_val, %f_param;".into());
-                body.push("sub.f32 %f_val, %f_val, %f_rmax;".into());
-                body.push("selp.f32 %f_val, 0fff800000, %f_val, %p_all_masked;".into());
-                body.push("mul.f32 %f_val, %f_val, 0f3fb8aa3b;".into());
+                body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_param")]));
+                body.emit(Line::scalar(Alu::SubF32, "%f_val", [vreg_op("%f_val"), vreg_op("%f_rmax")]));
+                body.emit(Line::scalar(Alu::SelpF32, "%f_val", [ins::Operand::Imm(ins::Imm::F32(0xff800000)), vreg_op("%f_val"), vreg_op("%p_all_masked")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_val"), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
                 if spec.accurate {
-                    body.push("ex2.approx.f32 %f_e, %f_val;".into());
-                    body.push("div.rn.f32 %f_val, %f_e, %f_rsum_safe;".into());
+                    body.emit(Line::scalar(Alu::Ex2F32, "%f_e", [vreg_op("%f_val")]));
+                    body.emit(Line::scalar(Alu::DivF32, "%f_val", [vreg_op("%f_e"), vreg_op("%f_rsum_safe")]));
                 } else {
-                    body.push("ex2.approx.ftz.f32 %f_e, %f_val;".into());
-                    body.push("mul.f32 %f_val, %f_e, %f_inv;".into());
+                    body.emit(Line::scalar(Alu::Ex2FtzF32, "%f_e", [vreg_op("%f_val")]));
+                    body.emit(Line::scalar(Alu::MulF32, "%f_val", [vreg_op("%f_e"), vreg_op("%f_inv")]));
                 }
             };
             if has_fp8_quant {
@@ -698,14 +701,14 @@ pub fn emit_reduction_kernel_with_facts(
             }
 
             // Pass 3: normalize and write.
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_sm_out:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_exit;".into());
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_sm_out".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_exit".into() }));
             emit_sm_norm_val(&mut body);
             emit_epilogue_and_store(&mut body, spec, "%f_val", "%rd_out_row", "%rd_coff");
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_sm_out;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_sm_out".into() }));
         }
         ReductionKind::RowSum | ReductionKind::RowMax => {
             let is_max = matches!(spec.kind, ReductionKind::RowMax);
@@ -714,16 +717,16 @@ pub fn emit_reduction_kernel_with_facts(
             } else {
                 BlockReduceOp::Sum
             };
-            body.push(format!("mov.f32 %f_acc0, {};", reduce_op.identity_hex()));
-            body.push("mov.u32 %r_col, %r_tid;".into());
-            body.push("L_red_p1:".into());
-            body.push("setp.ge.u32 %p_done, %r_col, %r_cols;".into());
-            body.push("@%p_done bra L_red_p1_end;".into());
+            body.emit(Line::scalar(Alu::MovF32, "%f_acc0", [ins::Operand::Imm(ins::Imm::F32(reduce_op.identity().to_bits()))]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op("%r_tid")]));
+            body.emit(Line::Label("L_red_p1".into()));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), vreg_op("%r_cols")]));
+            body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_red_p1_end".into() }));
             emit_load_x(&mut body, "%f_val");
-            body.push(format!("{} %f_acc0, %f_acc0, %f_val;", reduce_op.inst()));
-            body.push(format!("add.u32 %r_col, %r_col, {stride};"));
-            body.push("bra L_red_p1;".into());
-            body.push("L_red_p1_end:".into());
+            body.emit(Line::scalar(reduce_op.scalar(), "%f_acc0", [vreg_op("%f_acc0"), vreg_op("%f_val")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(stride as u64)]));
+            body.emit(Line::instruction(Typed::Bra { target: "L_red_p1".into() }));
+            body.emit(Line::Label("L_red_p1_end".into()));
 
             emit_block_reduce_f32(
                 &mut body,
@@ -734,20 +737,20 @@ pub fn emit_reduction_kernel_with_facts(
                 0,
                 "red",
             );
-            body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-            body.push("@!%p_t0 bra L_exit;".into());
-            body.push(format!("mul.wide.u32 %rd_row_out_off, %r_row, {elem_bytes};"));
-            body.push("add.u64 %rd_optr, %rd_out, %rd_row_out_off;".into());
+            body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
+            body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_exit".into() }));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_row_out_off", [vreg_op("%r_row"), imm(elem_bytes as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_optr", [vreg_op("%rd_out"), vreg_op("%rd_row_out_off")]));
             emit_store_from_f32(&mut body, "%rd_optr", "%f_res_out", spec.io_dtype);
         }
     }
 
-    body.push("L_exit:".into());
+    body.emit(Line::Label("L_exit".into()));
     if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
+        body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
+        body.emit(Line::instruction(Typed::LaunchDependents));
     }
-    body.push("ret;".into());
+    body.emit(Line::instruction(Typed::Ret));
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -815,7 +818,7 @@ pub fn emit_reduction_kernel_with_facts(
         },
         extern_shared_sym: Some("smem_reduce".into()),
         reg_decls,
-        body: body.into(),
+        body,
     };
 
     certify_kernel(Emitter::Reduction, facts, plan, 0, kernel, formal_abi)
@@ -931,7 +934,7 @@ fn build_reduction_formal_abi(
 }
 
 fn emit_epilogue_and_store(
-    body: &mut Vec<String>,
+    body: &mut ins::PtxBody,
     spec: ReductionSpec,
     val_reg: &str,
     out_row_reg: &str,
@@ -939,43 +942,43 @@ fn emit_epilogue_and_store(
 ) {
     match spec.epilogue {
         ReductionEpilogue::Plain => {
-            body.push(format!("add.u64 %rd_optr, {out_row_reg}, {coff_reg};"));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_optr", [vreg_op(out_row_reg), vreg_op(coff_reg)]));
             emit_store_from_f32(body, "%rd_optr", val_reg, spec.io_dtype);
         }
         ReductionEpilogue::SiluGate => {
-            body.push(format!("add.u64 %rd_gptr, %rd_gate_row, {coff_reg};"));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_gptr", [vreg_op("%rd_gate_row"), vreg_op(coff_reg)]));
             emit_load_to_f32(body, "%f_gate", "%rd_gptr", spec.io_dtype);
             // silu(g) = g / (1 + exp(-g)); guard g <= -88.0 (0fc2b00000) so g = -inf yields 0.0 not NaN.
-            body.push("setp.le.f32 %p_sig_zero, %f_gate, 0fc2b00000;".into());
-            body.push("neg.f32 %f_sig, %f_gate;".into());
-            body.push("mul.f32 %f_sig, %f_sig, 0f3fb8aa3b;".into());
+            body.emit(Line::scalar(Alu::SetpLeF32, "%p_sig_zero", [vreg_op("%f_gate"), ins::Operand::Imm(ins::Imm::F32(0xc2b00000))]));
+            body.emit(Line::scalar(Alu::NegF32, "%f_sig", [vreg_op("%f_gate")]));
+            body.emit(Line::scalar(Alu::MulF32, "%f_sig", [vreg_op("%f_sig"), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
             if spec.accurate {
-                body.push("ex2.approx.f32 %f_sig, %f_sig;".into());
-                body.push("add.f32 %f_sig, %f_sig, 0f3f800000;".into());
-                body.push("div.rn.f32 %f_sig, %f_gate, %f_sig;".into());
+                body.emit(Line::scalar(Alu::Ex2F32, "%f_sig", [vreg_op("%f_sig")]));
+                body.emit(Line::scalar(Alu::AddF32, "%f_sig", [vreg_op("%f_sig"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
+                body.emit(Line::scalar(Alu::DivF32, "%f_sig", [vreg_op("%f_gate"), vreg_op("%f_sig")]));
             } else {
-                body.push("ex2.approx.ftz.f32 %f_sig, %f_sig;".into());
-                body.push("add.f32 %f_sig, %f_sig, 0f3f800000;".into());
-                body.push("rcp.approx.ftz.f32 %f_sig, %f_sig;".into());
-                body.push("mul.f32 %f_sig, %f_gate, %f_sig;".into());
+                body.emit(Line::scalar(Alu::Ex2FtzF32, "%f_sig", [vreg_op("%f_sig")]));
+                body.emit(Line::scalar(Alu::AddF32, "%f_sig", [vreg_op("%f_sig"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
+                body.emit(Line::scalar(Alu::RcpFtzF32, "%f_sig", [vreg_op("%f_sig")]));
+                body.emit(Line::scalar(Alu::MulF32, "%f_sig", [vreg_op("%f_gate"), vreg_op("%f_sig")]));
             }
-            body.push("selp.f32 %f_sig, 0f00000000, %f_sig, %p_sig_zero;".into());
-            body.push(format!("mul.f32 {val_reg}, {val_reg}, %f_sig;"));
-            body.push(format!("add.u64 %rd_optr, {out_row_reg}, {coff_reg};"));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_sig", [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%f_sig"), vreg_op("%p_sig_zero")]));
+            body.emit(Line::scalar(Alu::MulF32, val_reg, [vreg_op(val_reg), vreg_op("%f_sig")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_optr", [vreg_op(out_row_reg), vreg_op(coff_reg)]));
             emit_store_from_f32(body, "%rd_optr", val_reg, spec.io_dtype);
         }
         ReductionEpilogue::RowQuantizeFp8E4M3 => {
             // `%f_qscale = 448.0 / max(row_absmax, 1e-12)` was computed & stored to `scale_out[row]`
             // by `emit_fp8_dynamic_scale`; quantize each element cleanly into clamped FP8 E4M3.
-            body.push(format!("mul.f32 {val_reg}, {val_reg}, %f_qscale;"));
-            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {val_reg}, {val_reg};"));
-            body.push("mov.b16 %uh0, %h0;".into());
-            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+            body.emit(Line::scalar(Alu::MulF32, val_reg, [vreg_op(val_reg), vreg_op("%f_qscale")]));
+            body.emit(Line::scalar(Alu::CvtE4m3x2F32, "%h0", [vreg_op(val_reg), vreg_op(val_reg)]));
+            body.emit(Line::scalar(Alu::MovB16, "%uh0", [vreg_op("%h0")]));
+            body.emit(Line::scalar(Alu::CvtU32U16, "%r_cvt", [vreg_op("%uh0")]));
             // Byte offset: row * cols + col
-            body.push("add.u64 %rd_optr, %rd_out, %rd_row_el;".into());
-            body.push("cvt.u64.u32 %rd_gptr, %r_col;".into());
-            body.push("add.u64 %rd_optr, %rd_optr, %rd_gptr;".into());
-            body.push("st.global.u8 [%rd_optr], %r_cvt;".into());
+            body.emit(Line::scalar(Alu::AddU64, "%rd_optr", [vreg_op("%rd_out"), vreg_op("%rd_row_el")]));
+            body.emit(Line::scalar(Alu::CvtU64U32, "%rd_gptr", [vreg_op("%r_col")]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_optr", [vreg_op("%rd_optr"), vreg_op("%rd_gptr")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::U8, src: vec![vreg_op("%r_cvt")], addr: ins::Addr::from("%rd_optr") }));
         }
     }
 }

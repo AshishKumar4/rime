@@ -12,7 +12,7 @@
 //!   CTA `RowSums` reduction with convergent warp-0 lane-parallel stores.
 
 use super::{
-    TmemSlice, builder::{Projected, Site as ProjectionSite}, tma_ring::RingBinding,
+    TmemSlice, builder::Reduction, tma_ring::RingBinding,
     order::{emit_column_mask, emit_whole_tile_pred, emit_warp_all_visible}, transfer::emit_packed_store,
 };
 use crate::codegen::cute::{self, copy::{emit_tmem_ld_issue_at, emit_tmem_row_at, emit_pack_bf16_quads}};
@@ -4459,8 +4459,8 @@ fn load_statistics(body: &mut impl ins::EmitPtx, ty: PtxTy, bank: &str, base: &s
     }
 }
 
-fn emit_column_stats_preload(body: &mut Vec<Line>, spec: &Projected<'_>, col8: u32) {
-    if !spec.softcap {
+fn emit_column_stats_preload(body: &mut Vec<Line>, spec: &Reduction<'_>, col8: u32) {
+    if spec.transform.saturation.is_none() {
         load_statistics(body, PtxTy::B64, "%rd_l", "%r_st_addr", col8);
         if spec.residual {
             load_statistics(body, PtxTy::B64, "%rd_lt", "%r_st_addr", col8 + 128);
@@ -4469,7 +4469,7 @@ fn emit_column_stats_preload(body: &mut Vec<Line>, spec: &Projected<'_>, col8: u
 }
 fn emit_paired_chunks(
     body: &mut Vec<Line>,
-    spec: &Projected<'_>,
+    spec: &Reduction<'_>,
     ex2: Alu,
     tag: &str,
     waits: &mut Vec<Line>, peer: bool,
@@ -4571,7 +4571,7 @@ fn mask_probability(body: &mut impl crate::codegen::inst::EmitPtx, col: u32, lan
 /// Apply visibility and singleton-gradient masking to an eight-column panel.
 fn emit_column_mask_8col(
     body: &mut Vec<Line>,
-    spec: &Projected<'_>,
+    spec: &Reduction<'_>,
     q_base_reg: &str,
     reg_off: u32,
     col8: u32,
@@ -4579,8 +4579,8 @@ fn emit_column_mask_8col(
     for i in 0..8u32 {
         let col = col8 + i;
         mask_probability(body, col, i);
-        if spec.output_only {
-            zero_singleton_gradient(body, spec.mask, q_base_reg, col, &format!("%f_dp{}", reg_off + i));
+        if spec.transform.zero_singleton {
+            zero_singleton_gradient(body, spec.axes.mask, q_base_reg, col, &format!("%f_dp{}", reg_off + i));
         }
     }
 }
@@ -4589,14 +4589,14 @@ fn emit_column_mask_8col(
 /// When no scalar softcap derivative is needed, pack each pair into one f32x2 operation.
 fn emit_column_8col_alu(
     body: &mut Vec<Line>,
-    spec: &Projected<'_>,
+    spec: &Reduction<'_>,
     ex2: Alu,
     q_base_reg: &str,
     reg_off: u32,
     col8: u32,
     skip_mask_lbl: Option<&str>,
 ) {
-    if !spec.softcap {
+    if spec.transform.saturation.is_none() {
         for p in 0..4u32 {
             let c = reg_off + p * 2;
             body.emit(Line::instruction(Typed::Pack { wide: true, dst: format!("%rd_v{p}").into(), srcs: vec![format!("%f_s{c}").into(), format!("%f_s{}", c + 1).into()] }));
@@ -4627,14 +4627,14 @@ fn emit_column_8col_alu(
         }
         if let Some(skip_lbl) = skip_mask_lbl {
             body.emit(Line::guarded("%p_vm", false, Typed::Bra { target: skip_lbl.to_string() }));
-            if spec.output_only {
+            if spec.transform.zero_singleton {
                 for p in 0..4u32 {
                     let c = reg_off + p * 2;
                     body.emit(Line::instruction(Typed::Unpack { wide: true, dst: vec![format!("%f_dp{c}").into(), format!("%f_dp{}", c + 1).into()], src: format!("%rd_v{p}").into() }));
                 }
             }
             emit_column_mask_8col(body, spec, q_base_reg, reg_off, col8);
-            if spec.output_only {
+            if spec.transform.zero_singleton {
                 for p in 0..4u32 {
                     let c = reg_off + p * 2;
                     body.emit(Line::instruction(Typed::Pack { wide: true, dst: format!("%rd_v{p}").into(), srcs: vec![format!("%f_dp{c}").into(), format!("%f_dp{}", c + 1).into()] }));
@@ -4667,9 +4667,9 @@ fn emit_column_8col_alu(
     for i in 0..8u32 {
         let c = reg_off + i;
         body.emit(Line::scalar(Alu::MulRnF32, &format!("%f_s{c}"), [vreg_op(&format!("%f_s{c}")), vreg_op("%f_scale")]));
-        emit_softcap_z(body, spec.exact_softcap, &format!("%f_s{c}"), "%f_sc_z");
+        emit_softcap_z(body, spec.transform.saturation == Some(true), &format!("%f_s{c}"), "%f_sc_z");
         emit_softcap_from_z_f32(
-            body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), spec.exact_softcap,
+            body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), spec.transform.saturation == Some(true),
         );
         body.emit(Line::scalar(Alu::AddF32, &format!("%f_p{i}"), [vreg_op(&format!("%f_s{c}")), vreg_op(&format!("%f_l{i}"))]));
         if spec.residual {
@@ -4698,7 +4698,7 @@ type PairedStores = (u32, u32, Option<u32>);
 
 pub(super) fn emit_fragment_reduction(
     body: &mut Vec<Line>,
-    spec: &Projected<'_>,
+    spec: &Reduction<'_>,
     (kind, op_idx, src_v, dst_v): (ReduceKind, usize, &TensorView, &TensorView),
     (p_view_info, reg_width): (Option<(BufferId, ScalarDType)>, Option<u32>),
     [s_slice, aux_slice, dst_slice, saved_slice]: [Option<&TmemSlice>; 4],
@@ -4737,11 +4737,13 @@ pub(super) fn emit_fragment_reduction(
                 req_sl(aux_slice, "pullback requires TMEM dp_view slice")?,
                 req_sl(dst_slice, "pullback requires TMEM dst slice")?,
             );
-            let fast_vis = spec.fast_mask;
-            let dq_unmasked = fast_vis && !spec.sparse_mask;
+            let fast_vis = spec.transform.vector_mask;
+            let dq_unmasked = fast_vis && !spec.sparse;
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, false);
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, false);
-            spec.effects.apply(body, ProjectionSite::RowMask(op_idx))?;
+            let predicate = spec.transform.predicate.as_ref().ok_or_else(||
+                ScheduleLowerError::Emit(format!("missing row predicate for {op_idx}")))?;
+            (predicate.begin)(body, op_idx);
             if dq_unmasked {
                 emit_warp_all_visible(body);
             }
@@ -4766,7 +4768,7 @@ pub(super) fn emit_fragment_reduction(
                         if !fast_vis {
                             body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), imm(col as u64)]));
                         }
-                        spec.effects.apply(body, ProjectionSite::Column { op: op_idx, column: col })?;
+                        (predicate.element)(body, col);
                     }
                     if dq_unmasked {
                         body.emit(Line::Label(format!("L_TDQ_NM_{op_idx}_{half}_{g8}")));
@@ -4828,7 +4830,7 @@ pub(super) fn emit_fragment_reduction(
                             body.emit(Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op(k_reg), vreg_op("%r_seq_kv")]));
                             body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_q_tok"), vreg_op("%r_seq_q")]));
                             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
-                            match spec.mask {
+                            match spec.axes.mask {
                                 TileMask::Full => {}
                                 TileMask::LowerTriangle => body.emit_all([
                                     Line::scalar(Alu::SetpLeU32, "%p_m2", [vreg_op(k_reg), vreg_op("%r_q_tok")]),
@@ -4867,7 +4869,7 @@ pub(super) fn emit_fragment_reduction(
             let unpack_p = p_dt != ScalarDType::F32;
             let p_bank = format!("%{}_rv{p_vid}_", if unpack_p { "r" } else { "f" });
             emit_stats_addr(body, "%r_d_addr", d_ring, Some("%r_q_col_off"))?;
-            if spec.output_only && !unpack_p {
+            if spec.transform.zero_singleton && !unpack_p {
                 emit_whole_tile_pred(body, spec);
             }
             for g in 0..s_groups {
@@ -4883,10 +4885,10 @@ pub(super) fn emit_fragment_reduction(
                     }
                     for (i, d_r, p_reg, col_d) in [(i0, "%f_l0", "%f_lt0", 0u32), (i1, "%f_l1", "%f_lt1", 1u32)] {
                         body.emit(Line::scalar(Alu::AddF32, &format!("{dp_bank}{i}"), [vreg_op(&format!("{dp_bank}{i}")), vreg_op(d_r)]));
-                        if spec.output_only {
+                        if spec.transform.zero_singleton {
                             let skip = format!("L_HP2_SG_{op_idx}_{g}_{i}");
                             body.emit(Line::guarded("%p_whole", false, Typed::Bra { target: skip.to_string() }));
-                            match spec.mask {
+                            match spec.axes.mask {
                                 TileMask::Full => body.emit(Line::guarded("%p_kv_le1", false, Typed::Scalar { op: Alu::MovF32, dst: format!("{dp_bank}{i}").into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] })),
                                 TileMask::LowerBand { width: 1 } => body.emit(Line::scalar(Alu::MovF32, &format!("{dp_bank}{i}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))])),
                                 TileMask::LowerTriangle | TileMask::LowerBand { .. } => {
@@ -4895,7 +4897,7 @@ pub(super) fn emit_fragment_reduction(
                                     body.emit(Line::scalar(Alu::AddU32, "%r_q_tok", [vreg_op("%r_q_tok"), vreg_op("%r_step_a")]));
                                     body.emit(Line::scalar(Alu::SetpEqU32, "%p_m2", [vreg_op("%r_q_tok"), imm(0)]));
                                     body.emit(Line::scalar(Alu::OrPred, "%p_m2", [vreg_op("%p_m2"), vreg_op("%p_kv_le1")]));
-                                    if matches!(spec.mask, TileMask::LowerBand { .. }) {
+                                    if matches!(spec.axes.mask, TileMask::LowerBand { .. }) {
                                         body.emit(Line::scalar(Alu::SetpGeU32, "%p_mask", [vreg_op("%r_q_tok"), vreg_op("%r_sg_cut")]));
                                         body.emit(Line::scalar(Alu::OrPred, "%p_m2", [vreg_op("%p_m2"), vreg_op("%p_mask")]));
                                     }
@@ -4973,7 +4975,7 @@ pub(super) fn emit_fragment_reduction(
                     body.emit(Line::instruction(Typed::Pack { wide: true, dst: format!("%rd_v{p}").into(), srcs: vec![format!("%f_s{c}").into(), format!("%f_s{}", c + 1).into()] }));
                     body.emit(Line::scalar(Alu::AddF32x2, &format!("%rd_v{p}"), [vreg_op(&format!("%rd_v{p}")), vreg_op(&format!("%rd_l{p}"))]));
                 }
-                if spec.output_only {
+                if spec.transform.zero_singleton {
                     let skip_lbl = format!("L_128_SG_{op_idx}_{c8}");
                     body.emit(Line::guarded("%p_vm", false, Typed::Bra { target: skip_lbl.to_string() }));
                     for p in 0..4u32 {
@@ -4982,7 +4984,7 @@ pub(super) fn emit_fragment_reduction(
                     }
                     for i in 0..8u32 {
                         let col = c8 + i;
-                        zero_singleton_gradient(body, spec.mask, "%r_q_tok", col, &format!("%f_s{col}"));
+                        zero_singleton_gradient(body, spec.axes.mask, "%r_q_tok", col, &format!("%f_s{col}"));
                     }
                     for p in 0..4u32 {
                         let c = c8 + p * 2;
@@ -5080,8 +5082,8 @@ pub(super) fn emit_fragment_reduction(
                     for i in 0..8u32 {
                         let c = r0 + i;
                         body.emit(Line::scalar(Alu::MulRnF32, &format!("%f_s{c}"), [vreg_op(&format!("%f_s{c}")), vreg_op("%f_scale")]));
-                        emit_softcap_z(body, spec.exact_softcap, &format!("%f_s{c}"), "%f_sc_z");
-                        emit_softcap_from_z_f32(body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), spec.exact_softcap);
+                        emit_softcap_z(body, spec.transform.saturation == Some(true), &format!("%f_s{c}"), "%f_sc_z");
+                        emit_softcap_from_z_f32(body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), spec.transform.saturation == Some(true));
                         body.emit(Line::scalar(Alu::AddF32, &format!("%f_p{i}"), [vreg_op(&format!("%f_s{c}")), vreg_op(&format!("%f_l{i}"))]));
                         if spec.residual {
                             body.emit(Line::scalar(Alu::AddF32, &format!("%f_p{i}"), [vreg_op(&format!("%f_p{i}")), vreg_op(&format!("%f_lt{i}"))]));

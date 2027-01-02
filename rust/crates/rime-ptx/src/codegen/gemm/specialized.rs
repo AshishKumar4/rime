@@ -7,14 +7,14 @@ use crate::codegen::hooks::{
     Index as HookIndex, Unary as HookUnary,
 };
 use rime_schedule::ir::{MemorySpace, PrecisionMode, ScalarDType};
-use rime_schedule::tile_graph::{GridRemap, TiledProgram, TiledScheduleLowerer};
+use rime_schedule::tile_graph::{GridRemap, TiledProgram};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
     GridDimRule, ScalarParamRule, ScratchFactor, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
-use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer};
+use crate::codegen::cute::schedule::{LoweredSchedule, lower_tiled_schedule};
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, epilogue_side_elem_bytes, legalize_gemm_aux_request,
     legalize_gemm_isa_request,
@@ -94,21 +94,20 @@ fn batched_tma_aligned(spec: BatchedGemmSpec) -> bool {
     a_inner.is_multiple_of(tma_align) && b_inner.is_multiple_of(tma_align)
 }
 
-/// Lowers a verified [`TiledProgram`] through [`NvidiaPtxLowerer::lower_tiled`], returning the
+/// Lowers a verified [`TiledProgram`] through [`lower_tiled_schedule`], returning the
 /// synchronized [`PlannedGemmKernel`] (with `starts`/`ptx_blake3` cleared to match `certify_kernel`
 /// plan-vs-emit contracts) alongside the [`LoweredSchedule`].
 #[allow(clippy::too_many_arguments)]
 fn lower_specialized_tiled(
     prog: &TiledProgram,
-    target_sm: TargetSm,
+    facts: NvidiaTargetFacts,
     isa_plan: crate::codegen::legalize::LegalizedIsaPlan,
     mut plan: GemmLaunchPlan,
     exec_family: ProductPath,
     b_kn_swz: Option<SwizzleMode>,
     ret_dims: &[[DimConstraint; 5]],
 ) -> Result<(PlannedGemmKernel, LoweredSchedule), EmitError<GemmPlanError>> {
-    let mut lowered = NvidiaPtxLowerer
-        .lower_tiled(prog, &target_sm)
+    let mut lowered = lower_tiled_schedule(prog, facts)
         .map_err(|e| EmitError::Internal(format!("specialized tiled lowering failed: {e:?}")))?;
     for (ret_spec, &dims) in lowered.abi.ret_specs.iter_mut().zip(ret_dims) {
         ret_spec.dims = dims;
@@ -130,7 +129,7 @@ fn lower_specialized_tiled(
     plan_abi.ptx_blake3 = [0u8; 32];
     plan_abi.starts = Default::default();
     let planned = PlannedGemmKernel {
-        target_sm,
+        target_sm: facts.target_sm,
         isa_plan,
         launch_plan: Some(plan),
         exec_family,
@@ -423,7 +422,7 @@ fn prepare_syrk_tiled(
     } else {
         [eq_m, eq_m, DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos]
     };
-    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, a_km_swz, &[syrk_ret_dims])
+    lower_specialized_tiled(&prog, facts, isa_plan, plan, exec_family, a_km_swz, &[syrk_ret_dims])
 }
 
 /// Plans symmetric `C = A @ A^T` or `A^T @ A` (2D or 3D batched) under explicit
@@ -690,7 +689,7 @@ fn prepare_chained_gemm_tiled(
             ]
         })
         .collect();
-    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, None, &chained_ret_dims)
+    lower_specialized_tiled(&prog, facts, isa_plan, plan, exec_family, None, &chained_ret_dims)
 }
 
 /// Plans shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`] without running `audit_protocol`.
@@ -1006,7 +1005,7 @@ fn prepare_batched_gemm_tiled(
             DimConstraint::AnyPos,
         ]]
     };
-    lower_specialized_tiled(&prog, spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, &ret_dims)
+    lower_specialized_tiled(&prog, facts, isa_plan, plan, exec_family, b_kn_swz, &ret_dims)
 }
 
 /// Plans 3D Batched GEMM under explicit [`NvidiaTargetFacts`] without running `audit_protocol`.
@@ -1832,6 +1831,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn specialized_products_retain_supplied_physical_limits() {
+        // This code target has no corresponding catalog generation.
+        let target_sm = TargetSm::Sm110a;
+        let facts = NvidiaTargetFacts {
+            target_sm, multiprocessors: 73, ..NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap()
+        };
+        let spec = SyrkSpec {
+            target_sm, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::F32,
+            batch: None, m: 256, k: 128, a_km: true, accumulate: false, uses_pdl: false, requested_tile: 0,
+        };
+        let (_, k) = prepare_syrk_tiled(spec, facts).unwrap();
+        assert_eq!(k.module.target_sm, target_sm);
+        assert!(k.smem_bytes > 0);
+        let limited = NvidiaTargetFacts { max_smem_bytes: 0, ..facts };
+        assert!(prepare_syrk_tiled(spec, limited).is_err());
     }
 
     #[test]

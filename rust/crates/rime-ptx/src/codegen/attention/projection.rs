@@ -4,10 +4,10 @@ use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, s
 use crate::codegen::ir::PtxType as PtxTy;
 use rime_schedule::ir::{BufferId, MemorySpace, ScheduleOp};
 use crate::codegen::inst::{EmitPtx, Imm, Operand, PtxStmt, ScalarOp, register};
-use rime_schedule::tile_graph::{FragmentMap, ReduceKind, TileMask, TileOpAttachment, TileProjection};
+use rime_schedule::tile_graph::{FragmentMap, ReduceKind, TileMask, TileOpAttachment, IterationAxes};
 use crate::codegen::cute::schedule::{
     PtxLaunchInterface, ScheduleLowerError, builder as tb,
-    builder::{Effects, Site, FragmentSource, LaneLayout, lane_layout}, order::IndexSlots,
+    builder::{Bindings, OperandBinding, Predicate, RowTransform, FragmentSource, LaneLayout, lane_layout}, order::IndexSlots,
 };
 use crate::codegen::cute::copy::emit_tmem_row_at;
 use crate::codegen::ir::{PtxRegDecl, PtxType};
@@ -31,8 +31,15 @@ pub(crate) struct Outputs {
     pub query: Option<BufferId>,
 }
 
-pub(super) fn tile(spec: &AttentionCodegenSpec) -> TileProjection {
-    TileProjection {
+pub(super) fn group_index(spec: &AttentionCodegenSpec) -> crate::codegen::cute::schedule::order::GroupIndex {
+    crate::codegen::cute::schedule::order::GroupIndex {
+        width: spec.gqa_ratio, groups: spec.bwd_gqa_group(), batch_stride: spec.surface.heads,
+        packed: spec.packed_heads > 1, split: spec.bwd_gqa_splits() > 1, separate: spec.reads_rows(),
+    }
+}
+
+pub(super) fn axes(spec: &AttentionCodegenSpec) -> IterationAxes {
+    IterationAxes {
         mask: match spec.walk_mask() {
             AttentionMask::Full => TileMask::Full,
             AttentionMask::Causal => TileMask::LowerTriangle,
@@ -41,12 +48,10 @@ pub(super) fn tile(spec: &AttentionCodegenSpec) -> TileProjection {
         tile_rows: spec.block_q,
         packed: spec.packed_heads, group: spec.bwd_gqa_group(),
         walk_columns: spec.walks_keys(), max_tiles: spec.most_tiles(),
-        uses_pdl: spec.uses_pdl, accurate: spec.surface.accurate, output_only: spec.surface.output_only,
-        softcap: spec.softcap, exact_softcap: attn::exact_softcap(spec), residual: spec.keeps_tail(),
-        fast_mask: bwd_uses_fast_vis(spec), sparse_mask: spec.surface.spans.is_some_and(|s| s.bits),
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Surface<'a> {
     spec: &'a AttentionCodegenSpec,
     plan: &'a PlannedTiledSchedule,
@@ -57,16 +62,14 @@ impl<'a> Surface<'a> {
         Self { spec, plan }
     }
 
-    pub(super) fn launch(&self, planned: &PlannedAttentionKernel) -> Result<PtxLaunchInterface, ScheduleLowerError> {
+    pub(super) fn launch(&self, planned: &PlannedAttentionKernel) -> Result<PtxLaunchInterface<'a>, ScheduleLowerError> {
         let spec = self.spec;
         let pt = self.plan;
         let schedule = &pt.program.schedule;
         let placement = &pt.placement;
-        let mut effects = Effects::default();
-        let mut code = Vec::new();
-        let mut bind = |site, body: &mut Vec<Line>, release| effects.bind(site, std::mem::take(body), release);
+        let surface = *self;
         let mut layouts = std::collections::BTreeSet::new();
-        let mut lanes = std::collections::BTreeSet::new();
+        let mut operands = Vec::with_capacity(schedule.ops.len());
         let views = schedule.views.iter().map(|v| (v.id, v)).collect::<std::collections::BTreeMap<_, _>>();
         let dom = pt.program.op_attachments.values().find_map(|a| match a.unwrap_wrappers() {
             Some(TileOpAttachment::LoopDomain(d)) if d.runtime_bounded => Some(*d),
@@ -78,18 +81,6 @@ impl<'a> Surface<'a> {
             _ => None,
         }).and_then(|id| placement.smem.get(&id).copied());
         let scratch = pt.aux_smem_view.and_then(|id| placement.smem.get(&id).copied()).unwrap_or(0);
-        emit_attention_prologue(&mut code, spec, (schedule.block[0], scratch, schedule.cta_group, placement.issuer));
-        bind(Site::Grid, &mut code, None)?;
-        if !dom.projection.walk_columns {
-            super::bwd::emit_query_group(&mut code, spec, register("%r_bid_bh"), ("%r_bid_bh", "%r_q_head"));
-            bind(Site::Group, &mut code, None)?;
-        }
-        if sparse {
-            super::bwd::emit_query_group(&mut code, spec, imm(0), ("%r_bid_bh", "%r_q_head"));
-            bind(Site::BatchOrigin, &mut code, None)?;
-            surface::emit_span_bit_pointers(&mut code, spec);
-            bind(Site::MaskAddress, &mut code, None)?;
-        }
         let mut inside = false;
         for (i, op) in schedule.ops.iter().enumerate() {
             match op {
@@ -97,60 +88,58 @@ impl<'a> Surface<'a> {
                 ScheduleOp::LoopEnd { .. } => inside = false,
                 _ => {}
             }
-            let role = op.role();
-            let idx = schedule.roles.iter().position(|r| r.id == role)
-                .ok_or_else(|| ScheduleLowerError::Emit(format!("unknown role {role}")))?;
-            if let Some(layout) = lane_layout(&pt.program, i, &views, inside)
-                && lanes.insert((role, layout))
-            {
-                let first = schedule.roles[..idx].iter().map(|r| r.threads).sum();
-                self.lanes(&mut code, layout, first, peer, sparse);
-                layouts.insert(layout);
-                bind(Site::Lanes { role, layout }, &mut code, None)?;
-            }
-            match (op, pt.program.op_attachment(i)) {
-                (ScheduleOp::Reduce { src, axis: 1, .. }, Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxPullback { .. }))) => {
-                    surface::emit_span_bits(&mut code, spec, "0", "%r_kv_base", None);
-                    emit_build_tile_vis_mask(&mut code, spec, BwdSkipSmem::of(spec, IndexSlots::at(scratch).slots_off, 128), &format!("TDQ_{i}"));
-                    bind(Site::RowMask(i), &mut code, None)?;
-                    for column in 0..views[src].shape[1] as u32 {
-                        let reg = format!("%f_s{}", column % 32);
-                        let pred = emit_bwd_col_vis(&mut code, spec, column, &reg);
-                        code.emit(PtxStmt::scalar(ScalarOp::SelpF32, &reg, [
-                            register(&reg), Operand::Imm(Imm::F32(0)), register(pred),
-                        ]));
-                        bind(Site::Column { op: i, column }, &mut code, None)?;
-                    }
+            if let Some(layout) = lane_layout(&pt.program, i, &views, inside) { layouts.insert(layout); }
+            let binding = match (op, pt.program.op_attachment(i)) {
+                (ScheduleOp::Reduce { axis, .. }, Some(TileOpAttachment::Reduce(
+                    ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. },
+                ))) => {
+                    let predicate = (*axis == 1).then(|| Predicate {
+                        begin: Box::new(move |body, op| {
+                            surface::emit_span_bits(body, spec, "0", "%r_kv_base", None);
+                            emit_build_tile_vis_mask(body, spec, BwdSkipSmem::of(spec, IndexSlots::at(scratch).slots_off, 128), &format!("TDQ_{op}"));
+                        }),
+                        element: Box::new(move |body, column| {
+                            let reg = format!("%f_s{}", column % 32);
+                            let pred = emit_bwd_col_vis(body, spec, column, &reg);
+                            body.emit(PtxStmt::scalar(ScalarOp::SelpF32, &reg, [
+                                register(&reg), Operand::Imm(Imm::F32(0)), register(pred),
+                            ]));
+                        }),
+                    });
+                    OperandBinding::Reduction(RowTransform {
+                        saturation: spec.softcap.then(|| attn::exact_softcap(spec)),
+                        zero_singleton: spec.surface.output_only, vector_mask: bwd_uses_fast_vis(spec), predicate,
+                    })
                 }
-                (ScheduleOp::AsyncCopy { .. }, Some(TileOpAttachment::FragmentCopy {
-                    map: FragmentMap::InterleaveRows { offset }, ..
-                })) => {
-                    let row = if *offset == 0 { "%r_q" } else { "%r_q_half" };
-                    emit_kf_stats_stage_store(&mut code, spec, (row, "%r_bid_bh"), &format!("P64ST_{i}"));
-                    bind(Site::Interleave(i), &mut code, None)?;
-                }
+                (_, Some(TileOpAttachment::FragmentCopy { map: FragmentMap::InterleaveRows { .. }, .. })) =>
+                    OperandBinding::Interleave(Box::new(move |body, (op, offset)| {
+                        let row = if offset == 0 { "%r_q" } else { "%r_q_half" };
+                        emit_kf_stats_stage_store(body, spec, (row, "%r_bid_bh"), &format!("P64ST_{op}"));
+                    })),
                 (ScheduleOp::AsyncCopy { src, dst, .. }, Some(TileOpAttachment::FragmentCopy { .. }))
-                    if views[dst].space == MemorySpace::Gmem =>
-                {
-                    let source = match views[src].space {
-                        MemorySpace::Smem => FragmentSource::Shared { barrier: idx + 1, threads: schedule.roles[idx].threads },
-                        MemorySpace::Reg => FragmentSource::Registers(*src),
-                        MemorySpace::Tmem => FragmentSource::Tensor {
-                            column: *placement.tmem.get(&i).ok_or_else(|| ScheduleLowerError::Emit(format!("unplaced drain {i}")))?,
-                            group: schedule.cta_group, depth: Some(0),
-                        },
-                        _ => continue,
-                    };
-                    let release = self.store(&mut code, *dst, source, i);
-                    bind(Site::Store { op: i, view: *dst, source }, &mut code, release)?;
-                }
-                _ => {}
-            }
+                    if views[dst].space == MemorySpace::Gmem => {
+                        let view = *dst;
+                        OperandBinding::Drain {
+                            view, source: views[src].space,
+                            emit: Box::new(move |body, (op, input)| surface.store(body, view, input, op)),
+                        }
+                    }
+                _ => OperandBinding::Direct,
+            };
+            operands.push(binding);
         }
-        self.registers(&mut effects.registers, &layouts.into_iter().collect::<Vec<_>>(), sparse);
+        let mut registers = Vec::new();
+        self.registers(&mut registers, &layouts.into_iter().collect::<Vec<_>>(), sparse);
         if spec.packed_heads > 1 && spec.bwd_gqa_splits() > 1 {
-            effects.registers.push(PtxRegDecl::named(PtxType::U32, &["%r_part"]));
+            registers.push(PtxRegDecl::named(PtxType::U32, &["%r_part"]));
         }
+        let issuer = placement.issuer;
+        let bindings = Bindings {
+            registers, operands, group: group_index(spec),
+            bitmap: spec.surface.spans.is_some_and(|s| s.bits).then_some(("ptr_key_bits", "key_words")),
+            entry: Box::new(move |body, (threads, group)| emit_attention_prologue(body, spec, (threads, scratch, group, issuer))),
+            lanes: Box::new(move |body, (layout, first)| surface.lanes(body, layout, first, peer, sparse)),
+        };
         Ok(PtxLaunchInterface {
             params: attention_params(spec, planned.uses_tma, pt.tma_boxes[4].is_some()),
             formal_abi: planned.formal_abi.clone(),
@@ -159,7 +148,7 @@ impl<'a> Surface<'a> {
             smem_symbol: Some("smem_buf"),
             minnctapersm: pt.minnctapersm,
             aux_smem_view: pt.aux_smem_view,
-            effects,
+            bindings, uses_pdl: spec.uses_pdl,
         })
     }
 

@@ -4,7 +4,7 @@ use crate::codegen::inst::immediate as imm;
 use crate::codegen::cute::{self, CopyAtom, copy::{emit_tmem_double_buf_drain, emit_tmem_row_at}};
 use rime_schedule::{ir::MemorySpace, tile_graph::FragmentMap};
 use super::{
-    RoleCtx, TmemSlice, builder::{self as tb, FragmentSource, Projected, Site},
+    RoleCtx, TmemSlice, builder::{self as tb, FragmentSource, OperandBinding},
     rows::emit_normalize_lse, order::emit_stats_row_offset,
 };
 use super::{
@@ -207,26 +207,36 @@ impl Transfer<'_> {
     }
 }
 
-/// Move one tensor row per lane. SMEM panel pitch follows the view's
-/// swizzle span. Each TMEM instruction stops at the next physical gap.
+/// A TMEM word owns either one element or a pair. Its position is
+/// independent of the representation the destination uses. The generic
+/// path uses the same physical byte map as all shared copies.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tensor_panel(
-    body: &mut Vec<PtxStmt>, (view, matrix): (&TensorView, Option<super::product::Matrix>), slice: &TmemSlice,
-    (offset, second, ring): (u32, Option<u32>, Option<RingBinding>),
-    span: super::RoleSpan, stage: bool, registers: &mut u32,
+    body: &mut Vec<PtxStmt>, (view, storage): (&TensorView, ViewStorage),
+    (tensor, slice): (&TensorView, &TmemSlice), (binding, second): (RingBinding, Option<u32>),
+    span: super::RoleSpan, stage: bool, registers: &mut u32, halves: &mut bool,
 ) -> Result<(), ScheduleLowerError> {
-    let [rows, _] = view.shape[..] else {
-        return Err(ScheduleLowerError::Emit("tensor panels require a matrix".into()));
+    let [128, columns] = tensor.shape[..] else {
+        return Err(ScheduleLowerError::Emit("each TMEM panel must cover a warpgroup".into()));
     };
-    let rows = rows as u32;
-    let row_bytes = (view.bytes() / u64::from(rows)) as u32;
-    let (pitch, swizzle) = matrix.map_or((row_bytes, rime_cute::Swizzle::NONE), |m| m.panel());
-    let ring_step = ring.and_then(|b| b.dyn_cycle).map_or(0, |(_, _, bytes, _, _)| bytes);
-    let address_bits = pitch | offset | second.unwrap_or(0) | ring_step;
-    if rows * (1 + u32::from(second.is_some())) != span.threads || span.threads != 128
-        || !row_bytes.is_multiple_of(pitch) || !address_bits.is_multiple_of(4)
+    let rows = 128 / (1 + u32::from(second.is_some()));
+    let packed = matches!(tensor.dtype, ScalarDType::Bf16 | ScalarDType::F16);
+    let lanes = if packed { 2 } else { 1 };
+    let columns = u32::try_from(columns).map_err(|_| ScheduleLowerError::Emit("matrix width exceeds u32".into()))?;
+    if !columns.is_multiple_of(lanes) || columns / lanes != slice.columns
+        || span.threads != 128 || !span.start.is_multiple_of(128)
+        || view.elements() != u64::from(rows) * u64::from(columns)
     {
-        return Err(ScheduleLowerError::Emit("tensor panel shape does not cover one warpgroup".into()));
+        return Err(ScheduleLowerError::Emit("tensor panel extent disagrees with physical binding".into()));
     }
+    let offset = binding.static_off;
+    let row_bytes = slice.columns * 4;
+    let (pitch, swizzle) = storage.matrix().map_or((row_bytes, rime_cute::Swizzle::NONE), |m| m.panel());
+    let ring_step = binding.dyn_cycle.map_or(0, |(_, _, bytes, _, _)| bytes);
+    let address_bits = pitch | offset | second.unwrap_or(0) | ring_step;
+    let transposed = super::is_col_major_2d(view);
+    let contiguous = !transposed && tensor.dtype == view.dtype && row_bytes.is_multiple_of(pitch)
+        && address_bits.is_multiple_of(4);
     super::emit_role_local_tid(body, span, "%r_i");
     slice.emit_base(body, span);
     if let Some(other) = second {
@@ -238,20 +248,29 @@ pub(super) fn emit_tensor_panel(
             PtxStmt::guarded("%p_tchk", false, PtxInst::Scalar { op: S::SubU32, dst: "%r_i".into(), srcs: vec![r("%r_i"), imm(rows as u64)] }),
         ]);
     } else {
-        ring.unwrap_or_else(|| RingBinding::static_only(offset)).address(body, "%r_saddr");
+        binding.address(body, "%r_saddr");
     }
-    body.emit(PtxStmt::scalar(S::MadLoU32, "%r_saddr", [r("%r_i"), imm(pitch as u64), r("%r_saddr")]));
-    let mask = ((1u32 << swizzle.bits()) - 1) << swizzle.base();
-    body.emit(PtxStmt::scalar(S::ShrU32, "%r_col", [r("%r_saddr"), imm(swizzle.shift() as u64)]));
-    body.emit(PtxStmt::scalar(S::AndB32, "%r_col", [r("%r_col"), imm(mask as u64)]));
+    let elem = u32::from(super::scalar_elem_bytes(view.dtype));
+    if contiguous {
+        body.op(S::MadLoU32, "%r_saddr", [r("%r_i"), n(pitch), r("%r_saddr")]);
+        let mask = ((1u32 << swizzle.bits()) - 1) << swizzle.base();
+        body.op(S::ShrU32, "%r_col", [r("%r_saddr"), n(swizzle.shift() as u32)]);
+        body.op(S::AndB32, "%r_col", [r("%r_col"), n(mask)]);
+    } else {
+        // Save the selected panel origin. copy_address takes a base
+        // relative to shared memory and packs the byte index afterward.
+        body.binary(S::SubU32, "%r_row", "%r_saddr", "%r_smem");
+        body.op(S::MulLoU32, "%r_k", [r("%r_i"), n(if transposed { elem } else { columns * elem })]);
+        *halves |= packed;
+    }
     let mut word = 0;
-    while word < row_bytes / 4 {
+    while word < slice.columns {
         let pos = word * 4;
         let atom = pos / pitch;
         let in_atom = pos % pitch;
         let physical = slice.physical_col(word);
         let mut count = 1;
-        while count < 32 && (count * 8 <= pitch - in_atom)
+        while count < 32 && word + count * 2 <= slice.columns && (!contiguous || count * 8 <= pitch - in_atom)
             && slice.physical_col(word + count * 2 - 1) == physical + count * 2 - 1
         {
             count *= 2;
@@ -264,25 +283,56 @@ pub(super) fn emit_tensor_panel(
             cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &values, "%r_idx");
             cute::emit_tcgen05_wait_ld(body);
         }
-        // A short physical run can leave the following vector at a
-        // non-vector boundary, even when both row origins are aligned.
-        let alignment = 1 << (address_bits | in_atom).trailing_zeros();
-        let vector = count.min(4).min(alignment / 4);
-        for i in (0..count).step_by(vector as usize) {
-            let off = in_atom + i * 4;
-            body.emit_all([
-                PtxStmt::scalar(S::XorB32, "%r_tmp", [r("%r_col"), imm(off as u64)]),
-                PtxStmt::scalar(S::AddU32, "%r_tmp", [r("%r_saddr"), r("%r_tmp")]),
-            ]);
-            let addr = ("%r_tmp", atom * pitch * rows).into();
-            let data = &values[i as usize..(i + vector) as usize];
-            let space = ins::Space::Shared;
-            let ty = PtxType::B32;
-            body.emit(PtxStmt::instruction(if stage {
-                PtxInst::Load { space, ty, addr, dst: data.iter().copied().map(Into::into).collect() }
-            } else {
-                PtxInst::Store { space, ty, addr, src: data.iter().copied().map(r).collect() }
-            }));
+        if contiguous {
+            // A gap can leave the next packet below vector alignment.
+            let alignment = 1 << (address_bits | in_atom).trailing_zeros();
+            let vector = count.min(4).min(alignment / 4);
+            for i in (0..count).step_by(vector as usize) {
+                body.op(S::XorB32, "%r_tmp", [r("%r_col"), n(in_atom + i * 4)]);
+                body.binary(S::AddU32, "%r_tmp", "%r_saddr", "%r_tmp");
+                let addr = ("%r_tmp", atom * pitch * rows);
+                let data = &values[i as usize..(i + vector) as usize];
+                body.emit(PtxStmt::instruction(if stage {
+                    PtxInst::read(Space::Shared, PtxType::B32, addr, data)
+                } else {
+                    PtxInst::write(Space::Shared, PtxType::B32, addr, data)
+                }));
+            }
+        } else {
+            let halves = ["%h_lo", "%h_hi"];
+            for (j, &reg) in values.iter().enumerate() {
+                if packed && !stage {
+                    body.emit(PtxStmt::instruction(PtxInst::Unpack {
+                        wide: false, dst: halves.map(Into::into).into(), src: reg.into(),
+                    }));
+                }
+                for lane in 0..lanes {
+                    let col = (word + j as u32) * lanes + lane;
+                    let stride = if transposed { rows * elem } else { elem };
+                    storage.copy_address(body, 0, col * stride, "%r_k", Some("%r_row"));
+                    let part = if packed { halves[lane as usize] } else { reg };
+                    if tensor.dtype == view.dtype {
+                        let ty = if packed { PtxType::B16 } else { PtxType::B32 };
+                        body.emit(PtxStmt::instruction(if stage {
+                            PtxInst::read(Space::Shared, ty, "%r_saddr", &[part])
+                        } else {
+                            PtxInst::write(Space::Shared, ty, "%r_saddr", &[part])
+                        }));
+                    } else {
+                        let value = if packed {
+                            let cvt = if tensor.dtype == ScalarDType::Bf16 { S::CvtF32Bf16 } else { S::CvtF32F16 };
+                            body.op(cvt, "%f_a", [r(part)]);
+                            "%f_a"
+                        } else { part };
+                        super::emit_store_elem_f32(body, false, false, super::DrainMode::Store, "%r_saddr", view.dtype, value)?;
+                    }
+                }
+                if stage && packed {
+                    body.emit(PtxStmt::instruction(PtxInst::Pack {
+                        wide: false, dst: reg.into(), srcs: halves.map(Into::into).into(),
+                    }));
+                }
+            }
         }
         if stage {
             cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_idx", &values);
@@ -338,7 +388,7 @@ pub(super) fn emit_transpose(
 
 pub(super) fn emit_copy(
     body: &mut Vec<PtxStmt>,
-    spec: &Projected<'_>,
+    binding: &OperandBinding<'_>,
     (map, op_idx, role_ctx, sub_wg): (FragmentMap, usize, RoleCtx, Option<u8>),
     (src_v, dst_v, cta_group): (&TensorView, &TensorView, u8),
     (src_smem_off, dst_smem_off, dst_ring): (Option<u32>, Option<u32>, Option<RingBinding>),
@@ -398,7 +448,7 @@ pub(super) fn emit_copy(
             let src_off = req_off(src_smem_off, "fragment requires SMEM src offset")?;
             body.emit(PtxStmt::scalar(S::AddU32, "%r_go_stage", [r("%r_smem"), imm(src_off as u64)]));
             let source = FragmentSource::Shared { barrier: role_ctx.idx + 1, threads: role_ctx.span.threads };
-            return spec.effects.apply(body, Site::Store { op: op_idx, view: dst_v.id, source });
+            return binding.drain(body, op_idx, dst_v.id, source);
         }
         (Gmem, Smem, FragmentMap::InterleaveRows { offset: q_row_offset }) => {
             dst_ring.or_else(|| dst_smem_off.map(RingBinding::static_only))
@@ -407,7 +457,10 @@ pub(super) fn emit_copy(
             if q_row_offset != 0 {
                 body.emit(PtxStmt::scalar(S::AddU32, "%r_q_half", [r("%r_q"), imm(q_row_offset as u64)]));
             }
-            spec.effects.apply(body, Site::Interleave(op_idx))?;
+            let OperandBinding::Interleave(emit) = binding else {
+                return Err(ScheduleLowerError::Emit(format!("missing interleave {op_idx}")));
+            };
+            emit(body, (op_idx, q_row_offset));
         }
         (Gmem, Smem, FragmentMap::Negate { normalize_infinity }) => {
             let base_reg = format!("%rd_input{}", src_v.id);
@@ -447,7 +500,7 @@ pub(super) fn emit_copy(
         (Tmem, Gmem, _) => {
             let column = req_tmem("missing global drain source")?;
             let source = FragmentSource::Tensor { column, group: cta_group, depth: loop_depth_for_acc };
-            return spec.effects.apply(body, Site::Store { op: op_idx, view: dst_v.id, source });
+            return binding.drain(body, op_idx, dst_v.id, source);
         }
         (Reg, Smem, FragmentMap::Identity) => {
             let dst_off = req_off(dst_smem_off, "fragment requires SMEM dst offset")?;
@@ -465,9 +518,7 @@ pub(super) fn emit_copy(
             tb::emit_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, width, 0),
                 (128, crate::codegen::ir::SwizzleMode::B128), (false, false));
         }
-        (Reg, Gmem, _) => return spec.effects.apply(body, Site::Store {
-            op: op_idx, view: dst_v.id, source: FragmentSource::Registers(src_v.id),
-        }),
+        (Reg, Gmem, _) => return binding.drain(body, op_idx, dst_v.id, FragmentSource::Registers(src_v.id)),
         _ => return Err(ScheduleLowerError::Emit(format!("invalid fragment transfer {map:?}"))),
     }
     Ok(None)

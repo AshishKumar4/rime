@@ -16,6 +16,7 @@
 pub(crate) mod builder;
 pub(crate) mod order;
 mod product;
+pub(crate) mod online;
 pub(crate) use super::mma::Packing;
 pub(crate) use product::{StagedSum, WarpgroupStage, tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
 pub(crate) mod rows;
@@ -174,12 +175,13 @@ pub(crate) struct BoundGmemView {
 
 /// Pre-derived external launch interface passed to [`lower_tiled_schedule`] via
 /// [`NvidiaLowerTarget`]. Projection arithmetic is independent of register placement.
-pub(in crate::codegen) struct PtxLaunchInterface {
+pub(in crate::codegen) struct PtxLaunchInterface<'a> {
     pub(in crate::codegen) params: Vec<PtxParam>,
     pub(in crate::codegen) formal_abi: FormalKernelAbi,
     pub(in crate::codegen) samples: crate::codegen::inst::AuditSamples,
     pub(in crate::codegen) view_bindings: BTreeMap<BufferId, BoundGmemView>,
-    pub(in crate::codegen) effects: builder::Effects,
+    pub(in crate::codegen) bindings: builder::Bindings<'a>,
+    pub(in crate::codegen) uses_pdl: bool,
     pub(in crate::codegen) smem_symbol: Option<&'static str>,
     pub(in crate::codegen) minnctapersm: Option<u32>,
     pub(in crate::codegen) aux_smem_view: Option<BufferId>,
@@ -189,7 +191,8 @@ pub(in crate::codegen) struct PtxLaunchInterface {
 pub struct NvidiaLowerTarget<'a> {
     pub sm: TargetSm,
     hardware: Hardware<'a>,
-    pub(in crate::codegen) interface: Option<PtxLaunchInterface>,
+    interface: Option<PtxLaunchInterface<'a>>,
+    stream: Option<online::Launch<'a>>,
 }
 
 enum Hardware<'a> {
@@ -200,25 +203,30 @@ enum Hardware<'a> {
 
 impl From<TargetSm> for NvidiaLowerTarget<'_> {
     fn from(sm: TargetSm) -> Self {
-        Self { sm, hardware: Hardware::Catalog, interface: None }
+        Self { sm, hardware: Hardware::Catalog, interface: None, stream: None }
     }
 }
 
 impl<'a> From<&'a rime_facts::DeviceTarget<TargetSm>> for NvidiaLowerTarget<'a> {
     fn from(device: &'a rime_facts::DeviceTarget<TargetSm>) -> Self {
-        Self { sm: device.code, hardware: Hardware::Live(device), interface: None }
+        Self { sm: device.code, hardware: Hardware::Live(device), interface: None, stream: None }
     }
 }
 
 impl From<NvidiaTargetFacts> for NvidiaLowerTarget<'_> {
     fn from(facts: NvidiaTargetFacts) -> Self {
-        Self { sm: facts.target_sm, hardware: Hardware::Planned(facts), interface: None }
+        Self { sm: facts.target_sm, hardware: Hardware::Planned(facts), interface: None, stream: None }
     }
 }
 
-impl NvidiaLowerTarget<'_> {
-    pub(in crate::codegen) fn with_interface(mut self, interface: PtxLaunchInterface) -> Self {
+impl<'a> NvidiaLowerTarget<'a> {
+    pub(in crate::codegen) fn with_interface(mut self, interface: PtxLaunchInterface<'a>) -> Self {
         self.interface = Some(interface);
+        self
+    }
+
+    pub(crate) fn with_stream(mut self, launch: online::Launch<'a>) -> Self {
+        self.stream = Some(launch);
         self
     }
 
@@ -470,7 +478,7 @@ const fn scalar_elem_bytes(dt: ScalarDType) -> u8 {
 fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerError> {
     let min_isa = target.min_ptx_isa().ok_or_else(||
         ScheduleLowerError::TargetLookup(format!("{target} has no PTX dialect")))?;
-    Ok(min_isa.max(target.emission_floor()).max((8, 0)))
+    Ok(min_isa.max(target.emission_floor()))
 }
 
 fn is_col_major_2d(view: &TensorView) -> bool {
@@ -1008,33 +1016,6 @@ fn emit_role_guard_enter(body: &mut Vec<Line>, ctx: RoleCtx, guarded: bool, skip
     body.emit(Line::guarded("%p_r0", true, Typed::Bra { target: skip_label.to_string() }));
 }
 
-/// Sets up the column loop header for packed TMEM <-> SMEM transfers (`LDTM`/`STTM`),
-/// returning `(chunk, reg_names)`.
-fn begin_packed_tmem_col_loop(
-    body: &mut Vec<Line>,
-    span: RoleSpan,
-    slice: &TmemSlice,
-    n_cols: u32,
-    l_cp: &str,
-    l_cpe: &str,
-    max_tmem_st_regs: &mut u32,
-) -> (u32, Vec<String>) {
-    let chunk = if slice.gaps.is_empty() {
-        product::tmem_drain_chunk(n_cols, 8)
-    } else {
-        1
-    };
-    *max_tmem_st_regs = (*max_tmem_st_regs).max(chunk);
-    let reg_names: Vec<String> = (0..chunk).map(|j| format!("%b_tst{j}")).collect();
-    emit_role_local_tid(body, span, "%r_i");
-    slice.emit_base(body, span);
-    body.emit(Line::scalar(Alu::MovU32, "%r_col", [imm(0)]));
-    body.emit(Line::Label(l_cp.to_string()));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_col"), imm(n_cols as u64)]));
-    body.emit(Line::guarded("%p_done", false, Typed::Bra { target: l_cpe.to_string() }));
-    (chunk, reg_names)
-}
-
 fn emit_role_local_tid(body: &mut Vec<Line>, span: RoleSpan, dst: &str) {
     if span.start == 0 {
         body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op("%r_tid")]));
@@ -1058,6 +1039,7 @@ struct TmemPlan {
 
 pub(super) struct TmemSlice {
     pub(super) start: u32,
+    pub(super) columns: u32,
     pub(super) gaps: Vec<(u32, u32)>,
 }
 
@@ -1098,7 +1080,7 @@ impl TmemPlan {
                     (gap != 0).then_some((i as u32 + 1, gap))
                 })
                 .collect();
-            TmemSlice { start: cols[0], gaps }
+            TmemSlice { start: cols[0], columns: binding.cols, gaps }
         };
         for (idx, op) in schedule.ops.iter().enumerate() {
             match *op {
@@ -2296,6 +2278,11 @@ fn lower_tiled_schedule_impl(
     let prog = active_prog.as_ref();
     let schedule = &prog.schedule;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
+    if let Some(stream) = lower_target.stream {
+        let resources = facts.ok_or_else(|| ScheduleLowerError::Emit("streaming product needs a tensor issuer".into()))?;
+        let lowered = stream.lower(prog, resources, report, ptx_version)?;
+        return Ok(LowerModeResult::Full(Box::new(lowered)));
+    }
     let register_limit = facts.map_or(caps.max_regs_per_thread, |f| f.thread_registers);
     let half_smem_room = facts.map_or(0, |f| u64::from((f.smem_per_sm / 2).saturating_sub(f.reserved_smem_per_cta)));
     if !smem_only
@@ -3603,8 +3590,9 @@ fn lower_tiled_schedule_impl(
         }));
     }
 
-    let projection = runtime.zip(ext_iface.as_ref()).map(|(dom, iface)| builder::Projected {
-        tile: dom.projection, effects: &iface.effects,
+    let bindings = ext_iface.as_ref().map(|i| &i.bindings);
+    let projection = runtime.zip(bindings).map(|(dom, ops)| builder::Walk {
+        axes: dom.axes, group_index: ops.group, bitmap: ops.bitmap,
     });
     let domain = projection.as_ref();
     let aux_smem_off: Option<u32> = ext_iface
@@ -3626,7 +3614,7 @@ fn lower_tiled_schedule_impl(
     let mut transactions = Vec::new();
     // Before any memory access of this kernel's, the header's too (a word of it a grid before this one may have
     // written): what the grids it depends on wrote is visible from here.
-    if uses_pdl || domain.is_some_and(|s| s.uses_pdl) {
+    if uses_pdl || ext_iface.as_ref().is_some_and(|s| s.uses_pdl) {
         body.emit(Line::instruction(Typed::DependencyWait));
     }
     if schedule.block[1] == 1 && schedule.block[2] == 1 {
@@ -4904,8 +4892,8 @@ fn lower_tiled_schedule_impl(
         let in_disjoint_role = seg_role.is_some();
         if let Some(rid) = seg_role {
             if seg_idx == 1 {
-                if let Some(d) = domain {
-                    d.effects.apply(&mut body, builder::Site::Grid)?;
+                if let Some(ops) = bindings {
+                    (ops.entry)(&mut body, (total_threads, schedule.cta_group));
                     if let (Some(ring), Some((_, scanner))) = (index_ring, ping_pong_sparse_dom) {
                         let readers = schedule.roles.iter().filter(|r| r.id != scanner && role_of(r.id).span.start != products.tcgen_issuer_tid)
                             .map(|r| if r.kind == rime_schedule::ir::RoleKind::Consumer { r.threads / 64 } else { r.threads / 32 })
@@ -4959,7 +4947,7 @@ fn lower_tiled_schedule_impl(
                 body.emit(Line::scalar(Alu::MovU32, &format!("%r_rs{ci}"), [imm(0)]));
                 body.emit(Line::scalar(Alu::MovU32, &format!("%r_rp{ci}"), [imm(0)]));
             }
-            if let Some(coords) = domain {
+            if let Some(ops) = bindings {
                 let is_detached_2cta_mma = schedule.cta_group == 2
                     && products.uses_tcgen
                     && role_of(rid).span.threads == 32
@@ -4991,7 +4979,7 @@ fn lower_tiled_schedule_impl(
                     if let Some(layout) = builder::lane_layout(prog, oi, &view_by_id, inside_loop)
                         && local_layouts.insert(layout)
                     {
-                        coords.effects.apply(&mut body, builder::Site::Lanes { role: rid, layout })?;
+                        (ops.lanes)(&mut body, (layout, role_of(rid).span.start));
                     }
                 }
                 for &oi in &op_indices {
@@ -5188,7 +5176,7 @@ fn lower_tiled_schedule_impl(
             {
                 for (wi, &(w_role, wbar, wscope, wdepth, r_sub_wg)) in rwaits.iter().enumerate() {
                     let min_reuse = if ping_pong_turn_bars.contains_key(&wbar) { 2 } else { 1 };
-                    if domain.is_some_and(|s| s.max_tiles <= min_reuse) {
+                    if domain.is_some_and(|s| s.axes.max_tiles <= min_reuse) {
                         continue;
                     }
                     let w_ctx = role_of(w_role);
@@ -5792,6 +5780,7 @@ fn lower_tiled_schedule_impl(
                             .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer));
                     transactions.push(Ring::Scheduled(Transaction {
                         ring: rid, slot: *slot, stages, paired: schedule.cta_group == 2,
+                        barrier_base: barrier_offsets[barrier], cycling: dyn_depth.is_some(),
                         effect: TransferEffect::Expect(*tx_bytes),
                     }));
                     tma_ring::emit_tma_expect_tx_arrive(
@@ -6230,7 +6219,7 @@ fn lower_tiled_schedule_impl(
                         inner_trips
                     };
                     let can_wrap = domain
-                        .map_or(max_steps > u64::from(stages), |s| s.max_tiles > stages);
+                        .map_or(max_steps > u64::from(stages), |s| s.axes.max_tiles > stages);
                     if can_wrap {
                         let bar_base = barrier_offsets[&wbar];
                         let is_tmem_ring_empty = tmem_rings.contains_key(ring);
@@ -6536,21 +6525,21 @@ fn lower_tiled_schedule_impl(
                             let start = span.start + u32::from(wg) * 128;
                             RoleSpan { start, end: start + 128, threads: 128 }
                         });
+                        let base = base.ok_or_else(|| ScheduleLowerError::Emit("missing shared panel".into()))?;
                         transfer::emit_tensor_panel(
-                            &mut body, (view, view_storage[&view.id].matrix()), &tmem.slices[&op_idx],
-                            (base.ok_or_else(|| ScheduleLowerError::Emit("missing shared panel".into()))?, panel1_smem_off, binding),
-                            span, stage, &mut max_tmem_st_regs,
+                            &mut body, (view, view_storage[&view.id]), (if stage { dv } else { sv }, &tmem.slices[&op_idx]),
+                            (binding.unwrap_or_else(|| tma_ring::RingBinding::static_only(base)), panel1_smem_off),
+                            span, stage, &mut max_tmem_st_regs, &mut used_h_pair,
                         )?;
                         None
                     } else if map == FragmentMap::Transpose {
                         transfer::emit_transpose(&mut body, sv, (dst_smem_off.ok_or_else(|| ScheduleLowerError::Emit("missing transpose panel".into()))?, dst_ring), role_ctx, op_sub_wg);
                         None
                     } else {
-                        let coords = domain.ok_or_else(|| ScheduleLowerError::Emit(
-                            "external fragment mapping requires launch coordinates".into(),
-                        ))?;
+                        let binding = bindings.and_then(|b| b.operands.get(op_idx)).ok_or_else(||
+                            ScheduleLowerError::Emit(format!("missing operand binding {op_idx}")))?;
                         transfer::emit_copy(
-                            &mut body, coords, (map, op_idx, role_ctx, op_sub_wg),
+                            &mut body, binding, (map, op_idx, role_ctx, op_sub_wg),
                             (sv, dv, schedule.cta_group), (src_smem_off, dst_smem_off, dst_ring),
                             (tmem_sl, runtime.is_some().then_some(0)),
                         )?
@@ -6736,6 +6725,7 @@ fn lower_tiled_schedule_impl(
                             transactions.push(Ring::Scheduled(Transaction {
                                 ring: rid, slot: *slot, stages: ring_specs[&rid].stages,
                                 paired: schedule.cta_group == 2, effect,
+                                barrier_base: barrier_offsets[&full_bar], cycling: ring_cycle_depth.is_some(),
                             }));
                             if let Some(binding) = binding && let Some(window) = binding.window {
                                 tma_ring::emit_window_load(
@@ -7285,59 +7275,11 @@ fn lower_tiled_schedule_impl(
                             && src_v.dtype == dst_v.dtype
                             && let ViewStorage::Smem { offset: dst_off, .. } = dst_st
                         {
-                            // Packed 16-bit TMEM -> SMEM drain (`LDTM.32x32b.x{chunk}.b32` +
-                            // `st.shared.b32`, honoring swizzled SMEM matrices and gapped slices).
-                            let binding = access_plan.tmem_bindings[&op_idx];
-                            let d_base = dst_ring_override.map_or(dst_off, |b| b.static_off);
-                            let dst_dyn_reg = if let Some(rb) = dst_ring_override
-                                && rb.dyn_cycle.is_some()
-                            {
-                                tma_ring::emit_ring_stage_offset(&mut body, rb, "%r_rstage");
-                                Some("%r_rstage")
-                            } else {
-                                None
-                            };
-                            let k_elems = src_v.shape[1] as u32;
-                            let dst_col_major = is_col_major_2d(dst_v);
-                            let (chunk, reg_names) = begin_packed_tmem_col_loop(
-                                &mut body, span, slice, binding.cols, &l_cp, &l_cpe, &mut max_tmem_st_regs,
-                            );
-                            let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-                            slice.emit_address(&mut body);
-                            emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_idx");
-                            emit_tcgen05_wait_ld(&mut body);
-                            for j in 0..chunk {
-                                let src_reg = reg_refs[j as usize];
-                                if j == 0 {
-                                    body.emit(Line::scalar(Alu::MovU32, "%r_k", [vreg_op("%r_col")]));
-                                } else {
-                                    body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_col"), imm(j as u64)]));
-                                }
-                                body.emit(Line::scalar(Alu::ShlB32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                                if !dst_col_major {
-                                    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_i"), imm(k_elems as u64), vreg_op("%r_k")]));
-                                    body.emit(Line::scalar(Alu::MulLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(2)]));
-                                    if let Some(m) = dst_st.matrix() {
-                                        m.pack_addr_with_reg(&mut body, "%r_saddr", d_base, dst_dyn_reg);
-                                    } else {
-                                        if d_base != 0 {
-                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(d_base as u64)]));
-                                        }
-                                        if let Some(dr) = dst_dyn_reg {
-                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op(dr)]));
-                                        }
-                                        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_smem")]));
-                                    }
-                                    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op(src_reg)], addr: ins::Addr::from("%r_saddr") }));
-                                } else {
-                                    used_h_pair = true;
-                                    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_k"), imm(128), vreg_op("%r_i")]));
-                                    product::emit_pair_store(&mut body, dst_st, d_base, dst_dyn_reg, 256, src_reg);
-                                }
-                            }
-                            body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(chunk as u64)]));
-                            body.emit(Line::instruction(Typed::Bra { target: l_cp.to_string() }));
-                            body.emit(Line::Label(l_cpe.to_string()));
+                            transfer::emit_tensor_panel(
+                                &mut body, (dst_v, dst_st), (src_v, slice),
+                                (dst_ring_override.unwrap_or_else(|| tma_ring::RingBinding::static_only(dst_off)), None),
+                                span, false, &mut max_tmem_st_regs, &mut used_h_pair,
+                            )?;
                             product::emit_tmem_role_sync(&mut body, tmem.group, role_ctx)?;
                             hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                             if guarded {
@@ -7502,74 +7444,12 @@ fn lower_tiled_schedule_impl(
                                 "Smem -> TMEM stage requires matching dtypes".into(),
                             ));
                         }
-                        let src_ring = consumer_ring_view_off.get(src).copied();
-                        let s_base = src_ring.map_or(src_off, |b| b.static_off);
-                        let src_dyn_reg = if let Some(rb) = src_ring
-                            && rb.dyn_cycle.is_some()
-                        {
-                            tma_ring::emit_ring_stage_offset(&mut body, rb, "%r_rstage");
-                            Some("%r_rstage")
-                        } else {
-                            None
-                        };
-                        let binding = access_plan.tmem_bindings[&op_idx];
-                        let slice = &tmem.slices[&op_idx];
-                        let n_cols = binding.cols;
-                        let is_16 = matches!(dst_v.dtype, ScalarDType::Bf16 | ScalarDType::F16);
-                        let src_col_major = is_col_major_2d(src_v);
-                        let k_elems = dst_v.shape[1] as u32;
-                        let (chunk, reg_names) = begin_packed_tmem_col_loop(
-                            &mut body, span, slice, n_cols, &l_cp, &l_cpe, &mut max_tmem_st_regs,
-                        );
-                        let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-                        for j in 0..chunk {
-                            let dst_reg = reg_refs[j as usize];
-                            if j == 0 {
-                                body.emit(Line::scalar(Alu::MovU32, "%r_k", [vreg_op("%r_col")]));
-                            } else {
-                                body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_col"), imm(j as u64)]));
-                            }
-                            if is_16 {
-                                if !src_col_major {
-                                    body.emit(Line::scalar(Alu::ShlB32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                                    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_i"), imm(k_elems as u64), vreg_op("%r_k")]));
-                                    body.emit(Line::scalar(Alu::MulLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(2)]));
-                                    if let Some(m) = src_st.matrix() {
-                                        m.pack_addr_with_reg(&mut body, "%r_saddr", s_base, src_dyn_reg);
-                                    } else {
-                                        if s_base != 0 {
-                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(s_base as u64)]));
-                                        }
-                                        if let Some(dr) = src_dyn_reg {
-                                            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op(dr)]));
-                                        }
-                                        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_smem")]));
-                                    }
-                                    body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec![dst_reg.to_string().into()], addr: ins::Addr::from("%r_saddr") }));
-                                } else {
-                                    used_h_pair = true;
-                                    body.emit(Line::scalar(Alu::ShlB32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-                                    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_k"), imm(128), vreg_op("%r_i")]));
-                                    product::emit_pair(&mut body, src_st, s_base, src_dyn_reg, false, 256, dst_reg);
-                                }
-                            } else {
-                                if src_col_major {
-                                    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_k"), imm(128), vreg_op("%r_i")]));
-                                } else {
-                                    body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_i"), imm(k_elems as u64), vreg_op("%r_k")]));
-                                }
-                                let _ = emit_phys_elem_addr(
-                                    &mut body, src_v, src_st, src_ring.or(Some(tma_ring::RingBinding::static_only(s_base))), "%r_idx", "%rd_a", "%r_saddr",
-                                )?;
-                                body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec![dst_reg.to_string().into()], addr: ins::Addr::from("%r_saddr") }));
-                            }
-                        }
-                        slice.emit_address(&mut body);
-                        emit_tcgen05_st(&mut body, Tcgen05LdShape::S32x32b, "%r_idx", &reg_refs);
-                        emit_tcgen05_wait_st(&mut body);
-                        body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), imm(chunk as u64)]));
-                        body.emit(Line::instruction(Typed::Bra { target: l_cp.to_string() }));
-                        body.emit(Line::Label(l_cpe.to_string()));
+                        let source = consumer_ring_view_off.get(src).copied()
+                            .unwrap_or_else(|| tma_ring::RingBinding::static_only(src_off));
+                        transfer::emit_tensor_panel(
+                            &mut body, (src_v, src_st), (dst_v, &tmem.slices[&op_idx]), (source, None),
+                            span, true, &mut max_tmem_st_regs, &mut used_h_pair,
+                        )?;
                         product::emit_tmem_role_sync(&mut body, tmem.group, role_ctx)?;
                     }
                     (ViewStorage::Smem { .. }, ViewStorage::Gmem { .. })
@@ -8517,9 +8397,19 @@ fn lower_tiled_schedule_impl(
                             };
                             Ok::<_, ScheduleLowerError>((offset(out.view)?, offset(*dst)?, out.peer.map(offset).transpose()?))
                         }).transpose()?;
+                    let Some(builder::OperandBinding::Reduction(transform)) =
+                        bindings.and_then(|b| b.operands.get(op_idx))
+                    else {
+                        return Err(ScheduleLowerError::Emit(format!("missing transform for reduction {op_idx}")));
+                    };
+                    let reduction = builder::Reduction {
+                        axes: coords.axes, transform, sparse: coords.bitmap.is_some(),
+                        accurate: schedule.precision == rime_schedule::ir::PrecisionMode::Accurate,
+                        residual: stats.is_some_and(|s| s.residual.is_some()),
+                    };
                     rows::emit_fragment_reduction(
                         &mut body,
-                        coords,
+                        &reduction,
                         (red_kind, op_idx, src_v, dst_v),
                         (p_view_info, reg_width),
                         [tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx), tmem.saved_slices.get(&op_idx)],
@@ -10772,7 +10662,7 @@ fn lower_tiled_schedule_impl(
                 // already-exited CTA's distributed SMEM.
                 emit_cluster_barrier(&mut body);
             }
-            if domain.is_some_and(|s| s.uses_pdl)
+            if ext_iface.as_ref().is_some_and(|s| s.uses_pdl)
                 && pdl_exit_role.map_or(role_of(rid).span.start == 0, |pr| pr == rid)
             {
                 let rctx = role_of(rid);
@@ -10934,8 +10824,8 @@ fn lower_tiled_schedule_impl(
     reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_pk", 4));
     products.registers(&mut reg_decls);
     tma_plan.registers(&mut reg_decls);
-    if let Some(d) = domain {
-        reg_decls.extend(d.effects.registers.iter().cloned());
+    if let Some(ops) = bindings {
+        reg_decls.extend(ops.registers.iter().cloned());
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_window_row", "%r_window_col", "%r_window_dst"]));
         for (_, id) in vector_inputs {
             reg_decls.push(PtxRegDecl::named(PtxType::U64, &[&format!("%rd_input{id}")]));
@@ -11123,6 +11013,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn exercise_tensor_panel(src: ScalarDType, dst: ScalarDType, split: bool, transposed: [bool; 2]) {
+        use crate::codegen::machine::launch::try_run_ptx_stmts;
+        use rime_schedule::physical_layout::{TmemColumnLayout, TmemSlicePlacement};
+        use rime_schedule::tile_graph::FragmentMap;
+        let rows = if split { 64 } else { 128 };
+        let matrix = |id, dtype, rows, space, output, column_major| {
+            let mut v = TensorView::row_major(id, dtype, vec![rows, 64], &["m", "n"], space, output);
+            if column_major { v.major_to_minor = vec![1, 0]; }
+            v
+        };
+        let mut views = vec![
+            matrix(0, src, 128, MemorySpace::Gmem, false, transposed[0]),
+            matrix(1, dst, rows, MemorySpace::Gmem, true, transposed[1]),
+            matrix(2, src, 128, MemorySpace::Smem, false, transposed[0]),
+            matrix(3, dst, rows, MemorySpace::Smem, false, transposed[1]),
+            matrix(4, src, 128, MemorySpace::Tmem, false, false),
+        ];
+        let columns = (views[4].bytes() / (128 * 4)) as u32;
+        let copy = |src, dst, bytes| ScheduleOp::AsyncCopy {
+            src, dst, ring: None, slot: 0, role: 0, multicast_mask: 0, bytes,
+        };
+        let bytes = views[3].bytes();
+        let mut ops = vec![
+            ScheduleOp::TmemAlloc { alloc_id: 0, columns, cta_group: 1, role: 0 },
+            copy(0, 2, views[0].bytes()), copy(2, 4, views[4].bytes()),
+            copy(4, 3, bytes), copy(3, 1, bytes),
+        ];
+        let mut params = vec!["p_arg_0", "p_ret_0"];
+        let map = if split {
+            views.push(matrix(5, dst, rows, MemorySpace::Smem, false, transposed[1]));
+            views.push(matrix(6, dst, rows, MemorySpace::Gmem, true, transposed[1]));
+            ops.push(copy(5, 6, bytes));
+            params.push("p_ret_1");
+            FragmentMap::SplitRows { second: 5 }
+        } else { FragmentMap::Identity };
+        ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns, cta_group: 1, role: 0 });
+        let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+            "panel_roundtrip", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, views, ops,
+        ));
+        for (site, map) in [(2, FragmentMap::Identity), (3, map)] {
+            prog.op_attachments.insert(site, TileOpAttachment::FragmentCopy {
+                map, tmem_slice: Some(TmemSlicePlacement {
+                    alloc_id: 0, physical_base: 0, logical_columns: columns, layout: TmemColumnLayout::Contiguous,
+                }),
+            });
+        }
+        let k = lower_tiled_schedule(&prog, TargetSm::Sm103a).unwrap();
+        let index = |i: usize, j: usize, rows, transposed| if transposed { j * rows + i } else { i * 64 + j };
+        let mut input = vec![0.; 128 * 64];
+        let mut expected = vec![vec![0.; rows as usize * 64]; 128 / rows as usize];
+        for i in 0..128 {
+            for j in 0..64 {
+                let value = ((i * 67 + j * 13) % 251) as f32 - 125.;
+                input[index(i, j, 128, transposed[0])] = value;
+                expected[i / rows as usize][index(i % rows as usize, j, rows as usize, transposed[1])] = value;
+            }
+        }
+        let mut data = vec![if src == ScalarDType::Bf16 { bf16_bytes(&input) } else { to_f32_bytes(&input) }];
+        data.extend(expected.iter().map(|_| vec![0xff; bytes as usize]));
+        let bindings: Vec<_> = params.into_iter().enumerate().map(|(i, name)| (name, ParamVal::Buf(i))).collect();
+        let result = try_run_ptx_stmts(k.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3],
+            128, k.smem_bytes, &bindings, data).unwrap();
+        for (panel, want) in expected.iter().enumerate() {
+            let got = &result.buffers[panel + 1];
+            let values = if dst == ScalarDType::Bf16 { read_bf16s(got) } else { read_f32s(got) };
+            for (i, value) in want.iter().enumerate() {
+                assert_eq!(values[i], *value, "{src:?} to {dst:?}, panel {panel}, element {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_identity_preserves_column_major_storage() {
+        for orders in [[false, true], [true, false]] {
+            exercise_tensor_panel(ScalarDType::Bf16, ScalarDType::Bf16, false, orders);
+        }
+    }
+
+    #[test]
+    fn split_panels_convert_every_source_word_once() {
+        for (src, dst) in [(ScalarDType::Bf16, ScalarDType::F32), (ScalarDType::F32, ScalarDType::Bf16)] {
+            exercise_tensor_panel(src, dst, true, [false, false]);
+            exercise_tensor_panel(src, dst, true, [false, true]);
+        }
+    }
+
+    #[test]
+    fn portable_tiled_module_fits_the_driver_dialect() {
+        let spec = rime_facts::catalog::target_by_generation("sm80").unwrap();
+        let arch = spec.architecture();
+        let driver = (7, 8);
+        let device = rime_facts::DeviceTarget::from_driver(spec, arch, 164 * 1024, driver).unwrap();
+        let program = TiledProgram::single_tile(gemm_smem_schedule());
+        let lowered = lower_tiled_schedule(&program, &device).unwrap();
+        assert_eq!(lowered.module.target_sm, device.code);
+        assert_eq!(lowered.module.ptx_version, driver);
     }
 
     #[test]
@@ -15446,6 +15434,41 @@ mod tests {
                 raw_f64[4].to_bits(), raw_f64[5].to_bits(),
                 0, 0,
             ]);
+        }
+    }
+
+    #[test]
+    fn scheduled_transactions_preserve_barrier_selector_guard_and_phase() {
+        use crate::codegen::sync_check::check_rings;
+        let program = rime_schedule::tile_graph::build_tiled_pipelined_gemm_program(
+            "rolled_transactions", (128, 64, 256), (128, 64, 64), ScalarDType::Bf16, 3, true, false, GridRemap::Identity,
+        ).unwrap();
+        let kernel = lower_tiled_schedule(&program, TargetSm::Sm103a).unwrap().kernel;
+        let raw = kernel.body.stmts().unwrap();
+        let rings = kernel.body.rings();
+        let load = raw.iter().position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::TmaLoad { .. }, .. })).unwrap();
+        let wait = raw.iter().position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MbarTryWait { .. }, .. })).unwrap();
+        let valid = check_rings(raw, rings).unwrap();
+        assert!(valid.required.contains(&load) && valid.required.contains(&wait));
+        for modify in 0..4 {
+            let mut changed = raw.to_vec();
+            let PtxStmt::Op { guard, inst: PtxInst::TmaLoad { bar, .. } } = &mut changed[load] else { unreachable!() };
+            match modify {
+                0 => bar.offset += 8,
+                1 => *guard = Some(ins::Guard { pred: "%p_tma".into(), negated: true }),
+                2 => {
+                    let PtxStmt::Op { inst: PtxInst::MbarTryWait { parity, .. }, .. } = &mut changed[wait] else { unreachable!() };
+                    *parity = imm(2);
+                }
+                _ => {
+                    let scale = changed[..load].iter_mut().rev().find_map(|s| {
+                        let PtxStmt::Op { inst: PtxInst::Scalar { op: Alu::MadLoU32, srcs, .. }, .. } = s else { return None };
+                        (srcs[1] == imm(8)).then_some(&mut srcs[1])
+                    }).unwrap();
+                    *scale = imm(16);
+                }
+            }
+            assert!(check_rings(&changed, rings).is_err(), "broken route {modify}");
         }
     }
 

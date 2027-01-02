@@ -123,6 +123,7 @@ pub(crate) enum Ring {
     Pipelined(RingSkeleton),
     WarpSpecialized(Box<WsSide>),
     Scheduled(Transaction),
+    Bound(Box<TransferGraph>),
 }
 
 /// A scheduled barrier generation's byte promise or a transfer that
@@ -134,6 +135,8 @@ pub(crate) struct Transaction {
     pub slot: u32,
     pub stages: u32,
     pub paired: bool,
+    pub barrier_base: u32,
+    pub cycling: bool,
     pub effect: TransferEffect,
 }
 
@@ -141,6 +144,210 @@ pub(crate) struct Transaction {
 pub(crate) enum TransferEffect {
     Expect(u64),
     Load { parameter: String, sites: u32, boxes: u32, multicast: bool, byte_extent: u64 },
+}
+
+/// Data dependencies of hardware transactions and the edges controlling
+/// them. Coordinates are ordinary compiler values. An issuer, arrival
+/// address, rotating stage or parity is part of the synchronization proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransferGraph {
+    operations: Vec<PtxStmt>,
+    // Source and destination are positions in operations, independent of
+    // label spelling, code size and movement of unrelated arithmetic.
+    edges: Vec<(usize, usize, Option<crate::codegen::inst::Guard>)>,
+}
+
+fn issue(inst: &PtxInst) -> bool {
+    matches!(inst, PtxInst::TmaLoad { .. } | PtxInst::BulkLoad { .. })
+}
+
+impl TransferGraph {
+    fn derive(stmts: &[PtxStmt], effects: &mut RingEffects) -> Result<Self, String> {
+        let mut labels = HashMap::new();
+        let mut jumps = Vec::new();
+        let mut roots = Vec::new();
+        let mut definitions = HashMap::<Reg, Vec<usize>>::new();
+        let mut live = VecDeque::new();
+        for (pc, stmt) in stmts.iter().enumerate() {
+            let (guard, inst) = match stmt {
+                PtxStmt::Label(name) => { labels.insert(name, pc); continue; }
+                PtxStmt::Op { guard, inst } => (guard, inst),
+            };
+            if let PtxInst::Bra { target } = inst {
+                jumps.push((pc, target, guard));
+                continue;
+            }
+            inst.map_regs(&mut |access, reg| {
+                if access != Access::Use { definitions.entry(reg.clone()).or_default().push(pc); }
+            });
+            let mut need = |operand: &Operand| if let Operand::Reg(reg) = operand {
+                live.push_back((pc, reg.clone()));
+            };
+            match inst {
+                PtxInst::MbarTryWait { addr, parity, .. } => { need(&addr.base); need(parity); }
+                PtxInst::MbarArrive { addr, expect_tx, .. } => {
+                    need(&addr.base);
+                    if let Some(bytes) = expect_tx { need(bytes); }
+                }
+                PtxInst::TmaLoad { bar, dst, peers, .. } => {
+                    need(&bar.base);
+                    need(&dst.base);
+                    if let Some(mask) = peers { need(mask); }
+                }
+                PtxInst::BulkLoad { bar, dst, bytes, .. } => {
+                    need(&bar.base);
+                    need(&dst.base);
+                    need(bytes);
+                }
+                PtxInst::MbarInit { addr, arrivals } => { need(&addr.base); need(arrivals); }
+                PtxInst::MbarInval { addr } | PtxInst::CpAsyncMbarArrive { addr, .. }
+                | PtxInst::Tcgen05Commit { bar: addr, .. } => need(&addr.base),
+                _ => continue,
+            }
+            if let Some(g) = guard { live.push_back((pc, g.pred.clone())); }
+            roots.push(pc);
+        }
+
+        // Only branches crossing a transaction can change the number
+        // or order of issued events. Include both the elected lane's
+        // forward bypass and a wait's retry edge.
+        let mut edges = Vec::new();
+        let mut back = Vec::new();
+        for (pc, target, guard) in jumps {
+            let &to = labels.get(target).ok_or_else(|| format!("missing transaction branch target {target}"))?;
+            let from_rank = roots.partition_point(|&i| i < pc);
+            let to_rank = roots.partition_point(|&i| i < to);
+            if from_rank == to_rank { continue; }
+            if to < pc { back.push((to, pc)); }
+            edges.push((from_rank, to_rank, guard.clone()));
+            effects.required.insert(pc);
+            if let Some(g) = guard { live.push_back((pc, g.pred.clone())); }
+        }
+        let mut selected: BTreeSet<_> = roots.into_iter().collect();
+        // Walk reaching definitions, including the update at a loop's
+        // latch when it feeds the next lap. A conditional definition
+        // preserves the incoming value on its inactive lanes.
+        let mut visited = BTreeSet::new();
+        while let Some((use_pc, reg)) = live.pop_front() {
+            if !visited.insert((use_pc, reg.clone())) { continue; }
+            let Some(defs) = definitions.get(&reg) else { continue };
+            let end = defs.partition_point(|&p| p < use_pc);
+            for &(start, latch) in &back {
+                if start <= use_pc && use_pc <= latch && (end == 0 || defs[end - 1] < start)
+                    && defs.get(end).is_some_and(|&p| p <= latch)
+                {
+                    live.push_back((latch, reg.clone()));
+                }
+            }
+            for &pc in defs[..end].iter().rev() {
+                let PtxStmt::Op { inst, guard } = &stmts[pc] else { break };
+                if selected.insert(pc) {
+                    if let Some(g) = guard { live.push_back((pc, g.pred.clone())); }
+                    if matches!(inst, PtxInst::Scalar { .. } | PtxInst::MapaCluster { .. } | PtxInst::ElectSync { .. }) {
+                        inst.map_regs(&mut |access, src| {
+                            if access != Access::Def { live.push_back((pc, src.clone())); }
+                        });
+                    }
+                }
+                if guard.is_none() { break; }
+            }
+        }
+        effects.required.extend(&selected);
+        let operations = selected.into_iter().map(|pc| {
+            let mut stmt = stmts[pc].clone();
+            // Tile coordinates do not select the completion barrier.
+            if let PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. } = &mut stmt { coords.clear(); }
+            stmt
+        }).collect();
+        Ok(Self { operations, edges })
+    }
+}
+
+/// Bind after all the role and loop edges have been laid out, before
+/// any optimization. Template rings already carry their full typed walk.
+pub(crate) fn bind_transfers(mut body: PtxBody) -> PtxBody {
+    let Ok(stmts) = body.stmts() else { return body };
+    if body.rings().iter().any(|r| matches!(r, Ring::Bound(_) | Ring::WarpSpecialized(_)))
+        || !stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst, .. } if issue(inst)))
+    {
+        return body;
+    }
+    match TransferGraph::derive(stmts, &mut RingEffects::default()) {
+        Ok(graph) => {
+            let mut rings = body.rings().to_vec();
+            rings.push(Ring::Bound(Box::new(graph)));
+            body = body.with_rings(&rings);
+        }
+        Err(why) => body.record_defect(why),
+    }
+    body
+}
+
+/// Check a scheduled address against its independently placed barrier
+/// array. The only transformation between local selection and a paired
+/// issue is the cluster mapping of the same address onto the leader.
+fn scheduled_address(
+    before: &[PtxStmt], address: &crate::codegen::inst::Addr, tx: &Transaction,
+) -> bool {
+    let Operand::Reg(base) = &address.base else { return false };
+    if address.offset != 0 { return false; }
+    let mut root = base;
+    let mut relative = false;
+    for stmt in before.iter().rev() {
+        let PtxStmt::Op { inst, guard } = stmt else { continue };
+        if !defines(inst, root.as_str()) { continue; }
+        match inst {
+            PtxInst::MapaCluster { addr: Operand::Reg(local), .. } if tx.paired && !relative => {
+                root = local;
+            }
+            PtxInst::Scalar { op: AddU32, srcs, .. } if guard.is_none() && !relative => {
+                match srcs.as_slice() {
+                    [Operand::Reg(_), Operand::Imm(offset)] if !tx.cycling =>
+                        return offset.bits() == u64::from(tx.barrier_base) + 8 * u64::from(tx.slot),
+                    [Operand::Reg(slot), Operand::Reg(_)] if tx.cycling => {
+                        root = slot;
+                        relative = true;
+                    }
+                    _ => return false,
+                }
+            }
+            PtxInst::Scalar { op: MadLoU32, srcs, .. } if guard.is_none() && relative =>
+                return matches!(srcs.as_slice(), [Operand::Reg(_), Operand::Imm(stride), Operand::Imm(offset)]
+                    if stride.bits() == 8 && offset.bits() == u64::from(tx.barrier_base)),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn scheduled_routes(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), String> {
+    let mut events = rings.iter().filter_map(|r| match r { Ring::Scheduled(tx) => Some(tx), _ => None }).peekable();
+    if events.peek().is_none() { return Ok(()); }
+    let mut atom = 0;
+    for (pc, stmt) in stmts.iter().enumerate() {
+        let PtxStmt::Op { inst, guard } = stmt else { continue };
+        let address = match inst {
+            PtxInst::MbarArrive { expect_tx: Some(_), addr, .. } => addr,
+            PtxInst::TmaLoad { bar, .. } => bar,
+            _ => continue,
+        };
+        let tx = events.peek().ok_or("extra tensor transaction")?;
+        let last = match (&tx.effect, inst) {
+            (TransferEffect::Expect(_), PtxInst::MbarArrive { .. })
+                if guard.is_some() == tx.paired && !guard.as_ref().is_some_and(|g| g.negated) => true,
+            (TransferEffect::Load { sites, .. }, PtxInst::TmaLoad { .. }) if guard.is_none() => {
+                atom += 1;
+                atom == *sites
+            }
+            _ => return Err(format!("transaction {pc} is issued by the wrong side")),
+        };
+        if tx.slot >= tx.stages || !scheduled_address(&stmts[..pc], address, tx) {
+            return Err(format!("transaction {pc} misses ring {} slot {}", tx.ring, tx.slot));
+        }
+        if last { events.next(); atom = 0; }
+    }
+    if events.next().is_some() { return Err("missing tensor transaction".into()); }
+    Ok(())
 }
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
@@ -174,9 +381,8 @@ pub(crate) fn checked(body: PtxBody, rings: &[Ring]) -> PtxBody {
 /// was read from (`mov.u64 r, <param>; cvta.param.u64 r, r;`).
 pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> Result<(), String> {
     let stmts = kernel.body.stmts()?;
-    if kernel.body.rings().is_empty() {
-        return Ok(());
-    }
+    check_rings(stmts, kernel.body.rings())?;
+    if kernel.body.rings().is_empty() { return Ok(()); }
     // The ABI's own rules first: one map a TMA parameter, each of rank 1 to 5 with no zero extent.
     abi.validate_self()?;
     let box_bytes = |param: &str, dims: usize| -> Result<u64, String> {
@@ -928,10 +1134,21 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<RingEffec
         .filter_map(|ring| match ring {
             Ring::Pipelined(ring) => Some(pipelined(ring)),
             Ring::WarpSpecialized(side) => Some(ws_side(side)),
-            Ring::Scheduled(_) => None,
+            Ring::Scheduled(_) | Ring::Bound(_) => None,
         })
         .collect();
+    scheduled_routes(stmts, rings)?;
     let mut effects = RingEffects::default();
+    if let Some(graph) = rings.iter().find_map(|ring| match ring {
+        Ring::Bound(graph) => Some(graph.as_ref()), _ => None,
+    }) {
+        let observed = TransferGraph::derive(stmts, &mut effects)?;
+        if *graph != observed {
+            return Err("barrier, issue guard, slot or phase changed after binding".into());
+        }
+    } else if rings.iter().any(|r| matches!(r, Ring::Scheduled(_))) {
+        return Err("scheduled transfers have no bound barrier graph".into());
+    }
     if templates.is_empty() { return Ok(effects); }
     let spans = templates.iter().map(|t| {
         let (start, end, _) = matched_with_issue(stmts, t, &mut effects)?;

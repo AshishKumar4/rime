@@ -5,7 +5,7 @@ use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 use rime_schedule::gemm_programs::{ClusterProduct, Distribution, build_cluster_product};
-use rime_schedule::tile_graph::{GridRemap, TiledScheduleLowerer};
+use rime_schedule::tile_graph::GridRemap;
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
@@ -13,7 +13,7 @@ use crate::codegen::abi::{
     derive_expected_tma_spec_with_dtype, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
-use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer};
+use crate::codegen::cute::schedule::{LoweredSchedule, lower_tiled_schedule};
 use crate::codegen::cute::{self, CopyAtom, TmaCopyMode};
 use crate::codegen::cute::schedule::{Packing, WarpgroupStage};
 use crate::codegen::ratchet::Emitter;
@@ -4203,7 +4203,7 @@ fn dense_tile(
 }
 
 fn lower_dense_tile(
-    tile: DenseTile, spec: Stage4GemmSpec, plan: GemmLaunchPlan, name: String,
+    tile: DenseTile, spec: Stage4GemmSpec, plan: GemmLaunchPlan, name: String, facts: NvidiaTargetFacts,
 ) -> Result<LoweredSchedule, EmitError<GemmPlanError>> {
     let dtype = super::specialized::mma_to_scalar(spec.req.dtype)?;
     let prog = build_cluster_product(ClusterProduct {
@@ -4222,8 +4222,7 @@ fn lower_dense_tile(
         grid_remap: GridRemap::SwizzleGroup { group_x: plan.grid_block_n.max(1) },
         persistent_workers: plan.persistent.then_some(plan.active_ctas / plan.cluster_ctas),
     }).map_err(|e| EmitError::Internal(format!("cluster product: {e:?}")))?;
-    let mut lowered = NvidiaPtxLowerer
-        .lower_tiled(&prog, &spec.target_sm)
+    let mut lowered = lower_tiled_schedule(&prog, facts)
         .map_err(|e| EmitError::Internal(format!("lower dense product: {e:?}")))?;
     let b_n_dim = u8::from(spec.b_kn);
     if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
@@ -4404,7 +4403,7 @@ fn plan_dense(
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
     if let Some(tile) = tiled {
-        let lowered = lower_dense_tile(tile, spec, plan, kernel_name)?;
+        let lowered = lower_dense_tile(tile, spec, plan, kernel_name, facts)?;
         let mut plan_mut = plan;
         plan_mut.smem_bytes = lowered.smem_bytes;
         plan_mut.tmem_columns = lowered.peak_tmem_columns;
@@ -4488,7 +4487,7 @@ fn emit_dense(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
     if !ordered_planes && let Some(tile) = dense_tile(spec, plan, facts, hooks, Launch::Whole) {
-        let lowered = lower_dense_tile(tile, spec, plan, kernel_name)?;
+        let lowered = lower_dense_tile(tile, spec, plan, kernel_name, facts)?;
         return certify_kernel(
             Emitter::PersistentGemm, facts, planned.isa_plan,
             lowered.peak_tmem_columns, lowered.kernel, lowered.abi,

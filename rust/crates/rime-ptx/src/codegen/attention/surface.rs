@@ -1815,16 +1815,7 @@ pub(crate) fn emit_span_bit_pointers<B: crate::codegen::inst::EmitPtx>(body: &mu
     if !spec.surface.spans.is_some_and(|s| s.bits) {
         return;
     }
-    // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
-    // pass 2^32 at long sequences: the offset is worked in 64 bits.
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_sf_words".into()], addr: ins::Addr { base: ins::Operand::Symbol("key_words".into()), offset: 0 } }));
-    body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_sf_bits".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_key_bits".into()), offset: 0 } }));
-    body.emit(Line::scalar(Alu::CvtaGlobalU64, "%rd_sf_bits", [vreg_op("%rd_sf_bits")]));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_words"), vreg_op("%r_seq_q")]));
-    body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf_ptr", [vreg_op("%r_batch")]));
-    body.emit(Line::scalar(Alu::MulLoU64, "%rd_sf", [vreg_op("%rd_sf"), vreg_op("%rd_sf_ptr")]));
-    body.emit(Line::scalar(Alu::ShlB64, "%rd_sf", [vreg_op("%rd_sf"), imm(2)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_sf_bits", [vreg_op("%rd_sf_bits"), vreg_op("%rd_sf")]));
+    crate::codegen::cute::schedule::order::bitmap_base(body, ("ptr_key_bits", "key_words"));
 }
 
 /// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,

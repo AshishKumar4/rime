@@ -1,6 +1,6 @@
 //! Physical CTA order and logical tile ownership. The launch and a
 //! replay gate issue the same projection before touching tile storage.
-use super::{ScheduleLowerError, builder::{Projected, Site}};
+use super::{ScheduleLowerError, builder::{Walk, Reduction}};
 use super::tma_ring::{emit_slot_cursor, emit_rslot_bar_addr, emit_rslot_bar_wait, emit_rslot_bar_arrive};
 use crate::codegen::inst as ins;
 use rime_schedule::ir::RoleKind;
@@ -10,6 +10,54 @@ use crate::codegen::ir::{PtxRegDecl, PtxType};
 use rime_schedule::tile_graph::{GridAxis, LoopWalkOrder};
 
 pub(crate) use crate::codegen::inst::TileOrder;
+
+/// Map a grouped physical tile and a group-local index to a flat row
+/// and, if addressed separately, its within-batch coordinate.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupIndex {
+    pub width: u32,
+    pub groups: u32,
+    pub batch_stride: u32,
+    pub packed: bool,
+    pub split: bool,
+    pub separate: bool,
+}
+
+impl GroupIndex {
+    pub(crate) fn emit(
+        self, body: &mut impl EmitPtx, g: Operand, (bh, head): (&str, &str),
+    ) {
+        let group = self.groups;
+        let kv_base = if self.split { "%r_bid_dkv" } else { "%r_bid_kv" };
+        if group == 1 {
+            if self.packed {
+                body.emit(PtxStmt::scalar(S::MulLoU32, head, [r("%r_kv_head"), n(self.width.into())]));
+                body.emit(PtxStmt::scalar(S::MadLoU32, bh, [r("%r_batch"), n(self.batch_stride.into()), r(head)]));
+                return;
+            }
+            body.emit(PtxStmt::scalar(S::MovU32, bh, [r(kv_base)]));
+        } else {
+            body.emit(PtxStmt::scalar(S::MadLoU32, bh, [r(kv_base), n(group.into()), g]));
+        }
+        if self.separate {
+            body.emit(PtxStmt::scalar(S::MulLoU32, head, [r("%r_batch"), n(self.batch_stride.into())]));
+            body.emit(PtxStmt::scalar(S::SubU32, head, [r(bh), r(head)]));
+        }
+    }
+}
+
+pub(crate) fn bitmap_base(body: &mut impl EmitPtx, (pointer, stride): (&str, &str)) {
+    // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
+    // pass 2^32 at long sequences: the offset is worked in 64 bits.
+    body.emit(PtxStmt::instruction(PtxInst::Load { space: ins::Space::Param, ty: PtxType::U32, dst: vec!["%r_sf_words".into()], addr: ins::Addr { base: ins::Operand::Symbol(stride.into()), offset: 0 } }));
+    body.emit(PtxStmt::instruction(PtxInst::Load { space: ins::Space::Param, ty: PtxType::U64, dst: vec!["%rd_sf_bits".into()], addr: ins::Addr { base: ins::Operand::Symbol(pointer.into()), offset: 0 } }));
+    body.emit(PtxStmt::scalar(S::CvtaGlobalU64, "%rd_sf_bits", [r("%rd_sf_bits")]));
+    body.emit(PtxStmt::scalar(S::MulWideU32, "%rd_sf", [r("%r_sf_words"), r("%r_seq_q")]));
+    body.emit(PtxStmt::scalar(S::CvtU64U32, "%rd_sf_ptr", [r("%r_batch")]));
+    body.emit(PtxStmt::scalar(S::MulLoU64, "%rd_sf", [r("%rd_sf"), r("%rd_sf_ptr")]));
+    body.emit(PtxStmt::scalar(S::ShlB64, "%rd_sf", [r("%rd_sf"), n(2)]));
+    body.emit(PtxStmt::scalar(S::AddU64, "%rd_sf_bits", [r("%rd_sf_bits"), r("%rd_sf")]));
+}
 
 /// Translate a loop ordinal to the physical row origin. Only the
 /// origin is permuted. Slot selection stays on the logical ordinal.
@@ -428,8 +476,8 @@ impl SparseIndexRing {
     }
 }
 
-fn emit_tile_bit_test(body: &mut Vec<PtxStmt>, spec: &Projected<'_>, kv_reg: &str) {
-    let tokens = spec.tile_rows / spec.packed;
+fn emit_tile_bit_test(body: &mut Vec<PtxStmt>, spec: &Walk<'_>, kv_reg: &str) {
+    let tokens = spec.axes.tile_rows / spec.axes.packed;
     body.emit(PtxStmt::scalar(S::MovU32, "%r_bt_any", [n(0)]));
     body.emit(PtxStmt::scalar(S::ShrU32, "%r_bt_w0", [r(kv_reg), n(5)]));
     body.emit(PtxStmt::scalar(S::MulWideU32, "%rd_bt_wstride", [r("%r_seq_q"), n(4)]));
@@ -466,9 +514,9 @@ fn emit_tile_bit_test(body: &mut Vec<PtxStmt>, spec: &Projected<'_>, kv_reg: &st
     body.emit(PtxStmt::scalar(S::SetpNeU32, "%p_bt", [r("%r_bt_bal"), n(0)]));
 }
 
-fn scan_batch(spec: &Projected<'_>) -> u32 {
-    let tile_tokens = spec.tile_rows / spec.packed;
-    if spec.group == 1 && tile_tokens < 32 && 32u32.is_multiple_of(tile_tokens) {
+fn scan_batch(spec: &Walk<'_>) -> u32 {
+    let tile_tokens = spec.axes.tile_rows / spec.axes.packed;
+    if spec.axes.group == 1 && tile_tokens < 32 && 32u32.is_multiple_of(tile_tokens) {
         32 / tile_tokens
     } else {
         1
@@ -476,23 +524,23 @@ fn scan_batch(spec: &Projected<'_>) -> u32 {
 }
 
 fn row_origin(
-    body: &mut Vec<PtxStmt>, spec: &Projected<'_>, dom: LoopDomain,
+    body: &mut Vec<PtxStmt>, spec: &Walk<'_>, dom: LoopDomain,
 ) -> Result<(), ScheduleLowerError> {
-    let index = if spec.group > 1 {
+    let index = if spec.axes.group > 1 {
         emit_grouped_ordinal(body, "%r_kidx", "%r_bid_bh", "%r_q");
         "%r_q"
     } else {
         "%r_kidx"
     };
-    emit_row_origin(body, dom.walk_order, spec.tile_rows / spec.packed, index, "%r_q");
-    spec.effects.apply(body, Site::Group)?;
+    emit_row_origin(body, dom.walk_order, spec.axes.tile_rows / spec.axes.packed, index, "%r_q");
+    spec.group_index.emit(body, r("%r_bid_bh"), ("%r_bid_bh", "%r_q_head"));
     Ok(())
 }
 
 fn emit_sparse_scan_start(
     body: &mut Vec<PtxStmt>,
     dom: LoopDomain,
-    spec: &Projected<'_>,
+    spec: &Walk<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
     depth: u32,
@@ -509,7 +557,7 @@ fn emit_sparse_scan_start(
         body.emit(PtxStmt::instruction(PtxInst::Load { space: ins::Space::Global, ty: PtxType::U32, dst: vec!["%r_bt_hi".into()], addr: ins::Addr::from("%rd_sf_ptr") }));
         body.emit(PtxStmt::scalar(S::MaxS32, "%r_bt_hi", [r("%r_bt_hi"), n(0)]));
         body.emit(PtxStmt::scalar(S::MinU32, "%r_bt_hi", [r("%r_bt_hi"), r("%r_seq_kv")]));
-        match spec.mask {
+        match spec.axes.mask {
             TileMask::Full => {}
             TileMask::LowerTriangle => body.emit_all([
                 PtxStmt::scalar(S::AddU32, "%r_step_b", [r("%r_q_tok"), n(1)]),
@@ -570,7 +618,7 @@ fn emit_sparse_scan_start(
     body.emit(PtxStmt::Label(format!("L_LP_{loop_id}")));
     body.emit(PtxStmt::scalar(S::SetpGeU32, "%p_done", [r("%r_kidx"), r("%r_tiles")]));
     body.emit(PtxStmt::guarded("%p_done", false, PtxInst::Bra { target: format!("L_LPE_{loop_id}") }));
-    spec.effects.apply(body, Site::MaskAddress)?;
+    bitmap_base(body, spec.bitmap.ok_or_else(|| ScheduleLowerError::Emit("sparse traversal needs a bitmap".into()))?);
     body.emit(PtxStmt::Label(format!("L_SPARSE_FSCAN_{loop_id}")));
     if batch > 1 {
         body.emit(PtxStmt::scalar(S::MadLoU32, "%r_q", [r("%r_kidx"), n(tile_tokens as u64), r("%r_q0")]));
@@ -616,14 +664,14 @@ fn emit_sparse_scan_start(
     body.emit(PtxStmt::Label(format!("L_SPARSE_HIT_{loop_id}")));
     if batch > 1 {
         let sub_mask = (1u32 << tile_tokens) - 1;
-        spec.effects.apply(body, Site::BatchOrigin)?;
+        spec.group_index.emit(body, n(0), ("%r_bid_bh", "%r_q_head"));
         body.emit(PtxStmt::scalar(S::MovU32, "%r_bt_lo", [n(0)]));
         body.emit(PtxStmt::Label(format!("L_SPARSE_SUB_{loop_id}")));
         body.emit(PtxStmt::scalar(S::AndB32, "%r_step_a", [r("%r_bt_any"), n(sub_mask as u64)]));
         body.emit(PtxStmt::scalar(S::SetpEqU32, "%p_done", [r("%r_step_a"), n(0)]));
         body.emit(PtxStmt::guarded("%p_done", false, PtxInst::Bra { target: format!("L_SPARSE_SUB_SK_{loop_id}") }));
     }
-    if spec.max_tiles > aux.stages {
+    if spec.axes.max_tiles > aux.stages {
         emit_wait_act_empty(body, aux, depth as u8, &format!("L_SPARSE_AE_GO_{loop_id}"), &format!("L_SPARSE_AE_W_{loop_id}"));
     }
     Ok(())
@@ -631,7 +679,7 @@ fn emit_sparse_scan_start(
 
 pub(super) fn emit_sparse_publish(
     body: &mut Vec<PtxStmt>,
-    spec: &Projected<'_>,
+    spec: &Walk<'_>,
     aux: SparseIndexRing,
     op_idx: usize,
     depth: u8,
@@ -669,7 +717,7 @@ pub(super) fn emit_sparse_publish(
 
 fn emit_sparse_scan_end(
     body: &mut Vec<PtxStmt>,
-    spec: &Projected<'_>,
+    spec: &Walk<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
     depth: u32,
@@ -691,7 +739,7 @@ fn emit_sparse_scan_end(
     body.emit(PtxStmt::instruction(PtxInst::Bra { target: format!("L_LP_{loop_id}") }));
     body.emit(PtxStmt::Label(format!("L_LPE_{loop_id}")));
     for s_idx in 0..2u32 {
-        if spec.max_tiles.saturating_add(s_idx) >= aux.stages {
+        if spec.axes.max_tiles.saturating_add(s_idx) >= aux.stages {
             emit_wait_act_empty(body, aux, depth as u8, &format!("L_SPARSE_SENT_{loop_id}_{s_idx}"), &format!("L_SPARSE_SAE_{loop_id}_{s_idx}"));
         }
         emit_slot_cursor(body, depth as u8, 0, aux.stages, 0, 0);
@@ -726,7 +774,7 @@ pub(crate) fn emit_sparse_mma_probe(
 
 pub(super) fn emit_loop_start(
     body: &mut Vec<PtxStmt>,
-    spec: &Projected<'_>,
+    spec: &Walk<'_>,
     dom: LoopDomain,
     (role_kind, role_threads, is_sparse_scanner): (RoleKind, u32, bool),
     sparse_aux: Option<SparseIndexRing>,
@@ -745,7 +793,7 @@ pub(super) fn emit_loop_start(
         body.emit(PtxStmt::guarded("%p_done", false, PtxInst::Bra { target: format!("L_LPE_{loop_id}") }));
         if is_comp {
             let half_tokens = aux.tile_tokens / 2;
-            let head_mask = if spec.packed == 32 { 0xFFFF_FFFFu32 } else { (1u32 << spec.packed) - 1 };
+            let head_mask = if spec.axes.packed == 32 { 0xFFFF_FFFFu32 } else { (1u32 << spec.axes.packed) - 1 };
             body.emit(PtxStmt::scalar(S::MadLoU32, "%r_qb_addr", [r("%r_rslot"), n((aux.tile_tokens * 8) as u64), r("%r_smem")]));
             body.emit(PtxStmt::scalar(S::AddU32, "%r_qb_addr", [r("%r_qb_addr"), n(aux.q_bits_off as u64)]));
             body.emit(PtxStmt::scalar(S::MadLoU32, "%r_qb_addr", [r("%r_half"), n((half_tokens * 8) as u64), r("%r_qb_addr")]));
@@ -756,7 +804,7 @@ pub(super) fn emit_loop_start(
                     body.emit(PtxStmt::instruction(PtxInst::Load { space: ins::Space::Shared, ty: PtxType::U32, dst: vec!["%r_vm_t".into()], addr: ins::Addr { base: r("%r_qb_addr"), offset: (t * 8) as i64 } }));
                     body.emit(PtxStmt::scalar(S::AndB32, "%r_vm_t", [r("%r_vm_t"), r("%r_kv_bit")]));
                     body.emit(PtxStmt::scalar(S::SetpNeU32, "%p_mask", [r("%r_vm_t"), n(0)]));
-                    body.emit(PtxStmt::guarded("%p_mask", false, PtxInst::Scalar { op: S::OrB32, dst: "%r_vm0".into(), srcs: vec![r("%r_vm0"), n((head_mask << (t * spec.packed)) as u64)] }));
+                    body.emit(PtxStmt::guarded("%p_mask", false, PtxInst::Scalar { op: S::OrB32, dst: "%r_vm0".into(), srcs: vec![r("%r_vm0"), n((head_mask << (t * spec.axes.packed)) as u64)] }));
                 }
             } else {
                 let l_sv = format!("L_SPARSE_SV_{loop_id}");
@@ -769,7 +817,7 @@ pub(super) fn emit_loop_start(
                 body.emit(PtxStmt::scalar(S::SetpNeU32, "%p_mask", [r("%r_vm_t"), n(0)]));
                 body.emit(PtxStmt::guarded("%p_mask", false, PtxInst::Scalar { op: S::OrB32, dst: "%r_vm0".into(), srcs: vec![r("%r_vm0"), r("%r_vm_hi")] }));
                 body.emit(PtxStmt::scalar(S::AddU32, "%r_qb_addr", [r("%r_qb_addr"), n(8)]));
-                body.emit(PtxStmt::scalar(S::ShlB32, "%r_vm_hi", [r("%r_vm_hi"), n(spec.packed as u64)]));
+                body.emit(PtxStmt::scalar(S::ShlB32, "%r_vm_hi", [r("%r_vm_hi"), n(spec.axes.packed as u64)]));
                 body.emit(PtxStmt::scalar(S::AddU32, "%r_vm_lo", [r("%r_vm_lo"), n(1)]));
                 body.emit(PtxStmt::scalar(S::SetpLtU32, "%p_mask", [r("%r_vm_lo"), n(half_tokens as u64)]));
                 body.emit(PtxStmt::guarded("%p_mask", false, PtxInst::Bra { target: l_sv.to_string() }));
@@ -804,7 +852,7 @@ pub(super) fn emit_loop_start(
     body.emit(PtxStmt::scalar(S::CvtU32U64, "%r_kidx", [r(&format!("%rd_lp{depth}"))]));
     body.emit(PtxStmt::scalar(S::SetpGeU32, "%p_done", [r("%r_kidx"), r("%r_tiles")]));
     body.emit(PtxStmt::guarded("%p_done", false, PtxInst::Bra { target: format!("L_LPE_{loop_id}") }));
-    if spec.walk_columns {
+    if spec.axes.walk_columns {
         body.emit(PtxStmt::scalar(S::MadLoU32, "%r_kv_base", [r("%r_kidx"), n(dom.tile_step as u64), r("%r_q0")]));
     } else {
         row_origin(body, spec, dom)?;
@@ -814,7 +862,7 @@ pub(super) fn emit_loop_start(
 
 pub(super) fn emit_loop_end(
     body: &mut Vec<PtxStmt>,
-    spec: &Projected<'_>,
+    spec: &Walk<'_>,
     dom: LoopDomain,
     (role_kind, role_threads, is_sparse_scanner): (RoleKind, u32, bool),
     sparse_aux: Option<SparseIndexRing>,
@@ -840,7 +888,7 @@ pub(super) fn emit_loop_end(
     {
         let aux = IndexSlots::at(aux_off);
         let (l_sent_go, l_sent_done) = (format!("L_SENT_GO_{loop_id}"), format!("L_SENT_DONE_{loop_id}"));
-        if spec.max_tiles >= stages {
+        if spec.axes.max_tiles >= stages {
             body.emit(PtxStmt::scalar(S::SetpLtU64, "%p_rskip", [r(&format!("%rd_lp{depth}")), n(stages as u64)]));
             body.emit(PtxStmt::guarded("%p_rskip", false, PtxInst::Bra { target: l_sent_go.to_string() }));
             emit_slot_cursor(body, depth as u8, 0, stages, 0, 1);
@@ -908,15 +956,15 @@ pub(crate) fn emit_stats_row_offset(body: &mut impl EmitPtx, (bh, tok): (&str, &
     body.emit(PtxStmt::scalar(S::AddU64, "%rd_off", [r("%rd_off"), r(tmp)]));
     body.emit(PtxStmt::scalar(S::ShlB64, "%rd_off", [r("%rd_off"), n(2)]));
 }
-pub(super) fn emit_column_mask(body: &mut Vec<PtxStmt>, spec: &Projected<'_>, base: &str, width: u32) {
-    body.emit(if spec.mask == TileMask::Full {
+pub(super) fn emit_column_mask(body: &mut Vec<PtxStmt>, spec: &Reduction<'_>, base: &str, width: u32) {
+    body.emit(if spec.axes.mask == TileMask::Full {
         PtxStmt::scalar(S::MovU32, "%r_vm_lo", [r(base)])
     } else {
         PtxStmt::scalar(S::MaxU32, "%r_vm_lo", [r(base), r("%r_kv_tok")])
     });
     body.emit(PtxStmt::scalar(S::AddU32, "%r_vm_hi", [r(base), n(width.into())]));
     body.emit(PtxStmt::scalar(S::MinU32, "%r_vm_hi", [r("%r_vm_hi"), r("%r_seq_q")]));
-    if let TileMask::LowerBand { width } = spec.mask {
+    if let TileMask::LowerBand { width } = spec.axes.mask {
         body.emit(PtxStmt::scalar(S::AddU32, "%r_vm_t", [r("%r_kv_tok"), n(width as u64)]));
         body.emit(PtxStmt::scalar(S::MinU32, "%r_vm_hi", [r("%r_vm_hi"), r("%r_vm_t")]));
     }
@@ -941,9 +989,9 @@ pub(super) fn emit_column_mask(body: &mut Vec<PtxStmt>, spec: &Projected<'_>, ba
         body.emit(PtxStmt::instruction(PtxInst::Unpack { wide: true, dst: vec!["%r_vm0".into(), "%r_vm1".into()], src: "%rd_vm".into() }));
         emit_warp_all_visible(body);
     }
-    if spec.output_only {
+    if spec.transform.zero_singleton {
         body.emit(PtxStmt::scalar(S::SetpLeU32, "%p_kv_le1", [r("%r_seq_kv"), n(1)]));
-        match spec.mask {
+        match spec.axes.mask {
             TileMask::Full => body.emit_all([
                 PtxStmt::scalar(S::MovPred, "%p_any_sg", [r("%p_kv_le1")]),
                 PtxStmt::scalar(S::NotPred, "%p_m2", [r("%p_any_sg")]),
@@ -971,13 +1019,13 @@ pub(super) fn emit_column_mask(body: &mut Vec<PtxStmt>, spec: &Projected<'_>, ba
     }
 }
 
-pub(super) fn emit_whole_tile_pred(body: &mut Vec<PtxStmt>, spec: &Projected<'_>) {
+pub(super) fn emit_whole_tile_pred(body: &mut Vec<PtxStmt>, spec: &Reduction<'_>) {
     body.emit(PtxStmt::scalar(S::AddU32, "%r_step_a", [r("%r_kv_wg_base"), n(63)]));
     body.emit(PtxStmt::scalar(S::SetpLtU32, "%p_whole", [r("%r_step_a"), r("%r_seq_kv")]));
-    body.emit(PtxStmt::scalar(S::AddU32, "%r_step_b", [r("%r_q"), n((spec.tile_rows - 1) as u64)]));
+    body.emit(PtxStmt::scalar(S::AddU32, "%r_step_b", [r("%r_q"), n((spec.axes.tile_rows - 1) as u64)]));
     body.emit(PtxStmt::scalar(S::SetpLtU32, "%p_m2", [r("%r_step_b"), r("%r_seq_q")]));
     body.emit(PtxStmt::scalar(S::AndPred, "%p_whole", [r("%p_whole"), r("%p_m2")]));
-    match spec.mask {
+    match spec.axes.mask {
         TileMask::Full => {}
         TileMask::LowerTriangle => body.emit_all([
             PtxStmt::scalar(S::SetpLeU32, "%p_m2", [r("%r_step_a"), r("%r_q")]),

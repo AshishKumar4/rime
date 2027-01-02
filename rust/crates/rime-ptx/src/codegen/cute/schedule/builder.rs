@@ -30,6 +30,33 @@ use crate::codegen::cute;
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
+/// Per-lane register allocation in complete warpgroup quanta. The
+/// resident entry allocation is conserved during a producer handoff.
+#[derive(Clone, Copy)]
+pub(crate) struct WarpgroupFile {
+    pub entry: u32,
+    pub ceiling: u32,
+}
+
+impl WarpgroupFile {
+    pub(crate) fn new((lane, file): (u32, u32), threads: u32, residency: u32) -> Self {
+        use rime_facts::catalog::SETMAXNREG;
+        Self {
+            entry: SETMAXNREG.below(i64::from((file / residency / threads).min(lane))) as u32,
+            ceiling: SETMAXNREG.below(i64::from(lane)) as u32,
+        }
+    }
+
+    pub(crate) fn partition(self, producers: u32, consumers: u32, live: u32) -> (u32, u32) {
+        use rime_facts::catalog::SETMAXNREG;
+        let quantum = SETMAXNREG.step as u32;
+        let producer = live.max(SETMAXNREG.lowest as u32).next_multiple_of(quantum).min(self.entry);
+        let grant = (self.entry - producer) * producers / consumers;
+        let consumer = (self.entry + grant / quantum * quantum).min(self.ceiling);
+        (producer, consumer)
+    }
+}
+
 /// Form the launch from the verified block and any explicitly requested residency and cluster.
 /// The body owns its audit samples and synchronization evidence.
 pub(crate) fn block_kernel(
@@ -46,7 +73,7 @@ pub(crate) fn block_kernel(
         directives: crate::codegen::ir::KernelDirectives {
             reqntid: Some(block), maxntid: None, minnctapersm, reqnctapercluster,
         },
-        extern_shared_sym, reg_decls, body,
+        extern_shared_sym, reg_decls, body: crate::codegen::sync_check::bind_transfers(body),
     }
 }
 
@@ -914,9 +941,9 @@ impl TiledScheduleBuilder {
     ) -> Result<(), super::ScheduleLowerError> {
         use rime_facts::catalog::SETMAXNREG;
         let threads = self.block[0];
-        let entry = SETMAXNREG.below(i64::from((facts.block_registers / residency / threads)
-            .min(facts.thread_registers))) as u32;
-        let ceiling = SETMAXNREG.below(i64::from(facts.thread_registers)) as u32;
+        let WarpgroupFile { entry, ceiling } = WarpgroupFile::new(
+            (facts.thread_registers, facts.block_registers), threads, residency,
+        );
         let quantum = SETMAXNREG.step as u32;
         let mut groups = BTreeMap::<u32, (u32, u32, u64)>::new();
         let mut offset = 0;
@@ -1044,48 +1071,82 @@ pub(crate) enum LaneLayout {
     Interleaved,
 }
 
-/// Concrete operands of schedule effects, fixed by placement before
-/// producing the instruction stream. A drain can release a panel after
-/// the last read and before its independent stores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Site {
-    Grid,
-    Lanes { role: u32, layout: LaneLayout },
-    Group,
-    BatchOrigin,
-    MaskAddress,
-    RowMask(usize),
-    Column { op: usize, column: u32 },
-    Interleave(usize),
-    Store { op: usize, view: BufferId, source: FragmentSource },
+/// Index arithmetic and epilogue hooks are evaluated with the current
+/// role, lane packet and live storage binding. No instruction stream is
+/// materialized until its operation is scheduled.
+pub(crate) type Compute<'a, I, O = ()> = Box<dyn Fn(&mut Vec<Line>, I) -> O + 'a>;
+
+pub(crate) struct Predicate<'a> {
+    pub begin: Compute<'a, usize>,
+    pub element: Compute<'a, u32>,
 }
 
-#[derive(Default)]
-pub(crate) struct Effects {
-    pub registers: Vec<PtxRegDecl>,
-    blocks: BTreeMap<Site, (Vec<crate::codegen::inst::PtxStmt>, Option<usize>)>,
+/// Elementwise transforms attached to one reduction. Axis geometry and
+/// visibility come from its enclosing iteration, statistics from its inputs.
+pub(crate) struct RowTransform<'a> {
+    pub saturation: Option<bool>,
+    pub zero_singleton: bool,
+    pub vector_mask: bool,
+    pub predicate: Option<Predicate<'a>>,
 }
 
-impl Effects {
-    pub(crate) fn bind(
-        &mut self, site: Site, ops: Vec<Line>, release: Option<usize>,
-    ) -> Result<(), ScheduleLowerError> {
-        if release.is_some_and(|point| point > ops.len()) {
-            return Err(ScheduleLowerError::Emit(format!("release outside {site:?}")));
-        }
-        if self.blocks.insert(site, (ops, release)).is_some() {
-            return Err(ScheduleLowerError::Emit(format!("repeated binding for {site:?}")));
-        }
-        Ok(())
-    }
+pub(crate) enum OperandBinding<'a> {
+    Direct,
+    Interleave(Compute<'a, (usize, u32)>),
+    Reduction(RowTransform<'a>),
+    Drain {
+        view: BufferId, source: MemorySpace,
+        emit: Compute<'a, (usize, FragmentSource), Option<usize>>,
+    },
+}
 
-    pub(super) fn apply(&self, body: &mut Vec<Line>, site: Site) -> Result<Option<usize>, ScheduleLowerError> {
-        let (ops, release) = self.blocks.get(&site)
-            .ok_or_else(|| ScheduleLowerError::Emit(format!("missing binding for {site:?}")))?;
+impl OperandBinding<'_> {
+    pub(super) fn drain(
+        &self, body: &mut Vec<Line>, index: usize, view: BufferId, input: FragmentSource,
+    ) -> Result<Option<usize>, super::ScheduleLowerError> {
+        let space = match input {
+            FragmentSource::Registers(_) => MemorySpace::Reg,
+            FragmentSource::Tensor { .. } => MemorySpace::Tmem,
+            FragmentSource::Shared { .. } => MemorySpace::Smem,
+        };
+        let Self::Drain { view: output, source, emit } = self else {
+            return Err(super::ScheduleLowerError::Emit(format!("transfer {index} has no drain")));
+        };
+        if *output != view || *source != space {
+            return Err(super::ScheduleLowerError::Emit(format!("transfer {index} has different endpoints")));
+        }
         let start = body.len();
-        body.extend_from_slice(ops);
-        Ok(release.map(|i| start + i))
+        let release = emit(body, (index, input));
+        if release.is_some_and(|pc| !(start..=body.len()).contains(&pc)) {
+            return Err(super::ScheduleLowerError::Emit(format!("transfer {index} released outside its lifetime")));
+        }
+        Ok(release)
     }
+}
+
+/// A list parallel to the graph, so one fused operation can consume its
+/// producer directly while the others still use their ordinary storage.
+pub(crate) struct Bindings<'a> {
+    pub registers: Vec<PtxRegDecl>,
+    pub entry: Compute<'a, (u32, u8)>,
+    pub lanes: Compute<'a, (LaneLayout, u32)>,
+    pub group: super::order::GroupIndex,
+    pub bitmap: Option<(&'static str, &'static str)>,
+    pub operands: Vec<OperandBinding<'a>>,
+}
+
+pub(super) struct Walk<'a> {
+    pub axes: rime_schedule::tile_graph::IterationAxes,
+    pub group_index: super::order::GroupIndex,
+    pub bitmap: Option<(&'a str, &'a str)>,
+}
+
+pub(super) struct Reduction<'a> {
+    pub axes: rime_schedule::tile_graph::IterationAxes,
+    pub transform: &'a RowTransform<'a>,
+    pub accurate: bool,
+    pub residual: bool,
+    pub sparse: bool,
 }
 
 pub(crate) fn lane_layout(
@@ -1116,16 +1177,6 @@ pub(crate) fn lane_layout(
             },
         _ => None,
     }
-}
-
-pub(super) struct Projected<'a> {
-    pub tile: rime_schedule::tile_graph::TileProjection,
-    pub effects: &'a Effects,
-}
-
-impl std::ops::Deref for Projected<'_> {
-    type Target = rime_schedule::tile_graph::TileProjection;
-    fn deref(&self) -> &Self::Target { &self.tile }
 }
 
 #[derive(Debug, Clone, Default)]

@@ -62,6 +62,7 @@ pub fn optimize_kernel(
 ) -> Result<PtxKernel, String> {
     let limits = limits.into();
     audit_kernel_ir(&kernel)?;
+    kernel.body = crate::codegen::sync_check::bind_transfers(kernel.body);
     let mut code = cfg::Function::lift(&kernel)?;
     if !scratch.is_empty() {
         analysis::retain_bounds(&mut code);

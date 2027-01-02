@@ -96,8 +96,11 @@ impl Region {
                 (S::RemU64, S::AndB64, S::ShrU64)
             };
             if let Some(&r) = self.known.get(&v.key(rem, ty, srcs, regs)) && v.current(r) {
-                let low = vec![x.clone(), Arg::Imm(Imm::Hex(d.bits() - 1))];
-                v.ops[r.1 - 1] = Op::scalar(mask, r.0, low);
+                // Equality of reaching values does not imply availability
+                // of a later copy at the original remainder's definition.
+                let earlier = &mut v.ops[r.1 - 1];
+                let Inst::Scalar { srcs, .. } = &earlier.inst else { return None };
+                *earlier = Op::scalar(mask, r.0, vec![srcs[0].clone(), Arg::Imm(Imm::Hex(d.bits() - 1))]);
                 let amount = u64::from(d.bits().trailing_zeros());
                 return Some(Op::scalar(shift, *dst, vec![x.clone(), Arg::Imm(Imm::Dec(amount))]));
             }

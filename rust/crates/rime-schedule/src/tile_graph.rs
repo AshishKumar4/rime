@@ -796,24 +796,27 @@ pub enum LoopWalkOrder {
     ReverseCausal,
 }
 
-/// Coordinates and score rules belong to the iteration schedule. The
-/// launch ABI supplies tensor addresses and scalar bindings only.
+/// Physical indices for an iteration. Several lanes may refer to one
+/// element, and several logical groups may share one operand slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TileProjection {
-    pub mask: TileMask,
+pub struct IterationAxes {
     pub tile_rows: u32,
     pub packed: u32,
     pub group: u32,
     pub walk_columns: bool,
     pub max_tiles: u32,
-    pub uses_pdl: bool,
-    pub accurate: bool,
-    pub output_only: bool,
-    pub softcap: bool,
-    pub exact_softcap: bool,
-    pub residual: bool,
-    pub fast_mask: bool,
-    pub sparse_mask: bool,
+    pub mask: TileMask,
+}
+
+/// Staging of a streamed contraction. A pass can revisit the same
+/// logical range. Peer blocks partition inputs along matrix axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamWindow {
+    pub stages: u32,
+    pub passes: u32,
+    pub peers: u32,
+    pub resident_rows: u32,
+    pub reuse_right_panel: bool,
 }
 
 /// Runtime-parametric loop iteration domain attached to `ScheduleOp::LoopStart`.
@@ -821,7 +824,8 @@ pub struct TileProjection {
 /// physical token `origin` (masking, RoPE, stats, TMA coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LoopDomain {
-    pub projection: TileProjection,
+    pub axes: IterationAxes,
+    pub stream: Option<StreamWindow>,
     pub walk_order: LoopWalkOrder,
     pub tile_step: u32,
     /// True when trip count and origins derive from runtime sequence/mask bounds.
@@ -3684,7 +3688,14 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: "LoopDomain attachment requires ScheduleOp::LoopStart with tile_step > 0".into(),
                     });
                 }
-                let coords = dom.projection;
+                if let Some(window) = dom.stream
+                    && (window.stages == 0 || window.passes == 0 || window.peers == 0 || window.resident_rows == 0)
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx, detail: "an active stream needs stages, passes, peers and resident rows".into(),
+                    });
+                }
+                let coords = dom.axes;
                 if coords.group == 0 || coords.packed == 0 || coords.tile_rows == 0
                     || !coords.tile_rows.is_multiple_of(coords.packed)
                 {
@@ -3716,6 +3727,11 @@ pub fn validate_tiled_program_with_access_plan(
                         let panel = view(*second)?;
                         panel.id != dst && panel.space == Smem && panel.shape == d.shape
                             && panel.dtype == d.dtype && panel.swizzle == d.swizzle
+                            && panel.major_to_minor == d.major_to_minor
+                            && matches!(s.shape.as_slice(), [128, width] if d.shape == [64, *width])
+                            && (s.dtype == d.dtype || [s.dtype, d.dtype].iter().all(|dt| {
+                                matches!(dt, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
+                            }))
                     }
                     (Gmem, Smem, FragmentMap::Negate { .. } | FragmentMap::InterleaveRows { .. }) =>
                         s.dtype == ScalarDType::F32 && d.dtype == ScalarDType::F32,

@@ -335,23 +335,6 @@ pub(super) fn emit_pair(
     }
 }
 
-/// Mirror of [`emit_pair`] for column-major packed 16-bit (`BF16`/`F16`) SMEM stores from a
-/// 32-bit TMEM `tcgen05.ld` word (`lo` at `(row, 2*col)`, `hi` at `(row, 2*col + 1)`).
-pub(super) fn emit_pair_store(
-    body: &mut Vec<Line>,
-    storage: ViewStorage,
-    base: u32,
-    dyn_reg: Option<&str>,
-    row_bytes: u32,
-    src: &str,
-) {
-    body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h_lo".into(), "%h_hi".into()], src: src.into() }));
-    emit_pair_smem_addr_lo(body, storage, base, dyn_reg);
-    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![vreg_op("%h_lo")], addr: ins::Addr::from("%r_saddr") }));
-    emit_pair_smem_addr_hi(body, storage, base, dyn_reg, row_bytes);
-    body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![vreg_op("%h_hi")], addr: ins::Addr::from("%r_saddr") }));
-}
-
 impl ViewStorage {
     pub(super) fn matrix(self) -> Option<Matrix> {
         match self {

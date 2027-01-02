@@ -102,6 +102,26 @@ fn relaxed_conversion_and_bit_identities_preserve_storage_width_and_class() {
 }
 
 #[test]
+fn quotient_copy_does_not_reach_the_earlier_remainder() {
+    // The two halfwords are independent live results of a warp split.
+    let raw = kernel("
+        mov.u32 %r2, 0;
+        mov.u32 %r3, %tid.x;
+        rem.u32 %r4, %r3, 32;
+        mov.u32 %r2, %r3;
+        div.u32 %r5, %r2, 32;
+        st.global.u16 [%d1], %r4;
+        st.global.u16 [%d1+2], %r5;
+    ");
+    let expected: Vec<u8> = (0..64u16).flat_map(|t| [t % 32, t / 32]).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(execute(&raw), expected);
+    for sm in TARGETS {
+        let optimized = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap(), &[]).unwrap();
+        assert_eq!(execute(&optimized), expected, "{sm:?}");
+    }
+}
+
+#[test]
 fn cross_warp_exchange_and_quotients_keep_a_cut() {
     compare_all("
         bar.sync 0;

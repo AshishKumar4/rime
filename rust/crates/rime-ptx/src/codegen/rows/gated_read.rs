@@ -113,7 +113,7 @@ pub struct GatedReadPriceOpts {
     pub cotangent_vec_max_bytes: u32,
     /// Number of narrow (16-bit) cotangent output lanes needing an even-element staging float.
     pub cotangent_narrow_out_slots: u32,
-    /// True when any cotangent output has a non-vectorizable dtype (outside `Bf16`/`F16`/`F32`).
+    /// A hook requires scalar columns (coordinate-dependent prologue or non-float result).
     pub cotangent_unvectorizable: bool,
     /// Total distinct bytes read by cotangent hook side operands across `[rows, cols]`.
     pub cotangent_side_bytes: u64,
@@ -130,6 +130,7 @@ impl GatedReadHooks<'_> {
     pub(crate) fn layout_price_opts(&self, ways: u32) -> GatedReadPriceOpts {
         let mut opts = GatedReadPriceOpts {
             has_hooks: self.has_any(),
+            cotangent_unvectorizable: self.streams_prologue.is_some_and(|p| !streams_prologue_liftable(p)),
             ..GatedReadPriceOpts::default()
         };
         if let Some((_, outs)) = self.cotangent {
@@ -158,7 +159,7 @@ impl GatedReadHooks<'_> {
             opts.cotangent_out_bytes_per_elem = Some(out_bytes);
             opts.cotangent_vec_max_bytes = max_elem;
             opts.cotangent_narrow_out_slots = narrow_slots;
-            opts.cotangent_unvectorizable = unvec;
+            opts.cotangent_unvectorizable |= unvec;
         }
         opts
     }
@@ -196,17 +197,24 @@ pub(crate) const fn gated_read_vec_elems(
         max_b = opts.cotangent_vec_max_bytes;
     }
     let base_v = 16 / max_b;
-    let Some(cot_bpe) = opts.cotangent_out_bytes_per_elem else {
-        return base_v;
-    };
-    let budget = gated_read_packed_reg_budget(opts, threads, facts);
-    let per_col_bytes = spec.ways * io_b + cot_bpe;
-    let mut v = base_v;
-    while v >= 4 {
-        if (per_col_bytes * v) / 4 <= budget {
-            return v;
+    // A column-parted map keeps an address pair per stream and the
+    // current vector of words. A cotangent replaces the second gradient
+    // stream with the actual hook outputs, shared across all parts.
+    let budget = gated_read_packed_reg_budget(opts, threads, facts) as u64;
+    let streams = 2 + spec.has_other as u64 + if spec.backward {
+        1 + opts.cotangent_out_bytes_per_elem.is_none() as u64
+    } else { 0 };
+    let per_way = (streams - 1) * io_b as u64 + up_b as u64;
+    let outputs = match opts.cotangent_out_bytes_per_elem { Some(n) => n, None => 0 };
+    let mut width = base_v;
+    while width >= 4 {
+        let payload = ((spec.ways as u64 * per_way + outputs as u64) * width as u64).div_ceil(4);
+        if payload + 2 * streams * spec.ways as u64 <= budget {
+            return width;
         }
-        v /= 2;
+        // Only a mixed-width cotangent can negotiate shorter packets.
+        if opts.cotangent_out_bytes_per_elem.is_none() { break; }
+        width /= 2;
     }
     1
 }
@@ -694,6 +702,26 @@ fn gated_read_hooks_program(
     Ok((b.finish()?, outs))
 }
 
+#[cfg(test)]
+#[test]
+fn gated_read_dispatch_and_pricing_share_resident_packets() {
+    let sm = TargetSm::Sm103a;
+    let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+    let hooks = GatedReadHooks::default();
+    for threads in [64, 256] {
+        let spec = GatedReadSpec {
+            target_sm: sm, io_dtype: ReductionIoDType::Bf16, up_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16, ways: 4, backward: true, has_other: true,
+            run_cols: 0, row_width_hint: 2048, threads_per_block: threads, accurate: false, uses_pdl: false,
+        };
+        let (selected, program) = gated_read_schedule(spec, hooks, facts).unwrap();
+        let priced = gated_read_runtime_vec_elems(spec, hooks.layout_price_opts(spec.ways), threads, 2048, facts);
+        assert_eq!(program.is_some(), priced > 1);
+        assert_eq!(selected.vec_elems, priced);
+        assert_eq!(priced, if threads == 64 { 8 } else { 1 });
+    }
+}
+
 fn gated_read_schedule(
     spec: GatedReadSpec,
     hooks: GatedReadHooks<'_>,
@@ -701,14 +729,7 @@ fn gated_read_schedule(
 ) -> Result<(RowLaunchPlan, Option<TiledProgram>), RowSpecError> {
     check_row_facts(spec.target_sm, facts)?;
     let plan = validate_gated_read_spec(spec, hooks, facts)?;
-    // Every side of a column-parted map keeps a pointer and one
-    // coalesced word vector. Gradients hold two destination streams.
-    let streams = 2 + u32::from(spec.has_other) + 2 * u32::from(spec.backward);
-    let words = 2 + 16 / 4;
-    let capacity = gated_read_packed_reg_budget(hooks.layout_price_opts(spec.ways), plan.threads_per_block, facts);
-    if spec.run_cols != 0 || spec.ways > capacity / (streams * words)
-        || !hooks.streams_prologue.is_none_or(streams_prologue_liftable)
-    {
+    if plan.vec_elems == 1 {
         return Ok((plan, None));
     }
     let (program, outs) =

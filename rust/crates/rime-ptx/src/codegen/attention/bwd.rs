@@ -2038,22 +2038,7 @@ fn emit_key_origin(
 pub(crate) fn emit_query_group(
     body: &mut impl crate::codegen::inst::EmitPtx, spec: &AttentionCodegenSpec, g: ins::Operand, (bh, head): (&str, &str),
 ) {
-    let group = spec.bwd_gqa_group();
-    let kv_base = if spec.bwd_gqa_splits() > 1 { "%r_bid_dkv" } else { "%r_bid_kv" };
-    if group == 1 {
-        if spec.packed_heads > 1 {
-            body.emit(Line::scalar(Alu::MulLoU32, head, [vreg_op("%r_kv_head"), imm(spec.gqa_ratio.into())]));
-            body.emit(Line::scalar(Alu::MadLoU32, bh, [vreg_op("%r_batch"), imm(spec.surface.heads.into()), vreg_op(head)]));
-            return;
-        }
-        body.emit(Line::scalar(Alu::MovU32, bh, [vreg_op(kv_base)]));
-    } else {
-        body.emit(Line::scalar(Alu::MadLoU32, bh, [vreg_op(kv_base), imm(group.into()), g]));
-    }
-    if spec.reads_rows() {
-        body.emit(Line::scalar(Alu::MulLoU32, head, [vreg_op("%r_batch"), imm(spec.surface.heads.into())]));
-        body.emit(Line::scalar(Alu::SubU32, head, [vreg_op(bh), vreg_op(head)]));
-    }
+    super::projection::group_index(spec).emit(body, g, (bh, head));
 }
 
 pub(crate) fn emit_tile_origin(
@@ -11093,6 +11078,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
     spec: &AttentionCodegenSpec,
     threads_per_block: u32,
     uses_tma: bool,
+    facts: crate::codegen::legalize::NvidiaTargetFacts,
 ) -> PtxKernel {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * head_cols).unwrap_or(0);
@@ -11186,12 +11172,22 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
     );
     // Two-phase `S -> P` (SMEM) then `dP -> dS` (SMEM) reuses `%f_s` for `dP` so `128x128 D=64`, `64x128 D=128`,
     // and dropped `64x64 D=64` hold `32..64` fewer live FP32 registers without spilling.
+    // The warp path keeps two issue packets (A4, B2), a pair of
+    // addresses for each of the four operands, two converted output
+    // vectors and one live result quad beside row/branch controls.
+    let issued = 2 * (4 + 2);
+    let transfer = 4 * 2 + 2 * 4 + 4;
+    let control = crate::codegen::rows::plan::ROW_CONTROL_REGISTERS;
+    let budget = facts.thread_registers.min(facts.block_registers / threads_per_block);
+    let packet = 4 * 4;
+    let accumulator_room = budget.saturating_sub(control + issued + transfer) / packet * packet;
+    let double_room = accumulator_room.saturating_sub(2 * packet);
     let acc_plus_2s = (if keys_walk { dq_regs } else if spec.makes_key_grads() { dk_regs + dv_regs } else { dq_regs }) + 2 * s_regs;
     let split_sdp = q_2frag
         || (!spec.surface.delta
             && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
             && ((!keys_walk && spec.makes_key_grads()) || !(spec.softcap && spec.surface.bias_grads))
-            && (acc_plus_2s > 128 || (spec.surface.dropout.is_some() && acc_plus_2s >= 128)));
+            && (acc_plus_2s > double_room || (spec.surface.dropout.is_some() && acc_plus_2s >= double_room)));
     // For 128x128 `BackwardDq` (`keys_walk`) where `softcap + bias_grads` precludes `split_sdp`, run
     // `S`/`dP -> dS` in two 64-key halves so `%f_s` and `%f_dp` allocate 32+32 regs instead of 64+64 (`-64` regs).
     let split_keys_halves =
@@ -11210,7 +11206,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
                 && spec.block_kv >= 64
                 && (spec.block_kv / 2).is_multiple_of(16)
                 && s_regs >= 32
-                && dk_regs + dv_regs + s_regs >= 160));
+                && dk_regs + dv_regs + s_regs >= accumulator_room));
     let s_regs_alloc = if q_2frag {
         s_regs.max(dq_regs)
     } else if split_keys_halves || split_sdp_halves {
@@ -11454,7 +11450,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
         && split_sdp
         && spec.makes_key_grads()
         && !spec.surface.delta
-        && dk_regs + dv_regs + dq_regs > 160
+        && dk_regs + dv_regs + dq_regs > accumulator_room
         && max_dq_chunk >= 8
         && dq_regs > s_regs_alloc
         && dq_parts.iter().all(|&(_, len)| len.is_multiple_of(8))
@@ -11580,10 +11576,10 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
         };
         let heavy_surface = spec.surface.dropout.is_some() || spec.surface.bias.is_some() || spec.surface.bias_grads;
         let tight_surface = heavy_surface && (s_regs >= 64 || spec.softcap);
-        let s_double_b = (dk_regs + dv_regs + s_regs_alloc) < 160 && !tight_surface;
-        let dkv_double_b = (dk_regs + dv_regs) <= 128 && !tight_surface;
+        let s_double_b = (dk_regs + dv_regs + s_regs_alloc) < accumulator_room && !tight_surface;
+        let dkv_double_b = (dk_regs + dv_regs) <= double_room && !tight_surface;
         let dq_live_regs = if split_dq_slices { dq_chunk_cap / 2 } else { dq_regs };
-        let dq_double_b = (dk_regs + dv_regs + dq_live_regs) < 160 && !tight_surface;
+        let dq_double_b = (dk_regs + dv_regs + dq_live_regs) < accumulator_room && !tight_surface;
         let emit_s_gemm = |body: &mut Vec<Line>, first: u32, len: u32| {
             emit_mma_sync_gemm(
                 body, (spec.dtype, splits_products(spec), Halved::Neither), uses_tma,

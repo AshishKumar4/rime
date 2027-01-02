@@ -472,28 +472,17 @@ pub enum ReduceOp {
 }
 
 impl ReduceOp {
-    const fn scalar(self) -> Alu {
+    pub(crate) const fn scalar(self) -> Alu {
         match self {
             Self::Sum => Alu::AddF32,
             Self::Max | Self::MaxNonNeg => Alu::MaxF32,
         }
     }
 
-    pub const fn inst(self) -> &'static str {
-        self.scalar().text()
-    }
-
-    const fn identity(self) -> f32 {
+    pub(crate) const fn identity(self) -> f32 {
         match self {
             Self::Sum | Self::MaxNonNeg => 0.0,
             Self::Max => f32::NEG_INFINITY,
-        }
-    }
-
-    pub const fn identity_hex(self) -> &'static str {
-        match self {
-            Self::Sum | Self::MaxNonNeg => "0f00000000",
-            Self::Max => "0fff800000",
         }
     }
 }
