@@ -5598,4 +5598,52 @@ theorem verify_schedule_sound
                   ⟨st0, st, hinit0, htrace_end, hbounds_end, hre.1⟩,
                   hwinv_end.2.2.2.1, hrv, hre.2⟩
 
+/-- Each logical ordinal belongs to the unique resident worker equal
+to its remainder. The wave count is an exclusive bound even at zero. -/
+theorem worker_waves_spec (tiles workers worker : Std.U64) :
+    work_domain.worker_waves tiles workers worker ⦃ waves =>
+      ∀ i : ℕ, i < waves.val ↔
+        worker.val < workers.val ∧ worker.val + i * workers.val < tiles.val ⦄ := by
+  unfold work_domain.worker_waves
+  split
+  · simp only [WP.spec_ok]
+    intro i
+    have : workers.val ≤ worker.val := by scalar_tac
+    change i < 0 ↔ _
+    omega
+  · have hw : worker.val < workers.val := by scalar_tac
+    split
+    · simp only [WP.spec_ok]
+      intro i
+      have : tiles.val ≤ worker.val := by scalar_tac
+      change i < 0 ↔ _
+      omega
+    · have ht : worker.val < tiles.val := by scalar_tac
+      have hp : 0 < workers.val := by omega
+      step as ⟨t, h₀⟩
+      step as ⟨d, h₁⟩
+      step as ⟨q, h₂⟩
+      have hq : q.val ≤ d.val := by rw [h₂]; exact Nat.div_le_self _ _
+      step as ⟨r, h₃⟩
+      intro i
+      have hi : i < r.val ↔ i ≤ q.val := by omega
+      rw [hi, h₂, Nat.le_div_iff_mul_le hp]
+      omega
+
+/-- Physical overlays and work slices have a nonempty half-open
+extent whose every selected byte or step belongs to the allocation. -/
+theorem contains_interval_spec (capacity first stop : Std.U64) :
+    work_domain.contains_interval capacity first stop ⦃ valid =>
+      valid = true ↔ first.val < stop.val ∧ stop.val ≤ capacity.val ⦄ := by
+  unfold work_domain.contains_interval
+  split <;> simp [WP.spec_ok] <;> scalar_tac
+
+/-- The lifetime checker omits a conflict edge only if no address
+belongs to both members of the same shared allocation. -/
+theorem disjoint_spec (a b c d : Std.U64) :
+    work_domain.disjoint a b c d ⦃ separate =>
+      separate = true → ∀ i : ℕ, a.val ≤ i → i < b.val → c.val ≤ i → i < d.val → False ⦄ := by
+  unfold work_domain.disjoint
+  split <;> simp [WP.spec_ok] <;> intros <;> scalar_tac
+
 end Rime.Schedule

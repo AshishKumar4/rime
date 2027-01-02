@@ -129,6 +129,60 @@ def rime_cute.copy.TmaDataType.inner_box_bytes
   let i ← lift (UScalar.cast .U64 box_dim_0)
   rime_cute.copy.TmaDataType.inner_extent_bytes self i
 
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::is_padded]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::is_padded]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::is_padded"]
+def rime_cute.copy.TmaDataType.is_padded
+  (self : rime_cute.copy.TmaDataType) : Result Bool := do
+  match self with
+  | rime_cute.copy.TmaDataType.Uint8 => ok false
+  | rime_cute.copy.TmaDataType.Uint16 => ok false
+  | rime_cute.copy.TmaDataType.Uint32 => ok false
+  | rime_cute.copy.TmaDataType.Int32 => ok false
+  | rime_cute.copy.TmaDataType.Uint64 => ok false
+  | rime_cute.copy.TmaDataType.Int64 => ok false
+  | rime_cute.copy.TmaDataType.Float16 => ok false
+  | rime_cute.copy.TmaDataType.Float32 => ok false
+  | rime_cute.copy.TmaDataType.Float64 => ok false
+  | rime_cute.copy.TmaDataType.BFloat16 => ok false
+  | rime_cute.copy.TmaDataType.Float32Ftz => ok false
+  | rime_cute.copy.TmaDataType.TFloat32 => ok false
+  | rime_cute.copy.TmaDataType.TFloat32Ftz => ok false
+  | rime_cute.copy.TmaDataType.U4x16Align8B => ok false
+  | rime_cute.copy.TmaDataType.U4x16Align16B => ok true
+  | rime_cute.copy.TmaDataType.U6x16Align16B => ok true
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment"]
+def rime_cute.copy.TmaInterleave.required_addr_alignment
+  (self : rime_cute.copy.TmaInterleave) : Result Std.U64 := do
+  match self with
+  | rime_cute.copy.TmaInterleave.None => ok 16#u64
+  | rime_cute.copy.TmaInterleave.B16 => ok 16#u64
+  | rime_cute.copy.TmaInterleave.B32 => ok 32#u64
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::address_alignment]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::address_alignment]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaDataType}::address_alignment"]
+def rime_cute.copy.TmaDataType.address_alignment
+  (self : rime_cute.copy.TmaDataType)
+  (interleave : rime_cute.copy.TmaInterleave) :
+  Result Std.U64
+  := do
+  let b ← rime_cute.copy.TmaDataType.is_padded self
+  if b
+  then ok 32#u64
+  else rime_cute.copy.TmaInterleave.required_addr_alignment interleave
+
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell]:
     Source: 'crates/rime-cute/src/copy.rs'
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell]
@@ -234,19 +288,6 @@ impl_def rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave :
   ne := core.cmp.PartialEq.ne.trait_default
     rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
 }
-
-/-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]:
-    Source: 'crates/rime-cute/src/copy.rs'
-    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]
-    Visibility: public -/
-@[rust_fun
-  "rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment"]
-def rime_cute.copy.TmaInterleave.required_addr_alignment
-  (self : rime_cute.copy.TmaInterleave) : Result Std.U64 := do
-  match self with
-  | rime_cute.copy.TmaInterleave.None => ok 16#u64
-  | rime_cute.copy.TmaInterleave.B16 => ok 16#u64
-  | rime_cute.copy.TmaInterleave.B32 => ok 32#u64
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code]:
     Source: 'crates/rime-cute/src/copy.rs'
@@ -2964,6 +3005,79 @@ def codegen.tma.validate_tma_dims
   | none => ok (core.result.Result.Ok ())
   | some e => ok (core.result.Result.Err e)
 
+/-- [rime_ptx::codegen::tma::validate_tma_packing]:
+    Source: 'crates/rime-ptx/src/codegen/tma.rs' -/
+def codegen.tma.validate_tma_packing
+  (spec : rime_cute.copy.TmaTiledSpec) :
+  Result (core.result.Result Unit rime_cute.copy.TmaSpecError)
+  := do
+  let b ←
+    core.cmp.PartialEq.ne.trait_default
+      rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+      spec.interleave rime_cute.copy.TmaInterleave.None
+  if b
+  then
+    if spec.rank < 3#u32
+    then
+      ok (core.result.Result.Err (rime_cute.copy.TmaSpecError.InvalidRank
+        spec.rank))
+    else
+      let extent ← Array.index_usize spec.global_dim 0#usize
+      let b1 ← rime_cute.copy.TmaDataType.is_padded spec.data_type
+      if b1
+      then
+        let b2 ← core.num.U64.is_multiple_of extent 128#u64
+        if b2
+        then
+          let i ← Array.index_usize spec.box_dim 0#usize
+          if i != 128#u32
+          then
+            ok (core.result.Result.Err
+              (rime_cute.copy.TmaSpecError.BoxDimOutOfRange 0#u32 i))
+          else ok (core.result.Result.Ok ())
+        else
+          ok (core.result.Result.Err
+            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 extent))
+      else
+        let b2 ← rime_cute.copy.TmaDataType.requires_blackwell spec.data_type
+        if b2
+        then
+          let b3 ← core.num.U64.is_multiple_of extent 2#u64
+          if b3
+          then ok (core.result.Result.Ok ())
+          else
+            ok (core.result.Result.Err
+              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 extent))
+        else ok (core.result.Result.Ok ())
+  else
+    let extent ← Array.index_usize spec.global_dim 0#usize
+    let b1 ← rime_cute.copy.TmaDataType.is_padded spec.data_type
+    if b1
+    then
+      let b2 ← core.num.U64.is_multiple_of extent 128#u64
+      if b2
+      then
+        let i ← Array.index_usize spec.box_dim 0#usize
+        if i != 128#u32
+        then
+          ok (core.result.Result.Err
+            (rime_cute.copy.TmaSpecError.BoxDimOutOfRange 0#u32 i))
+        else ok (core.result.Result.Ok ())
+      else
+        ok (core.result.Result.Err
+          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 extent))
+    else
+      let b2 ← rime_cute.copy.TmaDataType.requires_blackwell spec.data_type
+      if b2
+      then
+        let b3 ← core.num.U64.is_multiple_of extent 2#u64
+        if b3
+        then ok (core.result.Result.Ok ())
+        else
+          ok (core.result.Result.Err
+            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 extent))
+      else ok (core.result.Result.Ok ())
+
 /-- [rime_ptx::codegen::tma::target_is_blackwell_tma]:
     Source: 'crates/rime-ptx/src/codegen/tma.rs'
     Visibility: public -/
@@ -3040,269 +3154,46 @@ def codegen.tma.validate_tma_header
                         ok (core.result.Result.Err
                           rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                       else
-                        if b1
-                        then
-                          let b8 ←
-                            core.cmp.PartialEq.ne.trait_default
-                              rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                              spec.interleave rime_cute.copy.TmaInterleave.None
-                          if b8
+                        let req_align ←
+                          rime_cute.copy.TmaDataType.address_alignment
+                            spec.data_type spec.interleave
+                        match global_addr with
+                        | none => ok (core.result.Result.Ok req_align)
+                        | some addr =>
+                          if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                              0#u64))
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                              req_align))
                           else
-                            if b1
-                            then
-                              let i1 ←
-                                Array.index_usize spec.global_dim 0#usize
-                              if i1 = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                  0#u32 i1))
-                              else
-                                let b9 ←
-                                  core.num.U64.is_multiple_of i1 16#u64
-                                if b9
-                                then
-                                  let req_align ←
-                                    rime_cute.copy.TmaInterleave.required_addr_alignment
-                                      spec.interleave
-                                  match global_addr with
-                                  | none =>
-                                    ok (core.result.Result.Ok req_align)
-                                  | some addr =>
-                                    if addr = 0#u64
-                                    then
-                                      ok (core.result.Result.Err
-                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                        req_align))
-                                    else
-                                      let b10 ←
-                                        core.num.U64.is_multiple_of addr
-                                          req_align
-                                      if b10
-                                      then ok (core.result.Result.Ok req_align)
-                                      else
-                                        ok (core.result.Result.Err
-                                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                          req_align))
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                    0#u32 i1))
+                            let b8 ←
+                              core.num.U64.is_multiple_of addr req_align
+                            if b8
+                            then ok (core.result.Result.Ok req_align)
                             else
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                        else
-                          if b1
-                          then
-                            let i1 ←
-                              Array.index_usize spec.global_dim 0#usize
-                            if i1 = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                            else
-                              let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                              if b8
-                              then
-                                let req_align ←
-                                  rime_cute.copy.TmaInterleave.required_addr_alignment
-                                    spec.interleave
-                                match global_addr with
-                                | none => ok (core.result.Result.Ok req_align)
-                                | some addr =>
-                                  if addr = 0#u64
-                                  then
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                                  else
-                                    let b9 ←
-                                      core.num.U64.is_multiple_of addr
-                                        req_align
-                                    if b9
-                                    then ok (core.result.Result.Ok req_align)
-                                    else
-                                      ok (core.result.Result.Err
-                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                        req_align))
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                  0#u32 i1))
-                          else
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                    else
-                      if b1
-                      then
-                        let b7 ←
-                          core.cmp.PartialEq.ne.trait_default
-                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave rime_cute.copy.TmaInterleave.None
-                        if b7
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                            0#u64))
-                        else
-                          if b1
-                          then
-                            let i1 ←
-                              Array.index_usize spec.global_dim 0#usize
-                            if i1 = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                            else
-                              let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                              if b8
-                              then
-                                let req_align ←
-                                  rime_cute.copy.TmaInterleave.required_addr_alignment
-                                    spec.interleave
-                                match global_addr with
-                                | none => ok (core.result.Result.Ok req_align)
-                                | some addr =>
-                                  if addr = 0#u64
-                                  then
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                                  else
-                                    let b9 ←
-                                      core.num.U64.is_multiple_of addr
-                                        req_align
-                                    if b9
-                                    then ok (core.result.Result.Ok req_align)
-                                    else
-                                      ok (core.result.Result.Err
-                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                        req_align))
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                  0#u32 i1))
-                          else
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b7
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b8 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b8
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
                               ok (core.result.Result.Err
                                 (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
+                    else
+                      let req_align ←
+                        rime_cute.copy.TmaDataType.address_alignment
+                          spec.data_type spec.interleave
+                      match global_addr with
+                      | none => ok (core.result.Result.Ok req_align)
+                      | some addr =>
+                        if addr = 0#u64
+                        then
+                          ok (core.result.Result.Err
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
+                        else
+                          let b7 ← core.num.U64.is_multiple_of addr req_align
+                          if b7
+                          then ok (core.result.Result.Ok req_align)
+                          else
+                            ok (core.result.Result.Err
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                              req_align))
                   else
                     ok (core.result.Result.Err
                       rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
@@ -3321,263 +3212,45 @@ def codegen.tma.validate_tma_header
                       ok (core.result.Result.Err
                         rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                     else
-                      if b1
-                      then
-                        let b7 ←
-                          core.cmp.PartialEq.ne.trait_default
-                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave rime_cute.copy.TmaInterleave.None
-                        if b7
+                      let req_align ←
+                        rime_cute.copy.TmaDataType.address_alignment
+                          spec.data_type spec.interleave
+                      match global_addr with
+                      | none => ok (core.result.Result.Ok req_align)
+                      | some addr =>
+                        if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                            0#u64))
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
                         else
-                          if b1
-                          then
-                            let i1 ←
-                              Array.index_usize spec.global_dim 0#usize
-                            if i1 = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                            else
-                              let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                              if b8
-                              then
-                                let req_align ←
-                                  rime_cute.copy.TmaInterleave.required_addr_alignment
-                                    spec.interleave
-                                match global_addr with
-                                | none => ok (core.result.Result.Ok req_align)
-                                | some addr =>
-                                  if addr = 0#u64
-                                  then
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                                  else
-                                    let b9 ←
-                                      core.num.U64.is_multiple_of addr
-                                        req_align
-                                    if b9
-                                    then ok (core.result.Result.Ok req_align)
-                                    else
-                                      ok (core.result.Result.Err
-                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                        req_align))
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                  0#u32 i1))
+                          let b7 ← core.num.U64.is_multiple_of addr req_align
+                          if b7
+                          then ok (core.result.Result.Ok req_align)
                           else
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b7
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b8 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b8
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                  else
-                    if b1
-                    then
-                      let b6 ←
-                        core.cmp.PartialEq.ne.trait_default
-                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave rime_cute.copy.TmaInterleave.None
-                      if b6
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                          0#u64))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b7
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b8 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b8
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b6 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b6
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b7 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b7
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
                             ok (core.result.Result.Err
                               (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
-                          else
-                            let b6 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b6
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
+                  else
+                    let req_align ←
+                      rime_cute.copy.TmaDataType.address_alignment
+                        spec.data_type spec.interleave
+                    match global_addr with
+                    | none => ok (core.result.Result.Ok req_align)
+                    | some addr =>
+                      if addr = 0#u64
+                      then
+                        ok (core.result.Result.Err
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
+                      else
+                        let b6 ← core.num.U64.is_multiple_of addr req_align
+                        if b6
+                        then ok (core.result.Result.Ok req_align)
+                        else
+                          ok (core.result.Result.Err
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
           else
             ok (core.result.Result.Err
               rime_cute.copy.TmaSpecError.SwizzleRequiresBlackwell)
@@ -3617,263 +3290,45 @@ def codegen.tma.validate_tma_header
                       ok (core.result.Result.Err
                         rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                     else
-                      if b1
-                      then
-                        let b8 ←
-                          core.cmp.PartialEq.ne.trait_default
-                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave rime_cute.copy.TmaInterleave.None
-                        if b8
+                      let req_align ←
+                        rime_cute.copy.TmaDataType.address_alignment
+                          spec.data_type spec.interleave
+                      match global_addr with
+                      | none => ok (core.result.Result.Ok req_align)
+                      | some addr =>
+                        if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                            0#u64))
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
                         else
-                          if b1
-                          then
-                            let i1 ←
-                              Array.index_usize spec.global_dim 0#usize
-                            if i1 = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                            else
-                              let b9 ← core.num.U64.is_multiple_of i1 16#u64
-                              if b9
-                              then
-                                let req_align ←
-                                  rime_cute.copy.TmaInterleave.required_addr_alignment
-                                    spec.interleave
-                                match global_addr with
-                                | none => ok (core.result.Result.Ok req_align)
-                                | some addr =>
-                                  if addr = 0#u64
-                                  then
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                                  else
-                                    let b10 ←
-                                      core.num.U64.is_multiple_of addr
-                                        req_align
-                                    if b10
-                                    then ok (core.result.Result.Ok req_align)
-                                    else
-                                      ok (core.result.Result.Err
-                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                        req_align))
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                  0#u32 i1))
+                          let b8 ← core.num.U64.is_multiple_of addr req_align
+                          if b8
+                          then ok (core.result.Result.Ok req_align)
                           else
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b9 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b9
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                  else
-                    if b1
-                    then
-                      let b7 ←
-                        core.cmp.PartialEq.ne.trait_default
-                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave rime_cute.copy.TmaInterleave.None
-                      if b7
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                          0#u64))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
                             ok (core.result.Result.Err
                               (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
+                  else
+                    let req_align ←
+                      rime_cute.copy.TmaDataType.address_alignment
+                        spec.data_type spec.interleave
+                    match global_addr with
+                    | none => ok (core.result.Result.Ok req_align)
+                    | some addr =>
+                      if addr = 0#u64
+                      then
+                        ok (core.result.Result.Err
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
+                      else
+                        let b7 ← core.num.U64.is_multiple_of addr req_align
+                        if b7
+                        then ok (core.result.Result.Ok req_align)
+                        else
+                          ok (core.result.Result.Err
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
                 else
                   ok (core.result.Result.Err
                     rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
@@ -3892,260 +3347,45 @@ def codegen.tma.validate_tma_header
                     ok (core.result.Result.Err
                       rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                   else
-                    if b1
-                    then
-                      let b7 ←
-                        core.cmp.PartialEq.ne.trait_default
-                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave rime_cute.copy.TmaInterleave.None
-                      if b7
+                    let req_align ←
+                      rime_cute.copy.TmaDataType.address_alignment
+                        spec.data_type spec.interleave
+                    match global_addr with
+                    | none => ok (core.result.Result.Ok req_align)
+                    | some addr =>
+                      if addr = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                          0#u64))
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
                       else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
+                        let b7 ← core.num.U64.is_multiple_of addr req_align
+                        if b7
+                        then ok (core.result.Result.Ok req_align)
                         else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                else
-                  if b1
-                  then
-                    let b6 ←
-                      core.cmp.PartialEq.ne.trait_default
-                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave rime_cute.copy.TmaInterleave.None
-                    if b6
-                    then
-                      ok (core.result.Result.Err
-                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                        0#u64))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                  else
-                    if b1
-                    then
-                      let i1 ← Array.index_usize spec.global_dim 0#usize
-                      if i1 = 0#u64
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                          0#u32 i1))
-                      else
-                        let b6 ← core.num.U64.is_multiple_of i1 16#u64
-                        if b6
-                        then
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                        else
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                    else
-                      let req_align ←
-                        rime_cute.copy.TmaInterleave.required_addr_alignment
-                          spec.interleave
-                      match global_addr with
-                      | none => ok (core.result.Result.Ok req_align)
-                      | some addr =>
-                        if addr = 0#u64
-                        then
                           ok (core.result.Result.Err
                             (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
-                        else
-                          let b6 ← core.num.U64.is_multiple_of addr req_align
-                          if b6
-                          then ok (core.result.Result.Ok req_align)
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
+                else
+                  let req_align ←
+                    rime_cute.copy.TmaDataType.address_alignment spec.data_type
+                      spec.interleave
+                  match global_addr with
+                  | none => ok (core.result.Result.Ok req_align)
+                  | some addr =>
+                    if addr = 0#u64
+                    then
+                      ok (core.result.Result.Err
+                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                        req_align))
+                    else
+                      let b6 ← core.num.U64.is_multiple_of addr req_align
+                      if b6
+                      then ok (core.result.Result.Ok req_align)
+                      else
+                        ok (core.result.Result.Err
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
       else
         ok (core.result.Result.Err
           rime_cute.copy.TmaSpecError.DataTypeRequiresBlackwell)
@@ -4191,263 +3431,45 @@ def codegen.tma.validate_tma_header
                       ok (core.result.Result.Err
                         rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                     else
-                      if b1
-                      then
-                        let b8 ←
-                          core.cmp.PartialEq.ne.trait_default
-                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave rime_cute.copy.TmaInterleave.None
-                        if b8
+                      let req_align ←
+                        rime_cute.copy.TmaDataType.address_alignment
+                          spec.data_type spec.interleave
+                      match global_addr with
+                      | none => ok (core.result.Result.Ok req_align)
+                      | some addr =>
+                        if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                            0#u64))
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
                         else
-                          if b1
-                          then
-                            let i1 ←
-                              Array.index_usize spec.global_dim 0#usize
-                            if i1 = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                            else
-                              let b9 ← core.num.U64.is_multiple_of i1 16#u64
-                              if b9
-                              then
-                                let req_align ←
-                                  rime_cute.copy.TmaInterleave.required_addr_alignment
-                                    spec.interleave
-                                match global_addr with
-                                | none => ok (core.result.Result.Ok req_align)
-                                | some addr =>
-                                  if addr = 0#u64
-                                  then
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                                  else
-                                    let b10 ←
-                                      core.num.U64.is_multiple_of addr
-                                        req_align
-                                    if b10
-                                    then ok (core.result.Result.Ok req_align)
-                                    else
-                                      ok (core.result.Result.Err
-                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                        req_align))
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                  0#u32 i1))
+                          let b8 ← core.num.U64.is_multiple_of addr req_align
+                          if b8
+                          then ok (core.result.Result.Ok req_align)
                           else
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b9 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b9
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                  else
-                    if b1
-                    then
-                      let b7 ←
-                        core.cmp.PartialEq.ne.trait_default
-                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave rime_cute.copy.TmaInterleave.None
-                      if b7
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                          0#u64))
-                      else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
-                        else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
                             ok (core.result.Result.Err
                               (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
+                  else
+                    let req_align ←
+                      rime_cute.copy.TmaDataType.address_alignment
+                        spec.data_type spec.interleave
+                    match global_addr with
+                    | none => ok (core.result.Result.Ok req_align)
+                    | some addr =>
+                      if addr = 0#u64
+                      then
+                        ok (core.result.Result.Err
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
+                      else
+                        let b7 ← core.num.U64.is_multiple_of addr req_align
+                        if b7
+                        then ok (core.result.Result.Ok req_align)
+                        else
+                          ok (core.result.Result.Err
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                            req_align))
                 else
                   ok (core.result.Result.Err
                     rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
@@ -4466,260 +3488,45 @@ def codegen.tma.validate_tma_header
                     ok (core.result.Result.Err
                       rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                   else
-                    if b1
-                    then
-                      let b7 ←
-                        core.cmp.PartialEq.ne.trait_default
-                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave rime_cute.copy.TmaInterleave.None
-                      if b7
+                    let req_align ←
+                      rime_cute.copy.TmaDataType.address_alignment
+                        spec.data_type spec.interleave
+                    match global_addr with
+                    | none => ok (core.result.Result.Ok req_align)
+                    | some addr =>
+                      if addr = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                          0#u64))
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
                       else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
+                        let b7 ← core.num.U64.is_multiple_of addr req_align
+                        if b7
+                        then ok (core.result.Result.Ok req_align)
                         else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                else
-                  if b1
-                  then
-                    let b6 ←
-                      core.cmp.PartialEq.ne.trait_default
-                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave rime_cute.copy.TmaInterleave.None
-                    if b6
-                    then
-                      ok (core.result.Result.Err
-                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                        0#u64))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                  else
-                    if b1
-                    then
-                      let i1 ← Array.index_usize spec.global_dim 0#usize
-                      if i1 = 0#u64
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                          0#u32 i1))
-                      else
-                        let b6 ← core.num.U64.is_multiple_of i1 16#u64
-                        if b6
-                        then
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                        else
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                    else
-                      let req_align ←
-                        rime_cute.copy.TmaInterleave.required_addr_alignment
-                          spec.interleave
-                      match global_addr with
-                      | none => ok (core.result.Result.Ok req_align)
-                      | some addr =>
-                        if addr = 0#u64
-                        then
                           ok (core.result.Result.Err
                             (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
-                        else
-                          let b6 ← core.num.U64.is_multiple_of addr req_align
-                          if b6
-                          then ok (core.result.Result.Ok req_align)
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
+                else
+                  let req_align ←
+                    rime_cute.copy.TmaDataType.address_alignment spec.data_type
+                      spec.interleave
+                  match global_addr with
+                  | none => ok (core.result.Result.Ok req_align)
+                  | some addr =>
+                    if addr = 0#u64
+                    then
+                      ok (core.result.Result.Err
+                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                        req_align))
+                    else
+                      let b6 ← core.num.U64.is_multiple_of addr req_align
+                      if b6
+                      then ok (core.result.Result.Ok req_align)
+                      else
+                        ok (core.result.Result.Err
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
         else
           ok (core.result.Result.Err
             rime_cute.copy.TmaSpecError.SwizzleRequiresBlackwell)
@@ -4758,260 +3565,45 @@ def codegen.tma.validate_tma_header
                     ok (core.result.Result.Err
                       rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                   else
-                    if b1
-                    then
-                      let b7 ←
-                        core.cmp.PartialEq.ne.trait_default
-                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave rime_cute.copy.TmaInterleave.None
-                      if b7
+                    let req_align ←
+                      rime_cute.copy.TmaDataType.address_alignment
+                        spec.data_type spec.interleave
+                    match global_addr with
+                    | none => ok (core.result.Result.Ok req_align)
+                    | some addr =>
+                      if addr = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                          0#u64))
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
                       else
-                        if b1
-                        then
-                          let i1 ← Array.index_usize spec.global_dim 0#usize
-                          if i1 = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                          else
-                            let b8 ← core.num.U64.is_multiple_of i1 16#u64
-                            if b8
-                            then
-                              let req_align ←
-                                rime_cute.copy.TmaInterleave.required_addr_alignment
-                                  spec.interleave
-                              match global_addr with
-                              | none => ok (core.result.Result.Ok req_align)
-                              | some addr =>
-                                if addr = 0#u64
-                                then
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                                else
-                                  let b9 ←
-                                    core.num.U64.is_multiple_of addr req_align
-                                  if b9
-                                  then ok (core.result.Result.Ok req_align)
-                                  else
-                                    ok (core.result.Result.Err
-                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                      req_align))
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                                0#u32 i1))
+                        let b7 ← core.num.U64.is_multiple_of addr req_align
+                        if b7
+                        then ok (core.result.Result.Ok req_align)
                         else
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b8 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b8
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                else
-                  if b1
-                  then
-                    let b6 ←
-                      core.cmp.PartialEq.ne.trait_default
-                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave rime_cute.copy.TmaInterleave.None
-                    if b6
-                    then
-                      ok (core.result.Result.Err
-                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                        0#u64))
-                    else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
-                      else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                  else
-                    if b1
-                    then
-                      let i1 ← Array.index_usize spec.global_dim 0#usize
-                      if i1 = 0#u64
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                          0#u32 i1))
-                      else
-                        let b6 ← core.num.U64.is_multiple_of i1 16#u64
-                        if b6
-                        then
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                        else
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                    else
-                      let req_align ←
-                        rime_cute.copy.TmaInterleave.required_addr_alignment
-                          spec.interleave
-                      match global_addr with
-                      | none => ok (core.result.Result.Ok req_align)
-                      | some addr =>
-                        if addr = 0#u64
-                        then
                           ok (core.result.Result.Err
                             (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
-                        else
-                          let b6 ← core.num.U64.is_multiple_of addr req_align
-                          if b6
-                          then ok (core.result.Result.Ok req_align)
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
+                else
+                  let req_align ←
+                    rime_cute.copy.TmaDataType.address_alignment spec.data_type
+                      spec.interleave
+                  match global_addr with
+                  | none => ok (core.result.Result.Ok req_align)
+                  | some addr =>
+                    if addr = 0#u64
+                    then
+                      ok (core.result.Result.Err
+                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                        req_align))
+                    else
+                      let b6 ← core.num.U64.is_multiple_of addr req_align
+                      if b6
+                      then ok (core.result.Result.Ok req_align)
+                      else
+                        ok (core.result.Result.Err
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                          req_align))
               else
                 ok (core.result.Result.Err
                   rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
@@ -5030,257 +3622,45 @@ def codegen.tma.validate_tma_header
                   ok (core.result.Result.Err
                     rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                 else
-                  if b1
-                  then
-                    let b6 ←
-                      core.cmp.PartialEq.ne.trait_default
-                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave rime_cute.copy.TmaInterleave.None
-                    if b6
+                  let req_align ←
+                    rime_cute.copy.TmaDataType.address_alignment spec.data_type
+                      spec.interleave
+                  match global_addr with
+                  | none => ok (core.result.Result.Ok req_align)
+                  | some addr =>
+                    if addr = 0#u64
                     then
                       ok (core.result.Result.Err
-                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
-                        0#u64))
+                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                        req_align))
                     else
-                      if b1
-                      then
-                        let i1 ← Array.index_usize spec.global_dim 0#usize
-                        if i1 = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                        else
-                          let b7 ← core.num.U64.is_multiple_of i1 16#u64
-                          if b7
-                          then
-                            let req_align ←
-                              rime_cute.copy.TmaInterleave.required_addr_alignment
-                                spec.interleave
-                            match global_addr with
-                            | none => ok (core.result.Result.Ok req_align)
-                            | some addr =>
-                              if addr = 0#u64
-                              then
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                              else
-                                let b8 ←
-                                  core.num.U64.is_multiple_of addr req_align
-                                if b8
-                                then ok (core.result.Result.Ok req_align)
-                                else
-                                  ok (core.result.Result.Err
-                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                    req_align))
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                              0#u32 i1))
+                      let b6 ← core.num.U64.is_multiple_of addr req_align
+                      if b6
+                      then ok (core.result.Result.Ok req_align)
                       else
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b7 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b7
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                  else
-                    if b1
-                    then
-                      let i1 ← Array.index_usize spec.global_dim 0#usize
-                      if i1 = 0#u64
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                          0#u32 i1))
-                      else
-                        let b6 ← core.num.U64.is_multiple_of i1 16#u64
-                        if b6
-                        then
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                        else
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                    else
-                      let req_align ←
-                        rime_cute.copy.TmaInterleave.required_addr_alignment
-                          spec.interleave
-                      match global_addr with
-                      | none => ok (core.result.Result.Ok req_align)
-                      | some addr =>
-                        if addr = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                            req_align))
-                        else
-                          let b6 ← core.num.U64.is_multiple_of addr req_align
-                          if b6
-                          then ok (core.result.Result.Ok req_align)
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-              else
-                if b1
-                then
-                  let b5 ←
-                    core.cmp.PartialEq.ne.trait_default
-                      rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                      spec.interleave rime_cute.copy.TmaInterleave.None
-                  if b5
-                  then
-                    ok (core.result.Result.Err
-                      (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
-                  else
-                    if b1
-                    then
-                      let i1 ← Array.index_usize spec.global_dim 0#usize
-                      if i1 = 0#u64
-                      then
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                          0#u32 i1))
-                      else
-                        let b6 ← core.num.U64.is_multiple_of i1 16#u64
-                        if b6
-                        then
-                          let req_align ←
-                            rime_cute.copy.TmaInterleave.required_addr_alignment
-                              spec.interleave
-                          match global_addr with
-                          | none => ok (core.result.Result.Ok req_align)
-                          | some addr =>
-                            if addr = 0#u64
-                            then
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                            else
-                              let b7 ←
-                                core.num.U64.is_multiple_of addr req_align
-                              if b7
-                              then ok (core.result.Result.Ok req_align)
-                              else
-                                ok (core.result.Result.Err
-                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                  req_align))
-                        else
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                            0#u32 i1))
-                    else
-                      let req_align ←
-                        rime_cute.copy.TmaInterleave.required_addr_alignment
-                          spec.interleave
-                      match global_addr with
-                      | none => ok (core.result.Result.Ok req_align)
-                      | some addr =>
-                        if addr = 0#u64
-                        then
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                            req_align))
-                        else
-                          let b6 ← core.num.U64.is_multiple_of addr req_align
-                          if b6
-                          then ok (core.result.Result.Ok req_align)
-                          else
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                else
-                  if b1
-                  then
-                    let i1 ← Array.index_usize spec.global_dim 0#usize
-                    if i1 = 0#u64
-                    then
-                      ok (core.result.Result.Err
-                        (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32
-                        i1))
-                    else
-                      let b5 ← core.num.U64.is_multiple_of i1 16#u64
-                      if b5
-                      then
-                        let req_align ←
-                          rime_cute.copy.TmaInterleave.required_addr_alignment
-                            spec.interleave
-                        match global_addr with
-                        | none => ok (core.result.Result.Ok req_align)
-                        | some addr =>
-                          if addr = 0#u64
-                          then
-                            ok (core.result.Result.Err
-                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                              req_align))
-                          else
-                            let b6 ←
-                              core.num.U64.is_multiple_of addr req_align
-                            if b6
-                            then ok (core.result.Result.Ok req_align)
-                            else
-                              ok (core.result.Result.Err
-                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                                req_align))
-                      else
-                        ok (core.result.Result.Err
-                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
-                          0#u32 i1))
-                  else
-                    let req_align ←
-                      rime_cute.copy.TmaInterleave.required_addr_alignment
-                        spec.interleave
-                    match global_addr with
-                    | none => ok (core.result.Result.Ok req_align)
-                    | some addr =>
-                      if addr = 0#u64
-                      then
                         ok (core.result.Result.Err
                           (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                           req_align))
-                      else
-                        let b5 ← core.num.U64.is_multiple_of addr req_align
-                        if b5
-                        then ok (core.result.Result.Ok req_align)
-                        else
-                          ok (core.result.Result.Err
-                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
-                            req_align))
+              else
+                let req_align ←
+                  rime_cute.copy.TmaDataType.address_alignment spec.data_type
+                    spec.interleave
+                match global_addr with
+                | none => ok (core.result.Result.Ok req_align)
+                | some addr =>
+                  if addr = 0#u64
+                  then
+                    ok (core.result.Result.Err
+                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                      req_align))
+                  else
+                    let b5 ← core.num.U64.is_multiple_of addr req_align
+                    if b5
+                    then ok (core.result.Result.Ok req_align)
+                    else
+                      ok (core.result.Result.Err
+                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
+                        req_align))
   else
     ok (core.result.Result.Err
       rime_cute.copy.TmaSpecError.TargetDoesNotSupportTma)
@@ -5297,16 +3677,23 @@ def codegen.tma.validate_tma_tiled_spec
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let rank ← lift (UScalar.cast .Usize spec.rank)
-    let r1 ← codegen.tma.validate_tma_dims spec rank
+    let r1 ← codegen.tma.validate_tma_packing spec
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      let r2 ← codegen.tma.validate_tma_strides spec rank val
+      let rank ← lift (UScalar.cast .Usize spec.rank)
+      let r2 ← codegen.tma.validate_tma_dims spec rank
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue _ =>
-        codegen.tma.validate_tma_inner_box spec val
+        let r3 ← codegen.tma.validate_tma_strides spec rank val
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          codegen.tma.validate_tma_inner_box spec val
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual

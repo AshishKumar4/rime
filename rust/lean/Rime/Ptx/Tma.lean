@@ -2536,6 +2536,18 @@ def reqAlignOf : rime_ptx.rime_cute.copy.TmaInterleave → ℕ
   | .B32 => 32
   | _ => 16
 
+def paddedType : rime_ptx.rime_cute.copy.TmaDataType → Bool
+  | .U4x16Align16B | .U6x16Align16B => true
+  | _ => false
+
+def addressAlignment (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) : ℕ :=
+  if paddedType spec.data_type then 32 else reqAlignOf spec.interleave
+
+def packingValid (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) : Prop :=
+  (spec.interleave ≠ .None → 3 ≤ spec.rank.val) ∧
+  (paddedType spec.data_type = true →
+    (spec.global_dim.val[0]!).val % 128 = 0 ∧ (spec.box_dim.val[0]!).val = 128)
+
 /-- Byte width of one fixed-size TMA element (`none` for 16-element sub-byte packed formats). -/
 def elemBytesOf : rime_ptx.rime_cute.copy.TmaDataType → Option ℕ
   | .Uint8 => some 1
@@ -2562,6 +2574,15 @@ def maxInnerBoxBytes : rime_ptx.rime_cute.swizzle.TmaSwizzle → Option ℕ
 @[step] private theorem il_req_align_spec (il : rime_ptx.rime_cute.copy.TmaInterleave) :
     rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment il ⦃ a => a.val = reqAlignOf il ⦄ := by
   cases il <;> simp [rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment, reqAlignOf, WP.spec_ok]
+
+@[step] private theorem address_alignment_spec (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) :
+    rime_ptx.rime_cute.copy.TmaDataType.address_alignment spec.data_type spec.interleave
+      ⦃ a => a.val = addressAlignment spec ⦄ := by
+  unfold addressAlignment
+  cases spec.data_type <;> cases spec.interleave <;>
+    simp [rime_ptx.rime_cute.copy.TmaDataType.address_alignment,
+      rime_ptx.rime_cute.copy.TmaDataType.is_padded,
+      rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment, reqAlignOf, paddedType, WP.spec_ok]
 
 @[step] private theorem oob_eq_spec (a b : rime_ptx.rime_cute.copy.TmaOobFill) :
     rime_ptx.rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq a b ⦃ _ => True ⦄ := by
@@ -2696,6 +2717,64 @@ private theorem u64_checked_mul_some_tma {a b r : U64} (h : U64.checked_mul a b 
       Option.map UScalar.val r = maxInnerBoxBytes swz ⦄ := by
   cases swz <;> simp [rime_ptx.rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes, maxInnerBoxBytes, WP.spec_ok]
 
+private theorem il_ne_exact (a : rime_ptx.rime_cute.copy.TmaInterleave) :
+    core.cmp.PartialEq.ne.trait_default rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+      a rime_ptx.rime_cute.copy.TmaInterleave.None ⦃ b => b = true ↔ a ≠ .None ⦄ := by
+  cases a <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq,
+    rime_ptx.rime_cute.copy.TmaInterleave.read_discriminant, WP.spec_ok]
+
+private theorem padded_type_exact (a : rime_ptx.rime_cute.copy.TmaDataType) :
+    rime_ptx.rime_cute.copy.TmaDataType.is_padded a ⦃ b => b = paddedType a ⦄ := by
+  cases a <;> simp [rime_ptx.rime_cute.copy.TmaDataType.is_padded, paddedType, WP.spec_ok]
+
+private theorem validate_tma_packing_spec (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) :
+    codegen.tma.validate_tma_packing spec ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok () => packingValid spec ⦄ := by
+  unfold codegen.tma.validate_tma_packing
+  step with il_ne_exact spec.interleave as ⟨interleaved, hil⟩
+  cases interleaved <;> simp only [Bool.false_eq_true, ↓reduceIte]
+  case' true =>
+    split
+    · simp only [WP.spec_ok]
+  all_goals
+    have hrank : spec.interleave ≠ .None → 3 ≤ spec.rank.val := by
+      intro h
+      have := hil.mpr h
+      first | contradiction | scalar_tac
+    step as ⟨extent, hext⟩
+    have heq : extent = spec.global_dim.val[0]! := by
+      rw [hext, getElem!_pos spec.global_dim.val 0 (by rw [Std.Array.length_eq]; decide)]
+    step with padded_type_exact spec.data_type as ⟨padded, hp⟩
+    cases padded
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      step as ⟨bw⟩
+      cases bw
+      · simp [WP.spec_ok, packingValid, hrank, ← hp]
+      · simp only [↓reduceIte]
+        apply WP.spec_bind (core.num.U64.is_multiple_of.spec extent 2#u64)
+        intro valid _
+        cases valid <;> simp [WP.spec_ok, packingValid, hrank, ← hp]
+    · simp only [↓reduceIte]
+      apply WP.spec_bind (core.num.U64.is_multiple_of.spec extent 128#u64)
+      intro valid hvalid
+      cases valid
+      · simp [WP.spec_ok]
+      · simp only [↓reduceIte]
+        step as ⟨box, hbox⟩
+        have hboxeq : box = spec.box_dim.val[0]! := by
+          rw [hbox, getElem!_pos spec.box_dim.val 0 (by rw [Std.Array.length_eq]; decide)]
+        split
+        · simp only [WP.spec_ok]
+        · simp only [WP.spec_ok]
+          refine ⟨hrank, fun _ => ⟨?_, ?_⟩⟩
+          · rw [← heq]
+            simpa using hvalid.mp rfl
+          · rw [← hboxeq]
+            scalar_tac
+
 set_option maxHeartbeats 400000 in
 /-- `validate_tma_tiled_spec` never panics on ANY `(spec, target, global_addr)`, and every
 accepted descriptor satisfies TMA target support, non-zero aligned global address, canonical
@@ -2710,9 +2789,9 @@ theorem validate_tma_tiled_spec_sound
       | .Err _ => True
       | .Ok () =>
         codegen.tma.target_supports_tma target = ok true ∧
-        CanonicalTmaSpec spec ∧
+        packingValid spec ∧ CanonicalTmaSpec spec ∧
         (∀ addr, global_addr = some addr →
-          addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ∧
+          addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ∧
         (∀ d < spec.rank.val,
           1 ≤ (spec.global_dim.val[d]!).val ∧ (spec.global_dim.val[d]!).val ≤ 2 ^ 32 ∧
           1 ≤ (spec.box_dim.val[d]!).val ∧ (spec.box_dim.val[d]!).val ≤ 256 ∧
@@ -2720,15 +2799,15 @@ theorem validate_tma_tiled_spec_sound
         (∀ s, s + 1 < spec.rank.val →
           1 ≤ (spec.global_stride_bytes.val[s]!).val ∧
           (spec.global_stride_bytes.val[s]!).val < 2 ^ 40 ∧
-          (spec.global_stride_bytes.val[s]!).val % reqAlignOf spec.interleave = 0) ∧
+          (spec.global_stride_bytes.val[s]!).val % addressAlignment spec = 0) ∧
         (∃ ib : ℕ,
           innerBoxBytes spec.data_type spec.box_dim.val[0]! = some ib ∧
           ib > 0 ∧
-          ib % reqAlignOf spec.interleave = 0 ∧
+          ib % addressAlignment spec = 0 ∧
           (spec.interleave = .None →
             ∀ sm, maxInnerBoxBytes spec.swizzle = some sm → ib ≤ sm)) ⦄ := by
   unfold codegen.tma.validate_tma_tiled_spec
-  have hreq_pos : reqAlignOf spec.interleave ≠ 0 := by cases spec.interleave <;> decide
+  have hreq_pos : addressAlignment spec ≠ 0 := by unfold addressAlignment; split <;> cases spec.interleave <;> decide
   -- Step 1: validate_tma_header (zero enum cross-product explosion!)
   have hhdr : codegen.tma.validate_tma_header spec target global_addr ⦃ rh =>
       match rh with
@@ -2736,9 +2815,9 @@ theorem validate_tma_tiled_spec_sound
       | .Ok req_align =>
         codegen.tma.target_supports_tma target = ok true ∧
         1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
-        req_align.val = reqAlignOf spec.interleave ∧
+        req_align.val = addressAlignment spec ∧
         (∀ addr, global_addr = some addr →
-          addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ⦄ := by
+          addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ⦄ := by
     unfold codegen.tma.validate_tma_header
     obtain ⟨btma, hbtma⟩ := target_supports_tma_eq_ok target
     rw [hbtma]; simp only [bind_ok]
@@ -2746,7 +2825,7 @@ theorem validate_tma_tiled_spec_sound
     · simp [WP.spec_ok]
     · simp only [↓reduceIte]
       let addr_tail : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
-        let req_align ← rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment spec.interleave
+        let req_align ← rime_ptx.rime_cute.copy.TmaDataType.address_alignment spec.data_type spec.interleave
         match global_addr with
         | none => ok (core.result.Result.Ok req_align)
         | some addr =>
@@ -2756,26 +2835,7 @@ theorem validate_tma_tiled_spec_sound
             let b10 ← core.num.U64.is_multiple_of addr req_align
             if b10 = true then ok (core.result.Result.Ok req_align)
             else ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalAddressMisaligned req_align))
-      let bw_dim_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
-        if b1 = true then do
-          let i1 ← Array.index_usize spec.global_dim 0#usize
-          if i1 = 0#u64 then
-            ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 i1))
-          else do
-            let b9 ← core.num.U64.is_multiple_of i1 16#u64
-            if b9 = true then addr_tail
-            else ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 i1))
-        else addr_tail
-      let bw_il_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
-        if b1 = true then do
-          let b8 ← core.cmp.PartialEq.ne.trait_default
-            rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-            spec.interleave rime_ptx.rime_cute.copy.TmaInterleave.None
-          if b8 = true then
-            ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
-          else bw_dim_tail b1
-        else bw_dim_tail b1
-      let il_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
+      let il_tail : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
         let b6 ← rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
           spec.interleave rime_ptx.rime_cute.copy.TmaInterleave.B32
         if b6 = true then do
@@ -2784,33 +2844,32 @@ theorem validate_tma_tiled_spec_sound
             spec.swizzle rime_ptx.rime_cute.swizzle.TmaSwizzle.B32
           if b7 = true then
             ok (core.result.Result.Err rime_ptx.rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
-          else bw_il_tail b1
-        else bw_il_tail b1
-      let oob_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
+          else addr_tail
+        else addr_tail
+      let oob_tail : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
         let b4 ← rime_ptx.rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
           spec.oob_fill rime_ptx.rime_cute.copy.TmaOobFill.NanRequestZeroFma
         if b4 = true then do
           let b5 ← rime_ptx.rime_cute.copy.TmaDataType.is_float_for_nan_oob spec.data_type
-          if b5 = true then il_tail b1
+          if b5 = true then il_tail
           else ok (core.result.Result.Err rime_ptx.rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
-        else il_tail b1
-      let rank_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
+        else il_tail
+      let rank_tail : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
         if spec.rank = 0#u32 then
           ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
         else do
           let i ← lift (UScalar.cast .Usize spec.rank)
           if i > rime_ptx.rime_cute.copy.TMA_MAX_RANK then
             ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
-          else oob_tail b1
-      have hrank_tail : ∀ b1, rank_tail b1 ⦃ rh =>
+          else oob_tail
+      have hrank_tail : rank_tail ⦃ rh =>
           match rh with
           | .Err _ => True
           | .Ok req_align =>
             1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
-            req_align.val = reqAlignOf spec.interleave ∧
+            req_align.val = addressAlignment spec ∧
             (∀ addr, global_addr = some addr →
-              addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ⦄ := by
-        intro b1
+              addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ⦄ := by
         dsimp only [rank_tail]
         split
         · simp only [WP.spec_ok]
@@ -2827,11 +2886,11 @@ theorem validate_tma_tiled_spec_sound
                 | .Err _ => True
                 | .Ok req_align =>
                   1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
-                  req_align.val = reqAlignOf spec.interleave ∧
+                  req_align.val = addressAlignment spec ∧
                   (∀ addr, global_addr = some addr →
-                    addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ⦄ := by
+                    addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ⦄ := by
               dsimp only [addr_tail]
-              step as ⟨req_align, hreq⟩
+              step with address_alignment_spec spec as ⟨req_align, hreq⟩
               cases global_addr with
               | none =>
                 simp only [WP.spec_ok]
@@ -2847,62 +2906,27 @@ theorem validate_tma_tiled_spec_sound
                   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                   · simp only [↓reduceIte, WP.spec_ok]
                     have ha0 : addr.val ≠ 0 := by scalar_tac
-                    have hmod : addr.val % reqAlignOf spec.interleave = 0 := by
+                    have hmod : addr.val % addressAlignment spec = 0 := by
                       have h1 := hb10.mp rfl
                       rw [hreq] at h1
                       simpa [hreq_pos] using h1
                     exact ⟨hr1, hr5, hreq, fun a ha => by cases ha; exact ⟨ha0, hmod⟩⟩
-            have hbw_dim : bw_dim_tail b1 ⦃ rh =>
+            have hil : il_tail ⦃ rh =>
                 match rh with
                 | .Err _ => True
                 | .Ok req_align =>
                   1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
-                  req_align.val = reqAlignOf spec.interleave ∧
+                  req_align.val = addressAlignment spec ∧
                   (∀ addr, global_addr = some addr →
-                    addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ⦄ := by
-              dsimp only [bw_dim_tail]
-              cases b1
-              · simp only [Bool.false_eq_true, ↓reduceIte]; exact haddr
-              · simp only [↓reduceIte]
-                step as ⟨i1, _⟩
-                split
-                · simp only [WP.spec_ok]
-                · step as ⟨b9, _⟩
-                  cases b9
-                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                  · simp only [↓reduceIte]; exact haddr
-            have hbw_il : bw_il_tail b1 ⦃ rh =>
-                match rh with
-                | .Err _ => True
-                | .Ok req_align =>
-                  1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
-                  req_align.val = reqAlignOf spec.interleave ∧
-                  (∀ addr, global_addr = some addr →
-                    addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ⦄ := by
-              dsimp only [bw_il_tail]
-              cases b1
-              · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbw_dim
-              · simp only [↓reduceIte]
-                step as ⟨b8⟩
-                cases b8
-                · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbw_dim
-                · simp only [↓reduceIte, WP.spec_ok]
-            have hil : il_tail b1 ⦃ rh =>
-                match rh with
-                | .Err _ => True
-                | .Ok req_align =>
-                  1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
-                  req_align.val = reqAlignOf spec.interleave ∧
-                  (∀ addr, global_addr = some addr →
-                    addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ⦄ := by
+                    addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ⦄ := by
               dsimp only [il_tail]
               step as ⟨b6, _⟩
               cases b6
-              · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbw_il
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact haddr
               · simp only [↓reduceIte]
                 step as ⟨b7⟩
                 cases b7
-                · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbw_il
+                · simp only [Bool.false_eq_true, ↓reduceIte]; exact haddr
                 · simp only [↓reduceIte, WP.spec_ok]
             dsimp only [oob_tail]
             step as ⟨b4⟩
@@ -2918,19 +2942,19 @@ theorem validate_tma_tiled_spec_sound
       · simp only [Bool.false_eq_true, ↓reduceIte]
         step as ⟨b2⟩
         cases b2
-        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hrank_tail false
+        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hrank_tail
         · simp only [↓reduceIte]
           step as ⟨b3⟩
           cases b3
           · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]; exact hrank_tail false
+          · simp only [↓reduceIte]; exact hrank_tail
       · simp only [↓reduceIte]
         step as ⟨b2⟩
         cases b2
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]
           step as ⟨_⟩
-          exact hrank_tail true
+          exact hrank_tail
   step with hhdr as ⟨rh, hrh⟩
   cases rh with
   | Err e =>
@@ -2938,6 +2962,14 @@ theorem validate_tma_tiled_spec_sound
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
   | Ok req_align =>
     obtain ⟨htma, hr1, hr5, halign, haddr_ok⟩ := hrh
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, lift, bind_ok]
+    step with validate_tma_packing_spec spec as ⟨packed, hpacked⟩
+    cases packed
+    case Err e =>
+      simp [core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
+    rename_i packed_unit
+    cases packed_unit
     simp only [core.result.Result.Insts.CoreOpsTry.branch, lift, bind_ok]
     have hrcast : (UScalar.cast .Usize spec.rank).val = spec.rank.val := cast_u32_usize spec.rank
     -- Step 2: validate_tma_dims
@@ -3130,7 +3162,7 @@ theorem validate_tma_tiled_spec_sound
             (∀ s, s + 1 < spec.rank.val →
               1 ≤ (spec.global_stride_bytes.val[s]!).val ∧
               (spec.global_stride_bytes.val[s]!).val < 2 ^ 40 ∧
-              (spec.global_stride_bytes.val[s]!).val % reqAlignOf spec.interleave = 0) ∧
+              (spec.global_stride_bytes.val[s]!).val % addressAlignment spec = 0) ∧
             (∀ s, spec.rank.val - 1 ≤ s → s < 4 →
               (spec.global_stride_bytes.val[s]!).val = 0) ⦄ := by
         unfold codegen.tma.validate_tma_strides codegen.tma.validate_tma_strides_loop0
@@ -3141,13 +3173,13 @@ theorem validate_tma_tiled_spec_sound
               (st.1 = none → ∀ s < st.2.val,
                 1 ≤ (spec.global_stride_bytes.val[s]!).val ∧
                 (spec.global_stride_bytes.val[s]!).val < 2 ^ 40 ∧
-                (spec.global_stride_bytes.val[s]!).val % reqAlignOf spec.interleave = 0))
+                (spec.global_stride_bytes.val[s]!).val % addressAlignment spec = 0))
             (fun p => p.1 = spec ∧ p.2.2.val ≤ spec.rank.val - 1 ∧
               (p.2.1 = none → p.2.2.val = spec.rank.val - 1) ∧
               (p.2.1 = none → ∀ s < spec.rank.val - 1,
                 1 ≤ (spec.global_stride_bytes.val[s]!).val ∧
                 (spec.global_stride_bytes.val[s]!).val < 2 ^ 40 ∧
-                (spec.global_stride_bytes.val[s]!).val % reqAlignOf spec.interleave = 0)) _ _
+                (spec.global_stride_bytes.val[s]!).val % addressAlignment spec = 0)) _ _
             (by
               rintro ⟨err, s⟩ ⟨hsle, hinv⟩
               dsimp only at hsle hinv ⊢
@@ -3179,7 +3211,7 @@ theorem validate_tma_tiled_spec_sound
                             let i2 ← lift (UScalar.cast .U32 s)
                             ok (some (rime_ptx.rime_cute.copy.TmaSpecError.GlobalStrideUnaligned i2 st))) ⦃ err_out =>
                       err_out = none →
-                        1 ≤ st.val ∧ st.val < 2 ^ 40 ∧ st.val % reqAlignOf spec.interleave = 0 ⦄ := by
+                        1 ≤ st.val ∧ st.val < 2 ^ 40 ∧ st.val % addressAlignment spec = 0 ⦄ := by
                     split
                     · simp only [lift, bind_ok, WP.spec_ok]; intro h; cases h
                     · rename_i hst0
@@ -3192,7 +3224,7 @@ theorem validate_tma_tiled_spec_sound
                         cases bm
                         · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]; intro h; cases h
                         · simp only [↓reduceIte, WP.spec_ok]; intro _
-                          have hmod : st.val % reqAlignOf spec.interleave = 0 := by
+                          have hmod : st.val % addressAlignment spec = 0 := by
                             have h1 := hbm.mp rfl
                             rw [halign] at h1
                             simpa [hreq_pos] using h1
@@ -3303,9 +3335,9 @@ theorem validate_tma_tiled_spec_sound
             | .Err _ => True
             | .Ok () =>
               codegen.tma.target_supports_tma target = ok true ∧
-              CanonicalTmaSpec spec ∧
+              packingValid spec ∧ CanonicalTmaSpec spec ∧
               (∀ addr, global_addr = some addr →
-                addr.val ≠ 0 ∧ addr.val % reqAlignOf spec.interleave = 0) ∧
+                addr.val ≠ 0 ∧ addr.val % addressAlignment spec = 0) ∧
               (∀ d < spec.rank.val,
                 1 ≤ (spec.global_dim.val[d]!).val ∧ (spec.global_dim.val[d]!).val ≤ 2 ^ 32 ∧
                 1 ≤ (spec.box_dim.val[d]!).val ∧ (spec.box_dim.val[d]!).val ≤ 256 ∧
@@ -3313,11 +3345,11 @@ theorem validate_tma_tiled_spec_sound
               (∀ s, s + 1 < spec.rank.val →
                 1 ≤ (spec.global_stride_bytes.val[s]!).val ∧
                 (spec.global_stride_bytes.val[s]!).val < 2 ^ 40 ∧
-                (spec.global_stride_bytes.val[s]!).val % reqAlignOf spec.interleave = 0) ∧
+                (spec.global_stride_bytes.val[s]!).val % addressAlignment spec = 0) ∧
               (∃ ib : ℕ,
                 innerBoxBytes spec.data_type spec.box_dim.val[0]! = some ib ∧
                 ib > 0 ∧
-                ib % reqAlignOf spec.interleave = 0 ∧
+                ib % addressAlignment spec = 0 ∧
                 (spec.interleave = .None →
                   ∀ sm, maxInnerBoxBytes spec.swizzle = some sm → ib ≤ sm)) ⦄ := by
           step as ⟨box0, hbox0⟩
@@ -3339,7 +3371,7 @@ theorem validate_tma_tiled_spec_sound
               cases b1
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte]
-                have hvmod : val.val % reqAlignOf spec.interleave = 0 := by
+                have hvmod : val.val % addressAlignment spec = 0 := by
                   have h1 := hb1.mp rfl
                   rw [halign] at h1
                   simpa [hreq_pos] using h1
@@ -3348,7 +3380,7 @@ theorem validate_tma_tiled_spec_sound
                 · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                   have hil_ne : spec.interleave ≠ .None := by
                     intro heq; exact absurd (hb2.mpr heq) (by decide)
-                  exact ⟨htma, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
+                  exact ⟨htma, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
                     ⟨val.val, by rw [← hbox0_eq]; exact hrb, hvpos, hvmod,
                       fun hnone => absurd hnone hil_ne⟩⟩
                 · simp only [↓reduceIte]
@@ -3356,7 +3388,7 @@ theorem validate_tma_tiled_spec_sound
                   cases om with
                   | none =>
                     simp only [WP.spec_ok]
-                    exact ⟨htma, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
+                    exact ⟨htma, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
                       ⟨val.val, by rw [← hbox0_eq]; exact hrb, hvpos, hvmod,
                         fun _ sm hsm => by rw [← hom] at hsm; cases hsm⟩⟩
                   | some sm =>
@@ -3365,7 +3397,7 @@ theorem validate_tma_tiled_spec_sound
                     · simp only [WP.spec_ok]
                     · rename_i hvle
                       simp only [WP.spec_ok]
-                      exact ⟨htma, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
+                      exact ⟨htma, hpacked, ⟨hr1, hr5, hunused_d, hunused_s⟩, haddr_ok, hact, hact_s,
                         ⟨val.val, by rw [← hbox0_eq]; exact hrb, hvpos, hvmod,
                           fun _ sm' hsm' => by
                             rw [← hom] at hsm'
