@@ -2736,7 +2736,12 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             Ok(p) => p,
             Err(reason) => return Ok(PlanResult::declined(reason)),
         };
-    let planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
+    let mut planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
+    // Keep the same live price for the library comparison, cache hits
+    // and callers inspecting the result after the planning scope ends.
+    if PlanningContext::cache_id() != 0 {
+        planned.timing = planned.gemm_timing()?;
+    }
     if defer_to_xla_reference && !explicit
         && let Some((plan, _)) = planned.gemm_price.as_deref()
         && let Some(surface) = plan.product_surface(whole)
@@ -2852,9 +2857,12 @@ impl PlanResult {
         let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
+        if let Some(timing) = self.timing {
+            return Ok(Some(timing));
+        }
         let (plan, mode) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_timing(
+        rime_ptx::codegen::cost::gemm_product_timing_for_layout(
             rime_ptx::codegen::cost::GemmQuotedLaunch {
                 req: &plan.req,
                 plan: launch,
@@ -2865,6 +2873,7 @@ impl PlanResult {
             &facts,
             plan.epilogue_scales,
             (plan.input_tiled_scales, plan.input_tiled_scales || plan.b_tiled_scales),
+            plan.b_parts,
         )
         .map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
@@ -3690,6 +3699,62 @@ mod tests {
         )));
         let compiled = scoped.run(|| crate::compile::compile_kernel(&request)).unwrap();
         assert_eq!(compiled, crate::compile::compile_kernel(&request).unwrap());
+    }
+
+    #[test]
+    fn oracle_price_survives_the_library_decision() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        let mut req = dense_residual_request(target(9, 0, true, 232_448, 132, 6), 4096, 4096, 4096);
+        req.attrs.push(("requested_splits".into(), AttrValue::I64(1)));
+        let profile = NodeSiliconProfile::catalog("h100").unwrap();
+        let clock = profile.spec_clock_mhz();
+        let live = PlanningContext::new(profile.clone(), Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(move |choices| {
+                assert!(choices.iter().all(|entry| entry.family == "gemm"));
+                Ok([198_000_000, 99_000_000].map(|cycles| Some(OracleTiming {
+                    cycles, sim_clock_mhz: clock, log_sigma: 0.001,
+                })).to_vec())
+            }),
+        )));
+        let native = || crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+        let cold = native().plan_seconds().unwrap().unwrap();
+        let selected = live.run(native);
+        let seconds = selected.plan_seconds().unwrap().unwrap();
+        assert!((0.049..0.051).contains(&seconds), "selected {seconds}, cold {cold}");
+        assert!(matches!(live.run(|| plan_region(&req)).unwrap(), PlanOutcome::Reference(_)));
+        // A new context on the same device and the offline cache keep their own estimates.
+        assert!(PlanningContext::new(profile, None).run(native).plan_seconds().unwrap().unwrap() < seconds);
+        assert_eq!(native().plan_seconds().unwrap().unwrap(), cold);
+    }
+
+    #[test]
+    fn oracle_can_reverse_the_split_k_decision() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        let mut req = dense_residual_request(target(10, 3, true, 232_448, 148, 8), 64, 2048, 32768);
+        req.attrs = vec![("accumulate".into(), AttrValue::Bool(true))];
+        req.has_inplace_accumulator = true;
+        let plan = || crate::plan::plan_region_standalone_with_output_dims(&req).unwrap();
+        let profile = NodeSiliconProfile::catalog("b300").unwrap();
+        assert!(PlanningContext::new(profile.clone(), None).run(plan).splits.unwrap() > 1);
+        let clock = profile.spec_clock_mhz();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let seen = observed.clone();
+        let live = PlanningContext::new(profile, Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(move |choices| Ok(choices.iter().map(|entry| {
+                let split = entry.tile[4] > 1;
+                seen.lock().unwrap().insert(split);
+                Some(OracleTiming {
+                    cycles: if split { 100_000_000 } else { 1_000_000 },
+                    sim_clock_mhz: clock, log_sigma: 0.001,
+                })
+            }).collect())),
+        )));
+        let chosen = live.run(plan);
+        assert_eq!(observed.lock().unwrap().len(), 2);
+        assert_eq!(chosen.splits, Some(1));
+        assert!((0.00045..0.00055).contains(&chosen.plan_seconds().unwrap().unwrap()));
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub struct GatedReadHooks<'a> {
 /// Pricing metadata derived from [`GatedReadHooks`] and `[rows, cols]` via
 /// `cost::gated_read_price_opts`, shared across Stage 4 launch selection (`stage4_rows.rs`),
 /// Stage 5 cost gating (`rms_split_fusion.rs`), and `cost.rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct GatedReadPriceOpts {
     /// True when `streams_prologue` or `cotangent` hooks are attached.
     pub has_hooks: bool,

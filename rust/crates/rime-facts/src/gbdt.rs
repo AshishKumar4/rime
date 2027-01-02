@@ -211,14 +211,25 @@ impl SkuFeatureRates {
     /// A catalog part without a simulator document still has an analytic
     /// clock, memory and ISA resource model. Resolve those rates once when
     /// a profile is created. Do not assign the part a different SKU's fit.
-    pub(crate) fn for_sku(sku: &str) -> Result<(&'static str, Self), BoundsError> {
+    pub(crate) fn for_sku(sku: &str) -> Result<Option<(&'static str, Self)>, BoundsError> {
         if let Some(facts) = pinned_facts_for(sku) {
-            return Ok((&facts.part, Self::cached_or_compute(facts)?));
+            return Ok(Some((&facts.part, Self::cached_or_compute(facts)?)));
         }
         let ((key, _), target) = crate::catalog::skus().iter()
             .find(|((key, _), _)| key.eq_ignore_ascii_case(sku))
             .ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        Ok((key, Self::from_target(&target.spec)?))
+        // Other accelerators and pre-BF16 GPUs still have analytic
+        // prices, but no basis for the GPU model's throughput ratios.
+        if target.spec.architecture().multiprocessor.is_none() || target.spec.bf16_peak().is_none() {
+            return Ok(None);
+        }
+        Ok(Some((key, Self::from_target(&target.spec)?)))
+    }
+
+    pub(crate) fn for_profile(sku: &str) -> Result<(&'static str, Self), BoundsError> {
+        Self::for_sku(sku)?.ok_or_else(|| BoundsError::InvalidModel(format!(
+            "a silicon profile requires GPU multiprocessor and BF16 throughput for {sku}"
+        )))
     }
 
     fn from_target(spec: &crate::catalog::TargetSpec) -> Result<Self, BoundsError> {

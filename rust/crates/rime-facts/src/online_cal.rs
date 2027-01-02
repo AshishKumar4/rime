@@ -193,7 +193,7 @@ impl NodeSiliconProfile {
 
     /// Create a profile from the device model, including parts without simulator tables.
     pub fn catalog(sku: &str) -> Result<Self, BoundsError> {
-        let (sku, rates) = SkuFeatureRates::for_sku(sku)?;
+        let (sku, rates) = SkuFeatureRates::for_profile(sku)?;
         Ok(Self {
             rates,
             sku: sku.to_owned(),
@@ -209,12 +209,12 @@ impl NodeSiliconProfile {
     }
 
     pub fn from_probe(probe: &SiliconProbeReading) -> Result<Self, BoundsError> {
-        let (sku, rates) = SkuFeatureRates::for_sku(&probe.sku)?;
+        let (sku, rates) = SkuFeatureRates::for_profile(&probe.sku)?;
         Self::measured(probe, sku, rates)
     }
 
     pub fn is_valid_sm_clock(sku: &str, sm_clock_mhz: f64) -> bool {
-        SkuFeatureRates::for_sku(sku).is_ok_and(|(_, rates)| {
+        SkuFeatureRates::for_profile(sku).is_ok_and(|(_, rates)| {
             checked_ratio(sm_clock_mhz, rates.clock_mhz, "sm_clock_mhz").is_ok()
         })
     }
@@ -233,7 +233,7 @@ impl NodeSiliconProfile {
         tensor16_flops_per_s: Option<f64>,
         launch_gap_seconds: Option<f64>,
     ) -> Result<(Self, BTreeMap<String, String>), BoundsError> {
-        let (sku, mut rates) = SkuFeatureRates::for_sku(sku)?;
+        let (sku, mut rates) = SkuFeatureRates::for_profile(sku)?;
         let spec_clock_mhz = rates.clock_mhz;
         if base.is_some_and(|p| p.sku() != sku) {
             return Err(BoundsError::InvalidModel("probe and base profile target different devices".into()));
@@ -343,7 +343,7 @@ impl NodeSiliconProfile {
         launch_gap_seconds: f64,
         derived: SerializedDerivedFields,
     ) -> Result<Self, BoundsError> {
-        let (sku, rates) = SkuFeatureRates::for_sku(sku)?;
+        let (sku, rates) = SkuFeatureRates::for_profile(sku)?;
         let spec_clock_mhz = rates.clock_mhz;
         let clock_scale = checked_ratio(measured_clock_mhz, spec_clock_mhz, "sm_clock_mhz")?;
         let dram_scale = checked_scale(dram_scale, "dram_scale")?;

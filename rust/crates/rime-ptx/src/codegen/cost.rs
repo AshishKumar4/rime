@@ -607,6 +607,8 @@ impl PairMode {
 /// LSU drain pricing and `mma.sync` coalesced SMEM reduction pricing match emission exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) struct DrainMode {
+    /// Distinguish epilogues with the same drain geometry during live timing.
+    oracle_epilogue: Option<u64>,
     pub(crate) elem_ops: bool,
     pub(crate) pair: PairMode,
     pub(crate) inline_stores: bool,
@@ -637,6 +639,8 @@ impl DrainMode {
             (0, 0)
         };
         Self {
+            oracle_epilogue: (whole && (scales.any() || hooks.epilogue.is_some()) && PlanningContext::cache_id() != 0)
+                .then(|| fingerprint((scales.to_mask(), hooks.epilogue))),
             elem_ops: whole && (scales.has_b_column_scales || hooks.epilogue.is_some()),
             pair,
             inline_stores: whole && hooks.epilogue_has_inline_stores(),
@@ -1577,7 +1581,7 @@ pub fn row_norm_price_opts(ops: RowNormOperands<'_>, rows: u32, cols: u32) -> Ro
 
 /// Per-element, batch, slice, and side-traffic pricing summary for [`RowPriceSpec::BlockQuantize`],
 /// derived from the hook `Program` via [`block_quantize_price_opts`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BlockQuantizePriceOpts {
     pub prologue_side_bytes: u64,
     pub prologue_fp_ops: u32,
@@ -4720,6 +4724,38 @@ fn gemm_drain_signature(
     }
 }
 
+fn fingerprint(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = Fnv64::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+/// The launch actually timed, unlike the fusion key below that deliberately
+/// groups epilogue variants. Admission pins are immaterial after selection.
+fn product_fingerprint(
+    req: &GemmPlanRequest, plan: &GemmLaunchPlan, facts: &NvidiaTargetFacts,
+    b_kn: bool, reads: GemmReads, hooks: OperandReadHooks<'_>, drain: DrainMode,
+) -> u64 {
+    let operation = GemmPlanRequest {
+        requested_tile_m: plan.tile_m, requested_tile_n: plan.tile_n, requested_tile_k: plan.tile_k,
+        requested_splits: plan.splits, requested_stages: plan.stages, ..*req
+    };
+    // A grouped epilogue may subsequently reserve more scratch without
+    // changing the admitted program or its launch coordinates.
+    let geometry = (plan.cluster_ctas, plan.uses_cta_group_2, plan.warpgroups, plan.threads_per_block,
+        plan.persistent, plan.uses_clc, plan.uses_tma, plan.b_uses_tma, plan.pingpong, plan.swizzle);
+    fingerprint((facts, operation, geometry, b_kn, reads, hooks.cache_key(), drain))
+}
+
+fn measured_price(
+    facts: &NvidiaTargetFacts, family: &'static str, key: impl FnOnce() -> u64,
+) -> Option<f64> {
+    let scope = PlanningContext::current();
+    scope.profile()?;
+    scope.posterior(pricing_sku(facts.target_sm)?, family, key)
+}
+
 fn gemm_schedule_key(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -4758,8 +4794,28 @@ pub fn gemm_product_timing(
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
     (input_tiled_scales, b_tiled_scales): (bool, bool),
 ) -> Result<Option<LaunchTiming>, GemmPlanError> {
+    gemm_product_timing_for_layout(launch, facts, epilogue_scales, (input_tiled_scales, b_tiled_scales), 1)
+}
+
+/// Preserve the physical partition of a two-part weight bank when
+/// looking up the selected product in the planning scope.
+pub fn gemm_product_timing_for_layout(
+    launch: GemmQuotedLaunch<'_>,
+    facts: &NvidiaTargetFacts,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+    (input_tiled_scales, b_tiled_scales): (bool, bool),
+    b_parts: u8,
+) -> Result<Option<LaunchTiming>, GemmPlanError> {
     let drain = DrainMode::from_epilogue(epilogue_scales, launch.hooks, launch.mode)
         .with_tiled_scales(input_tiled_scales, b_tiled_scales);
+    if let Some(seconds) = measured_price(facts, "gemm", || product_fingerprint(
+        launch.req, launch.plan, facts, launch.b_kn, launch.hooks.reads(),
+        OperandReadHooks::from_hooks(launch.hooks), DrainMode { b_parted: b_parts == 2, ..drain },
+    )) {
+        // This is the posterior for the complete launch plus its own
+        // extras. Sharing an epilogue residual would discard that evidence.
+        return Ok(LaunchTiming::calibrated_only(seconds));
+    }
     let (mut launch_a, mut launch_q) = (0.0, 0.0);
     let Some(total_q) = product_price_inner(
         launch.req,
@@ -5427,7 +5483,7 @@ fn select_tile<T: Copy, E>(
     }
     let candidates = choices.iter().map(describe).collect::<Result<Vec<_>, _>>()?;
     let (winner, seconds) = PlanningContext::current().select(&candidates).map_err(error)?;
-    Ok(Some((choices[winner], Some(seconds))))
+    Ok(Some((choices[winner], seconds)))
 }
 
 type DenseGemmCacheKey = (
@@ -6799,6 +6855,7 @@ pub(crate) fn cheapest_gemm_launch(
                 ).map_err(|_| unable())?;
             }
             item.auxiliary = auxiliary;
+            item.fingerprint = Some(product_fingerprint(pricing_request, plan, facts, b_layout.0, reads, read_hooks, drain));
             Ok(item)
         }, |_| GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))
         .map(|chosen| chosen.map(|(tile, _)| tile))
@@ -9868,7 +9925,7 @@ pub fn cheapest_attention_request(
 
 /// One Stage 4 `rows` kernel specification whose launch plan and thread count `cost` prices through
 /// Rime's calibrated `"rows"` quote (`rime_facts::quote::quote`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowPriceSpec {
     RowNorm {
         spec: RowNormSpec,
@@ -11305,6 +11362,15 @@ pub fn row_plan_timing(
         RowPriceSpec::Router(router_spec, router_opts)
             if router_spec.emit_counts && router_opts.atomic_counts
     );
+    if let Some(seconds) = measured_price(facts, "rows", || fingerprint((facts, resolved, rows, cols))) {
+        let clear = if is_two_launch {
+            calibrated_zero_fill_seconds(u64::from(cols) * 4, facts).map_err(RowSpecError::Legalize)?
+        } else {
+            0.0
+        };
+        return LaunchTiming::calibrated_only(seconds + clear)
+            .ok_or(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable));
+    }
     let calibrated = if is_two_launch {
         let clear = zero_fill_launch(f64::from(cols) * 4.0, facts);
         score_launches(facts, "rows", &[clear, main], |sku, fam, launches, analytic| {
@@ -11596,8 +11662,11 @@ pub fn cheapest_row_spec(
         let (work, programs, threads, shared, regs) = row_launch_work(spec.with_threads(threads), rows, cols, facts)?;
         let resident = rows_resident(facts, threads, shared, regs).map_err(RowSpecError::Legalize)?;
         score_launch(facts, "rows", work, (programs, resident, threads, shared), regs,
-            |sku, _, launches, analytic| finalist(sku, "rows", launches, analytic,
-                vec![rows, cols], vec![threads]))
+            |sku, _, launches, analytic| {
+                let mut item = finalist(sku, "rows", launches, analytic, vec![rows, cols], vec![threads])?;
+                item.fingerprint = Some(fingerprint((facts, spec.with_threads(threads), rows, cols)));
+                Ok::<_, rime_facts::bounds::BoundsError>(item)
+            })
             .map_err(RowSpecError::Legalize)
     }, |_| RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
     Ok(spec.with_threads(winner.expect("the first schedule is shortlisted").0.2))
@@ -14327,6 +14396,69 @@ mod tests {
         let dec_sq64 = AttentionPlanRequest { batch: 64, seq_q: 64, ..dec_sq1 };
         let p_sq64 = cheapest_decode_attention_plan(dec_sq64, dec_surf, &sm100).unwrap();
         assert_eq!(p_sq64.block_q, 256, "dec_sq64 chose {}x{} st={}", p_sq64.block_q, p_sq64.block_kv, p_sq64.stages);
+    }
+
+    #[test]
+    fn missing_decode_measurements_preserve_analytic_selection() {
+        use rime_facts::online_cal::NodeSiliconProfile;
+        let device = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let surface = AttentionCostSurface {
+            narrow_output: true, persistent_decode: true, ..Default::default()
+        };
+        let profile = NodeSiliconProfile::catalog("b200").unwrap();
+        let calibrated = PlanningContext::new(profile.clone(), None);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let unavailable = PlanningContext::new(profile, Some((
+            std::num::NonZeroUsize::new(4).unwrap(),
+            std::sync::Arc::new(move |choices| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(vec![None; choices.len()])
+            }),
+        )));
+        for (batch, queries) in [(256, 1), (64, 64), (16, 8)] {
+            let req = crate::codegen::attention::tests::decode_plan_req(
+                AttentionScheduleKind::DecodeDirect, batch, queries, 1280, 32, 8, 128, 64, AttentionMask::Full, 1,
+            );
+            let choose = || {
+                let prices = AttentionPrices::default();
+                let plan = prices.decode(req, surface, &device).unwrap();
+                let price = prices.posterior(&req, &plan, (1, 1), surface).unwrap_or_else(||
+                    attention_analytic_seconds_with_grid(&req, &plan, (1, 1), surface, &device).unwrap().unwrap());
+                (plan, price)
+            };
+            let expected = calibrated.run(choose);
+            let actual = unavailable.run(choose);
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(actual.1, expected.1);
+        }
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn row_posterior_is_scoped_to_the_resolved_operation() {
+        use rime_facts::online_cal::{NodeSiliconProfile, OracleTiming};
+        let device = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let spec = RowPriceSpec::Swiglu(swiglu_spec(device.target_sm, 2560, false));
+        let profile = NodeSiliconProfile::catalog("h100").unwrap();
+        let clock = profile.spec_clock_mhz();
+        let timed = PlanningContext::new(profile, Some((
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::sync::Arc::new(move |options| {
+                assert_eq!(options.len(), 2);
+                Ok([99_000_000, 1_980_000].map(|cycles| Some(OracleTiming {
+                    cycles, sim_clock_mhz: clock, log_sigma: 0.001,
+                })).to_vec())
+            }),
+        )));
+        let price = |s| row_plan_seconds(s, 4096, 2560, &device).unwrap();
+        let choice = timed.run(|| cheapest_row_spec(spec, 4096, 2560, &device).unwrap());
+        let posterior = timed.run(|| price(choice));
+        let backward = RowPriceSpec::Swiglu(swiglu_spec(device.target_sm, 2560, true))
+            .with_threads(choice.requested_threads());
+        assert!((0.0009..0.0011).contains(&posterior), "posterior {posterior}");
+        assert!(price(choice) < posterior);
+        assert!(timed.run(|| price(backward)) < posterior);
     }
 
     #[test]

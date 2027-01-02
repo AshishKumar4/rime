@@ -7,7 +7,7 @@
 //! selection use the same compulsory service floor.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bounds::{BoundsError, ResidualCalibrator, ResidualEstimate};
 use crate::TargetSm;
@@ -29,6 +29,9 @@ use crate::work::{self, PricedTarget, Work};
 #[derive(Debug, Clone)]
 pub struct Finalist {
     pub family: &'static str,
+    /// An exact launch's pricing identity where the caller will need the
+    /// measurement again in a separate outer comparison.
+    pub fingerprint: Option<u64>,
     pub dimensions: Vec<u32>,
     pub tile: Vec<u32>,
     pub launch_count: u64,
@@ -42,6 +45,9 @@ pub struct Finalist {
 pub type TimingOracle = dyn Fn(&[Finalist]) -> Result<Vec<Option<OracleTiming>>, BoundsError> + Send + Sync;
 
 struct PlanningState {
+    // Each scope belongs to one SKU. Workers share its observations,
+    // and the last handle to this scope releases all of them.
+    posteriors: Mutex<BTreeMap<(&'static str, u64), f64>>,
     id: u64,
     profile: NodeSiliconProfile,
     oracle: Option<(std::num::NonZeroUsize, Arc<TimingOracle>)>,
@@ -63,7 +69,9 @@ impl PlanningContext {
     pub fn new(profile: NodeSiliconProfile, oracle: Option<(std::num::NonZeroUsize, Arc<TimingOracle>)>) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static IDS: AtomicU64 = AtomicU64::new(1);
-        Self(Some(Arc::new(PlanningState { id: IDS.fetch_add(1, Ordering::Relaxed), profile, oracle })), None)
+        Self(Some(Arc::new(PlanningState {
+            id: IDS.fetch_add(1, Ordering::Relaxed), profile, oracle, posteriors: Mutex::default(),
+        })), None)
     }
 
     /// Replay the admitted cluster when compiling the selected GEMM on
@@ -116,24 +124,37 @@ impl PlanningContext {
         state.profile.sku().eq_ignore_ascii_case(sku).then_some(count.get())
     }
 
+    /// Retrieve a measured total only when the caller is pricing the
+    /// same executable on the profile's device. Never memoize a prior.
+    pub fn posterior(&self, sku: &str, family: &'static str, fingerprint: impl FnOnce() -> u64) -> Option<f64> {
+        self.finalist_count(sku)?;
+        let key = (family, fingerprint());
+        self.0.as_ref()?.posteriors.lock().expect("posterior cache").get(&key).copied()
+    }
+
     /// Time the first admitted alternatives and rank their posteriors on
     /// the same node clock. Clear the scope while an export re-enters Rime.
-    pub fn select(&self, candidates: &[Finalist]) -> Result<(usize, f64), BoundsError> {
+    pub fn select(&self, candidates: &[Finalist]) -> Result<(usize, Option<f64>), BoundsError> {
         let state = self.0.as_ref().ok_or_else(|| invalid("missing live planning scope"))?;
         let (_, time) = state.oracle.as_ref().ok_or_else(|| invalid("missing finalist oracle"))?;
         let timings = Self::default().run(|| time(candidates))?;
         if timings.len() != candidates.len() || candidates.is_empty() {
             return Err(invalid("one oracle result is required for each admitted finalist"));
         }
+        // Decode uses an analytic shortlist. An unavailable oracle
+        // must leave both its order and its analytic price intact.
+        if timings.iter().all(Option::is_none) {
+            return Ok((0, None));
+        }
         let mut winner = 0;
         let mut fastest = f64::INFINITY;
-        for (index, (entry, timing)) in candidates.iter().zip(timings).enumerate() {
+        for (index, (entry, timing)) in candidates.iter().zip(&timings).enumerate() {
             let profile = &state.profile;
             let features = Some(entry.features.as_slice());
             let count = entry.launch_count;
             let estimate = match timing {
                 Some(measured) => fuse_oracle_estimate(
-                    Some(&entry.prior), &measured, Some(profile), features, count,
+                    Some(&entry.prior), measured, Some(profile), features, count,
                 )?,
                 None => profile.adjust_estimate(&entry.prior, features, count)?,
             };
@@ -143,7 +164,12 @@ impl PlanningContext {
                 winner = index;
             }
         }
-        Ok((winner, fastest))
+        let selected = &candidates[winner];
+        let posterior = timings[winner].as_ref().map(|_| fastest);
+        if let (Some(key), Some(price)) = (selected.fingerprint, posterior) {
+            state.posteriors.lock().expect("posterior cache").insert((selected.family, key), price);
+        }
+        Ok((winner, posterior))
     }
 }
 
@@ -353,14 +379,15 @@ struct Forecast {
 
 fn forecast<T: LaunchFeatureView>(
     sku: &str, family: &str, launches: &[T], analytic: f64, profile: Option<&NodeSiliconProfile>,
-) -> Result<Forecast, BoundsError> {
+) -> Result<Option<Forecast>, BoundsError> {
     let rates = if let Some(profile) = profile {
         if !profile.sku().eq_ignore_ascii_case(sku) {
             return Err(invalid("device and silicon profile do not match"));
         }
         profile.rates
     } else {
-        SkuFeatureRates::for_sku(sku)?.1
+        let Some((_, rates)) = SkuFeatureRates::for_sku(sku)? else { return Ok(None) };
+        rates
     };
     let (floor, features) = launch_features_at(&rates, sku, launches, Some(analytic), None, profile)?;
     let fit = shipped();
@@ -376,7 +403,7 @@ fn forecast<T: LaunchFeatureView>(
     let prior = ResidualEstimate::from_lognormal(
         analytic, seconds.ln() - 0.5 * tree.log_sigma * tree.log_sigma, tree.log_sigma,
     )?;
-    Ok(Forecast { prior, floor, features })
+    Ok(Some(Forecast { prior, floor, features }))
 }
 
 fn score<T: LaunchFeatureView>(
@@ -384,7 +411,9 @@ fn score<T: LaunchFeatureView>(
 ) -> Result<f64, BoundsError> {
     let context = PlanningContext::current();
     let profile = explicit.or_else(|| context.profile().filter(|p| p.sku().eq_ignore_ascii_case(sku)));
-    let estimate = forecast(sku, family, launches, analytic, profile)?;
+    let Some(estimate) = forecast(sku, family, launches, analytic, profile)? else {
+        return Ok(analytic);
+    };
     let prior = match profile {
         Some(p) => p.adjust_estimate(&estimate.prior, Some(&estimate.features), launches.len() as u64)?,
         None => estimate.prior,
@@ -413,9 +442,10 @@ pub fn finalist(
     dimensions: Vec<u32>, tile: Vec<u32>,
 ) -> Result<Finalist, BoundsError> {
     let context = PlanningContext::current();
-    let estimate = forecast(sku, family, launches, analytic, context.profile())?;
+    let estimate = forecast(sku, family, launches, analytic, context.profile())?
+        .ok_or_else(|| invalid("finalist needs GPU throughput rates"))?;
     Ok(Finalist {
-        family, dimensions, tile, auxiliary: 0.0, launch_count: launches.len() as u64,
+        family, fingerprint: None, dimensions, tile, auxiliary: 0.0, launch_count: launches.len() as u64,
         prior: estimate.prior, features: estimate.features, floor: estimate.floor,
     })
 }
@@ -764,7 +794,7 @@ mod tests {
                 let price = if calibrated { (tree.mu_seconds * graph_time).sqrt() } else { graph_time };
                 let ranked = rank_key(sku, family, launches, analytic).unwrap();
                 assert!((ranked / price.max(floor) - 1.0).abs() < 1e-12);
-                let estimate = forecast(sku, family, launches, analytic, None).unwrap();
+                let estimate = forecast(sku, family, launches, analytic, None).unwrap().unwrap();
                 assert_eq!(estimate.prior.log_sigma, tree.log_sigma);
             }
         }
@@ -781,6 +811,23 @@ mod tests {
             assert_eq!(sku_of(sm), part);
             assert_eq!(pricing_sku(sm), Some("gh200"));
         });
+    }
+
+    #[test]
+    fn analytic_targets_keep_their_price_without_gpu_model_rates() {
+        let launches = [LaunchFeatureInput {
+            work: Work { device_bytes: 1e6, flops: 1e9, kernels: 1.0, ..Work::default() },
+            programs: 256, resident: 2, warps: 4.0, live_regs: 48.0,
+            shared_bytes_cta: 16384, wave_slots: None,
+        }];
+        for (sku, kind) in [("v6e", "TPU v6 lite"), ("t4", "Tesla T4")] {
+            assert_eq!(sku_of_device(kind, None, false).as_deref(), Some(sku));
+            assert_eq!(quote_calibrated(kind, "gemm", &launches, 1e-3, None).unwrap(), 1e-3);
+            assert_eq!(quote(sku, "gemm", &launches, 1e-3).unwrap(), 1e-3);
+        }
+        for sku in ["a10", "l4"] {
+            assert_ne!(quote(sku, "gemm", &launches, 1e-3).unwrap(), 1e-3);
+        }
     }
 
     #[test]

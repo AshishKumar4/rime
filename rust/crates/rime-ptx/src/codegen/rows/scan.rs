@@ -1446,7 +1446,7 @@ pub const fn channel_vec_lanes(channels: u64) -> u8 {
 /// channel width (`4` for `v4.f32`, `2` for `v2.f32`, `1` for scalar `f32`).
 /// A token mask zeroes that input in the forward direction and projects
 /// the output in the reverse direction, leaving the carried sum intact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScanTerms {
     scale_bits: u32,
     pub addend: bool,
