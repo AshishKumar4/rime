@@ -939,7 +939,6 @@ fn finish_with_layouts(
     let viewable = viewable(&local.program);
     let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
         .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
-    let mut winning_tile_groups = HashMap::new();
     if let (Some(device), Some(loop_target)) = (&target.device, &loops) {
         crate::apart::write_out(&mut local, &viewable)?;
         // A one-turn loop can return to device memory. Derive residency
@@ -952,14 +951,13 @@ fn finish_with_layouts(
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;
         }
-        winning_tile_groups = crate::fusion::partition_unified(
+        let winning_tile_values = crate::fusion::partition_unified(
             &mut local.program,
             device,
             &target.kernels,
             loop_target.parallelism(),
             deterministic,
         )?;
-        let winning_tile_values: HashSet<Value> = winning_tile_groups.keys().copied().collect();
         for_kernels(&mut local.program, device, deterministic, &winning_tile_values)?;
         crate::simplify::simplify_preserving(&mut local.program, &winning_tile_values)?;
     }
@@ -1009,7 +1007,6 @@ fn finish_with_layouts(
             refused,
             hosted,
             fresh: &mut stacks.fresh,
-            winning_group_of: &winning_tile_groups,
         };
         main = fuser.frame(main, &main_aliases);
         if !fuser.refused.is_empty() {

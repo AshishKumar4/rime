@@ -100,15 +100,17 @@ fn body_has_template_seed(body: &Body) -> bool {
     })
 }
 
-/// Price private loop regions and templates against the same graph,
-/// preserving winning value groups through later legalization.
+/// Price private loop regions and templates against the same graph.
+/// Preserve selected values during template legalization. A private region
+/// has one exit for pricing. Compatible exits can share a final loop after
+/// the scheduler knows the actual users, aliases and materialized views.
 pub(crate) fn partition_unified(
     program: &mut Program,
     device: &DeviceTarget,
     kernels: &Kernels,
     parallel: Parallelism,
     deterministic: bool,
-) -> Result<HashMap<Value, usize>, Error> {
+) -> Result<HashSet<Value>, Error> {
     let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
     let hosted = crate::spaces::pinned(program);
     let facts = rime_xla::loops::facts(device).map_err(|e| Error::invalid(e.to_string()))?;
@@ -117,13 +119,11 @@ pub(crate) fn partition_unified(
         .filter(|&b| body_has_template_seed(&program.bodies[b]))
         .collect();
     if bodies.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(HashSet::new());
     }
     let reads: Vec<Read> = bodies.iter().map(|&body| Read::of(program, body)).collect();
 
-    // Propose Stage 6 TileLoop clusters on each template-seeded body BEFORE any template commits,
-    // sharing exact `main_aliases` and `Op::While` `loop_aliases_of` with `Fuser::frame_in`.
-    // Pricing (`build_tile_loop_candidates`) runs in parallel inside `try_map_lpt`.
+    // Regions and hardware templates bid on the same graph before either commits.
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
@@ -159,20 +159,11 @@ pub(crate) fn partition_unified(
             },
         )?
     };
-    let mut winning_tile_groups: HashMap<Value, usize> = HashMap::new();
-    let mut next_group_id = 0usize;
+    let mut selected = HashSet::new();
     for (read, (unified, winner_node_sets)) in reads.into_iter().zip(unified_plans) {
         let body = read.body;
-        for body_nodes in winner_node_sets {
-            let gid = next_group_id;
-            next_group_id += 1;
-            for nth in body_nodes {
-                if let Some(node) = program.bodies[body].nodes.get(nth) {
-                    for &res in &node.results {
-                        winning_tile_groups.insert(res, gid);
-                    }
-                }
-            }
+        for nth in winner_node_sets.into_iter().flatten() {
+            selected.extend(program.bodies[body].nodes[nth].results.iter().copied());
         }
         if unified.plan.replacements.is_empty() {
             continue;
@@ -206,12 +197,11 @@ pub(crate) fn partition_unified(
         nodes.reverse();
         program.bodies[body].nodes = nodes;
     }
-    Ok(winning_tile_groups)
+    Ok(selected)
 }
 
 /// The bodies a device runs as code, from the main one: those of loops, branches, calls and of what devices do by
 /// themselves; not a composite's definition, nor the bodies an operation applies (a reduction's, a sort's).
-/// Also returns the set of `Op::While` loop bodies so unified proposal shares `loop_aliases_of` with `Fuser::frame_in`.
 fn running(program: &Program) -> Vec<usize> {
     let mut found = vec![program.main().body];
     let mut seen = HashSet::from([program.main().body]);
