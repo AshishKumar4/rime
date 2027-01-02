@@ -1572,8 +1572,8 @@ fn late_private_writes_borrow_registered_space_without_extending_its_lifetime() 
     let collective = |kind, n| Action::Exchange(Exchange { kind, groups: vec![vec![0, 1]] }, vec![shape(n)]);
     for view in [false, true] {
         let mut steps = vec![
-            edge(collective(Kind::AllReduce(Binary::Add), 1), 0, if view { 7 } else { 1 }),
-            edge(Action::Copy, 1, 2),
+            edge(Action::Copy, 0, 1),
+            edge(collective(Kind::AllReduce(Binary::Add), 1), if view { 7 } else { 1 }, 2),
             edge(collective(Kind::AllGather { dim: 0 }, 1), 2, 3),
             edge(collective(Kind::ReduceScatter { by: Binary::Add, dim: 0 }, 2), 3, 4),
             edge(Action::Copy, 4, 5),
