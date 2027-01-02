@@ -1,0 +1,239 @@
+---
+// A softmax's maximum and sum, from two passes to one walk. Each rule adds a form to the class
+// that holds m and s; the forms before it stay, and all of them read the one x.
+import { asWritten, oneWalk } from '../../scripts/walks';
+import Arrow from './Arrow.astro';
+import Diagram from './Diagram.astro';
+
+const x = [0.4, 1.1, -0.3, 1.9, 0.8, 2.6, 1.3, 0.2];
+const views = { written: '1. As written', walks: '2. Two walks', running: '3. Running maximum', one: '4. One walk' };
+const forms = [
+	{ key: 'written', lines: ['m = max(x)', 's = sum(exp(x - m))'], rule: '' },
+	{ key: 'walks', lines: ["m' = max(m, x)", "then s' = s + exp(x - m)"], rule: 'a reduction is a walk' },
+	{ key: 'running', lines: ["s' = s * exp(m - m')", "     + exp(x - m')"], rule: 'let m run, rescale s when it grows' },
+	{ key: 'one', lines: ["(m, s) -> (max(m, x),", " s * exp(m - m') + exp(x - m'))"], rule: 'two walks over one input are one' },
+];
+const passes = asWritten(x);
+const two = { m: passes.slice(0, x.length).map(({ max }) => max), s: passes.slice(x.length).map(({ sum }) => sum!) };
+const walk = oneWalk(x);
+const top = Math.max(...x);
+const tall = (value: number) => `${12 + (66 * (value + 0.3)) / (top + 0.3)}%`;
+---
+
+<Diagram views={views} view="one" label={`The class that holds a softmax's maximum m and sum s gains a form with each rule. As written, one pass finds m and a second sums exp(x minus m). Then each reduction is a walk. Then m runs, and the sum so far is rescaled by exp(m minus m prime) whenever the maximum grows. Last, both walks over x become one that carries m and s. On these ${x.length} values the first form reads x ${passes.length} times and the last ${walk.length}, and both end at m = ${walk.at(-1)!.max.toFixed(1)} and s = ${walk.at(-1)!.sum!.toFixed(3)}.`}>
+	<div class="walks">
+		<div class="class">
+			<p class="mute">one e-class: <span class="mono">m, s</span></p>
+			<ol>
+				{forms.map(({ key, lines, rule }) => (
+					<li class={`form is-${key}`}>
+						{rule && <p class="rule">{rule}</p>}
+						<pre class="box">{lines.join('\n')}</pre>
+					</li>
+				))}
+			</ol>
+			<div class="reads">
+				<div class="twice"><Arrow tone="coral" /><Arrow tone="coral" /></div>
+				<div class="once"><Arrow tone="ice" /></div>
+			</div>
+			<p class="box leaf"><b class="mono">x</b><span class="twice coral">read twice</span><span class="once ice">read once</span></p>
+		</div>
+
+		<div class="trace num">
+			<div class="values" aria-hidden="true">
+				<span class="mono mute">x</span>
+				{x.map((value, i) => (
+					<span class:list={['value', { grew: walk[i].rescaled !== null }]}><i style={`height: ${tall(value)}`} />{value.toFixed(1)}</span>
+				))}
+			</div>
+			<div class="table twice final">
+				<p class="pass coral">pass 1</p>
+				<span class="mono mute">m</span>{two.m.map((m) => <span>{m.toFixed(1)}</span>)}
+				<p class="pass coral">pass 2</p>
+				<span class="mono mute">s</span>{two.s.map((s) => <span>{s.toFixed(2)}</span>)}
+			</div>
+			<div class="table twice rescaled">
+				<p class="pass coral">pass 1</p>
+				<span class="mono mute">m</span>{walk.map(({ max, rescaled }) => <span class:list={[{ grown: rescaled !== null }]}>{max.toFixed(1)}</span>)}
+				<p class="pass coral">pass 2</p>
+				<span class="mono mute">s ×</span>{walk.map(({ rescaled }) => <span class:list={[{ grown: rescaled !== null }]}>{rescaled === null ? '' : rescaled.toFixed(2)}</span>)}
+				<span class="mono mute">s</span>{walk.map(({ sum }) => <span>{sum!.toFixed(2)}</span>)}
+			</div>
+			<div class="table once">
+				<p class="pass ice">one pass</p>
+				<span class="mono mute">m</span>{walk.map(({ max, rescaled }) => <span class:list={[{ grown: rescaled !== null }]}>{max.toFixed(1)}</span>)}
+				<span class="mono mute">s ×</span>{walk.map(({ rescaled }) => <span class:list={[{ grown: rescaled !== null }]}>{rescaled === null ? '' : rescaled.toFixed(2)}</span>)}
+				<span class="mono mute">s</span>{walk.map(({ sum }) => <span>{sum!.toFixed(2)}</span>)}
+			</div>
+			<dl>
+				<div><dt>reads of x</dt><dd><span class="twice coral">{passes.length}</span><span class="once ice">{walk.length}</span></dd></div>
+				<div><dt>m</dt><dd>{walk.at(-1)!.max.toFixed(1)}</dd></div>
+				<div><dt>s</dt><dd>{walk.at(-1)!.sum!.toFixed(3)}</dd></div>
+			</dl>
+		</div>
+	</div>
+</Diagram>
+
+<style>
+	.walks {
+		display: grid;
+		gap: 1.5rem;
+	}
+	@container (min-width: 38rem) {
+		.walks {
+			grid-template-columns: 17rem minmax(0, 1fr);
+			gap: 1.75rem;
+			align-items: center;
+		}
+	}
+	.class ol {
+		display: grid;
+		gap: 0.45rem;
+		margin-top: 0.4rem;
+		padding: 0.7rem;
+		border: 1px dashed var(--edge);
+		border-radius: 0.8rem;
+		background: color-mix(in srgb, var(--edge) 9%, transparent);
+	}
+	.form {
+		transition: opacity 260ms ease;
+	}
+	.rule {
+		margin-bottom: 0.2rem;
+		color: var(--mute);
+		font-size: 0.74rem;
+	}
+	.form pre {
+		margin: 0;
+		overflow: hidden;
+		padding: 0.4rem 0.6rem;
+		color: var(--soft);
+		font: 0.73rem/1.5 var(--sl-font-mono);
+		transition: border-color 260ms ease, background 260ms ease;
+	}
+	/* A form its rule has not reached yet keeps its place, empty. */
+	:global([data-view='written']) :is(.is-walks, .is-running, .is-one),
+	:global([data-view='walks']) :is(.is-running, .is-one),
+	:global([data-view='running']) .is-one {
+		opacity: 0.16;
+	}
+	:global([data-view='written']) .is-written pre,
+	:global([data-view='walks']) .is-walks pre,
+	:global([data-view='running']) .is-running pre,
+	:global([data-view='one']) .is-one pre {
+		border-color: var(--ice);
+		background: var(--ice-fill);
+		color: var(--ink);
+	}
+	.reads {
+		display: grid;
+	}
+	.reads > * {
+		grid-area: 1 / 1;
+		display: flex;
+		justify-content: center;
+		gap: 3.5rem;
+	}
+	.reads :global(.arrow) {
+		margin-inline: 0;
+		rotate: 180deg;
+	}
+	.leaf {
+		display: grid;
+		grid-template-columns: auto auto;
+		justify-content: center;
+		gap: 0.6rem;
+		width: 11rem;
+		margin-inline: auto;
+	}
+	.leaf > span {
+		grid-area: 1 / 2;
+	}
+	:is(span, .pass).coral {
+		color: var(--coral);
+	}
+	:is(span, .pass).ice {
+		color: var(--ice);
+	}
+	.twice,
+	.once {
+		transition: opacity 260ms ease;
+	}
+	:global(:is([data-view='written'], [data-view='walks'], [data-view='running'])) .once,
+	:global(:is([data-view='written'], [data-view='walks'])) .rescaled,
+	:global([data-view='running']) .final,
+	:global([data-view='one']) .twice {
+		opacity: 0;
+	}
+	.trace {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.table {
+		grid-area: 2 / 1;
+		align-content: start;
+	}
+	.values,
+	.table {
+		display: grid;
+		grid-template-columns: 2rem repeat(8, minmax(0, 1fr));
+		gap: 0.3rem 2px;
+		align-items: end;
+		text-align: center;
+		font-size: 0.76rem;
+	}
+	.values > :first-child,
+	.table > .mono {
+		text-align: left;
+	}
+	.value {
+		display: flex;
+		flex-direction: column;
+		justify-content: end;
+		gap: 0.25rem;
+		height: 7rem;
+		color: var(--soft);
+	}
+	.value i {
+		width: 70%;
+		margin-inline: auto;
+		border-radius: 3px 3px 0 0;
+		background: color-mix(in srgb, var(--edge) 70%, var(--card));
+	}
+	:global(:is([data-view='running'], [data-view='one'])) .grew i {
+		background: var(--ice);
+	}
+	.pass {
+		grid-column: 1 / -1;
+		margin-top: 0.6rem;
+		padding-top: 0.5rem;
+		border-top: 1px solid var(--rime-rule);
+		font-size: 0.74rem;
+		font-weight: 600;
+		text-align: left;
+	}
+	.grown {
+		color: var(--ice);
+		font-weight: 650;
+	}
+	dl {
+		display: flex;
+		justify-content: space-between;
+		gap: 1rem;
+		margin-top: 0.9rem;
+		padding-top: 0.7rem;
+		border-top: 1px solid var(--rime-rule);
+	}
+	dt {
+		color: var(--mute);
+		font-size: 0.74rem;
+	}
+	dd {
+		display: grid;
+		font-size: 1.15rem;
+		font-weight: 620;
+	}
+	dd > span {
+		grid-area: 1 / 1;
+	}
+</style>

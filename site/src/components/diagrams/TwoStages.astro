@@ -1,0 +1,189 @@
+---
+// One StableHLO step down two roads: through XLA:GPU, where Rime takes the composites it wins,
+// and through rime_cuda, where the whole step becomes one CUDA graph.
+import Arrow from './Arrow.astro';
+import Diagram from './Diagram.astro';
+
+const views = { rime: 'Rime kernel is faster', vendor: 'Vendor kernel is faster' };
+const step = [
+	{ op: 'norm' },
+	{ op: 'rime.attention', rime: true },
+	{ op: 'rime.gemm', rime: true, contested: true },
+	{ op: 'psum' },
+];
+---
+
+<Diagram views={views} view="rime" label="The same StableHLO step compiled two ways. Stage 5, inside XLA:GPU: after SPMD partitioning, RimeCompositeRewriter prices each rime composite. One it wins becomes a __rime$kernel call and then a CustomKernelThunk; one a vendor kernel wins keeps its reference body, which CallInliner inlines for XLA to hand to cuBLAS, cuDNN or FlashAttention-3. Both end up in XLA's ThunkSequence. Stage 6, under rime_cuda: the step is partitioned over devices, every op becomes a certified kernel, rime-graph orders waits, packs workspaces and checks the ranks, and the step runs as one CUDA graph with its loops, branches and NCCL exchanges inside.">
+	<div class="stages">
+		<section class="five">
+			<p class="title"><b>Stage 5</b> inside XLA:GPU</p>
+			<div class="road">
+				<div class="box"><p>StableHLO step</p><p class="ops">{step.map(({ op, rime }) => <span class:list={['chip', 'mono', { ice: rime }]}>{op}</span>)}</p></div>
+				<Arrow />
+				<div class="box">SPMD partitioning</div>
+				<Arrow />
+				<div class="box ice">
+					<p class="mono">RimeCompositeRewriter</p>
+					<div class="fork">
+						<p class="won"><span class="chip ice mono">__rime$kernel</span></p>
+						<p class="lost"><span class="chip amber mono">CallInliner</span></p>
+					</div>
+				</div>
+				<Arrow />
+				<div class="box">Layouts, buffers, aliases</div>
+				<Arrow />
+				<div class="box end">
+					<p class="mono">ThunkSequence</p>
+					<ol class="thunks">
+						{step.map(({ op, rime, contested }) => (
+							<li class:list={[{ ice: rime, contested }]}>
+								<span class="own">{rime ? 'Rime' : op === 'psum' ? 'NCCL' : 'XLA'}</span>
+								{contested && <span class="vendor">cuBLAS</span>}
+							</li>
+						))}
+					</ol>
+				</div>
+			</div>
+		</section>
+
+		<section class="six">
+			<p class="title"><b>Stage 6</b> under <span class="mono">rime_cuda</span></p>
+			<div class="road">
+				<div class="box"><p>StableHLO step</p><p class="ops">{step.map(({ op, rime }) => <span class:list={['chip', 'mono', { ice: rime }]}>{op}</span>)}</p></div>
+				<Arrow tone="violet" />
+				<div class="box violet">Partition over devices</div>
+				<Arrow tone="violet" />
+				<div class="box violet"><p>Every op to a certified kernel</p><p class="mute">fused with its neighbors</p></div>
+				<Arrow tone="violet" />
+				<div class="box violet">Waits, workspaces, rank order</div>
+				<Arrow tone="violet" />
+				<div class="box violet end">
+					<p>One CUDA graph</p>
+					<svg viewBox="0 0 300 62" aria-hidden="true">
+						<rect class="loop" x="122" y="3" width="106" height="56" rx="8"></rect>
+						{['M30 31H56', 'M76 31C90 31 84 16 98 16', 'M76 31C90 31 84 46 98 46', 'M118 16C130 16 126 31 138 31', 'M118 46C130 46 126 31 138 31', 'M158 31H190', 'M210 31H252'].map((d) => <path class="wire" d={d} />)}
+						{[[20, 31], [66, 31], [108, 16], [108, 46], [148, 31], [200, 31]].map(([x, y]) => <rect class="node" x={x - 10} y={y - 9} width="20" height="18" rx="4" />)}
+						<path class="wire back" d="M200 41C200 55 148 55 148 44M144.500 48.500L148 43.500 152 48.500"></path>
+						<text class="small toned mid" x="175" y="17">while</text>
+						<rect class="node ring" x="252" y="20" width="44" height="22" rx="4"></rect>
+						<text class="small mid" x="274" y="35">NCCL</text>
+						<path class="packet" d="M30 31H56M76 31C90 31 84 16 98 16M118 16C130 16 126 31 138 31M158 31H190M210 31H252" pathLength="100" style="--lap: 3.2s"></path>
+					</svg>
+				</div>
+			</div>
+		</section>
+	</div>
+</Diagram>
+
+<style>
+	.stages {
+		display: grid;
+		gap: 1.25rem;
+	}
+	@container (min-width: 38rem) {
+		.stages {
+			grid-template-columns: 1fr 1fr;
+		}
+	}
+	section {
+		display: flex;
+		flex-direction: column;
+		padding: 0.9rem;
+		border: 1px solid color-mix(in srgb, var(--edge) 55%, transparent);
+		border-radius: 0.75rem;
+	}
+	.six {
+		border-color: color-mix(in srgb, var(--violet) 50%, transparent);
+		background: color-mix(in srgb, var(--violet) 5%, transparent);
+		--tone: var(--violet);
+	}
+	.title {
+		margin-bottom: 0.75rem;
+		color: var(--soft);
+	}
+	.title b {
+		margin-right: 0.3rem;
+		color: var(--ink);
+		font-size: 0.98rem;
+	}
+	.road {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		text-align: center;
+	}
+	.end {
+		flex: 1;
+	}
+	.ops {
+		display: flex;
+		justify-content: center;
+		gap: 0.2rem;
+		margin-top: 0.4rem;
+	}
+	.ops .chip {
+		padding-inline: 0.28rem;
+		font-size: 0.66rem;
+	}
+	.fork {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 0.5rem;
+		margin-top: 0.45rem;
+	}
+	.fork p {
+		transition: opacity 240ms ease;
+	}
+	:global([data-view='rime']) .lost,
+	:global([data-view='vendor']) .won .chip {
+		opacity: 0.4;
+	}
+	.thunks {
+		display: flex;
+		gap: 3px;
+		margin-top: 0.5rem;
+	}
+	.thunks li {
+		display: grid;
+		flex: 1;
+		place-items: center;
+		height: 2.3rem;
+		border: 1px solid color-mix(in srgb, var(--tone, var(--edge)) 65%, transparent);
+		border-radius: 0.3rem;
+		background: var(--fill, color-mix(in srgb, var(--edge) 12%, transparent));
+		font-size: 0.74rem;
+		transition: background 240ms ease, border-color 240ms ease;
+	}
+	.thunks li > * {
+		grid-area: 1 / 1;
+		transition: opacity 240ms ease;
+	}
+	:global([data-view='vendor']) .thunks .contested {
+		--tone: var(--amber);
+		--fill: var(--amber-fill);
+	}
+	:global([data-view='rime']) .vendor,
+	:global([data-view='vendor']) .contested .own {
+		opacity: 0;
+	}
+	svg:not(.arrow) {
+		width: 100%;
+		max-width: 20rem;
+		margin: 0.5rem auto 0;
+	}
+	.loop {
+		fill: none;
+		stroke: var(--violet);
+		stroke-dasharray: 3 4;
+	}
+	.node {
+		fill: color-mix(in srgb, var(--violet) 55%, var(--card));
+		stroke: var(--violet);
+	}
+	.node.ring {
+		fill: var(--card);
+	}
+	.six .packet {
+		--tone: var(--ink);
+	}
+</style>

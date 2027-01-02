@@ -3,7 +3,11 @@ title: Verification and checks
 description: "What Rime proves and to what depth: Level 1 proofs on extracted Rust (Lean 4) and production unsafe boundaries (Verus), Level 2 model and concrete-kernel proofs, and Level 3 empirical verification."
 ---
 
-Rime verifies properties directly on the shipping Rust implementation. Four automated gates run on every CI commit, plus on-demand Spock protocol models.
+import TrustStack from '../../../components/diagrams/TrustStack.astro';
+
+Rime verifies properties directly on the shipping Rust implementation, separating guarantees proved on extracted production code from model-level lemmas and empirical tests. Four automated gates run on every CI commit, plus on-demand Spock protocol models.
+
+<TrustStack />
 
 ## Level 1: Proved on extracted production Rust (`tools/aeneas_lean.sh`)
 
@@ -15,7 +19,7 @@ Charon translates Rust MIR into LLBC (Low-Level Borrow Calculus), and Aeneas ext
 
 Guarantees established directly on the extracted shipping Rust:
 
-- **Exact extraction optimality over the modeled objective (`rime-algebra`):** `check_choice_sound`, `check_optimal_sound`, and `check_search_cover_sound` certify that any accepted HiGHS MILP solution is feasible, acyclic, JAX-well-typed (`broadcast2`, `dot_shape`, `reshape_shape`, `type_term_dag`), respects no-good cuts, and achieves the global lexicographic minimum in exact arithmetic over the modeled objective and rewrite search space. `check_cert_sound` proves rewrite certificate replay preserves equivalence.
+- **Exact extraction optimality over the modeled objective (`rime-algebra`):** `check_choice_sound`, `check_optimal_sound`, and `check_search_cover_sound` certify that any accepted HiGHS MILP solution is feasible, acyclic, JAX-well-typed (`broadcast2`, `dot_shape`, `reshape_shape`, `type_term_dag`), respects no-good cuts, and achieves the global lexicographic minimum in exact arithmetic over the modeled objective and rewrite search space. `check_cert_sound` proves rewrite certificate replay preserves equivalence. See [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/) for how primal and dual certificates work.
 - **Unbounded CuTe layout bijectivity, bank-conflict freedom, and block-scale integrity (`rime-cute`):** proves `Layout` `compose`, `complement`, `coalesce`, `logical_divide`, `zipped_divide`, and `logical_product` laws, `Swizzle` self-inverse involutions (`B128_ATOM32B`, `B128_ATOM64B`), 8-row shared-memory bank-conflict freedom (`swizzle_banks`), non-overlapping aligned `SmemStorage` reservations and overlays, Blackwell 128x4 sub-byte FP4/MXFP8 scale bijections, `TiledCopy` collision freedom, `TiledMma` tile/TMEM column footprints, and exact bitfield agreement with `nvgpu-lean`'s `NV.Async.Wgmma.Desc.decode` and `NV.Async.Tcgen05` decoders across *all* legal shapes.
 - **Numerical exactness and ISA semantics refinement (`rime-facts`, `rime-ptx`):** proves 34-limb `ExactSum` permutation invariance and monotonicity, lossless dtype containment (`lossless_in_sound`), exact `TargetSm` round-trips, zero-divisor-free Pareto roofline pricing, bit-exact GBDT calibrator byte round-trips, and integer/floating-point semantics refinement (`Rime/Ptx/Semantics.lean`, `Rime/Ptx/Floats.lean`) directly against `nvgpu-lean`'s `NV.PTX.Sem` and `NV.Num`.
 - **Static workspace non-overlap and cross-rank collective deadlock freedom (`rime-graph`):** `check_spec` (`Rime.Graph.Check`) proves every accepted step plan honors all read/write dependencies and packs workspaces without overlap; `Rime.Graph.Ranks` (`never_stuck`) proves rank schedules accepted by the extracted rank-consistency checker cannot deadlock across collective meetings and loops.
