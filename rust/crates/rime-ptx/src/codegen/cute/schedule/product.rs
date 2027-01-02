@@ -103,6 +103,11 @@ impl Matrix {
         Self { rows, row_bytes, elem_bytes, swizzle, atom_bytes, atom32b }
     }
 
+    pub(super) fn panel(self) -> (u32, rime_cute::Swizzle) {
+        let transform = if self.atom32b { rime_cute::Swizzle::B128_ATOM32B } else { self.swizzle.swizzle() };
+        (self.atom_bytes, transform)
+    }
+
     /// 128B shared-memory alignment matching `.extern .shared .align 128` so post-base XOR
     /// swizzling stays inside every aligned 128B line and matches `base_offset = 0` descriptors
     /// at any 128B-aligned `%r_smem` base (including nonzero bases).
@@ -349,7 +354,7 @@ pub(super) struct Products {
     pub(super) reg_f32_banks: BTreeMap<BufferId, u32>,
     /// Per-`BufferId` register-resident RS WGMMA packed `B32` operand banks (`MemorySpace::Reg` `lhs`).
     pub(super) reg_b32_banks: BTreeMap<BufferId, u32>,
-    pub(super) matrix_aligns: BTreeMap<BufferId, u32>,
+    pub(super) matrices: BTreeMap<BufferId, Matrix>,
     /// Second SMEM layout (`B128_ATOM32B`) materialized for views that are used as BOTH standard
     /// swizzle (K-major / non-TF32) and MN-major TF32 `tcgen05` operands (e.g. row-major `X @ X`).
     pub(super) atom32b_shadow_mats: BTreeMap<BufferId, Matrix>,
@@ -1021,11 +1026,27 @@ impl Products {
             }
         }
 
-        let mut matrices: BTreeMap<BufferId, Matrix> = BTreeMap::new();
+        // A declared swizzle also binds a standalone tensor panel.
+        // Its ordinary copies, TMA descriptors and tensor instructions
+        // all read the same resolved layout, even without a product.
+        for (&idx, att) in attachments {
+            if let Some(TileOpAttachment::FragmentCopy {
+                map: rime_schedule::tile_graph::FragmentMap::Identity
+                    | rime_schedule::tile_graph::FragmentMap::SplitRows { .. }, ..
+            }) = att.unwrap_wrappers()
+                && let ScheduleOp::AsyncCopy { src, dst, .. } = schedule.ops[idx]
+                && (views[&src].space == MemorySpace::Tmem || views[&dst].space == MemorySpace::Tmem)
+            {
+                for vid in [src, dst].into_iter().chain(att.second_panel()) {
+                    let view = views[&vid];
+                    if view.space == MemorySpace::Smem && view.swizzle != SwizzleMode::None {
+                        view_align_cap.entry(vid).or_insert(view.swizzle.bytes());
+                    }
+                }
+            }
+        }
         for (&vid, &cap) in &view_align_cap {
-            let m = Matrix::of(views[&vid], cap, view_atom32b.contains(&vid));
-            result.matrix_aligns.insert(vid, m.required_align());
-            matrices.insert(vid, m);
+            result.matrices.insert(vid, Matrix::of(views[&vid], cap, view_atom32b.contains(&vid)));
             if conflicted_atom32b.contains(&vid) {
                 result.atom32b_shadow_mats.insert(vid, Matrix::of(views[&vid], cap, true));
             }
@@ -1040,7 +1061,7 @@ impl Products {
                 if a_atom32b_shadow {
                     result.atom32b_shadow_mats[&c.lhs]
                 } else {
-                    matrices[&c.lhs]
+                    result.matrices[&c.lhs]
                 }
             });
             let a_reg_bank = c.a_is_reg.then(|| format!("%r_rv{}_", c.lhs));
@@ -1048,7 +1069,7 @@ impl Products {
             let b_mat = if b_atom32b_shadow {
                 result.atom32b_shadow_mats[&c.rhs]
             } else {
-                matrices[&c.rhs]
+                result.matrices[&c.rhs]
             };
             if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) && c.tmem_dst.is_none() {
                 let drain_w = if c.cta_group == 2 && (c.m == 64 || c.atom.n < c.n) {
@@ -1307,49 +1328,8 @@ impl Products {
         })
     }
 
-    /// Returns the planned swizzle mode for an SMEM view consumed by any native tensor product.
-    pub(super) fn matrix_swizzle_for_view(
-        &self,
-        schedule: &KernelSchedule,
-        vid: BufferId,
-    ) -> Option<SwizzleMode> {
-        for (&op_idx, prod) in &self.by_op {
-            if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
-                if rhs == vid && !prod.b_atom32b_shadow {
-                    return Some(prod.b.swizzle);
-                }
-                if lhs == vid
-                    && !prod.a_atom32b_shadow
-                    && let Some(am) = prod.a_smem
-                {
-                    return Some(am.swizzle);
-                }
-            }
-        }
-        None
-    }
-
-    /// Assigns the exact planned `Matrix` onto each SMEM `ViewStorage` directly by buffer ID.
-    pub(super) fn attach_to_storage(
-        &self,
-        schedule: &KernelSchedule,
-        storage: &mut BTreeMap<BufferId, ViewStorage>,
-    ) {
-        for (&op_idx, prod) in &self.by_op {
-            if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
-                if !prod.a_atom32b_shadow
-                    && let Some(am) = prod.a_smem
-                    && let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&lhs)
-                {
-                    *matrix = Some(am);
-                }
-                if !prod.b_atom32b_shadow
-                    && let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&rhs)
-                {
-                    *matrix = Some(prod.b);
-                }
-            }
-        }
+    pub(super) fn matrix_alignment(&self, vid: BufferId) -> u32 {
+        self.matrices.get(&vid).map_or(16, |m| m.required_align())
     }
 
     /// Detects `(GenericStore(state), LoopStart, ..., Product(partial), ScanStep(state, partial, out), LoopEnd)`
@@ -1604,13 +1584,16 @@ impl Products {
     }
 
     pub(super) fn registers(&self, regs: &mut Vec<PtxRegDecl>) {
+        if !self.matrices.is_empty() {
+            regs.push(PtxRegDecl::named(PtxType::U32, &["%r_mrow", "%r_mpanel"]));
+        }
         if self.by_op.is_empty() && self.max_tmem_drain_regs == 0 {
             return;
         }
         if !self.by_op.is_empty() {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_mrow", "%r_mpanel", "%r_da_base", "%r_db_base", "%r_da", "%r_db"],
+                &["%r_da_base", "%r_db_base", "%r_da", "%r_db"],
             ));
             // Descriptor and TMEM operands have bit types in the tensor instruction ABI.
             regs.push(PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]));

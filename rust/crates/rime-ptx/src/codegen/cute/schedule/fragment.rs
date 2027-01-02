@@ -1087,7 +1087,7 @@ pub(crate) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &s
 /// Move one tensor row per lane. SMEM panel pitch follows the view's
 /// swizzle span. Each TMEM instruction stops at the next physical gap.
 pub(super) fn emit_tensor_panel(
-    body: &mut Vec<String>, view: &TensorView, slice: &TmemSlice,
+    body: &mut Vec<String>, (view, matrix): (&TensorView, Option<super::product::Matrix>), slice: &TmemSlice,
     (offset, second, ring): (u32, Option<u32>, Option<RingBinding>),
     span: super::RoleSpan, stage: bool, registers: &mut u32,
 ) -> Result<(), ScheduleLowerError> {
@@ -1096,10 +1096,11 @@ pub(super) fn emit_tensor_panel(
     };
     let rows = rows as u32;
     let row_bytes = (view.bytes() / u64::from(rows)) as u32;
-    let span_bytes = view.swizzle.bytes();
-    let pitch = if span_bytes == 0 { row_bytes } else { span_bytes };
+    let (pitch, swizzle) = matrix.map_or((row_bytes, rime_cute::Swizzle::NONE), |m| m.panel());
+    let ring_step = ring.and_then(|b| b.dyn_cycle).map_or(0, |(_, _, bytes, _, _)| bytes);
+    let address_bits = pitch | offset | second.unwrap_or(0) | ring_step;
     if rows * (1 + u32::from(second.is_some())) != span.threads || span.threads != 128
-        || !row_bytes.is_multiple_of(pitch) || !pitch.is_multiple_of(4)
+        || !row_bytes.is_multiple_of(pitch) || !address_bits.is_multiple_of(4)
     {
         return Err(ScheduleLowerError::Emit("tensor panel shape does not cover one warpgroup".into()));
     }
@@ -1117,8 +1118,9 @@ pub(super) fn emit_tensor_panel(
         emit_ring_or_static_smem_addr(body, "%r_saddr", offset, ring);
     }
     body.push(format!("mad.lo.u32 %r_saddr, %r_i, {pitch}, %r_saddr;"));
-    body.push("shr.u32 %r_col, %r_saddr, 3;".into());
-    body.push(format!("and.b32 %r_col, %r_col, {};", view.swizzle.tma_xor_mask()));
+    let mask = ((1u32 << swizzle.bits()) - 1) << swizzle.base();
+    body.push(format!("shr.u32 %r_col, %r_saddr, {};", swizzle.shift()));
+    body.push(format!("and.b32 %r_col, %r_col, {mask};"));
     let op = if stage { "ld" } else { "st" };
     let mut word = 0;
     while word < row_bytes / 4 {
@@ -1140,7 +1142,10 @@ pub(super) fn emit_tensor_panel(
             cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &values, "%r_idx");
             cute::emit_tcgen05_wait_ld(body);
         }
-        let vector = count.min(4).min(1 << pitch.trailing_zeros().saturating_sub(2));
+        // A short physical run can leave the following vector at a
+        // non-vector boundary, even when both row origins are aligned.
+        let alignment = 1 << (address_bits | in_atom).trailing_zeros();
+        let vector = count.min(4).min(alignment / 4);
         for i in (0..count).step_by(vector as usize) {
             let off = in_atom + i * 4;
             body.extend([

@@ -2645,7 +2645,7 @@ fn lower_tiled_schedule_impl(
                     || src_v.dtype == ScalarDType::F4E2M1
                     || !copy_bytes.is_multiple_of(16)
                     || !tile_map_by_id.contains_key(&src)
-                    || products.matrix_swizzle_for_view(schedule, dst).is_none()
+                    || !products.matrices.contains_key(&dst)
                     || !product::contiguous_panels(src_v, tile_map_by_id.get(&src).copied())
                     || !product::contiguous_panels(dst_v, None)
                 {
@@ -2688,7 +2688,7 @@ fn lower_tiled_schedule_impl(
             let mut static_saved = 0u64;
             let mut overflow = false;
             for &(c_idx, src, dst, copy_bytes) in &cands {
-                let v_align = u64::from(products.matrix_aligns.get(&dst).copied().unwrap_or(16));
+                let v_align = u64::from(products.matrix_alignment(dst));
                 let aligned = cursor.next_multiple_of(v_align);
                 let Ok(stage_off) = u32::try_from(aligned) else {
                     overflow = true;
@@ -2942,7 +2942,7 @@ fn lower_tiled_schedule_impl(
                         needed: view.bytes(),
                         limit: caps.max_smem_bytes,
                     })?;
-                    if compact_tail && bytes < 4096 && !products.matrix_aligns.contains_key(&view.id) {
+                    if compact_tail && bytes < 4096 && !products.matrices.contains_key(&view.id) {
                         deferred_tail_views.push((view.id, bytes));
                         view_storage.insert(view.id, ViewStorage::Smem { offset: 0, matrix: None });
                     } else {
@@ -3053,14 +3053,11 @@ fn lower_tiled_schedule_impl(
     // - Any loop-carried refill (validated by `ir.rs` to hold the exact same view set on the
     //   backedge) packs to the exact same offsets regardless of producer copy order (`[Bool1, A512]`
     //   vs `[A512, Bool1]`).
-    products.attach_to_storage(schedule, &mut view_storage);
-
-    // Verify that every SMEM overlay slab view meets the physical alignment required by its
-    // swizzled MMA / TMA descriptor layout (`128 B` for B128, `64 B` for B64, `32 B` for B32).
-    for (&vid, &req_align) in &products.matrix_aligns {
-        if let Some(ViewStorage::Smem { offset, .. }) = view_storage.get(&vid)
-            && !offset.is_multiple_of(req_align)
-        {
+    for (&vid, &layout) in &products.matrices {
+        let Some(ViewStorage::Smem { offset, matrix }) = view_storage.get_mut(&vid) else { continue };
+        *matrix = Some(layout);
+        let req_align = layout.required_align();
+        if !offset.is_multiple_of(req_align) {
             return Err(ScheduleLowerError::OpContract(
                 ScheduleContractError::SmemOverlayConflict {
                     detail: format!(
@@ -3100,7 +3097,7 @@ fn lower_tiled_schedule_impl(
                 needed: u64::MAX,
                 limit: caps.max_smem_bytes,
             };
-            let v_align = u64::from(products.matrix_aligns.get(&vid).copied().unwrap_or(16));
+            let v_align = u64::from(products.matrix_alignment(vid));
             max_align = max_align.max(v_align);
             let aligned = cursor.checked_next_multiple_of(v_align).ok_or(overflow.clone())?;
             let end = aligned.checked_add(view_by_id[&vid].bytes()).ok_or(overflow)?;
@@ -6657,7 +6654,7 @@ fn lower_tiled_schedule_impl(
                             RoleSpan { start, end: start + 128, threads: 128 }
                         });
                         fragment::emit_tensor_panel(
-                            &mut body, view, &tmem.slices[&op_idx],
+                            &mut body, (view, view_storage[&view.id].matrix()), &tmem.slices[&op_idx],
                             (base.expect("shared panel"), panel1_smem_off, binding),
                             span, stage, &mut max_tmem_st_regs,
                         )?;
@@ -18036,6 +18033,19 @@ mod tests {
 
     #[test]
     fn static_tensor_panels_honor_gaps_and_reversed_shared_placement() {
+        for (half_cols, stride) in [(16, 32), (6, 8), (3, 4)] {
+            check_static_tensor_panels(half_cols, stride, rime_cute::SwizzleMode::None);
+        }
+    }
+
+    #[test]
+    fn static_tensor_panels_use_the_producer_layout_without_a_product() {
+        for (half_cols, stride) in [(16, 32), (6, 8)] {
+            check_static_tensor_panels(half_cols, stride, rime_cute::SwizzleMode::B128);
+        }
+    }
+
+    fn check_static_tensor_panels(half_cols: u32, stride: u32, swizzle: rime_cute::SwizzleMode) {
         use rime_schedule::physical_layout::{
             PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout, TmemSlicePlacement,
         };
@@ -18044,11 +18054,12 @@ mod tests {
         let matrix = |id, rows, space, output| {
             TensorView::row_major(id, ScalarDType::F32, vec![rows, 64], &["m", "n"], space, output)
         };
-        let views = vec![
+        let mut views = vec![
             matrix(0, 128, Gmem, false), matrix(1, 128, Smem, false), matrix(2, 128, Tmem, false),
             matrix(3, 64, Smem, false), matrix(4, 64, Smem, false),
             matrix(5, 64, Gmem, true), matrix(6, 64, Gmem, true),
         ];
+        views[1].swizzle = swizzle;
         let copy = |src, dst| ScheduleOp::AsyncCopy {
             src, dst, ring: None, slot: 0, bytes: views[dst as usize].bytes(), role: 0, multicast_mask: 0,
         };
@@ -18060,7 +18071,7 @@ mod tests {
         let transfer = |map| TileOpAttachment::FragmentCopy {
             map, tmem_slice: Some(TmemSlicePlacement {
                 alloc_id: 0, physical_base: 8, logical_columns: 64,
-                layout: TmemColumnLayout::GappedHalfK { half_cols: 16, stride: 32 },
+                layout: TmemColumnLayout::GappedHalfK { half_cols, stride },
             }),
         };
         let p = TiledProgram {
@@ -18090,7 +18101,12 @@ mod tests {
             &buffer_params(["p_arg_0", "p_ret_0", "p_ret_1"]),
             vec![to_f32_bytes(&input), vec![0; 16384], vec![0; 16384]],
         ).unwrap();
-        assert_eq!(run.buffers[1..].concat(), to_f32_bytes(&input));
+        let actual = run.buffers[1..].concat();
+        let expected = to_f32_bytes(&input);
+        assert_eq!(actual.len(), expected.len());
+        for (i, pair) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(*pair.0, pair.1, "byte {i}, {swizzle:?}, gap {half_cols}/{stride}");
+        }
     }
 
     #[test]

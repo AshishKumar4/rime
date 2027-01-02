@@ -567,7 +567,7 @@ impl TmaSchedulePlan {
                 }
             } else {
                 products
-                    .matrix_swizzle_for_view(sched, smem_v.id)
+                    .matrices.get(&smem_v.id).map(|m| m.swizzle)
                     .or(view_swizzle)
                     .unwrap_or(SwizzleMode::None)
             };
