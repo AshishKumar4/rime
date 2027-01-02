@@ -8781,7 +8781,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bt.longest_worker_steps(), 4 * 64 + 49);
-        assert!(bt.partial_slots() <= 56 + 74 - 1);
+        assert_eq!(bt.partial_slots(), 56 + 74 - 1);
 
         let skinny = persistent_work_candidates(1, 16, 96, 74, 8);
         assert!(skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 4 }));

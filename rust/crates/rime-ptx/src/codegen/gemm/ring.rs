@@ -3000,7 +3000,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                         body.push(format!("add.f32 {x}, {x}, {y};"));
                     }
                 } else {
-                    for (i, pair) in acc.chunks_exact(2).enumerate() {
+                    for (i, pair) in acc.as_chunks::<2>().0.iter().enumerate() {
                         super::epilogue::emit_unpack_add_f32_pair(
                             body, side, "", &format!("%r_pk{i}"), pair[0], pair[1],
                         );
@@ -3010,7 +3010,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                     body.push(format!("st.global.v4.f32 [%rd_ep_ptr], {{{}}};", acc.join(",")));
                 } else {
                     let pack = if out_dtype == GemmOutputDType::Bf16 { "bf16x2" } else { "f16x2" };
-                    for (i, pair) in acc.chunks_exact(2).enumerate() {
+                    for (i, pair) in acc.as_chunks::<2>().0.iter().enumerate() {
                         body.push(format!("cvt.rn.{pack}.f32 %r_pk{i}, {}, {};", pair[1], pair[0]));
                     }
                     body.push("st.global.v2.b32 [%rd_ep_ptr], {%r_pk0,%r_pk1};".into());

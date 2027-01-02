@@ -187,7 +187,6 @@ pub(crate) fn certify_static_kernel(
         *slot = (*slot).max(required);
     }
     formal_abi.starts = starts;
-    formal_abi.validate_self()?;
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version,
@@ -197,6 +196,7 @@ pub(crate) fn certify_static_kernel(
     };
     let ptx_text = module.emit_text()?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    formal_abi.validate_self()?;
     // Each transaction producer expects the bytes its loads move, as the ABI (now bound to its text) boxes its maps.
     crate::codegen::sync_check::check_transactions(&module.kernels[0], formal_abi)?;
     verify_ptx_header_matches_abi(&ptx_text, &symbol, formal_abi)?;

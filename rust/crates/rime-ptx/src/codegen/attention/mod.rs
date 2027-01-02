@@ -12894,7 +12894,7 @@ pub(crate) mod tests {
             let result = numbers::run(&parse_ptx_body(&code).unwrap(), None, shape,
                 &[("out", Argument::Buffer { buffer: 0, first: 0 })], vec![vec![0xff; n * 12]]).unwrap();
             let mut seen = std::collections::BTreeSet::new();
-            for (i, bytes) in result.buffers[0].chunks_exact(12).enumerate() {
+            for (i, bytes) in result.buffers[0].as_chunks::<12>().0.iter().enumerate() {
                 let x = i as u32 % grid[0];
                 let y = i as u32 / grid[0] % grid[1];
                 let z = i as u32 / (grid[0] * grid[1]);
