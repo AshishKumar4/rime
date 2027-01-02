@@ -69,17 +69,22 @@ pub(super) fn is_move(op: ScalarOp) -> bool {
     matches!(op, MovB16 | MovB32 | MovB64 | MovF32 | MovPred | MovS32 | MovU16 | MovU32 | MovU64)
 }
 
-/// A bit identity can cross the integer/float class boundary. A typed
-/// move such as mov.f32 cannot. All register-to-register rewrites use
-/// the common bit class, and predicate moves remain predicate moves.
+/// Preserve the operand type of a same-class copy. Replacing every
+/// such copy with a bit move can change instruction scheduling.
 pub(super) fn mov(ty: PtxType) -> Option<ScalarOp> {
-    match ty.bytes() {
-        0 if ty == PtxType::Pred => Some(ScalarOp::MovPred),
-        2 => Some(ScalarOp::MovB16),
-        4 => Some(ScalarOp::MovB32),
-        8 => Some(ScalarOp::MovB64),
-        _ => None,
-    }
+    use PtxType::*;
+    Some(match ty {
+        Pred => ScalarOp::MovPred,
+        U16 => ScalarOp::MovU16,
+        B16 => ScalarOp::MovB16,
+        U32 => ScalarOp::MovU32,
+        S32 => ScalarOp::MovS32,
+        B32 => ScalarOp::MovB32,
+        F32 => ScalarOp::MovF32,
+        U64 => ScalarOp::MovU64,
+        B64 => ScalarOp::MovB64,
+        _ => return None,
+    })
 }
 
 pub(super) struct Registers {
@@ -103,10 +108,22 @@ pub(super) struct Registers {
 impl Registers {
     pub fn identity(&self, dst: Id, src: &Arg) -> Option<Op> {
         let ty = self.ty[dst];
-        if let Arg::Reg(r) = src && self.ty[*r].bytes() != ty.bytes() {
-            return None;
-        }
-        Some(Op::scalar(mov(ty)?, dst, vec![src.clone()]))
+        // A bit identity may cross the integer/float class boundary.
+        // Its source can also be an integer literal in a floating register.
+        let same = match src {
+            Arg::Reg(r) if self.ty[*r].bytes() != ty.bytes() => return None,
+            Arg::Reg(r) => self.ty[*r] == ty,
+            _ => !matches!(ty, PtxType::F16 | PtxType::Bf16 | PtxType::F32 | PtxType::F64),
+        };
+        let class = if same { ty } else {
+            match ty.bytes() {
+                2 => PtxType::B16,
+                4 => PtxType::B32,
+                8 => PtxType::B64,
+                _ => return None,
+            }
+        };
+        Some(Op::scalar(mov(class)?, dst, vec![src.clone()]))
     }
 
     pub fn new(decls: &[PtxRegDecl]) -> Self {
