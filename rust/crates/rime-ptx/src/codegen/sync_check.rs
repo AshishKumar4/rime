@@ -189,7 +189,7 @@ pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> R
         if rank != dims {
             return Err(format!("{param}'s map has rank {rank}, its load {dims} coordinates"));
         }
-        crate::codegen::tma::transfer(tma.data_type, rank, tma.box_dim, tma.element_stride)
+        crate::codegen::tma::transfer(tma.data_type, tma.interleave, rank, tma.box_dim, tma.element_stride)
             .map(|t| u64::from(t.bytes))
             .map_err(|e| format!("{param}'s traversal: {e:?}"))
     };

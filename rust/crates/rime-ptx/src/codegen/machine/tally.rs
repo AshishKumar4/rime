@@ -91,20 +91,17 @@ pub(crate) struct MapGeometry {
     strides: [u64; 4],
     counts: [u32; 5],
     steps: [u32; 5],
-    unit_elements: u64,
-    unit_bytes: u64,
+    global_bits: u64,
 }
 
 impl MapGeometry {
     pub(crate) fn new(buffer: usize, spec: &crate::codegen::tma::TmaTiledSpec) -> Result<Self, String> {
         let rank = spec.rank as usize;
-        let (unit_elements, unit_bytes) = spec.data_type.storage_unit();
-        let traversal = crate::codegen::tma::transfer(spec.data_type, rank, spec.box_dim, spec.element_stride)
+        let traversal = crate::codegen::tma::transfer(spec.data_type, spec.interleave, rank, spec.box_dim, spec.element_stride)
             .map_err(|e| format!("tensor map traversal: {e:?}"))?;
         Ok(Self {
             buffer, rank, dims: spec.global_dim, strides: spec.global_stride_bytes,
-            counts: traversal.counts, steps: spec.element_stride,
-            unit_elements: unit_elements.into(), unit_bytes: unit_bytes.into(),
+            counts: traversal.counts, steps: traversal.steps, global_bits: spec.data_type.global_bits(),
         })
     }
 
@@ -131,24 +128,25 @@ impl MapGeometry {
                 place = (at as u64).checked_mul(self.strides[axis - 1])
                     .and_then(|off| place.checked_add(off)).ok_or("tensor map row address overflow")?;
             }
-            let offset = |unit: u64| place.checked_add(unit * self.unit_bytes)
-                .ok_or("tensor map element address overflow");
+            let first_byte = |c: i64| c as u64 * self.global_bits / 8;
+            let after = |c: i64| (c as u64 * self.global_bits).div_ceil(8);
+            let offset = |byte: u64| place.checked_add(byte).ok_or("tensor map element address overflow");
             if self.steps[0] == 1 {
                 let first = column(0).max(0);
                 let end = column(self.counts[0]).min(last);
                 if first < end {
-                    visit(offset(first as u64 / self.unit_elements)?..offset((end as u64).div_ceil(self.unit_elements))?);
+                    visit(offset(first_byte(first))?..offset(after(end))?);
                 }
             } else {
-                let mut previous = None;
+                // Adjacent packed fields can share a byte. Count that
+                // byte once even if both fields were selected.
+                let mut cursor = 0;
                 for i in 0..self.counts[0] {
                     let col = column(i);
                     if (0..last).contains(&col) {
-                        let unit = col as u64 / self.unit_elements;
-                        if previous != Some(unit) {
-                            visit(offset(unit)?..offset(unit + 1)?);
-                            previous = Some(unit);
-                        }
+                        let first = cursor.max(first_byte(col));
+                        cursor = after(col + 1);
+                        if first < cursor { visit(offset(first)?..offset(cursor)?); }
                     }
                 }
             }
@@ -337,10 +335,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_map_spans_clip_in_global_bytes() {
+        use crate::codegen::tma::{derive_tma_2d_plan, TmaDataType};
+        for (dtype, width) in [(TmaDataType::U4x16Align16B, 64u64), (TmaDataType::U6x16Align16B, 96)] {
+            let mut spec = derive_tma_2d_plan(3, 128, true, 2, 128, dtype, rime_facts::TargetSm::Sm100a).unwrap().spec;
+            spec.element_stride[0] = 2;
+            let map = MapGeometry::new(0, &spec).unwrap();
+            let mut spans = Vec::new();
+            map.visit_spans(&[0, 1], |range| spans.push(range)).unwrap();
+            assert_eq!(spans, [width..2 * width, 2 * width..3 * width]);
+            spans.clear();
+            map.visit_spans(&[64, 2], |range| spans.push(range)).unwrap();
+            assert_eq!(spans.first(), Some(&(2 * width + width / 2..3 * width)));
+            assert_eq!(spans.len(), 1);
+        }
+    }
+
+    #[test]
     fn tensor_traversal_uses_absolute_coordinates_and_clips_each_dimension() {
         let map = MapGeometry {
             buffer: 0, rank: 3, dims: [16, 7, 4, 1, 1], strides: [64, 448, 0, 0],
-            counts: [4, 3, 2, 1, 1], steps: [2, 3, 2, 1, 1], unit_elements: 1, unit_bytes: 4,
+            counts: [4, 3, 2, 1, 1], steps: [2, 3, 2, 1, 1], global_bits: 32,
         };
         let mut addresses = Vec::new();
         map.visit_spans(&[-1, 2, 1], |range| addresses.push(range)).unwrap();

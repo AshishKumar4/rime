@@ -15313,6 +15313,8 @@ mod tests {
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             assert_eq!(lowered.abi.tma_expectations.len(), 2);
             let mut strided = lowered.abi.clone();
+            strided.tma_expectations[0].element_stride[0] = 2;
+            crate::codegen::sync_check::check_transactions(&lowered.kernel, &strided).unwrap();
             strided.tma_expectations[0].element_stride[1] = 3;
             assert!(crate::codegen::sync_check::check_transactions(&lowered.kernel, &strided).is_err());
             let audited = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();

@@ -450,18 +450,15 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
         // Extent witnesses vary the backing shape at the last sampled
         // coordinate. A malformed descriptor is diagnosed by eval_launch.
         let Ok(geometry) = crate::codegen::tma::transfer(
-            exp.data_type, usize::from(exp.rank), exp.box_dim, exp.element_stride,
+            exp.data_type, exp.interleave, usize::from(exp.rank), exp.box_dim, exp.element_stride,
         ) else { continue };
         let reach = |dim: usize| {
-            u64::from(geometry.counts[dim] - 1) * u64::from(exp.element_stride[dim]) + 1
+            u64::from(geometry.counts[dim] - 1) * u64::from(geometry.steps[dim]) + 1
         };
         let align = exp.data_type.address_alignment(exp.interleave);
-        let inner_dim = if exp.data_type.is_padded() { 128 } else { 8 * align / bits };
-        let per_unit = match exp.data_type {
-            crate::codegen::tma::TmaDataType::U4x16Align8B if bits == 8 => 2,
-            _ => 1,
-        };
-        refine(inner, inner_dim / per_unit, Some(reach(0).div_ceil(per_unit)), false);
+        let packed_bits = exp.data_type.global_bits();
+        let inner_bits = if exp.data_type.is_padded() { 128 * packed_bits } else { 8 * align };
+        refine(inner, inner_bits / bits, Some((reach(0) * packed_bits).div_ceil(bits)), false);
         // Each outer dimension the box takes more than one of: rows, past any head of `[B, S, H, D]` it takes one of.
         for outer in 1..=last {
             let extent = reach(outer);
@@ -765,7 +762,7 @@ fn build_launch(
             }
             KernelParamBinding::TmaInput { spec, .. } | KernelParamBinding::TmaOutput { spec, .. } => {
                 let transfer = crate::codegen::tma::transfer(
-                    spec.data_type, spec.rank as usize, spec.box_dim, spec.element_stride,
+                    spec.data_type, spec.interleave, spec.rank as usize, spec.box_dim, spec.element_stride,
                 ).map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
                 let swizzle = match spec.swizzle {
                     TmaSwizzle::None => Swizzle::None,
@@ -2169,9 +2166,9 @@ impl Audit<'_> {
         }
         // Each alone starts past a multiple of 16 bytes, everywhere it may.
         let mut moved = Vec::new();
-        for buffer in 0..starts.len() {
+        for buffer in 0..formal {
             for first in [8, 4, 2, 1].into_iter().filter(|first| *first >= starts[buffer]) {
-                let mut firsts = vec![0; starts.len()];
+                let mut firsts = vec![0; formal];
                 firsts[buffer] = first;
                 moved.extend(wide[buffer].iter().map(|launch| self.moved(*launch, &firsts)));
             }
@@ -2181,7 +2178,7 @@ impl Audit<'_> {
         let launches: BTreeSet<usize> = wide.into_iter().flatten().collect();
         let anywhere = |starts: &[u32]| (0..starts.len()).filter(|i| self.looks[*i] && starts[*i] < 16).count();
         while anywhere(&starts) > 1 {
-            let firsts: Vec<u32> = starts.iter().map(|start| start % 16).collect();
+            let firsts: Vec<u32> = starts[..formal].iter().map(|start| start % 16).collect();
             let moved: Vec<Planned> = launches.iter().map(|launch| self.moved(*launch, &firsts)).collect();
             if !self.raise(&mut starts, &moved)? {
                 break;

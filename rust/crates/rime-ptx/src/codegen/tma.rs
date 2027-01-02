@@ -172,12 +172,22 @@ fn validate_tma_strides(
     }
 }
 
+/// CUDA Driver API, cuTensorMapEncodeTiled. FP6 cannot interleave.
+/// An FP6 64-byte atom is available for stores only, checked at binding.
+fn supports_layout(dtype: TmaDataType, interleave: TmaInterleave, swizzle: TmaSwizzle) -> bool {
+    match dtype {
+        TmaDataType::U4x16Align16B =>
+            matches!(swizzle, TmaSwizzle::None | TmaSwizzle::B128 | TmaSwizzle::B128Atom32B),
+        TmaDataType::U6x16Align16B =>
+            matches!(interleave, TmaInterleave::None)
+                && matches!(swizzle, TmaSwizzle::None | TmaSwizzle::B128 | TmaSwizzle::B128Atom32B | TmaSwizzle::B128Atom64B),
+        _ => true,
+    }
+}
+
 fn validate_tma_inner_box(spec: &TmaTiledSpec, req_align: u64) -> Result<(), TmaSpecError> {
-    if spec.interleave != TmaInterleave::None && spec.element_stride[0] != 1 {
-        return Err(TmaSpecError::ElementStrideOutOfRange {
-            dim_idx: 0,
-            stride: spec.element_stride[0],
-        });
+    if !supports_layout(spec.data_type, spec.interleave, spec.swizzle) {
+        return Err(TmaSpecError::DataTypeLayoutInvalid);
     }
     let inner_bytes = spec.data_type.inner_box_bytes(spec.box_dim[0])?;
     if inner_bytes == 0 || !inner_bytes.is_multiple_of(req_align) {
@@ -218,13 +228,15 @@ pub fn validate_tma_tiled_spec(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Transfer {
     pub counts: [u32; TMA_MAX_RANK],
+    pub steps: [u32; TMA_MAX_RANK],
     pub row_bytes: u32,
     pub rows: u32,
     pub bytes: u32,
 }
 
 pub(crate) fn transfer(
-    dtype: TmaDataType, rank: usize, box_dim: [u32; TMA_MAX_RANK], steps: [u32; TMA_MAX_RANK],
+    dtype: TmaDataType, interleave: TmaInterleave, rank: usize,
+    box_dim: [u32; TMA_MAX_RANK], mut steps: [u32; TMA_MAX_RANK],
 ) -> Result<Transfer, TmaSpecError> {
     if !(1..=TMA_MAX_RANK).contains(&rank) {
         return Err(TmaSpecError::InvalidRank { rank: rank as u32 });
@@ -238,14 +250,17 @@ pub(crate) fn transfer(
         if !(1..=TMA_MAX_ELEMENT_STRIDE).contains(&stride) {
             return Err(TmaSpecError::ElementStrideOutOfRange { dim_idx: i as u32, stride });
         }
-        *count = extent.div_ceil(stride);
+        // Every encoded step must be valid, but CUDA ignores the first
+        // one unless the channels are interleaved.
+        if i == 0 && interleave == TmaInterleave::None { steps[i] = 1; }
+        *count = extent.div_ceil(steps[i]);
     }
     let rows = counts[1..rank].iter().copied().try_fold(1u32, u32::checked_mul)
         .ok_or(TmaSpecError::ArithmeticOverflow)?;
-    let (elements, unit_bytes) = dtype.storage_unit();
+    let (elements, unit_bytes) = dtype.shared_unit();
     let row_bytes = counts[0].div_ceil(elements) * unit_bytes;
     let bytes = rows.checked_mul(row_bytes).ok_or(TmaSpecError::ArithmeticOverflow)?;
-    Ok(Transfer { counts, row_bytes, rows, bytes })
+    Ok(Transfer { counts, steps, row_bytes, rows, bytes })
 }
 
 // The ABI uses u64 extents and the matrix planner uses u32. Keep the
@@ -386,7 +401,7 @@ pub fn derive_tma_2d_plan_with_swizzle(
     } else {
         (rows, cols, tile_rows, tile_cols)
     };
-    let stride_bytes = data_type.inner_extent_bytes(inner_global)?;
+    let stride_bytes = data_type.global_extent_bytes(inner_global)?;
     let (eff_inner_box, inner_subtiles, swizzle) =
         select_inner_box_swizzle_with_override(inner_box, data_type, swizzle_override)?;
     let spec = TmaTiledSpec {
@@ -443,7 +458,7 @@ pub fn derive_tma_3d_plan_with_swizzle(
 ) -> Result<Tma2dPlan, TmaSpecError> {
     let [batch_heads, seq, dim] = shape;
     let [tile_seq, tile_dim] = tile;
-    let stride_seq = data_type.inner_extent_bytes(dim)?;
+    let stride_seq = data_type.global_extent_bytes(dim)?;
     let stride_bh = stride_seq
         .checked_mul(seq)
         .ok_or(TmaSpecError::ArithmeticOverflow)?;
@@ -807,7 +822,13 @@ impl BufferDType {
     /// byte-addressed `TmaDataType::Uint8` over native `F4E2M1Fn` (2 FP4 values per byte).
     #[inline]
     pub const fn tma_inner_extent(self, storage_inner: u64, tma: TmaDataType) -> Option<u64> {
-        if matches!((self, tma), (Self::F4E2M1Fn, TmaDataType::Uint8)) {
+        if matches!((self, tma), (Self::U8, TmaDataType::U6x16Align16B)) {
+            if storage_inner.is_multiple_of(3) {
+                (storage_inner / 3).checked_mul(4)
+            } else {
+                None
+            }
+        } else if matches!((self, tma), (Self::F4E2M1Fn, TmaDataType::Uint8)) {
             if storage_inner.is_multiple_of(2) {
                 Some(storage_inner / 2)
             } else {
@@ -1672,6 +1693,9 @@ mod tests {
             let plan = derive_tma_2d_plan(64, 256, true, 32, 256, dtype, target).unwrap();
             let s = plan.spec;
             assert_eq!((s.box_dim[0], plan.inner_subtiles), (128, 2));
+            let mut packed = derive_tma_3d_plan(2, 64, 128, 32, 128, dtype, target).unwrap().spec;
+            packed.interleave = TmaInterleave::B16;
+            assert_eq!(validate_tma_tiled_spec(&packed, target, None).is_ok(), dtype == TmaDataType::U4x16Align16B);
             validate_tma_tiled_spec(&s, target, Some(0x1020)).unwrap();
             assert_eq!(validate_tma_tiled_spec(&s, target, Some(0x1010)),
                 Err(TmaSpecError::GlobalAddressMisaligned { required_align: 32 }));
@@ -1694,12 +1718,15 @@ mod tests {
     #[test]
     fn traversal_counts_only_sampled_elements_in_each_dimension() {
         for step in 1..=8 {
-            let shape = transfer(TmaDataType::Float32, 3, [32, 17, 7, 1, 1], [step, 3, 2, 1, 1]).unwrap();
+            let shape = transfer(TmaDataType::Float32, TmaInterleave::B16, 3, [32, 17, 7, 1, 1], [step, 3, 2, 1, 1]).unwrap();
+            let plain = transfer(TmaDataType::Float32, TmaInterleave::None, 3, [32, 17, 7, 1, 1], [step, 3, 2, 1, 1]).unwrap();
+            assert_eq!(plain.row_bytes, 128);
+            assert_eq!(plain.counts, [32, 6, 4, 1, 1]);
             let cols = (0..32).step_by(step as usize).count() as u32;
             assert_eq!(shape.counts, [cols, 6, 4, 1, 1]);
             assert_eq!(shape.bytes, cols * 6 * 4 * 4);
         }
-        assert!(transfer(TmaDataType::Float32, 5, [256; 5], [1; 5]).is_err());
+        assert!(transfer(TmaDataType::Float32, TmaInterleave::None, 5, [256; 5], [1; 5]).is_err());
     }
 
     #[test]
