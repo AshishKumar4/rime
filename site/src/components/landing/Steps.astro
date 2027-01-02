@@ -1,0 +1,21 @@
+---
+// A pipeline, read along its rail: what each step does and what it is made of.
+interface Props {
+	steps: { label: string; name: string; what: string; parts: string[]; status: string; open?: boolean }[];
+}
+const { steps } = Astro.props;
+---
+
+<ol class="steps" style={`--count: ${steps.length}`}>
+	{
+		steps.map(({ label, name, what, parts, status, open }) => (
+			<li class:list={['step', { 'is-open': open }]}>
+				<span class="step-label">{label}</span>
+				<h3>{name}</h3>
+				<p>{what}</p>
+				<p class="step-status">{status}</p>
+				<p class="step-parts">{parts.map((part) => <code>{part}</code>)}</p>
+			</li>
+		))
+	}
+</ol>

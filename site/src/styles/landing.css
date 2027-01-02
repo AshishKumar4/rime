@@ -30,6 +30,22 @@ html[data-has-hero][data-past-hero] header.header {
 	border-bottom-color: var(--sl-color-hairline-shade);
 }
 
+.landing {
+	--level-1: #7dd3fc;
+	--level-2: #b4b2fb;
+	--level-3: #f5bd7c;
+	--scene-low: #050b14;
+	--scene-high: #0a1c2a;
+}
+
+:root[data-theme='light'] .landing {
+	--level-1: #0369a1;
+	--level-2: #5146c8;
+	--level-3: #a8530a;
+	--scene-low: #e0f0fa;
+	--scene-high: #c9dff0;
+}
+
 /* The hero. */
 
 .hero {
@@ -301,30 +317,144 @@ html[data-has-hero][data-past-hero] header.header {
 	font-size: 0.8rem;
 }
 
-/* Grids and cards matching dewml.dev's try-list / tutorial-list */
+/* The capability cards: a scene, then what it stands for. */
 
-.try-list,
+.bento,
+.chips,
+.proof,
+.proof ul,
+.steps,
 .tutorial-list {
-	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
-	gap: 0.75rem;
 	margin: 0;
 	padding: 0;
 	list-style: none;
 }
 
-.try-list li,
-.tutorial-list li {
+.landing :is(.bento, .chips, .proof, .steps, .tutorial-list) li {
 	margin: 0;
 }
 
-.landing .try-link,
-.landing .tutorial-link,
-.stage-card {
+.bento {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr);
-	align-content: start;
+	gap: 1rem;
+}
+
+@media (min-width: 44rem) {
+	.bento {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+@media (min-width: 66rem) {
+	.bento {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+}
+
+.cap {
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	border: 1px solid var(--rime-rule);
+	border-radius: 0.85rem;
+	background: var(--rime-surface);
+	transition:
+		border-color 200ms ease,
+		box-shadow 200ms ease;
+}
+
+.cap:hover {
+	border-color: color-mix(in srgb, var(--sl-color-accent) 55%, var(--rime-rule));
+	box-shadow: 0 1.1rem 2.4rem -1.6rem color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
+}
+
+.cap-scene canvas {
+	display: block;
+	width: 100%;
+	height: 9rem;
+	background: linear-gradient(to top, var(--scene-low), var(--scene-high));
+}
+
+.cap-shows {
+	margin: 0;
+	padding: 0.4rem 1.2rem;
+	border-block: 1px solid var(--rime-rule);
+	font-size: 0.74rem;
+	line-height: 1.5;
+	color: var(--rime-muted);
+}
+
+.cap-body {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	padding: 1rem 1.2rem 1.2rem;
+}
+
+.landing .cap-tags {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.3rem;
+	margin: 0;
+}
+
+.landing .cap-tags code {
+	padding: 0.08rem 0.45rem;
+	border: 1px solid color-mix(in srgb, var(--sl-color-accent) 28%, transparent);
+	border-radius: 0.35rem;
+	background: color-mix(in srgb, var(--sl-color-accent) 9%, transparent);
+	font-family: var(--sl-font-mono);
+	font-size: 0.73rem;
+	line-height: 1.6;
+	color: var(--rime-accent-text);
+}
+
+.landing .cap-name {
+	margin: 0.75rem 0 0;
+	font-size: 1.14rem;
+	font-weight: 600;
+	line-height: 1.3;
+	letter-spacing: -0.018em;
+	color: var(--sl-color-white);
+}
+
+.cap-what {
+	margin: 0.4rem 0 1.1rem;
+	font-size: 0.9rem;
+	line-height: 1.55;
+	color: var(--sl-color-gray-2);
+}
+
+.chips {
+	display: flex;
+	flex-wrap: wrap;
 	gap: 0.35rem;
+	margin-top: auto;
+}
+
+.chips li {
+	padding: 0.14rem 0.55rem;
+	border-radius: 1rem;
+	background: color-mix(in srgb, var(--sl-color-gray-5) 55%, transparent);
+	font-size: 0.75rem;
+	line-height: 1.6;
+	font-variant-numeric: tabular-nums;
+	color: var(--sl-color-gray-1);
+}
+
+/* The docs list. */
+
+.tutorial-list {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+	gap: 0.75rem;
+}
+
+.landing .tutorial-link {
+	display: grid;
+	grid-template-columns: auto 1fr;
+	align-items: baseline;
+	gap: 0.85rem;
 	height: 100%;
 	padding: 1.05rem 1.15rem;
 	border: 1px solid var(--rime-rule);
@@ -335,16 +465,9 @@ html[data-has-hero][data-past-hero] header.header {
 	transition: border-color 150ms ease;
 }
 
-.try-link:hover,
 .tutorial-link:hover {
 	border-color: color-mix(in srgb, var(--rime-accent-fill) 60%, var(--rime-rule));
 	color: var(--sl-color-white);
-}
-
-.landing .tutorial-link {
-	grid-template-columns: auto 1fr;
-	align-items: baseline;
-	gap: 0.85rem;
 }
 
 .tutorial-number {
@@ -352,25 +475,10 @@ html[data-has-hero][data-past-hero] header.header {
 	color: var(--rime-accent-text);
 }
 
-.try-name,
 .tutorial-name {
 	font-weight: 560;
 	font-size: 0.98rem;
 	letter-spacing: -0.01em;
-}
-
-.try-what {
-	font-size: 0.86rem;
-	line-height: 1.55;
-	color: var(--sl-color-gray-2);
-}
-
-.landing .stage-card code {
-	padding: 0;
-	border: 0;
-	background: none;
-	font-size: 0.82rem;
-	color: var(--rime-accent-text);
 }
 
 /* The two forms of a softmax's sum. */
@@ -466,41 +574,438 @@ html[data-has-hero][data-past-hero] header.header {
 	color: var(--rime-accent-text);
 }
 
-/* Tables */
+/* Guarantees, by the depth of their proof. Each level has a color, and a boundary
+   parts what is proved from what is tested. */
 
-.table-wrap {
-	overflow-x: auto;
+.proof {
+	border: 1px solid var(--rime-rule);
+	border-radius: 0.85rem;
+	overflow: hidden;
 }
 
-.clean-table {
-	width: 100%;
-	border-collapse: collapse;
-	font-size: 0.9rem;
-	font-variant-numeric: tabular-nums;
+.proof-level {
+	--depth: var(--level-1);
+	position: relative;
+	padding-left: 5px;
+	background: linear-gradient(to right, color-mix(in srgb, var(--depth) 9%, transparent), transparent 24rem) var(--rime-surface);
 }
 
-.clean-table th,
-.clean-table td {
-	text-align: left;
-	padding: 0.7rem 1rem 0.7rem 0;
-	border-bottom: 1px solid var(--rime-rule);
-	vertical-align: top;
+.proof-level[data-level='2'] {
+	--depth: var(--level-2);
 }
 
-.clean-table th {
-	color: var(--sl-color-white);
+.proof-level[data-level='3'] {
+	--depth: var(--level-3);
+}
+
+.proof-level::before {
+	content: '';
+	position: absolute;
+	inset: 0 auto 0 0;
+	width: 5px;
+	background: var(--depth);
+}
+
+.proof-level[data-level='3']::before {
+	background: repeating-linear-gradient(to bottom, var(--depth) 0 7px, transparent 7px 12px);
+}
+
+.proof-level + .proof-level,
+.proof-group + .proof-group {
+	border-top: 1px solid var(--rime-rule);
+}
+
+.proof-group {
+	display: grid;
+}
+
+.proof-head {
+	padding: 1.4rem 1.4rem 1.2rem;
+}
+
+.proof-badge {
+	width: fit-content;
+	margin: 0 0 1rem;
+	padding: 0.2rem 0.7rem 0.2rem 0.25rem;
+	border: 1px solid color-mix(in srgb, var(--depth) 45%, transparent);
+	border-radius: 2rem;
+	background: color-mix(in srgb, var(--depth) 12%, transparent);
+	font-size: 0.78rem;
+	font-weight: 560;
+	line-height: 1.6;
+	color: var(--depth);
+}
+
+.proof-badge b {
+	display: inline-block;
+	margin-right: 0.35rem;
+	padding: 0 0.55rem;
+	border-radius: 2rem;
+	background: var(--depth);
+	font-weight: 640;
+	color: var(--sl-color-black);
+}
+
+.landing .proof-head h3 {
+	margin: 0;
+	font-size: 1.14rem;
 	font-weight: 600;
-	border-bottom-color: var(--sl-color-gray-4);
+	line-height: 1.3;
+	letter-spacing: -0.018em;
+	color: var(--sl-color-white);
 }
 
-.clean-table td {
+.proof-head > p:not(.proof-badge) {
+	max-width: 44rem;
+	margin: 0.4rem 0 0;
+	font-size: 0.86rem;
+	line-height: 1.55;
+	color: var(--sl-color-gray-2);
+	overflow-wrap: anywhere;
+}
+
+.landing .proof-checks {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.15rem 0.9rem;
+	margin-top: 0.7rem;
+}
+
+.proof-checks li {
+	display: flex;
+	align-items: baseline;
+	gap: 0.45rem;
+	font-size: 0.78rem;
+	line-height: 1.6;
+	color: var(--sl-color-gray-1);
+}
+
+.proof-checks li::before {
+	content: '';
+	flex: none;
+	width: 0.42rem;
+	height: 0.42rem;
+	border-radius: 50%;
+	background: var(--depth);
+}
+
+/* The claims share hairlines, a sheet rather than more cards. */
+.landing .proof-claims {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+	gap: 1px;
+	border-top: 1px solid var(--rime-rule);
+	background: var(--rime-rule);
+}
+
+.proof-claims li {
+	padding: 1rem 1.15rem 1.05rem;
+	background: var(--rime-surface);
+}
+
+.landing .proof-claims h4 {
+	margin: 0;
+	font-size: 0.92rem;
+	font-weight: 600;
+	line-height: 1.4;
+	letter-spacing: -0.008em;
+	color: var(--sl-color-white);
+}
+
+.proof-claims p {
+	margin: 0.2rem 0 0;
+	font-size: 0.83rem;
+	line-height: 1.5;
 	color: var(--sl-color-gray-2);
 }
 
-.clean-table code {
+.landing .proof-claims .proof-refs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.1rem 0.7rem;
+	margin-top: 0.45rem;
+}
+
+.landing .proof-refs code {
+	padding: 0;
+	border: 0;
+	background: none;
 	font-family: var(--sl-font-mono);
-	font-size: 0.82rem;
+	font-size: 0.73rem;
+	line-height: 1.6;
+	color: var(--depth);
+	overflow-wrap: anywhere;
+}
+
+@media (min-width: 62rem) {
+	.proof-group {
+		grid-template-columns: 21rem minmax(0, 1fr);
+	}
+	.landing .proof-claims {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		border-top: 0;
+		border-left: 1px solid var(--rime-rule);
+	}
+	.landing .proof-claims.is-pairs {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+.proof-boundary {
+	display: grid;
+	grid-template-columns: 1fr auto 1fr;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 0.65rem 1rem;
+	border-block: 1px solid color-mix(in srgb, var(--level-3) 50%, var(--rime-rule));
+	background:
+		repeating-linear-gradient(-45deg, color-mix(in srgb, var(--level-3) 16%, transparent) 0 1px, transparent 1px 7px),
+		var(--sl-color-black);
+	font-size: 0.8rem;
+	line-height: 1.5;
+	color: var(--rime-muted);
+}
+
+.proof-line {
+	padding: 0 0.8rem;
+	background: var(--sl-color-black);
+	font-weight: 600;
 	color: var(--sl-color-white);
+}
+
+.proof-side {
+	width: fit-content;
+	white-space: nowrap;
+	padding: 0 0.5rem;
+	background: var(--sl-color-black);
+}
+
+.proof-side::before {
+	content: '↑ ';
+}
+
+.proof-side:last-child {
+	justify-self: end;
+}
+
+.proof-side:last-child::before {
+	content: '↓ ';
+}
+
+/* A pipeline along a rail. */
+
+.steps {
+	display: grid;
+	gap: 0 1.25rem;
+}
+
+.landing .steps:not(:last-child) {
+	margin-bottom: 2rem;
+}
+
+.step {
+	position: relative;
+	padding: 0 0 1.75rem 1.75rem;
+}
+
+.step::before {
+	content: '';
+	position: absolute;
+	top: 0.3rem;
+	left: 0;
+	z-index: 1;
+	width: 0.8rem;
+	height: 0.8rem;
+	border: 2px solid var(--rime-accent-text);
+	border-radius: 50%;
+	background: var(--rime-accent-text);
+	box-shadow: 0 0 0 4px var(--sl-color-black);
+}
+
+.step.is-open::before {
+	border-style: dashed;
+	background: var(--sl-color-black);
+}
+
+.step::after {
+	content: '';
+	position: absolute;
+	top: 0.6rem;
+	bottom: -0.3rem;
+	left: calc(0.4rem - 1px);
+	width: 2px;
+	background: linear-gradient(to bottom, var(--rime-accent-text), var(--rime-rule));
+}
+
+.step:last-child::after {
+	display: none;
+}
+
+.step-label {
+	font-size: 0.78rem;
+	font-weight: 560;
+	line-height: 1.8;
+	color: var(--rime-accent-text);
+}
+
+.landing .step h3 {
+	margin: 0.1rem 0 0;
+	font-size: 1rem;
+	font-weight: 600;
+	line-height: 1.35;
+	letter-spacing: -0.012em;
+	color: var(--sl-color-white);
+}
+
+.step p {
+	margin: 0.35rem 0 0;
+	font-size: 0.83rem;
+	line-height: 1.5;
+	color: var(--sl-color-gray-2);
+}
+
+.landing .step-status {
+	font-weight: 560;
+	color: var(--sl-color-gray-1);
+}
+
+.step.is-open .step-status {
+	color: var(--level-3);
+}
+
+.step-parts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0 0.7rem;
+}
+
+.landing .step-parts code {
+	padding: 0;
+	border: 0;
+	background: none;
+	font-family: var(--sl-font-mono);
+	font-size: 0.73rem;
+	line-height: 1.65;
+	color: var(--rime-muted);
+}
+
+@media (min-width: 66rem) {
+	.steps {
+		grid-template-columns: repeat(var(--count), minmax(0, 1fr));
+	}
+	.step {
+		padding: 1.7rem 0 0;
+	}
+	.step::before {
+		top: 0;
+	}
+	.step::after {
+		top: calc(0.4rem - 1px);
+		bottom: auto;
+		left: 0.4rem;
+		width: calc(100% + 1.25rem);
+		height: 2px;
+		background: linear-gradient(to right, var(--rime-accent-text), var(--rime-rule));
+	}
+}
+
+/* Comparisons. Rows turn into stacked cards where a table would not fit. */
+
+.compare {
+	width: 100%;
+	border-collapse: separate;
+	border-spacing: 0;
+	font-size: 0.88rem;
+	line-height: 1.55;
+	font-variant-numeric: tabular-nums;
+}
+
+.compare :is(th, td) {
+	padding: 0.85rem 1.15rem;
+	border-bottom: 1px solid var(--rime-rule);
+	text-align: left;
+	vertical-align: top;
+}
+
+.compare thead th {
+	padding-block: 0.6rem;
+	border-bottom-color: var(--sl-color-gray-5);
+	font-size: 0.8rem;
+	font-weight: 560;
+	color: var(--rime-muted);
+}
+
+.compare tbody th {
+	font-weight: 600;
+	color: var(--sl-color-white);
+}
+
+.compare td {
+	color: var(--sl-color-gray-2);
+}
+
+.compare tbody tr {
+	transition: background 150ms ease;
+}
+
+.compare tbody tr:hover {
+	background: color-mix(in srgb, var(--rime-surface) 70%, transparent);
+}
+
+/* What is ours, tinted from header to foot. */
+.compare .is-ours {
+	background: color-mix(in srgb, var(--sl-color-accent) 8%, transparent);
+	color: var(--sl-color-gray-1);
+}
+
+.compare thead .is-ours {
+	border-top: 2px solid var(--sl-color-accent);
+	border-radius: 0.5rem 0.5rem 0 0;
+	color: var(--rime-accent-text);
+}
+
+.compare tbody tr:last-child .is-ours {
+	border-radius: 0 0 0.5rem 0.5rem;
+}
+
+@media (min-width: 48.01rem) {
+	.compare tr:not(.is-ours) > :first-child {
+		padding-left: 0.25rem;
+	}
+	.compare tbody th {
+		width: 15rem;
+	}
+}
+
+@media (max-width: 48rem) {
+	.compare,
+	.compare tbody {
+		display: grid;
+		gap: 0.75rem;
+	}
+	.compare thead {
+		display: none;
+	}
+	.compare tbody tr {
+		display: grid;
+		overflow: hidden;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.6rem;
+		background: var(--rime-surface);
+	}
+	.compare tbody tr > :is(th, td) {
+		padding: 0.6rem 1rem;
+		border-radius: 0;
+	}
+	.compare tbody tr > :last-child {
+		border-bottom: 0;
+	}
+	.compare td::before {
+		content: attr(data-label);
+		display: block;
+		font-size: 0.76rem;
+		color: var(--rime-muted);
+	}
 }
 
 /* Footer */
