@@ -62,7 +62,7 @@ Updating dynamic shape state before replaying a whole training or decode step is
 
 Persistent `TiledProgram` kernels launch at fixed full-chip grid dimensions matching the GPU's SMs instead of resizing grids on the host. On entry, every CTA performs one cached global load from the fixed header pointer (`%rd_hdr`):
 
-```ptx
+```text
 ld.global.u32 %r_lim, [%rd_hdr + 20];   // OFF_NUM_TILES_X
 setp.ge.u32   %p_idle, %r_cta_id, %r_lim;
 @%p_idle      bra L_exit;               // excess CTAs exit in ~20 ns without touching SMEM/TMEM
