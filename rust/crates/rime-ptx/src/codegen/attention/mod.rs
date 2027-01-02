@@ -10927,8 +10927,10 @@ fn build_mma_sync_split_kv_fwd_kernel(
                 body.emit(Line::scalar(Alu::AddU32, "%r_g_row", [vreg_op("%r_g_row"), imm(rows_per_wave as u64)]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(wave_g_bytes)]));
             }
-            body.emit(Line::guarded("%p_in_q", false, Typed::read(ins::Space::Shared, PtxTy::B32, ("%r_dst", w * wave_s_bytes),
-                &["%r_a0", "%r_a1", "%r_a2", "%r_a3"])));
+            let values = ["%r_a0", "%r_a1", "%r_a2", "%r_a3"];
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_in_q", [vreg_op("%r_g_row"), vreg_op("%r_seq_q")]));
+            body.emit(Line::guarded("%p_in_q", false, Typed::read(ins::Space::Shared, PtxTy::B32, ("%r_dst", w * wave_s_bytes), &values)));
+            body.emit(Line::guarded("%p_in_q", false, Typed::write(ins::Space::Global, PtxTy::B32, "%rd_ptr", &values)));
         }
     } else {
         emit_two_row_o_epilogue_regs(&mut body, spec, o_n_tiles, "L_FA2_M0", (&row0, &row1), ("%f_o", "%f_m0", "%f_m1", "%f_l0", "%f_l1"));

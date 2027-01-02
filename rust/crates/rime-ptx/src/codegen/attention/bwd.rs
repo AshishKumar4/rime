@@ -3174,22 +3174,15 @@ pub(crate) fn emit_tcgen05_tmem_a_gemm_issue(
     body.emit(Line::Label(format!("L_TC_SKIP_{skip_uid}")));
 }
 
-/// Spins on barrier address `bar_addr` for `phase_reg` parity completion, optionally toggling `phase_reg`.
+/// Wait on the issued transaction's parity, fixed or loop-carried.
 fn emit_mbarrier_wait_addr(
-    body: &mut Vec<Line>,
-    bar_addr: (&str, u32),
-    phase_reg: &str,
-    toggle_phase: bool,
-    tag: &str,
+    body: &mut Vec<Line>, bar_addr: (&str, u32), parity: ins::Operand, tag: &str,
 ) {
     body.emit(Line::Label(format!("L_WAIT_{tag}")));
-    body.emit(Line::instruction(Typed::MbarTryWait { scope: ins::Scope::Cta, pred: "%p_done".into(), addr: bar_addr.into(), parity: vreg_op(phase_reg) }));
+    body.emit(Line::instruction(Typed::MbarTryWait { scope: ins::Scope::Cta, pred: "%p_done".into(), addr: bar_addr.into(), parity }));
     body.emit(Line::guarded("%p_done", true, Typed::Bra { target: format!("L_WAIT_{tag}") }));
     // The products read shared memory that later steps rewrite with ordinary stores.
     body.emit(Line::instruction(Typed::ProxyFence { cluster: false }));
-    if toggle_phase {
-        body.emit(Line::scalar(Alu::XorB32, phase_reg, [vreg_op(phase_reg), imm(1)]));
-    }
 }
 
 /// Spins on `bar_off` for `phase_reg` parity completion, optionally toggling `phase_reg`.
@@ -3200,7 +3193,10 @@ pub(crate) fn emit_mbarrier_wait_phase(
     toggle_phase: bool,
     tag: &str,
 ) {
-    emit_mbarrier_wait_addr(body, ("%r_smem32", bar_off), phase_reg, toggle_phase, tag);
+    emit_mbarrier_wait_addr(body, ("%r_smem32", bar_off), vreg_op(phase_reg), tag);
+    if toggle_phase {
+        body.emit(Line::scalar(Alu::XorB32, phase_reg, [vreg_op(phase_reg), imm(1)]));
+    }
 }
 
 /// Header SMEM slot holding up to 128 cached `key_ids` of a stationary Hopper KV tile (`512..1024`),
@@ -4172,7 +4168,8 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
         surface::emit_row_terms(&mut body, spec, "0");
         surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
         emit_build_tile_vis_mask(&mut body, spec, skip_smem, "S128_DV");
-        emit_mbarrier_wait_addr(&mut body, ("%r_s_bar", 0), "%r_s_par", true, "S128_DV_S");
+        emit_mbarrier_wait_addr(&mut body, ("%r_s_bar", 0), vreg_op("%r_s_par"), "S128_DV_S");
+        body.emit(Line::scalar(Alu::XorB32, "%r_s_par", [vreg_op("%r_s_par"), imm(1)]));
         body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: true }));
         emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         if visits > 1 {
@@ -13189,7 +13186,7 @@ pub(crate) fn build_attention_delta_kernel(
         match dp_family {
             DpFamily::Tcgen05 { .. } => {
                 emit_dp_product(&mut body, spec, dp_family, ("%r_do_addr", "%r_o_addr"), "%r_tmem", (0, bkv));
-                emit_mbarrier_wait_phase(&mut body, 0, &(j % 2).to_string(), false, &format!("DELTA{j}"));
+                emit_mbarrier_wait_addr(&mut body, ("%r_smem32", 0), imm((j % 2) as u64), &format!("DELTA{j}"));
                 body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: true }));
                 emit_tcgen05_local_row_map(&mut body, bq, "%r_tid", "%r_warp", "%r_local_q", "%p_active_q", "%r_lane");
                 // A warp holds `bq / 4` rows from its first one on; those of this tile of columns lie in a window of
