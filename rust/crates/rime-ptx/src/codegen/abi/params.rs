@@ -2,6 +2,10 @@
 //! its PTX alignment, including tensor maps. See the CUDA C++
 //! Programming Guide, Function Parameters.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 pub const CUDA_PARAMETER_BYTES: u32 = 32_764;
 
 /// End of the next argument, including any intervening padding.

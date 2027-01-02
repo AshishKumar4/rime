@@ -36,7 +36,7 @@ const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
 const RECORD_FILE_MAGIC: &[u8; 8] = b"RIMEREC1";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
 /// Fixed byte header before `entry_symbol` in `LaunchDescriptor` (magic + abi + 2x32B digests + sm + args/rets + 3x12B dims + smem + flags + u32 sym_len).
-pub(crate) const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 2 + 2 + 12 + 12 + 12 + 4 + 4 + 4;
+pub(crate) const LAUNCH_HEADER_BYTES: usize = crate::ffi_abi::launch_header_bytes();
 pub(crate) const LAUNCH_CHECKSUM_BYTES: usize = 4;
 
 /// Portable CUDA cluster CTA limit for `target_sm`, read directly from `rime-facts`'s

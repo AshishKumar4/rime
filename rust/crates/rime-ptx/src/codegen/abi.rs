@@ -2390,7 +2390,7 @@ fn eval_tma_spec(
     buffer: BufferContract,
     target: TargetSm,
 ) -> Result<TmaTiledSpec, AbiError> {
-    let param = exp.param_index as u16;
+    let param = exp.param_index;
     let incompatible = AbiError::TmaIncompatible {
         param,
         rank: buffer.rank,
@@ -2444,7 +2444,7 @@ fn eval_tma_param(
     let mut found: Option<FormalTmaExpectation> = None;
     let mut i = 0usize;
     while found.is_none() && i < abi.tma_expectations.len() {
-        if abi.tma_expectations[i].param_index as u16 == param {
+        if abi.tma_expectations[i].param_index == param {
             found = Some(abi.tma_expectations[i]);
         }
         i += 1;

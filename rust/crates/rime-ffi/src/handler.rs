@@ -71,7 +71,6 @@ const _: () = {
     assert!(ffi_abi::xla_ffi_dtype_bf16() == XLA_FFI_DTYPE_BF16);
     assert!(ffi_abi::xla_ffi_record_action_create() == XLA_FFI_RECORD_ACTION_CREATE);
     assert!(ffi_abi::xla_ffi_record_action_update() == XLA_FFI_RECORD_ACTION_UPDATE);
-    assert!(ffi_abi::launch_header_bytes() == LAUNCH_HEADER_BYTES);
     assert!(ffi_abi::launch_checksum_bytes() == LAUNCH_CHECKSUM_BYTES);
 };
 

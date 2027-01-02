@@ -2041,9 +2041,9 @@ mod tests {
                 prefix.formal_abi.required_block[0], prefix.smem_bytes, &params,
                 vec![to_f32_bytes(&x_big), vec![0xac; n_big as usize * 4], hdr.to_le_bytes().to_vec()],
             ).unwrap();
-            for (i, word) in result.buffers[1].chunks_exact(4).enumerate() {
+            for (i, word) in result.buffers[1].as_chunks::<4>().0.iter().enumerate() {
                 let expected = if i < active.tiles() as usize * 1024 { (x_big[i] + 1.).to_le_bytes() } else { [0xac; 4] };
-                assert_eq!(word, expected);
+                assert_eq!(*word, expected);
             }
         }
         let lowered_gated = LoopsTiledLowerer

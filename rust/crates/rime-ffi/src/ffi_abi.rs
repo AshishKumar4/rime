@@ -51,7 +51,7 @@ vstd::prelude::verus! {
     pub spec const SPEC_XLA_FFI_DTYPE_BF16: i32 = 16;
     pub spec const SPEC_XLA_FFI_RECORD_ACTION_CREATE: i32 = 0;
     pub spec const SPEC_XLA_FFI_RECORD_ACTION_UPDATE: i32 = 1;
-    pub spec const SPEC_LAUNCH_HEADER_BYTES: usize = 124;
+    pub spec const SPEC_LAUNCH_HEADER_BYTES: usize = 126;
     pub spec const SPEC_LAUNCH_CHECKSUM_BYTES: usize = 4;
 }
 
@@ -125,7 +125,7 @@ pub const fn xla_ffi_record_action_update() -> i32 {
 
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(returns SPEC_LAUNCH_HEADER_BYTES))]
 pub const fn launch_header_bytes() -> usize {
-    124
+    4 + 4 + 32 + 32 + 2 + 2 + 2 + 12 + 12 + 12 + 4 + 4 + 4
 }
 
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(returns SPEC_LAUNCH_CHECKSUM_BYTES))]
