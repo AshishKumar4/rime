@@ -1,0 +1,161 @@
+---
+// Tensor memory under a tcgen05 product, by the shape of the product (diagrams/cluster.ts).
+import { SHAPES, START, view } from '../../diagrams/cluster';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+import Picks from './Picks.astro';
+---
+
+<Diagram label="Two CTAs of a cluster share one tcgen05.mma: one thread of the leader issues it, each CTA loads half of A and half of B by TMA, and each holds its own rows of the result in its tensor memory, 128 lanes by 512 columns. At M = 256 a CTA's 128 rows fill every lane and take N columns. At M = 128 its 64 rows fill half the lanes, so the second half of N goes in the other half and N over 2 columns are enough. On one CTA at M = 64, two bands of 64 rows interleave from lanes 0 and 16. A second buffer doubles the columns: 256 by 256 with two buffers takes all 512.">
+	<div class="two-cta" data-two-cta>
+		<Picks name="shape" label="Product" options={SHAPES} value={START.shape} />
+		<div class="knobs">
+			<Picks name="n" label="N" options={['N = 128', 'N = 256']} value={START.n} />
+			<Knob name="buffers" label="Accumulator buffers" min={1} max={2} value={START.buffers} />
+		</div>
+		<div data-stage set:html={view(START)} />
+	</div>
+</Diagram>
+
+<script>
+	import { view } from '../../diagrams/cluster';
+	import { live } from '../../diagrams/live';
+	live('[data-two-cta]', view);
+</script>
+
+<style is:global>
+	.two-cta {
+		.dg-tabs {
+			margin-bottom: 0.9rem;
+		}
+		.knobs {
+			grid-template-columns: 1fr;
+			@container (min-width: 34rem) {
+				grid-template-columns: auto 1fr;
+			}
+		}
+		.knobs .dg-tabs {
+			margin: 0;
+		}
+		.ctas {
+			position: relative;
+			display: grid;
+			gap: 1.5rem;
+		}
+		@container (min-width: 38rem) {
+			.ctas.two {
+				grid-template-columns: 1fr 1fr;
+				padding-top: 2.2rem;
+			}
+		}
+		.cta {
+			padding: 0.8rem;
+			border: 1px solid color-mix(in srgb, var(--edge) 70%, transparent);
+			border-radius: 0.65rem;
+		}
+		.leads {
+			border-color: var(--ice);
+		}
+		.cta > p:first-child {
+			display: flex;
+			justify-content: space-between;
+			margin-bottom: 0.5rem;
+			color: var(--soft);
+		}
+		.cta > p b {
+			color: var(--ink);
+		}
+		.loads {
+			display: flex;
+			align-items: center;
+			gap: 0.4rem;
+			margin-bottom: 0.7rem;
+		}
+		.loads small {
+			color: var(--mute);
+		}
+		.tmem {
+			position: relative;
+			height: 9.5rem;
+			border: 1px solid var(--edge);
+			border-radius: 0.35rem;
+			background: repeating-linear-gradient(to right, transparent 0 calc(25% - 1px), var(--rime-rule) calc(25% - 1px) 25%), var(--card);
+			overflow: hidden;
+		}
+		.tmem i {
+			position: absolute;
+			border: 1px solid var(--part);
+			background: color-mix(in srgb, var(--part) 40%, var(--card));
+			transition: left 320ms ease, width 320ms ease, top 320ms ease, height 320ms ease;
+		}
+		.tmem .second {
+			background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--part) 30%, transparent) 0 3px, transparent 3px 8px), var(--card);
+		}
+		.part-0 {
+			--part: var(--ice);
+		}
+		.part-1 {
+			--part: var(--amber);
+		}
+		.scale {
+			display: flex;
+			justify-content: space-between;
+			margin-top: 0.2rem;
+			color: var(--mute);
+			font-size: 0.7rem;
+		}
+		.joined {
+			display: none;
+			@container (min-width: 38rem) {
+				position: absolute;
+				inset: 0 25% auto;
+				display: block;
+				height: 2.2rem;
+				border: 1.5px solid var(--ice);
+				border-bottom: 0;
+				border-radius: 0.5rem 0.5rem 0 0;
+				text-align: center;
+			}
+		}
+		.joined span {
+			position: relative;
+			top: 0.35rem;
+			color: var(--ice);
+		}
+		.keys {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 0.2rem 1.2rem;
+			margin-top: 0.5rem;
+			color: var(--soft);
+			font-size: 0.76rem;
+		}
+		.two .keys {
+			display: grid;
+			justify-content: start;
+		}
+		.keys span {
+			display: inline-flex;
+			align-items: center;
+			gap: 0.4rem;
+		}
+		.keys i {
+			width: 0.75rem;
+			height: 0.75rem;
+			border-radius: 2px;
+			background: var(--part);
+		}
+		.sum {
+			display: flex;
+			justify-content: space-between;
+			margin-top: 0.9rem;
+			padding-top: 0.7rem;
+			border-top: 1px solid var(--rime-rule);
+			color: var(--soft);
+		}
+		.sum b {
+			color: var(--tone, var(--ice));
+			font-size: 1.05rem;
+		}
+	}
+</style>

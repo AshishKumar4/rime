@@ -1,6 +1,6 @@
 ---
 title: Stage 5 XLA pass and Stage 6 CUDA graphs
-description: How Rime compiles ops inside XLA:GPU via librime_xla.so (Stage 5) and executes whole dynamic multi-device steps as single shape-polymorphic CUDA graphs via rime_cuda PJRT and DynamicWorkHeader (Stage 6).
+description: How Rime compiles ops inside XLA:GPU via librime_xla.so (Stage 5) and executes whole dynamic multi-device steps as single shape-polymorphic CUDA graphs via 4 KiB DynamicWorkHeader, persistent CTAs, WHILE/IF/SWITCH, PDL, and deadlock-free NCCL (Stage 6).
 ---
 
 import TwoStages from '../../../components/diagrams/TwoStages.astro';
@@ -21,10 +21,10 @@ Rime addresses execution at two integration depths, both live on `main`: **Stage
 
 ## Stage 5: in-process XLA:GPU pass (`librime_xla.so`)
 
-Stage 5 lets existing JAX/XLA workloads adopt Rime kernels incrementally without replacing XLA's whole-program runtime. XLA:GPU dynamically loads `librime_xla.so` directly from the `rime` Python wheel (zero Bazel rebuild of `jaxlib` required when Rime updates) and calls it at two narrow seams:
+Stage 5 lets existing JAX/XLA workloads adopt Rime kernels incrementally without replacing XLA's whole-program runtime. XLA:GPU dynamically loads `librime_xla.so` directly from the `rime` Python wheel (updating Rime requires zero Bazel rebuild of `jaxlib`) and calls it at two narrow C99/C++17 seams:
 
-1. **Post-SPMD composite lowering (`RimeCompositeRewriter`):** frontends emit `stablehlo.composite` ops named `rime.<family>` carrying the exact same computation in plain StableHLO as their decomposition body. Because lowering runs *after* SPMD partitioning, single-device and explicitly local multi-GPU ops arrive with concrete per-device shapes. `rime_xla_plan_region_or_reference` (backed by `rime-fusion` and `rime-ptx`) inspects each composite and legal surrounding epilogues. Accepted regions become layout-constrained `__rime$kernel` custom calls with explicit operand-to-output aliasing; declined regions stay intact for XLA's immediately following `CallInliner`. Wherever a vendor kernel (cuBLAS, cuDNN, or FlashAttention-3) is faster on a given shape and GPU, Rime returns `RIME_XLA_STATUS_REFERENCE` so XLA emits the vendor kernel while keeping identical math on CPU, TPU, and every GPU.
-2. **Native thunk folding (`EmitRimeNativeCustomCall`):** after XLA's layout and buffer assignment, the custom-call handler verifies exact slice equality for aliases, rejects partial overlaps, compiles the kernel through `rime_xla_compile_kernel`, and emits a native `xla::gpu::CustomKernelThunk` directly inside XLA's `ThunkSequence` with automatic payload deduplication across identical layers.
+1. **Post-SPMD composite lowering (`RimeCompositeRewriter`):** frontends emit `stablehlo.composite` ops named `rime.<family>` carrying the exact same computation in plain StableHLO as their decomposition body. Because lowering runs *after* SPMD partitioning, single-device and explicitly local multi-GPU ops arrive with concrete per-device shapes. `rime_xla_plan_region_or_reference` (backed by `rime-fusion` and `rime-ptx`) inspects each composite and legal surrounding epilogues. Accepted regions become layout-constrained `__rime$kernel` custom calls with explicit `output_to_operand_aliasing`; declined regions stay intact for XLA's immediately following `CallInliner`. Wherever a vendor kernel (cuBLAS, cuDNN, or FlashAttention-3) is faster on a given shape and GPU, Rime returns `RIME_XLA_STATUS_REFERENCE` so XLA emits the vendor kernel while keeping identical math on CPU, TPU, and every GPU.
+2. **Native thunk folding (`EmitRimeNativeCustomCall`):** after XLA's `LayoutAssignment` and `BufferAssignment`, the custom-call handler verifies exact slice equality for aliases, rejects partial overlaps, compiles through `rime_xla_compile_kernel`, and emits a native `xla::gpu::CustomKernelThunk` directly inside XLA's `ThunkSequence` with automatic payload deduplication across identical layers in `GpuExecutableProto::thunk_payloads`.
 
 <TwoStages />
 
@@ -46,26 +46,40 @@ Stage 6 eliminates host-loop stalls and per-shape graph duplication by combining
 
 ### 1. Fixed-address 4 KiB `DynamicWorkHeader` (O(1), `<1 µs` host patch)
 
-Rather than duplicating a CUDA graph per shape or patching individual kernel nodes via `cuGraphExecKernelNodeSetParams`, `rime-schedule::dynamic_work` defines one fixed-address 4 KiB (`#[repr(C, align(64))]`) mapped/pinned state header shared identically by `rime-ptx` kernels and `rime-runtime`:
+Instead of duplicating a CUDA graph per shape or patching dozens of kernel nodes via `cuGraphExecKernelNodeSetParams`, `rime-schedule/src/dynamic_work.rs` defines one fixed-address 4 KiB (`#[repr(C, align(64))]`) mapped/pinned OS page shared identically by `rime-ptx` kernels and `rime-runtime` (compile-time layout assertions pin every byte offset, and Verus verifies table bounds in `rime_runtime_abi.rs`):
 
-- **Cache line 0 (bytes `0..64`):** global dynamic shape and control words patched by the host before replay (`active_rows`, `num_tiles_x`, `num_tiles_y`, `num_tiles_z`, `decode_steps`, `loop_passes`, `early_exit_mask`, `branch_selector`, `moe_active_tokens`, `moe_active_experts`, `kv_active_slots`).
-- **Cache line 1 (bytes `64..128`):** device-updated iteration and early-exit scratch (`decode_iter`, `loop_iter`, `early_exit_flag`).
-- **Cache line 2 (bytes `128..192`):** device pointers and capacities to three variable-length side tables (`RowKv` decode KV reads/starts/page offsets, stage-tile counts, and auxiliary words), sized to the program so no static row or stage cap exists.
+| Cache line | Byte offset | Fields | Owner / purpose |
+|---|---|---|---|
+| **Line 0** (`0..64`) | `0`, `4`, `8` | `version` (`1`), `flags` (`ACTIVE`, `EARLY_EXIT_ENABLED`, `DECODE_MODE`), `step_seq` (`u64`) | ABI version, mode bitflags, monotonic replay counter |
+| **Line 0** (`16..60`) | `16`, `20`, `24`, `28` | `active_rows`, `num_tiles_x`, `num_tiles_y`, `num_tiles_z` | Live row count and 3D work-tile limits patched in `<1 µs` before replay |
+| **Line 0** (`32..60`) | `32`, `36`, `40`, `44`, `48`, `52`, `56` | `decode_steps`, `loop_passes`, `early_exit_mask`, `branch_selector`, `moe_active_tokens`, `moe_active_experts`, `kv_active_slots` | Loop trip counts, conditional arm selection, MoE & KV dynamic bounds |
+| **Line 1** (`64..128`) | `64`, `68`, `72` | `decode_iter`, `loop_iter`, `early_exit_flag` | Device-updated loop/early-exit scratch (separate cache line prevents false sharing with host writes) |
+| **Line 2** (`128..192`) | `128/136`, `144/152`, `160/168` | `(row_kv_table, cap)`, `(stage_tiles_table, cap)`, `(aux_table, cap)` | Device pointers and capacities to variable-length side tables (`RowKv` = 12-byte `{reads, start, page_offset}` per decode row; no static row or stage cap) |
 
 Updating dynamic shape state before replaying a whole training or decode step is a single `<1 µs` O(1) write into the fixed header page.
 
 ### 2. Persistent dynamic work scaling and ~20 ns idle-CTA exit
 
-Persistent `TiledProgram` kernels launch at fixed grid dimensions matching the device's SMs instead of resizing grids on the host. On entry, each CTA reads `num_tiles_{x,y,z}` or `active_rows` directly from `DynamicWorkHeader` (`ld.global.u32 [%rd_hdr + OFF_*]`). Active CTAs loop cleanly across the current step's work tiles; excess CTAs past the live tile bound exit immediately in roughly 20 ns without touching shared memory or tensor cores.
+Persistent `TiledProgram` kernels launch at fixed full-chip grid dimensions matching the GPU's SMs instead of resizing grids on the host. On entry, every CTA performs one cached global load from the fixed header pointer (`%rd_hdr`):
+
+```text
+ld.global.u32 %r_lim, [%rd_hdr + 20];   // OFF_NUM_TILES_X
+setp.ge.u32   %p_idle, %r_cta_id, %r_lim;
+@%p_idle      bra L_exit;               // excess CTAs exit in ~20 ns without touching SMEM/TMEM
+```
+
+Active CTAs stride across `[0, num_tiles_x)` cleanly while idle CTAs return in roughly 20 ns without touching shared memory, TMEM, or barriers.
 
 ### 3. Device-side control flow (`WHILE`/`IF`/`SWITCH`) and PDL edges
 
-`rime-runtime` emits `while`, `if`, and `case` directly as native CUDA Graph conditional nodes driven by `DynamicWorkHeader` and device scratch handles, keeping whole decode loops and routed branches on the GPU with zero host round-trips. Between adjacent dependent kernels on Hopper and Blackwell (`sm_90a+`), `rime-runtime` emits Programmatic Dependent Launch (PDL) graph edges (`griddepcontrol.wait` / `.launch_dependents`), letting the downstream kernel start its CTA launch, parameter loads, and address setup while the upstream kernel finishes writing its final epilogue tiles.
+`rime-runtime` emits `while`, `if`, and `case` directly as native CUDA Graph conditional nodes (`cudaGraphConditionalHandle`) driven by `DynamicWorkHeader` and device scratch handles, keeping whole decode loops, MoE branches, and looped-depth passes on device with zero host round-trips.
+
+Between adjacent dependent kernels on Hopper and Blackwell (`sm_90a+`), `rime-runtime` emits Programmatic Dependent Launch (PDL) graph edges (`griddepcontrol.wait` before reading producer outputs; `griddepcontrol.launch_dependents` once the producer enters its final epilogue). That lets the downstream kernel launch its CTAs, load parameters, and compute initial addresses while the upstream kernel drains its final stores.
 
 ### 4. Static workspace packing and deadlock-free multi-GPU NCCL (`rime-graph`, `rime-pjrt`)
 
-- **Minimal waits and non-overlapping workspaces (`rime-graph`):** computes the minimal dependency edges needed to preserve read/write order and packs transient activations into a minimal static workspace. `Rime.Graph.Check` (Level 1 Lean-proved on extracted Rust) verifies every accepted plan before execution so no two simultaneously live tensors can alias the same workspace bytes.
-- **SPMD partitioning and deadlock-free collectives (`rime-pjrt/src/partition`, `Rime.Graph.Ranks`):** preserves explicit `in_shardings`, `out_shardings`, and `shard_map` constraints, solves unannotated axes via pairwise cost optimization, keeps partial sums unreduced across loop iterations until needed, lowers exchanges (`psum`, `all_gather`, `psum_scatter`, `all_to_all`, `ppermute`) to NCCL inside the CUDA graph, and checks identical branch conditions across ranks (`alike.rs`) plus extracted rank-consistency (`Rime.Graph.Ranks::never_stuck`) so multi-GPU `WHILE`/`IF` graphs cannot hang waiting on a diverging peer.
+- **Minimal waits and non-overlapping workspaces (`rime-graph`):** computes minimal dependency edges and packs transient activations into a minimal static workspace. `Rime.Graph.Check` (`check_spec`, Level 1 Lean-proved on extracted Rust) verifies before execution that every read sees a written buffer and no two simultaneously live workspace tensors overlap.
+- **SPMD partitioning and deadlock-free collectives (`rime-pjrt/src/partition`, `alike.rs`, `Rime.Graph.Ranks`):** preserves explicit `in_shardings`, `out_shardings`, and `shard_map` constraints, solves unannotated axes via pairwise cost optimization, keeps partial sums unreduced across loop iterations until needed, and lowers exchanges (`psum`, `all_gather`, `psum_scatter`, `all_to_all`, `ppermute`) to NCCL inside the CUDA graph. Before compiling any `WHILE`/`IF`/`SWITCH` graph containing a collective, `alike.rs` checks that the branch condition is provably identical across every participating rank, and `Rime.Graph.Ranks` (`never_stuck`, Level 1 Lean-proved on extracted Rust) proves that accepted rank schedules can never deadlock across arbitrary loop counts.
 - **Complete StableHLO lowering:** recognized `rime.*` composites and BF16 matmuls lower to Stage 4 tensor-core kernels, while all other supported StableHLO ops (elementwise, broadcasts, transposes, slices, pads, reductions, dots, gathers, atomic scatters, dynamic slices/updates, RNG, windowed reductions, convolutions, and shared-memory/merge sorts including `top_k`) lower to certified `rime_ptx::codegen::loops` kernels. Complex numbers and linear algebra are refused by name at compile time.
 
 <WorkHeader />

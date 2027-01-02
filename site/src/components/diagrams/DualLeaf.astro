@@ -1,0 +1,175 @@
+---
+// A small e-graph's extraction problem row by row, and the certificate that closes it leaf by
+// leaf (diagrams/dual.ts).
+import { FAMILIES, LEAVES, ROWS, START, view } from '../../diagrams/dual';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+import Picks from './Picks.astro';
+
+const columns = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5'];
+const orders = ['c', 'd'];
+const sign = (value?: number) => (value === undefined ? '' : value > 0 ? `+${value}` : `−${-value}`);
+---
+
+<Diagram label="Left, the sparse rows of a six-node extraction: the root chooses one node, every class at most one, a chosen node's child class is chosen, a chosen class has a chosen parent, and an order variable with a big-M of 3 rules out the cycle between classes c and d. Right, its certificate splits on node n2. In each leaf, non-negative multipliers on cited rows give every node a reduced cost; the bound is minus the multipliers times the right-hand sides, plus the taken nodes' costs, plus every negative free cost. At the certificate's multipliers both leaves reach the incumbent's cost of 9, so no plan is cheaper.">
+	<div class="dual-leaf">
+		<section>
+			<p class="name">The five kinds of row</p>
+			<div class="matrix num">
+				<div class="row head"><span></span>{columns.map((column) => <b>{column}</b>)}{orders.map((of) => <b>o<sub>{of}</sub></b>)}<b></b></div>
+				{ROWS.map(({ family, name, y, o, bound }, i) => (
+					<>
+						{ROWS[i - 1]?.family !== family && <p class="family">{FAMILIES[family]}</p>}
+						<div class="row">
+							<span class="mono">{name}</span>
+							{columns.map((_, n) => <i class:list={[{ plus: y[n] > 0, minus: y[n] < 0 }]}>{sign(y[n])}</i>)}
+							{orders.map((of) => <i class:list={[{ plus: (o?.[of] ?? 0) > 0, minus: (o?.[of] ?? 0) < 0 }]}>{sign(o?.[of])}</i>)}
+							<em>{bound}</em>
+						</div>
+					</>
+				))}
+			</div>
+		</section>
+		<section data-dual-leaf>
+			<p class="name">One leaf of the certificate</p>
+			<Picks name="leaf" label="Leaf" options={LEAVES.map(({ name }) => name)} value={START.leaf} />
+			<Knob name="weight" label="Multipliers, of the certificate's" min={0} max={150} step={5} value={START.weight} unit="%" />
+			<div data-stage set:html={view(START)} />
+		</section>
+	</div>
+</Diagram>
+
+<script>
+	import { view } from '../../diagrams/dual';
+	import { live } from '../../diagrams/live';
+	live('[data-dual-leaf]', view);
+</script>
+
+<style is:global>
+	.dual-leaf {
+		display: grid;
+		gap: 1.5rem 1.75rem;
+		@container (min-width: 38rem) {
+			grid-template-columns: 1fr 1fr;
+		}
+		.row {
+			display: grid;
+			grid-template-columns: 3.6rem repeat(8, minmax(0, 1fr)) 2.2rem;
+			gap: 2px;
+			margin-bottom: 2px;
+			align-items: center;
+			font-size: 0.74rem;
+			text-align: center;
+		}
+		.row span {
+			text-align: left;
+			white-space: nowrap;
+			font-size: 0.7rem;
+		}
+		.head {
+			color: var(--mute);
+		}
+		.head b {
+			font-weight: 500;
+		}
+		sub {
+			font-size: 0.8em;
+			line-height: 0;
+		}
+		.family {
+			margin: 0.5rem 0 0.2rem;
+			color: var(--mute);
+			font-size: 0.74rem;
+		}
+		.row i {
+			display: grid;
+			place-content: center;
+			height: 1.5rem;
+			border-radius: 0.2rem;
+			background: color-mix(in srgb, var(--edge) 13%, transparent);
+			font-style: normal;
+		}
+		.row .plus {
+			background: color-mix(in srgb, var(--ice) 38%, var(--card));
+		}
+		.row .minus {
+			background: color-mix(in srgb, var(--amber) 38%, var(--card));
+		}
+		.row em {
+			font-style: normal;
+			text-align: right;
+			white-space: nowrap;
+		}
+		.dg-tabs {
+			margin-bottom: 0.8rem;
+		}
+		.facts {
+			margin-top: 0.4rem;
+			font-size: 0.76rem;
+		}
+		.facts .none {
+			opacity: 0.4;
+		}
+		.costs {
+			display: grid;
+			grid-template-columns: repeat(6, 1fr);
+			gap: 3px;
+			margin: 0.8rem 0;
+			text-align: center;
+		}
+		.costs div {
+			display: grid;
+			padding: 0.3rem 0;
+			border: 1px solid color-mix(in srgb, var(--edge) 55%, transparent);
+			border-radius: 0.35rem;
+			background: var(--card);
+			transition: background 240ms ease, border-color 240ms ease, opacity 240ms ease;
+		}
+		.costs small {
+			color: var(--mute);
+			font-size: 0.7rem;
+			text-decoration: line-through;
+		}
+		.costs .taken {
+			border-color: var(--ice);
+			background: var(--ice-fill);
+		}
+		.costs .untaken {
+			opacity: 0.4;
+		}
+		.costs .pays {
+			border-color: var(--coral);
+			background: var(--coral-fill);
+		}
+		.plot {
+			height: 7.5rem;
+			border: 1px solid var(--rime-rule);
+			border-radius: 0.5rem;
+			background: var(--card);
+		}
+		.plot path {
+			fill: none;
+		}
+		.reach {
+			stroke: var(--amber);
+			stroke-width: 1.5;
+			stroke-dasharray: 5 4;
+		}
+		.bound {
+			stroke: var(--ice);
+			stroke-width: 2.25;
+		}
+		.tag {
+			font-size: 0.74rem;
+		}
+		.says {
+			display: grid;
+			margin-top: 0.8rem;
+			transition: background 240ms ease, border-color 240ms ease;
+		}
+		.says b {
+			color: var(--tone);
+			font-size: 1rem;
+		}
+	}
+</style>

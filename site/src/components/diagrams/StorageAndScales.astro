@@ -1,0 +1,140 @@
+---
+// Shared memory used twice over, and block scales in the order Blackwell reads them
+// (diagrams/storage.ts).
+import { START, view } from '../../diagrams/storage';
+import Diagram from './Diagram.astro';
+import Knob from './Knob.astro';
+---
+
+<Diagram label="Left, shared memory by byte offset. The K loop's operand ring, aligned to 128 bytes, and the epilogue's output rows, aligned to 16, both start at 0, since neither is live while the other is. The cursor then advances past the larger of the two, and the mbarriers that live for the whole kernel go there. Right, Blackwell's 512-byte block-scale tile: 32 lanes of 16 bytes, each lane four quarters of four scales. Row modulo 32 picks the lane, the 32-row band picks the quarter and the scale column picks the byte, so every scale has one place and every byte one scale.">
+	<div class="storage-scales" data-storage-scales>
+		<div class="knobs">
+			<Knob name="stages" label="Operand stages" min={1} max={6} value={START.stages} />
+			<Knob name="rows" label="Epilogue rows" min={1} max={14} value={START.rows} play={900} tone="violet" />
+			<Knob name="row" label="Matrix row" min={0} max={255} value={START.row} />
+			<Knob name="block" label="Scale column" min={0} max={7} value={START.block} />
+		</div>
+		<div class="pair" data-stage set:html={view(START)} />
+	</div>
+</Diagram>
+
+<script>
+	import { live } from '../../diagrams/live';
+	import { view } from '../../diagrams/storage';
+	live('[data-storage-scales]', view);
+</script>
+
+<style is:global>
+	.storage-scales {
+		.knobs {
+			grid-template-columns: 1fr 1fr;
+			@container (min-width: 38rem) {
+				grid-template-columns: repeat(4, 1fr);
+			}
+		}
+		.memory {
+			position: relative;
+			display: grid;
+			grid-template-columns: 1fr 1fr;
+			gap: 6px;
+			height: 17rem;
+			margin: 1.4rem 0 0.9rem 2.4rem;
+			border-top: 1px solid var(--edge);
+		}
+		.rule span {
+			position: absolute;
+			left: -2.4rem;
+			width: calc(100% + 2.4rem);
+			border-top: 1px solid var(--rime-rule);
+			color: var(--mute);
+			font-size: 0.68rem;
+		}
+		.rule {
+			position: absolute;
+			inset: 0;
+		}
+		.phase {
+			position: relative;
+		}
+		.phase em {
+			position: absolute;
+			top: -1.35rem;
+			color: var(--soft);
+			font-size: 0.76rem;
+			font-style: normal;
+		}
+		.phase > div {
+			position: absolute;
+			inset: 0;
+		}
+		.memory i {
+			position: absolute;
+			inset-inline: 0;
+			display: grid;
+			place-content: center;
+			border: 1px solid var(--tone);
+			border-radius: 0.25rem;
+			background: color-mix(in srgb, var(--tone) 26%, var(--card));
+			font-size: 0.74rem;
+			font-style: normal;
+			overflow: hidden;
+			transition: top 300ms ease, height 300ms ease;
+		}
+		.memory .barrier {
+			min-height: 1.2rem;
+		}
+		.scales {
+			display: grid;
+			grid-template-columns: 3.4rem minmax(0, 1fr);
+			gap: 0.9rem;
+			height: 18.4rem;
+			margin-bottom: 0.9rem;
+		}
+		.minis {
+			display: grid;
+			grid-template-columns: 1fr 1fr;
+			gap: 4px;
+			align-content: start;
+		}
+		.minis i {
+			display: grid;
+			place-content: center;
+			height: 2.6rem;
+			border: 1px solid var(--edge);
+			border-radius: 0.25rem;
+			color: var(--mute);
+			font-size: 0.74rem;
+			font-style: normal;
+		}
+		.minis .on {
+			border-color: var(--ice);
+			background: var(--ice-fill);
+			color: var(--ink);
+			font-weight: 650;
+		}
+		.tile {
+			display: grid;
+			grid-template-columns: repeat(16, minmax(0, 1fr));
+			grid-template-rows: repeat(32, minmax(0, 1fr));
+			gap: 1.5px;
+		}
+		.tile i {
+			border-radius: 1px;
+			background: color-mix(in srgb, var(--edge) 22%, transparent);
+			transition: background 200ms ease;
+		}
+		.tile i:nth-child(4n + 1) {
+			margin-left: 2px;
+		}
+		.tile .rep {
+			background: color-mix(in srgb, var(--violet) 36%, var(--card));
+		}
+		.tile .lane {
+			background: color-mix(in srgb, var(--ice) 45%, var(--card));
+		}
+		.tile .here {
+			background: var(--ice);
+			outline: 2px solid var(--ink);
+		}
+	}
+</style>

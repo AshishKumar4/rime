@@ -61,6 +61,7 @@ export default defineConfig({
 					label: 'Guides',
 					items: [
 						{ label: 'Architecture and compiler pipeline', slug: 'guides/architecture' },
+						{ label: 'CuTe layout algebra and TiledProgram', slug: 'guides/cute-layouts-and-schedules' },
 						{ label: 'E-graphs, MILP, and optimality certificates', slug: 'guides/egraph-milp-optimality' },
 						{ label: 'Physics-bounded cost model and calibration', slug: 'guides/cost-model-calibration' },
 						{ label: 'Verification and checks', slug: 'guides/verification' },

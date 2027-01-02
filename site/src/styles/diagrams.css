@@ -319,3 +319,94 @@
 	border-radius: 50%;
 	background: var(--tone);
 }
+
+/* What the worked drawings share: knobs and picks, a table of facts, checks, two columns. */
+:where(.dg .knobs) {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+	gap: 0.4rem 1.5rem;
+	margin-bottom: 1.1rem;
+	align-items: end;
+}
+:where(.dg .knob) {
+	display: grid;
+	grid-template-columns: 1fr auto;
+	color: var(--soft);
+}
+:where(.dg .knob input) {
+	grid-column: 1 / -1;
+}
+:where(.dg .knob sup) {
+	line-height: 0;
+}
+:where(.dg .knob output) {
+	color: var(--tone, var(--ice));
+	font-weight: 620;
+	font-variant-numeric: tabular-nums;
+}
+:where(.dg .pair) {
+	display: grid;
+	gap: 1.25rem 1.5rem;
+}
+@container (min-width: 38rem) {
+	:where(.dg .pair) {
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+	}
+}
+:where(.dg .name) {
+	margin-bottom: 0.55rem;
+	font-size: 0.95rem;
+	font-weight: 620;
+}
+:where(.dg .toned) {
+	color: var(--tone);
+}
+:where(.dg .facts > div) {
+	display: flex;
+	justify-content: space-between;
+	gap: 0.75rem;
+	padding: 0.26rem 0;
+	border-bottom: 1px solid var(--rime-rule);
+}
+:where(.dg .facts > div:last-child) {
+	border-bottom: 0;
+}
+:where(.dg .facts dt) {
+	color: var(--mute);
+}
+:where(.dg .facts dd) {
+	color: var(--tone, var(--ink));
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+}
+:where(.dg .chips) {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+}
+:where(.dg .checks li) {
+	display: grid;
+	grid-template-columns: 1.2rem minmax(0, 1fr);
+	align-items: baseline;
+}
+:where(.dg .checks li)::before {
+	content: '';
+	width: 0.58rem;
+	height: 0.32rem;
+	border: solid var(--ice);
+	border-width: 0 0 2px 2px;
+	rotate: -47deg;
+	translate: 0 -0.14rem;
+}
+:where(.dg .checks li.no)::before {
+	width: 0.6rem;
+	height: 0.6rem;
+	border: 0;
+	rotate: 45deg;
+	translate: 0 0.06rem;
+	background: linear-gradient(var(--coral), var(--coral)) center / 100% 2px no-repeat, linear-gradient(var(--coral), var(--coral)) center / 2px 100% no-repeat;
+}
+:where(.dg [data-stage]) > * {
+	min-width: 0;
+}
