@@ -758,10 +758,9 @@ pub fn plan_schedule_remat_with_budget(
             let new_cuts =
                 extract_violated_cover_cuts(problem, &eligibility, &drop_units, &violated_times);
             if new_cuts.is_empty() {
-                return Err(RematError::Infeasible {
-                    budget_bytes: problem.memory_budget_bytes,
-                    min_peak_bytes: eval.peak_bytes,
-                });
+                return Err(RematError::InvalidProposal(
+                    "over-budget assignment has no valid cover cut".into(),
+                ));
             }
             let mut inserted = 0usize;
             for cut in new_cuts {
@@ -804,7 +803,7 @@ pub fn plan_schedule_remat_with_budget(
         let mut certified_optimal = false;
         if let Ok(Some(lp)) = oracle.solve_lp(&built.problem, options)
             && let Some(lb) = verify_lp_weak_duality_lb_sound(&built.problem, &lp.row_duals)
-            && lb >= exact_cost
+            && crate::extract::exactly(lb).at_least(&exact_sum)
         {
             certified_optimal = true;
         }

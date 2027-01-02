@@ -23,7 +23,7 @@ use crate::pricing::{
     chunk_node_work_and_extra_view, node_work_and_extra_view,
 };
 use crate::schema::{ALL_CTORS, CTOR_COUNT, CtorId, FuncId, Sort};
-use crate::validate::{CheckedDag, CheckedOp};
+use crate::validate::{Aval, CheckedDag, CheckedOp, NodeType, TermContract, kernel, named_term_contract};
 use rime_facts::work::Work;
 
 /// Dense `u32`-indexed read-only pricing facts extracted in O(V+E) directly from `NativeEGraph`.
@@ -43,7 +43,7 @@ pub struct NativePricingFacts {
 
 impl NativePricingFacts {
     /// Reads live canonical rows from `NativeEGraph` function tables in O(rows) with zero string
-    /// allocation, then runs read-only pricing-only shape completion .
+    /// allocation. These are matching hints, never the source of term prices.
     pub fn from_egraph(egraph: &NativeEGraph) -> Self {
         let term_classes = egraph.uf[0].len();
         let chunk_classes = egraph.uf[3].len();
@@ -63,9 +63,9 @@ impl NativePricingFacts {
                 let vec_id = row.out as usize;
                 let dims = egraph.i64_vecs[vec_id]
                     .iter()
-                    .map(|&d| if d < 0 { 0 } else { d as usize })
+                    .map(|&d| usize::try_from(d).ok())
                     .collect();
-                facts.term_shapes[cls] = Some(dims);
+                facts.term_shapes[cls] = dims;
             }
         }
         for row in &egraph.funcs[FuncId::Dtype as usize].rows {
@@ -106,196 +106,115 @@ impl NativePricingFacts {
             }
         }
 
-        // Read-only pricing-only O(V+E) worklist shape completion over `Term` constructors
-        // (multi-axis `TermReduce`, broadcasted `TermBinary`/`TermCompare`/`TermSelect`/`TermClamp`,
-        // `TermUnary`, `TermConvert`), never mutating `egraph` .
-        facts.propagate_missing_term_shapes_readonly(egraph);
         facts
-    }
-
-    fn propagate_missing_term_shapes_readonly(&mut self, egraph: &NativeEGraph) {
-        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); self.term_shapes.len()];
-        struct Pending {
-            out_cls: usize,
-            ctor: CtorId,
-            operands: [usize; 3],
-            n_operands: u8,
-            reduce_vec_id: usize,
-        }
-        let mut pending: Vec<Pending> = Vec::new();
-        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-
-        for ctor in [
-            CtorId::TermUnary,
-            CtorId::TermConvert,
-            CtorId::TermBinary,
-            CtorId::TermCompare,
-            CtorId::TermSelect,
-            CtorId::TermClamp,
-            CtorId::TermReduce,
-        ] {
-            for row in &egraph.ctors[ctor as usize].rows {
-                if !row.alive {
-                    continue;
-                }
-                let out_cls = egraph.uf[0].find_const(row.out as u32) as usize;
-                if self.term_shapes[out_cls].is_some() {
-                    continue;
-                }
-                let (operands, n_operands, reduce_vec_id) = match ctor {
-                    CtorId::TermUnary | CtorId::TermConvert => (
-                        [egraph.uf[0].find_const(row.cols.vals[0] as u32) as usize, 0, 0],
-                        1,
-                        0,
-                    ),
-                    CtorId::TermBinary | CtorId::TermCompare => (
-                        [
-                            egraph.uf[0].find_const(row.cols.vals[0] as u32) as usize,
-                            egraph.uf[0].find_const(row.cols.vals[2] as u32) as usize,
-                            0,
-                        ],
-                        2,
-                        0,
-                    ),
-                    CtorId::TermSelect | CtorId::TermClamp => (
-                        [
-                            egraph.uf[0].find_const(row.cols.vals[0] as u32) as usize,
-                            egraph.uf[0].find_const(row.cols.vals[1] as u32) as usize,
-                            egraph.uf[0].find_const(row.cols.vals[2] as u32) as usize,
-                        ],
-                        3,
-                        0,
-                    ),
-                    CtorId::TermReduce => (
-                        [egraph.uf[0].find_const(row.cols.vals[0] as u32) as usize, 0, 0],
-                        1,
-                        row.cols.vals[2] as usize,
-                    ),
-                    _ => unreachable!(),
-                };
-                let pid = pending.len();
-                let mut all_ready = true;
-                for &op_cls in &operands[..n_operands as usize] {
-                    deps[op_cls].push(pid);
-                    if self.term_shapes[op_cls].is_none() {
-                        all_ready = false;
-                    }
-                }
-                pending.push(Pending {
-                    out_cls,
-                    ctor,
-                    operands,
-                    n_operands,
-                    reduce_vec_id,
-                });
-                if all_ready {
-                    queue.push_back(pid);
-                }
-            }
-        }
-
-        while let Some(pid) = queue.pop_front() {
-            let p = &pending[pid];
-            if self.term_shapes[p.out_cls].is_some() {
-                continue;
-            }
-            let derived: Option<Vec<usize>> = match p.ctor {
-                CtorId::TermUnary | CtorId::TermConvert => self.term_shapes[p.operands[0]].clone(),
-                CtorId::TermBinary | CtorId::TermCompare => {
-                    match (&self.term_shapes[p.operands[0]], &self.term_shapes[p.operands[1]]) {
-                        (Some(a), Some(b)) => broadcast_pricing_pair(a, b),
-                        _ => None,
-                    }
-                }
-                CtorId::TermSelect => {
-                    match (
-                        &self.term_shapes[p.operands[0]],
-                        &self.term_shapes[p.operands[1]],
-                        &self.term_shapes[p.operands[2]],
-                    ) {
-                        (Some(c), Some(x), Some(y)) => {
-                            if x == y && (c.is_empty() || c == x) {
-                                Some(x.clone())
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                }
-                CtorId::TermClamp => {
-                    match (
-                        &self.term_shapes[p.operands[0]],
-                        &self.term_shapes[p.operands[1]],
-                        &self.term_shapes[p.operands[2]],
-                    ) {
-                        (Some(lo), Some(x), Some(hi)) => {
-                            if (lo.is_empty() || lo == x) && (hi.is_empty() || hi == x) {
-                                Some(x.clone())
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                }
-                CtorId::TermReduce => self.term_shapes[p.operands[0]].as_ref().and_then(|xs| {
-                    let axes = &egraph.i64_vecs[p.reduce_vec_id];
-                    let mut dropped = vec![false; xs.len()];
-                    for &raw in axes {
-                        let ax = usize::try_from(raw).ok()?;
-                        if ax >= xs.len() || dropped[ax] {
-                            return None;
-                        }
-                        dropped[ax] = true;
-                    }
-                    Some(
-                        xs.iter()
-                            .enumerate()
-                            .filter_map(|(i, &d)| if dropped[i] { None } else { Some(d) })
-                            .collect(),
-                    )
-                }),
-                _ => None,
-            };
-            if let Some(shape) = derived {
-                let out_cls = p.out_cls;
-                self.term_shapes[out_cls] = Some(shape);
-                for &dep_pid in &deps[out_cls] {
-                    let dp = &pending[dep_pid];
-                    if self.term_shapes[dp.out_cls].is_none()
-                        && dp.operands[..dp.n_operands as usize]
-                            .iter()
-                            .all(|&c| self.term_shapes[c].is_some())
-                    {
-                        queue.push_back(dep_pid);
-                    }
-                }
-            }
-        }
     }
 }
 
-fn broadcast_pricing_pair(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
-    if !a.is_empty() && !b.is_empty() && a.len() != b.len() {
-        return None;
-    }
-    let rank = a.len().max(b.len());
-    let a_off = rank - a.len();
-    let b_off = rank - b.len();
-    let mut out = vec![0usize; rank];
-    for i in 0..rank {
-        let da = if i >= a_off { a[i - a_off] } else { 1 };
-        let db = if i >= b_off { b[i - b_off] } else { 1 };
-        if da == db || da == 1 {
-            out[i] = db;
-        } else if db == 1 {
-            out[i] = da;
-        } else {
-            return None;
+/// Infer every productive e-class from the frozen contract using the same
+/// operation checker as the selected DAG. Dependencies are woken once, even
+/// in a cyclic class with multiple productive alternatives.
+struct TypedTerms {
+    classes: Vec<Option<Aval>>,
+    valid: Vec<bool>,
+    reads: Vec<bool>,
+}
+
+fn type_terms(
+    graph: &NativeEGraph,
+    contract: &TermContract,
+    rows: &[(u32, CtorId, usize)],
+) -> Result<TypedTerms, AlgebraError> {
+    let n = graph.uf[0].len();
+    let class = |raw: u64| graph.uf[0].find_const(raw as u32) as usize;
+    let mut classes: Vec<Option<Aval>> = vec![None; n];
+    let mut valid = vec![false; rows.len()];
+    let mut waiting = vec![0usize; rows.len()];
+    let mut users = vec![Vec::new(); n];
+    let mut ready = Vec::new();
+    let mut reads = vec![false; n];
+    // Carry can enter a region through an ordinary leaf. Reads is a
+    // declaration about that operand, independent of the TermState syntax.
+    let mut states: Vec<_> = graph.funcs[FuncId::Reads as usize].rows.iter()
+        .filter(|row| row.alive && row.out == 1)
+        .map(|row| class(row.cols.vals[0]))
+        .collect();
+    for (index, &(_, ctor, pos)) in rows.iter().enumerate() {
+        let row = &graph.ctors[ctor as usize].rows[pos];
+        if ctor == CtorId::TermBundle {
+            // Bundles carry no primitive work. Check the complete root vector at extraction.
+            valid[index] = true;
+            continue;
+        }
+        if ctor == CtorId::TermState {
+            states.push(class(row.out));
+        }
+        for (i, sort) in ctor.sig().args.iter().enumerate() {
+            if *sort == Sort::Term {
+                users[class(row.cols.vals[i])].push(index);
+                waiting[index] += 1;
+            }
+        }
+        if waiting[index] == 0 {
+            ready.push(index);
         }
     }
-    Some(out)
+    // Primitives are embedded in CheckedOp. No string atom is passed to term_node.
+    let atoms = CheckedDag {
+        ops: Vec::new(), child_indices: Vec::new(), child_indptr: vec![0],
+        str_indptr: vec![0], str_bytes: Vec::new(), root: 0,
+    };
+    while let Some(index) = ready.pop() {
+        let (_, ctor, pos) = rows[index];
+        let row = &graph.ctors[ctor as usize].rows[pos];
+        let prim = ctor.has_embedded_prim().then(|| graph.strings[row.cols.vals[1] as usize].as_str());
+        let Some(op) = ctor.to_checked_op_with_prim(prim) else {
+            continue;
+        };
+        let mut args = Vec::with_capacity(ctor.sig().args.len());
+        for (i, sort) in ctor.sig().args.iter().enumerate() {
+            let raw = row.cols.vals[i];
+            args.push(match sort {
+                Sort::Term => NodeType::Term(classes[class(raw)].as_ref().unwrap().clone()),
+                Sort::I64 => NodeType::Int(raw as i64),
+                Sort::I64Vec => NodeType::Ints(graph.i64_vecs[raw as usize].clone()),
+                Sort::Str => continue,
+                _ => unreachable!("term argument"),
+            });
+        }
+        let children: Vec<_> = (0..args.len()).collect();
+        let Ok(NodeType::Term(aval)) = kernel::term_node(&atoms, contract, &args, op, &children) else {
+            continue;
+        };
+        valid[index] = true;
+        let out = class(row.out);
+        if let Some(existing) = &classes[out] {
+            if existing != &aval {
+                return Err(AlgebraError::ExtractionFailed(format!(
+                    "inconsistent typed alternatives in class {out}"
+                )));
+            }
+        } else {
+            classes[out] = Some(aval);
+            for &user in &users[out] {
+                waiting[user] -= 1;
+                if waiting[user] == 0 {
+                    ready.push(user);
+                }
+            }
+        }
+    }
+    while let Some(child) = states.pop() {
+        if !reads[child] {
+            reads[child] = true;
+            for &index in &users[child] {
+                if valid[index] {
+                    let (_, ctor, pos) = rows[index];
+                    states.push(class(graph.ctors[ctor as usize].rows[pos].out));
+                }
+            }
+        }
+    }
+    Ok(TypedTerms { classes, valid, reads })
 }
 
 /// Metadata retained for each extractable node in `ExtractGraph` so extraction emits `CheckedDag`
@@ -340,7 +259,8 @@ pub fn lookup_named_root_orig_enode(
 
 struct NativeNodeView<'a> {
     egraph: &'a NativeEGraph,
-    facts: &'a NativePricingFacts,
+    typed: &'a TypedTerms,
+    names: &'a [String],
     ctor: CtorId,
     row: &'a TableRow,
 }
@@ -374,17 +294,21 @@ impl<'a> PricingNodeView for NativeNodeView<'a> {
     }
 
     fn class_shape(&self, cls: usize) -> Option<&[usize]> {
-        self.facts.term_shapes.get(cls)?.as_deref()
+        Some(&self.typed.classes[cls].as_ref()?.dims)
     }
 
     fn class_dtype(&self, cls: usize) -> Option<&str> {
-        let sid = (*self.facts.term_dtypes.get(cls)?)? as usize;
-        self.egraph.strings.get(sid).map(String::as_str)
+        let dtype = self.typed.classes[cls].as_ref()?.dtype;
+        Some(&self.names[dtype as usize])
     }
 
-    fn param_dtype(&self, param_idx: i64) -> Option<&str> {
-        let sid = (*self.facts.param_dtypes.get(&param_idx)?) as usize;
-        self.egraph.strings.get(sid).map(String::as_str)
+    fn result_type(&self) -> Option<(&[usize], &str)> {
+        let cls = self.egraph.uf[0].find_const(self.row.out as u32) as usize;
+        Some((self.class_shape(cls)?, self.class_dtype(cls)?))
+    }
+
+    fn param_dtype(&self, _: i64) -> Option<&str> {
+        self.class_dtype(self.egraph.uf[0].find_const(self.row.out as u32) as usize)
     }
 }
 
@@ -400,28 +324,12 @@ impl<'a> ChunkNodeView for NativeChunkNodeView<'a> {
         self.ctor.sig().name
     }
 
-    fn child_shape(&self, idx: usize) -> (usize, usize) {
-        let Some(&Sort::Chunk) = self.ctor.sig().args.get(idx) else {
-            return (0, 0);
-        };
+    fn child_shape(&self, idx: usize) -> Option<(usize, usize)> {
         let cls = self.egraph.uf[3].find_const(self.row.cols.vals[idx] as u32) as usize;
-        let r = self
-            .facts
-            .chunk_rows
-            .get(cls)
-            .copied()
-            .flatten()
-            .unwrap_or(0)
-            .max(0) as usize;
-        let c = self
-            .facts
-            .chunk_cols
-            .get(cls)
-            .copied()
-            .flatten()
-            .unwrap_or(0)
-            .max(0) as usize;
-        (r, c)
+        Some((
+            usize::try_from(self.facts.chunk_rows[cls]?).ok()?,
+            usize::try_from(self.facts.chunk_cols[cls]?).ok()?,
+        ))
     }
 
     fn child_str(&self, idx: usize) -> Option<&str> {
@@ -503,6 +411,20 @@ pub fn build_native_priced_term_graph(
     let mut node_refs = Vec::with_capacity(live_rows.len());
     let mut node_works = Vec::with_capacity(live_rows.len());
     let mut bundle_class: Option<usize> = None;
+    let (contract, names) = named_term_contract(spec, None, true)?;
+    let typed = type_terms(egraph, &contract, &live_rows)?;
+    for (cls, ty) in typed.classes.iter().enumerate() {
+        let Some(aval) = ty else { continue };
+        let shape = facts.term_shapes.get(cls).and_then(Option::as_ref);
+        let dtype = facts.term_dtypes.get(cls).copied().flatten();
+        if shape.is_some_and(|s| *s != aval.dims)
+            || dtype.is_some_and(|id| egraph.strings.get(id as usize) != names.get(aval.dtype as usize))
+        {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "pricing facts disagree with the frozen type of class {cls}"
+            )));
+        }
+    }
 
     for (orig_enode, ctor, row_idx) in live_rows {
         let row = &egraph.ctors[ctor as usize].rows[row_idx];
@@ -554,15 +476,23 @@ pub fn build_native_priced_term_graph(
 
         let view = NativeNodeView {
             egraph,
-            facts,
+            typed: &typed,
+            names: &names,
             ctor,
             row,
         };
-        let (done, extra) = node_work_and_extra_view(&view, spec)?;
+        let (done, extra) = if typed.valid[node_works.len()] {
+            node_work_and_extra_view(&view, spec)?
+        } else {
+            (Work::default(), f64::INFINITY)
+        };
+        // An unsupported arithmetic operation has an explicit cost hole.
+        // It cannot win a comparison against a completely priced alternative.
+        let extra = if done.unpriced_operations > 0.0 { f64::INFINITY } else { extra };
         let reads_state = spec.schedule == PriceSchedule::Carry
             && child_eclasses
                 .iter()
-                .any(|&ec| facts.term_reads.get(ec).copied().unwrap_or(false));
+                .any(|&ec| typed.reads[ec]);
         let cost = spec.work_to_cost(&done, extra, reads_state);
 
         graph.add_node(owner, sig.name, children, cost)?;
@@ -1446,7 +1376,7 @@ mod tests {
         use crate::egraph::session::{NativeSession, TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed};
         use crate::engine::Saturation;
         use crate::extract::extract_greedy_dag_with;
-        use crate::pricing::{LeafPriceInfo, ParamPriceInfo, ShapedParamKind, sum_chosen_work};
+        use crate::pricing::{LeafPriceInfo, ParamPriceInfo, sum_chosen_work};
         use crate::validate::validate_checked_term_dag_with_spec;
         use rime_facts::catalog::target_by_generation;
         use rime_facts::op_work::FormsTable;
@@ -1460,19 +1390,7 @@ mod tests {
             itemsize_override: None,
             outside_work: None,
         };
-        let mk_param = |name: &str, sym: &str| ParamPriceInfo {
-            prim_name: name.into(),
-            registered_op: Some(("binary".into(), sym.into())),
-            op_checked: true,
-            reduce_axes: vec![],
-            convert_new_dtype: None,
-            reduce_precision_bits: None,
-            int_pow_exponent: None,
-            product: None,
-            shaped_kind: ShapedParamKind::Other,
-            shaped_dims: vec![],
-            shaped_axes: vec![],
-        };
+        let mk_param = |name: &str, sym: &str| ParamPriceInfo::test_binding(name, Some(("binary", sym)));
         let spec = RegionPriceSpec {
             target,
             schedule: PriceSchedule::Fused,
@@ -1784,11 +1702,6 @@ mod tests {
             s.egraph.uf[0].find_const(log1p_form),
             "rs_stable must prove log(1 + r) == log1p(r)"
         );
-        // Verify read-only `NativePricingFacts` derived the reduced shape `[32]` via `vec-remove`.
-        let facts = NativePricingFacts::from_egraph(&s.egraph);
-        let log1p_cls = s.egraph.uf[0].find_const(log1p_root) as usize;
-        assert_eq!(facts.term_shapes[log1p_cls].as_deref(), Some(&[32][..]));
-
         let contract = TermContract {
             dtypes: vec![DtypeInfo {
                 kind: DtypeKind::Float,
@@ -1818,6 +1731,19 @@ mod tests {
             markers: false,
             root_sides: None,
         };
+        let log1p_cls = s.egraph.uf[0].find_const(log1p_root) as usize;
+        let mut rows = Vec::new();
+        for ctor in ALL_CTORS {
+            if ctor.sig().ret == Sort::Term {
+                for (pos, row) in s.egraph.ctors[ctor as usize].rows.iter().enumerate() {
+                    if row.alive {
+                        rows.push((row.witness_id, ctor, pos));
+                    }
+                }
+            }
+        }
+        let typed = type_terms(&s.egraph, &contract, &rows).unwrap();
+        assert_eq!(typed.classes[log1p_cls].as_ref().unwrap().dims, vec![32]);
         let (_, _, verdict) =
             certify_enode_pair(&s.egraph, &s.frozen, root_enode, div_enode, contract, false)
                 .expect("Lean replay checker must verify exp(x-(m+log(t))) == exp(x-m)/t");
@@ -2118,13 +2044,12 @@ mod tests {
     #[test]
     fn native_unchecked_greedy_is_uncertified_and_deep_chunk_stateful_reaches_fixpoint() {
         use crate::egraph::driver::{
-            NativeOracleConfig, native_derive_scan_chunk, native_saturate_and_extract_region_full,
+            NativeOracleConfig, native_derive_scan_chunk_with_replay, native_saturate_and_extract_region_full,
         };
         use crate::egraph::session::{TypedNodeDef, TypedRegionJob, TypedSeed};
         use crate::engine::Saturation;
         use crate::pricing::{
             ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, RegionPriceSpec,
-            ShapedParamKind,
         };
         use crate::scan_rules::ChunkSpec;
         use rime_facts::catalog::target_by_sku;
@@ -2180,19 +2105,7 @@ mod tests {
             forbid_derivation_markers: false,
             forms_table: FormsTable::from_name(None),
             leaves,
-            params: vec![ParamPriceInfo {
-                prim_name: "add".into(),
-                registered_op: Some(("binary".into(), "add".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            }],
+            params: vec![ParamPriceInfo::test_binding("add", Some(("binary", "add")))],
             literals: Some(vec![]),
             expected_roots: Some(vec![(Some(vec![16]), Some("float32".into()))]),
             states: vec![],
@@ -2272,7 +2185,7 @@ mod tests {
         };
         let cspec = ChunkSpec {
             corrects: true,
-            scalar: false,
+            scalar: true,
             values_read: false,
             apart: 1,
             across: false,
@@ -2298,7 +2211,7 @@ mod tests {
             dot_arith: None,
             dot_tpu_preset: None,
         };
-        let derived = native_derive_scan_chunk(
+        let derived = native_derive_scan_chunk_with_replay(
             cspec,
             &pspec,
             &cjob,
@@ -2307,11 +2220,74 @@ mod tests {
             NativeOracleConfig::default(),
         )
         .expect("deep chunk derive must succeed");
+        assert!(derived.total_cost.levels[0].valued().is_finite());
+        let derived = derived.extraction;
         assert_ne!(
             derived.dag.ops[derived.dag.root],
             CheckedOp::ChunkSubstituted,
             "72-deep stateful chain must never be extracted as stateless ChunkSubstituted"
         );
         assert_eq!(derived.dag.ops[derived.dag.root], CheckedOp::ChunkLoop);
+
+        // Q's shape follows from the chunk readout and state, even with no seed.
+        let mut matmul = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Str("Q".into()),
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkToken, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkEntering, children: vec![] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkMatmul, children: vec![1, 2] },
+                TypedNodeDef::Int(64), TypedNodeDef::Int(32), TypedNodeDef::Int(1),
+            ],
+            roots: vec![("root".into(), 3)],
+            seeds: vec![],
+            equations: 3,
+            depth: 2,
+            ..cjob.clone()
+        };
+        let derive = |spec, job: &TypedRegionJob| crate::egraph::driver::native_derive_scan_chunk(
+            spec, &pspec, job, true, 1000, NativeOracleConfig::default(),
+        );
+        let measured = derive(cspec, &matmul).unwrap().critical_work;
+        assert_eq!(measured.tf32_flops + measured.flops + 2.0 * measured.fused_multiply_adds,
+                   2.0 * 64.0 * 32.0 * 32.0);
+        assert!(derive(ChunkSpec { scalar: false, ..cspec }, &matmul).is_err());
+        matmul.seeds = vec![
+            TypedSeed::Set { func: FuncId::RowsOf, args: vec![1], val: 4 },
+            TypedSeed::Set { func: FuncId::ColumnsOf, args: vec![1], val: 5 },
+        ];
+        assert_eq!(derive(cspec, &matmul).unwrap().critical_work, measured);
+        matmul.seeds.push(TypedSeed::Set { func: FuncId::RowsOf, args: vec![1], val: 6 });
+        assert!(derive(cspec, &matmul).is_err());
+        matmul.seeds.clear();
+        matmul.nodes[0] = TypedNodeDef::Str("s".into());
+        assert!(derive(cspec, &matmul).is_err());
+        matmul.nodes[0] = TypedNodeDef::Str("unknown".into());
+        assert!(derive(cspec, &matmul).is_err());
+
+        // Project away a costly unused state and replay the actual selected projection.
+        let projected = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Str("U".into()),
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkToken, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkPrefix, children: vec![] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkPair, children: vec![1, 2] },
+                TypedNodeDef::Ctor { ctor: CtorId::ChunkOutputs, children: vec![3] },
+            ],
+            roots: vec![("root".into(), 4)],
+            seeds: vec![],
+            equations: 4,
+            depth: 3,
+            ..cjob
+        };
+        let result = native_derive_scan_chunk_with_replay(
+            cspec, &pspec, &projected, true, 1000, NativeOracleConfig::default(),
+        ).unwrap();
+        let dag = &result.extraction.dag;
+        assert_eq!(dag.ops[dag.root], CheckedOp::ChunkToken);
+        assert_eq!(result.extraction.critical_work.kernels, 0.0);
+        assert!(result.certified_global);
+        assert!(result.replay_verdict.requires_numerical_check());
+        let crate::egraph::driver::ReplayOutcome::Proved(v) = result.replay_verdict else { panic!() };
+        assert_eq!(v.claim_levels, vec![Level::ChunkAlgebraic]);
     }
 }

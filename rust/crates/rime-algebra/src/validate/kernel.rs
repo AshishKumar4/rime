@@ -1302,7 +1302,7 @@ fn str_atom(dag: &CheckedDag, s: u32) -> Result<NodeType, Fault> {
 }
 
 /// One `Term`-language node's type from its children's (`types`, each child below `types.len()`).
-fn term_node(
+pub(crate) fn term_node(
     dag: &CheckedDag,
     c: &TermContract,
     types: &[NodeType],

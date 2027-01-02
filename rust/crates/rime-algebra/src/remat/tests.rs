@@ -272,6 +272,28 @@ impl MilpOracle for AdversarialOracle {
 }
 
 #[test]
+fn interleaved_backward_reads_release_at_the_last_forward_consumer() {
+    let ops = [
+        (0, false), (1, true), (1, false), (3, false), (4, true), (1, true),
+    ].into_iter().enumerate().map(|(i, (input, is_backward))| DagOp {
+        inputs: vec![input],
+        outputs: vec![i as u32 + 1],
+        is_backward,
+    }).collect::<Vec<_>>();
+    let bytes = [1, 64, 1, 1, 64, 1, 1];
+    let live = compute_dag_liveness(&ops, &bytes, &[6]).unwrap();
+    assert_eq!(live.lifetimes[1].first_backward_use, Some(1));
+    assert_eq!(live.lifetimes[1].forward_end, 3);
+    let result = plan_dag_remat(
+        &ops, &bytes, &[6], &[(1, 2.0, Some(3))], 80, &SlackedBruteForceOracle::exact(), &[], None,
+    ).unwrap();
+    assert_eq!(result.dropped_tensors, vec![1]);
+    assert_eq!(result.replayed_peak_bytes, 68);
+    assert_eq!(result.plan.peak_bytes, result.replayed_peak_bytes);
+    assert!(result.plan.certified_optimal);
+}
+
+#[test]
 fn dag_remat_retains_producer_inputs_preserves_raw_bwd_step_and_matches_expanded_replay() {
     // Witness 1: 4-op DAG where op 2 (backward) consumes tensor 1 alongside tensors 0, 2, 3.
     let ops4 = vec![

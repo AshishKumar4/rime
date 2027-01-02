@@ -18,7 +18,9 @@ use rime_facts::op_work::{
     DotArithmeticSpec, DtypeInfo, FormsTable, OpWorkRequest, dtype_itemsize, is_reduction_prim,
     operation_work_rules, product_mode_rules,
 };
-use rime_facts::work::{FusedSchedule, PricedTarget, Work, by_buffer_add, multiplied, parallel_chains};
+#[cfg(test)]
+use rime_facts::work::FusedSchedule;
+use rime_facts::work::{PricedTarget, Work, by_buffer_add, multiplied, parallel_chains};
 
 use crate::engine::AlgebraError;
 use crate::extract::{ExactCost, ExtractGraph, MultiLevelCost, prune_and_rank_acyclic};
@@ -169,6 +171,25 @@ pub struct ParamPriceInfo {
     pub shaped_kind: ShapedParamKind,
     pub shaped_dims: Vec<usize>,
     pub shaped_axes: Vec<usize>,
+}
+
+#[cfg(test)]
+impl ParamPriceInfo {
+    pub(crate) fn test_binding(name: &str, registration: Option<(&str, &str)>) -> Self {
+        Self {
+            prim_name: name.into(),
+            registered_op: registration.map(|(kind, op)| (kind.into(), op.into())),
+            op_checked: true,
+            reduce_axes: Vec::new(),
+            convert_new_dtype: None,
+            reduce_precision_bits: None,
+            int_pow_exponent: None,
+            product: None,
+            shaped_kind: ShapedParamKind::Other,
+            shaped_dims: Vec::new(),
+            shaped_axes: Vec::new(),
+        }
+    }
 }
 
 /// Frozen `(shape, dtype)` expectation for one region output root.
@@ -332,23 +353,6 @@ impl RegionPriceSpec {
     }
 }
 
-pub(super) fn broadcast_shapes(shapes: &[&[usize]]) -> Option<Vec<usize>> {
-    let max_rank = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut out = vec![1usize; max_rank];
-    for shape in shapes {
-        let offset = max_rank - shape.len();
-        for (i, &dim) in shape.iter().enumerate() {
-            let slot = &mut out[offset + i];
-            if *slot == 1 {
-                *slot = dim;
-            } else if dim != 1 && dim != *slot {
-                return None;
-            }
-        }
-    }
-    Some(out)
-}
-
 fn num_elements(shape: &[usize]) -> f64 {
     shape.iter().fold(1.0, |acc, &d| acc * (d as f64))
 }
@@ -364,6 +368,13 @@ pub trait PricingNodeView {
     fn class_shape(&self, cls: Self::ClassId) -> Option<&[usize]>;
     fn class_dtype(&self, cls: Self::ClassId) -> Option<&str>;
     fn param_dtype(&self, param_idx: i64) -> Option<&str>;
+    fn result_type(&self) -> Option<(&[usize], &str)> {
+        None
+    }
+}
+
+fn unpriced() -> (Work, f64) {
+    (Work::default(), f64::INFINITY)
 }
 
 fn price_elementwise<V: PricingNodeView>(
@@ -371,49 +382,22 @@ fn price_elementwise<V: PricingNodeView>(
     prim_name: &str,
     param_info: Option<&ParamPriceInfo>,
     operand_classes: &[V::ClassId],
-    param_idx: Option<i64>,
-    predicate: bool,
+    extra: f64,
     view: &V,
-) -> Work {
-    let mut shapes: Vec<&[usize]> = Vec::with_capacity(operand_classes.len());
-    for &cls in operand_classes {
-        let Some(sh) = view.class_shape(cls) else {
-            return Work::default();
-        };
-        shapes.push(sh);
-    }
-    let Some(made) = broadcast_shapes(&shapes) else {
-        return Work::default();
+) -> Result<(Work, f64), FactsError> {
+    let Some(shapes) = operand_classes.iter().map(|&cls| view.class_shape(cls))
+        .collect::<Option<Vec<_>>>() else {
+        return Ok(unpriced());
     };
-    let in_dts: Vec<Option<&str>> = operand_classes
-        .iter()
-        .map(|&cls| view.class_dtype(cls))
-        .collect();
-    let stated = param_idx.and_then(|idx| view.param_dtype(idx));
-    let out_dt_opt: Option<&str> = if let Some(dt) = stated {
-        Some(dt)
-    } else if predicate {
-        Some("bool")
-    } else {
-        let slice = if prim_name == "select_n" && in_dts.len() > 1 {
-            &in_dts[1..]
-        } else if prim_name == "clamp" && in_dts.len() > 1 {
-            &in_dts[1..2]
-        } else {
-            &in_dts[..]
-        };
-        let first = slice.first().copied().flatten();
-        if first.is_some() && slice.iter().all(|&d| d == first) {
-            first
-        } else {
-            None
-        }
+    let Some(resolved_in_dts) = operand_classes.iter().map(|&cls| view.class_dtype(cls))
+        .collect::<Option<Vec<_>>>() else {
+        return Ok(unpriced());
     };
-
-    let out_dt = out_dt_opt.unwrap_or("float32");
-    let resolved_in_dts: Vec<&str> = in_dts.iter().map(|d| d.unwrap_or(out_dt)).collect();
+    let Some((made, out_dt)) = view.result_type() else {
+        return Ok(unpriced());
+    };
     let in_elems: Vec<f64> = shapes.iter().map(|s| num_elements(s)).collect();
-    let out_elems = [num_elements(&made)];
+    let out_elems = [num_elements(made)];
     let req = OpWorkRequest {
         prim_name,
         in_dtypes: &resolved_in_dts,
@@ -422,7 +406,7 @@ fn price_elementwise<V: PricingNodeView>(
         out_elements: &out_elems,
         forms_table: spec.forms_table,
         custom_form_override: None,
-        fp32_override: Some(out_dt_opt == Some("float32")),
+        fp32_override: Some(out_dt == "float32"),
         reduce_precision_bits: param_info.and_then(|p| p.reduce_precision_bits),
         int_pow_exponent: param_info.and_then(|p| p.int_pow_exponent),
         convert_new_dtype: param_info.and_then(|p| p.convert_new_dtype.as_deref()),
@@ -432,7 +416,7 @@ fn price_elementwise<V: PricingNodeView>(
         dot_precision_names: &[],
         dot_asks_default: true,
     };
-    operation_work_rules(&req, spec.target.spec()).unwrap_or_default()
+    Ok((operation_work_rules(&req, spec.target.spec())?, extra))
 }
 
 /// XLA `CublasPadForGemms` copy overhead (`dew.algebra.cost._cublas`) for non-multiple matrix
@@ -532,11 +516,10 @@ fn price_reduce_work(
     prim_name: &str,
     operand_shape: &[usize],
     out_shape: &[usize],
-    in_dt_opt: Option<&str>,
+    out_dt: &str,
     forms_table: FormsTable,
     target: &TargetSpec,
 ) -> Result<Work, FactsError> {
-    let out_dt = in_dt_opt.unwrap_or("float32");
     let in_elems = [num_elements(operand_shape)];
     let out_elems = [num_elements(out_shape)];
     let req = OpWorkRequest {
@@ -547,7 +530,7 @@ fn price_reduce_work(
         out_elements: &out_elems,
         forms_table,
         custom_form_override: None,
-        fp32_override: Some(in_dt_opt == Some("float32")),
+        fp32_override: Some(out_dt == "float32"),
         reduce_precision_bits: None,
         int_pow_exponent: None,
         convert_new_dtype: None,
@@ -637,10 +620,10 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
     Ok(match view.op_name() {
         "TermLeaf" => {
             let Some(leaf_idx) = view.child_int(0) else {
-                return Ok((Work::default(), 0.0));
+                return Ok(unpriced());
             };
             let Some(info) = spec.leaves.get(&leaf_idx) else {
-                return Ok((Work::default(), 0.0));
+                return Ok(unpriced());
             };
             let itemsize = match info.itemsize_override {
                 Some(b) => f64::from(b),
@@ -662,28 +645,27 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
         }
         "TermReduce" => {
             let Some(op_cls) = view.child_class(0) else {
-                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
+                return Ok(unpriced());
             };
             let Some(operand_shape) = view.class_shape(op_cls) else {
-                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
+                return Ok(unpriced());
             };
             let Some(p_idx) = view.child_int(3).and_then(|v| usize::try_from(v).ok()) else {
-                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
+                return Ok(unpriced());
             };
-            let Some(p_info) = spec.params.get(p_idx) else {
-                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
+            let Some(p_info) = spec.params.get(p_idx).filter(|p| matches!(
+                crate::validate::resolve_param_prim(p), Some(crate::validate::ParamPrim::Reduce(_))
+            )) else {
+                return Ok(unpriced());
             };
-            let unreduced: Vec<usize> = operand_shape
-                .iter()
-                .enumerate()
-                .filter(|(ax, _)| !p_info.reduce_axes.contains(ax))
-                .map(|(_, &sz)| sz)
-                .collect();
+            let (Some((made, _)), Some(dtype)) = (view.result_type(), view.class_dtype(op_cls)) else {
+                return Ok(unpriced());
+            };
             let work = price_reduce_work(
                 &p_info.prim_name,
                 operand_shape,
-                &unreduced,
-                view.class_dtype(op_cls),
+                made,
+                dtype,
                 spec.forms_table,
                 spec.target.spec(),
             )?;
@@ -691,125 +673,56 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
         }
         "TermDot" => {
             let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(1)) else {
-                return Ok((Work::default(), 0.0));
+                return Ok(unpriced());
             };
             let (Some(left), Some(right)) = (view.class_shape(l_cls), view.class_shape(r_cls))
             else {
-                return Ok((Work::default(), 0.0));
+                return Ok(unpriced());
             };
             let Some(p_idx) = view.child_int(2).and_then(|v| usize::try_from(v).ok()) else {
-                return Ok((Work::default(), 0.0));
+                return Ok(unpriced());
             };
             let Some(prod) = spec.params.get(p_idx).and_then(|p| p.product.as_ref()) else {
-                return Ok((Work::default(), 0.0));
+                return Ok(unpriced());
             };
             match price_dot_work(left, right, prod, spec.forms_table, spec.target.spec())? {
                 Some((w, ex, _)) => (w, ex),
                 None => (Work::default(), f64::INFINITY),
             }
         }
-        "TermBinary" => {
-            let op_name = view.child_str(1).unwrap_or("");
-            let extra = if spec.stable {
-                stable_risk(bound_as(op_name))
-            } else {
-                0.0
+        "TermBinary" | "TermCompare" | "TermUnary" | "TermConvert" | "TermSelect" | "TermClamp" => {
+            let (args, param, op): (&[usize], _, _) = match view.op_name() {
+                "TermSelect" => (&[0, 1, 2], None, "select_n"),
+                "TermClamp" => (&[0, 1, 2], None, "clamp"),
+                "TermConvert" => (&[0], Some(1), "convert_element_type"),
+                "TermUnary" => (&[0], Some(2), view.child_str(1).unwrap_or_default()),
+                _ => (&[0, 2], Some(3), view.child_str(1).unwrap_or_default()),
             };
-            if op_name == RESCALE_OP {
-                let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(2)) else {
-                    return Ok((Work::default(), extra));
-                };
-                let (Some(ls), Some(rs)) = (view.class_shape(l_cls), view.class_shape(r_cls))
-                else {
-                    return Ok((Work::default(), extra));
-                };
-                let work = broadcast_shapes(&[ls, rs])
-                    .map(|sh| Work {
-                        exponentials: num_elements(&sh),
-                        ..Work::default()
-                    })
-                    .unwrap_or_default();
-                return Ok((work, extra));
+            let Some(classes) = args.iter().map(|&i| view.child_class(i)).collect::<Option<Vec<_>>>() else {
+                return Ok(unpriced());
+            };
+            let extra = if spec.stable { stable_risk(bound_as(op)) } else { 0.0 };
+            if op == RESCALE_OP {
+                let Some((shape, _)) = view.result_type() else { return Ok(unpriced()) };
+                return Ok((Work {
+                    exponentials: num_elements(shape),
+                    ..Work::default()
+                }, extra));
             }
-            if op_name == CONTRACTED_MUL {
+            if op == CONTRACTED_MUL {
                 return Ok((Work::default(), extra));
             }
-            let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(2)) else {
-                return Ok((Work::default(), extra));
+            let info = param.and_then(|i| view.child_int(i))
+                .and_then(|idx| spec.params.get(idx as usize));
+            if param.is_some() && info.is_none() {
+                return Ok(unpriced());
+            }
+            let prim = match info {
+                Some(p) if crate::validate::resolve_param_prim(p).is_some() => p.prim_name.as_str(),
+                Some(_) => return Ok(unpriced()),
+                None => op,
             };
-            let param_idx = view.child_int(3);
-            let p_info = param_idx
-                .and_then(|v| usize::try_from(v).ok())
-                .and_then(|idx| spec.params.get(idx));
-            let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
-            let work =
-                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, false, view);
-            (work, extra)
-        }
-        "TermCompare" => {
-            let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(2)) else {
-                return Ok((Work::default(), 0.0));
-            };
-            let op_name = view.child_str(1).unwrap_or("eq");
-            let param_idx = view.child_int(3);
-            let p_info = param_idx
-                .and_then(|v| usize::try_from(v).ok())
-                .and_then(|idx| spec.params.get(idx));
-            let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
-            let work =
-                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, true, view);
-            (work, 0.0)
-        }
-        "TermUnary" => {
-            let op_name = view.child_str(1).unwrap_or("");
-            let extra = if spec.stable {
-                stable_risk(op_name)
-            } else {
-                0.0
-            };
-            let Some(x_cls) = view.child_class(0) else {
-                return Ok((Work::default(), extra));
-            };
-            let param_idx = view.child_int(2);
-            let p_info = param_idx
-                .and_then(|v| usize::try_from(v).ok())
-                .and_then(|idx| spec.params.get(idx));
-            let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
-            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, view);
-            (work, extra)
-        }
-        "TermConvert" => {
-            let Some(x_cls) = view.child_class(0) else {
-                return Ok((Work::default(), 0.0));
-            };
-            let param_idx = view.child_int(1);
-            let p_info = param_idx
-                .and_then(|v| usize::try_from(v).ok())
-                .and_then(|idx| spec.params.get(idx));
-            let prim = p_info
-                .map(|p| p.prim_name.as_str())
-                .unwrap_or("convert_element_type");
-            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, view);
-            (work, 0.0)
-        }
-        "TermSelect" => {
-            let (Some(c0), Some(c1), Some(c2)) =
-                (view.child_class(0), view.child_class(1), view.child_class(2))
-            else {
-                return Ok((Work::default(), 0.0));
-            };
-            let work =
-                price_elementwise(spec, "select_n", None, &[c0, c1, c2], None, false, view);
-            (work, 0.0)
-        }
-        "TermClamp" => {
-            let (Some(c0), Some(c1), Some(c2)) =
-                (view.child_class(0), view.child_class(1), view.child_class(2))
-            else {
-                return Ok((Work::default(), 0.0));
-            };
-            let work = price_elementwise(spec, "clamp", None, &[c0, c1, c2], None, false, view);
-            (work, 0.0)
+            return price_elementwise(spec, prim, info, &classes, extra, view);
         }
         "TermStepped" | "TermMerged" | "TermFinished" | "TermHeld" => {
             let extra = if spec.forbid_derivation_markers {
@@ -819,7 +732,8 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
             };
             (Work::default(), extra)
         }
-        _ => (Work::default(), 0.0),
+        "TermLiteral" | "TermShaped" | "TermState" | "TermBundle" => (Work::default(), 0.0),
+        _ => unpriced(),
     })
 }
 
@@ -926,45 +840,8 @@ pub fn build_region_choice_problem(
     let max_width = if carry_mode { 2 } else { 1 };
     let mut sums = Vec::with_capacity(graph.nodes().len());
     let mut maxes = Vec::with_capacity(graph.nodes().len());
-    for nid in 0..graph.nodes().len() {
-        let (done, reads_state, extra) = node_works
-            .get(nid)
-            .map(|(w, rs, ex)| (w, *rs, *ex))
-            .unwrap_or_else(|| {
-                static ZERO: Work = Work {
-                    flops: 0.0,
-                    operations: 0.0,
-                    exponentials: 0.0,
-                    conversions: 0.0,
-                    device_bytes: 0.0,
-                    l2_bytes: 0.0,
-                    compulsory_l2_bytes: 0.0,
-                    device_reads: Vec::new(),
-                    shared_bytes: 0.0,
-                    tf32_flops: 0.0,
-                    span: 0.0,
-                    fp8_flops: 0.0,
-                    nvfp4_flops: 0.0,
-                    nvfp4_k96_flops: 0.0,
-                    kernels: 0.0,
-                    kept_bytes: 0.0,
-                    integer_operations: 0.0,
-                    integer_multiply_adds: 0.0,
-                    unpriced_operations: 0.0,
-                    fused_multiply_adds: 0.0,
-                    issue_excess: 0.0,
-                    shuffles: 0.0,
-                    global_reductions: 0.0,
-                    partial_reductions: 0.0,
-                    whole_reductions: 0.0,
-                    pair_reductions: 0.0,
-                    quad_reductions: 0.0,
-                    bulk_reductions: 0.0,
-                    control: 0.0,
-                    chains: Vec::new(),
-                };
-                (&ZERO, false, 0.0)
-            });
+    for (done, reads_state, extra) in node_works {
+        let (reads_state, extra) = (*reads_state, *extra);
         let row = work_choice_sums(done, extra);
         if carry_mode {
             let mut full = vec![0.0; sum_width];
@@ -1045,14 +922,9 @@ pub fn build_chunk_choice_problem(
 ) -> ChoiceProblem {
     let mut sums = Vec::with_capacity(graph.nodes().len());
     let mut maxes = Vec::with_capacity(graph.nodes().len());
-    for nid in 0..graph.nodes().len() {
-        if let Some((done, extra)) = node_works.get(nid) {
-            sums.push(work_choice_sums(done, *extra).to_vec());
-            maxes.push(vec![done.span]);
-        } else {
-            sums.push(vec![0.0; WORK_CHOICE_SUM_WIDTH]);
-            maxes.push(vec![0.0]);
-        }
+    for (done, extra) in node_works {
+        sums.push(work_choice_sums(done, *extra).to_vec());
+        maxes.push(vec![done.span]);
     }
     graph.build_choice_problem(vec![root_class], cuts, WORK_CHOICE_SUM_WIDTH, sums, 1, maxes)
 }
@@ -1527,7 +1399,7 @@ pub fn price_fused_equations(
                 &eq.prim_name,
                 &eq.in_shapes[0],
                 &eq.out_shapes[0],
-                eq.in_dtypes.first().map(String::as_str),
+                eq.in_dtypes.first().ok_or("missing reduction dtype")?,
                 forms_table,
                 target.spec(),
             )
@@ -1589,7 +1461,7 @@ pub fn price_fused_equations(
         work.kernels = min_kernels;
     }
     let extra = extra_sum.finish();
-    let seconds = FusedSchedule { facts: target }.price(&work) + extra;
+    let seconds = ExactCost::of(&MultiLevelCost::from_fused(&work, target, extra)).levels[0].valued();
     Ok((work, seconds, extra))
 }
 
@@ -1913,7 +1785,7 @@ impl ChunkPriceSpec {
 /// Read-only view of one `Chunk` e-graph node, shared between native and legacy extractors.
 pub trait ChunkNodeView {
     fn op_name(&self) -> &str;
-    fn child_shape(&self, idx: usize) -> (usize, usize);
+    fn child_shape(&self, idx: usize) -> Option<(usize, usize)>;
     fn child_str(&self, idx: usize) -> Option<&str>;
     fn child_stateful(&self, idx: usize) -> bool;
 }
@@ -1927,7 +1799,9 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
     let k = spec.keys as f64;
     let v = spec.values as f64;
     let d = spec.decay_keys as f64;
-    let r = (spec.tokens / spec.readout_stride.max(1)) as f64;
+    let r = spec.tokens.checked_div(spec.readout_stride).ok_or_else(|| {
+        AlgebraError::ExtractionFailed("zero chunk readout stride".into())
+    })? as f64;
 
     Ok(match view.op_name() {
         "ChunkSolve" => (Work::default(), f64::INFINITY),
@@ -1935,7 +1809,7 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
             if view.child_stateful(1) {
                 return Ok((Work::default(), f64::INFINITY));
             }
-            let (_, cols) = view.child_shape(1);
+            let Some((_, cols)) = view.child_shape(1) else { return Ok(unpriced()) };
             let cols_f = cols as f64;
             (
                 Work {
@@ -1983,7 +1857,7 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
         ),
         "ChunkDecay" | "ChunkAcross" => {
             let width = if view.op_name() == "ChunkDecay" { d } else { v };
-            let part = view.child_str(0).unwrap_or("");
+            let Some(part) = view.child_str(0) else { return Ok(unpriced()) };
             if part.ends_with("_readout") {
                 return Ok((Work::default(), 0.0));
             }
@@ -1991,7 +1865,7 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
                 "entering" | "to_last" | "entering_before" => c * width,
                 "whole" => width,
                 "between" | "between_before" => c * c * width,
-                _ => 0.0,
+                _ => return Ok(unpriced()),
             };
             if part.ends_with("_before") {
                 (
@@ -2014,8 +1888,11 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
             }
         }
         "ChunkGram" => {
-            let (rows, _) = view.child_shape(0);
-            let (cols, _) = view.child_shape(1);
+            let Some((rows, lhs)) = view.child_shape(0) else { return Ok(unpriced()) };
+            let Some((cols, rhs)) = view.child_shape(1) else { return Ok(unpriced()) };
+            if lhs != spec.keys || rhs != spec.keys {
+                return Ok(unpriced());
+            }
             if spec.decay_keys == 1 {
                 let prod = spec.chunk_product(rows, spec.keys, cols, 1)?;
                 let extra_ops = Work {
@@ -2076,8 +1953,11 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
             (prod.add_parallel(&extra_ops)?, 0.0)
         }
         "ChunkMatmul" => {
-            let (l_rows, l_cols) = view.child_shape(0);
-            let (_, r_cols) = view.child_shape(1);
+            let Some((l_rows, l_cols)) = view.child_shape(0) else { return Ok(unpriced()) };
+            let Some((r_rows, r_cols)) = view.child_shape(1) else { return Ok(unpriced()) };
+            if l_cols != r_rows {
+                return Ok(unpriced());
+            }
             (spec.chunk_product(l_rows, l_cols, r_cols, 1)?, 0.0)
         }
         "ChunkWritten" => {
@@ -2089,7 +1969,7 @@ pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
             (prod.add_parallel(&extra_ops)?, 0.0)
         }
         "ChunkRows" | "ChunkTimes" | "ChunkPlus" | "ChunkMinus" => {
-            let (rows, cols) = view.child_shape(0);
+            let Some((rows, cols)) = view.child_shape(0) else { return Ok(unpriced()) };
             (
                 Work {
                     operations: (rows as f64) * (cols as f64),
@@ -2224,32 +2104,8 @@ mod tests {
             );
         }
         let params = vec![
-            ParamPriceInfo {
-                prim_name: "mul".to_string(),
-                registered_op: Some(("binary".to_string(), "mul".to_string())),
-                op_checked: true,
-                reduce_axes: Vec::new(),
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: Vec::new(),
-                shaped_axes: Vec::new(),
-            },
-            ParamPriceInfo {
-                prim_name: "add".to_string(),
-                registered_op: Some(("binary".to_string(), "add".to_string())),
-                op_checked: true,
-                reduce_axes: Vec::new(),
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: Vec::new(),
-                shaped_axes: Vec::new(),
-            },
+            ParamPriceInfo::test_binding("mul", Some(("binary", "mul"))),
+            ParamPriceInfo::test_binding("add", Some(("binary", "add"))),
         ];
 
         let price_spec = RegionPriceSpec {
@@ -2460,89 +2316,102 @@ mod tests {
             span: 8.0,
             ..Work::default()
         };
-        let region_works = vec![(w0.clone(), true, 1e-3), (w1.clone(), false, 0.0)];
+        for scale in [0.75, 1.0, 1.5] {
+            let h100 = h100.clone().with_fused_scale(scale).unwrap();
+            let region_works = vec![(w0.clone(), true, 1e-3), (w1.clone(), false, 2e-8)];
 
-        for sched in [PriceSchedule::Fused, PriceSchedule::Walk, PriceSchedule::Carry] {
-            let spec = RegionPriceSpec {
-                target: h100.clone(),
-                schedule: sched,
-                stable: false,
-                forbid_derivation_markers: false,
-                forms_table: FormsTable::None,
-                leaves: BTreeMap::new(),
-                params: Vec::new(),
-                literals: None,
-                expected_roots: None,
-                states: Vec::new(),
-                allowed_state_sides: None,
-                rescaled_ops: Vec::new(),
-            };
-            let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
-            assert!(eval.can_prune());
-            let mut out = vec![ExactSum::new(); spec.num_levels()];
-            for subset in [&[0usize][..], &[1usize][..], &[0, 1][..], &[1, 0][..]] {
-                eval.eval_into(subset, &mut out);
-                let ref_cost = spec.sum_nodes_to_cost(&region_works, subset).unwrap();
-                for (i, lvl) in ref_cost.levels.iter().enumerate() {
-                    assert_eq!(
-                        cmp_sums(&out[i], &lvl.value()),
-                        std::cmp::Ordering::Equal,
-                        "schedule={sched:?} subset={subset:?} level={i}"
-                    );
+            for sched in [PriceSchedule::Fused, PriceSchedule::Walk, PriceSchedule::Carry] {
+                let spec = RegionPriceSpec {
+                    target: h100.clone(),
+                    schedule: sched,
+                    stable: false,
+                    forbid_derivation_markers: false,
+                    forms_table: FormsTable::None,
+                    leaves: BTreeMap::new(),
+                    params: Vec::new(),
+                    literals: None,
+                    expected_roots: None,
+                    states: Vec::new(),
+                    allowed_state_sides: None,
+                    rescaled_ops: Vec::new(),
+                };
+                if sched != PriceSchedule::Walk {
+                    let oracle = FusedSchedule { facts: &h100 };
+                    for (w, reads, ex) in &region_works {
+                        let cost = spec.work_to_cost(w, *ex, *reads);
+                        let index = if sched == PriceSchedule::Carry && !reads { 2 } else { 0 };
+                        assert_eq!(cost.levels[index].summed, oracle.pieces(w));
+                        assert_eq!(cost.levels[index].peak, oracle.spanned(w));
+                        assert_eq!(cost.levels[index].added, *ex);
+                    }
                 }
+                let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
+                assert!(eval.can_prune());
+                let mut out = vec![ExactSum::new(); spec.num_levels()];
+                for subset in [&[0usize][..], &[1usize][..], &[0, 1][..], &[1, 0][..]] {
+                    eval.eval_into(subset, &mut out);
+                    let ref_cost = spec.sum_nodes_to_cost(&region_works, subset).unwrap();
+                    for (i, lvl) in ref_cost.levels.iter().enumerate() {
+                        assert_eq!(
+                            cmp_sums(&out[i], &lvl.value()),
+                            std::cmp::Ordering::Equal,
+                            "schedule={sched:?} subset={subset:?} level={i}"
+                        );
+                    }
+                }
+
+                // Chunk dependency-chain span: ChunkPlain (2*64 = 128) over ChunkSubstituted (2*64 = 128)
+                // MUST sum spans along the chain to 256, matching ChunkPriceSpec::price_dag_work_and_cost!
+                let cspec = ChunkPriceSpec {
+                    tokens: 64,
+                    keys: 64,
+                    values: 64,
+                    decay_keys: 1,
+                    apart: 1,
+                    across: false,
+                    readout_stride: 1,
+                    target: h100.clone(),
+                    schedule: sched,
+                    precision_names: vec!["default".into()],
+                    asks_default: true,
+                    dot_arith: None,
+                    dot_tpu_preset: None,
+                };
+                let w_sub = Work {
+                    operations: 500_000.0,
+                    span: 128.0,
+                    ..Work::default()
+                };
+                let w_plain = Work {
+                    operations: 200_000.0,
+                    span: 128.0,
+                    ..Work::default()
+                };
+                let mut g = ExtractGraph::new(2, 2);
+                let n_plain = g.add_node(0, "ChunkPlain", vec![1], MultiLevelCost::zero(2)).unwrap();
+                let n_sub = g.add_node(1, "ChunkSubstituted", vec![], MultiLevelCost::zero(2)).unwrap();
+                let cworks = vec![(w_plain, 1e-7), (w_sub, 3e-9)];
+
+                let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+                assert!(ceval.can_prune());
+                // Partial DAG (only root chosen) must be <= full DAG (subset monotonicity).
+                let mut partial_vals = [ExactSum::new(); 2];
+                ceval.eval_into(&[n_plain, crate::extract::UNCHOSEN], &[n_plain], 0, &mut partial_vals);
+                let mut full_vals = [ExactSum::new(); 2];
+                ceval.eval_into(&[n_plain, n_sub], &[n_plain, n_sub], 0, &mut full_vals);
+                for (partial, full) in partial_vals.iter().zip(&full_vals) {
+                    assert_ne!(cmp_sums(partial, full), std::cmp::Ordering::Greater);
+                }
+
+                let mut map = BTreeMap::new();
+                map.insert(0, n_plain);
+                map.insert(1, n_sub);
+                let (work, cost) = cspec.price_dag_work_and_cost(&g, &cworks, &map, 0).unwrap();
+                assert_eq!(work.span, 256.0);
+                assert_eq!(cmp_sums(&full_vals[0], &cost.value_at(0)), std::cmp::Ordering::Equal);
+                assert_eq!(cmp_sums(&full_vals[1], &cost.value_at(1)), std::cmp::Ordering::Equal);
             }
         }
-
-        // Chunk dependency-chain span: ChunkPlain (2*64 = 128) over ChunkSubstituted (2*64 = 128)
-        // MUST sum spans along the chain to 256, matching ChunkPriceSpec::price_dag_work_and_cost!
-        let cspec = ChunkPriceSpec {
-            tokens: 64,
-            keys: 64,
-            values: 64,
-            decay_keys: 1,
-            apart: 1,
-            across: false,
-            readout_stride: 1,
-            target: h100,
-            schedule: PriceSchedule::Walk,
-            precision_names: vec!["default".into()],
-            asks_default: true,
-            dot_arith: None,
-            dot_tpu_preset: None,
-        };
-        let w_sub = Work {
-            operations: 500_000.0,
-            span: 128.0,
-            ..Work::default()
-        };
-        let w_plain = Work {
-            operations: 200_000.0,
-            span: 128.0,
-            ..Work::default()
-        };
-        let mut g = ExtractGraph::new(2, 2);
-        let n_plain = g.add_node(0, "ChunkPlain", vec![1], MultiLevelCost::zero(2)).unwrap();
-        let n_sub = g.add_node(1, "ChunkSubstituted", vec![], MultiLevelCost::zero(2)).unwrap();
-        let cworks = vec![(w_plain, 0.0), (w_sub, 0.0)];
-
-        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
-        assert!(ceval.can_prune());
-        // Partial DAG (only root chosen) must be <= full DAG (subset monotonicity).
-        let mut partial_vals = [ExactSum::new(); 2];
-        ceval.eval_into(&[n_plain, crate::extract::UNCHOSEN], &[n_plain], 0, &mut partial_vals);
-        let mut full_vals = [ExactSum::new(); 2];
-        ceval.eval_into(&[n_plain, n_sub], &[n_plain, n_sub], 0, &mut full_vals);
-        for (partial, full) in partial_vals.iter().zip(&full_vals) {
-            assert_ne!(cmp_sums(partial, full), std::cmp::Ordering::Greater);
-        }
-
-        let mut map = BTreeMap::new();
-        map.insert(0, n_plain);
-        map.insert(1, n_sub);
-        let (work, cost) = cspec.price_dag_work_and_cost(&g, &cworks, &map, 0).unwrap();
-        assert_eq!(work.span, 256.0);
-        assert_eq!(cmp_sums(&full_vals[0], &cost.value_at(0)), std::cmp::Ordering::Equal);
-        assert_eq!(cmp_sums(&full_vals[1], &cost.value_at(1)), std::cmp::Ordering::Equal);
     }
 
     #[test]
@@ -2566,49 +2435,52 @@ mod tests {
             kernels: 1.0,
             ..Work::default()
         };
-        let works = vec![(wa, true, 0.1), (wb, false, 0.2)];
-        for sched in [PriceSchedule::Fused, PriceSchedule::Walk, PriceSchedule::Carry] {
-            let spec = RegionPriceSpec {
-                target: h100.clone(),
-                schedule: sched,
-                stable: false,
-                forbid_derivation_markers: false,
-                forms_table: FormsTable::None,
-                leaves: BTreeMap::new(),
-                params: Vec::new(),
-                literals: None,
-                expected_roots: None,
-                states: Vec::new(),
-                allowed_state_sides: None,
-                rescaled_ops: Vec::new(),
-            };
-            let canon = spec.sum_nodes_to_cost(&works, &[0, 1]).unwrap();
-            for (depth, canon_level) in canon.levels.iter().enumerate() {
-                let canon_v = canon_level.valued();
-                let unit = if canon_v > 0.0 { canon_v } else { 1.0 };
-                let (sa, pa, aa) =
-                    raw_work_milp_level(&h100, sched, &works[0].0, works[0].1, works[0].2, depth, unit, true);
-                let (sb, pb, ab) =
-                    raw_work_milp_level(&h100, sched, &works[1].0, works[1].1, works[1].2, depth, unit, true);
-                let mut best_piece = pa.max(pb);
-                for (x, y) in sa.iter().zip(sb.iter()) {
-                    let s = x + y;
-                    if s > best_piece {
-                        best_piece = s;
+        for scale in [0.75, 1.0, 1.5] {
+            let h100 = h100.clone().with_fused_scale(scale).unwrap();
+            let works = vec![(wa.clone(), true, 1e-8), (wb.clone(), false, 2e-8)];
+            for sched in [PriceSchedule::Fused, PriceSchedule::Walk, PriceSchedule::Carry] {
+                let spec = RegionPriceSpec {
+                    target: h100.clone(),
+                    schedule: sched,
+                    stable: false,
+                    forbid_derivation_markers: false,
+                    forms_table: FormsTable::None,
+                    leaves: BTreeMap::new(),
+                    params: Vec::new(),
+                    literals: None,
+                    expected_roots: None,
+                    states: Vec::new(),
+                    allowed_state_sides: None,
+                    rescaled_ops: Vec::new(),
+                };
+                let canon = spec.sum_nodes_to_cost(&works, &[0, 1]).unwrap();
+                for (depth, canon_level) in canon.levels.iter().enumerate() {
+                    let canon_v = canon_level.valued();
+                    let unit = if canon_v > 0.0 { canon_v } else { 1.0 };
+                    let (sa, pa, aa) =
+                        raw_work_milp_level(&h100, sched, &works[0].0, works[0].1, works[0].2, depth, unit, true);
+                    let (sb, pb, ab) =
+                        raw_work_milp_level(&h100, sched, &works[1].0, works[1].1, works[1].2, depth, unit, true);
+                    let mut best_piece = pa.max(pb);
+                    for (x, y) in sa.iter().zip(sb.iter()) {
+                        let s = x + y;
+                        if s > best_piece {
+                            best_piece = s;
+                        }
                     }
-                }
-                let milp_lo = best_piece + (aa + ab);
-                let canon_scaled = canon_v / unit;
-                assert!(
-                    milp_lo <= canon_scaled,
-                    "MILP lower bound exceeded canonical cost at sched={sched:?} depth={depth}: {milp_lo} > {canon_scaled}"
-                );
-                if canon_scaled > 0.0 {
+                    let milp_lo = best_piece + (aa + ab);
+                    let canon_scaled = canon_v / unit;
                     assert!(
-                        (canon_scaled - milp_lo) <= 1e-11 * canon_scaled.max(1.0),
-                        "MILP lower bound unexpectedly loose at sched={sched:?} depth={depth}: gap={}",
-                        canon_scaled - milp_lo
+                        milp_lo <= canon_scaled,
+                        "MILP lower bound exceeded canonical cost at sched={sched:?} depth={depth}: {milp_lo} > {canon_scaled}"
                     );
+                    if canon_scaled > 0.0 {
+                        assert!(
+                            (canon_scaled - milp_lo) <= 1e-11 * canon_scaled.max(1.0),
+                            "MILP lower bound unexpectedly loose at sched={sched:?} depth={depth}: gap={}",
+                            canon_scaled - milp_lo
+                        );
+                    }
                 }
             }
         }

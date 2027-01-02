@@ -17,7 +17,8 @@ use rime_canon::cert::{GraphView, tarjan_reachable};
 
 use crate::engine::AlgebraError;
 use rime_facts::exact::ExactSum;
-use rime_facts::work::{FusedSchedule, PricedTarget, WalkSchedule, Work};
+use rime_facts::work::{PricedTarget, Work};
+use crate::pricing::{PriceSchedule, ResolvedObjective};
 
 use crate::validate::choice::{Choice, ChoiceProblem};
 use crate::validate::optimal::{LevelSpec, Objective};
@@ -72,31 +73,13 @@ impl MultiLevelCost {
     /// Builds the 2-level `Fused` schedule price directly from `rime-facts::Work`
     /// (matching `cost.Seconds.levels()`).
     pub fn from_fused(work: &Work, target: &PricedTarget, extra: f64) -> Self {
-        let sched = FusedSchedule { facts: target };
-        let pieces = sched.pieces(work);
-        let peak = sched.spanned(work);
-        let tie = sched.tiebreak(work);
-        Self {
-            levels: vec![
-                Level::new(pieces, peak, extra),
-                Level::new(vec![tie], 0.0, 0.0),
-            ],
-        }
+        ResolvedObjective::new(target, PriceSchedule::Fused).price(work, target, extra)
     }
 
     /// Builds the 2-level `Walk` schedule price directly from `rime-facts::Work`
     /// (matching `cost.Seconds.levels()`).
     pub fn from_walk(work: &Work, target: &PricedTarget, extra: f64) -> Self {
-        let sched = WalkSchedule { facts: target };
-        let pieces = sched.pieces(work);
-        let peak = sched.spanned(work);
-        let tie = sched.tiebreak(work);
-        Self {
-            levels: vec![
-                Level::new(pieces, peak, extra),
-                Level::new(vec![tie], 0.0, 0.0),
-            ],
-        }
+        ResolvedObjective::new(target, PriceSchedule::Walk).price(work, target, extra)
     }
 
     /// Concatenates two multi-level costs (e.g. `carry.Priced`: sequential levels then parallel).
@@ -733,95 +716,122 @@ pub fn extract_greedy_dag_with_choices<F>(
 where
     F: FnMut(&BTreeMap<usize, usize>, &[usize], usize) -> ExactCost,
 {
-    #[derive(Clone)]
-    struct ClassChoice {
-        /// Sorted unique `(class_id, node_id)` pairs in the extracted DAG rooted at this class.
-        dag: Vec<(usize, usize)>,
-        cost: ExactCost,
-    }
+    let mut choices = greedy_choices(graph, root, &mut price_dag);
+    let selected = choices.get_mut(root)?.take()?;
+    Some(selected.into_result(&mut price_dag, root))
+}
 
+#[derive(Clone)]
+struct ClassChoice {
+    dag: Vec<(usize, usize)>,
+    cost: ExactCost,
+}
+
+impl ClassChoice {
+    fn into_result(
+        self,
+        price_dag: &mut impl FnMut(&BTreeMap<usize, usize>, &[usize], usize) -> ExactCost,
+        root: usize,
+    ) -> ExtractionResult {
+        let chosen_by_class: BTreeMap<_, _> = self.dag.into_iter().collect();
+        let mut chosen_nodes: Vec<_> = chosen_by_class.values().copied().collect();
+        sort_unique_nodes(&mut chosen_nodes);
+        let total_cost = price_dag(&chosen_by_class, &chosen_nodes, root);
+        ExtractionResult { chosen_by_class, chosen_nodes, total_cost }
+    }
+}
+
+/// Revisit only classes whose operand solution improved. Reverse discovery
+/// order settles a dependency chain in one traversal.
+fn greedy_choices(
+    graph: &ExtractGraph,
+    root: usize,
+    price_dag: &mut impl FnMut(&BTreeMap<usize, usize>, &[usize], usize) -> ExactCost,
+) -> Vec<Option<ClassChoice>> {
     let reachable = graph.reachable_classes(root);
-    let mut is_reach = vec![false; graph.num_classes];
-    for &c in &reachable {
-        is_reach[c] = true;
+    let mut parents = vec![Vec::new(); graph.num_classes];
+    let mut queued = vec![false; graph.num_classes];
+    for &cls in &reachable {
+        queued[cls] = true;
+        for &node in &graph.class_nodes[cls] {
+            for &child in &graph.nodes[node].unique_children {
+                parents[child].push(cls);
+            }
+        }
     }
-
+    let mut queue: VecDeque<_> = reachable.into_iter().rev().collect();
     let mut best: Vec<Option<ClassChoice>> = vec![None; graph.num_classes];
     let mut scratch_nodes: Vec<usize> = Vec::new();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &cls in &reachable {
-            for &nid in &graph.class_nodes[cls] {
-                let node = &graph.nodes[nid];
-                // Skip self-loop nodes and nodes with unsettled children.
-                if node.unique_children.contains(&cls) {
-                    continue;
-                }
-                if !node
-                    .unique_children
-                    .iter()
-                    .all(|&ch| best[ch].is_some())
-                {
-                    continue;
-                }
-                // Merge child DAGs, rejecting any cycle or conflicting choice on a shared class.
-                let mut merged: BTreeMap<usize, usize> = BTreeMap::new();
-                merged.insert(cls, nid);
-                let mut valid = true;
-                for &ch in &node.unique_children {
-                    if let Some(ch_best) = &best[ch] {
-                        for &(sub_cls, sub_nid) in &ch_best.dag {
-                            if sub_cls == cls {
-                                // Child transitively depends on `cls`: cycle!
-                                valid = false;
-                                break;
-                            }
-                            // In greedy-dag, if two branches pick different nodes for a shared
-                            // class, keep the deterministic first/canonical entry; check cycle-free.
-                            merged.entry(sub_cls).or_insert(sub_nid);
-                        }
-                        if !valid {
+    while let Some(cls) = queue.pop_front() {
+        queued[cls] = false;
+        let mut changed = false;
+        for &nid in &graph.class_nodes[cls] {
+            let node = &graph.nodes[nid];
+            // Skip self-loop nodes and nodes with unsettled children.
+            if node.unique_children.contains(&cls) {
+                continue;
+            }
+            if !node
+                .unique_children
+                .iter()
+                .all(|&ch| best[ch].is_some())
+            {
+                continue;
+            }
+            // Merge child DAGs, rejecting any cycle or conflicting choice on a shared class.
+            let mut merged: BTreeMap<usize, usize> = BTreeMap::new();
+            merged.insert(cls, nid);
+            let mut valid = true;
+            for &ch in &node.unique_children {
+                if let Some(ch_best) = &best[ch] {
+                    for &(sub_cls, sub_nid) in &ch_best.dag {
+                        if sub_cls == cls {
+                            // Child transitively depends on `cls`: cycle!
+                            valid = false;
                             break;
                         }
+                        // In greedy-dag, if two branches pick different nodes for a shared
+                        // class, keep the deterministic first/canonical entry; check cycle-free.
+                        merged.entry(sub_cls).or_insert(sub_nid);
+                    }
+                    if !valid {
+                        break;
                     }
                 }
-                if !valid {
-                    continue;
-                }
-                // Verify merged choices form a cycle-free DAG rooted at `cls` AND prune any
-                // unreachable orphan classes left over from conflicting shared-class overrides.
-                let Some(pruned) = prune_and_check_acyclic(graph, cls, &merged) else {
-                    continue;
-                };
-                scratch_nodes.clear();
-                scratch_nodes.extend(pruned.values().copied());
-                let total = price_dag(&pruned, &scratch_nodes, cls);
-                let take = match &best[cls] {
-                    None => true,
-                    Some(prev) => total.cmp_exact(&prev.cost) == Ordering::Less,
-                };
-                if take {
-                    best[cls] = Some(ClassChoice {
-                        dag: pruned.into_iter().collect(),
-                        cost: total,
-                    });
-                    changed = true;
+            }
+            if !valid {
+                continue;
+            }
+            // Verify merged choices form a cycle-free DAG rooted at `cls` AND prune any
+            // unreachable orphan classes left over from conflicting shared-class overrides.
+            let Some(pruned) = prune_and_check_acyclic(graph, cls, &merged) else {
+                continue;
+            };
+            scratch_nodes.clear();
+            scratch_nodes.extend(pruned.values().copied());
+            let total = price_dag(&pruned, &scratch_nodes, cls);
+            let take = match &best[cls] {
+                None => true,
+                Some(prev) => total.cmp_exact(&prev.cost) == Ordering::Less,
+            };
+            if take {
+                best[cls] = Some(ClassChoice {
+                    dag: pruned.into_iter().collect(),
+                    cost: total,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            for &parent in &parents[cls] {
+                if !queued[parent] {
+                    queue.push_back(parent);
+                    queued[parent] = true;
                 }
             }
         }
     }
-
-    let root_best = best[root].as_ref()?;
-    let chosen_by_class: BTreeMap<usize, usize> = root_best.dag.iter().copied().collect();
-    let mut chosen_nodes: Vec<usize> = chosen_by_class.values().copied().collect();
-    sort_unique_nodes(&mut chosen_nodes);
-    let total_cost = price_dag(&chosen_by_class, &chosen_nodes, root);
-    Some(ExtractionResult {
-        chosen_by_class,
-        chosen_nodes,
-        total_cost,
-    })
+    best
 }
 
 /// Native Rust `greedy-dag` fixed-point extractor with caller-supplied node-set cost aggregation.
@@ -836,29 +846,9 @@ where
     extract_greedy_dag_with_choices(graph, root, |_, nodes, _| price_nodes(nodes))
 }
 
-/// Sorts and deduplicates node indices in canonical ascending order, using an inline insertion
-/// sort for small DAGs (`<= 8` nodes) to avoid std `driftsort` overhead on tiny selections.
 pub(super) fn sort_unique_nodes(nodes: &mut Vec<usize>) {
-    if nodes.len() <= 8 {
-        for i in 1..nodes.len() {
-            let mut j = i;
-            while j > 0 && nodes[j - 1] > nodes[j] {
-                nodes.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-        let mut write = 0usize;
-        for read in 0..nodes.len() {
-            if write == 0 || nodes[read] != nodes[write - 1] {
-                nodes[write] = nodes[read];
-                write += 1;
-            }
-        }
-        nodes.truncate(write);
-    } else {
-        nodes.sort_unstable();
-        nodes.dedup();
-    }
+    nodes.sort_unstable();
+    nodes.dedup();
 }
 
 /// Native Rust `greedy-dag` fixed-point extractor (zero callbacks, prices shared nodes once).
@@ -999,24 +989,18 @@ where
     if max_variants == 0 {
         return Vec::new();
     }
-    let Some(base) = extract_greedy_dag_with(graph, root, &mut price_nodes) else {
+    let mut price = |_: &BTreeMap<usize, usize>, nodes: &[usize], _: usize| price_nodes(nodes);
+    let mut per_class = greedy_choices(graph, root, &mut price);
+    let Some(selected) = per_class.get_mut(root).and_then(Option::take) else {
         return Vec::new();
     };
+    let base = selected.into_result(&mut price, root);
     let mut out = vec![base.clone()];
     if max_variants == 1 {
         return out;
     }
     let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
     seen.insert(base.chosen_nodes.clone());
-
-    // Precompute one greedy DAG per reachable class for fast variant assembly.
-    let reachable = graph.reachable_classes(root);
-    let mut per_class: BTreeMap<usize, ExtractionResult> = BTreeMap::new();
-    for &cls in &reachable {
-        if let Some(res) = extract_greedy_dag_with(graph, cls, &mut price_nodes) {
-            per_class.insert(cls, res);
-        }
-    }
 
     // Try alternate nodes at `root` first, then alternate nodes at each reachable class in `base`.
     let mut candidate_classes = vec![root];
@@ -1033,7 +1017,9 @@ where
             .collect();
         alts.sort_by(|a, b| a.0.cmp_exact(&b.0));
         for (_, alt_nid) in alts {
-            if graph.nodes[alt_nid].unique_children.contains(&cls) {
+            if base.chosen_by_class.get(&cls) == Some(&alt_nid)
+                || graph.nodes[alt_nid].unique_children.contains(&cls)
+            {
                 continue;
             }
             let mut merged = base.chosen_by_class.clone();
@@ -1041,8 +1027,8 @@ where
             let mut complete = true;
             for &ch in &graph.nodes[alt_nid].unique_children {
                 if !merged.contains_key(&ch) {
-                    if let Some(sub) = per_class.get(&ch) {
-                        for (&sub_cls, &sub_nid) in &sub.chosen_by_class {
+                    if let Some(sub) = &per_class[ch] {
+                        for &(sub_cls, sub_nid) in &sub.dag {
                             merged.entry(sub_cls).or_insert(sub_nid);
                         }
                     } else {

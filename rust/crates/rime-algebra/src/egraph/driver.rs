@@ -21,31 +21,30 @@ use crate::egraph::compile::{
 use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
 use crate::egraph::proof::{
     BundleElemSource, ReplayVerdict, SourceSpec, certify_enode_pair,
-    certify_term_extraction_with_source, is_uncertified,
+    certify_scan_extraction, certify_term_extraction_with_source, is_uncertified,
 };
 use crate::egraph::session::{
-    FrozenPremises, NativeSession, TypedArg, TypedRegionJob, resolve_builtin_term_ruleset_key,
+    FrozenPremises, NativeSession, TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed, resolve_builtin_term_ruleset_key,
 };
 use crate::engine::{AlgebraError, MilpSession, Saturation, SaturationReport};
 use crate::extract::{
-    ExactCost, ExactExtraction, extract_exact_dag_monotone_slice,
+    ExactCost, ExactExtraction, ExtractGraph, ExtractionResult, SparseMilpBase,
     extract_exact_dag_monotone_slice_with_trace, extract_greedy_dag, extract_greedy_dag_with,
     extract_greedy_dag_with_choices, extract_multiple_with,
 };
 use crate::milp::{
-    MilpOptionValue, MilpOracle, RegionCertPricing, VerdictCache, VerdictTelemetry,
+    CertPricing, ChunkCertPricing, MilpOptionValue, MilpOracle, RegionCertPricing, VerdictCache, VerdictTelemetry,
     certify_globally_optimal,
 };
 use crate::pricing::{
-    ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
-    RegionRawWorkEvaluator, reported_extra, sum_chosen_work,
+    ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec, reported_extra, sum_chosen_work,
 };
 use crate::scan_rules::ChunkSpec;
 use crate::schema::{CtorId, FuncId};
 use crate::validate::replay::Level;
 use crate::validate::{
     CheckedDag, ExpectedRootSpec, TermContract, build_term_contract, type_term_dag,
-    validate_checked_chunk_dag, validate_checked_token_dag,
+    Language,
 };
 use rime_facts::work::Work;
 
@@ -82,6 +81,7 @@ impl ReplayOutcome {
     pub fn status_str(&self) -> &'static str {
         match self {
             Self::Uncertified => "uncertified",
+            Self::Proved(v) if v.uses_assumptions() => "conditional",
             Self::Proved(v) => level_str(v.max_level()),
         }
     }
@@ -94,13 +94,20 @@ impl ReplayOutcome {
         }
     }
 
+    /// Admission requires a numerical gate or independent discharge of the
+    /// rule and job premises recorded by the replay.
+    pub fn requires_numerical_check(&self) -> bool {
+        !self.is_proved_unconditional()
+    }
+
     /// True ONLY when Lean `check_cert` verified every claim and derived helper fact at `Exact`
     /// or `Reorders` (unconditional equality; strictly `false` for `Bounded` and `Uncertified`).
     pub fn is_proved_unconditional(&self) -> bool {
         match self {
             Self::Uncertified => false,
             Self::Proved(v) => {
-                !v.claim_levels.is_empty()
+                !v.uses_assumptions()
+                    && !v.claim_levels.is_empty()
                     && matches!(v.max_level(), Level::Exact | Level::Reorders)
             }
         }
@@ -119,6 +126,8 @@ pub enum EquivalenceStatus {
     /// Lean `check_cert` replayed a `Level::Bounded` rewrite (requires empirical accuracy gate;
     /// NOT unconditional equality).
     Bounded,
+    /// Replay used explicit job premises. Preserve both the level and its dependencies.
+    Conditional { level: Level, unions: usize, facts: usize, rules: usize },
     /// Terms merged via an experimental runtime ruleset (`CertFault::Uncertified`; NOT proved).
     Uncertified,
 }
@@ -130,6 +139,7 @@ impl EquivalenceStatus {
             Self::Exact => "exact",
             Self::Reorders => "reorders",
             Self::Bounded => "bounded",
+            Self::Conditional { .. } => "conditional",
             Self::Uncertified => "uncertified",
         }
     }
@@ -193,6 +203,15 @@ pub struct NativeChunkDeriveResult {
     pub dag: CheckedDag,
     pub critical_work: Work,
     pub verdict_telemetry: VerdictTelemetry,
+}
+
+/// A scan's selected DAG and the independent cost and replay judgments for that DAG.
+#[derive(Debug, Clone)]
+pub struct ChunkProposal {
+    pub extraction: NativeChunkDeriveResult,
+    pub total_cost: ExactCost,
+    pub certified_global: bool,
+    pub replay_verdict: ReplayOutcome,
 }
 
 fn native_bundle_element_classes(bundle: &NativeExtractBundle, bundle_root: usize) -> Vec<usize> {
@@ -364,6 +383,75 @@ fn reconstruct_and_validate_term(
     Ok((dag, replay_verdict))
 }
 
+struct Selection {
+    choices: BTreeMap<usize, usize>,
+    solver_within_tol: bool,
+    telemetry: VerdictTelemetry,
+}
+
+/// Exact and checked requests cross the same certificate boundary, including
+/// scan chunks and cache hits. A checked request also compares the greedy DAG.
+fn select_dag<P: CertPricing>(
+    graph: &ExtractGraph,
+    root: usize,
+    greedy: ExtractionResult,
+    request: Option<(bool, usize)>,
+    config: NativeOracleConfig<'_>,
+    pricing: &P,
+    session: impl FnOnce(ExtractionResult, SparseMilpBase) -> Result<MilpSession, AlgebraError>,
+) -> Result<Selection, AlgebraError> {
+    let Some((checked, budget)) = request else {
+        return Ok(Selection {
+            choices: greedy.chosen_by_class,
+            solver_within_tol: false,
+            telemetry: VerdictTelemetry::default(),
+        });
+    };
+    let mut evaluator = pricing.make_evaluator();
+    let failed = PricingFailure::default();
+    let greedy_cost = greedy.total_cost.clone();
+    let (answer, trace) = extract_exact_dag_monotone_slice_with_trace(
+        graph, root, budget, P::can_prune(&evaluator), greedy,
+        |chosen, nodes, len, out| pricing.eval_partial(&mut evaluator, chosen, &nodes[..len], out),
+        |chosen, nodes| failed.cost(pricing.eval_complete(chosen, nodes)),
+    ).ok_or_else(|| AlgebraError::ExtractionFailed("no acyclic extraction".into()))?;
+    P::failure(&evaluator)?;
+    failed.checked()?;
+    match answer {
+        ExactExtraction::Solved(best) => {
+            if checked && greedy_cost.is_dearer_than(&best.total_cost) {
+                return Err(AlgebraError::GreedyDearerThanExact {
+                    greedy: greedy_cost.levels[0].valued(),
+                    exact: best.total_cost.levels[0].valued(),
+                });
+            }
+            certify_globally_optimal(
+                graph, root, &best.chosen_by_class, &best.total_cost,
+                config.oracle.map(|o| o as &dyn MilpOracle), trace.as_ref(),
+                budget, budget, pricing,
+            )?.require()?;
+            Ok(Selection {
+                choices: best.chosen_by_class,
+                solver_within_tol: true,
+                telemetry: VerdictTelemetry::default(),
+            })
+        }
+        ExactExtraction::NeedsExternalMilp { greedy_fallback, milp } => {
+            let oracle = config.oracle.ok_or_else(|| AlgebraError::ExtractionFailed(
+                "extraction search budget exhausted without a MILP oracle".into(),
+            ))?;
+            let (resolved, telemetry) = session(greedy_fallback, milp)?.solve_choices_with_oracle(
+                oracle, config.options, config.cache.map(|c| c as &dyn VerdictCache),
+            )?;
+            Ok(Selection {
+                choices: resolved.chosen_by_class,
+                solver_within_tol: resolved.solver_within_tol,
+                telemetry,
+            })
+        }
+    }
+}
+
 /// Extracts, optionally checks/optimizes via pure-Rust B&B and in-process `MilpOracle`,
 /// reconstructs directly into `CheckedDag`, and validates every output DAG against `price_spec`
 /// through Lean-proved `validate::kernel::type_term_dag` and `validate::replay::check_cert`.
@@ -408,133 +496,25 @@ pub fn native_extract_from_egraph(
         AlgebraError::ExtractionFailed("native greedy extraction found no acyclic DAG".into())
     })?;
 
-    let (greedy_work, greedy_seq_work, greedy_main_ex, greedy_seq_ex) = sum_chosen_work(
-        &bundle.graph,
-        &bundle.node_works,
-        &greedy.chosen_by_class,
-        root_cls,
-        carry_mode,
+    let certified_global = exact || checked;
+    let Selection { choices: final_choices, solver_within_tol, telemetry: verdict_telemetry } =
+        select_dag(
+            &bundle.graph, root_cls, greedy,
+            certified_global.then_some((checked, exact_step_budget)), oracle_cfg,
+            &RegionCertPricing {
+                graph: &bundle.graph, region_works: &bundle.node_works,
+                spec: price_spec, root_class: root_cls,
+            },
+            |seed, model| MilpSession::region(
+                bundle.graph.clone(), bundle.node_works.clone(), price_spec.clone(),
+                root_cls, (true, checked), seed.chosen_by_class, model,
+            ),
+        )?;
+    let (final_work, final_seq_work, me, se) = sum_chosen_work(
+        &bundle.graph, &bundle.node_works, &final_choices, root_cls, carry_mode,
     )?;
-    let greedy_cost =
-        price_spec.summed_work_to_cost(&greedy_work, &greedy_seq_work, &greedy_main_ex, &greedy_seq_ex);
-
-    let mut final_choices = greedy.chosen_by_class.clone();
-    let mut final_cost = greedy_cost.clone();
-    let mut final_work = greedy_work.clone();
-    let mut final_seq_work = greedy_seq_work.clone();
-    let greedy_extra = reported_extra(&greedy_main_ex, &greedy_seq_ex);
-    let mut final_extra = greedy_extra;
-    let mut solver_within_tol = false;
-    let mut certified_global = false;
-    let mut verdict_telemetry = VerdictTelemetry::default();
-
-    if exact || checked {
-        let mut evaluator = RegionRawWorkEvaluator::new(price_spec, &bundle.node_works);
-        let bnb_failed = PricingFailure::default();
-        let (exact_out, exact_trace) = extract_exact_dag_monotone_slice_with_trace(
-            &bundle.graph,
-            root_cls,
-            exact_step_budget,
-            evaluator.can_prune(),
-            greedy.clone(),
-            |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
-            |_chosen, nodes| bnb_failed.cost(price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)),
-        )
-        .ok_or_else(|| {
-            AlgebraError::ExtractionFailed("native exact B&B extraction found no acyclic DAG".into())
-        })?;
-        evaluator.failure()?;
-        bnb_failed.checked()?;
-        match exact_out {
-            ExactExtraction::Solved(opt) => {
-                let (w, sw, me, se) = sum_chosen_work(
-                    &bundle.graph,
-                    &bundle.node_works,
-                    &opt.chosen_by_class,
-                    root_cls,
-                    carry_mode,
-                )?;
-                let opt_cost = price_spec.summed_work_to_cost(&w, &sw, &me, &se);
-                if checked && greedy_cost.is_dearer_than(&opt_cost) {
-                    return Err(AlgebraError::GreedyDearerThanExact {
-                        greedy: greedy_cost.levels[0].valued(),
-                        exact: opt_cost.levels[0].valued(),
-                    });
-                }
-                solver_within_tol = true;
-                if exact {
-                    final_choices = opt.chosen_by_class;
-                    final_cost = opt_cost.clone();
-                    final_work = w;
-                    final_seq_work = sw;
-                    final_extra = reported_extra(&me, &se);
-                }
-                let n_nodes = bundle.graph.nodes().len();
-                let cert_node_budget = n_nodes.saturating_mul(32).max(512);
-                certified_global = if !exact
-                    && greedy_cost.cmp_exact(&opt_cost) == std::cmp::Ordering::Greater
-                {
-                    false
-                } else {
-                    let pricing = RegionCertPricing {
-                        graph: &bundle.graph,
-                        region_works: &bundle.node_works,
-                        spec: price_spec,
-                        root_class: root_cls,
-                    };
-                    certify_globally_optimal(
-                        &bundle.graph,
-                        root_cls,
-                        &final_choices,
-                        &final_cost,
-                        oracle_cfg.oracle.map(|o| o as &dyn MilpOracle),
-                        exact_trace.as_ref(),
-                        cert_node_budget,
-                        exact_step_budget,
-                        &pricing,
-                    )?
-                };
-            }
-            ExactExtraction::NeedsExternalMilp {
-                greedy_fallback,
-                milp,
-            } => {
-                let oracle = oracle_cfg.oracle.ok_or_else(|| {
-                    AlgebraError::ExtractionFailed(
-                        "exact/checked extraction exceeded B&B step budget and no MilpOracle was provided"
-                            .into(),
-                    )
-                })?;
-                let mut milp_session = MilpSession::new_region(
-                    bundle.graph.clone(),
-                    bundle.node_works.clone(),
-                    price_spec.clone(),
-                    root_cls,
-                    exact,
-                    checked,
-                    greedy_fallback,
-                    greedy_cost.clone(),
-                    greedy_work.clone(),
-                    greedy_seq_work.clone(),
-                    greedy_extra,
-                    milp,
-                )?;
-                let (resolved, tel) = milp_session.solve_choices_with_oracle(
-                    oracle,
-                    oracle_cfg.options,
-                    oracle_cfg.cache.map(|c| c as &dyn VerdictCache),
-                )?;
-                final_choices = resolved.chosen_by_class;
-                final_cost = resolved.total_cost;
-                final_work = resolved.total_work;
-                final_seq_work = resolved.total_seq_work;
-                final_extra = resolved.total_extra;
-                solver_within_tol = resolved.solver_within_tol;
-                certified_global = resolved.certified_global;
-                verdict_telemetry = tel;
-            }
-        }
-    }
+    let final_cost = price_spec.summed_work_to_cost(&final_work, &final_seq_work, &me, &se);
+    let final_extra = reported_extra(&me, &se);
 
     let (dag, replay_verdict) = reconstruct_and_validate_term(
         egraph,
@@ -976,6 +956,14 @@ pub fn native_check_equivalences(
                         contract.clone(),
                         true,
                     ) {
+                        Ok((_, _, verdict)) if verdict.uses_assumptions() => {
+                            EquivalenceStatus::Conditional {
+                                level: verdict.max_level(),
+                                unions: verdict.input_unions_used,
+                                facts: verdict.input_facts_used,
+                                rules: verdict.rule_steps,
+                            }
+                        }
                         Ok((_, _, verdict)) => match verdict.claim_levels.first().copied() {
                             Some(Level::Exact) => EquivalenceStatus::Exact,
                             Some(Level::Reorders) => EquivalenceStatus::Reorders,
@@ -1004,13 +992,51 @@ pub fn native_check_equivalences(
     Ok(out)
 }
 
-/// Native scan token/affine recognition & extraction (replaces `derive_scan_token`).
+/// A scan proposal is sorted and replayed against the exact source and rule
+/// instance. Symbolic token laws and chunk recurrences still require admission.
+#[derive(Debug, Clone)]
+pub struct ScanProposal {
+    pub dag: CheckedDag,
+    pub replay_verdict: ReplayOutcome,
+}
+
+fn scan_proposal(
+    session: &NativeSession,
+    bundle: &NativeExtractBundle,
+    class: usize,
+    choices: &BTreeMap<usize, usize>,
+    name: &str,
+    language: Language,
+    table: &crate::egraph::cert_table::CompiledReplayTable,
+) -> Result<ScanProposal, AlgebraError> {
+    let (dag, _) = reconstruct_native_checked_dag(&session.egraph, bundle, class, choices)
+        .map_err(AlgebraError::ExtractionFailed)?;
+    let (certified, verdict) = certify_scan_extraction(
+        session, table, bundle, class, choices, name, language,
+    ).map_err(|e| AlgebraError::ExtractionFailed(e.to_string()))?;
+    if !checked_dag_matches_root(&dag, &certified) {
+        return Err(AlgebraError::ExtractionFailed("scan replay endpoint mismatch".into()));
+    }
+    Ok(ScanProposal { dag, replay_verdict: ReplayOutcome::Proved(verdict) })
+}
+
+/// Returns the replayed token candidates without their proof metadata.
 pub fn native_derive_scan_token(
     coupled: bool,
     job: &TypedRegionJob,
     sized_hint: Option<usize>,
     root_names: &[String],
 ) -> Result<(SaturationReport, Vec<Option<CheckedDag>>), AlgebraError> {
+    let (report, results) = native_derive_scan_token_with_replay(coupled, job, sized_hint, root_names)?;
+    Ok((report, results.into_iter().map(|item| item.map(|p| p.dag)).collect()))
+}
+
+pub fn native_derive_scan_token_with_replay(
+    coupled: bool,
+    job: &TypedRegionJob,
+    sized_hint: Option<usize>,
+    root_names: &[String],
+) -> Result<(SaturationReport, Vec<Option<ScanProposal>>), AlgebraError> {
     let mut sess = NativeSession::new();
     sess.ingest_region_job(job)
         .map_err(AlgebraError::ExtractionFailed)?;
@@ -1030,6 +1056,9 @@ pub fn native_derive_scan_token(
     )?;
 
     let bundle = build_native_token_affine_graph(&sess.egraph, None)?;
+    let table = crate::egraph::cert_table::scan_replay_table(
+        &[&scan_sets[rs_key]], Level::TokenSymbolic,
+    );
     let mut dags = Vec::with_capacity(root_names.len());
     for name in root_names {
         let Some(affine_ec) = lookup_named_root(&sess.egraph, FuncId::RimeTokenRoot, name) else {
@@ -1050,16 +1079,14 @@ pub fn native_derive_scan_token(
             dags.push(None);
             continue;
         };
-        let (dag, _) = reconstruct_native_checked_dag(&sess.egraph, &bundle, cls, &res.chosen_by_class)
-            .map_err(AlgebraError::ExtractionFailed)?;
-        let _ = validate_checked_token_dag(&dag)?;
-        dags.push(Some(dag));
+        dags.push(Some(scan_proposal(
+            &sess, &bundle, cls, &res.chosen_by_class, name, Language::Token, &table,
+        )?));
     }
     Ok((report, dags))
 }
 
-/// Native chunked-scan derivation & extraction (replaces `derive_scan_chunk`).
-#[allow(clippy::too_many_arguments)]
+/// Return the selected scan after replay. Use the richer entry point for admission.
 pub fn native_derive_scan_chunk(
     chunk_spec: ChunkSpec,
     price_spec: &ChunkPriceSpec,
@@ -1068,11 +1095,49 @@ pub fn native_derive_scan_chunk(
     exact_step_budget: usize,
     oracle_cfg: NativeOracleConfig<'_>,
 ) -> Result<NativeChunkDeriveResult, AlgebraError> {
+    Ok(native_derive_scan_chunk_with_replay(
+        chunk_spec, price_spec, job, checked, exact_step_budget, oracle_cfg,
+    )?.extraction)
+}
+
+pub fn native_derive_scan_chunk_with_replay(
+    chunk_spec: ChunkSpec,
+    price_spec: &ChunkPriceSpec,
+    job: &TypedRegionJob,
+    checked: bool,
+    exact_step_budget: usize,
+    oracle_cfg: NativeOracleConfig<'_>,
+) -> Result<ChunkProposal, AlgebraError> {
     let mut sess = NativeSession::new();
-    sess.ingest_region_job(job)
+    let mut assertions = Vec::new();
+    let mut inputs = Vec::new();
+    for seed in &job.seeds {
+        if let TypedSeed::Set { func, args, val } = seed
+            && matches!(func, FuncId::RowsOf | FuncId::ColumnsOf | FuncId::Stateful)
+        {
+            assertions.push((*func, args, *val));
+        } else {
+            inputs.push(seed.clone());
+        }
+    }
+    sess.ingest_delta(&job.nodes, &inputs, &job.roots)
         .map_err(AlgebraError::ExtractionFailed)?;
     let sized = sess.egraph.total_rows();
     let (node_limit, iter_limit) = job.saturation.checked_limits(sized, job.depth)?;
+    let extents = [
+        (chunk_spec.tokens, price_spec.tokens), (chunk_spec.keys, price_spec.keys),
+        (chunk_spec.values, price_spec.values), (chunk_spec.apart, price_spec.apart),
+        (chunk_spec.readout_stride, price_spec.readout_stride),
+    ];
+    if chunk_spec.across != price_spec.across
+        || chunk_spec.scalar != (price_spec.decay_keys == 1)
+        || (!chunk_spec.scalar && price_spec.decay_keys != price_spec.keys)
+        || price_spec.readout_stride == 0
+        || !price_spec.tokens.is_multiple_of(price_spec.readout_stride)
+        || extents.iter().any(|&(n, size)| usize::try_from(n) != Ok(size))
+    {
+        return Err(AlgebraError::ExtractionFailed("scan and pricing extents disagree".into()));
+    }
     let chunk_pair = cached_chunk_rulesets(chunk_spec)
         .map_err(|err| AlgebraError::ExtractionFailed(err.to_owned()))?;
     let (ref id_rs, ref sh_rs) = *chunk_pair;
@@ -1102,6 +1167,14 @@ pub fn native_derive_scan_chunk(
     let mut c_st = 0u32;
     let _ = saturate_ruleset(&mut sess.egraph, st_rs, &mut c_st, usize::MAX, usize::MAX, &mut buf);
 
+    for (func, args, index) in assertions {
+        let derived = sess.lookup_i64_nodes(func, args).map_err(AlgebraError::ExtractionFailed)?;
+        if !matches!(job.nodes.get(index), Some(TypedNodeDef::Int(v)) if Some(*v) == derived) {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "scan {func:?} assertion disagrees with derived extents or state"
+            )));
+        }
+    }
     let facts = NativePricingFacts::from_egraph(&sess.egraph);
     let (bundle, chunk_works) =
         build_native_priced_chunk_graph(&sess.egraph, &facts, price_spec, Some("root"))?;
@@ -1134,99 +1207,36 @@ pub fn native_derive_scan_chunk(
     let greedy = greedy
         .ok_or_else(|| AlgebraError::ExtractionFailed("Chunk greedy extraction failed".into()))?;
 
-    let mut verdict_telemetry = VerdictTelemetry::default();
-    if checked {
-        let mut evaluator = ChunkCriticalPathEvaluator::new(&bundle.graph, price_spec, &chunk_works);
-        let bnb_failed = PricingFailure::default();
-        let exact_out = extract_exact_dag_monotone_slice(
-            &bundle.graph,
-            root_cls,
-            exact_step_budget,
-            evaluator.can_prune(),
-            greedy.clone(),
-            |chosen, nodes, len, out| evaluator.eval_into(chosen, &nodes[..len], root_cls, out),
-            |chosen, _nodes| {
-                bnb_failed.cost(
-                    price_spec
-                        .price_dag_work_and_cost(&bundle.graph, &chunk_works, chosen, root_cls)
-                        .map(|(_, c)| c),
-                )
-            },
-        );
-        evaluator.failure()?;
-        bnb_failed.checked()?;
-        match exact_out
-            .ok_or_else(|| AlgebraError::ExtractionFailed("Chunk exact oracle returned None".into()))?
-        {
-            ExactExtraction::Solved(opt) => {
-                let (_, opt_cost) = price_spec.check_dag_work_and_cost(
-                    &bundle.graph,
-                    &chunk_works,
-                    &opt.chosen_by_class,
-                    root_cls,
-                )?;
-                if greedy.total_cost.is_dearer_than(&opt_cost) {
-                    return Err(AlgebraError::GreedyDearerThanExact {
-                        greedy: greedy.total_cost.levels[0].valued(),
-                        exact: opt_cost.levels[0].valued(),
-                    });
-                }
-            }
-            ExactExtraction::NeedsExternalMilp {
-                greedy_fallback,
-                milp,
-            } => {
-                let oracle = oracle_cfg.oracle.ok_or_else(|| {
-                    AlgebraError::ExtractionFailed(
-                        "Chunk checked extraction exceeded B&B budget without MilpOracle".into(),
-                    )
-                })?;
-                let (critical_work, greedy_cost) = price_spec.check_dag_work_and_cost(
-                    &bundle.graph,
-                    &chunk_works,
-                    &greedy_fallback.chosen_by_class,
-                    root_cls,
-                )?;
-                let mut milp_session = MilpSession::new_chunk(
-                    bundle.graph.clone(),
-                    chunk_works.clone(),
-                    price_spec.clone(),
-                    root_cls,
-                    true,
-                    greedy_fallback,
-                    greedy_cost,
-                    critical_work,
-                    milp,
-                )?;
-                let (_, tel) = milp_session.solve_choices_with_oracle(
-                    oracle,
-                    oracle_cfg.options,
-                    oracle_cfg.cache.map(|c| c as &dyn VerdictCache),
-                )?;
-                verdict_telemetry = tel;
-            }
-        }
-    }
-
-    let (dag, _) = reconstruct_native_checked_dag(
-        &sess.egraph,
-        &bundle,
-        root_cls,
-        &greedy.chosen_by_class,
-    )
-    .map_err(AlgebraError::ExtractionFailed)?;
-    let _ = validate_checked_chunk_dag(&dag)?;
-    let (critical_work, _) = price_spec.check_dag_work_and_cost(
-        &bundle.graph,
-        &chunk_works,
-        &greedy.chosen_by_class,
-        root_cls,
+    let selected = select_dag(
+        &bundle.graph, root_cls, greedy, checked.then_some((true, exact_step_budget)), oracle_cfg,
+        &ChunkCertPricing {
+            graph: &bundle.graph, chunk_works: &chunk_works,
+            cspec: price_spec, root_class: root_cls,
+        },
+        |seed, model| MilpSession::new_chunk(
+            bundle.graph.clone(), chunk_works.clone(), price_spec.clone(),
+            root_cls, checked, seed, model,
+        ),
     )?;
-    Ok(NativeChunkDeriveResult {
-        report,
-        dag,
-        critical_work,
-        verdict_telemetry,
+    let table = crate::egraph::cert_table::scan_replay_table(
+        &[id_rs, sh_rs, st_rs], Level::ChunkAlgebraic,
+    );
+    let ScanProposal { dag, replay_verdict } = scan_proposal(
+        &sess, &bundle, root_cls, &selected.choices, "root", Language::Chunk, &table,
+    )?;
+    let (critical_work, total_cost) = price_spec.check_dag_work_and_cost(
+        &bundle.graph, &chunk_works, &selected.choices, root_cls,
+    )?;
+    if total_cost.levels.iter().any(|level| !level.valued().is_finite()) {
+        return Err(AlgebraError::ExtractionFailed("selected scan has unresolved work".into()));
+    }
+    Ok(ChunkProposal {
+        extraction: NativeChunkDeriveResult {
+            report, dag, critical_work, verdict_telemetry: selected.telemetry,
+        },
+        total_cost,
+        certified_global: checked,
+        replay_verdict,
     })
 }
 
@@ -1668,7 +1678,6 @@ mod tests {
     use super::*;
     use crate::ast::{Expr, RuleSpec};
     use crate::egraph::compile::compile_runtime_native_ruleset;
-    use crate::egraph::session::{TypedNodeDef, TypedSeed};
     use crate::engine::DEFAULT_SATURATION;
     use crate::pricing::{
         LeafPriceInfo, ParamPriceInfo, PriceSchedule, RegionPriceSpec, ShapedParamKind,
@@ -1710,6 +1719,111 @@ mod tests {
     }
 
     #[test]
+    fn calibrated_shared_dag_beats_the_separate_greedy_incumbent() {
+        use crate::pricing::RegionRawWorkEvaluator;
+        use crate::extract::extract_exact_dag_monotone_slice;
+        for scale in [0.75, 1.0, 1.5] {
+            let mut spec = test_price_spec(0, vec![]);
+            spec.target = spec.target.with_fused_scale(scale).unwrap();
+            let mut graph = crate::extract::ExtractGraph::new(4, 2);
+            let mut works = Vec::new();
+            for (class, children, n) in [
+                (0, vec![1, 2], 0.0), (1, vec![], 7.0), (1, vec![3], 1.0),
+                (2, vec![], 7.0), (2, vec![3], 1.0), (3, vec![], 10.0),
+            ] {
+                let work = Work { operations: n * 1e9, ..Work::default() };
+                let extra = if class == 0 { 1e-7 } else { 0.0 };
+                graph.add_node(class, "node", children, spec.work_to_cost(&work, extra, false)).unwrap();
+                works.push((work, false, extra));
+            }
+            let price = |ids: &[usize]| spec.sum_nodes_to_cost(&works, ids).unwrap();
+            let greedy = extract_greedy_dag_with(&graph, 0, price).unwrap();
+            assert_eq!(greedy.chosen_nodes, [0, 1, 3]);
+            let mut evaluator = RegionRawWorkEvaluator::new(&spec, &works);
+            let ExactExtraction::Solved(winner) = extract_exact_dag_monotone_slice(
+                &graph, 0, 1000, evaluator.can_prune(), greedy.clone(),
+                |_, nodes, len, out| evaluator.eval_into(&nodes[..len], out), |_, nodes| price(nodes),
+            ).unwrap() else { panic!() };
+            assert_eq!(winner.chosen_nodes, [0, 2, 4, 5]);
+            assert_eq!(winner.total_cost, price(&[0, 2, 4, 5]));
+            let pricing = RegionCertPricing { graph: &graph, region_works: &works, spec: &spec, root_class: 0 };
+            for (candidate, expected) in [(&greedy, false), (&winner, true)] {
+                let verdict = certify_globally_optimal(
+                    &graph, 0, &candidate.chosen_by_class, &candidate.total_cost,
+                    None, None, 1000, 1000, &pricing,
+                ).unwrap();
+                assert_eq!(verdict == crate::milp::Optimality::Certified, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn carry_prices_registered_ops_downstream_of_a_declared_state_leaf() {
+        let mut spec = test_price_spec(1, vec![ParamPriceInfo::test_binding("exp", Some(("unary", "exp")))]);
+        spec.schedule = PriceSchedule::Carry;
+        let job = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Int(0), TypedNodeDef::Int(1),
+                TypedNodeDef::Str("exp".into()),
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::TermUnary, children: vec![3, 2, 0] },
+                TypedNodeDef::Ctor { ctor: CtorId::TermUnary, children: vec![4, 2, 0] },
+            ],
+            seeds: vec![TypedSeed::Set { func: FuncId::Reads, args: vec![3], val: 1 }],
+            roots: vec![("main".into(), 5)],
+            equations: 2, depth: 2, admitted_rulesets: vec![],
+            saturation: DEFAULT_SATURATION,
+        };
+        let price = |spec: &RegionPriceSpec| native_price_traced_region(&job, spec, Some("main"), 0.0);
+        let priced = price(&spec).unwrap();
+        assert!(priced.total_seq_work.exponentials > 0.0);
+        assert!(priced.total_cost.levels[0].valued() > 0.0);
+        assert_eq!(priced.total_work.exponentials, 0.0);
+        spec.params[0].prim_name = "optimization_barrier".into();
+        assert!(price(&spec).is_err());
+    }
+
+    #[test]
+    fn frozen_dot_types_determine_work_without_matching_hints() {
+        let mut spec = test_price_spec(2, vec![ParamPriceInfo {
+            prim_name: "dot_general".into(),
+            product: Some(crate::pricing::ProductParamInfo {
+                lhs_contracted: vec![1], rhs_contracted: vec![0],
+                lhs_batch: vec![], rhs_batch: vec![],
+                lhs_dtype: "bfloat16".into(), rhs_dtype: "bfloat16".into(),
+                made_dtype: "bfloat16".into(), dot_arith: None, dot_tpu_preset: None,
+                precision_names: vec!["default".into()], asks_default: true,
+            }),
+            registered_op: None, op_checked: false, reduce_axes: vec![],
+            convert_new_dtype: None, reduce_precision_bits: None, int_pow_exponent: None,
+            shaped_kind: ShapedParamKind::Other, shaped_dims: vec![], shaped_axes: vec![],
+        }]);
+        for (index, leaf) in &mut spec.leaves {
+            leaf.dtype = "bfloat16".into();
+            leaf.shape = if *index == 0 { vec![32, 64] } else { vec![64, 128] };
+        }
+        spec.expected_roots = Some(vec![(Some(vec![32, 128]), Some("bfloat16".into()))]);
+        let mut job = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Int(0), TypedNodeDef::Int(1),
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![1] },
+                TypedNodeDef::Ctor { ctor: CtorId::TermDot, children: vec![2, 3, 0] },
+                TypedNodeDef::IntVec(vec![32, 32]),
+            ],
+            roots: vec![("main".into(), 4)],
+            equations: 1, depth: 1, admitted_rulesets: vec![], seeds: vec![],
+            saturation: DEFAULT_SATURATION,
+        };
+        let priced = native_price_traced_region(&job, &spec, Some("main"), 0.0).unwrap();
+        assert_eq!(priced.total_work.kernels, 1.0);
+        assert_eq!(priced.total_work.flops, 2.0 * 32.0 * 64.0 * 128.0);
+        assert_eq!(priced.total_work.shared_bytes, 2.0 * (32.0 + 128.0) * 64.0);
+        job.seeds.push(TypedSeed::Set { func: FuncId::Shape, args: vec![2], val: 5 });
+        assert!(native_price_traced_region(&job, &spec, Some("main"), 0.0).is_err());
+    }
+
+    #[test]
     fn named_nonrepresentative_source_after_input_union_produces_reorders_not_exact_self_proof() {
         // Leaf 0 (`a`) and Leaf 1 (`b`) are unioned via an InputUnion (making `a` the class
         // representative). The named root `"main"` binds the NON-representative `b`. Extraction
@@ -1731,12 +1845,19 @@ mod tests {
                 TypedNodeDef::Ctor { ctor: CtorId::TermBundle, children: vec![4] }, // 5: bundle([b])
             ],
             seeds: vec![TypedSeed::Union { lhs: 2, rhs: 3 }],
-            roots: vec![("main".into(), 3), ("bundled".into(), 5)],
+            roots: vec![("main".into(), 3), ("bundled".into(), 5), ("lhs".into(), 2)],
             equations: 2,
             depth: 1,
             admitted_rulesets: Vec::new(),
             saturation: DEFAULT_SATURATION,
         };
+        let status = native_check_equivalences(
+            &job, &[], &[("main".into(), "lhs".into())], &build_term_contract(&spec, None, true).unwrap(),
+        ).unwrap();
+        assert!(matches!(status.as_slice(), [EquivalenceStatus::Conditional {
+            level: Level::Reorders, unions: 1, ..
+        }]));
+        assert!(!status[0].is_proved_unconditional());
         for root in ["main", "bundled"] {
             let res = native_saturate_and_extract_region_full(
                 &job,
@@ -1754,6 +1875,7 @@ mod tests {
                 NativeOracleConfig::default(),
             )
             .expect("extraction must succeed");
+            assert!(!res.replay_verdict.is_proved_unconditional());
             match res.replay_verdict {
                 ReplayOutcome::Proved(v) => {
                     assert_eq!(v.claim_levels, vec![Level::Reorders]);
@@ -1801,6 +1923,34 @@ mod tests {
         assert!(res.replay_verdict.is_proved_unconditional());
         assert_eq!(res.per_root_replay_verdicts.len(), 1);
         assert_eq!(res.per_root_replay_verdicts[0][0].status_str(), "exact");
+    }
+
+    #[test]
+    fn scan_proposals_bind_the_frozen_source_and_replay_the_selected_root() {
+        let job = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Int(0),
+                TypedNodeDef::Ctor { ctor: CtorId::TokenValue, children: vec![0] },
+                TypedNodeDef::Ctor { ctor: CtorId::TokenState, children: vec![] },
+                TypedNodeDef::Ctor { ctor: CtorId::TokenApplied, children: vec![2, 1] },
+                TypedNodeDef::Ctor { ctor: CtorId::FormOf, children: vec![3] },
+            ],
+            roots: vec![("read".into(), 4)],
+            seeds: vec![],
+            equations: 4,
+            depth: 3,
+            admitted_rulesets: vec![],
+            saturation: DEFAULT_SATURATION,
+        };
+        let (_, proposals) = native_derive_scan_token_with_replay(
+            false, &job, None, &["read".into()],
+        ).unwrap();
+        let proposal = proposals[0].as_ref().unwrap();
+        assert_eq!(proposal.dag.ops[proposal.dag.root], crate::validate::CheckedOp::AffineApplied);
+        assert!(proposal.replay_verdict.requires_numerical_check());
+        let ReplayOutcome::Proved(v) = &proposal.replay_verdict else { panic!() };
+        assert_eq!(v.claim_levels, vec![Level::TokenSymbolic]);
+        assert!(v.rule_steps > 0);
     }
 
     #[test]
@@ -1880,32 +2030,8 @@ mod tests {
             .stack_size(512 * 1024)
             .spawn(move || {
                 let params = vec![
-                    ParamPriceInfo {
-                        prim_name: "add".into(),
-                        registered_op: Some(("binary".into(), "add".into())),
-                        op_checked: true,
-                        reduce_axes: Vec::new(),
-                        convert_new_dtype: None,
-                        reduce_precision_bits: None,
-                        int_pow_exponent: None,
-                        product: None,
-                        shaped_kind: ShapedParamKind::Other,
-                        shaped_dims: Vec::new(),
-                        shaped_axes: Vec::new(),
-                    },
-                    ParamPriceInfo {
-                        prim_name: "exp".into(),
-                        registered_op: Some(("unary".into(), "exp".into())),
-                        op_checked: true,
-                        reduce_axes: Vec::new(),
-                        convert_new_dtype: None,
-                        reduce_precision_bits: None,
-                        int_pow_exponent: None,
-                        product: None,
-                        shaped_kind: ShapedParamKind::Other,
-                        shaped_dims: Vec::new(),
-                        shaped_axes: Vec::new(),
-                    },
+                    ParamPriceInfo::test_binding("add", Some(("binary", "add"))),
+                    ParamPriceInfo::test_binding("exp", Some(("unary", "exp"))),
                 ];
                 let mut spec = test_price_spec(2, params);
                 spec.leaves.get_mut(&1).unwrap().outside_work = Some(Work {
@@ -2043,19 +2169,7 @@ mod tests {
         assert_eq!(sess.egraph.term_vecs[tv_second].orig_enodes, vec![neg_b_e]);
 
         // Price leaf b as dearer than leaf a so extraction from `"second"` picks neg(a).
-        let params = vec![ParamPriceInfo {
-            prim_name: "neg".into(),
-            registered_op: Some(("unary".into(), "neg".into())),
-            op_checked: true,
-            reduce_axes: Vec::new(),
-            convert_new_dtype: None,
-            reduce_precision_bits: None,
-            int_pow_exponent: None,
-            product: None,
-            shaped_kind: ShapedParamKind::Other,
-            shaped_dims: Vec::new(),
-            shaped_axes: Vec::new(),
-        }];
+        let params = vec![ParamPriceInfo::test_binding("neg", Some(("unary", "neg")))];
         let mut spec = test_price_spec(2, params);
         spec.leaves.get_mut(&1).unwrap().outside_work = Some(Work {
             flops: 1_000_000.0,
@@ -2442,19 +2556,7 @@ mod tests {
             FactWitness::InputSeed { seed_idx: u32::MAX },
         );
         let mut rs_spec = test_price_spec(2, Vec::new());
-        rs_spec.params.push(ParamPriceInfo {
-            prim_name: "dot".into(),
-            registered_op: Some(("dot_general".into(), "dot_general".into())),
-            op_checked: true,
-            reduce_axes: Vec::new(),
-            convert_new_dtype: None,
-            reduce_precision_bits: None,
-            int_pow_exponent: None,
-            product: None,
-            shaped_kind: ShapedParamKind::Other,
-            shaped_dims: Vec::new(),
-            shaped_axes: Vec::new(),
-        });
+        rs_spec.params.push(ParamPriceInfo::test_binding("dot", Some(("dot_general", "dot_general"))));
         let rs_facts = NativePricingFacts::from_egraph(&rs_sess.egraph);
         let rs_bundle =
             build_native_priced_term_graph(&rs_sess.egraph, &rs_facts, &rs_spec, Some("derive"))

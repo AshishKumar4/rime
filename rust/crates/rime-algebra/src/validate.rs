@@ -40,182 +40,103 @@ impl From<Rejected> for ValidationError {
     }
 }
 
-/// Parses a `TermBinary` symbol (JAX binary primitive, contracted FMA alias, or `rescale`).
-pub fn parse_binary_prim(sym: &str) -> Option<BinaryPrim> {
-    match sym {
-        "add" => Some(BinaryPrim::Add),
-        "sub" => Some(BinaryPrim::Sub),
-        "mul" => Some(BinaryPrim::Mul),
-        "div" => Some(BinaryPrim::Div),
-        "max" => Some(BinaryPrim::Max),
-        "min" => Some(BinaryPrim::Min),
-        "atan2" => Some(BinaryPrim::Atan2),
-        "rem" => Some(BinaryPrim::Rem),
-        "nextafter" => Some(BinaryPrim::Nextafter),
-        "pow" => Some(BinaryPrim::Pow),
-        "and" => Some(BinaryPrim::And),
-        "or" => Some(BinaryPrim::Or),
-        "xor" => Some(BinaryPrim::Xor),
-        "fadd" => Some(BinaryPrim::Fadd),
-        "fsub" => Some(BinaryPrim::Fsub),
-        "fmul" => Some(BinaryPrim::Fmul),
-        "rescale" => Some(BinaryPrim::Rescale),
-        _ => None,
-    }
+// Keep parsing, printing and the replay table's variable expansion exhaustive
+// over exactly the same checked primitive symbols.
+macro_rules! primitive_family {
+    ($kind:ident, $ctor:ident, $parse:ident, $name:ident, $all:ident,
+        $($variant:ident => $symbol:literal),+ $(,)?) => {
+        pub fn $parse(symbol: &str) -> Option<$kind> {
+            match symbol {
+                $($symbol => Some($kind::$variant),)+
+                _ => None,
+            }
+        }
+
+        pub const fn $name(prim: $kind) -> &'static str {
+            match prim { $($kind::$variant => $symbol,)+ }
+        }
+
+        pub(crate) const $all: &[(&str, CheckedOp)] = &[
+            $(($symbol, CheckedOp::$ctor($kind::$variant)),)+
+        ];
+    };
 }
 
-/// Canonical string symbol for a [`BinaryPrim`].
-pub const fn binary_prim_str(prim: BinaryPrim) -> &'static str {
-    match prim {
-        BinaryPrim::Add => "add",
-        BinaryPrim::Sub => "sub",
-        BinaryPrim::Mul => "mul",
-        BinaryPrim::Div => "div",
-        BinaryPrim::Max => "max",
-        BinaryPrim::Min => "min",
-        BinaryPrim::Atan2 => "atan2",
-        BinaryPrim::Rem => "rem",
-        BinaryPrim::Nextafter => "nextafter",
-        BinaryPrim::Pow => "pow",
-        BinaryPrim::And => "and",
-        BinaryPrim::Or => "or",
-        BinaryPrim::Xor => "xor",
-        BinaryPrim::Fadd => "fadd",
-        BinaryPrim::Fsub => "fsub",
-        BinaryPrim::Fmul => "fmul",
-        BinaryPrim::Rescale => "rescale",
-    }
-}
+primitive_family!(
+    BinaryPrim, TermBinary, parse_binary_prim, binary_prim_str, ALL_BINARY_VARIANTS,
+    Add => "add",
+    Sub => "sub",
+    Mul => "mul",
+    Div => "div",
+    Max => "max",
+    Min => "min",
+    Atan2 => "atan2",
+    Rem => "rem",
+    Nextafter => "nextafter",
+    Pow => "pow",
+    And => "and",
+    Or => "or",
+    Xor => "xor",
+    Fadd => "fadd",
+    Fsub => "fsub",
+    Fmul => "fmul",
+    Rescale => "rescale",
+);
 
-/// Parses a `TermCompare` symbol.
-pub fn parse_compare_prim(sym: &str) -> Option<ComparePrim> {
-    match sym {
-        "lt" => Some(ComparePrim::Lt),
-        "le" => Some(ComparePrim::Le),
-        "eq" => Some(ComparePrim::Eq),
-        "ne" => Some(ComparePrim::Ne),
-        "ge" => Some(ComparePrim::Ge),
-        "gt" => Some(ComparePrim::Gt),
-        _ => None,
-    }
-}
+primitive_family!(
+    ComparePrim, TermCompare, parse_compare_prim, compare_prim_str, ALL_COMPARE_VARIANTS,
+    Lt => "lt",
+    Le => "le",
+    Eq => "eq",
+    Ne => "ne",
+    Ge => "ge",
+    Gt => "gt",
+);
 
-/// Canonical string symbol for a [`ComparePrim`].
-pub const fn compare_prim_str(prim: ComparePrim) -> &'static str {
-    match prim {
-        ComparePrim::Lt => "lt",
-        ComparePrim::Le => "le",
-        ComparePrim::Eq => "eq",
-        ComparePrim::Ne => "ne",
-        ComparePrim::Ge => "ge",
-        ComparePrim::Gt => "gt",
-    }
-}
+primitive_family!(
+    UnaryPrim, TermUnary, parse_unary_prim, unary_prim_str, ALL_UNARY_VARIANTS,
+    Sign => "sign",
+    IntegerPow => "integer_pow",
+    Square => "square",
+    ErfInv => "erf_inv",
+    IsFinite => "is_finite",
+    OptimizationBarrier => "optimization_barrier",
+    BitcastConvertType => "bitcast_convert_type",
+    Neg => "neg",
+    Abs => "abs",
+    Exp => "exp",
+    Exp2 => "exp2",
+    Log => "log",
+    Log2 => "log2",
+    Log1p => "log1p",
+    Expm1 => "expm1",
+    Sqrt => "sqrt",
+    Rsqrt => "rsqrt",
+    Tanh => "tanh",
+    Logistic => "logistic",
+    Sin => "sin",
+    Cos => "cos",
+    Erf => "erf",
+    Floor => "floor",
+    Ceil => "ceil",
+    Round => "round",
+    Not => "not",
+);
 
-/// Parses a `TermUnary` symbol.
-pub fn parse_unary_prim(sym: &str) -> Option<UnaryPrim> {
-    match sym {
-        "sign" => Some(UnaryPrim::Sign),
-        "integer_pow" => Some(UnaryPrim::IntegerPow),
-        "square" => Some(UnaryPrim::Square),
-        "erf_inv" => Some(UnaryPrim::ErfInv),
-        "is_finite" => Some(UnaryPrim::IsFinite),
-        "optimization_barrier" => Some(UnaryPrim::OptimizationBarrier),
-        "bitcast_convert_type" => Some(UnaryPrim::BitcastConvertType),
-        "neg" => Some(UnaryPrim::Neg),
-        "abs" => Some(UnaryPrim::Abs),
-        "exp" => Some(UnaryPrim::Exp),
-        "exp2" => Some(UnaryPrim::Exp2),
-        "log" => Some(UnaryPrim::Log),
-        "log2" => Some(UnaryPrim::Log2),
-        "log1p" => Some(UnaryPrim::Log1p),
-        "expm1" => Some(UnaryPrim::Expm1),
-        "sqrt" => Some(UnaryPrim::Sqrt),
-        "rsqrt" => Some(UnaryPrim::Rsqrt),
-        "tanh" => Some(UnaryPrim::Tanh),
-        "logistic" => Some(UnaryPrim::Logistic),
-        "sin" => Some(UnaryPrim::Sin),
-        "cos" => Some(UnaryPrim::Cos),
-        "erf" => Some(UnaryPrim::Erf),
-        "floor" => Some(UnaryPrim::Floor),
-        "ceil" => Some(UnaryPrim::Ceil),
-        "round" => Some(UnaryPrim::Round),
-        "not" => Some(UnaryPrim::Not),
-        _ => None,
-    }
-}
+primitive_family!(
+    ShapedPrim, TermShaped, parse_shaped_prim, shaped_prim_str, ALL_SHAPED_VARIANTS,
+    BroadcastInDim => "broadcast_in_dim",
+    Reshape => "reshape",
+    Transpose => "transpose",
+    Squeeze => "squeeze",
+);
 
-/// Canonical string symbol for a [`UnaryPrim`].
-pub const fn unary_prim_str(prim: UnaryPrim) -> &'static str {
-    match prim {
-        UnaryPrim::Sign => "sign",
-        UnaryPrim::IntegerPow => "integer_pow",
-        UnaryPrim::Square => "square",
-        UnaryPrim::ErfInv => "erf_inv",
-        UnaryPrim::IsFinite => "is_finite",
-        UnaryPrim::OptimizationBarrier => "optimization_barrier",
-        UnaryPrim::BitcastConvertType => "bitcast_convert_type",
-        UnaryPrim::Neg => "neg",
-        UnaryPrim::Abs => "abs",
-        UnaryPrim::Exp => "exp",
-        UnaryPrim::Exp2 => "exp2",
-        UnaryPrim::Log => "log",
-        UnaryPrim::Log2 => "log2",
-        UnaryPrim::Log1p => "log1p",
-        UnaryPrim::Expm1 => "expm1",
-        UnaryPrim::Sqrt => "sqrt",
-        UnaryPrim::Rsqrt => "rsqrt",
-        UnaryPrim::Tanh => "tanh",
-        UnaryPrim::Logistic => "logistic",
-        UnaryPrim::Sin => "sin",
-        UnaryPrim::Cos => "cos",
-        UnaryPrim::Erf => "erf",
-        UnaryPrim::Floor => "floor",
-        UnaryPrim::Ceil => "ceil",
-        UnaryPrim::Round => "round",
-        UnaryPrim::Not => "not",
-    }
-}
-
-/// Parses a `TermShaped` symbol.
-pub fn parse_shaped_prim(sym: &str) -> Option<ShapedPrim> {
-    match sym {
-        "broadcast_in_dim" => Some(ShapedPrim::BroadcastInDim),
-        "reshape" => Some(ShapedPrim::Reshape),
-        "transpose" => Some(ShapedPrim::Transpose),
-        "squeeze" => Some(ShapedPrim::Squeeze),
-        _ => None,
-    }
-}
-
-/// Canonical string symbol for a [`ShapedPrim`].
-pub const fn shaped_prim_str(prim: ShapedPrim) -> &'static str {
-    match prim {
-        ShapedPrim::BroadcastInDim => "broadcast_in_dim",
-        ShapedPrim::Reshape => "reshape",
-        ShapedPrim::Transpose => "transpose",
-        ShapedPrim::Squeeze => "squeeze",
-    }
-}
-
-/// Parses a `TermReduce` monoid symbol (`"sum"`, `"max"`, `"min"`).
-pub fn parse_reduce_prim(monoid: &str) -> Option<ReducePrim> {
-    match monoid {
-        "sum" => Some(ReducePrim::Sum),
-        "max" => Some(ReducePrim::Max),
-        "min" => Some(ReducePrim::Min),
-        _ => None,
-    }
-}
-
-/// Canonical monoid string for a [`ReducePrim`].
-pub const fn reduce_prim_str(prim: ReducePrim) -> &'static str {
-    match prim {
-        ReducePrim::Sum => "sum",
-        ReducePrim::Max => "max",
-        ReducePrim::Min => "min",
-    }
-}
+primitive_family!(
+    ReducePrim, TermReduce, parse_reduce_prim, reduce_prim_str, ALL_REDUCE_VARIANTS,
+    Sum => "sum",
+    Max => "max",
+    Min => "min",
+);
 
 /// Returns the canonical primitive or monoid symbol embedded inside a prim-bearing [`CheckedOp`],
 /// or `None` for constructors without an embedded symbol.
@@ -328,27 +249,10 @@ fn parse_registered_binary(sym: &str) -> Option<BinaryPrim> {
     }
 }
 
-fn resolve_param_prim(p: &ParamPriceInfo) -> Option<ParamPrim> {
-    if p.op_checked {
-        let (kind, sym) = p.registered_op.as_ref()?;
-        return match kind.as_str() {
-            "binary" => {
-                if sym == "add" && p.prim_name == "add_any" {
-                    Some(ParamPrim::AddAny)
-                } else {
-                    parse_registered_binary(sym).map(ParamPrim::Binary)
-                }
-            }
-            "comparison" => parse_compare_prim(sym).map(ParamPrim::Compare),
-            "unary" => parse_unary_prim(sym).map(ParamPrim::Unary),
-            "shape" => parse_shaped_prim(sym).map(ParamPrim::Shaped),
-            "reduction" => parse_reduce_prim(sym).map(ParamPrim::Reduce),
-            "cast" if sym == "convert_element_type" => Some(ParamPrim::Convert),
-            "product" if sym == "dot_general" => Some(ParamPrim::Dot),
-            _ => None,
-        };
-    }
-    match p.prim_name.as_str() {
+/// Resolve the sole work-table name and verify its registration by object
+/// identity. Tangent addition and reduction monoids have distinct symbols.
+pub(crate) fn resolve_param_prim(p: &ParamPriceInfo) -> Option<ParamPrim> {
+    let prim = match p.prim_name.as_str() {
         "add_any" => Some(ParamPrim::AddAny),
         "convert_element_type" => Some(ParamPrim::Convert),
         "dot_general" => Some(ParamPrim::Dot),
@@ -360,7 +264,24 @@ fn resolve_param_prim(p: &ParamPriceInfo) -> Option<ParamPrim> {
             .or_else(|| parse_registered_binary(other).map(ParamPrim::Binary))
             .or_else(|| parse_compare_prim(other).map(ParamPrim::Compare))
             .or_else(|| parse_unary_prim(other).map(ParamPrim::Unary)),
+    }?;
+    if p.op_checked {
+        let (kind, symbol) = p.registered_op.as_ref()?;
+        let expected = match prim {
+            ParamPrim::AddAny => ("binary", "add"),
+            ParamPrim::Binary(op) => ("binary", binary_prim_str(op)),
+            ParamPrim::Compare(op) => ("comparison", compare_prim_str(op)),
+            ParamPrim::Unary(op) => ("unary", unary_prim_str(op)),
+            ParamPrim::Shaped(op) => ("shape", shaped_prim_str(op)),
+            ParamPrim::Reduce(op) => ("reduction", reduce_prim_str(op)),
+            ParamPrim::Convert => ("cast", "convert_element_type"),
+            ParamPrim::Dot => ("product", "dot_general"),
+        };
+        if (kind.as_str(), symbol.as_str()) != expected {
+            return None;
+        }
     }
+    Some(prim)
 }
 
 fn build_param_contract(p: &ParamPriceInfo, dtypes: &mut DtypeInterner) -> ParamContract {
@@ -434,7 +355,7 @@ fn build_term_contract_parts(
     trailing_roots: bool,
     markers: bool,
     allowed_state_sides: Option<&[u8]>,
-) -> Result<TermContract, ValidationError> {
+) -> Result<(TermContract, Vec<String>), ValidationError> {
     let mut dtypes = DtypeInterner::new();
 
     let mut leaves = Vec::with_capacity(raw_leaves.len());
@@ -528,7 +449,7 @@ fn build_term_contract_parts(
         None => None,
     };
 
-    Ok(TermContract {
+    Ok((TermContract {
         dtypes: dtypes.infos,
         bool_dtype: dtypes.bool_id,
         leaves,
@@ -540,7 +461,7 @@ fn build_term_contract_parts(
         rescaled,
         markers,
         root_sides,
-    })
+    }, dtypes.names))
 }
 
 /// Builds a frozen [`kernel::TermContract`] directly from [`RegionPriceSpec`].
@@ -549,6 +470,14 @@ pub fn build_term_contract(
     expected_root_override: Option<&[ExpectedRootSpec]>,
     trailing_roots: bool,
 ) -> Result<TermContract, ValidationError> {
+    Ok(named_term_contract(spec, expected_root_override, trailing_roots)?.0)
+}
+
+pub(crate) fn named_term_contract(
+    spec: &RegionPriceSpec,
+    expected_root_override: Option<&[ExpectedRootSpec]>,
+    trailing_roots: bool,
+) -> Result<(TermContract, Vec<String>), ValidationError> {
     build_term_contract_parts(
         &spec.leaves,
         &spec.params,
@@ -569,7 +498,7 @@ pub fn build_term_contract_for_equivalence(
     params: &[ParamPriceInfo],
     literals: &[(Vec<usize>, String)],
 ) -> Result<TermContract, ValidationError> {
-    build_term_contract_parts(leaves, params, literals, &[], &[], None, true, false, None)
+    Ok(build_term_contract_parts(leaves, params, literals, &[], &[], None, true, false, None)?.0)
 }
 
 /// Validates an extracted `Term` [`CheckedDag`] against `spec` using the Lean-proved
@@ -665,58 +594,10 @@ mod tests {
     #[test]
     fn adapter_maps_add_any_pow_extended_eq_and_unusable_foreign_slot_through_kernel() {
         let params = vec![
-            ParamPriceInfo {
-                prim_name: "add_any".into(),
-                registered_op: Some(("binary".into(), "add".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
-            ParamPriceInfo {
-                prim_name: "pow".into(),
-                registered_op: Some(("binary".into(), "pow".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
-            ParamPriceInfo {
-                prim_name: "foreign_add".into(),
-                registered_op: None,
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
-            ParamPriceInfo {
-                prim_name: "eq".into(),
-                registered_op: Some(("comparison".into(), "eq".into())),
-                op_checked: true,
-                reduce_axes: vec![],
-                convert_new_dtype: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: ShapedParamKind::Other,
-                shaped_dims: vec![],
-                shaped_axes: vec![],
-            },
+            ParamPriceInfo::test_binding("add_any", Some(("binary", "add"))),
+            ParamPriceInfo::test_binding("pow", Some(("binary", "pow"))),
+            ParamPriceInfo::test_binding("foreign_add", None),
+            ParamPriceInfo::test_binding("eq", Some(("comparison", "eq"))),
         ];
         let spec = test_spec(
             vec![

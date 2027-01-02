@@ -542,17 +542,55 @@ pub fn chunk_rulesets(spec: ChunkSpec) -> Result<(RulesetSpec, RulesetSpec), &'s
             ],
         )
     };
-    let mut sh_rules = vec![RuleSpec::rule(
-        vec![
-            Fact::eq(t.clone(), Expr::call("ChunkMatmul", vec![a.clone(), b.clone()])),
-            Fact::eq(r.clone(), Expr::call("rows_of", vec![a.clone()])),
-            Fact::eq(c.clone(), Expr::call("columns_of", vec![b.clone()])),
-        ],
-        vec![
-            Action::set("rows_of", vec![t.clone()], r.clone()),
-            Action::set("columns_of", vec![t.clone()], c.clone()),
-        ],
-    )];
+    let decay = if spec.scalar { 1 } else { spec.keys };
+    let (read, output) = if spec.values_read {
+        (spec.values, spec.keys)
+    } else {
+        (spec.keys, spec.values)
+    };
+    // These shapes follow from the same chunk axes that instantiate the
+    // identities. Caller-supplied shape facts are checked against them.
+    let mut sh_rules = vec![
+        fixed(Expr::call("ChunkEntering", vec![]), spec.keys, spec.values),
+        fixed(c_tok("B"), spec.tokens, spec.keys),
+        fixed(c_tok("C"), spec.tokens, spec.keys),
+        fixed(c_tok("A"), spec.tokens, spec.keys),
+        fixed(c_tok("Q"), readouts, read),
+        fixed(c_tok("U"), spec.tokens, spec.values),
+        fixed(c_tok("R"), readouts, output),
+        fixed(c_tok("s"), spec.tokens, 1),
+        fixed(c_tok("E"), spec.tokens, spec.values),
+        fixed(Expr::call("ChunkPrefix", vec![]), spec.tokens, decay),
+        fixed(Expr::call("ChunkAcrossPrefix", vec![]), spec.tokens, spec.values),
+        fixed(c_shifted("entering"), spec.tokens, decay),
+        fixed(c_shifted("between"), spec.tokens, spec.tokens),
+        RuleSpec::rule(
+            vec![
+                Fact::eq(t.clone(), Expr::call("ChunkMatmul", vec![a.clone(), b.clone()])),
+                Fact::eq(r.clone(), Expr::call("rows_of", vec![a.clone()])),
+                Fact::eq(c.clone(), Expr::call("columns_of", vec![b.clone()])),
+            ],
+            vec![
+                Action::set("rows_of", vec![t.clone()], r.clone()),
+                Action::set("columns_of", vec![t.clone()], c.clone()),
+            ],
+        ),
+    ];
+    for (decay_form, width) in [(c_decay as fn(&str) -> Expr, decay), (c_across, spec.values)] {
+        for (part, rows, cols) in [
+            ("entering", spec.tokens, width),
+            ("to_last", spec.tokens, width),
+            ("whole", width, 1),
+            ("between", spec.tokens, spec.tokens),
+        ] {
+            sh_rules.push(fixed(decay_form(part), rows, cols));
+        }
+    }
+    if spec.readout_stride > 1 {
+        for (part, cols) in [("entering", decay), ("between", spec.tokens)] {
+            sh_rules.push(fixed(c_readout_decay(part, spec.readout_stride), readouts, cols));
+        }
+    }
     for keep_a in [
         Expr::call("ChunkRows", vec![a.clone(), b.clone()]),
         Expr::call("ChunkTimes", vec![a.clone(), b.clone()]),
@@ -609,7 +647,7 @@ pub fn chunk_rulesets(spec: ChunkSpec) -> Result<(RulesetSpec, RulesetSpec), &'s
     sh_rules.push(fixed(
         Expr::call("ChunkOutputs", vec![a]),
         readouts,
-        if spec.values_read { spec.keys } else { spec.values },
+        output,
     ));
 
     Ok((

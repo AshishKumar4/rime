@@ -15,8 +15,8 @@
 
 mod session;
 
-pub use session::{MilpSession, ResolvedMilpChoices};
-pub(crate) use session::{RegionCertPricing, certify_globally_optimal};
+pub use session::{MilpSession, Optimality, ResolvedMilpChoices, validate_oracle_primal};
+pub(crate) use session::{CertPricing, ChunkCertPricing, RegionCertPricing, certify_globally_optimal};
 
 use std::path::{Path, PathBuf};
 
@@ -92,7 +92,7 @@ pub struct MilpSolverIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MilpError {
-    #[error("MILP infeasible: {0}")]
+    #[error("MILP oracle reported infeasibility without a certificate: {0}")]
     Infeasible(String),
     #[error("MILP did not prove optimality (status {status}): {message}")]
     NotOptimal { status: i32, message: String },
@@ -477,7 +477,7 @@ impl MilpSession {
         cache: Option<&dyn VerdictCache>,
     ) -> Result<(ResolvedMilpChoices, VerdictTelemetry), AlgebraError> {
         let telemetry = self.run_steps_with_oracle(oracle, options, cache)?;
-        let resolved = self.finish_choices_with_oracle(true, false, Some(oracle))?;
+        let resolved = self.finish_choices_with_oracle(false, true, Some(oracle))?;
         Ok((resolved, telemetry))
     }
 }

@@ -707,4 +707,58 @@ theorem ahead_artifact_keys (r r' : keys.AheadArtifactRecipe) (hf : AheadFits r)
     | Err _ => exact hk'
     | Ok h' => exact ⟨hk.1, hk'.1, keyedBy_of_body hk.2 hk'.2 (aheadBody_iff hf hf')⟩
 
+/-! ## Lexical references in typed region closures
+
+Each child digest is followed by its capture operands in first-use order.
+A local operand is resolved in the *parent's* binder order. A nonlocal
+operand is forwarded through that parent's closure, preserving its aval.
+-/
+
+def slotBytes (ref : Bool × Std.U32) : List ℕ :=
+  (if ref.1 then 2 else 1) :: le 4 ref.2.val
+
+/-- Both branches of the production writer emit the tag and four slot bytes. -/
+theorem write_slot_spec (w : framing.DigestWriter) (capture : Bool) (slot : Std.U32)
+    (room : w.bytes_written.val + 5 ≤ U64.max) :
+    region.write_slot w capture slot ⦃ w' => Wrote w (slotBytes (capture, slot)) w' ⦄ := by
+  unfold region.write_slot
+  cases capture <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok] <;>
+    apply WP.spec_bind (wrote_u8 w _ (by omega)) <;>
+    intro w1 h1 <;>
+    apply WP.spec_mono (wrote_u32 w1 slot (by rw [h1.2, le_length, List.length_singleton]; omega)) <;>
+    intro w2 h2 <;> exact h1.trans h2
+
+theorem dSlot : Delimits (fun _ => True) slotBytes := by
+  rintro ⟨a, i⟩ ⟨b, j⟩ x y _ _ h
+  simp only [slotBytes, List.cons_append, List.cons.injEq] at h
+  have e : a = b := by
+    have ht := h.1
+    cases a <;> cases b <;> simp_all
+  obtain ⟨rfl, rfl⟩ := dU32 i j x y trivial trivial h.2
+  exact ⟨by rw [e], rfl⟩
+
+/-- For a fixed closed child, the digest followed by its vector of locally
+bound captures distinguishes changes in order, repeated uses, and binder slots. -/
+theorem closed_capture_identity (digest : Std.Array Std.U8 32#usize)
+    (xs ys : List Std.U32) (hx : xs.length < 256 ^ 8) (hy : ys.length < 256 ^ 8) :
+    digestBytes digest ++ listed slotBytes (xs.map (fun i => (false, i))) =
+      digestBytes digest ++ listed slotBytes (ys.map (fun i => (false, i))) ↔ xs = ys := by
+  constructor
+  · intro h
+    have eq := dSlot.list.injective
+      (a := xs.map (fun i => (false, i))) (b := ys.map (fun i => (false, i)))
+      ⟨by simpa using hx, fun _ _ => trivial⟩
+      ⟨by simpa using hy, fun _ _ => trivial⟩ (List.append_cancel_left h)
+    simpa [List.map_map, Function.comp_def] using congrArg (List.map Prod.snd) eq
+  · rintro rfl
+    rfl
+
+/-- Alpha-renaming both the capture operands and the enclosing environment
+does not change their resolved slot stream at any nesting depth. -/
+theorem rename_operands {α β : Type} (rename : α → β)
+    (bind : α → Bool × Std.U32) (bind' : β → Bool × Std.U32)
+    (agree : ∀ v, bind' (rename v) = bind v) (uses : List α) :
+    listed slotBytes ((uses.map rename).map bind') = listed slotBytes (uses.map bind) := by
+  simp only [List.map_map, Function.comp_def, agree]
+
 end Rime.Canon

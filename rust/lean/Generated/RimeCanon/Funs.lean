@@ -4461,4 +4461,17 @@ def recipe.ahead_artifact
       (Array Std.U8 32#usize) (core.convert.FromSame recipe.RecipeFault)
       residual
 
+/-- [rime_canon::region::write_slot]:
+    Source: 'crates/rime-canon/src/region.rs'
+    Visibility: public -/
+def region.write_slot
+  (w : framing.DigestWriter) (capture : Bool) (slot : Std.U32) :
+  Result framing.DigestWriter
+  := do
+  let tag ← if capture
+              then ok 2#u8
+              else ok 1#u8
+  let w1 ← framing.DigestWriter.write_u8 w tag
+  framing.DigestWriter.write_u32 w1 slot
+
 end rime_canon

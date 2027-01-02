@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use rime_facts::exact::ExactSum;
-use rime_facts::work::{Work, step_latency};
+use rime_facts::work::Work;
 
 use crate::engine::AlgebraError;
 use crate::extract::{
@@ -19,13 +19,35 @@ use crate::extract::extract_exact_dag_monotone_slice;
 use crate::milp::{MilpOracle, MilpProblem};
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
-    RegionRawWorkEvaluator, build_chunk_choice_problem, build_region_choice_problem,
+    RegionRawWorkEvaluator, ResolvedObjective, build_chunk_choice_problem, build_region_choice_problem,
     check_chunk_choice_with_problem, check_region_choice_with_problem, lower_bound_margin_down,
     lower_div_real, raw_work_milp_level, reported_extra, schedule_certifiability,
 };
 use crate::validate::choice::{Choice, ChoiceProblem, check_choice};
 use crate::validate::optimal::{LevelSpec, Objective};
 use crate::validate::search::{SearchTree, check_search_cover};
+
+/// A refutation has a cheaper feasible witness. An incomplete search has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Optimality {
+    Certified,
+    Refuted,
+    Unresolved,
+}
+
+impl Optimality {
+    pub(crate) fn require(self) -> Result<(), AlgebraError> {
+        match self {
+            Self::Certified => Ok(()),
+            Self::Refuted => Err(AlgebraError::ExtractionFailed(
+                "a cheaper feasible DAG refutes the proposed optimum".into(),
+            )),
+            Self::Unresolved => Err(AlgebraError::ExtractionFailed(
+                "independent verification did not cover the extraction search".into(),
+            )),
+        }
+    }
+}
 
 /// Verified DAG choices, exact canonical cost/work, and optimality certification returned by
 /// `MilpSession::finish_choices` (decoupled from legacy `ExtractedTermArena` reconstruction).
@@ -38,6 +60,7 @@ pub struct ResolvedMilpChoices {
     pub total_extra: f64,
     pub solver_within_tol: bool,
     pub certified_global: bool,
+    pub optimality: Optimality,
     pub certified_lower_bounds: Vec<Option<f64>>,
 }
 
@@ -70,10 +93,36 @@ pub(crate) fn validate_milp_primal_reply(
     sol: &[f64],
     dual_bound: Option<f64>,
 ) -> Result<(), AlgebraError> {
+    validate_oracle_primal(step, nogood_cuts, opt_value, sol, dual_bound, false)
+}
+
+/// Replay numerical feasibility on a validated CSR instance. The optional
+/// scalar dual is telemetry and cannot certify any objective bound.
+pub fn validate_oracle_primal(
+    step: &MilpProblem,
+    nogood_cuts: &[Vec<usize>],
+    opt_value: f64,
+    sol: &[f64],
+    dual_bound: Option<f64>,
+    relaxation: bool,
+) -> Result<(), AlgebraError> {
     const BINARY_TOL: f64 = 1e-4;
     const PRIMAL_TOL: f64 = 1e-5;
     const OBJ_TOL: f64 = 1e-5;
 
+    let rows = step.row_lower.len();
+    if [step.cost_vec.len(), step.var_lower.len(), step.var_upper.len(), step.integrality.len()]
+        .iter().any(|&len| len != step.width)
+        || step.row_upper.len() != rows
+        || step.row_data.len() != step.row_indices.len()
+        || step.row_indptr.len() != rows + 1
+        || step.row_indptr.first() != Some(&0)
+        || step.row_indptr[rows] as usize != step.row_data.len()
+        || step.row_indptr.windows(2).any(|pair| pair[0] > pair[1])
+        || step.row_indices.iter().any(|&col| col as usize >= step.width)
+    {
+        return Err(AlgebraError::ExtractionFailed("invalid MILP layout".into()));
+    }
     if !opt_value.is_finite() {
         return Err(AlgebraError::ExtractionFailed(format!(
             "non-finite MILP objective value {opt_value}"
@@ -119,11 +168,11 @@ pub(crate) fn validate_milp_primal_reply(
                 "MILP variable {j} value {v} violates upper bound {hi}"
             )));
         }
-        if step.integrality[j] != 0 {
+        if !relaxation && step.integrality[j] != 0 {
             let rounded = v.round();
-            if (v - rounded).abs() > BINARY_TOL || !(0.0..=1.0).contains(&rounded) {
+            if (v - rounded).abs() > BINARY_TOL {
                 return Err(AlgebraError::ExtractionFailed(format!(
-                    "non-binary MILP decision value {v} at column {j}"
+                    "non-integral MILP decision value {v} at column {j}"
                 )));
             }
         }
@@ -251,7 +300,7 @@ pub struct MilpSession {
     carry_mode: bool,
     exact: bool,
     checked: bool,
-    greedy_result: ExtractionResult,
+    greedy_choices: BTreeMap<usize, usize>,
     greedy_cost: ExactCost,
     greedy_work: Work,
     greedy_seq_work: Work,
@@ -286,13 +335,22 @@ pub struct MilpSession {
     can_certify_lb: bool,
     /// Remains `true` iff every resolved level had solver dual bounds within numerical tolerance.
     solver_within_tol: bool,
-    /// Per-level directed-downward solver lower bounds (in raw level units).
+    /// Conditional on the optimal prefix, populated only after independent certification.
     level_lower_bounds: Vec<Option<f64>>,
     kept_choices: Option<BTreeMap<usize, usize>>,
     kept_cost: Option<ExactCost>,
 }
 
 impl MilpSession {
+    fn base_for(graph: &ExtractGraph, root: usize, levels: usize) -> Result<SparseMilpBase, AlgebraError> {
+        if root >= graph.num_classes() || graph.num_levels() != levels {
+            return Err(AlgebraError::ExtractionFailed("invalid root or objective dimension".into()));
+        }
+        Ok(crate::extract::build_milp_base(graph, root))
+    }
+
+    /// Construct from the canonical node work and the rooted incumbent. Cached
+    /// prices and model rows supplied by older callers are never authoritative.
     #[allow(clippy::too_many_arguments)]
     pub fn new_region(
         extract_graph: ExtractGraph,
@@ -302,10 +360,37 @@ impl MilpSession {
         exact: bool,
         checked: bool,
         greedy_result: ExtractionResult,
-        greedy_cost: ExactCost,
-        greedy_work: Work,
-        greedy_seq_work: Work,
-        greedy_extra: f64,
+        _greedy_cost: ExactCost,
+        _greedy_work: Work,
+        _greedy_seq_work: Work,
+        _greedy_extra: f64,
+        _base: SparseMilpBase,
+    ) -> Result<Self, AlgebraError> {
+        Self::from_region(extract_graph, region_works, region_spec, root_class, exact, checked,
+                          greedy_result.chosen_by_class)
+    }
+
+    /// Construct a session with internally derived model rows and incumbent price.
+    pub fn from_region(
+        graph: ExtractGraph,
+        works: Vec<(Work, bool, f64)>,
+        spec: RegionPriceSpec,
+        root: usize,
+        exact: bool,
+        checked: bool,
+        incumbent: BTreeMap<usize, usize>,
+    ) -> Result<Self, AlgebraError> {
+        let base = Self::base_for(&graph, root, spec.num_levels())?;
+        Self::region(graph, works, spec, root, (exact, checked), incumbent, base)
+    }
+
+    pub(crate) fn region(
+        extract_graph: ExtractGraph,
+        region_works: Vec<(Work, bool, f64)>,
+        region_spec: RegionPriceSpec,
+        root_class: usize,
+        (exact, checked): (bool, bool),
+        incumbent: BTreeMap<usize, usize>,
         base: SparseMilpBase,
     ) -> Result<Self, AlgebraError> {
         if region_works.len() != extract_graph.nodes().len() {
@@ -332,6 +417,12 @@ impl MilpSession {
             carry_mode,
             &[],
         );
+        let (choices, greedy_work, greedy_seq_work, main, seq) = check_region_choice_with_problem(
+            &choice_problem, &extract_graph, &region_works, root_class, carry_mode,
+            &incumbent,
+        )?;
+        let greedy_cost = region_spec.summed_work_to_cost(&greedy_work, &greedy_seq_work, &main, &seq);
+        let greedy_extra = reported_extra(&main, &seq);
         Ok(Self {
             extract_graph,
             region_works,
@@ -342,7 +433,7 @@ impl MilpSession {
             carry_mode,
             exact,
             checked,
-            greedy_result,
+            greedy_choices: choices,
             greedy_cost,
             greedy_work,
             greedy_seq_work,
@@ -374,7 +465,6 @@ impl MilpSession {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_chunk(
         extract_graph: ExtractGraph,
         chunk_works: Vec<(Work, f64)>,
@@ -382,8 +472,6 @@ impl MilpSession {
         root_class: usize,
         checked: bool,
         greedy_result: ExtractionResult,
-        greedy_cost: ExactCost,
-        greedy_work: Work,
         base: SparseMilpBase,
     ) -> Result<Self, AlgebraError> {
         if chunk_works.len() != extract_graph.nodes().len() {
@@ -399,9 +487,8 @@ impl MilpSession {
             chunk_works.iter().map(|(w, ex)| (w, *ex)),
         )
         .monotone_and_certifiable;
-        let device = chunk_spec.effective_schedule() != PriceSchedule::Walk;
-        let chunk_step_lat =
-            step_latency(chunk_spec.target.spec(), device).filter(|&v| v > 0.0 && v.is_finite());
+        let objective = ResolvedObjective::new(&chunk_spec.target, chunk_spec.effective_schedule());
+        let chunk_step_lat = Some(objective.span_price(1.0)).filter(|&v| v > 0.0 && v.is_finite());
 
         // Compute per-reachable-class max own span to build exact linear critical-path span
         // variables `t_c` (`t_c >= own * y_col` and `t_c - t_ch - M * y_col >= own - M`) so Chunk
@@ -502,6 +589,10 @@ impl MilpSession {
         let num_levels = base.num_levels;
         let choice_problem =
             build_chunk_choice_problem(&extract_graph, &chunk_works, root_class, &[]);
+        let (choices, greedy_work, extra) = check_chunk_choice_with_problem(
+            &choice_problem, &extract_graph, &chunk_works, root_class, &greedy_result.chosen_by_class,
+        )?;
+        let greedy_cost = ExactCost::priced_whole(&chunk_spec.work_to_cost(&greedy_work, 0.0), &extra);
         Ok(Self {
             extract_graph,
             region_works: Vec::new(),
@@ -510,13 +601,13 @@ impl MilpSession {
             chunk_spec: Some(chunk_spec),
             root_class,
             carry_mode: false,
-            exact: false,
+            exact: checked,
             checked,
-            greedy_result,
+            greedy_choices: choices,
             greedy_cost,
             greedy_work,
             greedy_seq_work: Work::default(),
-            greedy_extra: 0.0,
+            greedy_extra: extra.finish(),
             base,
             total_width,
             chunk_root_span_var,
@@ -569,10 +660,10 @@ impl MilpSession {
         let Ok((pruned_opt, opt_cost)) = self.price_choices_exact(opt_choices) else {
             return false;
         };
-        let (returned_choices, returned_cost) = if self.region_spec.is_some() && self.exact {
+        let (returned_choices, returned_cost) = if self.exact {
             (&pruned_opt, &opt_cost)
         } else {
-            (&self.greedy_result.chosen_by_class, &self.greedy_cost)
+            (&self.greedy_choices, &self.greedy_cost)
         };
         matches!(
             self.verify_returned_dag_globally_optimal(
@@ -581,7 +672,7 @@ impl MilpSession {
                 &opt_cost,
                 oracle,
             ),
-            Ok(true)
+            Ok(Optimality::Certified)
         )
     }
 
@@ -599,13 +690,10 @@ impl MilpSession {
         returned_cost: &ExactCost,
         opt_cost: &ExactCost,
         oracle: Option<&dyn MilpOracle>,
-    ) -> Result<bool, AlgebraError> {
+    ) -> Result<Optimality, AlgebraError> {
         // 1. Never certify a returned DAG that is strictly dearer than a known feasible DAG!
         if returned_cost.cmp_exact(opt_cost) == Ordering::Greater {
-            return Ok(false);
-        }
-        if !self.can_certify_lb || !self.solver_within_tol {
-            return Ok(false);
+            return Ok(Optimality::Refuted);
         }
         let n_nodes = self.extract_graph.nodes().len();
         let cert_node_budget = n_nodes.saturating_mul(32).max(512);
@@ -648,10 +736,10 @@ impl MilpSession {
                 &p,
             );
         }
-        Ok(false)
+        Ok(Optimality::Unresolved)
     }
 
-    /// Returns per-level directed-downward solver lower bounds (in raw level units).
+    /// Certified per-level bounds conditional on the preceding optimal levels.
     pub fn certified_lower_bounds(&self) -> &[Option<f64>] {
         &self.level_lower_bounds
     }
@@ -944,16 +1032,9 @@ impl MilpSession {
             std::cmp::Ordering::Less => {
                 // Strictly improved an earlier exact prefix: accept it, tighten all earlier pinned
                 // levels to the strictly better prefix, and re-solve the current phase/level.
-                for j in 0..prefix_len {
-                    let cj = cand_cost.levels[j].valued();
-                    if let Some(Some(lb)) = self.level_lower_bounds.get(j).copied()
-                        && lb > cj + FEASIBLE_SLACK * cj.abs().max(1.0)
-                    {
-                        self.level_lower_bounds[j] = None;
-                        self.solver_within_tol = false;
-                    }
-                    if let Some(Some((row_idx, unit))) = self.pinned_levels.get(j).copied() {
-                        let cv = cj / unit;
+                for (candidate, pin) in cand_cost.levels[..prefix_len].iter().zip(&self.pinned_levels) {
+                    if let Some((row_idx, unit)) = *pin {
+                        let cv = candidate.valued() / unit;
                         if cv.is_finite() {
                             let hi = cv + FEASIBLE_SLACK * cv.abs().max(1.0);
                             if hi < self.extra_row_upper[row_idx] {
@@ -1140,8 +1221,7 @@ impl MilpSession {
     ///
     /// Rejects any violated variable bound, integrality, CSR constraint/pin/cut residual,
     /// objective mismatch, or cyclic/disconnected DAG mask BEFORE mutating session state.
-    /// Tracks whether global optimality is certified via verified `dual_bound` vs primal
-    /// feasibility only.
+    /// Tracks the claimed numerical gap separately from exact certification.
     pub fn submit_solution(
         &mut self,
         opt_value: f64,
@@ -1197,13 +1277,7 @@ impl MilpSession {
                 if opt_value > 0.5 {
                     let inf_within_tol = self.can_certify_lb
                         && dual_bound.is_some_and(|db| db > 0.5);
-                    if inf_within_tol {
-                        if let Some(slot) = self.level_lower_bounds.get_mut(self.depth) {
-                            *slot = Some(f64::INFINITY);
-                        }
-                    } else {
-                        self.solver_within_tol = false;
-                    }
+                    self.solver_within_tol &= inf_within_tol;
                     if self.kept_choices.is_none()
                         || self
                             .kept_cost
@@ -1271,14 +1345,6 @@ impl MilpSession {
                     && let Some(db) = dual_bound
                     && db.is_finite()
                 {
-                    let raw_lb = if db > 0.0 {
-                        (db * self.pending_unit).next_down().max(0.0)
-                    } else {
-                        0.0
-                    };
-                    if let Some(slot) = self.level_lower_bounds.get_mut(self.depth) {
-                        *slot = Some(raw_lb);
-                    }
                     let gap_tol = FEASIBLE_SLACK * kept_scaled.abs().max(db.abs()).max(1.0);
                     if !kept_scaled.is_finite() || db < kept_scaled - gap_tol {
                         self.solver_within_tol = false;
@@ -1374,81 +1440,43 @@ impl MilpSession {
             ));
         }
 
-        if let Some(ref spec) = self.region_spec {
-            if self.exact {
-                let (pruned_opt, w, sw, me, se) = check_region_choice_with_problem(
-                    &self.choice_problem,
-                    &self.extract_graph,
-                    &self.region_works,
-                    self.root_class,
-                    self.carry_mode,
-                    &pruned_opt,
+        let (choices, cost, work, seq_work, extra) = if self.exact {
+            if let Some(spec) = &self.region_spec {
+                let (choices, w, sw, me, se) = check_region_choice_with_problem(
+                    &self.choice_problem, &self.extract_graph, &self.region_works,
+                    self.root_class, self.carry_mode, &pruned_opt,
                 )?;
-                let exact_cost = spec.summed_work_to_cost(&w, &sw, &me, &se);
-                let certified_global = self.verify_returned_dag_globally_optimal(
-                    &pruned_opt,
-                    &exact_cost,
-                    &opt_cost,
-                    oracle,
+                let cost = spec.summed_work_to_cost(&w, &sw, &me, &se);
+                (choices, cost, w, sw, reported_extra(&me, &se))
+            } else {
+                let (choices, work, extra) = check_chunk_choice_with_problem(
+                    &self.choice_problem, &self.extract_graph, &self.chunk_works,
+                    self.root_class, &pruned_opt,
                 )?;
-                if require_exact_certified && !certified_global {
-                    return Err(AlgebraError::ExtractionFailed(
-                        "MILP returned DAG is not exact-certified globally optimal".into(),
-                    ));
-                }
-                return Ok(ResolvedMilpChoices {
-                    chosen_by_class: pruned_opt,
-                    total_cost: exact_cost,
-                    total_work: w,
-                    total_seq_work: sw,
-                    total_extra: reported_extra(&me, &se),
-                    solver_within_tol: self.solver_within_tol,
-                    certified_global,
-                    certified_lower_bounds: self.level_lower_bounds.clone(),
-                });
+                (choices, opt_cost.clone(), work, Work::default(), extra.finish())
             }
-            let certified_global = self.verify_returned_dag_globally_optimal(
-                &self.greedy_result.chosen_by_class,
-                &self.greedy_cost,
-                &opt_cost,
-                oracle,
-            )?;
-            if require_exact_certified && !certified_global {
-                return Err(AlgebraError::ExtractionFailed(
-                    "retained greedy DAG is not exact-certified globally optimal".into(),
-                ));
-            }
-            return Ok(ResolvedMilpChoices {
-                chosen_by_class: self.greedy_result.chosen_by_class.clone(),
-                total_cost: self.greedy_cost.clone(),
-                total_work: self.greedy_work.clone(),
-                total_seq_work: self.greedy_seq_work.clone(),
-                total_extra: self.greedy_extra,
-                solver_within_tol: self.solver_within_tol,
-                certified_global,
-                certified_lower_bounds: self.level_lower_bounds.clone(),
-            });
+        } else {
+            (self.greedy_choices.clone(), self.greedy_cost.clone(), self.greedy_work.clone(),
+             self.greedy_seq_work.clone(), self.greedy_extra)
+        };
+        let optimality = self.verify_returned_dag_globally_optimal(&choices, &cost, &opt_cost, oracle)?;
+        if require_exact_certified {
+            optimality.require()?;
         }
-
-        // Chunk derivation mode (`linear_scan.derive`): certify ONLY the actual returned chunk DAG!
-        let certified_global = self.verify_returned_dag_globally_optimal(
-            &self.greedy_result.chosen_by_class,
-            &self.greedy_cost,
-            &opt_cost,
-            oracle,
-        )?;
-        if require_exact_certified && !certified_global {
-            return Err(AlgebraError::ExtractionFailed(
-                "retained chunk greedy DAG is not exact-certified globally optimal".into(),
-            ));
+        let certified_global = optimality == Optimality::Certified;
+        if certified_global {
+            for (bound, level) in self.level_lower_bounds.iter_mut().zip(&cost.levels) {
+                *bound = Some(level.valued().next_down().max(0.0));
+            }
         }
         Ok(ResolvedMilpChoices {
-            chosen_by_class: self.greedy_result.chosen_by_class.clone(),
-            total_cost: self.greedy_cost.clone(),
-            total_work: self.greedy_work.clone(),
-            total_seq_work: Work::default(),
-            total_extra: 0.0,
+            chosen_by_class: choices,
+            total_cost: cost,
+            total_work: work,
+            total_seq_work: seq_work,
+            total_extra: extra,
             solver_within_tol: self.solver_within_tol,
+            optimality,
             certified_global,
             certified_lower_bounds: self.level_lower_bounds.clone(),
         })
@@ -1669,27 +1697,7 @@ fn build_region_cert_gadget_for(
         inc_extras,
         |nid, l| {
             let (done, reads_state, extra) = &region_works[nid];
-            let (pieces_lo, peak_lo, _) = raw_work_milp_level(
-                &spec.target,
-                spec.schedule,
-                done,
-                *reads_state,
-                *extra,
-                l,
-                1.0,
-                true,
-            );
-            let add_lo = match spec.schedule {
-                PriceSchedule::Fused | PriceSchedule::Walk => *extra,
-                PriceSchedule::Carry => {
-                    if (l == 0 && *reads_state) || (l == 2 && !*reads_state) {
-                        *extra
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            (pieces_lo, peak_lo, add_lo)
+            raw_work_milp_level(&spec.target, spec.schedule, done, *reads_state, *extra, l, 1.0, true)
         },
     )
 }
@@ -1721,17 +1729,7 @@ fn build_chunk_cert_gadget_for(
         inc_extras,
         |nid, l| {
             let (done, extra) = &chunk_works[nid];
-            let (pieces_lo, peak_lo, _) = raw_work_milp_level(
-                &spec.target,
-                eff_sched,
-                done,
-                false,
-                *extra,
-                l,
-                1.0,
-                false,
-            );
-            (pieces_lo, peak_lo, *extra)
+            raw_work_milp_level(&spec.target, eff_sched, done, false, *extra, l, 1.0, false)
         },
     )
 }
@@ -1788,15 +1786,20 @@ pub(crate) fn certify_globally_optimal<P: CertPricing>(
     cert_node_budget: usize,
     verify_step_budget: usize,
     pricing: &P,
-) -> Result<bool, AlgebraError> {
+) -> Result<Optimality, AlgebraError> {
     let choice_problem = pricing.choice_problem();
-    let Some((_, ret_choice)) = prune_and_rank_acyclic(graph, root_class, returned_choices) else {
-        return Ok(false);
+    let Some((pruned, ret_choice)) = prune_and_rank_acyclic(graph, root_class, returned_choices) else {
+        return Ok(Optimality::Unresolved);
     };
     if check_choice(&choice_problem, &ret_choice).is_err() {
-        return Ok(false);
+        return Ok(Optimality::Unresolved);
     }
 
+    let nodes = sorted_unique_nodes(&pruned);
+    let actual = pricing.eval_complete(&pruned, &nodes)?;
+    if &pruned != returned_choices || actual != *returned_cost {
+        return Err(AlgebraError::ExtractionFailed("incumbent disagrees with checked DAG".into()));
+    }
     let mut evaluator = pricing.make_evaluator();
     let can_prune = P::can_prune(&evaluator);
 
@@ -1814,7 +1817,7 @@ pub(crate) fn certify_globally_optimal<P: CertPricing>(
             CertOutcome::Certified(_)
         )
     {
-        return Ok(true);
+        return Ok(Optimality::Certified);
     }
 
     let owned_trace: Option<SearchTree> = if precomputed_trace.is_some() {
@@ -1848,14 +1851,19 @@ pub(crate) fn certify_globally_optimal<P: CertPricing>(
             {
                 Some(trace)
             }
-            _ => return Ok(false),
+            Some((ExactExtraction::Solved(best), _))
+                if best.total_cost.cmp_exact(returned_cost) == Ordering::Less =>
+            {
+                return Ok(Optimality::Refuted);
+            }
+            _ => return Ok(Optimality::Unresolved),
         }
     };
     let Some(trace) = precomputed_trace.or(owned_trace.as_ref()) else {
-        return Ok(false);
+        return Ok(Optimality::Unresolved);
     };
     let Ok(leaves) = check_search_cover(&choice_problem, trace, can_prune) else {
-        return Ok(false);
+        return Ok(Optimality::Unresolved);
     };
     let val_levels = pricing.val_levels(returned_cost);
     let ret_vals: Vec<ExactSum> = (0..val_levels).map(|i| returned_cost.value_at(i)).collect();
@@ -1883,20 +1891,20 @@ pub(crate) fn certify_globally_optimal<P: CertPricing>(
                 .eval_complete(&chosen_map, &leaf.chosen_nodes)
                 .map_err(AlgebraError::Facts)?;
             if leaf_cost.cmp_exact(returned_cost) == Ordering::Less {
-                return Ok(false);
+                return Ok(Optimality::Refuted);
             }
         } else {
             if !can_prune {
-                return Ok(false);
+                return Ok(Optimality::Unresolved);
             }
             pricing.eval_partial(&mut evaluator, &chosen_by_cls, &leaf.chosen_nodes, &mut cur_vals);
             if cmp_exact_sum_slices(&cur_vals, &ret_vals) == Ordering::Less {
-                return Ok(false);
+                return Ok(Optimality::Unresolved);
             }
         }
     }
     P::failure(&evaluator)?;
-    Ok(true)
+    Ok(Optimality::Certified)
 }
 
 pub(crate) struct RegionCertPricing<'a> {
@@ -1969,11 +1977,11 @@ impl<'a> CertPricing for RegionCertPricing<'a> {
     }
 }
 
-struct ChunkCertPricing<'a> {
-    graph: &'a ExtractGraph,
-    chunk_works: &'a [(Work, f64)],
-    cspec: &'a ChunkPriceSpec,
-    root_class: usize,
+pub(crate) struct ChunkCertPricing<'a> {
+    pub(crate) graph: &'a ExtractGraph,
+    pub(crate) chunk_works: &'a [(Work, f64)],
+    pub(crate) cspec: &'a ChunkPriceSpec,
+    pub(crate) root_class: usize,
 }
 
 impl<'a> CertPricing for ChunkCertPricing<'a> {
@@ -2364,11 +2372,12 @@ mod tests {
         let (o1, x1) = build_valid_sol(sess_feas.next_step().unwrap().unwrap(), nb);
         sess_feas.submit_solution(o1, &x1, None).unwrap();
         assert!(sess_feas.next_step().unwrap().is_none());
-        assert!(!sess_feas.is_certified());
-        // Strict `finish()` refuses uncertified feasible-only replies; `finish_feasible()` reports `certified_global == false`.
+        assert!(sess_feas.is_certified());
+        // The solver supplied no dual, but the independent checker proves this optimum.
         assert!(sess_feas.finish_choices(true, false).is_err());
         let feas_out = sess_feas.finish_choices(false, false).unwrap();
-        assert!(!feas_out.certified_global);
+        assert!(!feas_out.solver_within_tol);
+        assert!(feas_out.certified_global);
 
         // Saturation::checked_limits rejects usize overflow loudly.
         let huge = Saturation::new(usize::MAX, 4).unwrap();
@@ -2462,8 +2471,6 @@ mod tests {
             0,
             true,
             greedy.clone(),
-            greedy.total_cost.clone(),
-            rep_work,
             base,
         )
         .unwrap();
@@ -2657,7 +2664,10 @@ mod tests {
         }
         assert!(!sess_spoof.is_certified());
         assert!(sess_spoof.finish_choices(true, true).is_err());
-        assert!(!sess_spoof.finish_choices(true, false).unwrap().certified_global);
+        let rejected = sess_spoof.finish_choices(true, false).unwrap();
+        assert!(!rejected.certified_global);
+        assert_eq!(rejected.optimality, Optimality::Refuted);
+        assert!(rejected.certified_lower_bounds.iter().all(Option::is_none));
 
         // 3. True optimum (`n_better`) passes independent exact verification (`finish_certified` succeeds).
         let mut sess_opt = MilpSession::new_region(
@@ -2693,11 +2703,16 @@ mod tests {
             false,
             true,
             greedy_worse,
-            cost_worse.clone(),
-            work_worse,
+            // Stale price, unrelated work, and corrupted CSR supplied by an external caller.
+            cost_better.clone(),
             Work::default(),
-            0.0,
-            build_milp_base(&g, 0),
+            work_worse,
+            42.0,
+            {
+                let mut base = build_milp_base(&g, 0);
+                base.candidate_node_ids.clear();
+                base
+            },
         )
         .unwrap();
         while let Some((obj_b, sol_b)) = sess_checked.next_step().unwrap().map(|step| build_sol(step, n_better)) {
@@ -3204,8 +3219,6 @@ mod tests {
             0,
             false,
             cseed_c,
-            cost_c,
-            work_c,
             build_milp_base(&cg, 0),
         )
         .unwrap();
@@ -3320,10 +3333,10 @@ mod tests {
                     chains,
                     ..Work::default()
                 };
-                let mut g = ExtractGraph::new(2, 2);
+                let mut g = ExtractGraph::new(2, spec.num_levels());
                 let n_fast = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&w_fast, 0.0, false)).unwrap();
                 let n_slow = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&w_slow, 0.0, false)).unwrap();
-                let n_lit = g.add_node(1, "0", vec![], MultiLevelCost::zero(2)).unwrap();
+                let n_lit = g.add_node(1, "0", vec![], MultiLevelCost::zero(spec.num_levels())).unwrap();
                 let node_works = vec![
                     (w_fast.clone(), false, 0.0),
                     (w_slow.clone(), false, 0.0),
@@ -3459,8 +3472,6 @@ mod tests {
                     0,
                     true,
                     seed_fast,
-                    opt_cost,
-                    w_fast,
                     build_milp_base(&g, 0),
                 )
                 .unwrap();
@@ -3666,7 +3677,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !certified_tampered,
+            certified_tampered != Optimality::Certified,
             "tampered search-cover tree omitting AltB must never certify"
         );
     }

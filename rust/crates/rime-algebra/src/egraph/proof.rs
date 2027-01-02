@@ -11,7 +11,7 @@
 //! - Caller-supplied `UnionReason::InputUnion` edges (`error.py` real-only `equal=`) are emitted
 //!   explicitly as `Seed::Union(Level::Reorders)` assumptions — never `Exact`.
 //! - Built-in `Term` and `Derive` rules cite their exact `RuleTable` row derived from
-//!   `egraph/compile.rs`; runtime `experimental` rules and unproved Token/Chunk rules cite
+//!   `egraph/compile.rs`; runtime `experimental` rules cite
 //!   `usize::MAX` so `validate::replay::check_cert` returns [`CertFault::Uncertified`].
 //! - Multi-root `TermBundle` extractions emit one `Claim` per bundle element (keeping
 //!   `Statement.terms.root` as the full extracted `TermBundle` so `type_term_dag` checks every
@@ -39,7 +39,6 @@ use crate::validate::replay::{
     CertFault, CertRejected, CertStep, Claim, Dir, EquationalCert, Guard, Head, Level, Pat,
     PrimId as ReplayPrimId, Seed, Sorting, Statement, check_cert,
 };
-use crate::validate::checked_op_prim_str;
 
 /// Error produced while emitting or Lean-checking an equational certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -179,12 +178,18 @@ pub struct ReplayVerdict {
     pub input_unions_used: usize,
     /// Number of caller-vouched `Seed::Fact` assumptions cited by the certificate.
     pub input_facts_used: usize,
+    /// Rule applications whose semantics require the replay model's row hypotheses.
+    pub rule_steps: usize,
     /// Total verified steps in the [`EquationalCert`].
     pub step_count: usize,
 }
 
 impl ReplayVerdict {
-    /// Loosest proven level across all claims and derived helper fact proofs (`Level::Exact` if empty).
+    pub const fn uses_assumptions(&self) -> bool {
+        self.input_unions_used != 0 || self.input_facts_used != 0 || self.rule_steps != 0
+    }
+
+    /// Maximum proven level across all claims and derived helper fact proofs (`Level::Exact` if empty).
     pub fn max_level(&self) -> Level {
         let claims_max = self
             .claim_levels
@@ -222,7 +227,9 @@ enum OpKey {
     Int(i64),
     Float(u64),
     Str(u32),
-    Ctor { tag: u8, prim: Option<&'static str> },
+    Empty,
+    Vector,
+    Ctor(CtorId, Option<&'static str>),
 }
 
 fn op_key(op: CheckedOp) -> OpKey {
@@ -230,89 +237,12 @@ fn op_key(op: CheckedOp) -> OpKey {
         CheckedOp::IntLit(v) => OpKey::Int(v),
         CheckedOp::FloatLit(b) => OpKey::Float(b),
         CheckedOp::StrLit(s) => OpKey::Str(s),
-        CheckedOp::VecEmpty => OpKey::Ctor { tag: 3, prim: None },
-        CheckedOp::VecOf => OpKey::Ctor { tag: 4, prim: None },
-        CheckedOp::TermLeaf => OpKey::Ctor { tag: 5, prim: None },
-        CheckedOp::TermLiteral => OpKey::Ctor { tag: 6, prim: None },
-        CheckedOp::TermBinary(_) => OpKey::Ctor {
-            tag: 7,
-            prim: checked_op_prim_str(op),
-        },
-        CheckedOp::TermCompare(_) => OpKey::Ctor {
-            tag: 8,
-            prim: checked_op_prim_str(op),
-        },
-        CheckedOp::TermUnary(_) => OpKey::Ctor {
-            tag: 9,
-            prim: checked_op_prim_str(op),
-        },
-        CheckedOp::TermSelect => OpKey::Ctor { tag: 10, prim: None },
-        CheckedOp::TermClamp => OpKey::Ctor { tag: 11, prim: None },
-        CheckedOp::TermConvert => OpKey::Ctor { tag: 12, prim: None },
-        CheckedOp::TermShaped(_) => OpKey::Ctor {
-            tag: 13,
-            prim: checked_op_prim_str(op),
-        },
-        CheckedOp::TermReduce(_) => OpKey::Ctor {
-            tag: 14,
-            prim: checked_op_prim_str(op),
-        },
-        CheckedOp::TermDot => OpKey::Ctor { tag: 15, prim: None },
-        CheckedOp::TermState => OpKey::Ctor { tag: 16, prim: None },
-        CheckedOp::TermHeld => OpKey::Ctor { tag: 17, prim: None },
-        CheckedOp::TermStepped => OpKey::Ctor { tag: 18, prim: None },
-        CheckedOp::TermMerged => OpKey::Ctor { tag: 19, prim: None },
-        CheckedOp::TermFinished => OpKey::Ctor { tag: 20, prim: None },
-        CheckedOp::TermBundle => OpKey::Ctor { tag: 21, prim: None },
-        CheckedOp::TokenState => OpKey::Ctor { tag: 22, prim: None },
-        CheckedOp::TokenSecond => OpKey::Ctor { tag: 23, prim: None },
-        CheckedOp::TokenPair => OpKey::Ctor { tag: 24, prim: None },
-        CheckedOp::TokenValue => OpKey::Ctor { tag: 25, prim: None },
-        CheckedOp::TokenLiteral => OpKey::Ctor { tag: 26, prim: None },
-        CheckedOp::TokenZero => OpKey::Ctor { tag: 27, prim: None },
-        CheckedOp::TokenScalar => OpKey::Ctor { tag: 28, prim: None },
-        CheckedOp::TokenColumn => OpKey::Ctor { tag: 29, prim: None },
-        CheckedOp::TokenRow => OpKey::Ctor { tag: 30, prim: None },
-        CheckedOp::TokenTimes => OpKey::Ctor { tag: 31, prim: None },
-        CheckedOp::TokenPlus => OpKey::Ctor { tag: 32, prim: None },
-        CheckedOp::TokenRead => OpKey::Ctor { tag: 33, prim: None },
-        CheckedOp::TokenApplied => OpKey::Ctor { tag: 34, prim: None },
-        CheckedOp::TokenExp => OpKey::Ctor { tag: 35, prim: None },
-        CheckedOp::TokenExp2 => OpKey::Ctor { tag: 36, prim: None },
-        CheckedOp::AffineDecayed => OpKey::Ctor { tag: 37, prim: None },
-        CheckedOp::AffineDecayedAcross => OpKey::Ctor { tag: 38, prim: None },
-        CheckedOp::AffineCorrected => OpKey::Ctor { tag: 39, prim: None },
-        CheckedOp::AffineErasedBefore => OpKey::Ctor { tag: 40, prim: None },
-        CheckedOp::AffineCorrectedBefore => OpKey::Ctor { tag: 41, prim: None },
-        CheckedOp::AffineCoupled => OpKey::Ctor { tag: 42, prim: None },
-        CheckedOp::AffineReadout => OpKey::Ctor { tag: 43, prim: None },
-        CheckedOp::AffineApplied => OpKey::Ctor { tag: 44, prim: None },
-        CheckedOp::ChunkToken => OpKey::Ctor { tag: 45, prim: None },
-        CheckedOp::ChunkEntering => OpKey::Ctor { tag: 46, prim: None },
-        CheckedOp::ChunkPrefix => OpKey::Ctor { tag: 47, prim: None },
-        CheckedOp::ChunkDecay => OpKey::Ctor { tag: 48, prim: None },
-        CheckedOp::ChunkAcrossPrefix => OpKey::Ctor { tag: 49, prim: None },
-        CheckedOp::ChunkAcross => OpKey::Ctor { tag: 50, prim: None },
-        CheckedOp::ChunkLoop => OpKey::Ctor { tag: 51, prim: None },
-        CheckedOp::ChunkPlain => OpKey::Ctor { tag: 52, prim: None },
-        CheckedOp::ChunkPair => OpKey::Ctor { tag: 53, prim: None },
-        CheckedOp::ChunkOutputs => OpKey::Ctor { tag: 54, prim: None },
-        CheckedOp::ChunkState => OpKey::Ctor { tag: 55, prim: None },
-        CheckedOp::ChunkGram => OpKey::Ctor { tag: 56, prim: None },
-        CheckedOp::ChunkRows => OpKey::Ctor { tag: 57, prim: None },
-        CheckedOp::ChunkTimes => OpKey::Ctor { tag: 58, prim: None },
-        CheckedOp::ChunkMatmul => OpKey::Ctor { tag: 59, prim: None },
-        CheckedOp::ChunkPlus => OpKey::Ctor { tag: 60, prim: None },
-        CheckedOp::ChunkMinus => OpKey::Ctor { tag: 61, prim: None },
-        CheckedOp::ChunkSpread => OpKey::Ctor { tag: 62, prim: None },
-        CheckedOp::ChunkWeighed => OpKey::Ctor { tag: 63, prim: None },
-        CheckedOp::ChunkColumns => OpKey::Ctor { tag: 64, prim: None },
-        CheckedOp::ChunkApplied => OpKey::Ctor { tag: 65, prim: None },
-        CheckedOp::ChunkDecayed => OpKey::Ctor { tag: 66, prim: None },
-        CheckedOp::ChunkWritten => OpKey::Ctor { tag: 67, prim: None },
-        CheckedOp::ChunkSolve => OpKey::Ctor { tag: 68, prim: None },
-        CheckedOp::ChunkDoubled => OpKey::Ctor { tag: 69, prim: None },
-        CheckedOp::ChunkSubstituted => OpKey::Ctor { tag: 70, prim: None },
+        CheckedOp::VecEmpty => OpKey::Empty,
+        CheckedOp::VecOf => OpKey::Vector,
+        _ => {
+            let (ctor, prim) = CtorId::from_checked_op(op).expect("non-atom constructor");
+            OpKey::Ctor(ctor, prim)
+        }
     }
 }
 
@@ -757,6 +687,11 @@ impl<'a> CertEmitter<'a> {
                 continue;
             }
 
+            if node.ctor == CtorId::FormOf {
+                let token = self.enode_to_node[&(node.orig_args.vals[0] as u32)];
+                self.enode_to_node.insert(enode_id, token);
+                continue;
+            }
             let prim_str: Option<&str> = if skip_prim {
                 let sid = node.orig_args.vals[1] as usize;
                 let s = self
@@ -3012,6 +2947,9 @@ impl<'a> CertEmitter<'a> {
         if nu.ctor != nv.ctor {
             return Err(format!("congruence mismatch: {:?} vs {:?}", nu.ctor, nv.ctor));
         }
+        if nu.ctor == CtorId::FormOf {
+            return self.prove_enodes_equal(nu.orig_args.vals[0] as u32, nv.orig_args.vals[0] as u32);
+        }
         let skip_prim = nu.ctor.has_embedded_prim();
         if skip_prim && nu.orig_args.vals[1] != nv.orig_args.vals[1] {
             return Err("congruence embedded primitive mismatch".into());
@@ -3775,7 +3713,46 @@ impl<'a> CertEmitter<'a> {
         Ok(())
     }
 
-    /// Builds the finished `(Statement, EquationalCert)` pair with `Statement.terms.root = root`.
+    fn extraction_claim(
+        &mut self,
+        bundle: &NativeExtractBundle,
+        choices: &BTreeMap<usize, usize>,
+        class: usize,
+        input: u32,
+    ) -> Result<(Claim, usize), String> {
+        let (extracted, chosen, link) = self.emit_extracted_class(bundle, choices, class)?;
+        let source = self.lower_enode(input)?;
+        let step = self.prove_enodes_equal(input, chosen)?;
+        let proof = if self.lower_enode(chosen)? == extracted {
+            step
+        } else {
+            self.emit_trans(step, link)
+        };
+        Ok((Claim { source, extracted }, proof))
+    }
+
+    fn verify(
+        self,
+        root: usize,
+        sorting: Sorting,
+        claims: Vec<Claim>,
+        proofs: Vec<usize>,
+        fact_level: Option<Level>,
+    ) -> Result<(Statement, EquationalCert, ReplayVerdict), CertError> {
+        let compiled = self.compiled;
+        let (stmt, cert, input_unions_used, input_facts_used) =
+            self.finish(root, sorting, claims, proofs);
+        let step_count = cert.steps.len();
+        let claim_levels = check_cert(&stmt, &cert, &compiled.table).map_err(|rejected| {
+            let detail = describe_rejected(&stmt, &cert, compiled, rejected);
+            CertError::Rejected { rejected, detail }
+        })?;
+        let rule_steps = cert.steps.iter().filter(|s| matches!(s, CertStep::Rule(..))).count();
+        Ok((stmt, cert, ReplayVerdict {
+            claim_levels, fact_level, input_unions_used, input_facts_used, step_count, rule_steps,
+        }))
+    }
+
     pub fn finish(
         self,
         root: usize,
@@ -4074,51 +4051,39 @@ pub fn certify_term_extraction_with_source(
                 let ext_bundle = emitter.intern_node(CheckedOp::TermBundle, &[ext_vec]);
                 (ext_bundle, claims, proofs)
             } else {
-                let (ext_node, e_chosen, step_chosen_to_ext) = emitter
-                    .emit_extracted_class(bundle, chosen_by_class, root_class)
-                    .map_err(CertError::Emit)?;
-                let src_node = emitter
-                    .lower_enode(input_root_enode)
-                    .map_err(CertError::Emit)?;
-                let s_in_to_chosen = emitter
-                    .prove_enodes_equal(input_root_enode, e_chosen)
-                    .map_err(CertError::Emit)?;
-                let chosen_node = emitter.lower_enode(e_chosen).map_err(CertError::Emit)?;
-                let proof_step = if chosen_node == ext_node {
-                    s_in_to_chosen
-                } else {
-                    emitter.emit_trans(s_in_to_chosen, step_chosen_to_ext)
-                };
-                (
-                    ext_node,
-                    vec![Claim {
-                        source: src_node,
-                        extracted: ext_node,
-                    }],
-                    vec![proof_step],
-                )
+                let (claim, proof) = emitter.extraction_claim(
+                    bundle, chosen_by_class, root_class, input_root_enode,
+                ).map_err(CertError::Emit)?;
+                (claim.extracted, vec![claim], vec![proof])
             }
         }
     };
+    emitter.verify(dag_root, Sorting::Term(contract), claims, proofs, helper_fact_level)
+}
 
-    let (stmt, cert, input_unions_used, input_facts_used) =
-        emitter.finish(dag_root, Sorting::Term(contract), claims, proofs);
-    let step_count = cert.steps.len();
-    let claim_levels = check_cert(&stmt, &cert, &compiled.table).map_err(|rejected| {
-        let detail = describe_rejected(&stmt, &cert, compiled, rejected);
-        CertError::Rejected { rejected, detail }
-    })?;
-    Ok((
-        stmt,
-        cert,
-        ReplayVerdict {
-            claim_levels,
-            fact_level: helper_fact_level,
-            input_unions_used,
-            input_facts_used,
-            step_count,
-        },
-    ))
+pub(super) fn certify_scan_extraction(
+    session: &crate::egraph::session::NativeSession,
+    table: &CompiledReplayTable,
+    bundle: &NativeExtractBundle,
+    root: usize,
+    choices: &BTreeMap<usize, usize>,
+    name: &str,
+    language: crate::validate::Language,
+) -> Result<(CheckedDag, ReplayVerdict), CertError> {
+    let func = match language {
+        crate::validate::Language::Token => FuncId::RimeTokenRoot,
+        crate::validate::Language::Chunk => FuncId::RimeChunkRoot,
+    };
+    let input = *session.frozen.named_roots.get(&(func, name.to_owned()))
+        .ok_or_else(|| CertError::Emit(format!("missing frozen scan source {name:?}")))?;
+    let mut emitter = CertEmitter::new(&session.egraph, &session.frozen, table);
+    emitter.verify_frozen_enode(input).map_err(CertError::Emit)?;
+    let (claim, proof) = emitter.extraction_claim(bundle, choices, root, input)
+        .map_err(CertError::Emit)?;
+    let (stmt, _, verdict) = emitter.verify(
+        claim.extracted, Sorting::Lang(language), vec![claim], vec![proof], None,
+    )?;
+    Ok((stmt.terms, verdict))
 }
 
 /// Emits and verifies a Lean-checked equational certificate proving two concrete `Term` e-nodes
@@ -4147,31 +4112,13 @@ pub fn certify_enode_pair(
     let step = emitter
         .prove_enodes_equal(lhs_enode, rhs_enode)
         .map_err(CertError::Emit)?;
-    let (stmt, cert, input_unions_used, input_facts_used) = emitter.finish(
+    emitter.verify(
         rhs_node,
         Sorting::Term(contract),
-        vec![Claim {
-            source: lhs_node,
-            extracted: rhs_node,
-        }],
+        vec![Claim { source: lhs_node, extracted: rhs_node }],
         vec![step],
-    );
-    let step_count = cert.steps.len();
-    let claim_levels = check_cert(&stmt, &cert, &compiled.table).map_err(|rejected| {
-        let detail = describe_rejected(&stmt, &cert, compiled, rejected);
-        CertError::Rejected { rejected, detail }
-    })?;
-    Ok((
-        stmt,
-        cert,
-        ReplayVerdict {
-            claim_levels,
-            fact_level: None,
-            input_unions_used,
-            input_facts_used,
-            step_count,
-        },
-    ))
+        None,
+    )
 }
 
 /// Returns whether a [`CertError`] represents an explicitly uncertified rule (runtime

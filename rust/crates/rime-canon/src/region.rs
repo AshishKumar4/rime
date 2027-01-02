@@ -10,9 +10,9 @@ use crate::framing::DigestWriter;
 use crate::keys::SemanticKey;
 
 /// Schema version of the post-transform Region DAG IR.
-pub const REGION_IR_VERSION: u32 = 2;
+pub const REGION_IR_VERSION: u32 = 3;
 
-const DOMAIN_REGION_SEMANTIC_V2: &[u8] = b"dew.region.semantic.v2";
+const DOMAIN_REGION_SEMANTIC_V3: &[u8] = b"dew.region.semantic.v3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AvalId(pub u32);
@@ -174,6 +174,42 @@ pub enum RegionError {
     InvalidBoundary(u32, usize),
     #[error("cyclic subregion reference detected at region {0}")]
     CyclicSubregion(u32),
+    #[error("variable {0} bound twice in a region")]
+    DuplicateBinder(u32),
+}
+
+/// Number locals by binder order and free operands by first use. A child closure is
+/// reusable across callers because its free operands are bound at each call site.
+#[derive(Default)]
+struct Scope {
+    locals: std::collections::HashMap<VarId, u32>,
+    captures: std::collections::HashMap<VarId, u32>,
+    operands: Vec<VarId>,
+}
+
+impl Scope {
+    fn bind(&mut self, v: VarId) -> Result<(), RegionError> {
+        let slot = self.locals.len() as u32;
+        if self.locals.insert(v, slot).is_some() {
+            return Err(RegionError::DuplicateBinder(v.0));
+        }
+        Ok(())
+    }
+
+    fn capture(&mut self, v: VarId) -> u32 {
+        *self.captures.entry(v).or_insert_with(|| {
+            let slot = self.operands.len() as u32;
+            self.operands.push(v);
+            slot
+        })
+    }
+}
+
+/// Local and closure slots have independent namespaces.
+pub fn write_slot(w: &mut DigestWriter, capture: bool, slot: u32) {
+    let tag = if capture { 2 } else { 1 };
+    w.write_u8(tag);
+    w.write_u32(slot);
 }
 
 /// Arena owning a post-transform typed region DAG and all its nested subregions.
@@ -269,13 +305,11 @@ impl RegionArena {
         }
 
         let mut region_hashes: Vec<[u8; 32]> = vec![[0u8; 32]; self.regions.len()];
+        let mut operands = vec![Vec::new(); self.regions.len()];
         for &rid in &postorder {
             let body = &self.regions[rid];
-            let mut var_slot: std::collections::HashMap<u32, u32> =
-                std::collections::HashMap::new();
-            let mut next_slot = 0u32;
-
-            let mut w = DigestWriter::new(DOMAIN_REGION_SEMANTIC_V2);
+            let mut scope = Scope::default();
+            let mut w = DigestWriter::new(DOMAIN_REGION_SEMANTIC_V3);
             w.write_u32(REGION_IR_VERSION);
             w.write_str(numerics_policy);
             w.write_bool(unsized_mesh);
@@ -284,9 +318,7 @@ impl RegionArena {
             w.write_u64(body.constvars.len() as u64);
             for cb in &body.constvars {
                 let aval_id = self.var_aval(cb.var)?;
-                let slot = next_slot;
-                next_slot += 1;
-                var_slot.insert(cb.var.0, slot);
+                scope.bind(cb.var)?;
                 self.write_aval(&mut w, aval_id, unsized_mesh)?;
                 w.write_bool(cb.is_fully_addressable);
                 w.write_hash32(&cb.content_digest);
@@ -296,9 +328,7 @@ impl RegionArena {
             w.write_u64(body.invars.len() as u64);
             for &v in &body.invars {
                 let aval_id = self.var_aval(v)?;
-                let slot = next_slot;
-                next_slot += 1;
-                var_slot.insert(v.0, slot);
+                scope.bind(v)?;
                 self.write_aval(&mut w, aval_id, unsized_mesh)?;
             }
 
@@ -321,12 +351,17 @@ impl RegionArena {
 
                 w.write_u64(eqn.invars.len() as u64);
                 for atom in &eqn.invars {
-                    self.write_atom(&mut w, *atom, &var_slot, unsized_mesh)?;
+                    self.write_atom(&mut w, *atom, &mut scope, unsized_mesh)?;
                 }
 
                 w.write_u64(eqn.subregions.len() as u64);
                 for &sub in &eqn.subregions {
-                    w.write_hash32(&region_hashes[sub.0 as usize]);
+                    let child = sub.0 as usize;
+                    w.write_hash32(&region_hashes[child]);
+                    w.write_u64(operands[child].len() as u64);
+                    for &v in &operands[child] {
+                        self.write_atom(&mut w, Atom::Var(v), &mut scope, unsized_mesh)?;
+                    }
                 }
 
                 match eqn.opaque_boundary {
@@ -345,9 +380,7 @@ impl RegionArena {
                 w.write_u64(eqn.outvars.len() as u64);
                 for &v in &eqn.outvars {
                     let aval_id = self.var_aval(v)?;
-                    let slot = next_slot;
-                    next_slot += 1;
-                    var_slot.insert(v.0, slot);
+                    scope.bind(v)?;
                     self.write_aval(&mut w, aval_id, unsized_mesh)?;
                 }
             }
@@ -355,9 +388,17 @@ impl RegionArena {
             // Outputs.
             w.write_u64(body.outvars.len() as u64);
             for atom in &body.outvars {
-                self.write_atom(&mut w, *atom, &var_slot, unsized_mesh)?;
+                self.write_atom(&mut w, *atom, &mut scope, unsized_mesh)?;
             }
 
+            // Only an open root has an external environment with no enclosing binders.
+            if rid == root_idx {
+                w.write_u64(scope.operands.len() as u64);
+                for v in &scope.operands {
+                    w.write_u32(v.0);
+                }
+            }
+            operands[rid] = scope.operands;
             let (digest, _) = w.finalize();
             region_hashes[rid] = digest;
         }
@@ -376,20 +417,16 @@ impl RegionArena {
         &self,
         w: &mut DigestWriter,
         atom: Atom,
-        var_slot: &std::collections::HashMap<u32, u32>,
+        scope: &mut Scope,
         unsized_mesh: bool,
     ) -> Result<(), RegionError> {
         match atom {
             Atom::Var(v) => {
-                if let Some(&slot) = var_slot.get(&v.0) {
-                    w.write_u8(1);
-                    w.write_u32(slot);
+                if let Some(&slot) = scope.locals.get(&v) {
+                    write_slot(w, false, slot);
                 } else {
-                    // Free variable captured from an enclosing scope: include its aval + unbound marker.
-                    w.write_u8(2);
-                    let aval_id = self.var_aval(v)?;
-                    self.write_aval(w, aval_id, unsized_mesh)?;
-                    w.write_u32(v.0);
+                    write_slot(w, true, scope.capture(v));
+                    self.write_aval(w, self.var_aval(v)?, unsized_mesh)?;
                 }
             }
             Atom::Literal { aval, value_digest } => {
@@ -528,6 +565,34 @@ mod tests {
             effects: vec!["ordered_io".into()],
         });
         (arena, root)
+    }
+
+    #[test]
+    fn lexical_binding_survives_shared_nested_calls_and_alpha_renaming() {
+        let key = |swap_slots: bool, rename: bool, repeat_first: bool| {
+            let (mut arena, root) = sample_region(1, vec![]);
+            let a = arena.add_var(AvalId(0)).unwrap();
+            let b = arena.add_var(AvalId(0)).unwrap();
+            let (x, y) = if rename { (b, a) } else { (a, b) };
+            let leaf = arena.add_region(RegionBody {
+                constvars: vec![],
+                invars: vec![],
+                outvars: vec![Atom::Var(x), Atom::Var(if repeat_first { x } else { y })],
+                eqns: vec![],
+                effects: vec![],
+            });
+            let mut mid = arena.regions[root.0 as usize].clone();
+            mid.eqns[0].subregions = vec![leaf, leaf];
+            let child = arena.add_region(mid);
+            let outer = &mut arena.regions[root.0 as usize];
+            outer.invars.extend(if swap_slots { [y, x] } else { [x, y] });
+            outer.eqns[0].subregions = vec![child, leaf];
+            arena.semantic_key(root, "default", true).unwrap()
+        };
+        let first = key(false, false, false);
+        assert_ne!(first, key(true, false, false));
+        assert_ne!(first, key(false, false, true));
+        assert_eq!(first, key(false, true, false));
     }
 
     #[test]

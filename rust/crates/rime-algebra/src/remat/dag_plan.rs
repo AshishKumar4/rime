@@ -82,15 +82,6 @@ fn build_dag_capacity_bounds(
         .iter()
         .map(|lt| (lt.tensor, lt))
         .collect();
-    let mut bwd_uses: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (step, op) in ops.iter().enumerate() {
-        if op.is_backward {
-            for &inp in &op.inputs {
-                bwd_uses.entry(inp).or_default().push(step);
-            }
-        }
-    }
-
     let mut win_start = vec![0usize; n];
     let mut win_end = vec![0usize; n];
     let mut unit_bytes = vec![0u128; n];
@@ -101,19 +92,8 @@ fn build_dag_capacity_bounds(
 
     for (u, &tid) in unit_tensors.iter().enumerate() {
         let lt = by_tid[&tid];
-        let free_end = analyzed.last_fwd_use[tid as usize]
-            .or(analyzed.def_op[tid as usize])
-            .unwrap_or(0)
-            + 1;
-        let first_bwd_after_free = bwd_uses.get(&tid).and_then(|steps| {
-            let idx = steps.partition_point(|&b| b < free_end);
-            steps.get(idx).copied()
-        });
-        let s = free_end.min(n_ops);
-        let e = first_bwd_after_free
-            .unwrap_or(lt.end as usize)
-            .min(lt.end as usize)
-            .min(n_ops);
+        let s = lt.forward_end as usize;
+        let e = analyzed.next_read[tid as usize].unwrap_or(lt.end as usize);
         if s < e && lt.bytes > 0 {
             win_start[u] = s;
             win_end[u] = e;

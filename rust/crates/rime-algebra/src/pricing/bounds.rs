@@ -6,11 +6,12 @@ use rime_facts::catalog::TargetSpec;
 use rime_facts::exact::ExactSum;
 use rime_facts::work::{
     Chain, PricedTarget, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained,
-    grouped_for_flags, parallel_chains, path, spanned, step_latency, units_seconds_scalars,
+    grouped_for_flags, parallel_chains, path, step_latency, units_seconds_scalars,
 };
 
+use crate::validate::choice::calibrated_pair;
 use super::{ChunkPriceSpec, PriceSchedule, RegionPriceSpec};
-use crate::extract::{ExactCost, ExtractGraph, UNCHOSEN, exactly, whole_value};
+use crate::extract::{ExactCost, ExtractGraph, Level, MultiLevelCost, UNCHOSEN, exactly, whole_value};
 
 /// Order-independent exact `Work` + `extra` accumulator built on `ExactSum`.
 ///
@@ -22,8 +23,6 @@ pub struct ExactWorkSum {
     scalars: ScalarWorkSum,
     device_reads: Vec<f64>,
     span: f64,
-    unpriced_operations: ExactSum,
-    quad_reductions: ExactSum,
     chains: Vec<rime_facts::work::Chain>,
 }
 
@@ -37,8 +36,6 @@ impl ExactWorkSum {
         if w.span > self.span {
             self.span = w.span;
         }
-        self.unpriced_operations.add(w.unpriced_operations);
-        self.quad_reductions.add(w.quad_reductions);
         if !w.chains.is_empty() {
             self.chains = parallel_chains(&self.chains, &w.chains)?;
         }
@@ -47,168 +44,36 @@ impl ExactWorkSum {
 
     /// The summed work, and the extras' exact sum.
     pub fn finish(self) -> (Work, ExactSum) {
-        let (sw, extra) = self.scalars.finish();
-        let work = Work {
-            flops: sw.flops,
-            operations: sw.operations,
-            exponentials: sw.exponentials,
-            conversions: sw.conversions,
-            device_bytes: sw.device_bytes,
-            l2_bytes: sw.l2_bytes,
-            compulsory_l2_bytes: sw.compulsory_l2_bytes,
-            device_reads: self.device_reads,
-            shared_bytes: sw.shared_bytes,
-            tf32_flops: sw.tf32_flops,
-            span: self.span,
-            fp8_flops: sw.fp8_flops,
-            nvfp4_flops: sw.nvfp4_flops,
-            nvfp4_k96_flops: sw.nvfp4_k96_flops,
-            kernels: sw.kernels,
-            kept_bytes: sw.kept_bytes,
-            integer_operations: sw.integer_operations,
-            integer_multiply_adds: sw.integer_multiply_adds,
-            unpriced_operations: self.unpriced_operations.finish(),
-            fused_multiply_adds: sw.fused_multiply_adds,
-            issue_excess: sw.issue_excess,
-            shuffles: sw.shuffles,
-            global_reductions: sw.global_reductions,
-            partial_reductions: sw.partial_reductions,
-            whole_reductions: sw.whole_reductions,
-            pair_reductions: sw.pair_reductions,
-            quad_reductions: self.quad_reductions.finish(),
-            bulk_reductions: sw.bulk_reductions,
-            control: sw.control,
-            chains: self.chains,
-        };
+        let (mut work, extra) = self.scalars.finish();
+        work.span = self.span;
+        work.device_reads = self.device_reads;
+        work.chains = self.chains;
         (work, extra)
     }
 }
 
-/// The scalar counters a `Work` prices, and an `extra`, each summed exactly (`ExactSum`): the one
-/// accumulator behind both the full-work sum and the allocation-free scalar sum.
+/// One column layout for both the choice checker and the incremental evaluator.
+/// The final column is also retained unrounded for lexicographic comparison.
 #[derive(Debug, Clone, Default)]
-pub(super) struct ScalarWorkSum {
-    flops: ExactSum,
-    operations: ExactSum,
-    exponentials: ExactSum,
-    conversions: ExactSum,
-    device_bytes: ExactSum,
-    l2_bytes: ExactSum,
-    compulsory_l2_bytes: ExactSum,
-    has_compulsory_l2: bool,
-    shared_bytes: ExactSum,
-    tf32_flops: ExactSum,
-    fp8_flops: ExactSum,
-    nvfp4_flops: ExactSum,
-    nvfp4_k96_flops: ExactSum,
-    kernels: ExactSum,
-    kept_bytes: ExactSum,
-    integer_operations: ExactSum,
-    integer_multiply_adds: ExactSum,
-    fused_multiply_adds: ExactSum,
-    issue_excess: ExactSum,
-    shuffles: ExactSum,
-    global_reductions: ExactSum,
-    partial_reductions: ExactSum,
-    whole_reductions: ExactSum,
-    pair_reductions: ExactSum,
-    bulk_reductions: ExactSum,
-    control: ExactSum,
-    extra: ExactSum,
-}
+pub(super) struct ScalarWorkSum([ExactSum; super::WORK_CHOICE_SUM_WIDTH]);
 
 impl ScalarWorkSum {
     fn reset(&mut self) {
-        self.flops.reset();
-        self.operations.reset();
-        self.exponentials.reset();
-        self.conversions.reset();
-        self.device_bytes.reset();
-        self.l2_bytes.reset();
-        self.compulsory_l2_bytes.reset();
-        self.has_compulsory_l2 = false;
-        self.shared_bytes.reset();
-        self.tf32_flops.reset();
-        self.fp8_flops.reset();
-        self.nvfp4_flops.reset();
-        self.nvfp4_k96_flops.reset();
-        self.kernels.reset();
-        self.kept_bytes.reset();
-        self.integer_operations.reset();
-        self.integer_multiply_adds.reset();
-        self.fused_multiply_adds.reset();
-        self.issue_excess.reset();
-        self.shuffles.reset();
-        self.global_reductions.reset();
-        self.partial_reductions.reset();
-        self.whole_reductions.reset();
-        self.pair_reductions.reset();
-        self.bulk_reductions.reset();
-        self.control.reset();
-        self.extra.reset();
+        for col in &mut self.0 {
+            col.reset();
+        }
     }
 
     pub(super) fn add(&mut self, w: &Work, extra: f64) {
-        self.flops.add(w.flops);
-        self.operations.add(w.operations);
-        self.exponentials.add(w.exponentials);
-        self.conversions.add(w.conversions);
-        self.device_bytes.add(w.device_bytes);
-        self.l2_bytes.add(w.l2_bytes);
-        if w.compulsory_l2_bytes > 0.0 {
-            self.has_compulsory_l2 = true;
+        for (col, amount) in self.0.iter_mut().zip(super::work_choice_sums(w, extra)) {
+            col.add(amount);
         }
-        self.compulsory_l2_bytes.add(w.compulsory_l2());
-        self.shared_bytes.add(w.shared_bytes);
-        self.tf32_flops.add(w.tf32_flops);
-        self.fp8_flops.add(w.fp8_flops);
-        self.nvfp4_flops.add(w.nvfp4_flops);
-        self.nvfp4_k96_flops.add(w.nvfp4_k96_flops);
-        self.kernels.add(w.kernels);
-        self.kept_bytes.add(w.kept_bytes);
-        self.integer_operations.add(w.integer_operations);
-        self.integer_multiply_adds.add(w.integer_multiply_adds);
-        self.fused_multiply_adds.add(w.fused_multiply_adds);
-        self.issue_excess.add(w.issue_excess);
-        self.shuffles.add(w.shuffles);
-        self.global_reductions.add(w.global_reductions);
-        self.partial_reductions.add(w.partial_reductions);
-        self.whole_reductions.add(w.whole_reductions);
-        self.pair_reductions.add(w.pair_reductions);
-        self.bulk_reductions.add(w.bulk_reductions);
-        self.control.add(w.control);
-        self.extra.add(extra);
     }
 
-    pub(super) fn finish(&self) -> (ScalarWork, ExactSum) {
-        let sw = ScalarWork {
-            flops: self.flops.finish(),
-            operations: self.operations.finish(),
-            exponentials: self.exponentials.finish(),
-            conversions: self.conversions.finish(),
-            device_bytes: self.device_bytes.finish(),
-            l2_bytes: self.l2_bytes.finish(),
-            compulsory_l2_bytes: if self.has_compulsory_l2 { self.compulsory_l2_bytes.finish() } else { 0.0 },
-            shared_bytes: self.shared_bytes.finish(),
-            tf32_flops: self.tf32_flops.finish(),
-            fp8_flops: self.fp8_flops.finish(),
-            nvfp4_flops: self.nvfp4_flops.finish(),
-            nvfp4_k96_flops: self.nvfp4_k96_flops.finish(),
-            kernels: self.kernels.finish(),
-            kept_bytes: self.kept_bytes.finish(),
-            integer_operations: self.integer_operations.finish(),
-            integer_multiply_adds: self.integer_multiply_adds.finish(),
-            fused_multiply_adds: self.fused_multiply_adds.finish(),
-            issue_excess: self.issue_excess.finish(),
-            shuffles: self.shuffles.finish(),
-            global_reductions: self.global_reductions.finish(),
-            partial_reductions: self.partial_reductions.finish(),
-            whole_reductions: self.whole_reductions.finish(),
-            pair_reductions: self.pair_reductions.finish(),
-            bulk_reductions: self.bulk_reductions.finish(),
-            control: self.control.finish(),
-        };
-        (sw, self.extra)
+    pub(super) fn finish(&self) -> (Work, ExactSum) {
+        let sums: [f64; super::WORK_CHOICE_SUM_WIDTH] =
+            std::array::from_fn(|i| self.0[i].finish());
+        (super::work_from_choice_sums(&sums, 0.0).0, self.0[sums.len() - 1])
     }
 }
 
@@ -246,7 +111,7 @@ impl ExactWorkAcc {
     #[inline]
     fn finish_scalars(&mut self) -> (ScalarWork, f64, f64, ExactSum) {
         let (sw, extra) = self.scalars.finish();
-        (sw, self.span, self.max_chain_secs, extra)
+        (sw.scalars(), self.span, self.max_chain_secs, extra)
     }
 }
 
@@ -346,7 +211,8 @@ pub fn scalar_work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
 
 /// Precomputed hardware schedule parameters shared across zero-allocation B&B candidate evaluations.
 #[derive(Debug, Clone, Copy)]
-struct PreparedSchedule {
+pub(crate) struct ResolvedObjective {
+    scale: f64,
     schedule: PriceSchedule,
     at: Rates,
     fixed_seconds: f64,
@@ -357,8 +223,8 @@ struct PreparedSchedule {
     seconds_monotone: bool,
 }
 
-impl PreparedSchedule {
-    fn new(target: &PricedTarget, schedule: PriceSchedule) -> Self {
+impl ResolvedObjective {
+    pub(crate) fn new(target: &PricedTarget, schedule: PriceSchedule) -> Self {
         let device = schedule != PriceSchedule::Walk;
         let at = *target.rates(device);
         let facts = target.spec();
@@ -369,6 +235,7 @@ impl PreparedSchedule {
             && step_lat.is_none_or(|lat| lat.is_finite() && lat >= 0.0);
         Self {
             schedule,
+            scale: if device { target.fused_scale() } else { 1.0 },
             at,
             fixed_seconds,
             step_lat,
@@ -378,41 +245,76 @@ impl PreparedSchedule {
         }
     }
 
-    /// A fused DAG's two level values, exactly (`whole_value`): its one piece and step peak, plus
-    /// its extras' exact sum, then no tiebreak; `MultiLevelCost::from_fused`'s levels, as
-    /// `PriceSpec::summed_work_to_cost` prices them.
-    #[inline]
-    fn eval_fused_pair(&self, sw: &ScalarWork, span: f64, extra: &ExactSum) -> (ExactSum, ExactSum) {
-        let on_units = units_seconds_scalars(sw, &self.at);
-        let piece = on_units.sum() + sw.kernels * self.fixed_seconds;
-        let peak = if span == 0.0 {
-            0.0
-        } else {
-            self.step_lat.map_or(0.0, |lat| span * lat)
-        };
-        (whole_value([piece], peak, extra), ExactSum::new())
+    pub(crate) fn span_price(&self, span: f64) -> f64 {
+        calibrated_pair(0.0, self.step_lat.map_or(0.0, |lat| span * lat), self.scale).1
     }
 
-    /// A walk's two level values, exactly (`whole_value`): its grouped unit seconds and its peak
-    /// (the step or chain latency), plus its extras' exact sum, then the unit seconds' sum;
-    /// `MultiLevelCost::from_walk`'s levels, as `PriceSpec::summed_work_to_cost` prices them.
-    #[inline]
-    fn eval_walk_pair(
-        &self,
-        sw: &ScalarWork,
-        span: f64,
-        chain_secs: f64,
-        extra: &ExactSum,
-    ) -> (ExactSum, ExactSum) {
-        let on_units = units_seconds_scalars(sw, &self.at);
-        let grouped_units = grouped_for_flags(on_units, self.is_tpu, self.l2_shares_reductions);
-        let spanned_secs = if span == 0.0 {
-            0.0
+    fn evaluate(&self, work: &ScalarWork, span: f64, chain_secs: f64) -> PricePair {
+        let units = units_seconds_scalars(work, &self.at);
+        let peak = self.step_lat.map_or(0.0, |lat| span * lat);
+        if self.schedule == PriceSchedule::Walk {
+            PricePair {
+                pieces: Pieces::Walk(grouped_for_flags(
+                    units, self.is_tpu, self.l2_shares_reductions,
+                ).as_array()),
+                peak: peak.max(chain_secs),
+                tie: units.sum(),
+            }
         } else {
-            self.step_lat.map_or(0.0, |lat| span * lat)
+            let analytic = units.sum() + work.kernels * self.fixed_seconds;
+            let (piece, peak) = calibrated_pair(analytic, peak, self.scale);
+            PricePair {
+                pieces: Pieces::Fused([piece]),
+                peak,
+                tie: 0.0,
+            }
+        }
+    }
+
+    pub(crate) fn price(&self, work: &Work, target: &PricedTarget, extra: f64) -> MultiLevelCost {
+        let chain_secs = if self.schedule == PriceSchedule::Walk {
+            chained(work, target.spec())
+        } else {
+            0.0
         };
-        let peak = spanned_secs.max(chain_secs);
-        (whole_value(grouped_units.as_array(), peak, extra), exactly(on_units.sum()))
+        let pair = self.evaluate(&work.scalars(), work.span, chain_secs);
+        MultiLevelCost {
+            levels: vec![
+                Level::new(pair.pieces.slice().to_vec(), pair.peak, extra),
+                Level::new(vec![pair.tie], 0.0, 0.0),
+            ],
+        }
+    }
+}
+
+enum Pieces {
+    Fused([f64; 1]),
+    Walk([f64; 9]),
+}
+
+impl Pieces {
+    fn slice(&self) -> &[f64] {
+        match self {
+            Self::Fused(p) => p,
+            Self::Walk(p) => p,
+        }
+    }
+}
+
+struct PricePair {
+    pieces: Pieces,
+    peak: f64,
+    tie: f64,
+}
+
+impl PricePair {
+    fn write(&self, extra: &ExactSum, out: &mut [ExactSum]) {
+        if let Some(v) = out.first_mut() {
+            *v = whole_value(self.pieces.slice().iter().copied(), self.peak, extra);
+        }
+        if let Some(v) = out.get_mut(1) {
+            *v = exactly(self.tie);
+        }
     }
 }
 
@@ -430,7 +332,7 @@ pub struct ScheduleCertifiability {
 
 fn assess_schedule_certifiability<'a>(
     target: &TargetSpec,
-    prepared: &PreparedSchedule,
+    prepared: &ResolvedObjective,
     works: impl IntoIterator<Item = (&'a Work, f64)>,
     mut out_chain_secs: Option<&mut Vec<f64>>,
 ) -> ScheduleCertifiability {
@@ -472,7 +374,7 @@ pub fn schedule_certifiability<'a>(
     schedule: PriceSchedule,
     works: impl IntoIterator<Item = (&'a Work, f64)>,
 ) -> ScheduleCertifiability {
-    let prepared = PreparedSchedule::new(target, schedule);
+    let prepared = ResolvedObjective::new(target, schedule);
     assess_schedule_certifiability(target.spec(), &prepared, works, None)
 }
 
@@ -520,7 +422,7 @@ impl ChainPricer {
     /// whether the schedule's costs are monotone and certifiable (so pruning is sound).
     fn new<'w>(
         target: &TargetSpec,
-        prepared: &PreparedSchedule,
+        prepared: &ResolvedObjective,
         works: impl IntoIterator<Item = (&'w Work, f64)>,
     ) -> (Self, bool) {
         let is_walk = prepared.schedule == PriceSchedule::Walk;
@@ -593,7 +495,7 @@ impl ChainPricer {
 /// and `Carry` schedules). Precomputes hardware rates and per-node chain latencies once and
 /// reuses caller-owned `ExactWorkAcc` scratch across every candidate evaluation.
 pub struct RegionRawWorkEvaluator<'a> {
-    prepared: PreparedSchedule,
+    prepared: ResolvedObjective,
     node_works: &'a [(Work, bool, f64)],
     chains: ChainPricer,
     can_prune: bool,
@@ -605,7 +507,7 @@ impl<'a> RegionRawWorkEvaluator<'a> {
     /// The evaluator of `node_works` under `spec`. A candidate whose chains merge into no list
     /// prices at +∞, its failure kept for `failure`.
     pub fn new(spec: &RegionPriceSpec, node_works: &'a [(Work, bool, f64)]) -> Self {
-        let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
+        let prepared = ResolvedObjective::new(&spec.target, spec.schedule);
         let (chains, can_prune) = ChainPricer::new(
             spec.target.spec(),
             &prepared,
@@ -650,50 +552,19 @@ impl<'a> RegionRawWorkEvaluator<'a> {
                 }
             }
         }
-        match self.prepared.schedule {
-            PriceSchedule::Fused => {
-                let (sw, span, _, extra) = self.main_acc.finish_scalars();
-                let (l0, l1) = self.prepared.eval_fused_pair(&sw, span, &extra);
-                if !out_vals.is_empty() {
-                    out_vals[0] = l0;
-                }
-                if out_vals.len() > 1 {
-                    out_vals[1] = l1;
-                }
-            }
-            PriceSchedule::Walk => {
-                let (sw, span, fast_chain_secs, extra) = self.main_acc.finish_scalars();
-                let works = self.node_works;
-                let chain_secs = self.chains.secs(chosen_nodes, fast_chain_secs, |nid| {
-                    works.get(nid).map(|(w, _, _)| w.chains.as_slice())
-                });
-                let (l0, l1) = self.prepared.eval_walk_pair(&sw, span, chain_secs, &extra);
-                if !out_vals.is_empty() {
-                    out_vals[0] = l0;
-                }
-                if out_vals.len() > 1 {
-                    out_vals[1] = l1;
-                }
-            }
-            PriceSchedule::Carry => {
-                let (seq_sw, seq_span, _, seq_extra) = self.seq_acc.finish_scalars();
-                let (s0, s1) = self.prepared.eval_fused_pair(&seq_sw, seq_span, &seq_extra);
-                let (main_sw, main_span, _, main_extra) = self.main_acc.finish_scalars();
-                let (m0, m1) = self.prepared.eval_fused_pair(&main_sw, main_span, &main_extra);
-                if !out_vals.is_empty() {
-                    out_vals[0] = s0;
-                }
-                if out_vals.len() > 1 {
-                    out_vals[1] = s1;
-                }
-                if out_vals.len() > 2 {
-                    out_vals[2] = m0;
-                }
-                if out_vals.len() > 3 {
-                    out_vals[3] = m1;
-                }
-            }
-        }
+        let main_out = if carry_mode {
+            let (sw, span, _, extra) = self.seq_acc.finish_scalars();
+            self.prepared.evaluate(&sw, span, 0.0).write(&extra, out_vals);
+            out_vals.get_mut(2..).unwrap_or_default()
+        } else {
+            out_vals
+        };
+        let (sw, span, fast, extra) = self.main_acc.finish_scalars();
+        let works = self.node_works;
+        let chain = self.chains.secs(chosen_nodes, fast, |nid| {
+            works.get(nid).map(|(w, _, _)| w.chains.as_slice())
+        });
+        self.prepared.evaluate(&sw, span, chain).write(&extra, main_out);
     }
 }
 
@@ -702,7 +573,7 @@ impl<'a> RegionRawWorkEvaluator<'a> {
 /// `critical_work`).
 pub struct ChunkCriticalPathEvaluator<'a> {
     graph: &'a ExtractGraph,
-    prepared: PreparedSchedule,
+    prepared: ResolvedObjective,
     node_works: &'a [(Work, f64)],
     chains: ChainPricer,
     can_prune: bool,
@@ -724,7 +595,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         node_works: &'a [(Work, f64)],
     ) -> Self {
         let eff_schedule = spec.effective_schedule();
-        let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
+        let prepared = ResolvedObjective::new(&spec.target, eff_schedule);
         let (chains, can_prune) = ChainPricer::new(
             spec.target.spec(),
             &prepared,
@@ -853,20 +724,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         let chain_secs = self.chains.secs(chosen_nodes, fast_chain_secs, |nid| {
             works.get(nid).map(|(w, _)| w.chains.as_slice())
         });
-        let (l0, l1) = match self.prepared.schedule {
-            PriceSchedule::Walk => self
-                .prepared
-                .eval_walk_pair(&sw, critical_span, chain_secs, &extra),
-            PriceSchedule::Fused | PriceSchedule::Carry => {
-                self.prepared.eval_fused_pair(&sw, critical_span, &extra)
-            }
-        };
-        if !out_vals.is_empty() {
-            out_vals[0] = l0;
-        }
-        if out_vals.len() > 1 {
-            out_vals[1] = l1;
-        }
+        self.prepared.evaluate(&sw, critical_span, chain_secs).write(&extra, out_vals);
     }
 }
 
@@ -996,6 +854,7 @@ pub fn raw_work_milp_level(
     unit: f64,
     include_span: bool,
 ) -> (Vec<f64>, f64, f64) {
+    let objective = ResolvedObjective::new(target, schedule);
     let eff_unit = if unit > 0.0 && unit.is_finite() {
         unit
     } else {
@@ -1014,7 +873,7 @@ pub fn raw_work_milp_level(
         }
     };
     let lower_extra = |ex: f64| -> f64 {
-        if !ex.is_finite() {
+        if eff_unit == 1.0 || !ex.is_finite() {
             ex
         } else if ex > 0.0 {
             lower_bound_margin_down(lower_div_real(ex, 1.0, eff_unit))
@@ -1026,35 +885,31 @@ pub fn raw_work_milp_level(
     };
     let fused_level = |w: &Work, ex: f64, sub_lvl: usize| -> (Vec<f64>, f64, f64) {
         if sub_lvl == 0 {
-            let at = *target.rates(true);
-            let on_units = unit_seconds_scaled_lower(w, &at, eff_unit);
+            let on_units = unit_seconds_scaled_lower(w, &objective.at, eff_unit);
             let mut sum = ExactSum::new();
             for v in on_units.as_array() {
                 sum.add(v);
             }
-            let fixed = target.spec().fixed_seconds().unwrap_or(0.0);
+            let fixed = objective.fixed_seconds;
             if w.kernels > 0.0 && fixed > 0.0 {
                 let k_secs_lo = (w.kernels * fixed).next_down().max(0.0);
                 sum.add(lower_div_real(k_secs_lo, 1.0, eff_unit));
             }
-            let piece_lo = {
-                let s = sum.finish();
-                if s > 0.0 && s.is_finite() {
-                    lower_bound_margin_down(s.next_down().max(0.0))
-                } else {
-                    s
-                }
-            };
-            let pk = if include_span {
-                let sp = spanned(w, step_latency(target.spec(), true)).0;
-                if sp > 0.0 {
-                    lower_bound_margin_down(lower_div_real(sp, 1.0, eff_unit))
-                } else {
-                    0.0
-                }
-            } else {
+            // The same positive calibration multiplies the entire analytic piece
+            // and the span. Penalties are already in seconds.
+            let (piece, span) = calibrated_pair(
+                lower_bound_margin_down(sum.finish().next_down().max(0.0)),
+                if include_span { objective.step_lat.map_or(0.0, |lat| w.span * lat) } else { 0.0 },
+                objective.scale,
+            );
+            // The first margin covers analytic aggregation. Reserve the second
+            // for the calibrated multiplication, with zero below the normal range.
+            let piece_lo = if piece < SUBNORMAL_SAFE_FLOOR {
                 0.0
+            } else {
+                lower_bound_margin_down(piece.next_down())
             };
+            let pk = lower_bound_margin_down(lower_div_real(span, 1.0, eff_unit));
             (vec![piece_lo], pk, lower_extra(ex))
         } else {
             (vec![0.0], 0.0, 0.0)
@@ -1063,37 +918,11 @@ pub fn raw_work_milp_level(
     match schedule {
         PriceSchedule::Fused => fused_level(done, extra, depth),
         PriceSchedule::Walk => {
-            let at = *target.rates(false);
-            let on_units = unit_seconds_scaled_lower(done, &at, eff_unit);
+            let on_units = unit_seconds_scaled_lower(done, &objective.at, eff_unit);
             if depth == 0 {
-                let grouped_arr = if !target.spec().is_tpu() {
-                    if target.spec().architecture().rates.l2_shares_reductions {
-                        let mut arr = on_units.as_array();
-                        arr[4] = lower_sum(&[on_units.device, on_units.reductions]);
-                        for (idx, v) in arr.iter_mut().enumerate() {
-                            if idx != 4 {
-                                *v = lower_bound_margin_down(*v);
-                            }
-                        }
-                        arr
-                    } else {
-                        let mut arr = on_units.as_array();
-                        for v in &mut arr {
-                            *v = lower_bound_margin_down(*v);
-                        }
-                        arr
-                    }
-                } else {
-                    let mut arr = on_units.as_array();
-                    arr[1] = lower_sum(&[on_units.cuda, on_units.special]);
-                    arr[2] = 0.0;
-                    for (idx, v) in arr.iter_mut().enumerate() {
-                        if idx != 1 && idx != 2 {
-                            *v = lower_bound_margin_down(*v);
-                        }
-                    }
-                    arr
-                };
+                let grouped_arr = grouped_for_flags(
+                    on_units, objective.is_tpu, objective.l2_shares_reductions,
+                ).as_array().map(lower_bound_margin_down);
                 let raw_pk = if include_span {
                     path(done, target.spec())
                 } else {

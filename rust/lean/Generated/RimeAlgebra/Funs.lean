@@ -1030,6 +1030,13 @@ def validate.choice.check_choice
     ok (core.result.Result.Err
       { «at» := 0#usize, fault := validate.choice.ChoiceFault.Layout })
 
+/-- [rime_algebra::validate::choice::calibrated_pair]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs'
+    Visibility: public -/
+def validate.choice.calibrated_pair
+  (piece : F64) (span : F64) (scale : F64) : Result (F64 × F64) := do
+  ok (IEEEFloat.mul piece scale, IEEEFloat.mul span scale)
+
 /-- [rime_algebra::validate::kernel::copy_dims]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/kernel.rs' -/
 @[rust_loop_body]
