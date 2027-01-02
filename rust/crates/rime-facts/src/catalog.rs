@@ -192,6 +192,11 @@ impl Architecture {
         self.legality.issuers.iter().any(|s| s == "wgmma")
     }
 
+    pub fn tcgen05(&self) -> bool {
+        self.legality.tmem_columns.is_some_and(|n| n > 0)
+            && self.legality.issuers.iter().any(|s| s == "tcgen05")
+    }
+
     pub fn fp8(&self) -> bool {
         self.rates.tensor_rates.contains_key("8bit")
     }
@@ -473,14 +478,14 @@ impl DeviceTarget<TargetSm> {
         let code = capability(&spec.generation)
             .and_then(|cc| TargetSm::compatible_ptx(cc, driver_isa))
             .ok_or_else(|| FactsError::UnknownTarget(spec.generation.clone()))?;
+        let tensor_memory = architecture.tcgen05() && code.supports_tcgen05();
         let isa = &mut architecture.legality;
         isa.tma &= code.supports_tma();
         isa.dependent_launch &= code.supports_tma();
         isa.block_scales &= code.supports_block_scale();
-        if !code.supports_tcgen05() { isa.tmem_columns = None; }
-        let has_tensor_memory = isa.tmem_columns.is_some();
+        if !tensor_memory { isa.tmem_columns = None; }
         isa.issuers.retain(|issuer| match issuer.as_str() {
-            "tcgen05" => code.supports_tcgen05() && has_tensor_memory,
+            "tcgen05" => tensor_memory,
             "wgmma" => code.supports_wgmma(),
             "mma.sync" => code.supports_mma_sync(),
             _ => false,
@@ -2507,6 +2512,25 @@ mod tests {
         assert_eq!(arch.rates.tensor_rates.get("nvfp4_k96"), Some(&49152));
         let sm120 = architecture_for("sm120").unwrap();
         assert_eq!(sm120.rates.tensor_rates.get("nvfp4"), Some(&4096));
+    }
+
+    #[test]
+    fn driver_must_offer_tensor_memory_and_the_instruction_that_uses_it() {
+        let spec = target_by_generation("sm100").unwrap();
+        let arch = spec.architecture();
+        assert!(arch.tcgen05());
+        for missing_issuer in [false, true] {
+            let mut advertised = arch.clone();
+            if missing_issuer {
+                advertised.legality.issuers.retain(|name| name != "tcgen05");
+            } else {
+                advertised.legality.tmem_columns = None;
+            }
+            let device = DeviceTarget::from_driver(spec.clone(), advertised, 228 * 1024, (9, 0)).unwrap();
+            assert!(device.code.supports_tcgen05());
+            assert_eq!(device.architecture.legality.tmem_columns, None);
+            assert_eq!(device.architecture.family(), Some("mma.sync"));
+        }
     }
 
     #[test]

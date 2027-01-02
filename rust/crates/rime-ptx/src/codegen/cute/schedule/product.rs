@@ -6,7 +6,7 @@ use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, s
 use crate::codegen::ir::PtxType as PtxTy;
 use super::{
     BTreeMap, BTreeSet, BufferId, DrainMode, KernelSchedule, MemorySpace, PtxRegDecl, PtxType,
-    RoleCtx, ScalarDType, ScheduleLowerError, ScheduleOp, Scope, TargetSm, TensorView,
+    RoleCtx, ScalarDType, ScheduleLowerError, ScheduleOp, Scope, TensorView,
     TileOpAttachment, TmemPlan, TmemSlice, ViewStorage, emit_cluster_barrier,
     emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_init, emit_mbar_try_wait_spin,
     emit_proxy_fence, emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d,
@@ -671,7 +671,7 @@ fn record_tmem_drain_budget(
 impl Products {
     pub(super) fn plan(
         program: &rime_schedule::tile_graph::TiledProgram,
-        target: TargetSm,
+        path: Option<super::ProductPath>,
         role_of: impl Fn(u32) -> RoleCtx,
         views: &BTreeMap<BufferId, &TensorView>,
         tmem: &TmemPlan,
@@ -842,7 +842,7 @@ impl Products {
                 && tma_ring_views.contains(&rhs);
             let mut a_needs_atom32b = false;
             let mut b_needs_atom32b = false;
-            let atom = if target.supports_wgmma()
+            let atom = if path.is_some_and(super::ProductPath::warpgroup)
                 && cta_group == 1
                 && !a_is_tmem
                 && (!a_is_reg || !a_mn)
@@ -891,7 +891,7 @@ impl Products {
                     *entry = (*entry).max((k / 16) * 4);
                 }
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
-            } else if target.supports_tcgen05()
+            } else if path.is_some_and(super::ProductPath::uses_tmem)
                 && !a_is_reg
                 && out.space != MemorySpace::Reg
                 && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
@@ -982,7 +982,7 @@ impl Products {
                 }
                 let atom_m = if paired { m * 2 } else { m };
                 MmaAtom::tcgen05(operand, cta_group, atom_m, width, atom_k, false)
-            } else if cta_group == 1
+            } else if path.is_some() && cta_group == 1
                 && !a_is_tmem
                 && !a_is_reg
                 && sub_wg.is_none()
@@ -3326,7 +3326,7 @@ mod tests {
 
     #[test]
     fn paired_columns_round_trip_through_each_instruction_tail() {
-        let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a).unwrap();
         for n in (16..=facts.max_tmem_columns).step_by(16) {
             let mut physical = Vec::new();
             for (offset, width) in tcgen_n_atoms(n) {

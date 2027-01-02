@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::codegen::inst::{Axis, Operand, PtxStmt, ScalarOp as S, SpecialReg, EmitPtx, immediate as n, register as r};
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
-use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::legalize::{NvidiaTargetFacts, ProductPath};
 use rime_schedule::dynamic_work::{DynamicWorkBinding, WorkLaunch, WorkSource};
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
@@ -223,21 +223,28 @@ impl NvidiaLowerTarget<'_> {
     }
 
     fn resources(&self) -> Result<
-        (NvidiaTargetFacts, TargetCapabilities, Option<rime_facts::catalog::RegisterRaises>), ScheduleLowerError,
+        (Option<NvidiaTargetFacts>, TargetCapabilities, Option<rime_facts::catalog::RegisterRaises>), ScheduleLowerError,
     > {
         let lookup = |error| ScheduleLowerError::TargetLookup(format!("{error:?}"));
         let (facts, caps, raises) = match self.hardware {
             Hardware::Catalog => {
                 let spec = rime_facts::catalog::target_for_sm(self.sm)
                     .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
-                let facts = NvidiaTargetFacts::for_sm(self.sm).map_err(lookup)?;
+                // The scalar schedule has no tensor-instruction requirement.
+                let facts = self.sm.supports_mma_sync()
+                    .then(|| NvidiaTargetFacts::for_sm(self.sm)).transpose().map_err(lookup)?;
                 let raises = spec.architecture().multiprocessor.and_then(|mp| mp.register_raises);
-                (facts, TargetCapabilities::from_target_spec(&spec), raises)
+                let mut caps = TargetCapabilities::from_target_spec(&spec);
+                if !self.sm.supports_tcgen05() {
+                    caps.max_tmem_columns = 0;
+                    caps.supports_cta_group_2 = false;
+                }
+                (facts, caps, raises)
             }
             Hardware::Live(device) => {
                 let facts = NvidiaTargetFacts::for_device(device, None).map_err(lookup)?;
                 let raises = device.architecture.multiprocessor.and_then(|mp| mp.register_raises);
-                (facts, TargetCapabilities::from_device(device), raises)
+                (Some(facts), TargetCapabilities::from_device(device), raises)
             }
             Hardware::Planned(facts) => {
                 // Preserve the exact resources the planner approved. A projected
@@ -255,7 +262,7 @@ impl NvidiaLowerTarget<'_> {
                     supports_tma: facts.supports_tma,
                     supports_cta_group_2: facts.supports_cta_group_2,
                 };
-                (facts, caps, raises)
+                (Some(facts), caps, raises)
             }
         };
         Ok((facts, caps, raises))
@@ -1287,13 +1294,13 @@ fn flush_unringed_cp_async(
     body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     guarded: bool,
-    target: TargetSm,
+    async_proxy: bool,
     tag: &str,
 ) -> Result<(), ScheduleLowerError> {
     emit_role_guard_enter(body, role_ctx, guarded, tag);
     emit_cp_async_commit(body);
     emit_cp_async_wait(body, 0);
-    if target.supports_tma() {
+    if async_proxy {
         emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
             .map_err(ScheduleLowerError::UnsupportedFeature)?;
     }
@@ -1699,20 +1706,18 @@ fn commit_role_cp_async(
     skip_label: &str,
     ring_slot: (u32, u32),
     same_role: bool,
-    target: TargetSm,
+    async_proxy: bool,
     unawaited: &mut BTreeMap<u32, Vec<(u32, u32)>>,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
     emit_role_guard_enter(body, role_ctx, guarded, skip_label);
-    if same_role && target.supports_tma() {
+    if same_role && async_proxy {
         let q = unawaited.entry(role_ctx.id).or_default();
         if q.len() >= 8 {
             // Retire oldest group strictly BEFORE issuing the 9th commit, publishing to role peers.
             emit_cp_async_wait(body, 7);
-            if target.supports_tma() {
-                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
-            }
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
             emit_role_sync(body, role_ctx)?;
             hazards.clear_role(role_ctx.id);
             q.remove(0);
@@ -1722,7 +1727,7 @@ fn commit_role_cp_async(
     } else {
         emit_cp_async_commit(body);
         emit_cp_async_wait(body, 0);
-        if target.supports_tma() {
+        if async_proxy {
             emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
                 .map_err(ScheduleLowerError::UnsupportedFeature)?;
         }
@@ -2271,10 +2276,13 @@ fn lower_tiled_schedule_impl(
     smem_only: bool,
 ) -> Result<LowerModeResult, ScheduleLowerError> {
     let (facts, caps, raises) = lower_target.resources()?;
-    let target = facts.target_sm;
+    let target = lower_target.sm;
+    let path = facts.map(|f| f.family);
+    let uses_tmem = path.is_some_and(ProductPath::uses_tmem);
+    let uses_wgmma = path.is_some_and(ProductPath::warpgroup);
     let ext_iface = lower_target.interface;
     let ptx_version = ptx_version_for_target(target)?;
-    if uses_pdl && !facts.supports_pdl {
+    if uses_pdl && !facts.is_some_and(|f| f.supports_pdl) {
         return Err(ScheduleLowerError::UnsupportedFeature(format!(
             "Programmatic Dependent Launch needs a target that launches dependents (sm_90+), not {target}"
         )));
@@ -2288,8 +2296,8 @@ fn lower_tiled_schedule_impl(
     let prog = active_prog.as_ref();
     let schedule = &prog.schedule;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
-    let register_limit = facts.thread_registers;
-    let half_smem_room = u64::from((facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta));
+    let register_limit = facts.map_or(caps.max_regs_per_thread, |f| f.thread_registers);
+    let half_smem_room = facts.map_or(0, |f| u64::from((f.smem_per_sm / 2).saturating_sub(f.reserved_smem_per_cta)));
     if !smem_only
         && prog.op_attachments.values().any(|att| {
             matches!(
@@ -2313,6 +2321,9 @@ fn lower_tiled_schedule_impl(
                 }
             }
         }
+        let facts = facts.ok_or_else(|| ScheduleLowerError::UnsupportedFeature(format!(
+            "row program requires an mma.sync capable device, got {target}"
+        )))?;
         let mut lowered = rows::lower_tiled_row_program(&rows, facts, report)?;
         if let Some(launch) = dynamic_work {
             lowered = work::bind_rows(lowered, launch, facts)?;
@@ -2406,7 +2417,7 @@ fn lower_tiled_schedule_impl(
         schedule, &access_plan, report.peak_tmem_columns, caps.max_tmem_columns, total_threads,
     )?;
     let mut products = product::Products::plan(
-        prog, target, role_of, &view_by_id, &tmem,
+        prog, path, role_of, &view_by_id, &tmem,
     );
     let mut tma_plan = tma_ring::TmaSchedulePlan::plan(prog, &access_plan, caps, &view_by_id, &products)?;
     products.max_tmem_drain_regs = products.max_tmem_drain_regs.max(tma_plan.tmem_tma_max_chunk_cols);
@@ -3125,7 +3136,7 @@ fn lower_tiled_schedule_impl(
     let mut deferred_tx_ring_barriers: BTreeSet<u32> = BTreeSet::new();
     for ring in &schedule.rings {
         if ring.space == MemorySpace::Tmem {
-            if !target.supports_tcgen05()
+            if !uses_tmem
                 || ring.bytes_per_stage == 0
                 || !ring.bytes_per_stage.is_multiple_of(128 * 4)
             {
@@ -3288,7 +3299,7 @@ fn lower_tiled_schedule_impl(
     // parity even when another waiter advances a single-slot ring
     // from the same completion. Only the physical signal is shared.
     let mut coalesced_tcgen_bar: BTreeMap<u32, u32> = BTreeMap::new();
-    if target.supports_tcgen05() {
+    if uses_tmem {
         let mut arrive_count: BTreeMap<u32, u32> = BTreeMap::new();
         // The index handoff also signals ready from the publisher.
         if let Some((_, [ready, _])) = handoff {
@@ -3447,7 +3458,7 @@ fn lower_tiled_schedule_impl(
     let tmem_cell_bytes = if tmem.columns == 0 {
         0u32
     } else {
-        if !target.supports_tcgen05() {
+        if !uses_tmem {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "TMEM ops require Blackwell tcgen05 target, got {target}"
             )));
@@ -3488,7 +3499,7 @@ fn lower_tiled_schedule_impl(
                 *offset = tail_base + rel;
             }
         }
-        if total_bar_slots > 0 && target.supports_tma() {
+        if total_bar_slots > 0 && caps.supports_tma {
             let rel_bar = tail.tile(total_bar_slots, 8, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
                 needed: u64::from(tail_base) + u64::from(tail.bytes()) + u64::from(total_bar_slots) * 8,
                 limit: caps.max_smem_bytes,
@@ -3512,7 +3523,7 @@ fn lower_tiled_schedule_impl(
         }
         cell
     } else {
-        if total_bar_slots > 0 && target.supports_tma() {
+        if total_bar_slots > 0 && caps.supports_tma {
             let base_bar_off = smem
                 .tile(total_bar_slots, 8, 1)
                 .map_err(|_| ScheduleLowerError::SmemOverflow {
@@ -3534,7 +3545,7 @@ fn lower_tiled_schedule_impl(
         && tmem.columns != 0
         && tmem.group == 2
         && tmem_rings.is_empty()
-        && target.supports_tma()
+        && caps.supports_tma
     {
         Some(smem.tile(1, 8, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
             needed: u64::from(smem.bytes()) + 8,
@@ -3684,7 +3695,7 @@ fn lower_tiled_schedule_impl(
     }
     let fuse_prologue_tmem_sync = tmem_cell.is_some()
         && cluster_ctas > 1
-        && target.supports_tma()
+        && caps.supports_tma
         && matches!(schedule.ops.first(), Some(ScheduleOp::BarrierInit { .. }));
     let mut deferred_tmem_load_slot: Option<u32> = None;
     if let Some(cell) = tmem_cell {
@@ -3777,12 +3788,12 @@ fn lower_tiled_schedule_impl(
     let mut wg_setmaxnreg_groups: Vec<WgRegGroup> = Vec::new();
     let mut emits_setmaxnreg = false;
     let half_smem_tmem_ok = cluster_ctas == 1
-        && total_threads <= facts.resident_threads / 2
+        && facts.is_some_and(|f| total_threads <= f.resident_threads / 2)
         && u64::from(smem_bytes) <= half_smem_room
         && tmem.columns <= caps.max_tmem_columns / 2;
     let mut min_ctas_per_sm: Option<u32> = None;
     if any_reg_target {
-        if !target.supports_tma() {
+        if !caps.supports_tma {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "setmaxnreg requires sm_90+, got {target}"
             )));
@@ -3795,7 +3806,7 @@ fn lower_tiled_schedule_impl(
         let covered_threads: u32 = schedule.roles.iter().map(|r| r.threads).sum();
         if covered_threads != total_threads
             || !total_threads.is_multiple_of(128)
-            || total_threads > facts.max_threads_per_block
+            || total_threads > caps.max_threads_per_block
         {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "setmaxnreg requires all {total_threads} CTA threads in complete warpgroups assigned to roles, got {covered_threads}"
@@ -3903,13 +3914,13 @@ fn lower_tiled_schedule_impl(
             emits_setmaxnreg = true;
             min_ctas_per_sm = Some(target_ctas);
         }
-    } else if target.supports_tcgen05()
+    } else if uses_tmem
         && half_smem_tmem_ok
         && tmem.columns > 0
-        && products.max_tmem_drain_regs.saturating_add(40) <= facts.block_registers / (2 * total_threads)
+        && facts.is_some_and(|f| products.max_tmem_drain_regs.saturating_add(40) <= f.block_registers / (2 * total_threads))
     {
         min_ctas_per_sm = Some(2);
-    } else if target.supports_tcgen05()
+    } else if uses_tmem
         && tmem.columns > 0
         && u64::from(smem_bytes) > half_smem_room
     {
@@ -4089,7 +4100,7 @@ fn lower_tiled_schedule_impl(
                 let is_tmem_ring_bar = tmem_rings
                     .values()
                     .any(|tr| tr.full_barrier == barrier || tr.empty_barrier == barrier);
-                let is_hopper_2wg_tma = target.supports_wgmma()
+                let is_hopper_2wg_tma = uses_wgmma
                     && role_of(role).span.threads == 256
                     && role_of(role).span.start.is_multiple_of(128)
                     && tma_ring::ring_for_barrier(schedule, barrier)
@@ -4250,7 +4261,7 @@ fn lower_tiled_schedule_impl(
     // release + `.relaxed.cluster` arrival (zero `MEMBAR.ALL.GPU`), excluding barriers preceded
     // by an explicit `ProxyFence { scope: Scope::Cluster }` in the same role.
     let mut restricted_cluster_bars: BTreeSet<u32> = BTreeSet::new();
-    if target.supports_tcgen05() && cluster_ctas > 1 {
+    if uses_tmem && cluster_ctas > 1 {
         let mut cluster_fenced_bars: BTreeSet<u32> = BTreeSet::new();
         for (_, seg_ops) in &emit_segments {
             let mut prev_cluster_fence = false;
@@ -4457,7 +4468,7 @@ fn lower_tiled_schedule_impl(
         wg_mask: u8,
     }
     let mut hazards = RoleSmemHazards {
-        async_proxy: target.supports_tma(),
+        async_proxy: caps.supports_tma,
         ..RoleSmemHazards::default()
     };
     for (&vid, st) in &view_storage {
@@ -4757,7 +4768,7 @@ fn lower_tiled_schedule_impl(
     // eliminating cross-ring stalls (e.g. Hopper Ping-Pong Ring 0 -> Ring 1) and saving 3+ ops/step.
     let mut pre_issue_empty_wait: BTreeMap<usize, (u32, Scope, u32, u8)> = BTreeMap::new();
     let mut hoisted_empty_waits: BTreeSet<usize> = BTreeSet::new();
-    if target.supports_tma() && tma_plan.uses_ring_cycle {
+    if caps.supports_tma && tma_plan.uses_ring_cycle {
         let mut lstack: Vec<usize> = Vec::new();
         let mut acq_by_loop_ring: BTreeMap<(usize, u32, u32), usize> = BTreeMap::new();
         for (i, op) in schedule.ops.iter().enumerate() {
@@ -5173,7 +5184,7 @@ fn lower_tiled_schedule_impl(
             }
             let reuse_begin = body.len();
             if let Some(rwaits) = reuse_waits_before.get(&(seg_idx, op_idx))
-                && target.supports_tma()
+                && caps.supports_tma
             {
                 for (wi, &(w_role, wbar, wscope, wdepth, r_sub_wg)) in rwaits.iter().enumerate() {
                     let min_reuse = if ping_pong_turn_bars.contains_key(&wbar) { 2 } else { 1 };
@@ -5230,10 +5241,10 @@ fn lower_tiled_schedule_impl(
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
                         body.emit(Line::scalar(Alu::XorB32, &format!("%r_bpar{pidx}"), [vreg_op(&format!("%r_bpar{pidx}")), imm(1)]));
                     }
-                    if restricted_cluster_bars.contains(&wbar) && target.supports_tcgen05() {
+                    if restricted_cluster_bars.contains(&wbar) && uses_tmem {
                         body.emit(Line::instruction(Typed::AsyncGenericFence { acquire: true }));
                     }
-                    if tmem.columns != 0 && target.supports_tcgen05() {
+                    if tmem.columns != 0 && uses_tmem {
                         body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: true }));
                     }
                     if tma_plan.uses_tma
@@ -5310,7 +5321,7 @@ fn lower_tiled_schedule_impl(
             // count-1 `empty_barrier`, hand off completion asynchronously via `tcgen05.commit` on
             // the `empty_barrier` so pipelined K-loops never stall MMA-on-MMA.
             if let ScheduleOp::RingRelease { ring, slot, for_producer: false, .. } = op
-                && target.supports_tma()
+                && caps.supports_tma
                 && let Some(&next_idx) = op_indices.get(seg_pos + 1)
                 && let ScheduleOp::BarrierArrive { barrier, tx_bytes: 0, .. } = schedule.ops[next_idx]
                 && barrier == ring_specs[ring].empty_barrier
@@ -5480,7 +5491,7 @@ fn lower_tiled_schedule_impl(
                             &mut body,
                             cp_ctx,
                             cp_g,
-                            target,
+                            caps.supports_tma,
                             &format!("L_UCP_{op_idx}_{cp_role}"),
                         )?;
                         hazards.writes.entry(cp_role).or_default().extend(entries.into_iter().map(|(v, _)| v));
@@ -5489,7 +5500,7 @@ fn lower_tiled_schedule_impl(
             }
         match op {
             ScheduleOp::BarrierInit { barrier, .. } => {
-                if !target.supports_tma() {
+                if !caps.supports_tma {
                     if has_partial_role {
                         return Err(ScheduleLowerError::UnsupportedFeature(format!(
                             "warp-specialized/partial-role barriers require sm_90+, got {target}"
@@ -5523,7 +5534,7 @@ fn lower_tiled_schedule_impl(
                     matches!(o, ScheduleOp::BarrierArrive { barrier: b, .. } if b == barrier)
                         && prog.op_sub_wg(oi).is_some()
                 });
-                let is_hopper_2wg_empty = target.supports_wgmma()
+                let is_hopper_2wg_empty = uses_wgmma
                     && !bar_has_sub_wg_arrive
                     && tma_ring::ring_for_barrier(schedule, *barrier).is_some_and(|(rid, _, is_full)| {
                         !is_full
@@ -5644,7 +5655,7 @@ fn lower_tiled_schedule_impl(
                 }
             }
             ScheduleOp::BarrierArrive { barrier, scope, slot, tx_bytes, .. } => {
-                if !target.supports_tma() {
+                if !caps.supports_tma {
                     emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
                 }
@@ -5859,10 +5870,10 @@ fn lower_tiled_schedule_impl(
                     emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 }
-                if tmem.columns != 0 && target.supports_tcgen05() {
+                if tmem.columns != 0 && uses_tmem {
                     body.emit(Line::instruction(Typed::Tcgen05Fence { after_sync: false }));
                 }
-                let is_hopper_2wg_empty = target.supports_wgmma()
+                let is_hopper_2wg_empty = uses_wgmma
                     && op_sub_wg.is_none()
                     && span.threads == 256
                     && span.start.is_multiple_of(128)
@@ -5931,7 +5942,7 @@ fn lower_tiled_schedule_impl(
                 if hoisted_empty_waits.contains(&op_idx) || skipped_reuse_waits.contains(&op_idx) {
                     continue;
                 }
-                if !target.supports_tma() {
+                if !caps.supports_tma {
                     emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
                 }
@@ -5955,7 +5966,7 @@ fn lower_tiled_schedule_impl(
                             &format!("L_FLUSH_CP_{op_idx}"),
                             (rs.id, fslot),
                             rs.producer_role == rs.consumer_role,
-                            target,
+                            caps.supports_tma,
                             &mut unawaited_cp_commits,
                             &mut hazards,
                         )?;
@@ -6137,10 +6148,10 @@ fn lower_tiled_schedule_impl(
                 if paired_tma_full {
                     body.emit(Line::Label(paired_skip.to_string()));
                 }
-                if restricted_cluster_bars.contains(barrier) && target.supports_tcgen05() {
+                if restricted_cluster_bars.contains(barrier) && uses_tmem {
                     body.emit(Line::instruction(Typed::AsyncGenericFence { acquire: true }));
                 }
-                if target.supports_tcgen05()
+                if uses_tmem
                     && (access_plan.tcgen_commit_barriers.contains(barrier)
                         || (tmem.columns != 0
                             && !is_tma_bar
@@ -6190,7 +6201,7 @@ fn lower_tiled_schedule_impl(
                     emit_sub_wg_guard(&mut body, span, wg, &l);
                     l
                 });
-                if target.supports_tma() {
+                if caps.supports_tma {
                     emit_proxy_fence(&mut body, *space, *scope)
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 } else if *space == MemorySpace::Smem {
@@ -6327,7 +6338,7 @@ fn lower_tiled_schedule_impl(
                         let newer = (q.len() - 1 - pos) as u32;
                         emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                         emit_cp_async_wait(&mut body, newer);
-                        if target.supports_tma() {
+                        if caps.supports_tma {
                             emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                                 .map_err(ScheduleLowerError::UnsupportedFeature)?;
                         }
@@ -6384,12 +6395,12 @@ fn lower_tiled_schedule_impl(
                             &skip,
                             (*ring, *slot),
                             rs.producer_role == rs.consumer_role,
-                            target,
+                            caps.supports_tma,
                             &mut unawaited_cp_commits,
                             &mut hazards,
                         )?;
                     }
-                    if target.supports_tma()
+                    if caps.supports_tma
                         && !tma_ring::ring_is_tma(&tma_plan, *ring)
                         && let Some(&(bar, fslot, count, prod_role)) =
                             access_plan.ring_full_flushes.get(&op_idx)
@@ -8260,7 +8271,7 @@ fn lower_tiled_schedule_impl(
                     body.emit(Line::Label(l_tce.to_string()));
                 } else if matches!(acc_st, ViewStorage::Tmem) {
                     product_exec_kinds.insert(op_idx, ProductExecKind::ScalarFma);
-                    if !target.supports_tcgen05()
+                    if !uses_tmem
                         || guarded
                         || span.threads != 128
                         || !span.start.is_multiple_of(128)
@@ -10373,7 +10384,7 @@ fn lower_tiled_schedule_impl(
                     emit_cp_async_wait(&mut body, 0);
                     body.emit(Line::Label(format!("L_ACP_RDY_{id}")));
                     body.emit(Line::scalar(Alu::SubU64, &format!("%rd_lp{depth}"), [vreg_op(&format!("%rd_lp{depth}")), imm(1)]));
-                    if target.supports_tma() {
+                    if caps.supports_tma {
                         emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                             .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     }
@@ -10455,7 +10466,7 @@ fn lower_tiled_schedule_impl(
                             let cp_s = format!("L_LPCP_{op_idx}_{cp_role}");
                             emit_role_guard_enter(&mut body, cp_ctx, cp_g, &cp_s);
                             emit_cp_async_wait(&mut body, 0);
-                            if target.supports_tma() {
+                            if caps.supports_tma {
                                 emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                             }
@@ -10702,7 +10713,7 @@ fn lower_tiled_schedule_impl(
                 &mut body,
                 cp_ctx,
                 cp_g,
-                target,
+                caps.supports_tma,
                 &format!("L_SEGUCP_{seg_idx}_{cp_role}"),
             )?;
         }
@@ -10713,7 +10724,7 @@ fn lower_tiled_schedule_impl(
                 let cp_s = format!("L_SEGCP_{seg_idx}_{cp_role}");
                 emit_role_guard_enter(&mut body, cp_ctx, cp_g, &cp_s);
                 emit_cp_async_wait(&mut body, 0);
-                if target.supports_tma() {
+                if caps.supports_tma {
                     emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 }
@@ -10875,7 +10886,7 @@ fn lower_tiled_schedule_impl(
             gmem_param_count as u32,
         ));
     }
-    if !barrier_parity_reg.is_empty() && target.supports_tma() {
+    if !barrier_parity_reg.is_empty() && caps.supports_tma {
         reg_decls.push(PtxRegDecl::bank(
             PtxType::U32,
             "%r_bpar",
@@ -11008,7 +11019,7 @@ fn lower_tiled_schedule_impl(
         work::bind(&mut kernel, &mut abi, launch, projection)?;
     }
     let limits = crate::codegen::opt::Limits {
-        max_threads_per_block: facts.max_threads_per_block, thread_registers: facts.thread_registers,
+        max_threads_per_block: caps.max_threads_per_block, thread_registers: register_limit,
     };
     let (module, ptx_text) = crate::codegen::certify::certify_static_kernel(kernel, target, limits, ptx_version, &mut abi)
         .map_err(ScheduleLowerError::Emit)?;

@@ -176,7 +176,7 @@ impl NvidiaTargetFacts {
     ) -> Result<Self, IsaLegalityError> {
         let sm = device.code;
         let arch = &device.architecture;
-        let issue = if arch.legality.tmem_columns.is_some() && sm.supports_tcgen05() {
+        let issue = if arch.tcgen05() && sm.supports_tcgen05() {
             ProductPath::Tcgen05
         } else if arch.wgmma() && sm.supports_wgmma() {
             ProductPath::Wgmma
