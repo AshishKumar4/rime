@@ -37,7 +37,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 29;
+const FORMAT: u32 = 30;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -711,7 +711,8 @@ variants!(Kind {
     5 => RaggedAllToAll,
 });
 fields!(Split { counts, places, shares });
-fields!(Sharding { devices, dims, replicated, unreduced });
+variants!(crate::sharding::Placement { 0 => Distributed, 1 => Maximal(device), 2 => Manual, 3 => Unknown, 4 => Subgroups });
+fields!(Sharding { placement, manual, devices, dims, replicated, unreduced });
 fields!(Dim { axes, open, priority });
 fields!(Axis { stride, size });
 

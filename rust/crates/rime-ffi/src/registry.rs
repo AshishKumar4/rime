@@ -832,7 +832,7 @@ mod tests {
         std::fs::write(&file_as_dir, b"occupied").unwrap();
         set_persistent_cache_dir(Some(file_as_dir.clone()));
 
-        let cubin = minimal_elf_cubin_for_symbol("rime_test_entry");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_test_entry");
         let entry = make_entry(cubin, 0xaa, "rime_test_entry", 0, 32);
         let res = install_entry(entry);
         activate(prev);
@@ -857,7 +857,7 @@ mod tests {
 
         clear();
         set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
-        let cubin = minimal_elf_cubin_for_symbol("rime_switch_test");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_switch_test");
         let entry = make_entry(cubin, 0xbb, "rime_switch_test", 0, 32);
         let cubin_digest = entry.record.cubin_digest;
         let sched = [0x55u8; 32];
@@ -909,7 +909,7 @@ mod tests {
 
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
-        let cubin = minimal_elf_cubin_for_symbol("rime_repair_test");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_repair_test");
         let entry = make_entry(cubin, 0xcc, "rime_repair_test", 0, 32);
         let cubin_digest = entry.record.cubin_digest;
         let sched = [0x66u8; 32];
@@ -976,7 +976,7 @@ mod tests {
 
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
-        let cubin = minimal_elf_cubin_with_funcs(&[("rime_kern_a", true), ("rime_kern_b", true)]);
+        let cubin = minimal_elf_cubin_with_funcs(TargetSm::Sm90a, &[("rime_kern_a", true), ("rime_kern_b", true)]);
         let e_a1 = make_entry(cubin.clone(), 0x11, "rime_kern_a", 1024, 32);
         let e_b = make_entry(cubin.clone(), 0x22, "rime_kern_b", 2048, 40);
         let e_a2 = make_entry(cubin, 0x33, "rime_kern_a", 1024, 32);
@@ -1043,7 +1043,7 @@ mod tests {
         // Production-encoded frames: a one-kernel CUBIN carrying `rime_kern_a` and a record for
         // it that differs from `e_a1` only in the CUBIN it names. With `e_a1`'s record in its
         // place, the bundle names a CUBIN it lacks and is refused whole; as encoded, it installs.
-        let carried = make_entry(minimal_elf_cubin_for_symbol("rime_kern_a"), 0x11, "rime_kern_a", 1024, 32);
+        let carried = make_entry(minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_kern_a"), 0x11, "rime_kern_a", 1024, 32);
         assert_ne!(carried.record.cubin_digest, e_a1.record.cubin_digest);
         let mut carried_bundle = KernelBundle::new();
         carried_bundle.insert_verified(carried.clone()).unwrap();
@@ -1118,7 +1118,7 @@ mod tests {
 
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
-        let cubin = minimal_elf_cubin_with_funcs(&[("rime_w_a", true), ("rime_w_b", true)]);
+        let cubin = minimal_elf_cubin_with_funcs(TargetSm::Sm90a, &[("rime_w_a", true), ("rime_w_b", true)]);
         let e_a = make_entry(cubin.clone(), 0x71, "rime_w_a", 0, 32);
         let e_b = make_entry(cubin, 0x72, "rime_w_b", 0, 32);
         let sched_a = [0x81u8; 32];
@@ -1190,7 +1190,7 @@ mod tests {
         symlink(&real_root, &linked_root).unwrap();
         symlink(&real_sub, root_with_linked_sub.join("rime_images")).unwrap();
 
-        let cubin = minimal_elf_cubin_for_symbol("rime_symlink_test");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_symlink_test");
         let make_entry = || {
             make_entry(cubin.clone(), 0xcc, "rime_symlink_test", 0, 32)
         };
@@ -1237,7 +1237,7 @@ mod tests {
 
         clear();
         set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
-        let cubin = minimal_elf_cubin_for_symbol("rime_ro_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_ro_kern");
         let entry = make_entry(cubin, 0x55, "rime_ro_kern", 0, 32);
         let id = install_entry(entry).unwrap();
         let sched = [0x99u8; 32];
@@ -1339,7 +1339,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let images = || Some(PathBuf::from("rime_images"));
-        let cubin = minimal_elf_cubin_for_symbol("rime_aba_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_aba_kern");
         let sched = [0x5au8; 32];
 
         // In A, K names D1 and then D2; in B, K names D1.
@@ -1375,7 +1375,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let images = || Some(PathBuf::from("rime_images"));
-        let cubin = minimal_elf_cubin_for_symbol("rime_held_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_held_kern");
         let sched = [0x5bu8; 32];
 
         // B is published by an earlier run; this run maps K -> D in memory while A is active.
@@ -1411,7 +1411,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rime_cache_mixed_{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
         let sub = dir.join("rime_images");
-        let cubin = minimal_elf_cubin_for_symbol("rime_mixed_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_mixed_kern");
         let entry = image_of(&cubin, 0x0d, "rime_mixed_kern");
         let sched = [0x6du8; 32];
 
@@ -1451,7 +1451,7 @@ mod tests {
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("rime_cache_race_{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
-        let cubin = minimal_elf_cubin_for_symbol("rime_race_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_race_kern");
         let sched = [0x7au8; 32];
 
         clear();
@@ -1501,7 +1501,7 @@ mod tests {
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("rime_cache_grown_{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
-        let cubin = minimal_elf_cubin_for_symbol("rime_grown_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_grown_kern");
         let sched = [0x6eu8; 32];
 
         clear();
@@ -1545,7 +1545,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let images = || Some(PathBuf::from("rime_images"));
-        let cubin = minimal_elf_cubin_for_symbol("rime_paused_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_paused_kern");
         let sched = [0x7bu8; 32];
 
         // A holds and the process maps K -> D2.
@@ -1602,7 +1602,7 @@ mod tests {
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("rime_cache_failed_sync_{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
-        let cubin = minimal_elf_cubin_for_symbol("rime_failed_kern");
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_failed_kern");
         let sched = [0x7cu8; 32];
 
         clear();

@@ -42,7 +42,7 @@ use crate::client::{
 use crate::cluster::{Location, Processes, Store};
 use crate::compile::Target;
 use crate::program::{Shape, Space};
-use crate::sharding::Split;
+use crate::sharding::{Sharding, Split};
 use crate::{Code, Element, Error};
 
 /// Offline topology description built without a live device client.
@@ -694,14 +694,14 @@ struct Shardings {
 }
 
 impl Shardings {
-    fn new(splits: &[Option<Split>]) -> Self {
-        Self::of(splits.iter().map(|split| split.as_ref().map_or_else(Vec::new, sharding)).collect())
+    fn new<'a>(splits: &[Option<Split>], decls: impl Iterator<Item = Option<&'a Sharding>>) -> Self {
+        Self::of(splits.iter().zip(decls).map(|(s, d)| boundary_sharding(s.as_ref(), d)).collect())
     }
 
-    /// Of a program's results: XLA has a program of none return the empty tuple, whose sharding is the one sharding of
-    /// type `TUPLE` that holds none.
-    fn of_results(splits: &[Option<Split>]) -> Self {
-        if splits.is_empty() { Self::of(vec![vec![0x08, 2]]) } else { Self::new(splits) }
+    /// XLA describes a program with no results as an empty tuple.
+    fn of_results(splits: &[Option<Split>], decls: &[Option<Sharding>]) -> Self {
+        if splits.is_empty() { Self::of(vec![vec![0x08, 2]]) }
+        else { Self::new(splits, decls.iter().map(Option::as_ref)) }
     }
 
     fn of(messages: Vec<Vec<u8>>) -> Self {
@@ -1106,8 +1106,12 @@ impl ExecutableHandle {
             kind_sizes: kinds.map(|names| names.iter().map(|name| name.len()).collect()),
             input_layouts: input_layouts.into_iter().map(give_layout).collect(),
             output_layouts: output_layouts.into_iter().map(give_layout).collect(),
-            input_shardings: Shardings::new(&compiled.splits.0),
-            output_shardings: Shardings::of_results(&compiled.splits.1[..compiled.user_outputs()]),
+            input_shardings: Shardings::new(
+                &compiled.splits.0, compiled.program.main().params.iter().map(|p| p.sharding.as_ref()),
+            ),
+            output_shardings: Shardings::of_results(
+                &compiled.splits.1[..compiled.user_outputs()], &compiled.program.main().results,
+            ),
             cost_properties: OnceLock::new(),
             executable,
         })
@@ -3108,6 +3112,42 @@ fn assignment(replicas: u32, partitions: u32, devices: &[i64]) -> Vec<u8> {
         crate::options::write_bytes_field(&mut message, 3, &one);
     }
     message
+}
+
+/// Placements without a data split, and mixed subgroups, carry more
+/// information than a list of physical data partitions alone.
+fn boundary_sharding(split: Option<&Split>, decl: Option<&Sharding>) -> Vec<u8> {
+    use crate::options::write_packed_varint_field as packed;
+    use crate::sharding::Placement;
+    if let Some(s) = decl {
+        match s.placement {
+            Placement::Maximal(device) => {
+                let mut message = vec![8, 1];
+                packed(&mut message, 3, [1]);
+                packed(&mut message, 4, [u64::from(device)]);
+                return message;
+            }
+            Placement::Manual => return vec![8, 4],
+            Placement::Unknown if split.is_none() => return vec![8, 5],
+            Placement::Subgroups => {
+                let mut groups: Vec<_> = [(&s.replicated, 0), (&s.manual, 4), (&s.unreduced, 6)]
+                    .into_iter().flat_map(|(axes, kind)| axes.iter().map(move |a| (*a, kind))).collect();
+                groups.sort_by_key(|(a, _)| std::cmp::Reverse(a.stride));
+                let data = s.dims.iter().map(|d| d.axes.iter().map(|a| a.size).product::<u64>());
+                let dims: Vec<_> = data.chain(groups.iter().map(|(a, _)| a.size)).collect();
+                let devices = (0..dims.iter().product::<u64>()).map(|i| {
+                    if s.devices.is_empty() { i } else { u64::from(s.devices[i as usize]) }
+                });
+                let mut message = vec![8, 3];
+                packed(&mut message, 3, dims);
+                packed(&mut message, 4, devices);
+                packed(&mut message, 8, groups.into_iter().map(|(_, kind)| kind));
+                return message;
+            }
+            Placement::Distributed | Placement::Unknown => {}
+        }
+    }
+    split.map_or_else(Vec::new, sharding)
 }
 
 /// XLA's `OpSharding` for `split`: for each part, by rows, the devices that have it. A message that says nothing is for

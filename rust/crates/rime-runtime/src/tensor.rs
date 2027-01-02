@@ -96,6 +96,15 @@ impl Tensor {
         Ok(Self { contract, storage, host: None, portable: false, pool: None })
     }
 
+    /// Reinterpret the entire storage without changing ownership, stream
+    /// leases, or device/host placement.
+    pub fn view(&self, dtype: BufferDType, dims: &[u64]) -> Result<Self, RuntimeError> {
+        let (contract, expected) = contract(dtype, dims)?;
+        check_bytes(contract, expected, self.storage.len_bytes())?;
+        aligned(self.storage.cu_deviceptr(), dtype)?;
+        Ok(Self { contract, ..self.clone() })
+    }
+
     /// Writes `data` directly into this pinned host allocation when uncontested across every GPU
     /// stream (verified by acquiring an exclusive write lease on the dedicated never-submitted
     /// `host.reader` stream identity), returning `Ok(true)` if written directly or `Ok(false)` if

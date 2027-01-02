@@ -175,6 +175,40 @@ fn refused(kernel: &str, why: String) -> ! {
     panic!("{kernel}: {why}")
 }
 
+#[test]
+fn layout_transfer_ptx_matches_signed_tiled_and_subbyte_storage() {
+    use crate::kernel::{Kernel, Plain};
+    use crate::layout::{Layout, LayoutTransfer};
+    let target = rime_xla::loops::LoopTarget::new(&B200, None).unwrap();
+    let check = |shape: &Shape, source: Layout, dest: Layout| {
+        let transfer = LayoutTransfer { shape: shape.clone(), source, target: dest };
+        let mut memory = vec![
+            (0..transfer.source.bytes(shape)).map(|i| (53 * i + 5) as u8).collect::<Vec<_>>(),
+            vec![0xac; transfer.bytes()],
+        ];
+        let mut expected = vec![0; transfer.bytes()];
+        transfer.source.convert(&transfer.target, shape, &memory[0], &mut expected);
+        let ty = transfer.word(0x1000, 0x2000);
+        let kernel = Kernel::for_plain(&Plain::Loops(transfer.loops(ty)), &B200, &target).unwrap();
+        launch_kernel(&kernel, &[0], &[1], &mut memory);
+        assert_eq!(memory[1], expected, "{transfer:?}");
+    };
+    for element in [Element::F32, Element::U64, Element::U4, Element::S2] {
+        let shape = Shape { element, dims: vec![7, 5] };
+        let width = element.bytes() as i64;
+        let dense = Layout::dense(Some(vec![0, 1]));
+        for strides in [[-7 * width, width], [0, -width], [5 * width + 1, width]] {
+            check(&shape, Layout::strided(&shape, &strides).unwrap(), dense.clone());
+        }
+        let tiled = Layout::tiled(&shape, &[1, 0], &[2, 1], &[4, 3, 2]).unwrap()
+            .packed(&shape, element.width(), 32).unwrap();
+        check(&shape, tiled.clone(), dense.clone());
+        check(&shape, dense.clone(), tiled);
+        let aligned = Layout::default().packed(&shape, element.width(), 8).unwrap();
+        check(&shape, dense, aligned);
+    }
+}
+
 /// What a device gets of `mine` by an exchange of rows of elements.
 fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &dyn Peers) -> Result<Vec<u8>, Error> {
     let group = what.group(peer.own());

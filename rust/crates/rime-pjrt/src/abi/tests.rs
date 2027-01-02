@@ -1016,6 +1016,19 @@ fn every_code_comes_back() {
     }
 }
 
+#[test]
+fn op_sharding_retains_gspmd_placement_and_subgroup_order() {
+    let mut meshes = crate::sharding::Meshes::default();
+    meshes.devices = 8;
+    let describe = |s| boundary_sharding(None, Some(&meshes.legacy(s, 1).unwrap()));
+    assert_eq!(describe("{manual}"), [8, 4]);
+    assert_eq!(describe("{maximal device=5}"), [8, 1, 26, 1, 1, 34, 1, 5]);
+    assert_eq!(describe("{devices=[2,2,2]<=[2,4]T(1,0) last_tile_dims={manual,replicated}}"),
+        [8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 4, 1, 5, 2, 6, 3, 7, 66, 2, 4, 0]);
+    assert_eq!(describe("{devices=[2,2,2]<=[8] last_tile_dims={replicated, replicated}}"),
+        [8, 3, 26, 3, 2, 2, 2, 34, 8, 0, 1, 2, 3, 4, 5, 6, 7, 66, 2, 0, 0]);
+}
+
 /// As XLA writes them down: numbers of fields, and lengths of what is packed.
 #[test]
 fn messages_say_which_device_has_what() {
@@ -1166,6 +1179,12 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
                 reserved: Some((0, 4 << 20)),
                 peak_allocated: Some(14 << 20),
             }))
+        }
+        fn relayout(
+            &self, memory: &Arc<dyn crate::client::Memory>, transfer: &crate::client::LayoutTransfer,
+            place: (i64, Space), after: &Event,
+        ) -> Result<(Arc<dyn crate::client::Memory>, Event), Error> {
+            self.0.relayout(memory, transfer, place, after)
         }
         fn allocate(&self, d: i64, s: Space, b: usize) -> Result<Arc<dyn crate::client::Memory>, Error> {
             self.0.allocate(d, s, b)

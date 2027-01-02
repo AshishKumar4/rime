@@ -282,6 +282,46 @@ fn meshes_may_have_the_devices_in_another_order() {
     assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
 }
 
+#[test]
+fn gspmd_boundary_placement_controls_data_and_partitions() {
+    let source = |s: &str, n: u32| format!(r#""builtin.module"() ({{
+      "func.func"() <{{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>,
+            arg_attrs = [{{mhlo.sharding = "{s}"}}], res_attrs = [{{mhlo.sharding = "{s}"}}]}}> ({{
+      ^bb0(%x: tensor<4xf32>):
+        "func.return"(%x) : (tensor<4xf32>) -> ()
+      }}) : () -> ()
+    }}) {{mhlo.num_partitions = {n} : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"#);
+    let client = crate::client::Client::new(Box::new(crate::host::Host::new(2)));
+    let module = source("{maximal device=1}", 1);
+    let loaded = client.compile(module.as_bytes(), &[]).unwrap();
+    assert_eq!(loaded.devices(), [1]);
+    let data = |index: u32| vec![[0x80000000u32, 0x7fc00029, index, 0xfefeffff]
+        .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()];
+    for (placement, n) in [
+        ("{maximal device=1}", 2),
+        ("{manual}", 2),
+        ("{devices=[2,2,2]<=[8] last_tile_dims={replicated, replicated}}", 8),
+        ("{devices=[2,2,2]<=[8] last_tile_dims={manual, replicated}}", 8),
+    ] {
+        let p = Program::read(source(placement, n).as_bytes()).unwrap();
+        let opts = Options { partitions: n, ..Options::default() };
+        for device in [None, Some(B200)] {
+            let target = Target { device, devices: (0..i64::from(n)).collect(), ..Target::default() };
+            let compiled = compile(p.clone(), &opts, &target).unwrap();
+            let input = (0..n).map(|i| match n {
+                2 => data(i),
+                _ => {
+                    let subgroup = if placement.contains("{manual,") { i / 2 } else { i / 4 };
+                    vec![subgroup.to_le_bytes().repeat(2)]
+                }
+            }).collect::<Held>();
+            let expected = if placement == "{maximal device=1}" { vec![data(1); 2] } else { input.clone() };
+            assert_eq!(run(&compiled, &input), expected);
+            assert_eq!(compiled.program.main().results, p.main().results);
+        }
+    }
+}
+
 /// The same six devices, arranged as rows of three on the way in
 /// and rows of two on the way out. Check the actual part delivered to
 /// each rank, including when none of the physical ranks are in order.

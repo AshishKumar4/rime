@@ -1624,7 +1624,7 @@ mod tests {
     use rime_facts::TargetSm;
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
-        let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, GEMM_BF16_LEAF_SYMBOL);
         let image = Arc::new(ImageEntry::new(
             cubin,
             [0x11; 32],
@@ -2472,7 +2472,7 @@ mod tests {
         };
         let abi_spec = encode_formal_abi(&abi).unwrap();
         let sym = "rime_test_splitk_zeroed";
-        let cubin = minimal_elf_cubin_for_symbol(sym);
+        let cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm103a, sym);
         let entry = ImageEntry::new_with_abi(
             cubin,
             [0x42; 32],

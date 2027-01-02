@@ -548,7 +548,7 @@ impl LaunchRecord {
     fn verify_resources(&self, info: &rime_ptx::cubin::CubinInfo) -> Result<(), FfiError> {
         let kernel = exported(info, &self.entry_symbol)?;
         let sm = info.elf_sm;
-        if (info.elf_flags != 0 || self.assembler.is_some()) && Some(sm) != self.target_sm.elf_sm_number() {
+        if Some(sm) != self.target_sm.elf_sm_number() {
             return Err(FfiError::InvalidBundle("kernel target disagrees with ELF".into()));
         }
         if (kernel.has_regcount && kernel.registers != self.reg_count) || kernel.frame_bytes != self.frame_bytes {
@@ -1301,7 +1301,7 @@ pub(crate) mod tests {
     /// Minimal ELF64 `EM_CUDA` CUBIN containing executable `.text.<sym>` sections and a `.symtab`
     /// exporting each `(name, is_kernel_entry)` function symbol (`STO_CUDA_ENTRY` iff
     /// `is_kernel_entry` is true).
-    pub(crate) fn minimal_elf_cubin_with_funcs(funcs: &[(&str, bool)]) -> Vec<u8> {
+    pub(crate) fn minimal_elf_cubin_with_funcs(target: TargetSm, funcs: &[(&str, bool)]) -> Vec<u8> {
         let mut shstr = vec![0u8];
         let shstr_name_off = shstr.len() as u32;
         shstr.extend_from_slice(b".shstrtab\0");
@@ -1364,7 +1364,8 @@ pub(crate) mod tests {
         elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
         elf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
         elf.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
-        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf[7..9].copy_from_slice(&[41, 8]); // CUDA V2
+        elf.extend_from_slice(&(target.elf_sm_number().unwrap() << 8).to_le_bytes());
         elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
         elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
         elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
@@ -1404,8 +1405,8 @@ pub(crate) mod tests {
 
     /// Minimal ELF64 `EM_CUDA` CUBIN exporting `sym` as a launchable CUDA kernel entry
     /// (`STT_FUNC | STB_GLOBAL`, `STO_CUDA_ENTRY`) bound to executable `.text.<sym>`.
-    pub(crate) fn minimal_elf_cubin_for_symbol(sym: &str) -> Vec<u8> {
-        minimal_elf_cubin_with_funcs(&[(sym, true)])
+    pub(crate) fn minimal_elf_cubin_for_symbol(target: TargetSm, sym: &str) -> Vec<u8> {
+        minimal_elf_cubin_with_funcs(target, &[(sym, true)])
     }
 
     /// Symtab-free ELF64 `EM_CUDA` binary containing `.text.<sym>` without any `.symtab`.
@@ -1522,8 +1523,12 @@ pub(crate) mod tests {
 
     #[test]
     fn imported_architecture_agrees_with_each_cuda_elf_abi() {
+        let mut unmarked = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "entry");
+        unmarked[48..52].fill(0);
+        let unmarked = ImageEntry::new(unmarked, [0; 32], TargetSm::Sm90a, "entry".into(), 0, PdlRoles::NONE, 0, 0, 0);
+        assert!(matches!(unmarked.verify(), Err(FfiError::InvalidBundle(_))));
         for (version, flags, sm) in [(7, 0x005a_055au32, TargetSm::Sm90a), (8, 0x0600_6702, TargetSm::Sm103a)] {
-            let mut bytes = minimal_elf_cubin_for_symbol("entry");
+            let mut bytes = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "entry");
             bytes[8] = version;
             bytes[48..52].copy_from_slice(&flags.to_le_bytes());
             let image = |target| ImageEntry::new(
@@ -1652,7 +1657,7 @@ pub(crate) mod tests {
         let long_sym = format!("rime_{}", "a".repeat(1500));
 
         for sym in ["%entry", "_z0$1", "$kern", long_sym.as_str()] {
-            let fake_cubin = minimal_elf_cubin_for_symbol(sym);
+            let fake_cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, sym);
             let entry = ImageEntry::new(
                 fake_cubin,
                 [0x22; 32],
@@ -1695,7 +1700,7 @@ pub(crate) mod tests {
         // Sectionless SHT_NULL ELF, metadata-only `.nv.info.<sym>`, symtab-free `.text.<sym>`,
         // device-only callee (no STO_CUDA_ENTRY), and wrong-symbol CUBINs must all be rejected.
         let multi_func =
-            minimal_elf_cubin_with_funcs(&[("rime_entry_only", true), ("rime_expected", false)]);
+            minimal_elf_cubin_with_funcs(TargetSm::Sm90a, &[("rime_entry_only", true), ("rime_expected", false)]);
         let ok_entry = ImageEntry::new(
             multi_func.clone(),
             [0x33; 32],
@@ -1712,7 +1717,7 @@ pub(crate) mod tests {
         assert!(KernelBundle::decode_and_verify(&ok_bundle.encode()).is_ok());
 
         // Two distinct exported kernels sharing ONE CUBIN deduplicate the CUBIN on the wire.
-        let two_kern = minimal_elf_cubin_with_funcs(&[("rime_k_a", true), ("rime_k_b", true)]);
+        let two_kern = minimal_elf_cubin_with_funcs(TargetSm::Sm90a, &[("rime_k_a", true), ("rime_k_b", true)]);
         let e_a = ImageEntry::new(
             two_kern.clone(),
             [0x41; 32],
@@ -1788,7 +1793,7 @@ pub(crate) mod tests {
             }) if got == BUNDLE_SCHEMA_VERSION - 1
         ));
 
-        let other_cubin = minimal_elf_cubin_for_symbol("rime_k_other");
+        let other_cubin = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_k_other");
         let e_other = ImageEntry::new(
             other_cubin,
             [0x43; 32],
@@ -1816,7 +1821,7 @@ pub(crate) mod tests {
             Err(FfiError::InvalidBundle(_))
         ));
 
-        let mut unlinked_reloc = minimal_elf_cubin_for_symbol("rime_expected");
+        let mut unlinked_reloc = minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_expected");
         unlinked_reloc[16..18].copy_from_slice(&rime_ptx::cubin::ET_REL.to_le_bytes());
 
         for (label, bad_cubin) in [
@@ -1825,7 +1830,7 @@ pub(crate) mod tests {
             ("symtab_free_text", minimal_symtab_free_text_cubin("rime_expected")),
             ("unlinked_et_rel", unlinked_reloc),
             ("device_only_callee_no_sto_cuda_entry", multi_func),
-            ("wrong_symbol_exec", minimal_elf_cubin_for_symbol("rime_other")),
+            ("wrong_symbol_exec", minimal_elf_cubin_for_symbol(TargetSm::Sm90a, "rime_other")),
         ] {
             let entry = ImageEntry::new(
                 bad_cubin,
@@ -1879,10 +1884,9 @@ pub(crate) mod tests {
 
         // Separate verified PDL producer/consumer roles round-trip through KernelBundle and
         // RIMEREC1 with distinct digests, while contradictory flags or pre-sm_90 PDL are rejected.
-        let pdl_cubin = minimal_elf_cubin_for_symbol("rime_pdl_kern");
         let mk_pdl = |key: u8, sm: TargetSm, roles: PdlRoles| {
             ImageEntry::new(
-                pdl_cubin.clone(),
+                minimal_elf_cubin_for_symbol(sm, "rime_pdl_kern"),
                 [key; 32],
                 sm,
                 "rime_pdl_kern".into(),

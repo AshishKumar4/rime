@@ -2,18 +2,22 @@
 //! to the allocation's lowest byte. A signed stride may put element zero
 //! above it. Tiles split trailing physical axes, outer coordinates first.
 
+mod transfer;
+pub use transfer::LayoutTransfer;
+
 use crate::abi::pjrt_abi;
 use crate::options;
 use crate::program::Shape;
 use crate::Error;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Layout {
     pub order: Option<Vec<usize>>,
     pub strides: Vec<i64>,
     pub tile_dims: Vec<i64>,
     pub tile_sizes: Vec<usize>,
     physical: Vec<u64>,
+    tile_bounds: Vec<u64>,
     element_bits: u32,
     tail_alignment: u64,
     span: Option<usize>,
@@ -165,6 +169,7 @@ impl Layout {
             let first = physical.len() - rank;
             for (i, &size) in tile.iter().enumerate() {
                 if size <= 0 { return Err(Error::invalid("nonpositive tile dimension")); }
+                layout.tile_bounds.push(physical[first + i]);
                 physical[first + i] = physical[first + i].div_ceil(size as u64);
                 physical.push(size as u64);
             }
@@ -252,6 +257,27 @@ impl Layout {
         });
     }
 
+    /// Split the suffix named by each tile into outer and inner
+    /// coordinates. Host offsets and symbolic kernel indices use the
+    /// same physical extents and axis order.
+    fn physical_coords<C: Clone>(
+        &self, index: &[C], scratch: &mut Vec<C>, split: impl Fn(C, u64) -> (C, C),
+    ) {
+        scratch.clear();
+        match &self.order {
+            None => scratch.extend_from_slice(index),
+            Some(order) => scratch.extend(order.iter().rev().map(|&d| index[d].clone())),
+        }
+        let mut tiles = self.tile_dims.iter();
+        for &n in &self.tile_sizes {
+            for d in scratch.len() - n..scratch.len() {
+                let (outer, inner) = split(scratch[d].clone(), *tiles.next().unwrap() as u64);
+                scratch[d] = outer;
+                scratch.push(inner);
+            }
+        }
+    }
+
     fn offset(&self, shape: &Shape, index: &[u64], scratch: &mut Vec<u64>) -> usize {
         if !self.strides.is_empty() {
             let delta: i64 = index.iter().zip(&self.strides).map(|(&n, &s)| n as i64 * s).sum();
@@ -265,20 +291,7 @@ impl Layout {
             };
             return i as usize * shape.element.bytes();
         }
-        scratch.clear();
-        match &self.order {
-            None => scratch.extend_from_slice(index),
-            Some(order) => scratch.extend(order.iter().rev().map(|&d| index[d])),
-        }
-        let mut tiles = self.tile_dims.iter();
-        for &n in &self.tile_sizes {
-            for d in scratch.len() - n..scratch.len() {
-                let t = *tiles.next().unwrap() as u64;
-                let coord = scratch[d];
-                scratch[d] = coord / t;
-                scratch.push(coord % t);
-            }
-        }
+        self.physical_coords(index, scratch, |i, n| (i / n, i % n));
         let i = scratch.iter().zip(&self.physical).fold(0, |acc, (&c, &extent)| acc * extent + c);
         i as usize * shape.element.bytes()
     }

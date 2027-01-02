@@ -57,6 +57,7 @@ pub(crate) fn partition(
     target: &Target,
     hoist: bool,
 ) -> Result<Local, Error> {
+    let boundary = program.main();
     let mut program = flat(program)?;
     composite::validate_composite_contracts(&program)?;
     // One may be in another's definition.
@@ -69,11 +70,12 @@ pub(crate) fn partition(
     }
     let per_rank = rank_operations(&program, program.main().body);
     let mut local_inputs = BTreeSet::new();
-    if per_rank {
-        for (i, p) in program.main().params.iter().enumerate() {
-            if p.sharding.is_none() { local_inputs.insert(i); }
+    for (i, p) in program.main().params.iter().enumerate() {
+        if p.sharding.as_ref().map_or(per_rank, Sharding::rank_local) {
+            local_inputs.insert(i);
         }
     }
+    let per_rank = per_rank || !local_inputs.is_empty();
     let mut moved = one_order(&mut program);
     let mut grid = match grid(&program) {
         Some(grid) => grid,
@@ -115,6 +117,14 @@ pub(crate) fn partition(
     let hoists = layout.hoists();
     let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
+    // Preserve the caller's coordinates, before any basis changes. The
+    // entry signature carries placement and subgroup kinds that counts
+    // and physical tile offsets alone cannot recover.
+    let main = &mut program.functions[program.main];
+    for (param, original) in main.params.iter_mut().zip(&boundary.params) {
+        param.sharding.clone_from(&original.sharding);
+    }
+    main.results.clone_from(&boundary.results);
     Ok(Local { program, speeds, inputs, outputs, shared, local_inputs, hoists })
 }
 

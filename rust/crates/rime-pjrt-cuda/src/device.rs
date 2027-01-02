@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
+use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, LayoutTransfer, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Constant, StageTilesPlan, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
@@ -104,6 +104,9 @@ struct Order {
 
 struct Device {
     gpu: Gpu,
+    /// Layout conversions are loaded on the device that owns their
+    /// addresses. Their word type depends on the actual input alignment.
+    layout_kernels: Mutex<HashMap<(LayoutTransfer, rime_xla::loops::Ty), LoadedKernel>>,
     physical: DeviceTarget,
     /// What it is called.
     kind: String,
@@ -214,6 +217,7 @@ impl Device {
         gpu.share_workspace()?;
         Ok(Self {
             physical: Self::target(&gpu)?,
+            layout_kernels: Mutex::default(),
             kind: gpu.context().device_name()?,
             limit: gpu.free_memory()?,
             work: Arc::new(Mutex::new(gpu.stream()?)),
@@ -515,6 +519,49 @@ impl Backend for Cuda {
         tensor.copy_into(&mut work, into).map_err(failed)?;
         let ready = target.end_of(&mut work, std::slice::from_ref(after), None)?;
         Ok((copy, ready))
+    }
+
+    fn relayout(
+        &self, memory: &Arc<dyn Memory>, transfer: &LayoutTransfer, (device, space): (i64, Space), after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let owner = self.device(device)?;
+        let source = memory.as_any().downcast_ref::<CudaMemory>()
+            .filter(|m| Arc::ptr_eq(&m.device, owner))
+            .ok_or_else(|| Error::invalid("layout conversion source is on another device"))?;
+        let output = self.allocate(device, space, transfer.bytes())?;
+        if transfer.bytes() == 0 { return Ok((output, after.clone())); }
+        let from = source.tensor.as_ref().ok_or_else(|| Error::internal("empty layout source"))?;
+        let to = output.as_any().downcast_ref::<CudaMemory>().and_then(|m| m.tensor.as_ref())
+            .ok_or_else(|| Error::internal("empty layout destination"))?;
+        let ty = transfer.word(from.storage().cu_deviceptr(), to.storage().cu_deviceptr());
+        let kernel = {
+            let mut loaded = lock(&owner.layout_kernels);
+            match loaded.entry((transfer.clone(), ty)) {
+                std::collections::hash_map::Entry::Occupied(at) => at.get().clone(),
+                std::collections::hash_map::Entry::Vacant(at) => {
+                    let target = compilation_device(&[owner.physical])?;
+                    let code = rime_xla::loops::compile_loops(&transfer.loops(ty), &target)
+                        .map_err(|e| Error::internal(e.to_string()))?.kernel;
+                    #[allow(unsafe_code)]
+                    // SAFETY: the same certified emission supplies both PTX and ABI.
+                    let kernel = unsafe { LoadedKernel::load_ptx(
+                        &owner.gpu, &code.ptx_text, &code.symbol, &code.formal_abi, code.module.target_sm,
+                    ) }.map_err(failed)?;
+                    at.insert(kernel).clone()
+                }
+            }
+        };
+        let view = |tensor: &Tensor, bytes: usize| {
+            let words = bytes as u64 / ty.bytes();
+            let dtype = rime_xla::loops::Buffer { ty, count: words }.contract().dtype;
+            tensor.view(dtype, &[words]).map_err(failed)
+        };
+        let (from, to) = (view(from, memory.len())?, view(to, transfer.bytes())?);
+        let launch = kernel.launch(&[&from], &[&to], &[]).map_err(failed)?;
+        let mut stream = lock(&owner.work);
+        stream.run(launch).map_err(failed)?;
+        let ready = owner.end_of(&mut stream, std::slice::from_ref(after), None)?;
+        Ok((output, ready))
     }
 
     fn copy_active(
@@ -1839,26 +1886,32 @@ impl Part {
     /// What its graph is to run on, which is then ready for it.
     fn arguments<'r>(&self, run: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
         let Run { inputs, outputs, after, .. } = run;
-        if let Some(work) = run.context.as_ref().and_then(|ctx| ctx.workload.as_ref()) {
+        let work = run.context.as_ref().and_then(|ctx| ctx.workload.as_ref());
+        if work.is_some() || !self.work_inputs.is_empty() {
             for (field, supplied) in [
-                (WorkField::Rows, work.rows.is_some()),
-                (WorkField::MoeCounts, work.moe_counts.is_some()),
-                (WorkField::DecodeSteps, work.decode_steps.is_some()),
-                (WorkField::BranchSelector, work.branch_selector.is_some()),
-                (WorkField::LoopPasses, work.loop_passes.is_some() && self.loop_slot.is_none()),
-                (WorkField::EarlyExit, work.early_exit.is_some() && self.loop_slot.is_none()),
+                (WorkField::Rows, work.is_some_and(|w| w.rows.is_some())),
+                (WorkField::MoeCounts, work.is_some_and(|w| w.moe_counts.is_some())),
+                (WorkField::DecodeSteps, work.is_some_and(|w| w.decode_steps.is_some())),
+                (WorkField::BranchSelector, work.is_some_and(|w| w.branch_selector.is_some())),
+                (WorkField::LoopPasses, work.is_some_and(|w| w.loop_passes.is_some())),
+                (WorkField::EarlyExit, work.is_some_and(|w| w.early_exit.is_some())),
             ] {
-                if supplied && !self.work_inputs.contains_key(&field) {
+                let implicit = self.loop_slot.is_some() && matches!(field, WorkField::LoopPasses | WorkField::EarlyExit);
+                let required = self.work_inputs.contains_key(&field);
+                if required && !supplied {
+                    return Err(Error::invalid(format!("missing execution input {field:?}")));
+                }
+                if supplied && !required && !implicit {
                     return Err(Error::invalid(format!("no {field:?} consumer in executable")));
                 }
             }
-            if let Some(rows) = &work.rows
+            if let Some(rows) = work.and_then(|w| w.rows.as_ref())
                 && rows.len() > self.work_inputs[&WorkField::Rows] / 3
             {
                 return Err(Error::invalid("KV rows exceed the compiled row bound"));
             }
             if let Some(slot) = self.loop_slot
-                && work.loop_passes.is_some_and(|count| count > run.dynamic_extents[slot])
+                && work.and_then(|w| w.loop_passes).is_some_and(|count| count > run.dynamic_extents[slot])
             {
                 return Err(Error::invalid("loop passes exceed the logical extent"));
             }
@@ -1907,16 +1960,28 @@ impl Part {
                 patch.header.active_rows = run.dynamic_extents.first().copied().unwrap_or(0);
                 let header = &mut *patch.header;
                 header.flags = dynamic_work::DYN_FLAG_ACTIVE;
-                header.decode_steps = work.and_then(|w| w.decode_steps).unwrap_or(1);
-                header.loop_passes = work.and_then(|w| w.loop_passes)
-                    .or_else(|| self.loop_slot.map(|slot| run.dynamic_extents[slot])).unwrap_or(1);
+                // Explicit fields were validated before any rank began.
+                // An implicit counted WHILE obtains its bound from the input
+                // extent and resets its per-execution early-exit signal.
+                if let Some(steps) = work.and_then(|w| w.decode_steps) { header.decode_steps = steps; }
+                if let Some(count) = work.and_then(|w| w.loop_passes)
+                    .or_else(|| self.loop_slot.map(|slot| run.dynamic_extents[slot]))
+                {
+                    header.loop_passes = count;
+                }
                 header.decode_iter = 0;
                 header.loop_iter = 0;
-                header.early_exit_mask = work.and_then(|w| w.early_exit).unwrap_or(0);
-                header.early_exit_flag = u32::from(header.early_exit_mask != 0);
-                header.branch_selector = work.and_then(|w| w.branch_selector).unwrap_or(0);
-                [header.moe_active_tokens, header.moe_active_experts] =
-                    work.and_then(|w| w.moe_counts).unwrap_or([0, 0]);
+                if let Some(mask) = work.and_then(|w| w.early_exit) {
+                    header.early_exit_mask = mask;
+                    header.early_exit_flag = u32::from(mask != 0);
+                } else if self.loop_slot.is_some() {
+                    header.early_exit_mask = 0;
+                    header.early_exit_flag = 0;
+                }
+                if let Some(selector) = work.and_then(|w| w.branch_selector) { header.branch_selector = selector; }
+                if let Some(counts) = work.and_then(|w| w.moe_counts) {
+                    [header.moe_active_tokens, header.moe_active_experts] = counts;
+                }
                 let rows = work.and_then(|w| w.rows.as_deref()).unwrap_or_default();
                 header.kv_active_slots = rows.len() as u32;
                 if !rows.is_empty() || work.is_some_and(|w| w.decode_steps.is_some()) {
@@ -4296,11 +4361,18 @@ mod tests {
                 values.resize(4 * capacity, 0);
                 expected.push(values);
             }
-            let run = Run {
+            let mut run = Run {
                 inputs: vec![], outputs: outputs.to_vec(), after: vec![], transfers: None,
-                context: Some(ExecutionContext::from_custom_options(options).unwrap()),
-                run_id: round as i64, dynamic_extents: vec![],
+                context: None, run_id: round as i64, dynamic_extents: vec![],
             };
+            assert!(prog.parts[0].arguments(&run).is_err());
+            for (missing, (field, _, _)) in fields.iter().enumerate() {
+                let mut incomplete = options.clone();
+                incomplete.remove(missing);
+                run.context = Some(ExecutionContext::from_custom_options(incomplete).unwrap());
+                assert!(prog.parts[0].arguments(&run).is_err(), "omitted {field}");
+            }
+            run.context = Some(ExecutionContext::from_custom_options(options).unwrap());
             for event in prog.run(vec![run], Invocation::default()).unwrap() { event.wait().unwrap(); }
             for (output, want) in outputs.iter().zip(expected) {
                 let mut got = vec![0; want.len()];
@@ -4611,6 +4683,29 @@ mod tests {
         assert_eq!(outputs[0].unpadded_dims(), [3, 2]);
         assert_eq!(result.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect::<Vec<_>>(),
             [1, 2, 0, 0, 0, 3, 4, 0, 0, 0, 5, 6, 0, 0, 0]);
+
+        // A tiled output and the same allocation reused as the next
+        // operand must stay in device memory across both conversions.
+        // CompileOptionsProto: result f32[3,5]{1,0:T(2,2)}.
+        let options = [26, 20, 18, 18, 16, 11, 26, 2, 3, 5, 42, 10, 10, 2, 1, 0, 50, 4, 10, 2, 2, 2];
+        let program = br#""builtin.module"() ({
+          "func.func"() <{function_type = (tensor<3x5xf32>) -> tensor<3x5xf32>, sym_name = "main"}> ({
+          ^bb0(%x: tensor<3x5xf32>):
+            "func.return"(%x) : (tensor<3x5xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let tiled = client.compile(program, &options).unwrap();
+        let x = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![3, 5] }, &[1; 60]).unwrap();
+        x.ready().wait().unwrap();
+        let _ = read_journal();
+        let (a, _) = tiled.execute(&[&x], &[], &[]).unwrap().pop().unwrap();
+        assert_eq!(a[0].storage_bytes(), 96);
+        let (b, done) = tiled.execute(&[&a[0]], &[], &[]).unwrap().pop().unwrap();
+        done.wait().unwrap();
+        assert_eq!(b[0].storage_bytes(), 96);
+        let log = read_journal();
+        assert!(!log.iter().any(|line| line.starts_with("download ")), "{log:?}");
+        assert!(log.iter().filter(|line| line.starts_with("launch ")).count() >= 3, "{log:?}");
 
         // Derived-gate (`min(n, 32)`) fixed-buffer CUDA replay: verifies preallocated `StageTiles`
         // header/table storage + zero-alloc `eval_with_scratch` + `build_count == 1` + `rebind_count == 0`.

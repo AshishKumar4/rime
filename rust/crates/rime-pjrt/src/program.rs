@@ -9882,7 +9882,8 @@ fn recover_manuals_and_lower_maps(
 
 /// Whether `sharding` carries no dimension splits, replicated axes, or unreduced axes.
 pub(crate) fn is_empty_sharding(sharding: &Sharding) -> bool {
-    sharding.dims.is_empty() && sharding.replicated.is_empty() && sharding.unreduced.is_empty()
+    sharding.dims.is_empty() && sharding.axes().next().is_none()
+        && sharding.placement == crate::sharding::Placement::Distributed
 }
 
 /// Whether `sharding` on `shape` is a trivial rank-0 annotation with no splits, replicated axes,
@@ -10320,8 +10321,7 @@ fn lift_manual_captures(program: &mut Program) -> Result<(), Error> {
                     extra_inputs.push(Sharding {
                         devices: devices.clone(),
                         dims,
-                        replicated: Vec::new(),
-                        unreduced: Vec::new(),
+                        ..Sharding::default()
                     });
                 }
             }

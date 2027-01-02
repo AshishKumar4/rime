@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
-pub use crate::layout::ActiveRuns;
+pub use crate::layout::{ActiveRuns, LayoutTransfer};
 use crate::layout::Layout;
 use crate::program::{Program, Shape, Space};
 use crate::{Code, Error, serial};
@@ -65,6 +65,11 @@ pub trait Backend: Send + Sync {
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         through_host(self, memory, (device, space), after)
     }
+    /// Materialize the selected storage map on the assigned device.
+    fn relayout(
+        &self, memory: &Arc<dyn Memory>, transfer: &LayoutTransfer, place: (i64, Space), after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error>;
+
     /// Copy live rows into the executable's bounds, clearing the gaps.
     /// CUDA submits the entire sequence on the device stream.
     fn copy_active(
@@ -747,11 +752,10 @@ impl Client {
 
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
-        let parsed = Options::read(options)?;
-        let devices = self.devices_for(parsed.devices_count()?, &parsed.devices)?;
+        let (program, parsed) = assigned_program(self.devices(), code, options)?;
+        let devices = parsed.devices.clone();
         let target = self.backend.compilation_target(&devices)?;
-        let parsed = Options { devices: devices.clone(), ..parsed };
-        let compiled = compile(Program::read(code)?, &parsed, &target)?;
+        let compiled = compile(program, &parsed, &target)?;
         self.load(Arc::new(compiled), (code.to_vec(), options.to_vec()), devices)
     }
 
@@ -2128,56 +2132,40 @@ impl Buffer {
         Ok((done, future))
     }
 
-    /// Materialize an incompatible physical layout through the backend's
-    /// asynchronous transfer path. The submitted program sees a normal
-    /// dependency, including when the source is an unresolved alias.
-    fn repack(&self, layout: Layout) -> Result<Self, Error> {
-        let place = (self.device, self.space);
-        let (mut out, fulfill) = Self::alias_with_layout(&self.backend, self.shape.clone(), place, layout.clone());
-        out.dyn_dims.clone_from(&self.dyn_dims);
-        let source = self.layout.clone();
-        let shape = self.shape.clone();
-        let mut packed = crate::eval::zeroed(layout.bytes(&shape))?;
-        let backend = Arc::clone(&self.backend);
-        let pending = Arc::new(Mutex::new(Some(fulfill)));
-        let destination = Arc::clone(&pending);
-        let done = self.read_then(0, self.storage_bytes(), Box::new(move |bytes| {
-            source.convert(&layout, &shape, bytes, &mut packed);
-            let fulfill = lock(&destination).take().unwrap();
-            match backend.allocate_from_host(place.0, place.1, &packed) {
-                Ok((memory, ready)) => fulfill.fulfill_raw(memory, ready),
-                Err(error) => fulfill.fulfill_error(error),
-            }
-        }))?;
-        done.on_internal(move |status| {
-            if let Err(error) = status && let Some(fulfill) = lock(&pending).take() {
-                fulfill.fulfill_error(error);
-            }
-        });
-        Ok(out)
-    }
-
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
     /// or its own, as a copy apart from it (JAX's `device_put(..., may_alias=False)`).
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
+        self.copy_into((device, space), self.layout.clone())
+    }
+
+    fn copy_into(&self, (device, space): (i64, Space), layout: Layout) -> Result<Self, Error> {
+        let transfer = (self.layout != layout).then(|| LayoutTransfer {
+            shape: self.shape.clone(), source: self.layout.clone(), target: layout.clone(),
+        });
+        let submit = move |backend: &Arc<dyn Backend>, memory: &Arc<dyn Memory>, ready: &Event| {
+            match &transfer {
+                Some(plan) => backend.relayout(memory, plan, (device, space), ready),
+                None => backend.duplicate(memory, (device, space), ready),
+            }
+        };
         let (backing, ready) = {
             let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
             (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
         };
         match backing.gate(&ready, self.host_gated) {
             Gate::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)
-                .with_storage(self.layout.clone())),
+                .with_storage(layout)),
             Gate::Pending(gate) => {
                 let backend = Arc::clone(&self.backend);
                 let (mut out_buf, fulfill) =
-                    Self::alias_with_layout(&backend, self.shape.clone(), (device, space), self.layout.clone());
-                out_buf.copy_dynamic_dims_from(self);
+                    Self::alias_with_layout(&backend, self.shape.clone(), (device, space), layout);
+                out_buf.dyn_dims.clone_from(&self.dyn_dims);
                 gate.on_internal(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
                     Ok(()) => enqueue_submit(Box::new(move || {
                         match backing.resolved_handle().and_then(|shared| {
                             let dup = with_suspended_dispatch(|| {
-                                backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))
+                                submit(&backend, shared.memory(), &Event::over(Ok(())))
                             })?;
                             Ok((dup, shared))
                         }) {
@@ -2197,15 +2185,15 @@ impl Buffer {
             }
             Gate::Ready => {
                 let shared = backing.resolved_handle()?;
-                let (copy, ev) = self.backend.duplicate(shared.memory(), (device, space), &ready)?;
+                let (copy, ev) = submit(&self.backend, shared.memory(), &ready)?;
                 if !ev.is_ok() {
                     ev.on_internal(move |_| {
                         drop(shared);
                         drop(backing);
                     });
                 }
-                let mut out_buf = Self::new(&self.backend, self.shape.clone(), (device, space), copy, ev);
-                out_buf.copy_dynamic_dims_from(self);
+                let mut out_buf = Self::new(&self.backend, self.shape.clone(), (device, space), copy, ev).with_storage(layout);
+                out_buf.dyn_dims.clone_from(&self.dyn_dims);
                 Ok(out_buf)
             }
         }
@@ -2288,12 +2276,31 @@ fn devices_for_list(available: &[i64], count: u32, asked: &[i64]) -> Result<Vec<
 
 /// Resolves the assigned device list before compiling so invalid assignments fail immediately
 /// and compilation plans against the assigned devices' memory budget.
+fn assigned_program(available: &[i64], code: &[u8], options: &[u8]) -> Result<(Program, Options), Error> {
+    let mut read = Options::read(options)?;
+    let program = Program::read(code)?;
+    let count = read.devices_count()?;
+    // In SPMD, ordinals are logical partition numbers. A program
+    // without a partition mesh may instead name its only physical GPU.
+    if count == 1 {
+        let main = program.main();
+        let decls = main.params.iter().map(|p| &p.sharding).chain(&main.results).flatten();
+        for s in decls {
+            if let crate::sharding::Placement::Maximal(device) = s.placement && device != 0 {
+                if read.devices.is_empty() { read.devices.push(device.into()); }
+                else if read.devices != [i64::from(device)] {
+                    return Err(Error::invalid("maximal placement conflicts with the assigned device"));
+                }
+            }
+        }
+    }
+    read.devices = devices_for_list(available, count, &read.devices)?;
+    Ok((program, read))
+}
+
 fn compile_assigned(target: &Target, code: &[u8], options: &[u8]) -> Result<(Compiled, Vec<i64>), Error> {
-    let read = Options::read(options)?;
-    let devices = devices_for_list(&target.devices, read.devices_count()?, &read.devices)?;
-    let compile_options = Options { devices: devices.clone(), ..read };
-    let compiled = compile(Program::read(code)?, &compile_options, target)?;
-    Ok((compiled, devices))
+    let (program, read) = assigned_program(&target.devices, code, options)?;
+    Ok((compile(program, &read, target)?, read.devices))
 }
 
 #[derive(Default)]
@@ -2449,7 +2456,7 @@ impl Executable {
                 let mut events = vec![done.clone()];
                 for (buffer, layout) in buffers.iter_mut().zip(&self.storage.outputs) {
                     if !layout.dense_storage() {
-                        *buffer = buffer.repack(layout.clone())?;
+                        *buffer = buffer.copy_into((buffer.device, buffer.space), layout.clone())?;
                         events.push(buffer.ready());
                     }
                 }
@@ -2497,7 +2504,7 @@ impl Executable {
                     donated.push(arg);
                 }
                 let order = self.compiled.input_layout(slot).map(<[usize]>::to_vec);
-                packed.insert(index, arg.repack(Layout::dense(order))?);
+                packed.insert(index, arg.copy_into((arg.device, arg.space), Layout::dense(order))?);
             }
             let bound: Vec<_> = args.iter().enumerate().map(|(i, &arg)| packed.get(&i).unwrap_or(arg)).collect();
             let result = self.execute_bound(invocation, &bound, keep, transfers, context)?;
@@ -2756,7 +2763,6 @@ impl Executable {
                     &arg.backend, arg.shape.clone(), (arg.device, arg.space), backing, arg.ready.clone(), arg.host_gated,
                 );
                 buffer.copy_dynamic_dims_from(arg);
-                buffer.layout.clone_from(&arg.layout);
                 DeferredArg { buffer, taken }
             })
             .collect();
