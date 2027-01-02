@@ -14,7 +14,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, dtype_bit,
 };
 use crate::codegen::cute::{
-    self, CopyAtom, MmaAtom, MmaSyncScale, Tcgen05Kind, TiledMma, TmaClusterMode, TmaCopyMode,
+    self, CopyAtom, MmaAtom, MmaSyncScale, Tcgen05Kind, TmaClusterMode, TmaCopyMode,
 };
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
@@ -1180,30 +1180,19 @@ pub(crate) const fn tcgen05_kind_for(dtype: MmaDType, block_scaled: bool) -> Tcg
     }
 }
 
-/// Builds a verified Blackwell `tcgen05` [`TiledMma`] for one CTA/pair MMA atom.
-pub(crate) const fn tcgen05_tiled_mma(
+/// Instruction shape shared by the dense and scaled product loops.
+pub(crate) const fn tcgen05_atom(
     dtype: MmaDType,
     cta_group: u8,
     tile_m: u32,
     tile_n: u32,
     atom_k: u32,
     block_scaled: bool,
-) -> TiledMma {
-    let atom = MmaAtom::tcgen05(
-        cute::mma_operand_type(dtype),
-        cta_group,
-        tile_m,
-        tile_n,
-        atom_k,
-        block_scaled,
-    );
-    match TiledMma::new(atom, [1, 1, 1], [1, 1, 1]) {
-        Some(tiled) => tiled,
-        None => panic!("invalid tcgen05 TiledMma dimensions"),
-    }
+) -> MmaAtom {
+    MmaAtom::tcgen05(cute::mma_operand_type(dtype), cta_group, tile_m, tile_n, atom_k, block_scaled)
 }
 
-/// Derives `(k_unit, tc_kind, tc_tiled, idesc)` for a Blackwell `tcgen05.mma` tile from one owner.
+/// Derives `(k_unit, tc_kind, tc_atom, idesc)` for a Blackwell `tcgen05.mma` tile from one owner.
 pub(crate) const fn tcgen05_tile_spec(
     dtype: MmaDType,
     cta_group: u8,
@@ -1212,12 +1201,12 @@ pub(crate) const fn tcgen05_tile_spec(
     block_scaled: bool,
     a_mn_major: bool,
     b_mn_major: bool,
-) -> (u32, Tcgen05Kind, TiledMma, u32) {
+) -> (u32, Tcgen05Kind, MmaAtom, u32) {
     let k_unit = dtype.tcgen05_k();
     let tc_kind = tcgen05_kind_for(dtype, block_scaled);
-    let tc_tiled = tcgen05_tiled_mma(dtype, cta_group, tile_m, tile_n, k_unit, block_scaled);
-    let idesc = cute::tcgen05_idesc(tc_tiled.atom, dtype, a_mn_major, b_mn_major, None);
-    (k_unit, tc_kind, tc_tiled, idesc)
+    let tc_atom = tcgen05_atom(dtype, cta_group, tile_m, tile_n, k_unit, block_scaled);
+    let idesc = cute::tcgen05_idesc(tc_atom, dtype, a_mn_major, b_mn_major, None);
+    (k_unit, tc_kind, tc_atom, idesc)
 }
 
 impl<'a> TmaLoadCluster<'a> {

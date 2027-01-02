@@ -319,11 +319,9 @@ pub(super) fn bind(
 }
 
 pub(super) fn bind_rows(
-    mut lowered: LoweredSchedule, launch: WorkLaunch,
+    mut lowered: LoweredSchedule, launch: WorkLaunch, facts: crate::codegen::legalize::NvidiaTargetFacts,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
     bind(&mut lowered.kernel, &mut lowered.abi, launch, Projection::Entry)?;
-    let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(lowered.module.target_sm)
-        .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
     (lowered.module, lowered.ptx_text) = crate::codegen::certify::certify_static_kernel(
         lowered.kernel, facts.target_sm, facts.into(), lowered.module.ptx_version, &mut lowered.abi,
     ).map_err(ScheduleLowerError::Emit)?;

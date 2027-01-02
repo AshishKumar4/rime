@@ -25,7 +25,7 @@ use crate::codegen::hooks::emit::ColumnWindow;
 use rime_facts::TargetSm;
 
 use crate::codegen::cute::{
-    self, Tcgen05A, Tcgen05Kind, Tcgen05LdShape, Tcgen05Operands, TiledMma, TmaCopyMode,
+    self, Tcgen05A, Tcgen05Kind, Tcgen05LdShape, Tcgen05Operands, MmaAtom, TmaCopyMode,
 };
 use crate::codegen::gemm::epilogue::{
     GatheredStageSpec, GemmEpilogueScales, TileRowSource, TmaLoadCluster,
@@ -41,7 +41,7 @@ use crate::codegen::gemm::epilogue::{
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_gather4_atoms,
     emit_tma_kn_b_atoms, emit_tmem_barrier, epilogue_side_elem_bytes, gather4_registers,
     step_scale_registers, step_scale_row, tcgen05_kind_for, tcgen05_sfb_panel_chunks,
-    tcgen05_tiled_mma,
+    tcgen05_atom,
 };
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
@@ -4472,7 +4472,7 @@ fn emit_sm103_k96_triple_loop(
         body.push(format!("cvt.u64.u32 {dst64}, {tmp32};"));
         body.push(format!("or.b64 {dst64}, {dst64}, {desc_abs_template};"));
     };
-    let tiled_k96 = tcgen05_tiled_mma(MmaDType::NvFp4, cta_group as u8, tile_m, tile_n, 96, true);
+    let atom_k96 = tcgen05_atom(MmaDType::NvFp4, cta_group as u8, tile_m, tile_n, 96, true);
     let emit_mma_k96 = |body: &mut Vec<String>,
                         start_reg: &str,
                         start_off: u32,
@@ -4483,7 +4483,7 @@ fn emit_sm103_k96_triple_loop(
         emit_abs_desc(body, "%rd_da", "%r_da", start_reg, start_off, lbo_reg, 0);
         emit_abs_desc(body, "%rd_db", "%r_db", start_reg, a_bytes + start_off, lbo_reg, a_bytes);
         let idesc_val = cute::tcgen05_idesc(
-            tiled_k96.atom, MmaDType::NvFp4, false, false, Some((sf_id, sf_id)),
+            atom_k96, MmaDType::NvFp4, false, false, Some((sf_id, sf_id)),
         );
         body.push(format!("mov.u32 %r_idesc, {idesc_val};"));
         if first_of_triple {
@@ -4496,7 +4496,7 @@ fn emit_sm103_k96_triple_loop(
         let emit_k96_op = |body: &mut Vec<String>, a: &str, b: &str, sfa: &str, sfb: &str| {
             cute::emit_tcgen05_mma(
                 body,
-                tiled_k96,
+                atom_k96,
                 Tcgen05Operands {
                     pred: None,
                     d_tmem: "%r_tmem_cur",
@@ -6368,11 +6368,11 @@ fn build_ws_tcgen05_kernel(
     // Use the CUTE product's instruction atoms. The two CTAs
     // each own half the B columns and the same TMEM column range.
     for (column, width) in cute::schedule::tcgen_n_atoms(mma_n) {
-        let tc_tiled = tcgen05_tiled_mma(
+        let tc_atom = tcgen05_atom(
             req.dtype, cta_group as u8, mma_m, width, k_unit, is_block_scaled_tc,
         );
         let idesc = cute::tcgen05_idesc(
-            tc_tiled.atom,
+            tc_atom,
             req.dtype,
             swapped_ab && cfg.b_kn_swz.is_some(),
             !swapped_ab && !is_block_scaled_tc && cfg.b_kn_swz.is_some(),
@@ -6389,7 +6389,7 @@ fn build_ws_tcgen05_kernel(
             Tcgen05KSubtiles {
                 destination, k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
                 subtiles_per_slot, scale_vec, sf_tmem_base_reg: sf_base_reg, sf_tmem_off: sf_base_off,
-                sub_sf_cols, tiled: tc_tiled, tc_kind,
+                sub_sf_cols, tiled: tc_atom, tc_kind,
                 k_loop_cmp: ("%r_kidx", "%r_kstart"),
                 desc_a_template: if swapped_ab { desc_b_template } else { desc_a_template },
                 desc_b_template: if swapped_ab { desc_a_template } else { desc_b_template },
@@ -7069,7 +7069,7 @@ struct Tcgen05KSubtiles<'a> {
     sf_tmem_base_reg: &'a str,
     sf_tmem_off: u32,
     sub_sf_cols: u32,
-    tiled: TiledMma,
+    tiled: MmaAtom,
     tc_kind: Tcgen05Kind,
     k_loop_cmp: (&'a str, &'a str),
     desc_a_template: u64,
@@ -7312,11 +7312,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
     let k_unit = req.dtype.tcgen05_k();
     let tc_kind = tcgen05_kind_for(req.dtype, is_block_scaled_tc);
-    let tc_tiled = tcgen05_tiled_mma(
+    let tc_atom = tcgen05_atom(
         req.dtype, cta_group as u8, tile_m, tile_n, k_unit, is_block_scaled_tc,
     );
     let mn_flag = !is_block_scaled_tc && mn_major.is_some();
-    let idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, mn_flag, mn_flag, None);
+    let idesc = cute::tcgen05_idesc(tc_atom, req.dtype, mn_flag, mn_flag, None);
     let (lbo_tma, sbo_tma) = swizzle_lbo_sbo(plan.swizzle);
     let desc_tile = if uses_tma {
         encode_tcgen05_smem_desc(0, lbo_tma, sbo_tma, 0, plan.swizzle)
@@ -8073,7 +8073,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         Tcgen05KSubtiles {
             destination: "%r_tmem_cur", k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
             subtiles_per_slot, scale_vec, sf_tmem_base_reg: "%r_tmem_base",
-            sf_tmem_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
+            sf_tmem_off, sub_sf_cols, tiled: tc_atom, tc_kind,
             k_loop_cmp: ("%r_t", "%r_sstart"),
             desc_a_template: desc_a, desc_b_template: desc_b,
             residual2_stage: None,

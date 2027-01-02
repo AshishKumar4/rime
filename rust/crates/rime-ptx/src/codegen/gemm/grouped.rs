@@ -3618,7 +3618,7 @@ pub fn emit_grouped_gmm_ptx_called(
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
     let kernel = if spec.req.scale_mode.is_weight_only() {
         if super::plan::is_weight_only_tcgen05(spec.req, plan) {
-            super::weight_only::build_tcgen05_weight_only(spec, plan, facts, kernel_name, params, call)
+            super::weight_only::build_tcgen05_weight_only(spec, plan, facts, kernel_name, params, call)?
         } else {
             build_gmm_weight_only(spec, plan, facts, kernel_name, params, call)
         }

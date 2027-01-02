@@ -451,6 +451,8 @@ impl ProvenanceDep {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceTarget<Code> {
     pub code: Code,
+    /// Physical local-memory capacity shared by resident thread blocks.
+    pub shared_per_processor: u32,
     pub spec: TargetSpec,
     pub architecture: Architecture,
 }
@@ -459,9 +461,9 @@ impl DeviceTarget<TargetSm> {
     /// The caller supplies the actual driver limits and any online measurements.
     /// Do not inherit throughput, memory capacity or topology from the ISA floor.
     pub fn from_driver(
-        spec: TargetSpec, mut architecture: Architecture, driver_isa: (u32, u32),
+        spec: TargetSpec, mut architecture: Architecture, shared_per_processor: u32, driver_isa: (u32, u32),
     ) -> Result<Self, FactsError> {
-        if spec.shared_limit.is_none_or(|bytes| bytes <= 0)
+        if spec.shared_limit.is_none_or(|bytes| bytes <= 0 || bytes > i64::from(shared_per_processor))
             || spec.multiprocessors.is_none() || architecture.multiprocessor.is_none_or(|mp|
                 mp.warp_threads != 32 || mp.thread_registers <= 0 || mp.block_registers <= 0
                 || mp.block_threads <= 0 || mp.resident_threads <= 0 || mp.resident_blocks <= 0)
@@ -483,7 +485,7 @@ impl DeviceTarget<TargetSm> {
             "mma.sync" => code.supports_mma_sync(),
             _ => false,
         });
-        Ok(Self { code, spec, architecture })
+        Ok(Self { code, shared_per_processor, spec, architecture })
     }
 
     /// Bind absolute telemetry, including for devices with no catalog
@@ -2519,7 +2521,7 @@ mod tests {
                 dram_bytes_per_s: Some(1.25e12), l2_bytes_per_s: Some(4.6e12),
                 tensor16_flops_per_s: Some(3.5e14), launch_gap_seconds: Some(2.2e-6),
             };
-            let device = DeviceTarget::from_driver(spec, arch_hopper(), (9, 0)).unwrap()
+            let device = DeviceTarget::from_driver(spec, arch_hopper(), 96 * 1024, (9, 0)).unwrap()
                 .calibrated(&probe).unwrap();
             assert_eq!(device.spec.bf16_peak(), probe.tensor16_flops_per_s);
             assert_eq!(device.spec.memory_rate(), probe.dram_bytes_per_s);

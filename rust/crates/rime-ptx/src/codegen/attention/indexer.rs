@@ -2054,13 +2054,8 @@ fn build_ws_indexer_kernel(
     let loop_flags = (q_tma, q_refills, need_k_full, k_stream_bar, total_steps, is_blackwell);
     let mut s_regs = 0u32;
     if is_blackwell {
-        let mma = cute::TiledMma::new(
-            cute::MmaAtom::tcgen05(cute::mma_operand_type(spec.dtype), 1, lay.block_m, lay.block_k, 16, false),
-            [1, 1, 1],
-            [1, 1, k_steps],
-        )
-        .ok_or(AttentionPlanError::TileUnsupportedOnFamily)?;
-        let idesc = cute::tcgen05_idesc(mma.atom, spec.dtype, false, false, None);
+        let mma = cute::MmaAtom::tcgen05(cute::mma_operand_type(spec.dtype), 1, lay.block_m, lay.block_k, 16, false);
+        let idesc = cute::tcgen05_idesc(mma, spec.dtype, false, false, None);
         body.extend([
             "L_MMA:".into(),
             "@!%p_l0 bra L_ROLE_EXIT;".into(),

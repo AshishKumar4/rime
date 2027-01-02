@@ -513,7 +513,7 @@ fn hopper_bwd_header_bytes(spec: &AttentionCodegenSpec, threads: u32) -> u32 {
 /// Derives Hopper backward SMEM region offsets via `rime_cute::SmemStorage` (single source of truth
 /// shared by `hopper_bwd_staged_dk_rope` admission and `build_hopper_wgmma_attn_bwd_kernel` codegen).
 #[allow(clippy::type_complexity)]
-fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, ((u32, u32), (u32, u32))) {
+fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> Result<(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, ((u32, u32), (u32, u32))), rime_cute::LayoutError> {
     let keys_walk = spec.walks_keys();
     let slots_off = 64u32 + 16 * spec.stages;
     let skip_bits = bwd_skips_bits(spec);
@@ -522,24 +522,24 @@ fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> (u32, u
     let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
     let p_bytes = products_tile_bytes(spec);
     let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), keys_walk, spec.block_q, spec.block_kv).unwrap_or(0);
-    let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
-    let _ = smem.tile(1, hopper_bwd_header_bytes(spec, threads), 1).expect("hopper bwd header fits u32");
-    let held_off = smem.tile(1, held_a + held_b, 1).expect("hopper bwd held fits u32");
-    let q_off = smem.tile(spec.stages, ring_a + ring_b, 1).expect("hopper bwd ring fits u32");
+    let mut smem = SmemStorage::new(1024)?;
+    smem.tile(1, hopper_bwd_header_bytes(spec, threads), 1)?;
+    let held_off = smem.tile(1, held_a + held_b, 1)?;
+    let q_off = smem.tile(spec.stages, ring_a + ring_b, 1)?;
     let p_off = smem.bytes();
     let ds_off = if spec.surface.delta {
         p_off
     } else if keys_walk {
-        let _ = smem.tile(1, p_bytes, 1).expect("hopper bwd dS fits u32");
+        smem.tile(1, p_bytes, 1)?;
         p_off
     } else {
-        let _ = smem.tile(1, p_bytes, 1).expect("hopper bwd P fits u32");
-        smem.tile(1, p_bytes, 1).expect("hopper bwd dS fits u32")
+        smem.tile(1, p_bytes, 1)?;
+        smem.tile(1, p_bytes, 1)?
     };
-    let band_off = smem.tile(1, band_bytes, 1).expect("hopper bwd band fits u32");
+    let band_off = smem.tile(1, band_bytes, 1)?;
     let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
     let dq_buf_off = smem.bytes();
-    (slots_off, stage_meta_off, hdr_end, held_off, q_off, p_off, ds_off, band_off, band_orig_off, dq_buf_off, ((ring_a, ring_b), (held_a, held_b)))
+    Ok((slots_off, stage_meta_off, hdr_end, held_off, q_off, p_off, ds_off, band_off, band_orig_off, dq_buf_off, ((ring_a, ring_b), (held_a, held_b))))
 }
 
 /// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
@@ -3095,7 +3095,7 @@ fn smem_gemm_desc_bases(
 /// Issues one unscaled `tcgen05.mma` instruction onto `%rd_desc_b` / `%r_idesc` via `codegen::cute`.
 fn emit_tcgen05_mma_op(
     body: &mut Vec<String>,
-    tiled: cute::TiledMma,
+    atom: cute::MmaAtom,
     pred: Option<&str>,
     d_tmem: &str,
     a: cute::Tcgen05A<'_>,
@@ -3104,7 +3104,7 @@ fn emit_tcgen05_mma_op(
 ) {
     cute::emit_tcgen05_mma(
         body,
-        tiled,
+        atom,
         cute::Tcgen05Operands {
             pred, d_tmem, a, b_desc: "%rd_desc_b", idesc_reg: "%r_idesc",
             acc_pred, scale_tmem: None, kind, collector: None,
@@ -3161,7 +3161,7 @@ fn periodic_step_plan(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tcgen05_ss_k_steps(
     body: &mut Vec<String>,
-    tiled: cute::TiledMma,
+    atom: cute::MmaAtom,
     kind: cute::Tcgen05Kind,
     tmem_dst_reg: &str,
     (a_base_reg, a_desc_expr, a_offs): (&str, u64, &[u32]),
@@ -3190,7 +3190,7 @@ pub(crate) fn emit_tcgen05_ss_k_steps(
                 }
             }
             let acc = if j == 0 { "%p_mma_acc" } else { "%p_acc_one" };
-            emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
+            emit_tcgen05_mma_op(body, atom, None, tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
         }
         let tail_da = (a_offs[p] - a_offs[p - 1]) / 16;
         let tail_db = (b_offs[p] - b_offs[p - 1]) / 16;
@@ -3215,7 +3215,7 @@ pub(crate) fn emit_tcgen05_ss_k_steps(
         super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_a = Some(a_off);
         prev_b = Some(b_off);
-        emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
+        emit_tcgen05_mma_op(body, atom, None, tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
     }
 }
 
@@ -3242,7 +3242,6 @@ pub(crate) fn emit_tcgen05_gemm_issue_bar(
     let ((a_desc_base, a_atom_bytes), (b_desc_base, b_atom_bytes)) =
         smem_gemm_desc_bases(dtype, (m_rows, n_cols, k_dim), (a_mn_major, b_mn_major), (a_swizzle, b_swizzle), true);
     let atom = cute::MmaAtom::tcgen05(cute::mma_operand_type(dtype), 1, m_rows, n_cols, tk, false);
-    let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid tcgen05 1-CTA TiledMma");
     let idesc = cute::tcgen05_idesc(atom, dtype, a_mn_major, b_mn_major, None);
 
     let skip_uid = body.len();
@@ -3273,7 +3272,7 @@ pub(crate) fn emit_tcgen05_gemm_issue_bar(
         let pair_acc = if pair == 0 { acc_pred } else { "%p_acc_one" };
         emit_tcgen05_ss_k_steps(
             body,
-            tiled,
+            atom,
             kind,
             tmem_dst_reg,
             (a_base_reg, a_desc_base, &a_offs),
@@ -3340,7 +3339,6 @@ pub(crate) fn emit_tcgen05_tmem_a_gemm_issue(
     let b_desc_base = encode_tcgen05_smem_desc(0, b_lbo, b_sbo, 0, b_swizzle);
     let b_atom_bytes = tma_atom_bytes(dtype, b_swizzle, n_cols);
     let atom = cute::MmaAtom::tcgen05(cute::mma_operand_type(dtype), 1, m_rows, n_cols, tk, false);
-    let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid tcgen05 TS TiledMma");
     let idesc = cute::tcgen05_idesc(atom, dtype, false, true, None);
 
     let skip_uid = body.len();
@@ -3363,7 +3361,7 @@ pub(crate) fn emit_tcgen05_tmem_a_gemm_issue(
             format!("L_TC_K_{uid}:"),
             ".pragma \"nounroll\";".into(),
         ]);
-        emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), "%p_mma_acc", kind);
+        emit_tcgen05_mma_op(body, atom, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), "%p_mma_acc", kind);
         body.extend([
             format!("add.u32 %r_tmem_a, %r_tmem_a, {a_step_cols};"),
             format!("add.u64 %rd_desc_b, %rd_desc_b, {};", b_step / 16),
@@ -3383,7 +3381,7 @@ pub(crate) fn emit_tcgen05_tmem_a_gemm_issue(
                 super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_base), (b_base.0, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
                 prev_b = Some(b_off);
             }
-            emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
+            emit_tcgen05_mma_op(body, atom, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
         }
     }
     cute::emit_tcgen05_commit(body, 1, None, ("%r_smem32", bar_off), None);
@@ -9032,7 +9030,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     spec: &AttentionCodegenSpec,
     threads: u32,
     allocated_smem: u32,
-) -> PtxKernel {
+) -> Result<PtxKernel, super::AttentionPlanError> {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let wide = wide_heads(spec.dtype, head_cols, value_cols);
     let keys_walk = spec.walks_keys();
@@ -9091,7 +9089,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
         band_orig_off,
         dq_buf_off,
         ((ring_a, ring_b), (held_a, _)),
-    ) = hopper_bwd_smem_regions(spec, threads);
+    ) = hopper_bwd_smem_regions(spec, threads).map_err(|_| super::AttentionPlanError::SmemBudgetExceeded)?;
     // Cache stationary KV tile's `key_ids` once inside the spare `[512..1024)` header bytes before
     // the role split (zero extra SMEM, zero extra barriers, eliminates per-column global loads and
     // frees `%rd_sf_kids`/`%r_sf_kv_last` across consumer WGs).
@@ -10701,7 +10699,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
         banks.push(PtxRegDecl::bank(PtxType::B32, "%r_ds", rs_regs));
     }
 
-    block_kernel(
+    Ok(block_kernel(
         spec.symbol.clone(), attention_params(spec, true, reduces), [threads, 1, 1],
         (Some(1), None), Some("smem_buf".into()),
         with_query_ring([
@@ -10807,7 +10805,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
             if staged_dk_rope { staged_grad_registers() } else { key_walk_registers(spec) },
         ]
         .concat()), body.into(),
-    )
+    ))
 }
 
 /// The parts of a product's columns that a warp grid's column groups take, `(first, len)` each (`WarpGrid::parts`).

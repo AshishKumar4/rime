@@ -33,7 +33,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_load_global_ptr,
     emit_load_global_ptrs, emit_load_tma_map, emit_mbar_spin_wait, emit_pdl_barrier_exit,
-    emit_stage_advance_parity, tcgen05_kind_for, tcgen05_tiled_mma,
+    emit_stage_advance_parity, tcgen05_kind_for, tcgen05_atom,
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
@@ -45,7 +45,7 @@ use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::hooks::Coordinate;
 use crate::codegen::hooks::emit::Run;
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode,
     WEIGHT_ONLY_TMEM_TURNS, weight_only_tcgen05_resolved_layout, weight_only_tcgen05_stage_layout,
 };
 use crate::codegen::ir::{
@@ -100,10 +100,9 @@ impl WeightOnlyCuteLayout {
         req: GemmPlanRequest,
         plan: GemmLaunchPlan,
         facts: NvidiaTargetFacts,
-    ) -> Self {
+    ) -> Result<Self, GemmPlanError> {
         let (w_off, x_off, stage_stride_bytes, atom_bytes) =
-            weight_only_tcgen05_stage_layout(plan.tile_m, plan.tile_n, plan.tile_k)
-                .expect("planned tcgen05 weight-only stage fits SMEM");
+            weight_only_tcgen05_stage_layout(plan.tile_m, plan.tile_n, plan.tile_k)?;
         debug_assert_eq!(stage_stride_bytes, plan.stage_stride_bytes);
         debug_assert_eq!(plan.tmem_turns, WEIGHT_ONLY_TMEM_TURNS);
         let swizzle = if plan.tile_k >= 64 { SwizzleMode::B128 } else { SwizzleMode::B64 };
@@ -117,7 +116,7 @@ impl WeightOnlyCuteLayout {
             [1, 1, 1],
             [1, 1, (plan.tile_k / 16).max(1)],
         )
-        .expect("valid tcgen05 TiledMma");
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
         debug_assert_eq!(
             tiled.tmem_columns(WEIGHT_ONLY_TMEM_TURNS).map(|c| c.next_power_of_two().max(32)),
             Some(plan.tmem_columns)
@@ -129,8 +128,7 @@ impl WeightOnlyCuteLayout {
             plan.stages,
             stage_stride_bytes,
             facts,
-        )
-        .expect("planned tcgen05 weight-only trailer fits SMEM");
+        )?;
         let ep_off = ring_bytes + resolved.ep_rel;
         let full_bars_off = ring_bytes + resolved.mbar_rel;
         let empty_bars_off = full_bars_off + plan.stages * 8;
@@ -143,7 +141,7 @@ impl WeightOnlyCuteLayout {
         let packed_off = base_smem;
         let smem_bytes = base_smem + resolved.packed_ring_bytes;
         debug_assert_eq!(smem_bytes, plan.smem_bytes);
-        Self {
+        Ok(Self {
             tile_m: plan.tile_m,
             tile_n: plan.tile_n,
             tile_k: plan.tile_k,
@@ -169,7 +167,7 @@ impl WeightOnlyCuteLayout {
             smem_bytes,
             tmem_turns: WEIGHT_ONLY_TMEM_TURNS,
             tmem_columns: plan.tmem_columns,
-        }
+        })
     }
 }
 
@@ -900,7 +898,7 @@ pub(crate) fn build_tcgen05_weight_only(
     kernel_name: String,
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
-) -> PtxKernel {
+) -> Result<PtxKernel, GemmPlanError> {
     let bg = call.bank_group();
     let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
@@ -910,7 +908,7 @@ pub(crate) fn build_tcgen05_weight_only(
     let is_gated = req.epilogue.is_gated_packed();
     let parted = spec.b_parts == 2;
     let is_bf16 = matches!(req.dtype, MmaDType::Bf16);
-    let layout = WeightOnlyCuteLayout::from_plan(req, plan, facts);
+    let layout = WeightOnlyCuteLayout::from_plan(req, plan, facts)?;
     let tile_m = layout.tile_m;
     let tile_n = layout.tile_n;
     let tile_k = layout.tile_k;
@@ -925,8 +923,8 @@ pub(crate) fn build_tcgen05_weight_only(
     let atom_elems = atom_bytes / 2;
     let (lbo, sbo) = swizzle_lbo_sbo(layout.swizzle);
     let desc_template = encode_tcgen05_smem_desc(0, lbo, sbo, 0, layout.swizzle);
-    let tc_tiled = tcgen05_tiled_mma(req.dtype, 1, tile_n, tile_m, 16, false);
-    let idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, false, false, None);
+    let tc_atom = tcgen05_atom(req.dtype, 1, tile_n, tile_m, 16, false);
+    let idesc = cute::tcgen05_idesc(tc_atom, req.dtype, false, false, None);
     let tc_kind = tcgen05_kind_for(req.dtype, false);
     let ctas_per_sm = super::plan::weight_only_cta_occupancy(
         facts,
@@ -1670,7 +1668,7 @@ pub(crate) fn build_tcgen05_weight_only(
             } else if ks == 1 {
                 body.emit(Line::scalar(Alu::SetpEqU32, "%p_acc", [vreg_op("%r_kidx"), vreg_op("%r_kidx")]));
             }
-            cute::emit_tcgen05_mma(body, tc_tiled, Tcgen05Operands {
+            cute::emit_tcgen05_mma(body, tc_atom, Tcgen05Operands {
                 pred: None, d_tmem: "%r_tmem_cur", a: Tcgen05A::SmemDesc(da), b_desc: db,
                 idesc_reg: "%r_idesc", acc_pred: "%p_acc", scale_tmem: None, kind: tc_kind, collector: None,
             });
@@ -1762,7 +1760,7 @@ pub(crate) fn build_tcgen05_weight_only(
             ],
         ),
     ];
-    finish_was_a_kernel(kernel_name, params, plan, ctas_per_sm, call, reg_decls, body)
+    Ok(finish_was_a_kernel(kernel_name, params, plan, ctas_per_sm, call, reg_decls, body))
 }
 
 struct WasAEpilogueCfg {
@@ -2312,8 +2310,8 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let k_subtiles = tile_k / k_unit; // 2, 4, or 8
     let sf_tmem_off = turns * tile_m;
     let sfb_tmem_off = sf_tmem_off + 4 * sf_slots;
-    let tc_tiled = tcgen05_tiled_mma(req.dtype, cta_group as u8, tile_n, tile_m, k_unit, true);
-    let base_idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, false, false, None);
+    let tc_atom = tcgen05_atom(req.dtype, cta_group as u8, tile_n, tile_m, k_unit, true);
+    let base_idesc = cute::tcgen05_idesc(tc_atom, req.dtype, false, false, None);
     let ctas_per_sm =
         super::plan::block_scaled_was_a_occupancy(facts, plan.smem_bytes, plan.tmem_columns);
     let w_tma_bytes = local_n * k_row_bytes;
@@ -2910,7 +2908,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                 body.emit(Line::scalar(Alu::AddU32, "%r_tmem_sfa", [vreg_op("%r_tmem_base"), imm((sf_tmem_off + slot * 4) as u64)]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_tmem_sfb", [vreg_op("%r_tmem_base"), imm((sfb_tmem_off + slot * 4) as u64)]));
             }
-            cute::emit_tcgen05_mma(body, tc_tiled, Tcgen05Operands {
+            cute::emit_tcgen05_mma(body, tc_atom, Tcgen05Operands {
                 pred: None, d_tmem: "%r_tmem_cur", a: Tcgen05A::SmemDesc(da), b_desc: db,
                 idesc_reg: "%r_idesc", acc_pred: "%p_acc",
                 scale_tmem: Some(("%r_tmem_sfa", "%r_tmem_sfb")), kind: tc_kind, collector: None,

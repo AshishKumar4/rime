@@ -1557,16 +1557,13 @@ pub fn emit_attention_ptx_with_facts(
     } else {
         match (spec.direction, plan.family) {
             (AttentionDirection::Forward, ProductPath::Tcgen05) => {
-                build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)
+                build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)?
             }
             (AttentionDirection::Forward, ProductPath::Wgmma) => {
                 build_hopper_wgmma_attn_kernel(spec, threads_per_block)
             }
-            (AttentionDirection::Forward, ProductPath::MmaSync(true)) => {
-                build_mma_sync_attn_kernel(spec, threads_per_block, true)
-            }
-            (AttentionDirection::Forward, ProductPath::MmaSync(false)) => {
-                build_mma_sync_attn_kernel(spec, threads_per_block, false)
+            (AttentionDirection::Forward, ProductPath::MmaSync(tma)) => {
+                build_mma_sync_attn_kernel(spec, threads_per_block, tma)
             }
             (AttentionDirection::BackwardDkvDq, ProductPath::Tcgen05) => {
                 bwd::build_blackwell_tcgen05_attn_bwd_kernel(
@@ -1584,13 +1581,10 @@ pub fn emit_attention_ptx_with_facts(
                 )
             }
             (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::Wgmma) => {
-                bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
+                bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)?
             }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::MmaSync(true)) => {
-                bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
-            }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::MmaSync(false)) => {
-                bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
+            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::MmaSync(tma)) => {
+                bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, tma)
             }
         }
     };
@@ -4315,13 +4309,8 @@ fn emit_value_columns_bound(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 fn emit_shared_values_offset(body: &mut Vec<String>, spec: &AttentionCodegenSpec, layout: &ComposedLayout) {
     if spec.values_share_keys() && spec.value_parts() > 1 {
         let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-        let flat = layout.layout.flatten().expect("valid cute tile layout");
-        let per_column = if flat.modes.len() == 3 {
-            elem * (flat.modes[2].shape as u32)
-        } else {
-            elem
-        };
-        body.push(format!("mul.lo.u32 %r_v_part_off, %r_vpart_col, {per_column};"));
+        let pitch = if layout.layout.rank() == 3 { crate::codegen::cute::composed_pitch(layout) } else { 1 };
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_v_part_off", [vreg_op("%r_vpart_col"), literal((elem * pitch).into())]));
     }
 }
 
@@ -5527,13 +5516,12 @@ impl BlackwellFwdSmem {
         cta_group: u32,
         threads_per_block: u32,
         facts: NvidiaTargetFacts,
-    ) -> Self {
+    ) -> Option<Self> {
         let input = spec.blackwell_fwd_input(family, cta_group, threads_per_block, facts);
         let choice = blackwell_fwd_choice(input);
         let split_kv_3k2v = choice.is_some_and(|c| c.split_kv_3k2v);
         let fwd_sparse_meta = choice.is_some_and(|c| c.fwd_sparse_meta);
         Self::try_of_input(input, split_kv_3k2v, fwd_sparse_meta)
-            .expect("legalized Blackwell forward SMEM fits u32")
     }
 
     fn try_of_input(input: BlackwellFwdLayoutInput, split_kv_3k2v: bool, fwd_sparse_meta: bool) -> Option<Self> {
@@ -5882,7 +5870,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     smem_bytes: u32,
     tmem_columns: u32,
     threads_per_block: u32,
-) -> PtxKernel {
+) -> Result<PtxKernel, AttentionPlanError> {
     let cta_group = plan.cta_group_size;
     let pair = cta_group == 2;
     let cta_mod = if pair { "cta_group::2" } else { "cta_group::1" };
@@ -5896,7 +5884,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     let local_dv = n_pv / cta_group;
     let consumers = blackwell_prefill_consumers(local_q);
     let rows = local_q / consumers;
-    let smem_cfg = BlackwellFwdSmem::of(spec, plan.family, cta_group, threads_per_block, facts);
+    let smem_cfg = BlackwellFwdSmem::of(spec, plan.family, cta_group, threads_per_block, facts)
+        .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
     let lookahead = smem_cfg.lookahead;
     let load_warp = 4 * consumers;
     let m_mma = rows * cta_group;
@@ -5913,10 +5902,6 @@ fn build_blackwell_tcgen05_attn_kernel(
     let tc_op = crate::codegen::cute::mma_operand_type(spec.dtype);
     let qk_atom = crate::codegen::cute::MmaAtom::tcgen05(tc_op, cta_group_u8, m_mma, spec.block_kv, tc_k, false);
     let pv_atom = crate::codegen::cute::MmaAtom::tcgen05(tc_op, cta_group_u8, m_mma, n_pv, tc_k, false);
-    let qk_tiled = crate::codegen::cute::TiledMma::new(qk_atom, [1, 1, 1], [1, 1, 1])
-        .expect("valid Blackwell forward QK TiledMma");
-    let pv_tiled = crate::codegen::cute::TiledMma::new(pv_atom, [1, 1, 1], [1, 1, 1])
-        .expect("valid Blackwell forward PV TiledMma");
     let bits = spec.dtype.element_bits();
     let pv_k = align_up(spec.block_kv, tc_k);
     let q_tx_bytes = spec
@@ -6346,7 +6331,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             prev_k = Some(k_step_off);
             crate::codegen::cute::emit_tcgen05_mma(
                 body,
-                qk_tiled,
+                qk_atom,
                 crate::codegen::cute::Tcgen05Operands {
                     pred: None,
                     d_tmem: "%r_mma_col",
@@ -6794,7 +6779,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 prev_v = Some(v_step_off);
                 crate::codegen::cute::emit_tcgen05_mma(
                     body,
-                    pv_tiled,
+                    pv_atom,
                     crate::codegen::cute::Tcgen05Operands {
                         pred: None,
                         d_tmem: "%r_mma_out",
@@ -9037,11 +9022,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         let names: Vec<&str> = b16s.iter().map(String::as_str).collect();
         reg_decls.push(PtxRegDecl::named(PtxType::B16, &names));
     }
-    block_kernel(
+    Ok(block_kernel(
         spec.symbol.clone(), attention_params(spec, true, false), [threads_per_block, 1, 1],
         (Some(if two_cta_resident { 2 } else { 1 }), reqnctapercluster), Some("smem_buf".into()),
         reg_decls, body.into(),
-    )
+    ))
 }
 
 /// Packs 16 probabilities `%f_s{base}..` into the `%r_p` words from `word` on, `32 / bits` a word with the lowest key in the
@@ -19443,7 +19428,7 @@ pub(crate) mod tests {
                 1,
                 emitted.threads_per_block,
                 sm103,
-            );
+            ).unwrap();
             assert_eq!(emitted.smem_bytes, want_smem, "{tag}: unexpected SMEM bytes");
             assert_eq!(smem_cfg.total_smem, want_smem, "{tag}: BlackwellFwdSmem parity");
             assert_eq!(smem_cfg.lookahead, 2, "{tag}: expected lookahead=2");

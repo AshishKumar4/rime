@@ -4327,11 +4327,9 @@ fn emit_verified_row_persistent_reduce_kernel(
 /// `RowPersistentReduce` inside `lower_tiled_schedule` into a standard [`LoweredSchedule`].
 pub(super) fn lower_tiled_row_program(
     prog: &TiledProgram,
-    target: TargetSm,
+    facts: NvidiaTargetFacts,
     report: VerifiedReport,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
-    let facts = NvidiaTargetFacts::for_sm(target)
-        .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
     let generated = match prog.op_attachments.get(&0) {
         Some(TileOpAttachment::RowReduceProgram { .. }) => {
             emit_verified_row_reduce_program_kernel(prog, Emitter::RowChain, facts)

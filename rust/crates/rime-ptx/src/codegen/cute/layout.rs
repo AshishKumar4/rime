@@ -30,63 +30,47 @@ pub fn tile_layout(
     let rows = u64::from(pitch.max(1));
     if atoms {
         let atom = u64::from(atom_bytes.max(16));
-        let num_atoms = u64::from(row_bytes).checked_div(atom).unwrap_or(1).max(1);
-        let layout = Layout::new(
-            IntTuple::tuple(vec![
-                IntTuple::leaf(atom),
-                IntTuple::leaf(num_atoms),
-                IntTuple::leaf(rows),
-            ]),
-            IntTuple::tuple(vec![
-                IntTuple::leaf(1),
-                IntTuple::leaf(rows * atom),
-                IntTuple::leaf(atom),
-            ]),
-        )
-        .expect("valid TMA atom CuTe layout");
-        ComposedLayout::new(swizzle.swizzle(), 0, layout)
+        let count = (u64::from(row_bytes) / atom).max(1);
+        tile_modes(swizzle.swizzle(), [atom, count, rows], [1, rows * atom, atom])
     } else {
-        let cols = u64::from(row_bytes.max(1));
-        let layout = Layout::new(
-            IntTuple::tuple(vec![IntTuple::leaf(cols), IntTuple::leaf(rows)]),
-            IntTuple::tuple(vec![IntTuple::leaf(1), IntTuple::leaf(cols)]),
-        )
-        .expect("valid row-major CuTe layout");
-        ComposedLayout::new(row_bank_swizzle(row_bytes), 0, layout)
+        row_modes(row_bank_swizzle(row_bytes), row_bytes, pitch)
     }
 }
 
-/// Builds an unswizzled row-major `ComposedLayout` of `rows` rows of `row_bytes` bytes.
+// Both trees are flat, of the same rank by construction. The extents
+// are physical u32 row widths and pitches, whose product fits u64.
+fn tile_modes<const N: usize>(swizzle: Swizzle, shape: [u64; N], stride: [u64; N]) -> ComposedLayout {
+    let layout = Layout { shape: IntTuple::leaves(&shape), stride: IntTuple::leaves(&stride) };
+    ComposedLayout::new(swizzle, 0, layout)
+}
+
+fn row_modes(swizzle: Swizzle, bytes: u32, rows: u32) -> ComposedLayout {
+    let cols = u64::from(bytes.max(1));
+    tile_modes(swizzle, [cols, u64::from(rows.max(1))], [1, cols])
+}
+
 pub fn row_layout(row_bytes: u32, rows: u32) -> ComposedLayout {
-    let cols = u64::from(row_bytes.max(1));
-    let layout = Layout::new(
-        IntTuple::tuple(vec![IntTuple::leaf(cols), IntTuple::leaf(u64::from(rows.max(1)))]),
-        IntTuple::tuple(vec![IntTuple::leaf(1), IntTuple::leaf(cols)]),
-    )
-    .expect("valid unswizzled row-major CuTe layout");
-    ComposedLayout::new(Swizzle::NONE, 0, layout)
+    row_modes(Swizzle::NONE, row_bytes, rows)
 }
 
-/// Logical row width in bytes encoded by a `ComposedLayout` from [`tile_layout`] / [`row_layout`].
+fn dimensions(composed: &ComposedLayout) -> Vec<u64> {
+    let mut extents = Vec::with_capacity(composed.layout.rank());
+    composed.layout.shape.flatten(&mut extents);
+    extents
+}
+
 pub fn composed_row_bytes(composed: &ComposedLayout) -> u32 {
-    let flat = composed.layout.flatten().expect("valid cute tile layout");
-    if flat.modes.len() == 3 {
-        (flat.modes[0].shape * flat.modes[1].shape) as u32
-    } else {
-        flat.modes[0].shape as u32
-    }
+    let shape = dimensions(composed);
+    (if shape.len() == 3 { shape[0] * shape[1] } else { shape[0] }) as u32
 }
 
-/// Innermost contiguous width in bytes (`atom_bytes` for 3-mode TMA tiles, `row_bytes` for 2-mode).
 pub fn composed_atom_bytes(composed: &ComposedLayout) -> u32 {
-    let flat = composed.layout.flatten().expect("valid cute tile layout");
-    flat.modes[0].shape as u32
+    dimensions(composed)[0] as u32
 }
 
-/// Row pitch (number of physical rows per atom/tile) encoded by a `ComposedLayout`.
 pub fn composed_pitch(composed: &ComposedLayout) -> u32 {
-    let flat = composed.layout.flatten().expect("valid cute tile layout");
-    flat.modes.last().map_or(1, |m| m.shape as u32)
+    let shape = dimensions(composed);
+    shape[shape.len() - 1] as u32
 }
 
 /// Emits `dst = base + composed.crd2idx(row * row_bytes + col_bytes)` bit-for-bit without mutating
@@ -99,11 +83,13 @@ pub fn emit_composed_addr(
     (dst, base): (&str, &str),
     (row, col_bytes, tmp_a, tmp_b): (&str, &str, &str, &str),
 ) {
-    let flat = composed.layout.flatten().expect("valid cute tile layout");
-    if flat.modes.len() == 3 {
-        let atom_bytes = flat.modes[0].shape as u32;
-        let num_atoms = flat.modes[1].shape as u32;
-        let atom_stride = flat.modes[1].stride as u32;
+    let shape = dimensions(composed);
+    if shape.len() == 3 {
+        let atom_bytes = shape[0] as u32;
+        let num_atoms = shape[1] as u32;
+        let mut stride = Vec::with_capacity(shape.len());
+        composed.layout.stride.flatten(&mut stride);
+        let atom_stride = stride[1] as u32;
         if num_atoms <= 1 {
             body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(atom_bytes.into()), vreg_op(col_bytes)]));
         } else {
@@ -132,7 +118,7 @@ pub fn emit_composed_addr(
             body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(tmp_a), imm(atom_stride.into()), vreg_op(dst)]));
         }
     } else {
-        let row_bytes = flat.modes[0].shape as u32;
+        let row_bytes = shape[0] as u32;
         body.emit(Line::scalar(Alu::MadLoU32, dst, [vreg_op(row), imm(row_bytes.into()), vreg_op(col_bytes)]));
     }
     if composed.offset != 0 {

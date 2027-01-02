@@ -172,7 +172,7 @@ impl NvidiaTargetFacts {
     /// Live device resources must never be read from the part that
     /// happens to share the selected portable code target.
     pub fn for_device(
-        device: &rime_facts::DeviceTarget<TargetSm>, smem_per_sm: u32, timing: Option<RingTiming>,
+        device: &rime_facts::DeviceTarget<TargetSm>, timing: Option<RingTiming>,
     ) -> Result<Self, IsaLegalityError> {
         let sm = device.code;
         let arch = &device.architecture;
@@ -183,7 +183,7 @@ impl NvidiaTargetFacts {
         } else {
             ProductPath::MmaSync(arch.legality.tma && sm.supports_tma())
         };
-        Self::from_catalog(sm, issue, &device.spec, arch, Some(smem_per_sm), timing)
+        Self::from_catalog(sm, issue, &device.spec, arch, Some(device.shared_per_processor), timing)
     }
 
     fn from_catalog(

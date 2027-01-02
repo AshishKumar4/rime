@@ -592,7 +592,7 @@ fn build_linear_ce_blackwell(
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let tx_bytes = a_bytes + b_bytes;
     let (stage_stride, stages) = (plan.stage_stride_bytes, plan.stages);
-    let (tk_step, tc_kind, tc_tiled, idesc) =
+    let (tk_step, tc_kind, tc_atom, idesc) =
         tcgen05_tile_spec(req.dtype, 1, plan.tile_m, plan.tile_n, false, false, false);
     let desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
@@ -664,7 +664,7 @@ fn build_linear_ce_blackwell(
                 } else if ks == 1 {
                     body.emit(Line::scalar(Alu::SetpEqU32, "%p_acc", [vreg_op("%r_kidx"), vreg_op("%r_kidx")]));
                 }
-                cute::emit_tcgen05_mma(body, tc_tiled, Tcgen05Operands {
+                cute::emit_tcgen05_mma(body, tc_atom, Tcgen05Operands {
                     pred: None, d_tmem: "%r_tmem", a: Tcgen05A::SmemDesc(da), b_desc: db,
                     idesc_reg: "%r_idesc", acc_pred: "%p_acc", scale_tmem: None, kind: tc_kind, collector: None,
                 });

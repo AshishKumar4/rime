@@ -87,15 +87,15 @@ pub const fn tcgen05_idesc(
     }
 }
 
-/// Emits one Blackwell `tcgen05.mma` instruction lowered directly from [`TiledMma`] + [`Tcgen05Operands`].
-pub fn emit_tcgen05_mma(body: &mut impl EmitPtx, tiled: TiledMma, ops: Tcgen05Operands<'_>) {
-    let MmaAtomKind::Tcgen05 { cta_group, block_scaled } = tiled.atom.kind else {
-        panic!("emit_tcgen05_mma requires MmaAtomKind::Tcgen05, got {:?}", tiled.atom.kind);
+/// Issue one tensor-core atom. Repetition belongs to the product walk.
+pub fn emit_tcgen05_mma(body: &mut impl EmitPtx, atom: MmaAtom, ops: Tcgen05Operands<'_>) {
+    let MmaAtomKind::Tcgen05 { cta_group, block_scaled } = atom.kind else {
+        panic!("emit_tcgen05_mma requires MmaAtomKind::Tcgen05, got {:?}", atom.kind);
     };
     debug_assert_eq!(
         block_scaled,
         ops.kind.is_block_scaled(),
-        "TiledMma block_scaled flag must match Tcgen05Kind"
+        "MMA block_scaled flag must match Tcgen05Kind"
     );
     let address = |reg| Addr { base: register(reg), offset: 0 };
     let a = match ops.a {

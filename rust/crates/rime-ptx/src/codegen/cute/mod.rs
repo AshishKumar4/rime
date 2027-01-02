@@ -183,11 +183,11 @@ mod tests {
 
         let mut body = Vec::<crate::codegen::inst::PtxStmt>::new();
         // 1. Blackwell tcgen05.mma: SS, TS, 1-CTA/2-CTA legal `.collector::a::*`, block-scaled.
-        let tc1 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false), [1, 1, 1], [1, 1, 4]).unwrap();
-        let tc2 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false), [1, 1, 1], [1, 1, 4]).unwrap();
-        let tc_nv = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true), [1, 1, 1], [1, 1, 1]).unwrap();
-        assert_eq!(tcgen05_idesc(tc1.atom, MmaDType::Bf16, false, true, None), crate::codegen::ir::encode_tcgen05_idesc_major(MmaDType::Bf16, 128, 128, false, true));
-        assert_eq!(tcgen05_idesc(tc_nv.atom, MmaDType::NvFp4, false, false, Some((1, 2))), crate::codegen::ir::encode_tcgen05_idesc_scaled_k96(256, 128, 1, 2));
+        let tc1 = MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false);
+        let tc2 = MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false);
+        let tc_nv = MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true);
+        assert_eq!(tcgen05_idesc(tc1, MmaDType::Bf16, false, true, None), crate::codegen::ir::encode_tcgen05_idesc_major(MmaDType::Bf16, 128, 128, false, true));
+        assert_eq!(tcgen05_idesc(tc_nv, MmaDType::NvFp4, false, false, Some((1, 2))), crate::codegen::ir::encode_tcgen05_idesc_scaled_k96(256, 128, 1, 2));
         for col in [
             Tcgen05Collector::AFill,
             Tcgen05Collector::AUse,

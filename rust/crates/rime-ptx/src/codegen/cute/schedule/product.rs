@@ -2845,19 +2845,13 @@ impl Product {
             let n_atoms: Vec<_> = tcgen_n_atoms(self.n).collect();
             let defer_here = self.defer_wait && (self.tmem_dst.is_some() || in_fused_loop);
             let mcast = (self.cta_group == 2).then_some("%rh_mcast");
-            let tcgen_sub_spec = |column: u32, atom_n: u32| -> Result<_, ScheduleLowerError> {
-                let sub_atom = MmaAtom::tcgen05(
-                    mma_operand_type(self.dtype),
-                    self.cta_group,
-                    self.atom.m,
-                    atom_n,
-                    self.atom.k,
-                    false,
+            let tcgen_sub_spec = |column: u32, atom_n: u32| {
+                let atom = MmaAtom::tcgen05(
+                    mma_operand_type(self.dtype), self.cta_group,
+                    self.atom.m, atom_n, self.atom.k, false,
                 );
-                let tiled = TiledMma::new(sub_atom, [1; 3], [1, 1, self.k / self.atom.k])
-                    .ok_or_else(|| ScheduleLowerError::Emit("empty tensor memory product".into()))?;
-                let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
-                Ok((tiled, idesc, self.tmem_dst.map_or(0, |start| start + column)))
+                let idesc = tcgen05_idesc(atom, self.dtype, am, bm, None);
+                (atom, idesc, self.tmem_dst.map_or(0, |start| start + column))
             };
             let emit_tcgen_tcd = |body: &mut Vec<Line>, base_col: u32| {
                 if let Some(depth) = self.dyn_tmem_turn_depth {
@@ -2876,7 +2870,7 @@ impl Product {
                     body.emit(Line::scalar(Alu::AddU32, "%r_tcd", [vreg_op("%r_tmem"), imm(base_col as u64)]));
                 }
             };
-            let emit_tcgen_ss_mma = |body: &mut Vec<Line>, tiled: TiledMma, a: &str, b: &str| {
+            let emit_tcgen_ss_mma = |body: &mut Vec<Line>, tiled: MmaAtom, a: &str, b: &str| {
                 emit_tcgen05_mma(
                     body,
                     tiled,
@@ -2894,7 +2888,7 @@ impl Product {
                 );
             };
             let emit_tcgen_col_issue = |body: &mut Vec<Line>, column: u32, atom_n: u32| -> Result<(), ScheduleLowerError> {
-                let (tiled, idesc, base_col) = tcgen_sub_spec(column, atom_n)?;
+                let (tiled, idesc, base_col) = tcgen_sub_spec(column, atom_n);
                 body.emit(Line::scalar(Alu::MovU32, "%r_idesc", [imm(idesc as u64)]));
                 let b_col = column / b_col_div;
                 emit_tcgen_tcd(body, base_col);
@@ -3015,10 +3009,10 @@ impl Product {
                             offs.push((a_off, b_base + self.b.offset(bm, b_col, k)));
                         }
                     }
-                    let atom_specs: Vec<(TiledMma, u32, u32)> = n_atoms
+                    let atom_specs: Vec<(MmaAtom, u32, u32)> = n_atoms
                         .iter()
                         .map(|&(column, atom_n)| tcgen_sub_spec(column, atom_n))
-                        .collect::<Result<_, _>>()?;
+                        .collect();
                     let mut last_idesc: Option<u32> = None;
                     if let Some(depth) = self.native_accum_depth {
                         body.emit(Line::scalar(Alu::SetpNeU64, "%p_acc", [vreg_op(&format!("%rd_lp{depth}")), imm(0)]));

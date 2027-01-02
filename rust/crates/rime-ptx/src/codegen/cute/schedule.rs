@@ -2265,9 +2265,14 @@ fn lower_tiled_schedule_impl(
                 }
             }
         }
-        let mut lowered = rows::lower_tiled_row_program(&rows, target, report)?;
+        use crate::codegen::legalize::NvidiaTargetFacts;
+        let facts = match lower_target.device {
+            Some(device) => NvidiaTargetFacts::for_device(device, None),
+            None => NvidiaTargetFacts::for_sm(target),
+        }.map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
+        let mut lowered = rows::lower_tiled_row_program(&rows, facts, report)?;
         if let Some(launch) = dynamic_work {
-            lowered = work::bind_rows(lowered, launch)?;
+            lowered = work::bind_rows(lowered, launch, facts)?;
         }
         return Ok(LowerModeResult::Full(Box::new(lowered)));
     }
@@ -11015,8 +11020,8 @@ mod tests {
         mp.thread_registers = 191;
         mp.block_threads = 512;
         mp.resident_threads = 1536;
-        let device = rime_facts::DeviceTarget::from_driver(spec, arch, (8, 8)).unwrap();
-        let facts = NvidiaTargetFacts::for_device(&device, 96 * 1024, None).unwrap();
+        let device = rime_facts::DeviceTarget::from_driver(spec, arch, 96 * 1024, (8, 8)).unwrap();
+        let facts = NvidiaTargetFacts::for_device(&device, None).unwrap();
         assert_eq!(facts.multiprocessors, 73);
         assert_eq!(facts.max_smem_bytes, 92 * 1024);
         assert_eq!(facts.smem_per_sm, 96 * 1024);

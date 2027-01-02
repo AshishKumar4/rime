@@ -7423,9 +7423,9 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         ("sm100a", TargetSm::Sm100a, Tcgen05Kind::Mxf4Nvf4),
         ("sm103a", TargetSm::Sm103a, Tcgen05Kind::Mxf4Nvf4Block16),
     ] {
-        let tc1 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false), [1, 1, 1], [1, 1, 1]).unwrap();
-        let tc2 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false), [1, 1, 1], [1, 1, 1]).unwrap();
-        let tc_bs = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true), [1, 1, 1], [1, 1, 1]).unwrap();
+        let tc1 = MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false);
+        let tc2 = MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false);
+        let tc_bs = MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true);
         let bw_params = || vec![
             PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
             PtxParam { name: "p_tm".into(), kind: PtxParamKind::TensorMap },
