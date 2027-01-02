@@ -580,13 +580,18 @@ enum Values {
     All,
 }
 
+/// Variable-size integer tensors can carry group offsets. The header
+/// never sizes a dimension and is deliberately outside this set.
+const fn is_integer(dtype: BufferDType) -> bool {
+    matches!(dtype, BufferDType::S32 | BufferDType::U32 | BufferDType::S64 | BufferDType::U64)
+}
+
 /// Steering follows the ABI's logical word width. The dynamic work page
 /// is byte-addressed storage but its launch limits are aligned u32 words.
 /// An ordinary U8 tensor, including one of page size, stays opaque.
 fn steering_width(kernel: &PtxKernel, abi: &FormalKernelAbi, arg: usize, contract: &BufferContract) -> Option<u32> {
     match contract.dtype {
-        BufferDType::S32 | BufferDType::U32 => Some(4),
-        BufferDType::S64 | BufferDType::U64 => Some(8),
+        dtype if is_integer(dtype) => Some(dtype.element_bytes() as u32),
         BufferDType::U8 if contract.rank == 1
             && abi.arg_specs[arg].dims[0] == DimConstraint::Fixed(rime_schedule::dynamic_work::DYNAMIC_WORK_HEADER_BYTES as u64)
             && abi.param_roles.iter().zip(&kernel.params).any(|(role, param)| {
