@@ -18,7 +18,7 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
-    AttentionCostSurface, attention_analytic_seconds_with_grid, attention_plan_seconds_with_surface,
+    AttentionCostSurface, attention_plan_seconds_with_surface,
     AttentionPrices, persistent_decode_batch_ctas,
 };
 #[cfg(test)]
@@ -2072,10 +2072,7 @@ fn build_family_plan(
                         split_cands
                     };
                     let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, surface| {
-                        match prices.posterior(r, p, grid_z, surface) {
-                            Some(seconds) => Ok(Some(seconds)),
-                            None => attention_plan_seconds_with_surface(r, p, grid_z, surface, &facts),
-                        }
+                        attention_quote(prices, r, p, grid_z, surface, &facts)
                     };
                     let bw_family = products_facts(facts, dtype).family;
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool, packed_cand: u32| {
@@ -2519,19 +2516,13 @@ fn build_family_plan(
                                     })
                                     && matches!(bw_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                                 {
-                                    // Compare 1-CTA vs 2-CTA Blackwell forward pairs using pure physics
-                                    // (`attention_analytic_seconds_with_grid`), avoiding the 1-CTA GBDT
-                                    // residual's out-of-distribution `smem_pressure ~ 0.99` penalty on
-                                    // `225 KiB` `cta_group::2` `3K+2V` tiles.
+                                    // Compare both launch geometries on the same node clock.
                                     let win_cost_surface = AttentionCostSurface::from_surface(&surface, dtype, 1)
                                         .with_packed_heads(win_pk);
                                     let pair_cost_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
-                                    let mut best_secs = match prices.posterior(&req_1cta, &winner, grid_z, win_cost_surface) {
-                                        Some(price) => price,
-                                        None => unwrap_attention_quote(attention_analytic_seconds_with_grid(
-                                            &req_1cta, &winner, grid_z, win_cost_surface, &facts,
-                                        ))?.unwrap_or(f64::INFINITY),
-                                    };
+                                    let mut best_secs = unwrap_attention_quote(attention_quote(
+                                        prices, &req_1cta, &winner, grid_z, win_cost_surface, &facts,
+                                    ))?;
                                     let tile_head = checked_tile_cols(dtype, head_dim).unwrap_or(head_dim);
                                     let pair_swizzle = req_swizzle.unwrap_or_else(|| {
                                         derive_gemm_swizzle(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, tile_head)
@@ -2572,15 +2563,11 @@ fn build_family_plan(
                                             requested_stages: pair_plan.stages,
                                             ..req_1cta
                                         };
-                                        if let Ok(Some(secs)) = attention_analytic_seconds_with_grid(
-                                            &pair_req,
-                                            &pair_plan,
-                                            grid_z,
-                                            pair_cost_surface,
-                                            &facts,
-                                        ) && secs < best_secs
+                                        if let Some(secs) = unwrap_attention_quote(attention_quote(
+                                            prices, &pair_req, &pair_plan, grid_z, pair_cost_surface, &facts,
+                                        ))? && best_secs.is_none_or(|best| secs < best)
                                         {
-                                            best_secs = secs;
+                                            best_secs = Some(secs);
                                             cluster_ctas = 2;
                                             uses_cta_group_2 = true;
                                             packed_heads = 1;
@@ -3031,12 +3018,9 @@ fn decode_on_forward(
         Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
         Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
     };
-    let quoted_seconds = match prices.posterior(&plan_req, &plan, (1, 1), cost_surface) {
-        Some(seconds) => Some(seconds),
-        None => unwrap_attention_quote(attention_analytic_seconds_with_grid(
-            &plan_req, &plan, (1, 1), cost_surface, &facts,
-        ))?,
-    };
+    let quoted_seconds = unwrap_attention_quote(attention_quote(
+        &prices, &plan_req, &plan, (1, 1), cost_surface, &facts,
+    ))?;
     let p_ctas = persistent_decode_batch_ctas(&plan_req, &plan, persistent_surface, &facts);
     if p_ctas > 0 {
         surface.batch_on_x = false;
@@ -3377,6 +3361,22 @@ fn prefill_attention_plan_req(
     }
 }
 
+/// Keep a measured launch attached to its exact executable. For every
+/// other candidate and selected launch, use the same physical quote.
+fn attention_quote(
+    prices: &AttentionPrices,
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid: (u32, u32),
+    surface: AttentionCostSurface,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    match prices.posterior(req, plan, grid, surface) {
+        Some(seconds) => Ok(Some(seconds)),
+        None => attention_plan_seconds_with_surface(req, plan, grid, surface, facts),
+    }
+}
+
 fn unwrap_attention_quote(res: Result<Option<f64>, AttentionPlanError>) -> Result<Option<f64>, XlaError> {
     match res {
         Ok(secs) => Ok(secs),
@@ -3456,15 +3456,7 @@ fn quote_prefill_attention_pass_seconds(
     );
     let cost_surface = AttentionCostSurface::from_surface(&spec.surface, spec.dtype, spec.bwd_gqa_splits())
         .with_packed_heads(spec.packed_heads);
-    if let Some(seconds) = prices.posterior(&req, launch_plan, grid_z, cost_surface) {
-        return Ok(Some(seconds));
-    }
-    let res = if spec.direction == AttentionDirection::Forward && spec.uses_cta_group_2 {
-        attention_analytic_seconds_with_grid(&req, launch_plan, grid_z, cost_surface, &facts)
-    } else {
-        attention_plan_seconds_with_surface(&req, launch_plan, grid_z, cost_surface, &facts)
-    };
-    unwrap_attention_quote(res)
+    unwrap_attention_quote(attention_quote(prices, &req, launch_plan, grid_z, cost_surface, &facts))
 }
 
 fn plan_stage4_family_composite_inner(

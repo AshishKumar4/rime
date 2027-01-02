@@ -142,16 +142,18 @@ impl ProductStorage {
     }
 }
 
-/// Both spill work and residency count the very same live fragment.
-fn fragment_registers(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: GemmReads) -> (u32,u32) {
-    let consumers = plan.warpgroups.max(1).saturating_mul(128);
-    let overhead = if reads.a.is_some() || reads.b.is_some() || !matches!(req.scale_mode, GemmScaleMode::None) {
-        96
-    } else { 60 };
-    let registers = (plan.tile_m.saturating_mul(plan.tile_n) / consumers).saturating_add(overhead);
-    (consumers, registers)
+fn needs_expansion(req: &GemmPlanRequest, reads: GemmReads) -> bool {
+    reads.a.is_some() || reads.b.is_some() || !matches!(req.scale_mode, GemmScaleMode::None)
 }
 
+/// Spill traffic is proportional to the excess above the register
+/// allocation, whereas residency sees just the resident fragment.
+fn fragment_registers(plan: &GemmLaunchPlan, expanded: bool) -> (u32, u32) {
+    let consumers = plan.warpgroups.max(1).saturating_mul(128).min(plan.threads_per_block);
+    let overhead = if expanded { 96 } else { 60 };
+    let live = (plan.tile_m.saturating_mul(plan.tile_n) / consumers).saturating_add(overhead);
+    (consumers, live)
+}
 
 /// Chip-wide simultaneous CTA slots when Blackwell cluster GPC limits sit below `sms * resident`
 /// (e.g. 33 4-CTA clusters = 132 CTAs on a 148-SM B200/B300); `None` when all SMs are available.
@@ -206,6 +208,24 @@ type LaunchScoreEntry = (
     f64,
     Option<i64>,
 );
+
+fn launch_features(
+    work: &Work,
+    (_, resident, threads, shared): LaunchGeometry,
+    live_regs: u32,
+    programs: i64,
+    wave_slots: Option<i64>,
+) -> LaunchFeatureInput {
+    LaunchFeatureInput {
+        work: work.clone(),
+        programs: programs.unsigned_abs(),
+        resident: resident.unsigned_abs(),
+        warps: f64::from(threads) / 32.0,
+        live_regs: f64::from(live_regs),
+        shared_bytes_cta: shared.into(),
+        wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
+    }
+}
 
 fn score_launches_with_slots<F, E, R>(
     facts: &NvidiaTargetFacts,
@@ -482,7 +502,7 @@ pub fn tiled_transfer_bytes(
 fn unrated_l2_capacity(facts: &NvidiaTargetFacts) -> Result<Option<f64>, IsaLegalityError> {
     // Pinned targets expose the L2 service in the nvgpu bounds used
     // by quote even if the analytic device table has no measured rate.
-    let rated = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
+    let rated = pricing_sku(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
         .is_some_and(|p| p.l2_resource.is_some() || p.l2_slices.zip(p.l2_slice_bytes_per_cycle).is_some());
     if rated { return Ok(None); }
     let target = priced_target(facts)?;
@@ -3279,7 +3299,7 @@ fn gemm_work_slices(
         // Consumer warps (`warpgroups * 128` threads) hold `tile_m * tile_n / cons_threads` FP32
         // accumulators plus fragment/stage/loop registers (~60 plain, ~96 hooked/block-scaled);
         // exceeding 255 regs spills to local memory each K-step (8 B/reg/step across L1 and L2).
-        let (cons_threads, raw_cons_regs) = fragment_registers(req, plan, reads);
+        let (cons_threads, raw_cons_regs) = fragment_registers(plan, needs_expansion(req, reads));
         if raw_cons_regs > facts.thread_registers {
             let spill_bytes = steps * f64::from(cons_threads) * f64::from((raw_cons_regs - facts.thread_registers) * 8);
             extra_l2_bytes += spill_bytes;
@@ -3907,7 +3927,7 @@ fn gemm_work_slices(
             }
         }
     }
-    if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    if storage == ProductStorage::SharedToRegisters
         && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)
         && (!plan.uses_tma || !plan.b_uses_tma)
         && let Ok(t) = priced_target(facts)
@@ -4480,9 +4500,8 @@ fn tma_ring_service_slices(
 /// Register footprint of a software-staged product, counting accumulator
 /// fragments on consumers separately from the producer warps.
 pub fn staged_product_registers(plan: &GemmLaunchPlan, hooked: bool) -> u32 {
-    let consumers = (plan.warpgroups.max(1) * 128).min(plan.threads_per_block);
-    let base = if hooked { 96 } else { 60 };
-    let per_consumer = (plan.tile_m * plan.tile_n / consumers + base).min(255);
+    let (consumers, live) = fragment_registers(plan, hooked);
+    let per_consumer = live.min(255);
     consumers * per_consumer + (plan.threads_per_block - consumers) * 48
 }
 
@@ -4511,14 +4530,10 @@ fn gemm_resident_ctas(
                 .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
             facts.block_registers.checked_div(cta_regs).unwrap_or(physical)
         }
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
-            (u32::MAX, by_tmem)
-        }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            let cta_regs = staged_product_registers(plan,
-                reads.a.is_some() || reads.b.is_some() || !matches!(req.scale_mode, GemmScaleMode::None));
-            (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
+        ProductStorage::TensorMemory => physical,
+        ProductStorage::Registers => {
+            let cta_regs = staged_product_registers(plan, needs_expansion(req, reads));
+            facts.block_registers.checked_div(cta_regs).unwrap_or(physical)
         }
     };
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
@@ -4853,7 +4868,7 @@ fn measured_product(
         return Ok(None);
     };
     let price = product_price_slices(
-        launch.req, launch.plan, facts, (launch.b_kn, 1), (reads, launch.hooks), drain, false,
+        launch.req, launch.plan, facts, (launch.b_kn, 1), (reads, launch.hooks), drain,
         |_, _, _, _| Ok::<_, ()>(()),
     )?;
     Ok(price.map(|parts| measured + parts.auxiliary))
@@ -5035,9 +5050,9 @@ pub fn gemm_product_delta_for_layout(
     }
     let total = |launch: GemmQuotedLaunch<'_>, drain, price: Option<f64>| match price {
         Some(seconds) => Ok(Some(seconds)),
-        None => product_price_inner(
+        None => product_price(
             launch.req, launch.plan, facts, launch.b_kn, (launch.hooks.reads(), launch.hooks),
-            drain, false, quote,
+            drain, quote,
         ),
     };
     Ok(total(fused, fused_drain, fused_price)?.zip(total(bare, bare_drain, bare_price)?)
@@ -5074,7 +5089,7 @@ fn product_price<E>(
     drain: DrainMode,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, is_ranking, scorer)
+    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, scorer)
         .map(|quote| quote.map(ProductPrice::total))
 }
 
@@ -5107,7 +5122,6 @@ fn product_price_slices<T, E>(
     (b_kn, residual_slices): (bool, u8),
     (reads, hooks): (GemmReads, Hooks<'_>),
     drain: DrainMode,
-    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<T, E>,
 ) -> Result<Option<ProductPrice<T>>, GemmPlanError> {
     let mode = drain.pair;
@@ -5491,21 +5505,7 @@ fn product_price_slices<T, E>(
             setup += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
     }
-    if is_ranking
-        && pricing_sku(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for).is_none()
-        && let Ok(target) = priced_target(facts)
-        && target.spec().l2_rate().is_none()
-        && let Some(l2_cap) = target.spec().l2_bytes.map(|b| b as f64)
-        && l2_cap > 0.0
-        && work.device_bytes > l2_cap
-        && work.l2_bytes > work.device_bytes
-    {
-        // Without an L2 rate compare tiles by exposure to capacity misses.
-        // Repeated tile reads are not compulsory traffic for the final
-        // product, whose grouping and live set depend on input routing.
-        let overflow_frac = 1.0 - l2_cap / work.device_bytes;
-        work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
-    }
+    charge_capacity(&mut work, facts).map_err(GemmPlanError::Legalize)?;
     // The steady-state price of a wrapping ring omits its startup on
     // targets without a copy-latency curve. Both split and whole
     // persistent workers wait for their first transfer.
@@ -6933,7 +6933,7 @@ pub(crate) fn cheapest_gemm_launch(
             let unable = || GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable);
             let pricing_request = finish.as_ref().map_or(&req, |(r, _)| r);
             let ProductPrice { product: mut item, setup, auxiliary } = product_price_slices(
-                pricing_request, plan, facts, (b_layout.0, 1), (reads, hooks), drain, true,
+                pricing_request, plan, facts, (b_layout.0, 1), (reads, hooks), drain,
                 |sku, _, launches, analytic| finalist(sku, "gemm", launches, analytic,
                     vec![req.groups, req.m, req.n, req.k],
                     vec![plan.tile_m, plan.tile_n, plan.tile_k, plan.cluster_ctas,
@@ -8825,7 +8825,7 @@ fn backward_attention_work_with_grid_waves(
             // tiles. Its word loads are distinct from masking scores.
             let skip_words = if crate::codegen::attention::bwd::skips_bit_chunks(
                 plan.block_kv, surface.has_key_bits, surface.has_fill, surface.ordered_delta,
-                surface.has_dropout && plan.family == NvidiaIsaFamily::HopperWgmmaTma,
+                surface.has_dropout && ProductStorage::attention(plan) == ProductStorage::SharedToRegisters,
             ) { words } else { 0.0 };
             scans + lines * (2.0 * f64::from(surface.span_runs) + ids + bits + skip_words)
         }
@@ -9348,16 +9348,8 @@ fn attention_launch_entries_with_grid_and_balance(
                     };
                 let resident_slots = sms.saturating_mul(resident as u64);
                 let wave_slots = if bwd_remaps { resident_slots } else { 0 };
-                let uncalibrated_l2 = if pricing_sku(facts.target_sm)
-                    .and_then(rime_facts::catalog::pinned_facts_for)
-                    .is_none()
-                    && let Ok(target) = priced_target(facts)
-                    && target.spec().l2_rate().is_none()
-                {
-                    target.spec().l2_bytes.map(|b| (b as f64, resident_slots))
-                } else {
-                    None
-                };
+                let uncalibrated_l2 = unrated_l2_capacity(facts)
+                    .map_err(AttentionPlanError::Legalize)?.map(|b| (b, resident_slots));
                 let copies_per_tile = (programs as u64) / (tile_axis_n.max(1) as u64);
                 let Some((work, zero_dkv_bytes, tail_imbalance)) = backward_attention_work_with_grid_waves(
                     req,
@@ -9410,7 +9402,7 @@ pub fn attention_plan_seconds_with_surface(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    attention_plan_rank_key_with_grid(req, plan, grid_z, surface, facts)
+    Ok(attention_plan_rank_pair_with_grid(req, plan, grid_z, surface, facts)?.map(|(seconds, _)| seconds))
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
@@ -9538,6 +9530,12 @@ fn attention_program<'a>(
     Ok((std::slice::from_ref(main), extra))
 }
 
+fn attention_family(req: &AttentionPlanRequest) -> &'static str {
+    if matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv) {
+        "decode"
+    } else { "attention" }
+}
+
 fn attention_finalist(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -9550,8 +9548,7 @@ fn attention_finalist(
             .ok_or(AttentionPlanError::TileUnsupportedOnFamily)?;
     let (entries, clear) = attention_program(&entries, facts)?;
     let base = analytic_seconds_of_entries(entries, facts, tail_imbalance)?;
-    let decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
-    let family = if decode { "decode" } else { "attention" };
+    let family = attention_family(req);
     score_launches_with_features(facts, family, entries, |sku, _, launches, _| {
         let geometry = attention_geometry(req, plan, grid, surface);
         let mut item = finalist(sku, family, launches, base, geometry.dimensions.to_vec(), geometry.tile.to_vec())?;
@@ -9573,26 +9570,12 @@ fn attention_plan_rank_pair_with_grid(
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
-    let analytic = attention_uses_analytic_ranking(req.kind, plan.family, surface.has_spans);
-    if analytic && PlanningContext::cache_id() == 0 {
-        return Ok(Some((analytic_seconds_of_entries(&launches, facts, tail_imbalance)?, on_chip)));
-    }
     let (main, clear) = attention_program(&launches, facts)?;
     let base = analytic_seconds_of_entries(main, facts, tail_imbalance)?;
-    let key = clear + score_launches_with_features(facts, "attention", main,
+    let key = score_launches_with_features(facts, attention_family(req), main,
         |sku, family, entries, _| rank_key(sku, family, entries, base))
         .map_err(AttentionPlanError::Legalize)?;
-    Ok(Some((key, on_chip)))
-}
-
-fn attention_plan_rank_key_with_grid(
-    req: &AttentionPlanRequest,
-    plan: &AttentionLaunchPlan,
-    grid_z: (u32, u32),
-    surface: AttentionCostSurface,
-    facts: &NvidiaTargetFacts,
-) -> Result<Option<f64>, AttentionPlanError> {
-    Ok(attention_plan_rank_pair_with_grid(req, plan, grid_z, surface, facts)?.map(|(k, _)| k))
+    Ok(Some((key + clear, on_chip)))
 }
 
 type PrefillAttentionCacheKey = (u64, AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), AttentionCostSurface);
@@ -9843,30 +9826,6 @@ pub fn cheapest_attention_request_with_admit(
     cheapest_attention_request_with_surface_admit(req, grid_z, AttentionCostSurface::default(), facts, admit)
 }
 
-/// Return the analytic component of a prefill or decode quote for reporting.
-pub fn attention_analytic_seconds_with_grid(
-    req: &AttentionPlanRequest,
-    plan: &AttentionLaunchPlan,
-    grid_z: (u32, u32),
-    surface: AttentionCostSurface,
-    facts: &NvidiaTargetFacts,
-) -> Result<Option<f64>, AttentionPlanError> {
-    let Some(AttentionLaunches { entries, tail_imbalance }) =
-        attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?
-    else {
-        return Ok(None);
-    };
-    let seconds = analytic_seconds_of_entries(&entries, facts, tail_imbalance)?;
-    if let Some(profile) = PlanningContext::current().profile()
-        && pricing_sku(facts.target_sm) == Some(profile.sku())
-    {
-        return score_launches_with_features(facts, "attention", &entries, |_, _, launches, _| {
-            rime_facts::quote::analytic_on_node(profile, launches, seconds)
-        }).map(Some).map_err(AttentionPlanError::Legalize);
-    }
-    Ok(Some(seconds))
-}
-
 /// Rank page-aligned tensor-core decode candidates by the same physical
 /// launch quote as prefill, honoring all caller-pinned tile extents.
 pub fn cheapest_decode_attention_plan(
@@ -9894,7 +9853,7 @@ impl AttentionPrices {
             return Ok(base);
         }
         let mut best = (
-            attention_analytic_seconds_with_grid(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
+            attention_plan_seconds_with_surface(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
             base,
         );
         let count = finalist_count(facts);
@@ -9942,7 +9901,7 @@ impl AttentionPrices {
                     }
                     let cand_p = persistent_decode_batch_ctas(&cand, &plan_raw, surface.persistent_decode, facts) > 0;
                     let Ok(plan) = normalized_decode_plan(&cand, &plan_raw, cand_p, *facts) else { continue };
-                    if let Some(key) = attention_analytic_seconds_with_grid(&cand, &plan, (1, 1), surface, facts)? {
+                    if let Some(key) = attention_plan_seconds_with_surface(&cand, &plan, (1, 1), surface, facts)? {
                         if count > 1 && !shortlist.iter().any(|(_, (_, p))| *p == plan) {
                             shortlist.push((key, (cand, plan)));
                         }
@@ -10121,14 +10080,8 @@ fn rows_resident(
     smem_bytes: u32,
     live_regs: u32,
 ) -> Result<i64, IsaLegalityError> {
-    let by_threads = i64::from(facts.resident_threads / threads.max(1));
-    let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
-    let by_memory = u64::from(facts.smem_per_sm)
-        .checked_div(cta_smem)
-        .map_or(i64::MAX, |v| v as i64);
-    let by_regs = row_register_slots(facts, threads, live_regs);
-    let by_blocks = i64::from(facts.resident_blocks.max(1));
-    Ok(by_threads.min(by_memory).min(by_regs).min(by_blocks).max(1))
+    let physical = i64::from(attention_cta_resident(threads, smem_bytes, 0, facts));
+    Ok(physical.min(row_register_slots(facts, threads, live_regs)).max(1))
 }
 
 /// Validates `spec` against `facts` and returns `(Work, programs, threads, shared_bytes, live_regs)` for `(rows, cols)`.
@@ -11760,6 +11713,17 @@ mod tests {
         assert_eq!(hook_output_row_bytes(&output, 129), 129.0 * 4.0);
     }
 
+    fn analytic_component(
+        req: &AttentionPlanRequest,
+        plan: &AttentionLaunchPlan,
+        grid: (u32, u32),
+        surface: AttentionCostSurface,
+        facts: &NvidiaTargetFacts,
+    ) -> Result<Option<f64>, AttentionPlanError> {
+        attention_launch_entries_with_grid_and_balance(req, plan, grid, surface, facts)?
+            .map(|l| analytic_seconds_of_entries(&l.entries, facts, l.tail_imbalance)).transpose()
+    }
+
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
         GemmPlanRequest {
             kind: GemmKernelKind::Dense,
@@ -12267,7 +12231,7 @@ mod tests {
                         resident: resident.unsigned_abs(), warps: f64::from(*threads) / 32.0,
                         live_regs: f64::from(*regs), shared_bytes_cta: (*shared).into(), wave_slots: None }
                 }).collect();
-                let expected = quote(sku_of(sm).unwrap(), "attention", &inputs, analytic).unwrap();
+                let expected = quote(pricing_sku(sm).unwrap(), "attention", &inputs, analytic).unwrap();
                 assert_eq!(attention_plan_seconds(&req, &plan, &facts).unwrap(), Some(expected));
                 assert_eq!(attention_plan_rank_key(&req, &plan, &facts).unwrap(), Some(expected));
             }
@@ -14606,7 +14570,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_decode_measurements_preserve_analytic_selection() {
+    fn missing_decode_measurements_preserve_calibrated_selection() {
         use rime_facts::online_cal::NodeSiliconProfile;
         let device = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let surface = AttentionCostSurface {
@@ -14631,7 +14595,7 @@ mod tests {
                 let prices = AttentionPrices::default();
                 let plan = prices.decode(req, surface, &device).unwrap();
                 let price = prices.posterior(&req, &plan, (1, 1), surface).unwrap_or_else(||
-                    attention_analytic_seconds_with_grid(&req, &plan, (1, 1), surface, &device).unwrap().unwrap());
+                    attention_plan_seconds_with_surface(&req, &plan, (1, 1), surface, &device).unwrap().unwrap());
                 (plan, price)
             };
             let expected = calibrated.run(choose);
@@ -17274,10 +17238,10 @@ mod tests {
                     AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 2, ..f_req },
                     hw,
                 ).unwrap();
-                let t_split = attention_analytic_seconds_with_grid(&f_req, &p_split, (1, 1), surf, &hw).unwrap().unwrap();
-                let t_64_st1 = attention_analytic_seconds_with_grid(&f_req, &p_64_st1, (1, 1), surf, &hw).unwrap().unwrap();
-                let t_st2 = attention_analytic_seconds_with_grid(&f_req, &p_st2, (1, 1), surf, &hw).unwrap().unwrap();
-                let t_win = attention_analytic_seconds_with_grid(&f_req, &f_plan, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_split = analytic_component(&f_req, &p_split, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_64_st1 = analytic_component(&f_req, &p_64_st1, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_st2 = analytic_component(&f_req, &p_st2, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_win = analytic_component(&f_req, &f_plan, (1, 1), surf, &hw).unwrap().unwrap();
                 let best_t = t_split.min(t_64_st1).min(t_st2);
                 assert!(
                     got_fwd == split_fwd || got_fwd == (64, 64, 1) || got_fwd == (64, 64, 2),
@@ -17312,9 +17276,9 @@ mod tests {
                         AttentionPlanRequest { requested_block_q: 32, requested_block_kv: 32, requested_stages: 2, ..b_req },
                         hw,
                     ).unwrap();
-                    let t_q2f = attention_analytic_seconds_with_grid(&b_req, &p_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
-                    let t_32 = attention_analytic_seconds_with_grid(&b_req, &p_32, (1, 1), out_only_cost, &hw).unwrap().unwrap();
-                    let t_win = attention_analytic_seconds_with_grid(&b_req, &b_plan, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                    let t_q2f = analytic_component(&b_req, &p_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                    let t_32 = analytic_component(&b_req, &p_32, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                    let t_win = analytic_component(&b_req, &b_plan, (1, 1), out_only_cost, &hw).unwrap().unwrap();
                     let mut best_t = t_q2f.min(t_32);
                     let mut ok_tile = got_bwd == q2f_tile || got_bwd == (32, 32, 2);
                     if hd == 64 {
@@ -17323,7 +17287,7 @@ mod tests {
                             hw,
                         ).unwrap();
                         assert_is_q2f(b_req, &p_64_q2f, &format!("{gpu} D=64 64x64 st=2 q_2frag contender"));
-                        let t_64_q2f = attention_analytic_seconds_with_grid(&b_req, &p_64_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                        let t_64_q2f = analytic_component(&b_req, &p_64_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
                         best_t = best_t.min(t_64_q2f);
                         ok_tile = ok_tile || got_bwd == (64, 64, 2);
                     }
@@ -17351,7 +17315,7 @@ mod tests {
             ).unwrap().unwrap();
         assert_eq!((unif_entries[0].1.0, unif_entries[0].1.1, unif_imb), (96, 1, None));
         let unif_raw = analytic_seconds_of_entries(&unif_entries, &sm86, None).unwrap();
-        let unif_got = attention_analytic_seconds_with_grid(&unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86).unwrap().unwrap();
+        let unif_got = analytic_component(&unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86).unwrap().unwrap();
         assert_eq!(unif_got, unif_raw, "uniform causal launch must keep unmodified launch_seconds");
 
         // Deterministic KV-stationary causal backward disables remap (`bwd.rs:118`), as does Ampere
@@ -17679,9 +17643,9 @@ mod tests {
                 ).unwrap();
                 assert!(mma_sync_fwd_split_kv_frags(&fwd_req, &p_64, surf).is_some());
                 assert!(mma_sync_fwd_split_kv_frags(&fwd_req, &p_128, surf).is_some());
-                let t_64 = attention_analytic_seconds_with_grid(&fwd_req, &p_64, (1, 1), surf, &sm80).unwrap().unwrap();
-                let t_128 = attention_analytic_seconds_with_grid(&fwd_req, &p_128, (1, 1), surf, &sm80).unwrap().unwrap();
-                let t_win = attention_analytic_seconds_with_grid(&fwd_req, &fwd_plan, (1, 1), surf, &sm80).unwrap().unwrap();
+                let t_64 = analytic_component(&fwd_req, &p_64, (1, 1), surf, &sm80).unwrap().unwrap();
+                let t_128 = analytic_component(&fwd_req, &p_128, (1, 1), surf, &sm80).unwrap().unwrap();
+                let t_win = analytic_component(&fwd_req, &fwd_plan, (1, 1), surf, &sm80).unwrap().unwrap();
                 let expected = if t_64 <= t_128 { (128, 64, 1) } else { (128, 128, 1) };
                 assert_eq!(got_fwd, expected, "{tag} sm80 fwd must pick faster split-KV contender (64={t_64:.6e}s vs 128={t_128:.6e}s)");
                 assert!(t_win <= t_64.min(t_128) + 1e-12);
@@ -17759,11 +17723,11 @@ mod tests {
             ..h_fa3_fwd_d64_full
         };
         let (r_h_fwd64, p_h_fwd64) = cheapest_attention_request_with_admit(h_fa3_fwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();
-        let h_fwd64_win = attention_analytic_seconds_with_grid(&r_h_fwd64, &p_h_fwd64, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
+        let h_fwd64_win = analytic_component(&r_h_fwd64, &p_h_fwd64, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
         for bq in [128u32, 192u32] {
             let cand = AttentionPlanRequest { requested_block_q: bq, requested_block_kv: 128, ..h_fa3_fwd_d64 };
             let cplan = derive_attention_plan(cand, sm90).unwrap();
-            let csecs = attention_analytic_seconds_with_grid(&cand, &cplan, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
+            let csecs = analytic_component(&cand, &cplan, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
             assert!(h_fwd64_win <= csecs + 1e-12, "H100 D=64 causal winner ({}x{}, {h_fwd64_win}) must not lose to {bq}x128 ({csecs})", p_h_fwd64.block_q, p_h_fwd64.block_kv);
         }
         let h_fa3_fwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_fwd_d64 };
@@ -17939,8 +17903,8 @@ mod tests {
             let s4 = AttentionCostSurface { gqa_splits: 4, ..s1 };
             let (r1, p1) = cheapest_attention_request_with_surface_admit(a10_req, (1, 1), s1, &sm86, |_| Ok(())).unwrap();
             let (r4, p4) = cheapest_attention_request_with_surface_admit(a10_req, (1, 1), s4, &sm86, |_| Ok(())).unwrap();
-            let t1 = attention_analytic_seconds_with_grid(&r1, &p1, (1, 1), s1, &sm86).unwrap().unwrap();
-            let t4 = attention_analytic_seconds_with_grid(&r4, &p4, (1, 1), s4, &sm86).unwrap().unwrap();
+            let t1 = analytic_component(&r1, &p1, (1, 1), s1, &sm86).unwrap().unwrap();
+            let t4 = analytic_component(&r4, &p4, (1, 1), s4, &sm86).unwrap().unwrap();
             assert!(
                 t4 < t1,
                 "A10 6 MiB L2 1x4096 D={hd} causal bwd must prefer gqa_splits=4 ({t4:.4e}s) over gqa_splits=1 ({t1:.4e}s)"
@@ -18042,7 +18006,7 @@ mod tests {
                     requested_stages: 3,
                     ..b300_gz_req
                 };
-                let pair512_secs = attention_analytic_seconds_with_grid(
+                let pair512_secs = analytic_component(
                     &pair512_req,
                     &pair512_plan,
                     (1, 1),
@@ -18106,9 +18070,9 @@ mod tests {
                 ..d256_b_req
             };
             let b_surf_cost = AttentionCostSurface::from_surface(&pk64_b_surf, MmaDType::Bf16, 1);
-            let t_dq = attention_analytic_seconds_with_grid(&dq_r, &dq_p, (1, 1), b_surf_cost, &sm103).unwrap().unwrap();
-            let t_pk64 = attention_analytic_seconds_with_grid(&dkv_req, &pk64_plan, (1, 1), b_surf_cost, &sm103).unwrap().unwrap();
-            let t_pair1 = attention_analytic_seconds_with_grid(
+            let t_dq = analytic_component(&dq_r, &dq_p, (1, 1), b_surf_cost, &sm103).unwrap().unwrap();
+            let t_pk64 = analytic_component(&dkv_req, &pk64_plan, (1, 1), b_surf_cost, &sm103).unwrap().unwrap();
+            let t_pair1 = analytic_component(
                 &AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, requested_stages: 1, ..d256_b_req },
                 &pair1_plan,
                 (1, 1),

@@ -363,7 +363,7 @@ fn scheduled_work(
         let bytes = rime_ptx::codegen::cost::tiled_transfer_bytes(view, global)?;
         traffic.insert(view.id, bytes as f64);
     }
-    let pinned = rime_facts::quote::sku_of(facts.target_sm)
+    let pinned = rime_facts::quote::pricing_sku(facts.target_sm)
         .and_then(rime_facts::catalog::pinned_facts_for);
     let clock = pinned.and_then(|_| rime_facts::catalog::target_for_sm(facts.target_sm).ok())
         .and_then(|spec| spec.loaded_clock_hz());

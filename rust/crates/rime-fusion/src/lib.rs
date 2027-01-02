@@ -2707,6 +2707,7 @@ where
     let mut order: Vec<usize> = (0..graphs.len()).collect();
     order.sort_by(|&a, &b| graphs[b].nodes.len().cmp(&graphs[a].nodes.len()));
     let next = AtomicUsize::new(0);
+    let context = rime_facts::quote::PlanningContext::current();
     let mut results = std::thread::scope(|scope| {
         let worker = || {
             let mut finished = Vec::new();
@@ -2716,7 +2717,8 @@ where
             }
             finished
         };
-        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        let context = &context;
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(move || context.run(worker))).collect();
         let mut results = worker();
         for handle in handles {
             results.extend(handle.join().unwrap_or_else(|cause| std::panic::resume_unwind(cause)));
@@ -6101,7 +6103,18 @@ mod tests {
             .enumerate()
             .map(|(i, g)| rewrite_graph_with_admission(g, facts, &options, |_| i % 2 == 0))
             .collect();
-        let par = rewrite_graphs_parallel(&graphs, facts, &options, |i, _| i % 2 == 0);
+        use rime_facts::{online_cal::NodeSiliconProfile, quote::PlanningContext};
+        let scope = PlanningContext::new(NodeSiliconProfile::catalog("b300").unwrap(), None);
+        let previous = PlanningContext::cache_id();
+        let par = scope.run(|| {
+            let id = PlanningContext::cache_id();
+            assert_ne!(previous, id);
+            rewrite_graphs_parallel(&graphs, facts, &options, |i, _| {
+                assert_eq!(PlanningContext::cache_id(), id);
+                i % 2 == 0
+            })
+        });
+        assert_eq!(PlanningContext::cache_id(), previous);
         assert_eq!(par.len(), seq.len());
         for (i, (p, s)) in par.iter().zip(&seq).enumerate() {
             assert_eq!(p.replacements.len(), s.replacements.len(), "graph {i}");
