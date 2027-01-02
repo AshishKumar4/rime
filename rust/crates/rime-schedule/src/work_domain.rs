@@ -32,13 +32,41 @@ pub struct SplitSteps {
 
 impl SplitSteps {
     pub fn new(steps: u32, parts: u32) -> Option<Self> {
-        Some(Self { base: steps.checked_div(parts)?, extra: steps % parts, parts })
+        (parts != 0).then(|| Self::partition(steps, parts))
+    }
+
+    fn partition(steps: u32, parts: u32) -> Self {
+        Self { base: steps / parts, extra: steps % parts, parts }
     }
 
     pub fn interval(self, slot: u32) -> Option<std::ops::Range<u32>> {
         if slot >= self.parts { return None; }
         let lo = slot * self.base + slot.min(self.extra);
         Some(lo..lo + self.base + u32::from(slot < self.extra))
+    }
+
+    /// Longest walk through worker-strided, tile-major contributions.
+    /// Empty planes consume no steps when a fixed split graph replays
+    /// a smaller K dimension.
+    pub fn longest_worker_steps(self, tiles: u32, workers: u32) -> u64 {
+        let waves = |worker: u32| worker_waves(u64::from(tiles) * u64::from(self.parts), workers.into(), worker.into());
+        if self.extra == 0 {
+            return waves(0) * u64::from(self.base);
+        }
+        // Split zero gets the first extra step of each tile.
+        // Count visits to the extra-step prefix as a difference
+        // of two arithmetic floor sums over the worker stride.
+        let s = u64::from(self.parts);
+        let extra = u64::from(self.extra);
+        let stride = u64::from(workers) % s;
+        let base = u64::from(self.base);
+        (0..workers.min(self.parts)).map(|worker| {
+            let n = waves(worker);
+            let offset = u64::from(worker);
+            let short = floor_sum(n, s, stride, offset + s - extra)
+                - floor_sum(n, s, stride, offset);
+            n * base + (n - short as u64)
+        }).max().unwrap_or(0)
     }
 
     pub fn complete_groups(self, width: std::num::NonZeroU32) -> u32 {
@@ -247,7 +275,7 @@ impl WorkDomain {
             let ordinal = wave * u64::from(self.workers) + u64::from(worker);
             let splits = self.prefix().1;
             let slot = (ordinal % u64::from(splits)) as u32;
-            let interval = SplitSteps::new(self.steps, splits)?.interval(slot)?;
+            let interval = SplitSteps::partition(self.steps, splits).interval(slot)?;
             ((ordinal / u64::from(splits)) as u32, u64::from(interval.start), u64::from(interval.end),
              slot, splits, ordinal)
         } else {
@@ -282,24 +310,8 @@ impl WorkDomain {
             WorkPartitionMode::BalancedTail { full_wave_tiles, tail_tiles, split_workers } =>
                 u64::from(full_wave_tiles / self.workers) * u64::from(self.steps)
                     + (u64::from(tail_tiles) * u64::from(self.steps)).div_ceil(u64::from(split_workers)),
-            WorkPartitionMode::EqualSplitK { splits } if self.steps.is_multiple_of(splits) =>
-                self.prefix_waves(0) * u64::from(self.steps / splits),
-            WorkPartitionMode::EqualSplitK { splits } => {
-                // Split zero gets the first extra step of each tile.
-                // Count visits to the extra-step prefix as a difference
-                // of two arithmetic floor sums over the worker stride.
-                let s = u64::from(splits);
-                let extra = u64::from(self.steps % splits);
-                let stride = u64::from(self.workers) % s;
-                let base = u64::from(self.steps / splits);
-                (0..self.workers.min(splits)).map(|worker| {
-                    let n = self.prefix_waves(worker);
-                    let offset = u64::from(worker);
-                    let short = floor_sum(n, s, stride, offset + s - extra)
-                        - floor_sum(n, s, stride, offset);
-                    n * base + n - short as u64
-                }).max().unwrap_or(0)
-            }
+            WorkPartitionMode::EqualSplitK { splits } =>
+                SplitSteps::partition(self.steps, splits).longest_worker_steps(self.tiles, self.workers),
         }
     }
 }

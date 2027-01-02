@@ -311,6 +311,17 @@ impl TmaDataType {
         Ok(elems as u32)
     }
 
+    /// Addressable storage unit as (logical elements, bytes). Dense
+    /// FP4 traverses two nibbles per byte, while padded formats
+    /// reserve the whole 16-byte aligned group.
+    pub const fn storage_unit(self) -> (u32, u32) {
+        match self.element_bytes() {
+            Some(bytes) => (1, bytes as u32),
+            None if self.is_padded() => (16, 16),
+            None => (2, 1),
+        }
+    }
+
     /// Packed groups that occupy a padded 16-byte storage unit.
     pub const fn is_padded(self) -> bool {
         matches!(self, Self::U4x16Align16B | Self::U6x16Align16B)

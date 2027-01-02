@@ -161,12 +161,15 @@ pub(super) fn bind(
     Ok(())
 }
 
+fn clips_rows(launch: WorkLaunch) -> bool {
+    matches!(launch.source, WorkSource::Header(b) if b.tile_limit_offset == rime_schedule::dynamic_work::OFF_ACTIVE_ROWS)
+        || matches!(launch.source, WorkSource::Auxiliary(_))
+}
+
 pub(super) fn bind_rows(
     mut lowered: LoweredSchedule, launch: WorkLaunch,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
-    let clip = matches!(launch.source, WorkSource::Header(b) if b.tile_limit_offset == rime_schedule::dynamic_work::OFF_ACTIVE_ROWS)
-        || matches!(launch.source, WorkSource::Auxiliary(_));
-    bind(&mut lowered.kernel, &mut lowered.abi, launch, None, clip)?;
+    bind(&mut lowered.kernel, &mut lowered.abi, launch, None, clips_rows(launch))?;
     let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(lowered.module.target_sm)
         .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
     (lowered.module, lowered.ptx_text) = crate::codegen::certify::certify_static_kernel(
@@ -186,11 +189,39 @@ impl GeneratedKernel {
             .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
         let [mut kernel] = <[_; 1]>::try_from(self.module.kernels)
             .map_err(|_| ScheduleLowerError::Emit("a launch binds one kernel entry".into()))?;
-        bind(&mut kernel, &mut self.formal_abi, launch, None, false)?;
+        bind(&mut kernel, &mut self.formal_abi, launch, None, clips_rows(launch))?;
         let mut generated = crate::codegen::certify::certify_kernel_turning::<String>(
             self.emitter, facts, self.plan, self.tmem_columns, kernel, self.formal_abi, self.turns,
         ).map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
         generated.prefers_mma_throughput = self.prefers_mma_throughput;
-        Ok(generated)
+        if self.module.mma_throughput {
+            generated.with_mma_throughput().map_err(ScheduleLowerError::Emit)
+        } else {
+            Ok(generated)
+        }
+    }
+}
+
+#[cfg(test)]
+impl GeneratedKernel {
+    /// An idle launch has no tensor arguments, maps, scratch, or
+    /// shared memory available. Only the header can be touched.
+    pub(crate) fn check_idle_launch(&self, tile_limit_offset: u32) {
+        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader};
+        use crate::codegen::numbers::{self, Argument, Shape};
+        let work = WorkLaunch::tiles(WorkSource::Header(DynamicWorkBinding { tile_limit_offset }));
+        let bound = self.clone().with_work_launch(work.active_only()).unwrap();
+        let abi = &bound.formal_abi;
+        assert_eq!(abi.allowed_aliases, self.formal_abi.allowed_aliases);
+        assert_eq!(abi.zeroed_ret_indices, self.formal_abi.zeroed_ret_indices);
+        assert_eq!(abi.starts.args.last(), Some(&64));
+        let shape = Shape {
+            grid: abi.required_cluster, block: abi.required_block, cluster: abi.required_cluster,
+            shared_bytes: 0, turns: 1,
+        };
+        let mut header = DynamicWorkHeader::new();
+        header.flags = 0;
+        numbers::run(bound.module.kernels[0].body.stmts().unwrap(), None, shape,
+            &[("p_dyn_hdr", Argument::Buffer { buffer: 0, first: 0 })], vec![header.to_le_bytes().to_vec()]).unwrap();
     }
 }

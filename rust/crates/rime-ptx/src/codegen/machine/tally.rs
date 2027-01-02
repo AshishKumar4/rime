@@ -91,19 +91,20 @@ pub(crate) struct MapGeometry {
     strides: [u64; 4],
     counts: [u32; 5],
     steps: [u32; 5],
-    element_bytes: u64,
+    unit_elements: u64,
+    unit_bytes: u64,
 }
 
 impl MapGeometry {
     pub(crate) fn new(buffer: usize, spec: &crate::codegen::tma::TmaTiledSpec) -> Result<Self, String> {
         let rank = spec.rank as usize;
-        let element_bytes = spec.data_type.element_bytes()
-            .ok_or_else(|| format!("packed tensor map {:?}", spec.data_type))?;
+        let (unit_elements, unit_bytes) = spec.data_type.storage_unit();
         let traversal = crate::codegen::tma::transfer(spec.data_type, rank, spec.box_dim, spec.element_stride)
             .map_err(|e| format!("tensor map traversal: {e:?}"))?;
         Ok(Self {
             buffer, rank, dims: spec.global_dim, strides: spec.global_stride_bytes,
-            counts: traversal.counts, steps: spec.element_stride, element_bytes,
+            counts: traversal.counts, steps: spec.element_stride,
+            unit_elements: unit_elements.into(), unit_bytes: unit_bytes.into(),
         })
     }
 
@@ -130,19 +131,24 @@ impl MapGeometry {
                 place = (at as u64).checked_mul(self.strides[axis - 1])
                     .and_then(|off| place.checked_add(off)).ok_or("tensor map row address overflow")?;
             }
-            let offset = |c: i64| place.checked_add(c as u64 * self.element_bytes)
+            let offset = |unit: u64| place.checked_add(unit * self.unit_bytes)
                 .ok_or("tensor map element address overflow");
             if self.steps[0] == 1 {
                 let first = column(0).max(0);
                 let end = column(self.counts[0]).min(last);
                 if first < end {
-                    visit(offset(first)?..offset(end)?);
+                    visit(offset(first as u64 / self.unit_elements)?..offset((end as u64).div_ceil(self.unit_elements))?);
                 }
             } else {
+                let mut previous = None;
                 for i in 0..self.counts[0] {
                     let col = column(i);
                     if (0..last).contains(&col) {
-                        visit(offset(col)?..offset(col + 1)?);
+                        let unit = col as u64 / self.unit_elements;
+                        if previous != Some(unit) {
+                            visit(offset(unit)?..offset(unit + 1)?);
+                            previous = Some(unit);
+                        }
                     }
                 }
             }
@@ -334,7 +340,7 @@ mod tests {
     fn tensor_traversal_uses_absolute_coordinates_and_clips_each_dimension() {
         let map = MapGeometry {
             buffer: 0, rank: 3, dims: [16, 7, 4, 1, 1], strides: [64, 448, 0, 0],
-            counts: [4, 3, 2, 1, 1], steps: [2, 3, 2, 1, 1], element_bytes: 4,
+            counts: [4, 3, 2, 1, 1], steps: [2, 3, 2, 1, 1], unit_elements: 1, unit_bytes: 4,
         };
         let mut addresses = Vec::new();
         map.visit_spans(&[-1, 2, 1], |range| addresses.push(range)).unwrap();

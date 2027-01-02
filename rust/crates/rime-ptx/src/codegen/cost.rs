@@ -5559,7 +5559,7 @@ pub(crate) fn ordered_split_count(
 /// Exact stage ceiling for a closed-ABI ordered partial-plane `Sums` launch: never allocate more
 /// SMEM stages than the maximum K-steps any single CTA executes across its assigned `(tile, split)`
 /// work items (`LiveBuffers`).
-fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Result<u32, GemmPlanError> {
     let k_tiles = req.k.div_ceil(plan.tile_k);
     let splits = plan.splits.max(1);
     let max_steps = k_tiles.div_ceil(splits).max(1);
@@ -5571,28 +5571,13 @@ fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     {
         let tiles_m = req.m.div_ceil(plan.tile_m);
         let tiles_n = req.n.div_ceil(plan.tile_n.saturating_mul(plan.blackwell_a_mcast_peers()));
-        let total_work = tiles_m.saturating_mul(tiles_n).saturating_mul(splits);
-        let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
-        let (base, rem) = (k_tiles / splits, k_tiles % splits);
-        let mut best = 0u32;
-        for c in 0..active_clusters.min(total_work) {
-            let mut sum = 0u32;
-            let mut w = c;
-            while w < total_work {
-                sum = sum.saturating_add(base + u32::from((w % splits) < rem));
-                if sum >= plan.stages {
-                    break;
-                }
-                w = w.saturating_add(active_clusters);
-            }
-            best = best.max(sum);
-            if best >= plan.stages {
-                break;
-            }
-        }
-        best.max(1)
+        let tiles = tiles_m.checked_mul(tiles_n).ok_or(GemmPlanError::InvalidDimensions)?;
+        let workers = plan.active_ctas / plan.cluster_ctas;
+        let walk = rime_schedule::work_domain::SplitSteps::new(k_tiles, splits)
+            .ok_or(GemmPlanError::InvalidDimensions)?;
+        u32::try_from(walk.longest_worker_steps(tiles, workers)).map_err(|_| GemmPlanError::InvalidDimensions)
     } else {
-        max_steps
+        Ok(max_steps)
     }
 }
 
@@ -5624,7 +5609,7 @@ fn derive_gemm_tile_for_mode(
             }
         }
         if plan.splits > 1 {
-            let cap = ordered_sums_stage_cap(&asked, &plan);
+            let cap = ordered_sums_stage_cap(&asked, &plan)?;
             if asked.requested_stages > cap {
                 return Err(GemmPlanError::SmemBudgetExceeded);
             }

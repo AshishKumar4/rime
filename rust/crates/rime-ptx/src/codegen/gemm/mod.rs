@@ -943,6 +943,7 @@ mod tests {
             b_kn: false,
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
+            tgmm.check_idle_launch(rime_schedule::dynamic_work::OFF_MOE_ACTIVE_EXPERTS);
             let valid_t_binds = vec![
                 Kpb::DeviceArg(0),
                 Kpb::DeviceArg(1),
@@ -21834,7 +21835,8 @@ mod tests {
             b.output(y, HookDtype::Bf16).unwrap();
             b.finish().unwrap()
         };
-        for (n_cols, m_rows) in [(128usize, 113usize), (120usize, 113usize)] {
+        assert_eq!(add_f32_side.residual_side(), Some(HookDtype::F32));
+        for (n_cols, m_rows) in [(128usize, 113usize), (120usize, 113usize), (127usize, 113usize)] {
             let (k_dim, groups, g0) = (64usize, 2usize, 57usize);
             let spec = GroupedGemmSpec {
                 target_sm: TargetSm::Sm103a,

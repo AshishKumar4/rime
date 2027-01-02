@@ -12333,6 +12333,7 @@ pub(crate) mod tests {
                 ..prefill_fixture()
             };
             let generated = emit_attention_ptx(&spec).unwrap();
+            generated.check_idle_launch(rime_schedule::dynamic_work::OFF_NUM_TILES_X);
             for k in &generated.module.kernels {
                 audit_kernel_ir(k).unwrap();
             }

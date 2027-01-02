@@ -7648,9 +7648,6 @@ impl<'a> Machine<'a> {
                         geom.rank
                     ));
                 }
-                if geom.rank != 2 && geom.rank != 3 {
-                    return Err(format!("TMA store output rank {} is not modelled", geom.rank));
-                }
             }
             TensorMapTarget::Numerical => {}
         }

@@ -242,11 +242,8 @@ pub(crate) fn transfer(
     }
     let rows = counts[1..rank].iter().copied().try_fold(1u32, u32::checked_mul)
         .ok_or(TmaSpecError::ArithmeticOverflow)?;
-    let row_bytes = match dtype {
-        TmaDataType::U4x16Align8B => counts[0].div_ceil(2),
-        TmaDataType::U4x16Align16B | TmaDataType::U6x16Align16B => counts[0].div_ceil(16) * 16,
-        _ => dtype.inner_box_bytes(counts[0])? as u32,
-    };
+    let (elements, unit_bytes) = dtype.storage_unit();
+    let row_bytes = counts[0].div_ceil(elements) * unit_bytes;
     let bytes = rows.checked_mul(row_bytes).ok_or(TmaSpecError::ArithmeticOverflow)?;
     Ok(Transfer { counts, row_bytes, rows, bytes })
 }

@@ -6756,8 +6756,8 @@ fn lower_tiled_schedule_impl(
                     copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     match (view_storage[src], view_storage[dst]) {
-                        (ViewStorage::Tma { param_reg_idx, .. }, ViewStorage::Smem { .. }) => {
-                            let rid = ring.expect("validated TmaTransfer load ring");
+                        (ViewStorage::Tma { param_reg_idx, slot_idx, .. }, ViewStorage::Smem { .. }) => {
+                            let rid = ring.ok_or_else(|| ScheduleLowerError::Emit("TMA load has no completion ring".into()))?;
                             let (ring_base, bps, full_bar, _) = ring_smem[&rid];
                             let d_base = ring_copy_phys_view_base[&op_idx];
                             let vp = &tma_plan.views[src];
@@ -6775,14 +6775,8 @@ fn lower_tiled_schedule_impl(
                                     multicast: false, byte_extent: *bytes,
                                 }
                             } else {
-                                let ViewStorage::Tma { slot_idx, .. } = view_storage[src] else { unreachable!() };
-                                let sites = if vp.peer_slice == tma_ring::PeerSliceMcast::SplitAtoms {
-                                    vp.num_atoms / 2
-                                } else if vp.row_wise {
-                                    vp.num_atoms * vp.outer_rows
-                                } else {
-                                    vp.num_atoms
-                                };
+                                let (rows, atoms) = vp.issue_shape();
+                                let sites = rows * atoms;
                                 let sliced = vp.paired_a_mcast || vp.peer_slice != tma_ring::PeerSliceMcast::None;
                                 TransferEffect::Load {
                                     parameter: format!("tma_arg_{slot_idx}"), sites,
@@ -17980,6 +17974,41 @@ mod tests {
                     let want = if i < copied { x[i] } else { 0.0 };
                     assert_eq!(v, want, "cluster_x={cluster_x} tiles={tiles} element {i}");
                 }
+            }
+        }
+        // A replay may change only the external table. Row entries
+        // contain two more words than the stage/aux entries.
+        for source in [WorkSource::Auxiliary(1), WorkSource::RowReads(1)] {
+            use rime_schedule::dynamic_work::{DYN_FLAG_EARLY_EXIT_ENABLED, RowKv};
+            let launch = WorkLaunch {
+                units_per_tile: std::num::NonZeroU32::new(32).unwrap(),
+                ..WorkLaunch::tiles(source).active_only()
+            };
+            let lowered = lower_tiled_schedule_for_work(&program(1), TargetSm::Sm100a, Some(launch), false).unwrap();
+            let mut header = DynamicWorkHeader::new();
+            header.aux_table = crate::codegen::machine::buffer_address(3);
+            header.aux_capacity = 2;
+            header.row_kv_table = crate::codegen::machine::buffer_address(4);
+            header.row_kv_capacity = 2;
+            header.kv_active_slots = 2;
+            header.flags |= DYN_FLAG_EARLY_EXIT_ENABLED;
+            for (reads, early) in [(0u32, 0u32), (33, 0), (128, 1), (1, 0)] {
+                header.early_exit_flag = early;
+                let aux = [127, reads];
+                let rows = [RowKv::default(), RowKv { reads, start: 29, page_offset: 7 }];
+                let table: Vec<_> = rows.iter().flat_map(|r| [r.reads, r.start, r.page_offset])
+                    .flat_map(u32::to_le_bytes).collect();
+                let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    lowered.kernel.body.stmts().unwrap(), None, [4, 1, 1], [1; 3], 32, lowered.smem_bytes,
+                    &buffer_params(["p_arg_0", "p_ret_0", "p_dyn_hdr"]),
+                    vec![to_f32_bytes(&x), to_f32_bytes(&[-1.0; 128]), header.to_le_bytes().to_vec(),
+                        aux.into_iter().flat_map(u32::to_le_bytes).collect(), table],
+                ).unwrap();
+                let size = source.read(&header, &rows, &[], &aux).unwrap();
+                let copied = size.div_ceil(32) as usize * 32;
+                let got = read_f32s(&run.buffers[1]);
+                assert_eq!(got[..copied], x[..copied]);
+                assert!(got[copied..].iter().all(|&v| v == -1.0));
             }
         }
         // In place, the result keeps its operand's bytes where the gate leaves them, so it must be the operand's
