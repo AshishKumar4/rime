@@ -1,28 +1,46 @@
 ---
 title: Driving Rime from scripts and agents
-description: How a script or a coding agent uses Rime's keys, typed errors, binary inspection and the nvgpu-lean simulator to write and check GPU kernels.
+description: Drive Rime programmatically via content-addressed keys, typed errors, isolated ptxas/nvdisasm inspection, certify_kernel protocol audits, and nvgpu-lean emulation.
 ---
 
-You can drive Rime from a script or a coding agent as well as by hand. Its results are values: stable keys, typed errors, and register counts read from the compiled binary. You need no GPU until the final check on hardware.
+Rime returns deterministic keys, typed Rust error enums, register/spill counts read from real ELF64 CUBINs, and protocol audit diagnostics with no GPU attached. Both engineers and automated search scripts can iterate on CPU before booking physical silicon.
 
-## Identify work by key
+## 1. Deduplicate work with content-addressed keys
 
-Every stage keeps three keys apart: `SemanticKey` for what a graph computes, `TargetArtifactKey` for its compiled form on one target with one assembler and one set of facts, and `LocalExecKey` for a handle in this process. A search over fusions or tile sizes can store each result under its key (`.rimekb`, `RIMEMLP1` and `RIMEDER1` files) and never compile the same thing twice.
+Every pipeline stage keeps three keys separate:
 
-## Read errors as values
+- `SemanticKey`: canonical graph identity.
+- `TargetArtifactKey`: `SemanticKey` bound to exact `TargetSm`, hardware facts digest, schedule/layout digest, and `AssemblerFingerprint`.
+- `LocalExecKey`: process-local execution handle.
 
-When Rime refuses a request, it returns a typed error such as `FactsError`, `CanonError`, `ChoiceRejected`, `PtxError` or `FfiError`, with the limit that failed. Asking for `wgmma` on `sm_80`, for example, fails with that reason. `rime-facts` also returns the work and rates behind a price, so you can see which part of the hardware bounds a candidate.
+Search loops over fusion choices or tile sizes can cache `.rimekb`, `RIMEMLP1`, and `RIMEDER1` artifacts under `TargetArtifactKey` and skip redundant compiles and audits.
 
-## Inspect the compiled kernel
+## 2. Handle structured errors instead of silent fallbacks
 
-`rime-ptx`, or `rime.assemble_and_inspect` and `rime.inspect_cubin_bytes` in Python, assembles PTX with `ptxas` in a separate process. It reads back the registers, the spilled bytes, the shared memory and the SASS. This works with no GPU attached.
+Illegal targets, resource overflows, and rejected solver choices return typed errors (`FactsError`, `CanonError`, `ChoiceRejected`, `ScheduleLowerError`, `EmitError`, `FfiError`) naming the violated constraint:
 
-## Run it on a simulated GPU
+- `EmitError::Plan(P)` means the target or planner rejects a request (for example, requesting `wgmma` on `sm_80` or exceeding per-CTA shared memory); a caller may choose a different tile or fall back to a reference kernel.
+- `EmitError::Internal(String)` means an emitted kernel failed static IR checks, transaction checks, or the protocol/overlap audit inside `certify_kernel`; callers treat this as a compiler defect, never as an unsupported shape.
 
-Pass the PTX, the binary or the `.rimekb` bundle to [nvgpu-lean](https://nvgpu.dewml.dev), which runs NVIDIA kernels on a CPU or on an older GPU:
+`rime-facts` also exposes the `Work` and `Rates` breakdown behind every price so scripts can inspect which hardware unit (tensor pipe, L2, DRAM, TMA, launch overhead) bounds a candidate.
+
+## 3. Assemble and inspect real CUBINs without a GPU
+
+`rime-ptx` (or `rime.assemble_and_inspect` and `rime.inspect_cubin_bytes` in Python) runs `ptxas` and `nvdisasm` in isolated subprocesses and parses the ELF64 binary for register count, stack/local spills, shared-memory bytes, constant-bank usage, and disassembled SASS.
+
+To run the full abstract-interpreter happens-before protocol and pipeline overlap audit (`audit_protocol`) outside `cargo test`, set `RIME_AUDIT=1` (or `RIME_AUDIT_DUMP=/path/to/dir` to dump audited PTX and timing logs). `certify_kernel` rejects any kernel that breaks `needed-waits`, `loads-in-flight`, `live-buffers`, `release-before-store`, or `coalesced-stores` rules, as well as missing proxy fences, unbalanced TMEM, or unsafe barrier reuse.
+
+## 4. Validate numerics, races, and cycles on `nvgpu-lean`
+
+Pass emitted PTX, CUBINs, `.rimekb` bundles, or a JAX program running on `JAX_PLATFORMS=rime_cuda` directly into [nvgpu-lean](https://nvgpu.dewml.dev) on CPU or a cheaper host GPU:
 
 ```sh
+# Functional + shared/global/async race check on an emulated B200
 NVGPU_LEAN_GPU=b200 NVGPU_LEAN_RACES=1 python validate_kernel.py
+
+# Fast cycle-level timing via tsim on an emulated B300
+NVGPU_LEAN_GPU=b300 NVGPU_LEAN_TIMED=1 NVGPU_LEAN_TSIM=$NVGPU_LEAN_HOME/bin/tsim \
+  python validate_kernel.py
 ```
 
-`validate_kernel.py` is your own script. It runs the kernel, compares its results with a reference and reports any data race. When the numbers match, you can move the kernel to a real B200.
+Once outputs match references, races are clear, and emulated cycle counts improve over the baseline, move the exact `TargetArtifactKey` candidate to physical hardware for silicon measurement.

@@ -12,8 +12,9 @@ const install = 'uv pip install rime --extra-index-url https://pypi.dewml.dev/si
 	<div class="hero-copy">
 		<h1 id="_top">GPU tensor compiler in&nbsp;Rust.</h1>
 		<p class="hero-lede">
-			Canonical tensor graphs, typed e-graph fusion with MILP extraction, PTX assembly, and an
-			XLA:GPU pass. Early and moving fast, working toward a standalone GPU compiler.
+			Pure safe Rust compiler core extracted to Lean 4 via Aeneas, Verus-proved FFI and runtime
+			boundaries, verified CuTe layouts, e-graph and MILP fusion, direct Ampere/Hopper/Blackwell
+			PTX with a unified SSA optimizer, and a standalone CUDA PJRT plugin.
 		</p>
 		<CopyCommand command={install} />
 		<nav class="hero-links" aria-label="Start here">

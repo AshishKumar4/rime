@@ -1,9 +1,9 @@
 ---
-title: Canonical graphs & hardware pricing
-description: Build the Rime Rust workspace or Python extension, canonicalize a tensor graph, query audited GPU facts, and derive content-addressed artifact keys.
+title: Canonical graphs and hardware pricing
+description: Build the Rime Rust workspace or Python wheel, query sourced GPU/TPU specs, compose verified CuTe layouts, and derive content-addressed artifact keys.
 ---
 
-This tutorial walks through Stage 1 of Rime (`rime-facts` and `rime-canon`): querying audited hardware specifications, pricing roofline work, canonicalizing a graph in linear time, and deriving a target artifact key. Everything runs on CPU with no CUDA driver or `jaxlib` installation required.
+Stage 1 (`rime-facts`, `rime-canon`) and `rime-cute` run on CPU with no CUDA driver, no `jaxlib`, and no `unsafe` Rust.
 
 ## 1. Clone and test the workspace
 
@@ -13,29 +13,39 @@ cd rime
 cargo test --manifest-path rust/Cargo.toml --release
 ```
 
-The workspace pins its Rust toolchain in `rust-toolchain.toml` and builds identically on Linux x86-64 and aarch64.
+The workspace pins Rust in `rust-toolchain.toml` (Edition 2024) and builds identically on Linux `x86_64` and `aarch64`. Cargo skips `rime-runtime` and `rime-pjrt-cuda` by default because only those two crates require CUDA 13 headers.
 
-## 2. Canonicalize a graph and derive keys in Rust
+## 2. Query specs, compose CuTe layouts, and hash a graph in Rust
 
-`rime-canon` separates three identity keys so semantic identity, target compilation, and process-local runtime handles never mix:
+`rime-canon` keeps three identities disjoint so mathematical equivalence, compiled artifacts, and process-local handles never alias:
 
-- `SemanticKey`: mathematical identity of the graph and its numerics policy.
-- `TargetArtifactKey`: `SemanticKey` bound to an exact `TargetSm`, hardware facts digest, schedule/layout digest, ABI/schema/rule revisions, and `AssemblerFingerprint`.
-- `LocalExecKey`: process-local non-serializable handle (`LocalExecKey::fresh()`).
+- `SemanticKey`: canonical BLAKE3 Merkle digest of the tensor graph and numerics policy.
+- `TargetArtifactKey`: `SemanticKey` bound to an exact `TargetSm`, hardware facts digest, schedule/layout digest, compiler options digest, ABI/schema/rule revisions, and `AssemblerFingerprint`.
+- `LocalExecKey`: non-serializable process-local handle (`LocalExecKey::fresh()`).
+
+`rime-facts` refuses silent target promotion: `target_by_generation("sm103")` or `target_for_sm(TargetSm::Sm103a)` selects Blackwell Ultra explicitly, while `Sm90` never promotes to `Sm90a`.
 
 ```rust
 use rime_canon::graph::{CanonArena, NodeKind};
 use rime_canon::keys::{ArtifactRecipe, SemanticKey, TargetArtifactKey};
+use rime_cute::{Layout, SwizzleMode};
 use rime_facts::catalog::target_by_generation;
 use rime_facts::work::{Work, nvfp4_product};
 use rime_facts::{AssemblerFingerprint, TargetSm};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Explicit target lookup: sm90 never silently promotes to sm90a.
-    let sm103 = target_by_generation("sm103a")?;
+    // Explicit catalog lookup by generation key ("sm103", "sm100", "sm90", ...),
+    // or call target_for_sm(TargetSm::Sm103a) directly.
+    let sm103 = target_by_generation("sm103")?;
     let work: Work = nvfp4_product(4096 * 4096, 4096, false);
 
-    // Build and canonicalize a graph in O(V + E + B).
+    // Pure-Rust CuTe layout algebra and B128 swizzle involution (proved in Lean 4).
+    let tile = Layout::row_major(&[128, 64])?;
+    let offset = tile.crd2idx(65)?;
+    let swizzled = SwizzleMode::B128.apply(offset as u32);
+    assert_eq!(SwizzleMode::B128.apply(swizzled), offset as u32);
+
+    // Build and canonicalize a graph in O(V + E + B + sum(d log d)).
     let mut arena = CanonArena::new();
     let x = arena.alloc_node(NodeKind::Str, b"x:bf16[4096,4096]")?;
     let root = arena.alloc_node(NodeKind::Sequence, b"matmul_tn")?;
@@ -62,8 +72,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     println!(
-        "bf16_peak={:?} semantic={} artifact={} work={:?}",
+        "bf16_peak={:?} swizzled={} semantic={} artifact={} work={:?}",
         sm103.bf16_peak(),
+        swizzled,
         digest.to_versioned_string(),
         artifact.to_hex(),
         work,
@@ -72,19 +83,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## 3. Using the compiled Python extension (`_rime`)
+## 3. Use the compiled Python extension (`_rime`)
 
-Install the compiled `abi3-py312` wheel from `pypi.dewml.dev`, or build it locally from `rust/crates/rime-py`:
+Install the prebuilt `cp312-abi3` wheel from `pypi.dewml.dev`, or build it from this checkout:
 
 ```sh
 uv pip install rime --extra-index-url https://pypi.dewml.dev/simple
-# or build from source:
-sh tools/build_rust.sh
+# or build locally:
+python3 rust/packaging/release.py wheel --out-dir dist
 ```
 
-From Python, `CanonSession` and `RegionBuilder` build canonical graphs and typed Region DAGs directly inside Rust memory, and `derive_target_artifact_key`, `codegen_emit_stage4_gemm_ptx`, `assemble_and_inspect`, and `export_kernel_bundle` expose the rest of the pipeline.
+From Python, `CanonSession` and `RegionBuilder` construct canonical graphs and typed Region DAGs directly inside Rust memory. `facts_catalog_targets`, `derive_target_artifact_key`, `codegen_emit_stage4_gemm_ptx`, `assemble_and_inspect`, `inspect_cubin_bytes`, and `export_kernel_bundle` expose hardware facts, PTX emission, isolated `ptxas` assembly, and `.rimekb` bundle inspection.
 
 ## Next steps
 
-- Learn how Rime rewrites and extracts fused DAGs in [Verified e-graph & MILP extraction](/tutorials/verified-extraction/).
-- Drive Rime from a script or a coding agent in [Driving Rime from scripts and agents](/tutorials/agent-workflow/).
+- Learn how Rime rewrites graphs and validates HiGHS extractions in [E-graph fusion and MILP extraction](/tutorials/verified-extraction/).
+- Inspect compiled binaries and run race checks on `nvgpu-lean` in [Driving Rime from scripts and agents](/tutorials/agent-workflow/).

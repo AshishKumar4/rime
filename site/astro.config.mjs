@@ -17,7 +17,7 @@ export default defineConfig({
 		starlight({
 			title: 'Rime',
 			description:
-				'GPU tensor compiler in Rust: graph canonicalization, typed e-graph fusion with MILP extraction, PTX assembly, and an XLA:GPU pass.',
+				'Formally verified GPU tensor compiler and runtime in Rust: CuTe layout algebra, typed e-graph and MILP fusion, direct Ampere/Hopper/Blackwell PTX with a unified SSA optimizer, XLA:GPU pass, and a standalone CUDA PJRT plugin.',
 			logo: { src: './src/assets/logo.svg' },
 			favicon: '/favicon.svg',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/AshishKumar4/rime' }],

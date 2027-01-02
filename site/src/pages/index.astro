@@ -5,11 +5,16 @@ import Walks from '../components/landing/Walks.astro';
 import '../styles/landing.css';
 
 const rustSnippet = `use rime_canon::graph::{CanonArena, NodeKind};
+use rime_cute::{Layout, SwizzleMode};
 use rime_facts::catalog::target_by_generation;
 use rime_facts::work::{Work, nvfp4_product};
 
 let sm103 = target_by_generation("sm103")?;
 let work: Work = nvfp4_product(4096 * 4096, 4096, false);
+
+// Verified CuTe layout and B128 swizzle involution (proved in Lean 4)
+let tile = Layout::row_major(&[128, 64])?;
+let swizzled = SwizzleMode::B128.apply(tile.crd2idx(65)? as u32);
 
 let mut arena = CanonArena::new();
 let x = arena.alloc_node(NodeKind::Str, b"x:bf16[4096,4096]")?;
@@ -17,58 +22,120 @@ let root = arena.alloc_node(NodeKind::Sequence, b"matmul_tn")?;
 arena.set_children(root, &[x, x])?;
 let digest = arena.finalize(root)?;`;
 
-const buildSnippet = `# Test the Rust workspace (Linux; no CUDA linkage required)
+const buildSnippet = `# Test the Rust workspace (Linux x86-64 / aarch64; no CUDA linkage required)
 cargo test --manifest-path rust/Cargo.toml --release
 
-# Build a standalone cp312-abi3 Python wheel
+# Run Lean 4 extraction + audit, Verus boundary proofs, and Miri UB checks
+sh tools/aeneas_lean.sh
+sh tools/verus.sh
+sh tools/miri.sh
+
+# Build a standalone cp312-abi3 Python wheel (includes librime_xla.so and rime_cuda PJRT)
 python3 rust/packaging/release.py wheel --out-dir dist`;
 
 const capabilities = [
 	{
-		name: 'Canonical graphs and keys',
-		crate: 'rime-canon',
-		what: 'Hashes tensor regions into a canonical DAG with separate semantic, target-artifact, and local execution keys.',
+		name: 'Canonical graphs and hardware pricing',
+		crate: 'rime-canon + rime-facts',
+		what: 'Hashes tensor regions into disjoint SemanticKey, TargetArtifactKey, and LocalExecKey digests, paired with sourced GPU/TPU specs (sm_75 to sm_121a, TPU v2 to 7x) and calibrated roofline work chains.',
 	},
 	{
-		name: 'Hardware catalog and pricing',
-		crate: 'rime-facts',
-		what: 'Models NVIDIA GPUs (sm_75 to sm_121a) and TPUs (v2 to 7x) with explicit target matching and roofline work chains.',
+		name: 'Verified CuTe layouts and TiledProgram',
+		crate: 'rime-cute + rime-schedule',
+		what: 'Algebraic layouts, Hopper/Blackwell swizzles, block-scaled FP4/MXFP8 layouts, and device-agnostic multi-CTA schedules lowered to NVIDIA PTX or Mosaic TPU MLIR.',
 	},
 	{
-		name: 'Typed e-graphs and MILP extraction',
-		crate: 'rime-algebra + rime-highs',
-		what: 'Saturates fusion rewrites in parallel Rust, solves DAG extraction with in-process HiGHS, and checks every proposal before accepting it.',
+		name: 'Typed e-graph fusion and MILP extraction',
+		crate: 'rime-algebra + rime-highs + rime-fusion',
+		what: 'Runs parallel equality saturation and shared HLO/StableHLO fusion, solves DAG extraction in process with MIT HiGHS, and checks every proposal with Lean-proved validators.',
 	},
 	{
-		name: 'PTX assembly and XLA:GPU pass',
-		crate: 'rime-ptx + rime-ffi + rime-xla',
-		what: 'Emits and inspects PTX/CUBIN kernels, packages .rimekb bundles, registers XLA FFI v0.5 handlers, and gives XLA:GPU librime_xla.so.',
+		name: 'Direct PTX and unified SSA optimizer',
+		crate: 'rime-ptx + certify_kernel',
+		what: 'Emits Ampere mma.sync, Hopper wgmma/TMA, and Blackwell tcgen05/TMEM PTX through one target-parameterized SSA/PTX optimizer, protocol/overlap auditor, and isolated ptxas/nvdisasm inspector.',
+	},
+	{
+		name: 'In-process XLA:GPU integration',
+		crate: 'rime-xla + rime-ffi',
+		what: 'Compiles rime.* stablehlo.composite ops inside XLA:GPU via librime_xla.so into native CustomKernelThunks, deferring to vendor kernels where they remain faster.',
+	},
+	{
+		name: 'Monolithic CUDA graphs and PJRT runtime',
+		crate: 'rime-graph + rime-runtime + rime-pjrt-cuda',
+		what: 'Plans minimal waits, workspace packing, and cross-rank collectives into single shape-polymorphic CUDA graphs with WHILE/IF/SWITCH, PDL, and a 4 KiB DynamicWorkHeader.',
 	},
 ];
 
-const tutorials = [
-	{ num: '01', name: 'Canonical graphs and hardware pricing', href: '/tutorials/first-graph/' },
-	{ num: '02', name: 'E-graph fusion and MILP extraction', href: '/tutorials/verified-extraction/' },
-	{ num: '03', name: 'Driving Rime from scripts and agents', href: '/tutorials/agent-workflow/' },
-	{ num: '04', name: 'Architecture and crate boundaries', href: '/guides/architecture/' },
-	{ num: '05', name: 'Verification and checks', href: '/guides/verification/' },
-	{ num: '06', name: 'Roadmap toward replacing XLA', href: '/guides/replacing-xla/' },
+const proofLayers = [
+	{
+		tool: 'Lean 4 (Charon + Aeneas)',
+		scope: '8 extracted #![forbid(unsafe_code)] crates (rime-facts, rime-cute, rime-canon, rime-algebra, rime-schedule, rime-ptx, rime-xla, rime-graph)',
+		metrics: '384 audited guarantees, 3,275 theorems, 0 sorry, standard axioms only',
+	},
+	{
+		tool: 'Verus (Z3 SMT)',
+		scope: '8 boundary harnesses directly including production Rust (rime-xla, rime-ffi, rime-highs, rime-fs, remat/live, rime-pjrt, rime-runtime, rime-pjrt-cuda)',
+		metrics: '123 verified functions, 10 audited external_body, 0 assume_specification',
+	},
+	{
+		tool: 'Cross-repo PTX/SASS chain',
+		scope: 'Rime.Semantics.ElemAddEndToEnd linking RimeGraph -> TiledProgram -> NV.PTX -> NV.SASS via nvgpu-lean',
+		metrics: 'Zero sorry on a real ptxas-compiled sm_90a 256-element f32 add kernel',
+	},
+	{
+		tool: 'Kani, Miri, protocol audit',
+		scope: 'Bounded framing checks, FFI UB/provenance checks, and happens-before async/overlap execution audit on every kernel family',
+		metrics: 'Runs on every CI commit; Spock crash-recovery checks on demand',
+	},
+];
+
+const priorArt = [
+	{
+		system: 'CUTLASS / CuTe',
+		strength: 'Reference C++ templates and layout algebra for peak NVIDIA GEMM and attention',
+		difference: 'Rime puts CuTe layout algebra in safe Rust with Lean 4 proofs (rime-cute) and connects it to graph fusion, a PTX optimizer, and a PJRT runtime.',
+	},
+	{
+		system: 'Triton / TileLang / ThunderKittens',
+		strength: 'Ergonomic Python or C++ DSLs for writing individual GPU kernels',
+		difference: 'Rime compiles whole graphs (XLA:GPU pass or standalone PJRT plugin) directly to certified PTX with formal verification rather than single-kernel DSL lowering.',
+	},
+	{
+		system: 'OpenXLA / TVM Relax / IREE / MLIR',
+		strength: 'Mature multi-backend compilers with broad op coverage and vendor library ecosystems',
+		difference: 'Built on large C++ stacks without extracted formal proofs; Rime plugs into XLA:GPU today while building a verified standalone PJRT alternative.',
+	},
+	{
+		system: 'Halide / egglog',
+		strength: 'Schedule separation with bounds checks; relational equality saturation',
+		difference: 'Rime combines typed safe-Rust equality saturation with HiGHS MILP DAG extraction, Lean-proved optimality validators, and Hopper/Blackwell TMA/tcgen05 schedules.',
+	},
 ];
 
 const roadmap = [
-	{ stage: 'Stage 1', scope: 'Canonical Region DAG IR, Merkle keys, GPU/TPU hardware catalog', status: 'On main' },
-	{ stage: 'Stage 2', scope: 'Typed e-graph, in-process HiGHS MILP, checked extraction', status: 'On main' },
-	{ stage: 'Stage 3', scope: 'Async/TMA/tcgen05 schedule IR (rime-schedule)', status: 'On main' },
-	{ stage: 'Stage 4', scope: 'Direct PTX/CUBIN codegen across sm_80 to sm_120a (GEMM, attention, recurrence, rows)', status: 'On main' },
-	{ stage: 'Stage 5', scope: 'In-process pass inside XLA:GPU over stablehlo.composite operations', status: 'On main' },
-	{ stage: 'Stage 6', scope: 'Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime', status: 'PJRT plugins for JAX, whole-step planner and GPU runtime on main' },
+	{ stage: 'Stage 1', scope: 'Canonical Region DAG IR, Merkle keys, GPU/TPU facts, GBDT pricing (rime-canon, rime-facts)', status: 'On main' },
+	{ stage: 'Stage 2', scope: 'Typed e-graph, shared HLO/StableHLO fusion, HiGHS MILP, Lean-proved extraction (rime-algebra, rime-highs, rime-fusion)', status: 'On main' },
+	{ stage: 'Stage 3', scope: 'Verified CuTe layouts, TiledProgram, async ring verifier, DynamicWorkHeader (rime-cute, rime-schedule)', status: 'On main' },
+	{ stage: 'Stage 4', scope: 'Direct PTX (sm_80 to sm_120a), unified SSA/PTX optimizer at certify_kernel, Mosaic TPU MLIR (rime-ptx, rime-mosaic-tpu)', status: 'On main' },
+	{ stage: 'Stage 5', scope: 'In-process librime_xla.so pass and XLA FFI v0.5 handlers over rime.* composites (rime-xla, rime-ffi)', status: 'On main' },
+	{ stage: 'Stage 6', scope: 'Whole-step planner, monolithic CUDA graphs, and rime_cuda PJRT plugin (rime-graph, rime-runtime, rime-pjrt*)', status: 'On main; expanding fusion, collective overlap, and physical-GPU qualification' },
+];
+
+const tutorials = [
+	{ num: '01', name: 'Canonical graphs, CuTe layouts, and hardware pricing', href: '/tutorials/first-graph/' },
+	{ num: '02', name: 'E-graph fusion and verified MILP extraction', href: '/tutorials/verified-extraction/' },
+	{ num: '03', name: 'Driving Rime from scripts and agents', href: '/tutorials/agent-workflow/' },
+	{ num: '04', name: 'Architecture and crate boundaries', href: '/guides/architecture/' },
+	{ num: '05', name: 'Verification: Lean 4, Verus, Kani, and Miri', href: '/guides/verification/' },
+	{ num: '06', name: 'Stage 5 XLA:GPU pass and Stage 6 PJRT runtime', href: '/guides/replacing-xla/' },
+	{ num: '07', name: 'Crates, targets, and Python API', href: '/reference/crates-and-targets/' },
 ];
 ---
 
 <StarlightPage
 	frontmatter={{
 		title: 'Rime',
-		description: 'GPU tensor compiler in Rust.',
+		description: 'Formally verified GPU tensor compiler and runtime in Rust.',
 		template: 'splash',
 		hero: { title: 'GPU tensor compiler in Rust.' },
 		pagefind: false,
@@ -77,11 +144,11 @@ const roadmap = [
 >
 	<div class="landing not-content">
 		<section class="band" data-reveal>
-			<h2 class="band-title">What it does</h2>
+			<h2 class="band-title">What it compiles</h2>
 			<p class="band-lede">
-				Rime is an early Rust compiler for GPU tensor programs. It started as a replacement for the
-				slow Python e-graph and lowering code in <a href="https://dewml.dev">Dew</a>, and can be used
-				standalone from Rust, Python, or C++/Bazel.
+				Rime splits its compiler into nine <code>#![forbid(unsafe_code)]</code> Rust crates and
+				narrow audited boundary crates for HiGHS, POSIX I/O, XLA, PJRT, and CUDA. Use it from Rust,
+				Python, XLA:GPU, or JAX via the bundled <code>rime_cuda</code> PJRT plugin.
 			</p>
 			<ul class="try-list">
 				{
@@ -99,23 +166,60 @@ const roadmap = [
 		<section class="band" data-reveal>
 			<h2 class="band-title">Two passes become one</h2>
 			<p class="band-lede">
-				A softmax reads its input twice: once for the maximum, then again for the sum it divides by.
-				Rime's rewrite rules derive the form that reads it once. It carries a running maximum, and
-				rescales the sum each time the maximum grows.
+				Standard softmax reads its input twice: once for the row maximum, then again for the
+				exponential sum. Rewrite rules in <code>rime-algebra</code> derive the one-pass online form
+				that carries a running maximum and rescales the sum whenever the maximum grows, priced by{' '}
+				<code>rime-facts</code> and checked by Lean-proved extraction validators.
 			</p>
 			<Walks />
 			<p class="framework-note">
-				Both forms run here, on the same random input, and agree up to rounding. The rules are{' '}
+				Both forms evaluate the same input vector and agree up to rounding. Implemented in{' '}
 				<a href="https://github.com/AshishKumar4/rime/blob/main/rust/crates/rime-algebra/src/derive_rules.rs">online walk decoupling</a> in{' '}
 				<code>rime-algebra</code>.
 			</p>
 		</section>
 
 		<section class="band" data-reveal>
+			<h2 class="band-title">Proofs on the shipping Rust</h2>
+			<p class="band-lede">
+				Charon and Aeneas extract the shipping safe-Rust crates directly into Lean 4, and Verus
+				verifies unsafe FFI and runtime boundary modules in place, so proofs check the exact code
+				that ships. External solvers like HiGHS sit outside the trusted base and must pass
+				Lean-proved validators.
+			</p>
+			<div class="table-wrap">
+				<table class="clean-table">
+					<thead>
+						<tr>
+							<th>Layer</th>
+							<th>Scope</th>
+							<th>Verified today</th>
+						</tr>
+					</thead>
+					<tbody>
+						{
+							proofLayers.map((row) => (
+								<tr>
+									<td><strong>{row.tool}</strong></td>
+									<td>{row.scope}</td>
+									<td>{row.metrics}</td>
+								</tr>
+							))
+						}
+					</tbody>
+				</table>
+			</div>
+			<p class="framework-note">
+				<a href="/guides/verification/">Read the full verification scope and trust assumptions</a>
+			</p>
+		</section>
+
+		<section class="band" data-reveal>
 			<h2 class="band-title">Rust and Python</h2>
 			<p class="band-lede">
-				Query target specs, price hardware work, and canonicalize graphs directly from Rust without a
-				GPU or Python runtime, or install the compiled Python <code>abi3</code> wheel.
+				Query hardware specs, compose verified CuTe layouts and swizzles, price roofline work, and
+				hash canonical graphs directly from Rust with no GPU or Python runtime, or install the{' '}
+				<code>cp312-abi3</code> Python wheel.
 			</p>
 			<Code code={rustSnippet} lang="rust" title="examples/canonical_graph.rs" />
 			<p class="framework-note">
@@ -125,19 +229,52 @@ const roadmap = [
 		</section>
 
 		<section class="band" data-reveal>
-			<h2 class="band-title">Build and package</h2>
+			<h2 class="band-title">Build and check</h2>
 			<p class="band-lede">
-				The workspace compiles on Linux, x86-64 and aarch64, with no build-time CUDA or{' '}
-				<code>jaxlib</code> linkage. Core crates also carry Lean 4, Verus, Kani, and Miri checks
-				under <code>tools/</code>.
+				The workspace builds on Linux x86-64 and aarch64 with no build-time CUDA or{' '}
+				<code>jaxlib</code> linkage. Every kernel emitter routes through <code>certify_kernel</code>{' '}
+				and is assembled against real <code>ptxas</code> in tests.
 			</p>
 			<Code code={buildSnippet} lang="bash" title="shell" />
 		</section>
 
 		<section class="band" data-reveal>
+			<h2 class="band-title">Prior art and current limits</h2>
+			<p class="band-lede">
+				Rime is under active development (<code>0.2.23-rc.*</code>) and does not claim to beat
+				cuBLAS, cuDNN, or FlashAttention-3 everywhere. Stage 5 explicitly defers to vendor kernels
+				via <code>RIME_XLA_STATUS_REFERENCE</code> wherever they remain faster, and Stage 6 is still
+				expanding op coverage, collective overlap, and physical-GPU qualification.
+			</p>
+			<div class="table-wrap">
+				<table class="clean-table">
+					<thead>
+						<tr>
+							<th>System</th>
+							<th>What it does best</th>
+							<th>How Rime differs</th>
+						</tr>
+					</thead>
+					<tbody>
+						{
+							priorArt.map((row) => (
+								<tr>
+									<td><strong>{row.system}</strong></td>
+									<td>{row.strength}</td>
+									<td>{row.difference}</td>
+								</tr>
+							))
+						}
+					</tbody>
+				</table>
+			</div>
+		</section>
+
+		<section class="band" data-reveal>
 			<h2 class="band-title">Status and roadmap</h2>
 			<p class="band-lede">
-				APIs and wire formats still change. Here is what works on <code>main</code> today.
+				APIs and wire formats still change between release candidates. Current state on{' '}
+				<code>main</code>:
 			</p>
 			<div class="table-wrap">
 				<table class="clean-table">
