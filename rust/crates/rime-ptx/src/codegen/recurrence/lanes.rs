@@ -76,15 +76,10 @@ pub(super) fn emit_sum_4warps_shifted_64(body: &mut Vec<String>, scratch: &str, 
     body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_idx"), imm(2)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op(scratch), vreg_op("%r_soff")]));
     for w in 0..4u32 {
-        let off = w * 256;
-        let src = if off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {off}]") };
-        body.push(format!("@%p_in ld.shared.f32 %f_tmp, {src};"));
+        body.emit(Line::guarded("%p_in", false, Typed::read(ins::Space::Shared, PtxTy::F32, ("%r_saddr", w * 256), &["%f_tmp"])));
         body.emit(Line::guarded("%p_in", false, Typed::Scalar { op: Alu::AddF32, dst: dst.into(), srcs: vec![vreg_op(dst), vreg_op("%f_tmp")] }));
     }
 }
-
-/// `1 / ln(2)` (`std::f32::consts::LOG2_E`) as a PTX single-precision hex literal (`0x3FB8AA3B`).
-pub(super) const LOG2_E_F32_HEX: &str = "0f3FB8AA3B";
 
 /// Inclusive downward Hillis-Steele warp prefix scan of `reg` over aligned sub-warps of
 /// `subwarp_size` lanes (`lane_reg` holds `0..subwarp_size`).
@@ -172,7 +167,7 @@ pub(super) fn emit_span_quad_16_f32(
     scratch: &str,
 ) {
     body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op(lc_reg), imm(4), vreg_op(g_addr)]));
-    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", out.join(", ")));
+    body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, "%r_saddr", &out)));
     for (i, reg) in out.iter().enumerate() {
         if i == 0 {
             body.emit(Line::scalar(Alu::SetpLeU32, "%p_in", [vreg_op(lc_reg), vreg_op(q_row)]));
@@ -337,8 +332,7 @@ pub(super) fn emit_packed_lanes_fetch(body: &mut Vec<String>, words: &[&str], co
             body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr::from("%rd_ptr") }));
             body.emit(Line::guarded(pred, false, Typed::Pack { wide: false, dst: word.to_string().into(), srcs: vec!["%h0".into(), "%h0".into()] }));
         }
-        [word] => body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![word.to_string().into()], addr: ins::Addr::from("%rd_ptr") })),
-        _ => body.push(format!("@{pred} ld.global.v{}.b32 {{{}}}, [%rd_ptr];", held.len(), held.join(", "))),
+        _ => body.emit(Line::guarded(pred, false, Typed::read(ins::Space::Global, PtxTy::B32, "%rd_ptr", held))),
     }
 }
 
@@ -353,18 +347,7 @@ pub(super) fn emit_lanes_fetch(
     pred: &str,
 ) {
     if dtype == ReductionIoDType::F32 {
-        for dst in dsts {
-            body.emit(Line::scalar(Alu::MovF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-        }
-        match dsts.len() {
-            1 => body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![ins::Reg::from(&dsts[0].to_string()[..])], addr: ins::Addr::from("%rd_ptr") })),
-            2 => body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![ins::Reg::from(&dsts[0].to_string()[..]), ins::Reg::from(&dsts[1].to_string()[..])], addr: ins::Addr::from("%rd_ptr") })),
-            4 => body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![ins::Reg::from(&dsts[0].to_string()[..]), ins::Reg::from(&dsts[1].to_string()[..]), ins::Reg::from(&dsts[2].to_string()[..]), ins::Reg::from(&dsts[3].to_string()[..])], addr: ins::Addr::from("%rd_ptr") })),
-            _ => {
-                body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![ins::Reg::from(&dsts[0].to_string()[..]), ins::Reg::from(&dsts[1].to_string()[..]), ins::Reg::from(&dsts[2].to_string()[..]), ins::Reg::from(&dsts[3].to_string()[..])], addr: ins::Addr::from("%rd_ptr") }));
-                body.emit(Line::guarded(pred, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec![ins::Reg::from(&dsts[4].to_string()[..]), ins::Reg::from(&dsts[5].to_string()[..]), ins::Reg::from(&dsts[6].to_string()[..]), ins::Reg::from(&dsts[7].to_string()[..])], addr: ins::Addr { base: vreg_op("%rd_ptr"), offset: 16 } }));
-            }
-        }
+        emit_f32_run(body, false, dsts, pred);
         return;
     }
     emit_packed_lanes_fetch(body, words, dsts.len(), pred);
@@ -404,42 +387,19 @@ pub(super) fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: 
 /// transfer (or two 16-byte transfers for 8 fp32 elements), each rounded once to nearest.
 pub(super) fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: ReductionIoDType, pred: &str) {
     let (narrow, pair) = match dtype {
-        ReductionIoDType::F32 => {
-            match srcs.len() {
-                1 => body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&srcs[0])], addr: ins::Addr::from("%rd_ptr") })),
-                2 => body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&srcs[0]), vreg_op(&srcs[1])], addr: ins::Addr::from("%rd_ptr") })),
-                4 => body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&srcs[0]), vreg_op(&srcs[1]), vreg_op(&srcs[2]), vreg_op(&srcs[3])], addr: ins::Addr::from("%rd_ptr") })),
-                _ => {
-                    body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&srcs[0]), vreg_op(&srcs[1]), vreg_op(&srcs[2]), vreg_op(&srcs[3])], addr: ins::Addr::from("%rd_ptr") }));
-                    body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&srcs[4]), vreg_op(&srcs[5]), vreg_op(&srcs[6]), vreg_op(&srcs[7])], addr: ins::Addr { base: vreg_op("%rd_ptr"), offset: 16 } }));
-                }
-            }
-            return;
-        }
-        ReductionIoDType::Bf16 => ("bf16", "bf16x2"),
-        ReductionIoDType::F16 => ("f16", "f16x2"),
+        ReductionIoDType::F32 => return emit_f32_run(body, true, srcs, pred),
+        ReductionIoDType::Bf16 => (Alu::CvtBf16F32, Alu::CvtBf16x2F32),
+        ReductionIoDType::F16 => (Alu::CvtF16F32, Alu::CvtF16x2F32),
     };
-    match srcs.len() {
-        1 => {
-            body.push(format!("cvt.rn.{narrow}.f32 %h0, {};", srcs[0]));
-            body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::B16, src: vec![vreg_op("%h0")], addr: ins::Addr::from("%rd_ptr") }));
+    if let [one] = srcs {
+        body.emit(Line::scalar(narrow, "%h0", [vreg_op(one)]));
+        body.emit(Line::guarded(pred, false, Typed::write(ins::Space::Global, PtxTy::B16, "%rd_ptr", &["%h0"])));
+    } else {
+        let words = &TRANSFER[..srcs.len() / 2];
+        for ([low, high], word) in srcs.as_chunks::<2>().0.iter().zip(words) {
+            body.emit(Line::scalar(pair, word, [vreg_op(high), vreg_op(low)]));
         }
-        2 => {
-            body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
-            body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op("%b_v0")], addr: ins::Addr::from("%rd_ptr") }));
-        }
-        4 => {
-            body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
-            body.push(format!("cvt.rn.{pair}.f32 %b_v1, {}, {};", srcs[3], srcs[2]));
-            body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op("%b_v0"), vreg_op("%b_v1")], addr: ins::Addr::from("%rd_ptr") }));
-        }
-        _ => {
-            body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
-            body.push(format!("cvt.rn.{pair}.f32 %b_v1, {}, {};", srcs[3], srcs[2]));
-            body.push(format!("cvt.rn.{pair}.f32 %b_v2, {}, {};", srcs[5], srcs[4]));
-            body.push(format!("cvt.rn.{pair}.f32 %b_v3, {}, {};", srcs[7], srcs[6]));
-            body.emit(Line::guarded(pred, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op("%b_v0"), vreg_op("%b_v1"), vreg_op("%b_v2"), vreg_op("%b_v3")], addr: ins::Addr::from("%rd_ptr") }));
-        }
+        body.emit(Line::guarded(pred, false, Typed::write(ins::Space::Global, PtxTy::B32, "%rd_ptr", words)));
     }
 }
 
@@ -496,14 +456,29 @@ pub(super) fn lane_registers(pred: Vec<String>, u32_: Vec<String>, u64_: Vec<Str
 /// unguarded: a lane past the piece's last channel (zero) as much as a live one, so the program's stores cover
 /// its rows whole.
 pub(super) fn emit_scratch_lanes(body: &mut Vec<String>, store: bool, ptr: &str, regs: &[String]) {
-    let (width, list) = match regs.len() {
-        1 => (String::new(), regs[0].clone()),
-        n => (format!(".v{n}"), format!("{{{}}}", regs.join(", "))),
-    };
+    body.emit(Line::instruction(fp32_transfer(store, ptr, regs)));
+}
+
+fn fp32_transfer(store: bool, addr: impl Into<ins::Addr>, regs: &[String]) -> Typed {
     if store {
-        body.push(format!("st.global{width}.f32 [{ptr}], {list};"));
+        Typed::write(ins::Space::Global, PtxTy::F32, addr, regs)
     } else {
-        body.push(format!("ld.global{width}.f32 {list}, [{ptr}];"));
+        Typed::read(ins::Space::Global, PtxTy::F32, addr, regs)
+    }
+}
+
+/// Each run starts at a multiple of its own length. Its low set bit gives the alignment,
+/// with ordinary global vectors carrying up to one 128-bit packet at a time.
+pub(super) fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str) {
+    let width = 1usize << regs.len().trailing_zeros().min(2);
+    for (at, chunk) in regs.chunks(width).enumerate() {
+        if !store {
+            for reg in chunk {
+                body.emit(Line::scalar(Alu::MovF32, reg, [ins::Operand::Imm(ins::Imm::F32(0))]));
+            }
+        }
+        let addr = ("%rd_ptr", (at * width * 4) as u32);
+        body.emit(Line::guarded(pred, false, fp32_transfer(store, addr, chunk)));
     }
 }
 

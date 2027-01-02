@@ -141,8 +141,8 @@ fn multiply_fragments(body: &mut Vec<String>, ty: MmaDType) {
     multiply_fragments_into(body, ty, 0);
 }
 
-pub(super) fn pack_instruction(dtype: MmaDType) -> &'static str {
-    if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" }
+pub(super) fn pack_instruction(dtype: MmaDType) -> Alu {
+    if dtype == MmaDType::F16 { Alu::CvtF16x2F32 } else { Alu::CvtBf16x2F32 }
 }
 
 /// Zeroes all 120 strictly-upper 4×4 blocks (`(col >> 2) > (row >> 2)`) of the 64×64 Gram tile in
@@ -192,7 +192,7 @@ fn off_diagonal(
 ) {
     let req = spec.req;
     let pack = pack_instruction(req.dtype);
-    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let pow = Alu::ex2(req.accurate);
     let docs = documents_within(spec);
     let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
         emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim, tma_g)),
@@ -216,10 +216,10 @@ fn off_diagonal(
                 body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op(doc_pred)]));
                 body.emit(Line::scalar(Alu::SelpF32, &format!("%f_left{k}"), [vreg_op(&format!("%f_left{k}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(doc_pred)]));
             }
-            body.push(format!("{pow} %f_dg, %f_dg;"));
+            body.emit(Line::scalar(pow, "%f_dg", [vreg_op("%f_dg")]));
             body.emit(Line::scalar(Alu::MulF32, &format!("%f_left{k}"), [vreg_op(&format!("%f_left{k}")), vreg_op("%f_dg")]));
         }
-        body.push(format!("{pack} %b_piece{slot}, %f_left1, %f_left0;"));
+        body.emit(Line::scalar(pack, &format!("%b_piece{slot}"), [vreg_op("%f_left1"), vreg_op("%f_left0")]));
     };
 
     body.emit(Line::scalar(Alu::AndB32, "%r_part", [vreg_op("%r_tid"), imm(3)]));
@@ -437,7 +437,7 @@ fn factored_4x4_blocks(
     product: Product, (rows, mask_kind, exponent): (&str, ChunkReadout, ChunkReadout),
 ) {
     let req = spec.req;
-    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let pow = Alu::ex2(req.accurate);
     let docs = documents_within(spec);
     body.emit(Line::scalar(Alu::ShrU32, "%r_tile", [vreg_op("%r_tid"), imm(4)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_part", [vreg_op("%r_tid"), imm(15)]));
@@ -480,7 +480,7 @@ fn factored_4x4_blocks(
             body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op(&format!("%p_pair{i}"))]));
             body.emit(Line::scalar(Alu::SelpF32, &format!("%f_left{i}"), [vreg_op(&format!("%f_left{i}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(&format!("%p_pair{i}"))]));
         }
-        body.push(format!("{pow} %f_dg, %f_dg;"));
+        body.emit(Line::scalar(pow, "%f_dg", [vreg_op("%f_dg")]));
         body.emit(Line::scalar(Alu::MulF32, &format!("%f_left{i}"), [vreg_op(&format!("%f_left{i}")), vreg_op("%f_dg")]));
     }
     for j in 0..SIDE {
@@ -490,7 +490,7 @@ fn factored_4x4_blocks(
             body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op(&format!("%p_pair{pred}"))]));
             body.emit(Line::scalar(Alu::SelpF32, &format!("%f_right{j}"), [vreg_op(&format!("%f_right{j}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(&format!("%p_pair{pred}"))]));
         }
-        body.push(format!("{pow} %f_dg, %f_dg;"));
+        body.emit(Line::scalar(pow, "%f_dg", [vreg_op("%f_dg")]));
         body.emit(Line::scalar(Alu::MulF32, &format!("%f_right{j}"), [vreg_op(&format!("%f_right{j}")), vreg_op("%f_dg")]));
     }
     for i in 0..SIDE {
@@ -545,7 +545,7 @@ pub(super) fn emit(
 
     // Level 4: 16 diagonal 4×4 triangles, 8 lanes each (1 wave on 128 threads). Only active
     // lower-triangular pairs execute; `i == j` skips `ex2` completely (`g_i - g_i == 0`).
-    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let pow = Alu::ex2(req.accurate);
     let docs = documents_within(spec);
     body.emit(Line::scalar(Alu::ShrU32, "%r_tile", [vreg_op("%r_tid"), imm(3)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_part", [vreg_op("%r_tid"), imm((LANES - 1) as u64)]));
@@ -601,7 +601,7 @@ pub(super) fn emit(
                 if docs {
                     body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op(&format!("%p_pair{p}"))]));
                 }
-                body.push(format!("{pow} %f_dg, %f_dg;"));
+                body.emit(Line::scalar(pow, "%f_dg", [vreg_op("%f_dg")]));
                 if docs {
                     body.emit(Line::scalar(Alu::SelpF32, "%f_tmp", [vreg_op(&format!("%f_left{i}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(&format!("%p_pair{p}"))]));
                     body.push(format!("mul.f32 %f_tmp, %f_tmp, {right_j};"));
@@ -638,7 +638,7 @@ fn store_pair(
         body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_i"), imm(4), vreg_op(base)]));
     };
     let narrow = |body: &mut Vec<String>, base, lo: &str, hi: &str| {
-        body.push(format!("{pack} %r_pk0, {hi}, {lo};"));
+        body.emit(Line::scalar(pack, "%r_pk0", [vreg_op(&hi), vreg_op(&lo)]));
         body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op(col), imm(1)]));
         emit_tile_addr(body, core, base, "%r_lr", "%r_lcb", CHUNK, CHUNK * 2);
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_pk0")], addr: ins::Addr::from("%r_saddr") }));

@@ -46,6 +46,7 @@ use crate::codegen::ir::GeneratedKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
+    emit_f32_run,
     LaneLaunch, TRANSFER, at, emit_el_ptr, emit_lanes_fetch, emit_lanes_load, emit_lanes_store,
     emit_lanes_widen, emit_scratch_lanes, emit_token_ptr, emit_turn_base_el, lane_names,
     lane_registers, plan_lane_kernel,
@@ -1044,28 +1045,6 @@ const ZERO: &str = "0f00000000";
 
 /// A launch's shared memory, where it takes any (`WalkSmem`).
 const SMEM_SYMBOL: &str = "smem_walk";
-
-/// fp32 `regs` adjacent at `%rd_ptr` loaded (zero where `pred` fails) or stored (where it holds), in the widest
-/// transfers their run's alignment takes: a thread's run starts at a multiple of its own bytes, so its widest
-/// transfer is the largest power of two of fp32 (at most four) dividing its length.
-fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str) {
-    let width = [4, 2, 1].into_iter().find(|width| regs.len().is_multiple_of(*width)).unwrap_or(1);
-    for (at, chunk) in regs.chunks(width).enumerate() {
-        let (shape, list) = match chunk.len() {
-            1 => (String::new(), chunk[0].clone()),
-            n => (format!(".v{n}"), format!("{{{}}}", chunk.join(", "))),
-        };
-        let offset = if at == 0 { String::new() } else { format!("+{}", at * width * 4) };
-        if store {
-            body.push(format!("@{pred} st.global{shape}.f32 [%rd_ptr{offset}], {list};"));
-        } else {
-            for reg in chunk {
-                body.emit(Line::scalar(Alu::MovF32, reg, [vreg_op(ZERO)]));
-            }
-            body.push(format!("@{pred} ld.global{shape}.f32 {list}, [%rd_ptr{offset}];"));
-        }
-    }
-}
 
 /// A walk launch's body being emitted.
 struct WalkBody<'a> {

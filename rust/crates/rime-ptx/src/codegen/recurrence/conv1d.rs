@@ -583,10 +583,7 @@ fn emit_store_packed_slot(body: &mut Vec<String>, words: &[Vec<String>], slot: u
 /// FP32->16-bit reconversion.
 fn emit_packed_slot_store(body: &mut Vec<String>, words: &[Vec<String>], slot: usize, pred: &str) {
     let slot_words: Vec<&str> = words.iter().map(|lane| lane[slot].as_str()).collect();
-    match slot_words.as_slice() {
-        [w] => body.push(format!("@{pred} st.global.b32 [%rd_ptr], {w};")),
-        _ => body.push(format!("@{pred} st.global.v{}.b32 [%rd_ptr], {{{}}};", slot_words.len(), slot_words.join(", "))),
-    }
+    body.emit(Line::guarded(pred, false, Typed::write(ins::Space::Global, PtxTy::B32, "%rd_ptr", &slot_words)));
 }
 
 /// Typed transfer target for [`emit_window_fetch`]: either FP32/widening lane destinations

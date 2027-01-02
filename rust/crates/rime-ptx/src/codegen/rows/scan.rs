@@ -227,9 +227,24 @@ pub fn emit_top_k_mask_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (plan, planned) = plan_top_k_mask_inner(spec, facts)?;
-    if !spec.emit_indices && !spec.emit_values {
-        return emit_top_k_mask_radix_ptx(spec, facts, plan, planned);
-    }
+    let (kernel_name, reg_decls, body) = if spec.emit_indices || spec.emit_values {
+        top_k_frontier_body(spec, plan)
+    } else {
+        top_k_radix_body(spec, plan, planned.min_cta_per_sm)
+    };
+    finalize_planned_row_kernel_turning(
+        Emitter::TopKMask,
+        facts,
+        planned,
+        kernel_name,
+        Some("smem_row".into()),
+        reg_decls,
+        body,
+        0,
+    )
+}
+
+fn top_k_frontier_body(spec: TopKMaskSpec, plan: RowLaunchPlan) -> (String, Vec<PtxRegDecl>, Vec<Line>) {
     let arch = spec.target_sm;
     let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
@@ -527,26 +542,12 @@ pub fn emit_top_k_mask_ptx_with_facts(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_c", REG_CACHE));
     }
 
-    finalize_planned_row_kernel_turning(
-        Emitter::TopKMask,
-        facts,
-        planned,
-        kernel_name,
-        Some("smem_row".into()),
-        reg_decls,
-        body,
-        0,
-    )
+    (kernel_name, reg_decls, body)
 }
 
 /// Emits `O(V)` 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot lowest-index tie cutoff
 /// (4 streaming passes for ANY `K` from `1` to `V`, including `K = 2048` at `V = 131072`).
-fn emit_top_k_mask_radix_ptx(
-    spec: TopKMaskSpec,
-    facts: NvidiaTargetFacts,
-    plan: RowLaunchPlan,
-    planned: PlannedRowKernel,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+fn top_k_radix_body(spec: TopKMaskSpec, plan: RowLaunchPlan, min_cta_per_sm: u32) -> (String, Vec<PtxRegDecl>, Vec<Line>) {
     let arch = spec.target_sm;
     let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
@@ -562,7 +563,7 @@ fn emit_top_k_mask_radix_ptx(
 
     let spec_key = format!(
         "rime_rows_topk_radix_k{top_k}_t{threads}_m{}_{}{}{}{}_{}",
-        planned.min_cta_per_sm,
+        min_cta_per_sm,
         spec.io_dtype.tag(),
         if spec.has_keep { "_keep" } else { "" },
         if spec.mask_output { "_u8" } else { "" },
@@ -1325,16 +1326,7 @@ fn emit_top_k_mask_radix_ptx(
         PtxRegDecl::named(PtxType::F32, &["%f_v", "%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_ok_c"]),
     ];
 
-    finalize_planned_row_kernel_turning(
-        Emitter::TopKMask,
-        facts,
-        planned,
-        kernel_name,
-        Some("smem_row".into()),
-        reg_decls,
-        body,
-        0,
-    )
+    (kernel_name, reg_decls, body)
 }
 
 /// Emits associative combine `(dst_a, dst_b) = (lhs_a, lhs_b) ∘ (rhs_a, rhs_b)` for `PrefixScanOp`.
@@ -1952,14 +1944,14 @@ fn emit_channel_grid_walk(
     body: &mut Vec<Line>,
     threads: u32,
     lanes: u32,
-    cx_src: &str,
-    gx_src: &str,
+    cx_src: ins::Operand,
+    gx_src: ins::Operand,
     mut emit_body: impl FnMut(&mut Vec<Line>, u32),
 ) {
     let shift = lanes.trailing_zeros();
-    body.emit(Line::scalar(Alu::MovU32, "%r_gx", [vreg_op(gx_src)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_gx", [gx_src]));
     body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::MovU32, "%r_cx", [vreg_op(cx_src)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_cx", [cx_src]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_channels", [vreg_op("%r_channels")]));
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_c0", [vreg_op("%r_cx"), imm(threads as u64)]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_c", [vreg_op("%r_tid")]));
@@ -2041,7 +2033,9 @@ pub fn emit_channel_scan_with_mode(
     body.emit(Line::scalar(Alu::SubU32, "%r_ntiles", [vreg_op("%r_len"), imm(1)]));
     body.emit(Line::scalar(Alu::DivU32, "%r_ntiles", [vreg_op("%r_ntiles"), imm(tile as u64)]));
     body.emit(Line::scalar(Alu::AddU32, "%r_ntiles", [vreg_op("%r_ntiles"), imm(1)]));
-    emit_channel_grid_walk(&mut body, threads, lanes, "%ctaid.x", "%nctaid.x", |body, lanes| {
+    emit_channel_grid_walk(&mut body, threads, lanes,
+        ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X)),
+        ins::Operand::Special(ins::SpecialReg::Nctaid(ins::Axis::X)), |body, lanes| {
         emit_channel_scan_rows(body, spec, ptx, terms, fields, tile, lanes, loads);
     });
     if spec.uses_pdl {
@@ -2672,7 +2666,7 @@ mod tests {
                     addr: ins::Addr { base: ins::Operand::Symbol(param.into()), offset: 0 },
                 }));
             }
-            emit_channel_grid_walk(&mut stmts, threads, lanes, "%r_in_cx", "%r_in_gx", |body, lanes| {
+            emit_channel_grid_walk(&mut stmts, threads, lanes, vreg_op("%r_in_cx"), vreg_op("%r_in_gx"), |body, lanes| {
                 for (base, shift, ty, value) in [
                     ("%rd_v", 2, PtxTy::U32, "%r_rem"), ("%rd_l", 3, PtxTy::U64, "%rd_c_idx"),
                 ] {

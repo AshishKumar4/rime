@@ -1162,6 +1162,17 @@ impl ScalarOp {
     }
 }
 
+impl PtxInst {
+    /// Register order and vector width travel with the transfer, including singletons.
+    pub(crate) fn read(space: Space, ty: PtxType, addr: impl Into<Addr>, regs: &[impl AsRef<str>]) -> Self {
+        Self::Load { space, ty, addr: addr.into(), dst: regs.iter().map(|r| Reg::from(r.as_ref())).collect() }
+    }
+
+    pub(crate) fn write(space: Space, ty: PtxType, addr: impl Into<Addr>, regs: &[impl AsRef<str>]) -> Self {
+        Self::Store { space, ty, addr: addr.into(), src: regs.iter().map(|r| register(r.as_ref())).collect() }
+    }
+}
+
 impl PtxStmt {
     pub fn instruction(inst: PtxInst) -> Self {
         Self::Op { inst, guard: None }
@@ -1169,6 +1180,10 @@ impl PtxStmt {
 
     pub fn scalar<const N: usize>(op: ScalarOp, dst: &str, srcs: [Operand; N]) -> Self {
         Self::instruction(PtxInst::Scalar { op, dst: dst.into(), srcs: Vec::from(srcs) })
+    }
+
+    pub(crate) fn predicated(pred: Option<&str>, inst: PtxInst) -> Self {
+        Self::Op { guard: pred.map(|p| Guard { pred: p.into(), negated: false }), inst }
     }
 
     pub fn guarded(pred: &str, negated: bool, inst: PtxInst) -> Self {

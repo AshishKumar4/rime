@@ -436,10 +436,7 @@ impl WalkBody<'_> {
         let width = width.unwrap_or(1) as usize;
         for (at, chunk) in dsts.chunks(width).enumerate() {
             let offset = base as usize + at * width * 4;
-            match chunk {
-                [one] => body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec![one.to_string().into()], addr: ins::Addr { base: vreg_op("%r_smem"), offset: offset as i64 } })),
-                _ => body.push(format!("ld.shared.v{}.f32 {{{}}}, [%r_smem+{offset}];", chunk.len(), chunk.join(", "))),
-            }
+            body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, ("%r_smem", offset as u32), chunk)));
         }
     }
 
