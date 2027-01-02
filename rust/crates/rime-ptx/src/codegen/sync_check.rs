@@ -32,6 +32,9 @@ use crate::codegen::inst::{Access, Axis, EmitPtx, Scope, immediate as imm, regis
 use crate::codegen::inst::ScalarOp::{AddU32, AndB32, AndPred, CvtU64U32, MadLoU32, MovU32, RemU32, SelpU32, SetpEqU32, SetpGeU32, SetpLtU32, SetpNeU32, ShlB32, ShrU32, SubU32, XorB32};
 use crate::codegen::ir::PtxKernel;
 
+pub(crate) const K_PARTS: crate::codegen::inst::TileQuotient<'static> =
+    crate::codegen::inst::TileQuotient { whole: "%r_kper", remainder: "%r_krem" };
+
 /// What a Mode B ring printed, which its kernel's body checks its sync ops against (`sync_check`): the labels its
 /// `tag` names, its depth (`stages`, once the launch's steps cap it), its slots' `stride`, the register holding the
 /// launch's K steps (`kt`), and whether its loop refills slots past those its prologue filled.
@@ -737,7 +740,7 @@ fn ws_side(side: &WsSide) -> Template {
             let steps = if let Some((count, stride)) = turns.splits {
                 scalar(&mut items, SubU32, "%r_tkt", [reg("%r_work_idx"), imm(stride.into())]);
                 scalar(&mut items, RemU32, "%r_tkt", [reg("%r_tkt"), imm(count.into())]);
-                crate::codegen::gemm::ring::split_steps(&mut items, "%r_tkt", "%r_tkt");
+                K_PARTS.count(&mut items, "%r_tkt", "%p_kempty", "%r_tkt");
                 "%r_tkt"
             } else { "%r_kt" };
             scalar(&mut items, RemU32, "%r_tkt", [reg(steps), imm((*stages).into())]);

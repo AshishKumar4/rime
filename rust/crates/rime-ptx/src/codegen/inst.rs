@@ -1146,6 +1146,39 @@ pub trait EmitPtx {
     }
 }
 
+/// A contiguous partition of a runtime tile count. The first
+/// remainder partitions own one extra tile. A later ring turn can
+/// recompute just the count without touching the current tile origin.
+#[derive(Clone, Copy)]
+pub(crate) struct TileQuotient<'a> {
+    pub whole: &'a str,
+    pub remainder: &'a str,
+}
+
+impl TileQuotient<'_> {
+    pub(crate) fn divide(self, body: &mut impl EmitPtx, tiles: &str, parts: u32) {
+        body.emit_all([
+            PtxStmt::scalar(ScalarOp::DivU32, self.whole, [register(tiles), immediate(parts.into())]),
+            PtxStmt::scalar(ScalarOp::RemU32, self.remainder, [register(tiles), immediate(parts.into())]),
+        ]);
+    }
+
+    pub(crate) fn start(self, body: &mut impl EmitPtx, index: &str, temp: &str, dst: &str) {
+        body.emit_all([
+            PtxStmt::scalar(ScalarOp::MinU32, temp, [register(index), register(self.remainder)]),
+            PtxStmt::scalar(ScalarOp::MadLoU32, dst, [register(index), register(self.whole), register(temp)]),
+        ]);
+    }
+
+    pub(crate) fn count(self, body: &mut impl EmitPtx, index: &str, pred: &str, dst: &str) {
+        body.emit_all([
+            PtxStmt::scalar(ScalarOp::SetpLtU32, pred, [register(index), register(self.remainder)]),
+            PtxStmt::scalar(ScalarOp::SelpU32, dst, [immediate(1), immediate(0), register(pred)]),
+            PtxStmt::scalar(ScalarOp::AddU32, dst, [register(dst), register(self.whole)]),
+        ]);
+    }
+}
+
 impl EmitPtx for Vec<PtxStmt> {
     fn position(&self) -> usize { self.len() }
     fn emit(&mut self, op: PtxStmt) { self.push(op); }

@@ -1693,19 +1693,13 @@ pub(crate) fn emit_tile_count<B: crate::codegen::inst::EmitPtx>(body: &mut B, sp
     let parts = spec.bwd_gqa_splits();
     if spec.packed_heads > 1 && parts > 1 {
         use crate::codegen::inst::{PtxStmt, ScalarOp as S, immediate as n, register as r};
-        let parts = u64::from(parts);
-        body.emit_all([
-            PtxStmt::scalar(S::RemU32, "%r_part", [r("%r_dkv_head"), n(parts)]),
-            PtxStmt::scalar(S::DivU32, "%r_step_a", [r("%r_q_tiles"), n(parts)]),
-            PtxStmt::scalar(S::RemU32, "%r_step_b", [r("%r_q_tiles"), n(parts)]),
-            PtxStmt::scalar(S::MinU32, "%r_q", [r("%r_part"), r("%r_step_b")]),
-            PtxStmt::scalar(S::MadLoU32, "%r_q", [r("%r_part"), r("%r_step_a"), r("%r_q")]),
-            PtxStmt::scalar(S::MadLoU32, "%r_q0", [r("%r_q"), n(u64::from(tokens)), r("%r_q0")]),
-            PtxStmt::scalar(S::SetpLtU32, "%p_m2", [r("%r_part"), r("%r_step_b")]),
-            PtxStmt::scalar(S::SelpU32, "%r_tiles", [n(1), n(0), r("%p_m2")]),
-            PtxStmt::scalar(S::AddU32, "%r_tiles", [r("%r_step_a"), r("%r_tiles")]),
-            PtxStmt::scalar(S::MovU32, "%r_q_tiles", [r("%r_tiles")]),
-        ]);
+        body.emit(PtxStmt::scalar(S::RemU32, "%r_part", [r("%r_dkv_head"), n(parts.into())]));
+        let tiles = ins::TileQuotient { whole: "%r_step_a", remainder: "%r_step_b" };
+        tiles.divide(body, "%r_q_tiles", parts);
+        tiles.start(body, "%r_part", "%r_q", "%r_q");
+        body.emit(PtxStmt::scalar(S::MadLoU32, "%r_q0", [r("%r_q"), n(tokens.into()), r("%r_q0")]));
+        tiles.count(body, "%r_part", "%p_m2", "%r_tiles");
+        body.emit(PtxStmt::scalar(S::MovU32, "%r_q_tiles", [r("%r_tiles")]));
     }
     if tile_walk_order(spec) == TileWalkOrder::CyclicFull {
         // Precompute `%r_bid_kv_blk % max(%r_q_tiles, 1)` once in the prologue so hot Q-tile

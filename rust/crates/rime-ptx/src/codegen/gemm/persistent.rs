@@ -1692,7 +1692,7 @@ fn build_stage4_hopper_wgmma(
     if dense_split_k {
         body.emit(Line::scalar(Alu::MovU32, "%r_kt_total", [vreg_op("%r_kt")]));
         body.emit(Line::scalar(Alu::MulLoU32, "%r_total_work", [vreg_op("%r_total_tiles"), imm(splits as u64)]));
-        super::ring::split_partition(&mut body, "%r_kt_total", splits);
+        crate::codegen::sync_check::K_PARTS.divide(&mut body, "%r_kt_total", splits);
     }
 
     body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
@@ -2577,7 +2577,7 @@ fn build_stage4_mma_sync(
 
     tile_counts(&mut body, plan);
     if dense_split_k {
-        super::ring::split_partition(&mut body, "%r_kt", splits);
+        crate::codegen::sync_check::K_PARTS.divide(&mut body, "%r_kt", splits);
     }
     body.emit(Line::scalar(Alu::MulLoU32, "%r_total_tiles", [vreg_op("%r_tm"), vreg_op("%r_tn")]));
     if dense_split_k && plan.persistent {

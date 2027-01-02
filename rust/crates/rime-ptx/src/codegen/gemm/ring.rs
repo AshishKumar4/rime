@@ -283,23 +283,10 @@ pub(crate) enum Fetched<L> {
     BesideTma { bytes: u32, load: L },
 }
 
-/// Materialize SplitSteps once for every side of the persistent ring.
-pub(super) fn split_partition(body: &mut impl ins::EmitPtx, tiles: &str, splits: u32) {
-    body.emit(Line::scalar(Alu::DivU32, "%r_kper", [vreg_op(tiles), imm(splits as u64)]));
-    body.emit(Line::scalar(Alu::RemU32, "%r_krem", [vreg_op(tiles), imm(splits as u64)]));
-}
-
 pub(super) fn split_interval(body: &mut impl ins::EmitPtx, count: &str) {
-    body.emit(Line::scalar(Alu::MinU32, "%r_kend", [vreg_op("%r_sp"), vreg_op("%r_krem")]));
-    body.emit(Line::scalar(Alu::MadLoU32, "%r_kstart", [vreg_op("%r_sp"), vreg_op("%r_kper"), vreg_op("%r_kend")]));
-    split_steps(body, "%r_sp", count);
-}
-
-/// Steps of one K split. The first K % splits partitions take one extra.
-pub(crate) fn split_steps(body: &mut impl ins::EmitPtx, index: &str, dst: &str) {
-    body.emit(Line::scalar(Alu::SetpLtU32, "%p_kempty", [vreg_op(index), vreg_op("%r_krem")]));
-    body.emit(Line::scalar(Alu::SelpU32, dst, [imm(1), imm(0), vreg_op("%p_kempty")]));
-    body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op("%r_kper")]));
+    use crate::codegen::sync_check::K_PARTS;
+    K_PARTS.start(body, "%r_sp", "%r_kend", "%r_kstart");
+    K_PARTS.count(body, "%r_sp", "%p_kempty", count);
 }
 
 impl Turns<'_> {
@@ -4593,7 +4580,7 @@ fn build_ws_tcgen05_kernel(
         }
         if cfg.dense_split_k {
             // Each split takes `kt / splits` steps, the first `kt % splits` of them one more: none waits on a longer one.
-            split_partition(body, "%r_kt", splits);
+            crate::codegen::sync_check::K_PARTS.divide(body, "%r_kt", splits);
             if plan.persistent {
                 body.emit(Line::scalar(Alu::MulLoU32, "%r_total_work", [vreg_op("%r_total_tiles"), imm(splits as u64)]));
             }
