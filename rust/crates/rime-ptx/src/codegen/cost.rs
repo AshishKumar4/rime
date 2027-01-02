@@ -461,7 +461,11 @@ pub fn tiled_transfer_bytes(
 /// ranking a candidate and quoting its selected launch.
 fn charge_capacity(work: &mut Work, facts: &NvidiaTargetFacts) -> Result<(), IsaLegalityError> {
     let target = priced_target(facts)?;
-    if target.spec().l2_rate().is_none()
+    // Pinned targets expose the L2 service in the nvgpu bounds used
+    // by quote even if the analytic device table has no measured rate.
+    let rated = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
+        .is_some_and(|p| p.l2_resource.is_some() || p.l2_slices.zip(p.l2_slice_bytes_per_cycle).is_some());
+    if !rated && target.spec().l2_rate().is_none()
         && let Some(bytes) = target.spec().l2_bytes
         && work.device_bytes > bytes as f64 && work.l2_bytes > work.device_bytes
     {
@@ -3874,7 +3878,7 @@ fn gemm_work_slices(
     }
     if !plan.uses_tma
         && !req.scale_mode.is_weight_only()
-        && (storage == ProductStorage::Registers && !plan.uses_tma)
+        && storage == ProductStorage::Registers
         && plan.stages < 3
         && let cta_steps = gemm_cta_k_steps(req, plan)
         && cta_steps > plan.stages

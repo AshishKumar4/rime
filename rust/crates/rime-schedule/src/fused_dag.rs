@@ -1061,7 +1061,8 @@ struct Region<'a> {
     width: u64,
     // Cached views are scoped by the dynamic induction variables that
     // produced them. Closing the loop invalidates that execution's tiles.
-    depth: u32,
+    loop_starts: Vec<usize>,
+    loads: BTreeMap<usize, Vec<ScheduleOp>>,
     ready: Vec<(FusedValueRef, Window, u32)>,
 }
 
@@ -1070,7 +1071,7 @@ type Scheduled<T> = Result<T, TiledProgramError>;
 impl<'a> Region<'a> {
     fn new(dag: &'a TiledFusedDag, width: u64) -> Self {
         Self {
-            dag, width, depth: 0, ready: Vec::new(), views: Vec::new(), maps: Vec::new(), ops: Vec::new(),
+            dag, width, loop_starts: Vec::new(), loads: BTreeMap::new(), ready: Vec::new(), views: Vec::new(), maps: Vec::new(), ops: Vec::new(),
             atts: BTreeMap::new(), arguments: vec![None; dag.inputs.len()],
             aliases: Vec::new(), outputs: Vec::new(),
         }
@@ -1094,7 +1095,30 @@ impl<'a> Region<'a> {
 
     fn copy(&mut self, src: u32, dst: u32) {
         let bytes = self.views[src as usize].bytes();
-        self.ops.push(ScheduleOp::AsyncCopy { src, dst, bytes, ring: None, slot: 0, role: 0, multicast_mask: 0 });
+        let transfer = ScheduleOp::AsyncCopy { src, dst, bytes, ring: None, slot: 0, role: 0, multicast_mask: 0 };
+        if self.views[src as usize].space == MemorySpace::Gmem {
+            // A read depends on its tile origin alone. Issue all the
+            // independent loads at the first point where that origin
+            // exists. No consumer wait can precede a sibling copy.
+            let earliest = self.maps.iter().find(|m| m.view_id == src).into_iter()
+                .flat_map(|m| &m.mappings)
+                .filter_map(|m| m.source.loop_depth())
+                .map(|depth| self.loop_starts[depth as usize])
+                .max().unwrap_or(0);
+            self.loads.entry(earliest).or_default().push(transfer);
+        } else {
+            self.ops.push(transfer);
+        }
+    }
+
+    fn schedule_loads(&mut self) {
+        let body = std::mem::take(&mut self.ops);
+        let mut attachments = std::mem::take(&mut self.atts);
+        for (i, op) in body.into_iter().enumerate() {
+            if let Some(reads) = self.loads.remove(&i) { self.ops.extend(reads); }
+            if let Some(att) = attachments.remove(&i) { self.atts.insert(self.ops.len(), att); }
+            self.ops.push(op);
+        }
     }
 
     fn fence(&mut self) {
@@ -1103,9 +1127,9 @@ impl<'a> Region<'a> {
 
     fn open(&mut self, trips: u64) -> (Option<TileIndexSource>, usize) {
         let source = (trips > 1).then(|| {
-            let index = TileIndexSource::Loop(self.depth);
-            self.depth += 1;
+            let index = TileIndexSource::Loop(self.loop_starts.len() as u32);
             self.ops.push(ScheduleOp::LoopStart { trip_count_hint: trips, role: 0 });
+            self.loop_starts.push(self.ops.len());
             index
         });
         (source, self.ready.len())
@@ -1113,7 +1137,7 @@ impl<'a> Region<'a> {
 
     fn close(&mut self, (source, first): (Option<TileIndexSource>, usize)) {
         if let Some(TileIndexSource::Loop(depth)) = source {
-            self.depth = depth;
+            self.loop_starts.truncate(depth as usize);
             self.ready.truncate(first);
             self.ops.push(ScheduleOp::LoopEnd { role: 0 });
         }
@@ -1369,6 +1393,7 @@ impl<'a> Region<'a> {
             self.publish(export.source, result, tile)?;
             self.close(scope);
         }
+        self.schedule_loads();
         let args = self.arguments.iter().enumerate().filter_map(|(i,id)| id.map(|id| (i,id))).collect::<Vec<_>>();
         let mut aliases = Vec::new();
         self.views.retain(|view| {
