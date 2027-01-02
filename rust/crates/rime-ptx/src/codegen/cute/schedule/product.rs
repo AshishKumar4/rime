@@ -710,9 +710,13 @@ impl Products {
         for (idx, op) in schedule.ops.iter().enumerate() {
             if let ScheduleOp::Reduce { src, dst, .. } = *op
                 && views[&dst].space == MemorySpace::Reg
-                && views[&dst].dtype == ScalarDType::Bf16
                 && let Some(&source_words) = result.reg_f32_banks.get(&src)
             {
+                if views[&dst].dtype == ScalarDType::F32 {
+                    result.reg_f32_banks.insert(dst, source_words);
+                }
+                // A transpose into a 16-bit matrix consumes the packed
+                // form of this same fragment, two elements per word.
                 result.reg_b32_banks.insert(dst, source_words / 2);
             }
             let ScheduleOp::Product { lhs, rhs, acc, m, n, k, role, cta_group } = *op else {

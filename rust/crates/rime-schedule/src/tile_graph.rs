@@ -3813,7 +3813,11 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                     (Gmem, Smem, FragmentMap::Negate { .. } | FragmentMap::InterleaveRows { .. }) =>
                         s.dtype == ScalarDType::F32 && d.dtype == ScalarDType::F32,
-                    (Reg, Smem, FragmentMap::Transpose) => s.dtype == d.dtype,
+                    (Reg, Smem, FragmentMap::Transpose) => {
+                        matches!(s.dtype, ScalarDType::Bf16 | ScalarDType::F32)
+                            && d.dtype == ScalarDType::Bf16
+                            && s.shape.len() == 2 && d.shape == [s.shape[1], s.shape[0]]
+                    }
                     (Reg | Tmem, Gmem, FragmentMap::Identity)
                     | (Smem, Gmem, FragmentMap::RowXor) => d.is_output,
                     (Smem, Tmem, FragmentMap::Identity)

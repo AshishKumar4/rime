@@ -15179,28 +15179,44 @@ pub(crate) mod tests {
                 false,
                 AttentionSurface { output_only: true, ..surf7 },
             );
-            let k_pb256 = emit_attention_ptx(&pb_d256_spec).unwrap();
-            assert_eq!(k_pb256.threads_per_block, 384);
-            let tma_p = |buf: usize, box_rows: u32| ParamVal::Tma4d { buf, batches: 1, rows: s_p as u32, heads: 1, cols: hd_p as u32, box_rows, box_cols: 64, elem_bytes: 2 };
-            let res_pb256 = run_ptx_grid_3d(
-                &k_pb256.ptx_text,
-                [4, 1, 1],
-                k_pb256.threads_per_block,
-                k_pb256.smem_bytes,
-                &[
-                    ("tmap_q", tma_p(0, 32)), ("tmap_k", tma_p(1, 64)), ("tmap_v", tma_p(2, 64)), ("tmap_do", tma_p(3, 32)),
-                    ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
-                    ("ptr_dq", ParamVal::Buf(7)), ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
-                    ("seq_q", ParamVal::U32(s_p as u32)), ("seq_kv", ParamVal::U32(s_p as u32)),
-                    ("scale_log2e", ParamVal::F32((sc_p * log2e) as f32)),
-                ],
-                vec![
-                    bf16_bytes(&q_p), bf16_bytes(&k_p), bf16_bytes(&v_p), bf16_bytes(&do_p),
-                    f32_bytes(&ref_lse_p), vec![0u8; s_p * 4], f32_bytes(&ref_d_p),
-                    vec![0u8; s_p * hd_p * 4], nan_bytes(s_p * hd_p), nan_bytes(s_p * hd_p),
-                ],
-            );
-            check_grads("pair3wg d256 st1", &res_pb256.buffers, [&ref_dq_p, &ref_dk_p, &ref_dv_p]);
+            let hopper = AttentionCodegenSpec {
+                symbol: "rime_c7_hopper_columns_d256".into(),
+                target_sm: TargetSm::Sm90a, block_q: 64, block_kv: 64, stages: 2,
+                uses_cta_group_2: false, cluster_ctas: 1, ..pb_d256_spec.clone()
+            };
+            // Both paths own four CTAs, with different row boxes and dQ
+            // publication. Compare every column across both ownership seams.
+            let dq_panel = ParamVal::Tma4d {
+                buf: 7, batches: 1, rows: s_p as u32, heads: 1, cols: hd_p as u32,
+                box_rows: 64, box_cols: 32, elem_bytes: 4,
+            };
+            for (case, q_rows, dq_arg) in [
+                (pb_d256_spec, 32, ("ptr_dq", ParamVal::Buf(7))),
+                (hopper, 64, ("tmap_dq", ParamVal::Writable(Box::new(dq_panel)))),
+            ] {
+                let kernel = emit_attention_ptx(&case).unwrap();
+                assert_eq!(kernel.threads_per_block, 384);
+                let tma_p = |buf: usize, box_rows: u32| ParamVal::Tma4d { buf, batches: 1, rows: s_p as u32, heads: 1, cols: hd_p as u32, box_rows, box_cols: 64, elem_bytes: 2 };
+                let res = run_ptx_grid_3d(
+                    &kernel.ptx_text,
+                    [4, 1, 1],
+                    kernel.threads_per_block,
+                    kernel.smem_bytes,
+                    &[
+                        ("tmap_q", tma_p(0, q_rows)), ("tmap_k", tma_p(1, 64)), ("tmap_v", tma_p(2, 64)), ("tmap_do", tma_p(3, q_rows)),
+                        ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                        dq_arg, ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
+                        ("seq_q", ParamVal::U32(s_p as u32)), ("seq_kv", ParamVal::U32(s_p as u32)),
+                        ("scale_log2e", ParamVal::F32((sc_p * log2e) as f32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q_p), bf16_bytes(&k_p), bf16_bytes(&v_p), bf16_bytes(&do_p),
+                        f32_bytes(&ref_lse_p), vec![0u8; s_p * 4], f32_bytes(&ref_d_p),
+                        vec![0u8; s_p * hd_p * 4], nan_bytes(s_p * hd_p), nan_bytes(s_p * hd_p),
+                    ],
+                );
+                check_grads(&case.symbol, &res.buffers, [&ref_dq_p, &ref_dk_p, &ref_dv_p]);
+            }
 
             // 3-WG `Tcgen05PairedKeys64` (`64x128 D=256 st=2`, `separate_dq: true`, `226 KiB`, `384t/CTA`):
             // (a) Causal `S=256` (4 query tiles: ring wrap + `p_empty`/`q_empty`/`stats_empty` + `output_only`),

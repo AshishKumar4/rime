@@ -22,8 +22,8 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::persistent::SplitPair;
 use crate::codegen::gemm::plan::{
     BatchedSplitPolicy, GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
-    GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, RawOperand,
-    derive_batched_gemm_plan, derive_gemm_plan, next_tmem_pow2, raw_operand_bytes,
+    GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode,
+    derive_batched_gemm_plan, derive_gemm_plan, next_tmem_pow2,
 };
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxType,
@@ -496,10 +496,7 @@ fn prepare_chained_gemm_tiled(
         return Err(GemmPlanError::InvalidDimensions.into());
     }
     let max_n = *spec.n_dims.iter().max().ok_or(GemmPlanError::InvalidDimensions)?;
-    let trailer = 1024u32;
-    if facts.max_smem_bytes <= trailer {
-        return Err(GemmPlanError::SmemBudgetExceeded.into());
-    }
+    let shortest = *spec.n_dims.iter().min().ok_or(GemmPlanError::InvalidDimensions)?;
     let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma);
     let per_p_overhead = 3u32 + if spec.has_bias { 2 } else { 0 };
@@ -511,10 +508,10 @@ fn prepare_chained_gemm_tiled(
     };
     let tile_candidates: Vec<(u32, u32)> = if is_blackwell_dc {
         let tm = if spec.m >= 128 { 128 } else { 64 };
-        let widths: &[u32] = if max_n >= 128 { &[128, 64, 32, 16] } else { &[64, 32, 16] };
-        widths
-            .iter()
-            .copied()
+        // Every product shares the same column panel. Keep at least
+        // one full panel for each projecting matrix when one fits.
+        [128u32, 64, 32, 16].into_iter()
+            .filter(|&tn| tn <= shortest.max(16))
             .filter(|&tn| {
                 (p_cnt as u32)
                     .checked_mul(tn)
@@ -554,24 +551,35 @@ fn prepare_chained_gemm_tiled(
             GemmPlanError::TileUnsupportedOnFamily.into()
         });
     }
-    let stage_stride_of = |plan: GemmLaunchPlan| -> Option<u32> {
-        let staged = !plan.uses_tma
-            && matches!(
-                plan.exec_family(),
-                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-            );
-        let operand = |rows: u32| {
-            let raw = if staged {
-                raw_operand_bytes(RawOperand::Elements(spec.dtype), rows, plan.tile_k).ok()?
-            } else {
-                0
-            };
-            spec.dtype.checked_tile_bytes(rows * plan.tile_k)?.checked_add(raw)
+    let tma_aligned = spec.k.is_multiple_of(tma_k_align_for(spec.dtype));
+    let resident = |mut plan: GemmLaunchPlan| -> Option<GemmLaunchPlan> {
+        let ring = plan.uses_tma && tma_aligned && (is_blackwell_dc || is_hopper);
+        let registers = ring && is_hopper && spec.dtype != MmaDType::Tf32;
+        let tmem = ring && is_blackwell_dc;
+        // A scan needs the partial and scan tiles in addition to the
+        // accumulators. Both native register files keep those off SMEM.
+        let shared = if tmem || registers { 0 } else {
+            (p_cnt as u32 + 2).checked_mul(plan.tile_m)?.checked_mul(plan.tile_n)?.checked_mul(4)?
         };
-        let weights = operand(plan.tile_n)?.checked_mul(p_cnt as u32)?;
-        checked_align_up(operand(plan.tile_m)?.checked_add(weights)?, 1024)
+        let rows = plan.tile_m.checked_add(plan.tile_n.checked_mul(p_cnt as u32)?)?;
+        let stride = checked_align_up(spec.dtype.checked_tile_bytes(rows.checked_mul(plan.tile_k)?)?, 1024)?;
+        let wanted = if ring { plan.stages.min(spec.k.div_ceil(plan.tile_k)) } else { 1 };
+        let fit = |depth: u32| {
+            stride.checked_mul(depth)?.checked_add(shared)?
+                .checked_add(super::plan::gemm_stage_trailer_bytes(depth))
+        };
+        let depth = (1..=wanted).rev().find(|&depth| fit(depth).is_some_and(|bytes| bytes <= facts.max_smem_bytes))?;
+        plan.smem_bytes = fit(depth)?;
+        plan.stages = depth;
+        plan.stage_stride_bytes = stride;
+        plan.uses_tma = ring;
+        if tmem {
+            plan.tmem_columns = next_tmem_pow2(plan.tile_n.checked_mul(p_cnt as u32)?).ok()?;
+            plan.tmem_turns = 1;
+        }
+        Some(plan)
     };
-    let mut chosen: Option<(GemmPlanRequest, GemmLaunchPlan, u32)> = None;
+    let mut chosen = None;
     let mut last_err = GemmPlanError::SmemBudgetExceeded;
     for (tile_m_req, tile_n_req) in tile_candidates {
         let cand_req = GemmPlanRequest {
@@ -597,87 +605,42 @@ fn prepare_chained_gemm_tiled(
             requested_stages: 0,
             requested_splits: 0,
         };
-        let mut plan = match derive_gemm_plan(cand_req, facts) {
-            Ok(p) => p,
+        let plan = match derive_gemm_plan(cand_req, facts) {
+            Ok(plan) => plan,
             Err(e) => {
                 last_err = e;
                 continue;
             }
         };
-        let acc_overhead: u64 = if is_blackwell_dc {
-            0
-        } else {
-            // Non-TMEM ChainedGemm holds `P` running FP32 accumulators + 2 shared partial/scan
-            // FP32 tiles in SMEM (`(P + 2) * tile_m * tile_n * 4`).
-            u64::from((p_cnt + 2) as u32)
-                .saturating_mul(u64::from(plan.tile_m))
-                .saturating_mul(u64::from(plan.tile_n))
-                .saturating_mul(4)
-        };
-        let mut stride = stage_stride_of(plan);
-        let min_stages: u64 = if is_blackwell_dc || is_hopper { 2 } else { 1 };
-        let fits_min = |s: Option<u32>| {
-            s.is_some_and(|st| {
-                min_stages
-                    .saturating_mul(u64::from(st))
-                    .saturating_add(acc_overhead)
-                    .saturating_add(u64::from(trailer))
-                    <= u64::from(facts.max_smem_bytes)
-            })
-        };
-        if !fits_min(stride)
-            && plan.tile_k >= 32
-            && let Ok(half) = derive_gemm_plan(
-                GemmPlanRequest { requested_tile_k: plan.tile_k / 2, ..cand_req },
-                facts,
-            )
-        {
-            let half_stride = stage_stride_of(half);
-            if fits_min(half_stride) {
-                plan = half;
-                stride = half_stride;
+        // Preserve the selected matrix shape while considering smaller
+        // legal K panels if the extra right operands do not fit.
+        let mut candidate = plan;
+        let mut request = cand_req;
+        loop {
+            if let Some(fit) = resident(candidate) {
+                chosen = Some((request, fit));
+                break;
+            }
+            last_err = GemmPlanError::SmemBudgetExceeded;
+            request.requested_tile_k = candidate.tile_k / 2;
+            match derive_gemm_plan(request, facts) {
+                Ok(next) => candidate = next,
+                Err(e) => {
+                    last_err = e;
+                    break;
+                }
             }
         }
-        if let Some(st) = stride
-            && fits_min(Some(st))
-        {
-            chosen = Some((cand_req, plan, st));
+        if chosen.is_some() {
             break;
         }
-        last_err = GemmPlanError::SmemBudgetExceeded;
     }
-    let (base_req, mut plan, stage_stride) = chosen.ok_or(last_err)?;
+    let (base_req, mut plan) = chosen.ok_or(last_err)?;
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
-    let max_stages = ((facts.max_smem_bytes - trailer) / stage_stride).min(4);
-    if max_stages < 2 {
-        return Err(GemmPlanError::SmemBudgetExceeded.into());
-    }
-    plan.stages = max_stages;
-    plan.stage_stride_bytes = stage_stride;
-    plan.smem_bytes = stage_stride * max_stages + trailer;
-    if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        let total_cols = next_tmem_pow2(plan.tile_n * (p_cnt as u32))?;
-        if total_cols > facts.max_tmem_columns {
-            return Err(GemmPlanError::TmemBudgetExceeded.into());
-        }
-        plan.tmem_columns = total_cols;
-        plan.tmem_turns = 1;
-    }
-
     let dtype = mma_to_scalar(spec.dtype)?;
     let out_dtype = out_to_scalar(spec.output_dtype)?;
-    let tma_aligned = spec.k.is_multiple_of(tma_k_align_for(spec.dtype));
-    let pipe_stages = plan.stages.min(spec.k.div_ceil(plan.tile_k));
-    let use_pipelined = plan.uses_tma
-        && tma_aligned
-        && matches!(
-            exec_family,
-            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-        )
-        && (u64::from(pipe_stages) * u64::from(stage_stride) + u64::from(trailer)
-            <= u64::from(facts.max_smem_bytes));
-    plan.uses_tma = use_pipelined;
+    let use_pipelined = plan.uses_tma;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let widths_tag: String = spec.n_dims.iter().map(|n| format!("_{n}")).collect();
     let spec_key = format!(
@@ -703,7 +666,7 @@ fn prepare_chained_gemm_tiled(
     let n_dims64: Vec<u64> = spec.n_dims.iter().map(|&n| u64::from(n)).collect();
     let pipeline = if use_pipelined {
         let tiles = u64::from(spec.m.div_ceil(plan.tile_m)) * u64::from(max_n.div_ceil(plan.tile_n));
-        product_ring(&plan, facts, tiles, stage_stride.into(), pipe_stages,
+        product_ring(&plan, facts, tiles, plan.stage_stride_bytes.into(), plan.stages,
             false, input_swizzles(dtype, [plan.tile_k; 2]))
     } else {
         let threads = if is_hopper { ((plan.tile_m / 64).max(1) * 128).min(256) } else { 128 };

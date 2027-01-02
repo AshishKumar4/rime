@@ -8478,14 +8478,6 @@ fn lower_tiled_schedule_impl(
                         }
                         _ => (None, None),
                     };
-                    let keep_f32_p_in_src = src_v.space == MemorySpace::Reg
-                        && matches!(red_kind, ReduceKind::Normalize { .. })
-                        && op_indices[seg_pos + 1..].iter().any(|&fut| matches!(
-                            prog.op_attachment(fut),
-                            Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxPullback {
-                                probability: rime_schedule::tile_graph::ProbabilityInput::Saved(p), ..
-                            })) if p == src
-                        ));
                     let reg_width = if src_v.space == MemorySpace::Reg {
                         products.reg_f32_banks.get(src).copied().map(|regs| regs * 2)
                     } else {
@@ -8510,7 +8502,7 @@ fn lower_tiled_schedule_impl(
                         &mut body,
                         coords,
                         (red_kind, op_idx, src_v, dst_v),
-                        (p_view_info, keep_f32_p_in_src, reg_width),
+                        (p_view_info, reg_width),
                         (tmem.lhs_slices.get(&op_idx), tmem.aux_slices.get(&op_idx), tmem.slices.get(&op_idx)),
                         (lse_ring, lse_tail_ring, d_ring),
                         (pair_smem_dsts, deferred_p_empty_wait, ping_pong_sparse_dom.is_some(), aux_smem_off.unwrap_or(0)),

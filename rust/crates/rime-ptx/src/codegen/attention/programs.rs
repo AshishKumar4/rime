@@ -1040,7 +1040,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     let (reg_s, reg_dp, reg_p, reg_dk, reg_dv) = (
         b.reg(ScalarDType::F32, vec![64, 64], &["k", "q"]),
         b.reg(ScalarDType::F32, vec![64, 64], &["k", "q"]),
-        b.reg(ScalarDType::Bf16, vec![64, 64], &["k", "q"]),
+        b.reg(ScalarDType::F32, vec![64, 64], &["k", "q"]),
         b.reg(ScalarDType::F32, vec![64, 256], &["k", "d"]),
         b.reg(ScalarDType::F32, vec![64, 256], &["k", "d"]),
     );
@@ -1069,7 +1069,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     });
     b.fragment_copy((reg_p, p_s), c.r_comp, FragmentMap::Transpose, None);
     b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
-        probability: ProbabilityInput::Saved(reg_s), d_view: c.d_s, dst_tmem_slice: None,
+        probability: ProbabilityInput::Saved(reg_p), d_view: c.d_s, dst_tmem_slice: None,
     });
     b.fragment_copy((reg_ds, ds_s), c.r_comp, FragmentMap::Transpose, None);
     b.proxy_fence(c.r_comp);

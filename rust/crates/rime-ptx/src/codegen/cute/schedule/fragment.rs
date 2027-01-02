@@ -682,8 +682,7 @@ pub(crate) fn emit_sparse_mma_probe(
             format!("@%p_done bra {on_end_lbl};"),
         ]);
     }
-    emit_rslot_bar_addr(body, aux.act_empty_off);
-    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+    emit_rslot_bar_arrive(body, aux.act_empty_off, &format!("L_SPARSE_MAE_{tag}"));
 }
 
 pub(crate) fn emit_loop_start(
@@ -1288,6 +1287,9 @@ pub(super) fn emit_copy(
             let columns = if src_v.shape[0] == 64 { groups } else { 1 };
             let block_q = spec.tile_rows / columns;
             let src_bank = format!("%r_rv{}_", src_v.id);
+            if src_v.dtype == rime_schedule::ir::ScalarDType::F32 {
+                super::softmax::emit_pack_bf16_quads(body, block_q, &format!("%f_rv{}_", src_v.id), &src_bank);
+            }
             emit_ring_or_static_smem_addr(body, "%r_ds_addr", dst_smem_off.unwrap_or(0), dst_ring);
             if role_ctx.span.threads == 256 && sub_wg.is_none() {
                 body.push(format!("mad.lo.u32 %r_ds_addr, %r_wg_idx, {}, %r_ds_addr;", block_q * 128));

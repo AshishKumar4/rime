@@ -49,7 +49,7 @@ pub(super) fn emit_f32x2_scale_ex2_8(
     }
 }
 
-fn emit_pack_bf16_quads(body: &mut Vec<String>, block_q: u32, src_bank: &str, dst_bank: &str) {
+pub(super) fn emit_pack_bf16_quads(body: &mut Vec<String>, block_q: u32, src_bank: &str, dst_bank: &str) {
     for qb in 0..(block_q / 16) {
         let (r0, r1, p0) = (qb * 8, qb * 8 + 4, qb * 4);
         body.extend([
@@ -405,7 +405,7 @@ pub(super) fn emit_softmax_gradient(
     body: &mut Vec<String>,
     spec: &Domain<'_>,
     (kind, op_idx, src_v, dst_v): (ReduceKind, usize, &TensorView, &TensorView),
-    (p_view_info, keep_f32_p_in_src, reg_width): (Option<(BufferId, ScalarDType)>, bool, Option<u32>),
+    (p_view_info, reg_width): (Option<(BufferId, ScalarDType)>, Option<u32>),
     (s_slice, aux_slice, dst_slice): (Option<&TmemSlice>, Option<&TmemSlice>, Option<&TmemSlice>),
     (lse_ring, lse_tail_ring, d_ring): (
         StatAddress,
@@ -498,7 +498,8 @@ pub(super) fn emit_softmax_gradient(
         ReduceKind::Normalize { .. } if s_slice.is_none() => {
             let block_q = reg_width.ok_or_else(|| ScheduleLowerError::Emit("missing score register bank".into()))?;
             let s_groups = block_q / 8;
-            let (s_bank, p_bank) = (format!("%f_rv{}_", src_v.id), format!("%r_rv{}_", dst_v.id));
+            let source = format!("%f_rv{}_", src_v.id);
+            let s_bank = if dst_v.dtype == ScalarDType::F32 { format!("%f_rv{}_", dst_v.id) } else { source.clone() };
             emit_stats_addr(body, "%r_lse_addr", lse_ring, Some("%r_q_col_off"));
             if spec.residual {
                 emit_stats_addr(body, "%r_lt_addr", lse_tail_ring, Some("%r_q_col_off"));
@@ -516,7 +517,7 @@ pub(super) fn emit_softmax_gradient(
                         (r0 + 2, "%f_l0", "%f_lt0", "%r_kv_tok1", 0),
                         (r0 + 3, "%f_l1", "%f_lt1", "%r_kv_tok1", 1),
                     ] {
-                        body.push(format!("fma.rn.f32 {s_bank}{i}, {s_bank}{i}, %f_scale, {lse_r};"));
+                        body.push(format!("fma.rn.f32 {s_bank}{i}, {source}{i}, %f_scale, {lse_r};"));
                         if spec.residual {
                             body.push(format!("add.f32 {s_bank}{i}, {s_bank}{i}, {lt_r};"));
                         }
@@ -556,11 +557,8 @@ pub(super) fn emit_softmax_gradient(
             body.extend([format!("bra {l_pack};"), format!("{l_mask}:")]);
             emit_body(body, true);
             body.push(format!("{l_pack}:"));
-            emit_pack_bf16_quads(body, block_q, &s_bank, &p_bank);
-            if keep_f32_p_in_src {
-                for i in 0..(s_groups * 4) {
-                    body.push(format!("mul.f32 {s_bank}{i}, {s_bank}{i}, %f_scale_ln;"));
-                }
+            if dst_v.dtype == ScalarDType::Bf16 {
+                emit_pack_bf16_quads(body, block_q, &s_bank, &format!("%r_rv{}_", dst_v.id));
             }
         }
         ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Saved(_), .. } if s_slice.is_none() => {
@@ -614,20 +612,13 @@ pub(super) fn emit_softmax_gradient(
                             }
                             body.push(format!("{skip}:"));
                         }
-                        if unpack_p {
-                            body.extend([
-                                format!("setp.eq.f32 %p_m2, {p_reg}, 0f00000000;"),
-                                format!("mul.f32 {p_reg}, {p_reg}, %f_scale_ln;"),
-                                format!("mul.f32 {dp_bank}{i}, {p_reg}, {dp_bank}{i};"),
-                                format!("selp.f32 {dp_bank}{i}, 0f00000000, {dp_bank}{i}, %p_m2;"),
-                            ]);
-                        } else {
-                            body.extend([
-                                format!("setp.eq.f32 %p_m2, {p_bank}{i}, 0f00000000;"),
-                                format!("mul.f32 {dp_bank}{i}, {p_bank}{i}, {dp_bank}{i};"),
-                                format!("selp.f32 {dp_bank}{i}, 0f00000000, {dp_bank}{i}, %p_m2;"),
-                            ]);
-                        }
+                        let prob = if unpack_p { p_reg.to_owned() } else { format!("{p_bank}{i}") };
+                        body.extend([
+                            format!("setp.eq.f32 %p_m2, {prob}, 0f00000000;"),
+                            format!("mul.f32 %f_dq_add0, {prob}, %f_scale_ln;"),
+                            format!("mul.f32 {dp_bank}{i}, %f_dq_add0, {dp_bank}{i};"),
+                            format!("selp.f32 {dp_bank}{i}, 0f00000000, {dp_bank}{i}, %p_m2;"),
+                        ]);
                     }
                 }
             }
