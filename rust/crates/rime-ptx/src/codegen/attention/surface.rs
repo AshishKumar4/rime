@@ -2486,7 +2486,7 @@ pub(crate) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str
 /// Sums `value` over the lanes that `lanes` (the xor distances, in turn) pair, through `%f_gshfl`; every lane of the warp
 /// runs it.
 pub(crate) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) {
-    for lane in lanes {
+    for &lane in lanes {
         body.emit(Line::scalar(Alu::MovB32, "%r_gsh_in", [vreg_op(value)]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_gsh_out".into(), src: "%r_gsh_in".into(), lane: imm(lane as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::scalar(Alu::MovB32, "%f_gshfl", [vreg_op("%r_gsh_out")]));

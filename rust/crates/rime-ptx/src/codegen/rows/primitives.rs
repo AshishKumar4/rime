@@ -79,7 +79,7 @@ pub fn emit_scalar_store_from_f32(
 }
 
 /// Jumps to `unaligned` unless the address `ptr_u64` is a multiple of 16. Overwrites `%r_low` and `%p_low`.
-pub(crate) fn emit_branch_unless_vector_aligned(body: &mut Vec<String>, ptr_u64: &str, unaligned: &str) {
+pub(crate) fn emit_branch_unless_vector_aligned(body: &mut impl ins::EmitPtx, ptr_u64: &str, unaligned: &str) {
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_low", [vreg_op(ptr_u64)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_low", [vreg_op("%r_low"), imm(15)]));
     body.emit(Line::scalar(Alu::SetpNeU32, "%p_low", [vreg_op("%r_low"), imm(0)]));
@@ -130,37 +130,37 @@ fn emit_vector(
 
 /// 128-bit coalesced global load into `4` (F32) or `8` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 16-byte aligned.
-pub fn emit_v4_global_load_to_f32(body: &mut Vec<String>, dsts: &[&str], ptr_u64: &str, io_dtype: ReductionIoDType) {
+pub fn emit_v4_global_load_to_f32(body: &mut impl ins::EmitPtx, dsts: &[&str], ptr_u64: &str, io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Global, ptr_u64, dsts, io_dtype, 4, false);
 }
 
 /// 128-bit coalesced global store from `4` (F32) or `8` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 16-byte aligned.
-pub fn emit_v4_global_store_from_f32(body: &mut Vec<String>, ptr_u64: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
+pub fn emit_v4_global_store_from_f32(body: &mut impl ins::EmitPtx, ptr_u64: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Global, ptr_u64, srcs, io_dtype, 4, true);
 }
 
 /// 64-bit coalesced global load into `2` (F32) or `4` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 8-byte aligned.
-pub fn emit_v2_global_load_to_f32(body: &mut Vec<String>, dsts: &[&str], ptr_u64: &str, io_dtype: ReductionIoDType) {
+pub fn emit_v2_global_load_to_f32(body: &mut impl ins::EmitPtx, dsts: &[&str], ptr_u64: &str, io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Global, ptr_u64, dsts, io_dtype, 2, false);
 }
 
 /// 64-bit coalesced global store from `2` (F32) or `4` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 8-byte aligned.
-pub fn emit_v2_global_store_from_f32(body: &mut Vec<String>, ptr_u64: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
+pub fn emit_v2_global_store_from_f32(body: &mut impl ins::EmitPtx, ptr_u64: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Global, ptr_u64, srcs, io_dtype, 2, true);
 }
 
 /// 32-bit coalesced global load of `2` BF16/FP16 elements into `2` f32 registers.
 /// Caller must ensure `ptr_u64` is 4-byte aligned.
-pub fn emit_b32_global_load_to_f32(body: &mut Vec<String>, dsts: &[&str], ptr_u64: &str, io_dtype: ReductionIoDType) {
+pub fn emit_b32_global_load_to_f32(body: &mut impl ins::EmitPtx, dsts: &[&str], ptr_u64: &str, io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Global, ptr_u64, dsts, io_dtype, 1, false);
 }
 
 /// 32-bit coalesced global store of `2` BF16/FP16 elements from `2` f32 registers.
 /// Caller must ensure `ptr_u64` is 4-byte aligned.
-pub fn emit_b32_global_store_from_f32(body: &mut Vec<String>, ptr_u64: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
+pub fn emit_b32_global_store_from_f32(body: &mut impl ins::EmitPtx, ptr_u64: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Global, ptr_u64, srcs, io_dtype, 1, true);
 }
 
@@ -181,7 +181,7 @@ pub(crate) fn emit_or_aligned_ptr(body: &mut impl ins::EmitPtx, dst_reg: &str, p
 }
 
 fn emit_matching_vec_addr(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     base_reg: &str,
     coff_reg: &str,
     ptr_reg: &str,
@@ -207,7 +207,7 @@ fn emit_matching_vec_addr(
 /// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
 /// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure `(regs.len() * op_bytes).min(16)`-byte base alignment.
 pub(crate) fn emit_vec_global_load_matching(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     regs: &[&str],
     base_reg: &str,
     coff_reg: &str,
@@ -232,7 +232,7 @@ pub(crate) fn emit_vec_global_load_matching(
 /// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
 /// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure `(regs.len() * op_bytes).min(16)`-byte base alignment.
 pub(crate) fn emit_vec_global_store_matching(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     base_reg: &str,
     coff_reg: &str,
     ptr_reg: &str,
@@ -253,6 +253,18 @@ pub(crate) fn emit_vec_global_store_matching(
     }
 }
 
+/// Exponentiate a difference after centering the logits. The temporary
+/// can alias the output or the input if it is no longer live.
+pub(crate) fn emit_shifted_exp(
+    body: &mut impl ins::EmitPtx, ex2: Alu, src: &str, dst: &str, center: &str, tmp: &str,
+) {
+    body.emit(Line::scalar(Alu::SubF32, tmp, [vreg_op(src), vreg_op(center)]));
+    body.emit(Line::scalar(Alu::MulF32, tmp, [
+        vreg_op(tmp), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LOG2_E.to_bits())),
+    ]));
+    body.emit(Line::scalar(ex2, dst, [vreg_op(tmp)]));
+}
+
 /// Registers of the results a store loop writes together.
 pub(crate) const RESULTS: [&str; 8] =
     ["%f_w0", "%f_w1", "%f_w2", "%f_w3", "%f_w4", "%f_w5", "%f_w6", "%f_w7"];
@@ -266,7 +278,7 @@ pub(crate) fn results_per_store(count: u32, io_dtype: ReductionIoDType) -> u32 {
 
 /// Stores the first `results` of [`RESULTS`], as [`results_per_store`] chose, at `ptr_u64`.
 pub(crate) fn emit_results_store(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     ptr_u64: &str,
     results: u32,
     io_dtype: ReductionIoDType,
@@ -279,12 +291,12 @@ pub(crate) fn emit_results_store(
 }
 
 /// 128-bit shared-memory load into `4` (F32) or `8` (BF16/FP16) f32 registers.
-pub fn emit_v4_smem_load_to_f32(body: &mut Vec<String>, dsts: &[&str], saddr_u32: &str, io_dtype: ReductionIoDType) {
+pub fn emit_v4_smem_load_to_f32(body: &mut impl ins::EmitPtx, dsts: &[&str], saddr_u32: &str, io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Shared, saddr_u32, dsts, io_dtype, 4, false);
 }
 
 /// 128-bit shared-memory store from `4` (F32) or `8` (BF16/FP16) f32 registers.
-pub fn emit_v4_smem_store_from_f32(body: &mut Vec<String>, saddr_u32: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
+pub fn emit_v4_smem_store_from_f32(body: &mut impl ins::EmitPtx, saddr_u32: &str, srcs: &[&str], io_dtype: ReductionIoDType) {
     emit_vector(body, ins::Space::Shared, saddr_u32, srcs, io_dtype, 4, true);
 }
 
@@ -395,7 +407,7 @@ const LOG1P_TERMS: usize = {
 /// `z = s^2` to `LOG1P_TERMS` terms. `lg2.approx` is off by up to `2^-22` absolutely near one (CUDA's
 /// `__log2f` bound), as many parts of `log2(1 + u)` as that is small: a softplus of `1e-3`, Mamba's step,
 /// off by a part in 6000. `u` and `tmp` are overwritten; `u`, `lu` and `tmp` distinct registers.
-pub(crate) fn emit_log1p_unit_f32(body: &mut Vec<String>, u: &str, lu: &str, tmp: &str, base2: bool) {
+pub(crate) fn emit_log1p_unit_f32(body: &mut impl ins::EmitPtx, u: &str, lu: &str, tmp: &str, base2: bool) {
     let immediate = |value: f64| ins::Operand::Imm(ins::Imm::F32((value as f32).to_bits()));
     body.emit(Line::scalar(Alu::AddF32, tmp, [vreg_op(u), immediate(2.0)]));
     body.emit(Line::scalar(Alu::DivApproxF32, tmp, [vreg_op(u), vreg_op(tmp)]));
@@ -414,7 +426,7 @@ pub(crate) fn emit_log1p_unit_f32(body: &mut Vec<String>, u: &str, lu: &str, tmp
 ///
 /// `dst` may alias `src`; `scratch = [tmp_u, tmp_lu, tmp_du]` must be distinct from `src` and each other.
 pub(crate) fn emit_softplus_f32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     src: &str,
     dst: &str,
     scratch: [&str; 3],
@@ -502,7 +514,7 @@ pub fn emit_warp_reduce_f32(
 /// Emits unsigned 32-bit max reduction across 32 lanes (`deltas = 16..1`) or 16 lanes (`deltas = 8..1`).
 /// Used by OCP MXFP8 (32-element block) and Blackwell NVFP4 (16-element block) to preserve NaN bit-order.
 pub fn emit_subwarp_max_u32(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     val_reg: &str,
     out_reg: &str,
     half_warp: bool,
@@ -604,7 +616,7 @@ pub fn emit_block_reduce_f32(
 /// One-barrier variant of `emit_block_reduce_f32` when the caller's next shared-memory write
 /// targets a disjoint slot.
 pub fn emit_block_reduce_f32_disjoint(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     val_reg: &str,
     out_reg: &str,
     op: ReduceOp,
@@ -676,7 +688,7 @@ pub(crate) fn emit_row_coordinates(body: &mut impl ins::EmitPtx) {
 /// never `-0.0` (`0x88`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_nvfp4_scale_from_peak(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     peak_u32: &str,
     tscale_f32: &str,
     stored_u32: &str,
@@ -743,7 +755,7 @@ pub fn emit_nvfp4_scale_from_peak(
 /// Captures `isfinite(val)` before writing `quot_f32` so `quot_f32 == val_f32` (in-place) is sound.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_nvfp4_accurate_quotient_peak_entry(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     val_f32: &str,
     tscale_f32: &str,
     quot_f32: &str,
@@ -769,7 +781,7 @@ pub fn emit_nvfp4_accurate_quotient_peak_entry(
 /// an already-reduced block quotient `peak_u32` and `tscale_f32` (`bits.nvfp4_blocks` + `_scale_ceiling`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_nvfp4_accurate_scale_from_peak(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     peak_u32: &str,
     tscale_f32: &str,
     stored_u32: &str,
@@ -815,7 +827,7 @@ pub fn emit_nvfp4_accurate_scale_from_peak(
 /// Emits one lane's accurate NVFP4 scaled value (`div.rn.f32(where(pos, where(nan_q, +inf, quot), 0), den)`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_nvfp4_accurate_scale_lane(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     quot_f32: &str,
     den_f32: &str,
     p_pos: &str,
@@ -835,7 +847,7 @@ pub fn emit_nvfp4_accurate_scale_lane(
 /// 16-lane subwarp matching `bits.nvfp4_blocks` bit-for-bit.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_nvfp4_accurate_block(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     val_f32: &str,
     tscale_f32: &str,
     stored_u32: &str,
@@ -878,7 +890,7 @@ pub fn emit_nvfp4_accurate_block(
 /// - any `NaN` -> `0xFFFFFFFF` (strictly above `+inf`, retaining original value on reload).
 ///
 /// Uses scratch registers `%f_ok_c`, `%r_ok_pos`, `%r_ok_neg`, `%p_ok_nan`, `%p_ok_sign`.
-pub fn emit_f32_order_key_u32(body: &mut Vec<String>, dst_u32: &str, src_f32: &str) {
+pub fn emit_f32_order_key_u32(body: &mut impl ins::EmitPtx, dst_u32: &str, src_f32: &str) {
     body.emit(Line::scalar(Alu::AddF32, "%f_ok_c", [vreg_op(src_f32), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     body.emit(Line::scalar(Alu::SetpNanF32, "%p_ok_nan", [vreg_op("%f_ok_c"), vreg_op("%f_ok_c")]));
     body.emit(Line::scalar(Alu::MovB32, dst_u32, [vreg_op("%f_ok_c")]));
@@ -890,7 +902,7 @@ pub fn emit_f32_order_key_u32(body: &mut Vec<String>, dst_u32: &str, src_f32: &s
 }
 
 fn emit_warp_argmax_inner(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     key_idx: (&str, &str),
     peer_key_idx: (&str, &str),
     payload: Option<(&str, &str)>,
@@ -935,7 +947,7 @@ fn emit_warp_argmax_inner(
 /// lowest-index tie breaking (`(k1 > k2) || (k1 == k2 && i1 < i2)`).
 /// Uses scratch `%b_shfl_in`, `%b_shfl_out`, `%p_gt`, `%p_eq`, `%p_lti`.
 pub fn emit_warp_argmax_key_idx(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     key_reg: &str,
     idx_reg: &str,
     peer_key_reg: &str,
@@ -956,7 +968,7 @@ pub fn emit_warp_argmax_key_idx(
 /// When `broadcast_lane0` is true (e.g. `deltas` covers only `0..warp_pow2 < 32`), broadcasts lane
 /// 0's winning triple to all 32 lanes via `shfl.sync.idx.b32`.
 pub fn emit_warp_argmax_key_idx_val(
-    body: &mut Vec<String>,
+    body: &mut impl ins::EmitPtx,
     cur: (&str, &str, &str),
     peer: (&str, &str, &str),
     deltas: &[u32],

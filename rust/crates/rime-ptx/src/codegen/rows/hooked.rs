@@ -507,7 +507,7 @@ pub(crate) fn emit_program_where_preloaded(
 /// Emits 128-bit vector loads for all `preloaded` column-contiguous sides of `program` at `site`
 /// whose hardware vector (`16 / side.dtype.bytes()`) starts at `elem_idx`.
 pub(crate) fn emit_load_row_col_vector_sides(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     program: &Program,
     site: RowHookSite<'_>,
     preloaded: &[ColumnWindow],
@@ -526,7 +526,7 @@ pub(crate) fn emit_load_row_col_vector_sides(
 /// Loads any vector-aligned side chunks starting at `elem_idx` and evaluates `program` at `site`
 /// using those preloaded registers.
 pub(crate) fn emit_program_preloaded_at(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::hooks::emit::HookBody,
     program: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],

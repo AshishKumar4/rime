@@ -33,7 +33,7 @@ use crate::codegen::rows::primitives::{
     emit_nvfp4_accurate_scale_from_peak, emit_nvfp4_accurate_scale_lane,
     emit_nvfp4_scale_from_peak, emit_or_aligned_ptr, emit_results_store,
     emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_softplus_f32,
+    emit_softplus_f32, emit_shifted_exp,
     emit_subwarp_max_u32, emit_vec_global_load_matching, emit_vec_global_store_matching,
     emit_warp_argmax_key_idx_val, emit_warp_reduce_f32, finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
@@ -3416,12 +3416,6 @@ impl RouterOptions {
     }
 }
 
-fn exp_score(body: &mut Vec<String>, value: &str, dst: &str, ex2: Alu) {
-    body.emit(Line::scalar(Alu::SubF32, "%f_v", [vreg_op(value), vreg_op("%f_rmax")]));
-    body.emit(Line::scalar(Alu::MulF32, "%f_v", [vreg_op("%f_v"), ins::Operand::Imm(ins::Imm::F32(0x3fb8aa3b))]));
-    body.emit(Line::scalar(ex2, dst, [vreg_op("%f_v")]));
-}
-
 fn f32_order_key_const(v: f32) -> u32 {
     let norm = v + 0.0f32;
     if norm.is_nan() {
@@ -3817,7 +3811,7 @@ pub fn emit_router_ptx_with_options(
                     body.emit(Line::scalar(Alu::MaxF32, "%f_rmax", [vreg_op("%f_rmax"), vreg_op("%f_shfl")]));
                 }
             }
-            exp_score(body, "%f_my_val", "%f_v", ex2);
+            emit_shifted_exp(body, ex2, "%f_my_val", "%f_v", "%f_rmax", "%f_v");
             body.emit(Line::scalar(Alu::SelpF32, "%f_rsum", [vreg_op("%f_v"), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_inw")]));
             for delta in [16u32, 8, 4, 2, 1] {
                 if delta < k_pow2 {
@@ -3934,7 +3928,7 @@ pub fn emit_router_ptx_with_options(
             }
             body.emit(Line::scalar(Alu::MovF32, "%f_rsum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             for g in 0..g_cnt {
-                exp_score(&mut body, &format!("%f_c{g}"), &format!("%f_e{g}"), ex2);
+                emit_shifted_exp(&mut body, ex2, &format!("%f_c{g}"), &format!("%f_e{g}"), "%f_rmax", "%f_v");
                 body.emit(Line::scalar(Alu::SelpF32, &format!("%f_e{g}"), [vreg_op(&format!("%f_e{g}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_inw")]));
                 body.emit(Line::scalar(Alu::AddF32, "%f_rsum", [vreg_op("%f_rsum"), vreg_op(&format!("%f_e{g}"))]));
             }
@@ -4164,7 +4158,7 @@ pub fn emit_router_ptx_with_options(
             body.emit(Line::scalar(Alu::AddU32, "%r_e", [vreg_op("%r_tid"), imm(base as u64)]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_d", [vreg_op("%r_e"), vreg_op("%r_E")]));
             body.emit(Line::guarded("%p_d", true, Typed::Bra { target: "L_rsume".into() }));
-            exp_score(&mut body, &format!("%f_c{i}"), &format!("%f_e{i}"), ex2);
+            emit_shifted_exp(&mut body, ex2, &format!("%f_c{i}"), &format!("%f_e{i}"), "%f_rmax", "%f_v");
             body.emit(Line::scalar(Alu::AddF32, "%f_acc", [vreg_op("%f_acc"), vreg_op(&format!("%f_e{i}"))]));
         }
         body.emit(Line::instruction(Typed::Bra { target: "L_rsume".into() }));
@@ -4176,7 +4170,7 @@ pub fn emit_router_ptx_with_options(
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_e"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_log_row"), vreg_op("%rd_off")]));
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_ptr") }));
-        exp_score(&mut body, "%f_v", "%f_v", ex2);
+        emit_shifted_exp(&mut body, ex2, "%f_v", "%f_v", "%f_rmax", "%f_v");
         body.emit(Line::scalar(Alu::AddF32, "%f_acc", [vreg_op("%f_acc"), vreg_op("%f_v")]));
         body.emit(Line::scalar(Alu::SubU32, "%r_p", [vreg_op("%r_E"), vreg_op("%r_e")]));
         body.emit(Line::scalar(Alu::SetpLeU32, "%p_d", [vreg_op("%r_p"), imm(stride as u64)]));
@@ -4243,7 +4237,7 @@ pub fn emit_router_ptx_with_options(
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_log_row"), vreg_op("%rd_off")]));
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_ptr") }));
     if is_softmax {
-        exp_score(&mut body, "%f_v", "%f_v", ex2);
+        emit_shifted_exp(&mut body, ex2, "%f_v", "%f_v", "%f_rmax", "%f_v");
         if spec.accurate {
             body.emit(Line::scalar(Alu::DivF32, "%f_v", [vreg_op("%f_v"), vreg_op("%f_rsum")]));
         } else {
@@ -4626,7 +4620,7 @@ pub fn emit_router_ptx_with_options(
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_k"), imm(2)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_cv_base"), vreg_op("%r_soff")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%r_saddr") }));
-            exp_score(&mut body, "%f_v", "%f_v", ex2);
+            emit_shifted_exp(&mut body, ex2, "%f_v", "%f_v", "%f_rmax", "%f_v");
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_v")], addr: ins::Addr::from("%r_saddr") }));
             body.emit(Line::scalar(Alu::AddF32, "%f_rsum", [vreg_op("%f_rsum"), vreg_op("%f_v")]));
             body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
