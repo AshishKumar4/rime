@@ -491,7 +491,8 @@ fn only_the_elements_are_read_and_written() {
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: explicit_dev.done_with_host_buffer }));
     assert_eq!(values(explicit_dev.buffer), contig_host);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: explicit_dev.buffer }));
-    let bad_dev_strides = [12i64, 999, 4];
+    // Truly non-dense padded stride on a non-unit axis (`dims[0] = 2`, stride `16 != 12`) is rejected.
+    let bad_dev_strides = [16i64, 12, 4];
     let bad_dev_layout = strided_layout(&bad_dev_strides);
     let mut bad_dev_args = PJRT_Client_BufferFromHostBuffer_Args {
         struct_size: size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),

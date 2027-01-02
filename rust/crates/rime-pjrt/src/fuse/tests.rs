@@ -18372,16 +18372,14 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
     let y_edge = f64::from_bits(1.0f64.to_bits() - 1);
     let y_tails = [-y_edge, -0.999_999_999_999, -0.5, 0.5, 0.999_999_999_999, y_edge];
-    // Independent asymptotic `erfc(x)` for `x >= 5` using stdlib `f64::exp` (relative error < 1e-15).
+    // Independent stdlib-`exp` Laplace continued-fraction reference for `erfc(x)` at `x >= 5`
+    // (monotonically convergent to < 1e-15 relative error at depth 24).
     let ref_erfc_tail = |x: f64| -> f64 {
-        let inv2x2 = 0.5 / (x * x);
-        let mut term = 1.0;
-        let mut sum = 1.0;
-        for k in 1..=10 {
-            term *= -((2 * k - 1) as f64) * inv2x2;
-            sum += term;
+        let mut cf = x;
+        for k in (1..=24).rev() {
+            cf = x + (0.5 * k as f64) / cf;
         }
-        (-x * x).exp() * sum / (x * std::f64::consts::PI.sqrt())
+        (-x * x).exp() / (std::f64::consts::PI.sqrt() * cf)
     };
     let raw_tail = vec![f64_bytes(&y_tails)];
     let exec_tail = client.compile(mlir_inv_tail.as_bytes(), &[]).expect("compile f64 erf_inv tails");
