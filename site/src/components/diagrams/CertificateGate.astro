@@ -1,0 +1,225 @@
+---
+// What HiGHS hands over, the two checks it has to pass, and what each CertOutcome does with
+// the schedule (rime-algebra's extract::cert, validate::choice and validate::optimal).
+import Arrow from './Arrow.astro';
+import Diagram from './Diagram.astro';
+
+const views = { certified: 'Certified', suboptimal: 'Suboptimal', incomplete: 'Incomplete', invalid: 'Invalid' };
+const choice = ['every root chosen', 'children taken, acyclic', 'no-good cuts hold', '34-limb sum matches'];
+/** The branch tree: a split fixes one node taken or untaken, and every leaf has to close. */
+const splits = [[150, 14], [78, 52], [222, 52], [258, 90]];
+const links = [[150, 14, 78, 52], [150, 14, 222, 52], [78, 52, 40, 90], [78, 52, 114, 90], [222, 52, 186, 90], [222, 52, 258, 90], [258, 90, 226, 128], [258, 90, 288, 128]];
+const leaves = [[40, 90, 'row'], [114, 90, 'bound'], [186, 90, 'bound'], [226, 128, 'bound'], [288, 128, 'row']] as const;
+const results = {
+	certified: { tone: 'ice', title: 'Runs, proved cheapest', text: 'No rooted acyclic DAG in the search space costs less.', flag: 'certified_global = true' },
+	suboptimal: { tone: 'violet', title: 'Replaced', text: 'The certifier found a cheaper DAG, and that one takes its place.', flag: '' },
+	incomplete: { tone: 'amber', title: 'Runs, still the fastest known', text: 'The proof budget ran out with a leaf open. The schedule is valid and stays.', flag: 'certified_global = false' },
+	invalid: { tone: 'coral', title: 'Rejected', text: 'A malformed choice or certificate stops here.', flag: '' },
+};
+---
+
+<Diagram views={views} view="certified" label="HiGHS, about 150,000 lines of C++ outside the trusted base, proposes a choice of nodes and scaled-integer duals. check_choice, proved in Lean, checks the choice in time linear in the graph: roots chosen, children taken, acyclic, cuts hold, exact cost matches. check_optimal, also proved in Lean, walks a branch tree in which every leaf must cite a broken row or an exact bound. Certified: every leaf closes and the schedule runs as the proved cheapest. Suboptimal: a cheaper DAG was found and replaces it. Incomplete: a leaf is still open when the budget ends, and the faster valid schedule is kept with certified_global false. Invalid: a malformed choice or certificate is rejected.">
+	<div class="gate">
+		<section class="box hatched solver amber">
+			<p class="title">HiGHS</p>
+			<p>~150k lines of C++</p>
+			<p class="toned">outside the trusted base</p>
+			<p class="sends"><span class="chip amber">choice</span> <span class="chip amber">integer duals</span></p>
+		</section>
+
+		<Arrow to="right" tone="amber" />
+
+		<section class="checks">
+			<div class="box ice check first">
+				<p class="title"><span class="mono">check_choice</span><span class="mute">O(|V| + |E|)</span></p>
+				<ul>{choice.map((item, i) => <li class:list={[{ fails: i === 1 }]}><i aria-hidden="true" />{item}</li>)}</ul>
+			</div>
+			<Arrow tone="ice" class="between" />
+			<div class="box ice check second">
+				<p class="title"><span class="mono">check_optimal</span><span class="mute">O(|E|) a leaf</span></p>
+				<svg viewBox="0 0 320 146" aria-hidden="true">
+					{links.map(([x1, y1, x2, y2]) => <path class="wire link" d={`M${x1} ${y1}L${x2} ${y2}`} />)}
+					{splits.map(([x, y]) => <circle class="split" cx={x} cy={y} r="5" />)}
+					{leaves.map(([x, y, kind], i) => (
+						<g class={`leaf leaf-${i}`} style={`--i: ${i}`}>
+							{kind === 'row' ? <rect x={x - 8} y={y - 8} width="16" height="16" rx="3" /> : <circle cx={x} cy={y} r="9" />}
+							<path class="tick" d={`M${x - 3.6} ${y + 0.4}l2.7 2.8 4.8 -5.8`} />
+						</g>
+					))}
+					<text class="mute" x="0" y="122">■ a row is broken</text>
+					<text class="mute" x="0" y="141">● a bound ≥ its cost</text>
+				</svg>
+			</div>
+			<p class="proved"><span>proved in Lean 4, extracted from the shipping Rust</span></p>
+		</section>
+
+		<Arrow to="right" class="out" />
+
+		<section class="results">
+			{Object.entries(results).map(([key, { tone, title, text, flag }]) => (
+				<div class:list={['box', 'result', tone, `is-${key}`]}>
+					<p class="title">{title}</p>
+					<p>{text}</p>
+					{flag && <p class="flag mono">{flag}</p>}
+				</div>
+			))}
+		</section>
+	</div>
+</Diagram>
+
+<style>
+	.gate {
+		display: grid;
+	}
+	@container (min-width: 38rem) {
+		.gate {
+			grid-template-columns: 9.6rem auto minmax(0, 1fr) auto 10.2rem;
+			align-items: center;
+		}
+	}
+	.title {
+		display: flex;
+		justify-content: space-between;
+		gap: 0.5rem;
+		font-size: 0.92rem;
+		font-weight: 600;
+	}
+	.title .mute {
+		font-weight: 400;
+		font-size: 0.76rem;
+		align-self: center;
+		white-space: nowrap;
+	}
+	.solver .toned {
+		color: var(--tone);
+	}
+	.sends {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+		margin-top: 0.7rem;
+	}
+	.checks {
+		position: relative;
+		padding: 0.7rem 0.7rem 0;
+		border: 1px solid color-mix(in srgb, var(--ice) 45%, transparent);
+		border-radius: 0.8rem;
+	}
+	.proved {
+		padding: 0.6rem 0 0.65rem;
+		color: var(--ice);
+		font-size: 0.74rem;
+		text-align: center;
+	}
+	.check {
+		transition: opacity 260ms ease;
+	}
+	.check ul {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 0.2rem 0.75rem;
+		margin-top: 0.45rem;
+		font-size: 0.77rem;
+	}
+	.check li {
+		display: flex;
+		gap: 0.4rem;
+		align-items: baseline;
+	}
+	.check li i {
+		flex: none;
+		width: 0.58rem;
+		height: 0.34rem;
+		border: solid var(--ice);
+		border-width: 0 0 1.75px 1.75px;
+		rotate: -47deg;
+		translate: 0 -0.16rem;
+	}
+	:global([data-view='invalid']) .fails {
+		color: var(--coral);
+		text-decoration: line-through;
+	}
+	:global([data-view='invalid']) .fails i {
+		width: 0.55rem;
+		height: 0.55rem;
+		border: 0;
+		rotate: 45deg;
+		translate: 0 0.04rem;
+		background: linear-gradient(var(--coral), var(--coral)) center / 100% 1.75px no-repeat, linear-gradient(var(--coral), var(--coral)) center / 1.75px 100% no-repeat;
+	}
+	svg:not(.arrow) {
+		width: 100%;
+		max-width: 21rem;
+		margin: 0.6rem auto 0;
+	}
+	.split {
+		fill: var(--card);
+		stroke: var(--ice);
+		stroke-width: 1.5;
+	}
+	.leaf :is(rect, circle) {
+		fill: var(--ice);
+		transition: fill 260ms ease, stroke 260ms ease;
+		stroke: var(--ice);
+		stroke-width: 1.5;
+	}
+	.tick {
+		fill: none;
+		stroke: var(--card);
+		stroke-width: 2;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+	:global([data-view='incomplete']) .leaf-3 circle {
+		fill: var(--card);
+		stroke: var(--amber);
+		stroke-dasharray: 3 3;
+	}
+	:global([data-view='incomplete']) .leaf-3 .tick,
+	:global([data-view='suboptimal']) .leaf-3 .tick {
+		opacity: 0;
+	}
+	:global([data-view='suboptimal']) .leaf-3 circle {
+		fill: var(--violet);
+		stroke: var(--violet);
+	}
+	:global([data-view='invalid']) :is(.second, .between) {
+		opacity: 0.32;
+	}
+	.results {
+		display: grid;
+	}
+	.result {
+		grid-area: 1 / 1;
+		align-self: center;
+		visibility: hidden;
+		opacity: 0;
+		transition: opacity 260ms ease;
+	}
+	.result p + p {
+		margin-top: 0.3rem;
+	}
+	.flag {
+		color: var(--tone);
+		font-size: 0.72rem;
+	}
+	:global([data-view='certified']) .is-certified,
+	:global([data-view='suboptimal']) .is-suboptimal,
+	:global([data-view='incomplete']) .is-incomplete,
+	:global([data-view='invalid']) .is-invalid {
+		visibility: visible;
+		opacity: 1;
+	}
+	:global([data-view='certified']) .out {
+		--tone: var(--ice);
+	}
+	:global([data-view='suboptimal']) .out {
+		--tone: var(--violet);
+	}
+	:global([data-view='incomplete']) .out {
+		--tone: var(--amber);
+	}
+	:global([data-view='invalid']) .out {
+		--tone: var(--coral);
+	}
+</style>

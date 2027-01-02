@@ -1,0 +1,213 @@
+---
+// A 128-byte by 8-row tile of shared memory, and where one column's eight reads land. An atom
+// is 16 bytes, four 4-byte banks wide, so a row holds eight bank groups. B128 puts atom a of
+// row r in group a ^ r (rime-cute's SwizzleMode::B128).
+import Diagram from './Diagram.astro';
+
+const views = { plain: 'Row-major', swizzled: 'B128 swizzle' };
+const eight = [0, 1, 2, 3, 4, 5, 6, 7];
+const column = 5;
+---
+
+<Diagram views={views} view="swizzled" label="An 8 by 8 tile of 16-byte atoms in shared memory. Row-major, the eight rows of a column all sit in one group of four banks, so a tensor core's read of the column takes eight turns. Swizzled, atom a of row r sits in group a XOR r, so the eight rows land in eight different groups and are read in one turn.">
+	<div class="swizzle" data-swizzle style={`--column: ${column}`}>
+		<div class="tile">
+			<span class="mute side">atom</span>
+			{eight.map((atom) => (
+				<button type="button" class="num" data-atom={atom} aria-pressed={String(atom === column)} aria-label={`Read atom ${atom}`}>{atom}</button>
+			))}
+			{eight.map((row) => (
+				<>
+					<span class="num mute side">row {row}</span>
+					{eight.map((atom) => (
+						<span class:list={['cell', 'num', { read: atom === column }]} data-row={row} data-cell={atom}>
+							<span class="plain">{atom}</span><span class="swizzled">{atom ^ row}</span>
+						</span>
+					))}
+				</>
+			))}
+		</div>
+
+		<div class="banks">
+			<p class="turns mute num"><span class="side">turn</span>{eight.map((turn) => <span>{turn + 1}</span>)}</p>
+			<div class="lanes">
+				{eight.map((group) => (
+					<>
+						<span class="num mute side">group {group}</span>
+						<span class="lane" />
+					</>
+				))}
+				<div class="reads">
+					{eight.map((row) => <i class="num" data-read={row} style={`--row: ${row}; --group: ${column ^ row}`}>{row}</i>)}
+				</div>
+			</div>
+			<p class="verdict"><span class="plain coral"><b>8 turns</b> eight reads, one bank group</span><span class="swizzled ice"><b>1 turn</b> eight reads, eight bank groups</span></p>
+			<p class="formula mono"><span class="plain">group = atom</span><span class="swizzled">group = atom ^ row</span></p>
+		</div>
+	</div>
+</Diagram>
+
+<script>
+	for (const root of document.querySelectorAll<HTMLElement>('[data-swizzle]')) {
+		const picks = [...root.querySelectorAll<HTMLElement>('[data-atom]')];
+		const read = (column: number) => {
+			root.style.setProperty('--column', String(column));
+			for (const pick of picks) pick.setAttribute('aria-pressed', String(Number(pick.dataset.atom) === column));
+			for (const cell of root.querySelectorAll<HTMLElement>('[data-cell]')) cell.classList.toggle('read', Number(cell.dataset.cell) === column);
+			for (const token of root.querySelectorAll<HTMLElement>('[data-read]')) token.style.setProperty('--group', String(column ^ Number(token.dataset.read)));
+		};
+		for (const pick of picks) pick.addEventListener('click', () => read(Number(pick.dataset.atom)));
+		for (const cell of root.querySelectorAll<HTMLElement>('[data-cell]')) cell.addEventListener('click', () => read(Number(cell.dataset.cell)));
+	}
+</script>
+
+<style>
+	.swizzle {
+		display: grid;
+		gap: 1.5rem;
+	}
+	@container (min-width: 38rem) {
+		.swizzle {
+			grid-template-columns: 1fr 1fr;
+			gap: 2.25rem;
+		}
+	}
+	.tile {
+		display: grid;
+		grid-template-columns: 2.6rem repeat(8, minmax(0, 1fr));
+		grid-template-rows: 1.9rem;
+		grid-auto-rows: 2rem;
+		gap: 3px;
+		align-items: center;
+		text-align: center;
+	}
+	.side {
+		font-size: 0.72rem;
+		text-align: left;
+		white-space: nowrap;
+	}
+	.tile button {
+		height: 100%;
+		padding: 0;
+		border: 1px solid transparent;
+		border-radius: 0.3rem;
+		background: none;
+		color: var(--mute);
+		font: 500 0.8rem var(--sl-font);
+		cursor: pointer;
+	}
+	.tile button:hover {
+		border-color: var(--edge);
+	}
+	.tile button[aria-pressed='true'] {
+		background: color-mix(in srgb, var(--ice) 20%, var(--card));
+		color: var(--ink);
+	}
+	.cell {
+		position: relative;
+		height: 100%;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.3rem;
+		background: var(--card);
+		color: var(--mute);
+		cursor: pointer;
+		transition: background 200ms ease, border-color 200ms ease;
+	}
+	.cell > span {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-content: center;
+	}
+	.cell.read {
+		border-color: var(--read);
+		background: color-mix(in srgb, var(--read) 24%, var(--card));
+		color: var(--ink);
+		font-weight: 650;
+	}
+	.swizzle {
+		--read: var(--ice);
+	}
+	:global([data-view='plain']) .swizzle {
+		--read: var(--coral);
+	}
+	.plain,
+	.swizzled {
+		transition: opacity 220ms ease;
+	}
+	:global([data-view='plain']) .swizzled,
+	:global([data-view='swizzled']) .plain {
+		opacity: 0;
+	}
+	.lanes {
+		--lane: 2rem;
+		position: relative;
+		display: grid;
+		grid-template-columns: 3.3rem minmax(0, 1fr);
+		grid-auto-rows: var(--lane);
+		gap: 3px;
+		align-items: center;
+		text-align: center;
+	}
+	.lane {
+		height: 100%;
+		border-radius: 0.3rem;
+		background: color-mix(in srgb, var(--edge) 16%, transparent);
+	}
+	.reads {
+		position: absolute;
+		inset: 0 0 0 calc(3.3rem + 3px);
+		pointer-events: none;
+	}
+	.reads i {
+		position: absolute;
+		display: grid;
+		place-content: center;
+		width: calc(12.5% - 4px);
+		height: calc(var(--lane) - 6px);
+		margin: 3px 2px;
+		border-radius: 0.25rem;
+		background: var(--read);
+		color: var(--rime-surface);
+		font-style: normal;
+		font-weight: 650;
+		left: 0;
+		top: calc(var(--group) * (var(--lane) + 3px));
+		transition: left 480ms cubic-bezier(0.3, 0.8, 0.3, 1), top 480ms cubic-bezier(0.3, 0.8, 0.3, 1), background 200ms ease;
+	}
+	:global([data-view='plain']) .reads i {
+		left: calc(var(--row) * 12.5%);
+		top: calc(var(--column) * (var(--lane) + 3px));
+	}
+	.turns {
+		display: grid;
+		grid-template-columns: calc(3.3rem + 3px) repeat(8, 1fr);
+		height: calc(1.9rem + 3px);
+		align-items: center;
+		font-size: 0.72rem;
+		text-align: center;
+	}
+	.verdict,
+	.formula {
+		display: grid;
+		margin: 0.8rem 0 0 calc(3.3rem + 5px);
+	}
+	.formula {
+		margin-top: 0.15rem;
+		color: var(--mute);
+	}
+	.verdict > *,
+	.formula > * {
+		grid-area: 1 / 1;
+	}
+	.verdict b {
+		margin-right: 0.45rem;
+		color: var(--tone);
+		font-size: 1rem;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.reads i {
+			transition: none;
+		}
+	}
+</style>

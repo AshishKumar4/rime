@@ -1,0 +1,275 @@
+---
+// The five readings of the startup probe as sliders, and what they do to two schedules for
+// the same region: work stretches by the parts it waits on, each launch costs the measured gap.
+import { CATALOG, PLOT, SCALE, SCHEDULES, THROTTLED, gaps, line, seconds, slope, work, type Node } from '../../diagrams/probe';
+import Diagram from './Diagram.astro';
+
+const readings = [
+	{ part: 'clock', name: 'SM clock, sustained' },
+	{ part: 'dram', name: 'HBM streaming' },
+	{ part: 'l2', name: 'L2, resident' },
+	{ part: 'tensor', name: '16-bit tensor rate' },
+] as const;
+const node = THROTTLED;
+const schedules = Object.entries(SCHEDULES);
+const best = (at: Node) => (seconds(SCHEDULES.split, at) < seconds(SCHEDULES.fused, at) ? 'split' : 'fused');
+const share = (microseconds: number) => `${(100 * microseconds) / SCALE}%`;
+const log = (ratio: number) => `${50 + 25 * Math.log2(ratio)}%`;
+---
+
+<Diagram label={`A two-second probe reads the node's sustained SM clock, HBM, L2 and 16-bit tensor rates beside the datasheet, and its launch gap. The first four stretch each schedule's work, a slope; the launch gap adds once per launch, an intercept. At datasheet speed four separate kernels take ${seconds(SCHEDULES.split, CATALOG).toFixed(1)} microseconds and one fused kernel ${seconds(SCHEDULES.fused, CATALOG).toFixed(1)}. On the throttled node they take ${seconds(SCHEDULES.split, node).toFixed(1)} and ${seconds(SCHEDULES.fused, node).toFixed(1)}, so the fused kernel wins.`}>
+	<div class="probe" data-probe-node data-best={best(node)}>
+		<div class="readings">
+			<p class="switch">
+				<button type="button" class="preset" data-preset="catalog">Datasheet</button>
+				<button type="button" class="preset" data-preset="node">After the probe</button>
+			</p>
+			{readings.map(({ part, name }) => (
+				<label class="ice">
+					<span>{name}</span>
+					<output class="num" data-read={part}>{node[part].toFixed(2)}×</output>
+					<input type="range" data-part={part} min="-2" max="2" step="0.01" value={Math.log2(node[part])} style={`--at: ${log(node[part])}`} />
+				</label>
+			))}
+			<p class="ends mute num"><span>0.25×</span><span>datasheet</span><span>4×</span></p>
+			<label class="amber gap">
+				<span>Launch gap</span>
+				<output class="num" data-read="gap">{node.gap.toFixed(2)} µs</output>
+				<input type="range" data-part="gap" min="0.2" max="4" step="0.01" value={node.gap} style={`--at: ${(100 * (node.gap - 0.2)) / 3.8}%`} />
+			</label>
+		</div>
+
+		<div class="prices">
+			<div class="plot">
+				<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+					<path class="wire sheet" d={line(SCHEDULES.split, CATALOG)}></path>
+					<path class="wire live" data-line d={line(SCHEDULES.split, node)}></path>
+				</svg>
+				<span class="tag mute" style="--x: 0.6rem; --y: 0.4rem">time on this node</span>
+				<span class="tag mute" style="--x: calc(100% - 6.6rem); --y: calc(100% - 1.5rem)">datasheet work</span>
+				<span class="tag amber num" data-intercept style={`--x: 0.6rem; --y: calc(${100 - (100 * gaps(SCHEDULES.split, node)) / PLOT.up}% - 2.85rem)`}>4 gaps, {gaps(SCHEDULES.split, node).toFixed(1)} µs</span>
+				<span class="tag ice num slope" data-slope style={`--x: 56%; --y: calc(${100 - (100 * (gaps(SCHEDULES.split, node) + slope(SCHEDULES.split, node) * PLOT.across * 0.56)) / PLOT.up}% - 2rem)`}>slope {slope(SCHEDULES.split, node).toFixed(2)}</span>
+			</div>
+			<ul class="schedules">
+				{schedules.map(([key, schedule]) => (
+					<li data-schedule={key}>
+						<p><b>{schedule.name}</b><span class="num" data-total>{seconds(schedule, node).toFixed(1)} µs</span></p>
+						<div class="bar">
+							<i class="work" data-work style={`width: ${share(work(schedule, node))}`} />
+							{Array.from({ length: schedule.launches }, () => <i class="launch" data-gap style={`width: ${share(node.gap)}`} />)}
+						</div>
+						<div class="bar sheet-bar"><i data-sheet style={`width: ${share(seconds(schedule, CATALOG))}`} /></div>
+					</li>
+				))}
+			</ul>
+			<p class="keys"><span class="ice"><i></i>work</span><span class="amber"><i></i>launch gaps</span><span class="thin"><i></i>datasheet price</span></p>
+		</div>
+	</div>
+</Diagram>
+
+<script>
+	import { CATALOG, PLOT, SCALE, SCHEDULES, THROTTLED, gaps, line, seconds, slope, work, type Node } from '../../diagrams/probe';
+
+	for (const root of document.querySelectorAll<HTMLElement>('[data-probe-node]')) {
+		const node: Node = { ...THROTTLED };
+		const inputs = [...root.querySelectorAll<HTMLInputElement>('input')];
+		const find = (selector: string, within: Element = root) => within.querySelector<HTMLElement>(selector)!;
+		const draw = () => {
+			for (const input of inputs) {
+				const part = input.dataset.part as keyof Node;
+				input.value = String(part === 'gap' ? node.gap : Math.log2(node[part]));
+				input.style.setProperty('--at', `${(100 * (input.valueAsNumber - Number(input.min))) / (Number(input.max) - Number(input.min))}%`);
+				find(`[data-read='${part}']`).textContent = part === 'gap' ? `${node.gap.toFixed(2)} µs` : `${node[part].toFixed(2)}×`;
+			}
+			const { split, fused } = SCHEDULES;
+			const top = (microseconds: number) => 100 - (100 * microseconds) / PLOT.up;
+			const wide = Math.max(SCALE, seconds(split, node), seconds(fused, node));
+			find('[data-line]').setAttribute('d', line(split, node));
+			find('[data-intercept]').textContent = `4 gaps, ${gaps(split, node).toFixed(1)} µs`;
+			find('[data-intercept]').style.setProperty('--y', `calc(${top(gaps(split, node))}% - 2.85rem)`);
+			find('[data-slope]').textContent = `slope ${slope(split, node).toFixed(2)}`;
+			find('[data-slope]').style.setProperty('--y', `calc(${Math.max(14, top(gaps(split, node) + slope(split, node) * PLOT.across * 0.56))}% - 2rem)`);
+			for (const [key, schedule] of Object.entries(SCHEDULES)) {
+				const item = find(`[data-schedule='${key}']`);
+				find('[data-total]', item).textContent = `${seconds(schedule, node).toFixed(1)} µs`;
+				find('[data-work]', item).style.width = `${(100 * work(schedule, node)) / wide}%`;
+				for (const gap of item.querySelectorAll<HTMLElement>('[data-gap]')) gap.style.width = `${(100 * node.gap) / wide}%`;
+				find('[data-sheet]', item).style.width = `${(100 * seconds(schedule, CATALOG)) / wide}%`;
+			}
+			root.dataset.best = seconds(split, node) < seconds(fused, node) ? 'split' : 'fused';
+		};
+		for (const input of inputs) {
+			input.addEventListener('input', () => {
+				const part = input.dataset.part as keyof Node;
+				node[part] = part === 'gap' ? input.valueAsNumber : 2 ** input.valueAsNumber;
+				draw();
+			});
+		}
+		for (const button of root.querySelectorAll<HTMLElement>('[data-preset]')) {
+			button.addEventListener('click', () => {
+				Object.assign(node, button.dataset.preset === 'catalog' ? CATALOG : THROTTLED);
+				draw();
+			});
+		}
+	}
+</script>
+
+<style>
+	.probe {
+		display: grid;
+		gap: 1.5rem;
+	}
+	@container (min-width: 38rem) {
+		.probe {
+			grid-template-columns: 15rem minmax(0, 1fr);
+			gap: 1.75rem;
+		}
+	}
+	.switch {
+		display: flex;
+		gap: 0.4rem;
+		margin-bottom: 0.9rem;
+	}
+	.preset {
+		flex: 1;
+		min-height: 2rem;
+		padding: 0.2rem 0.5rem;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.45rem;
+		background: var(--card);
+		color: var(--soft);
+		font: 500 0.8rem/1.3 var(--sl-font);
+		cursor: pointer;
+	}
+	.preset:hover {
+		border-color: var(--ice);
+		color: var(--ink);
+	}
+	@media (scripting: none) {
+		.switch {
+			display: none;
+		}
+	}
+	label {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		margin-bottom: 0.3rem;
+	}
+	label input {
+		grid-column: 1 / -1;
+	}
+	output {
+		font-weight: 600;
+		color: var(--tone);
+	}
+	.ends {
+		display: flex;
+		justify-content: space-between;
+		margin-top: -0.35rem;
+		font-size: 0.7rem;
+	}
+	.gap {
+		margin: 0.9rem 0 0;
+	}
+	.plot {
+		height: 11rem;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.5rem;
+		background: var(--card);
+		overflow: hidden;
+	}
+	.tag.mute {
+		color: var(--mute);
+	}
+	.tag {
+		font-size: 0.76rem;
+	}
+	.tag:not(.mute) {
+		font-weight: 600;
+	}
+	.slope {
+		translate: -100%;
+	}
+	.sheet {
+		stroke: var(--mute);
+		stroke-dasharray: 4 5;
+	}
+	.live {
+		stroke: var(--ice);
+		stroke-width: 2.5;
+	}
+	.schedules {
+		display: grid;
+		gap: 0.8rem;
+		margin-top: 1rem;
+	}
+	.schedules p {
+		display: flex;
+		justify-content: space-between;
+		margin-bottom: 0.3rem;
+		color: var(--soft);
+	}
+	.schedules b {
+		font-weight: 500;
+	}
+	.bar {
+		display: flex;
+		height: 0.85rem;
+	}
+	.bar i {
+		flex: none;
+	}
+	.work {
+		border-radius: 0.2rem 0 0 0.2rem;
+		background: color-mix(in srgb, var(--ice) 45%, var(--card));
+	}
+	.launch {
+		border-left: 1.5px solid var(--rime-surface);
+		background: color-mix(in srgb, var(--amber) 60%, var(--card));
+	}
+	.sheet-bar {
+		height: 3px;
+		margin-top: 3px;
+	}
+	.sheet-bar i {
+		background: var(--mute);
+	}
+	[data-best='split'] [data-schedule='split'] .work,
+	[data-best='fused'] [data-schedule='fused'] .work {
+		background: var(--ice);
+	}
+	[data-best='split'] [data-schedule='split'] p,
+	[data-best='fused'] [data-schedule='fused'] p {
+		color: var(--ice);
+	}
+	[data-best='split'] [data-schedule='split'] b,
+	[data-best='fused'] [data-schedule='fused'] b {
+		font-weight: 650;
+	}
+	[data-best='split'] [data-schedule='split'] .launch,
+	[data-best='fused'] [data-schedule='fused'] .launch {
+		background: var(--amber);
+	}
+	.keys {
+		display: flex;
+		gap: 1rem;
+		margin-top: 0.8rem;
+		color: var(--mute);
+		font-size: 0.76rem;
+	}
+	.keys span {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.keys i {
+		width: 0.85rem;
+		height: 0.55rem;
+		border-radius: 0.12rem;
+		background: var(--tone);
+	}
+	.thin i {
+		height: 3px;
+		background: var(--mute);
+	}
+</style>

@@ -3,9 +3,11 @@ title: Verification and checks
 description: "What Rime proves and to what depth: Level 1 proofs on extracted Rust (Lean 4) and production unsafe boundaries (Verus), Level 2 model and concrete-kernel proofs, and Level 3 empirical verification."
 ---
 
+import TrustStack from '../../../components/diagrams/TrustStack.astro';
+
 Rime verifies properties directly on the shipping Rust implementation, separating guarantees proved on extracted production code from model-level lemmas and empirical tests. Four automated gates run on every CI commit, plus on-demand Spock protocol models.
 
-<!-- ILLUSTRATION: Rime Verification Stack & Trust Boundary - Layered diagram separating Level 1 extracted shipping Rust (Charon+Aeneas -> Lean 4) and Verus production unsafe boundaries from Level 2 formal models/concrete kernel and Level 3 empirical checks (ptxas, audit_protocol, Miri, Kani, nvgpu-lean), with untrusted HiGHS sitting outside the TCB behind Lean-proved check_choice and check_optimal. -->
+<TrustStack />
 
 ## Level 1: Proved on extracted production Rust (`tools/aeneas_lean.sh`)
 

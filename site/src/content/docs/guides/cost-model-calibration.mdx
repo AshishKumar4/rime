@@ -3,6 +3,10 @@ title: Physics-bounded cost model and calibration
 description: Why Rime combines exact hardware lower bounds, 34-limb ExactSum arithmetic, bounded learned residuals, nvgpu-lean SASS cycle tie-breaking, and 2-second online silicon calibration.
 ---
 
+import BoundedResidual from '../../../components/diagrams/BoundedResidual.astro';
+import Finalists from '../../../components/diagrams/Finalists.astro';
+import SiliconProbe from '../../../components/diagrams/SiliconProbe.astro';
+
 An exact MILP extractor is only as useful as the cost model feeding it. If a cost model predicts impossible runtimes or breaks ties arbitrarily, exact optimization simply finds the buggiest corner of the predictor. `rime-facts` solves this by anchoring every runtime prediction to exact hardware physics, constraining learned residuals strictly inside safe bounds, using `nvgpu-lean` as an off-GPU SASS cycle oracle for close finalists, and calibrating to live silicon in two seconds at startup.
 
 ## Why black-box ML fails and textbook rooflines fall short
@@ -39,7 +43,7 @@ Instead of raw shapes or raw `ptxas` covariates (which degraded held-out regret 
   $$\delta = B \cdot \tanh(\text{raw} / B)$$
   so out-of-distribution subgraphs never overflow, explode, or emit NaN/Inf.
 
-<!-- ILLUSTRATION: Physics Floor vs Bounded Residual vs Black-Box ML - Interactive curve showing an unconstrained black-box ML predictor extrapolating illegally below the speed-of-light physics floor on unseen shapes, contrasted with Rime's max(physics_floor, roofline * exp(bound * tanh(r / bound))) staying strictly physical with conformal uncertainty intervals. -->
+<BoundedResidual />
 
 ## Three roles of `nvgpu-lean` inside Rime's cost stack
 
@@ -50,7 +54,7 @@ Instead of raw shapes or raw `ptxas` covariates (which degraded held-out regret 
    $$\tau_{\text{post}} = \tau_{\text{prior}} + \tau_{\text{oracle}}, \qquad \mu_{\text{post}} = \frac{\tau_{\text{prior}}\mu_{\text{prior}} + \tau_{\text{oracle}}\mu_{\text{oracle}}}{\tau_{\text{post}}}$$
 3. **Synthetic calibration data for new architectures:** `nvgpu-lean` generates cycle-accurate timing receipts across Blackwell (`sm_100a`/`sm_103a`) and Hopper (`sm_90a`) geometries off-GPU so new chips start calibrated before scarce physical hardware is even provisioned.
 
-<!-- ILLUSTRATION: Bayesian Finalist Pruning with nvgpu-lean SASS Oracle - Distribution plot of candidate runtime posteriors (log_mu, log_sigma) showing clearly dominated schedules pruned immediately while two overlapping finalists are dispatched to nvgpu-lean tsim and resolved via precision-weighted Bayesian fusion. -->
+<Finalists />
 
 ## Two-second online silicon calibration (`rime-facts::online_cal`)
 
@@ -70,7 +74,7 @@ $$t_{\text{adj}} = t_{\text{work}} \cdot m_{\text{node}} + N_{\text{launches}} \
 
 That separation matters directly for fusion: on a node with a slower host launch gap or throttled HBM, the calibration automatically raises the value of fusing small kernels without retraining a single tree weight.
 
-<!-- ILLUSTRATION: 2-Second Online Silicon Probe Adapting to a Live GPU - Before/after node calibration graphic showing a 2-second startup probe measuring sustained SM clock, HBM, L2, tensor rate, and launch gap, shifting compute/memory work slopes independently from fixed launch-gap intercepts on a throttled or unseen SKU. -->
+<SiliconProbe />
 
 ## Next
 

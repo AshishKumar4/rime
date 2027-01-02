@@ -1,0 +1,254 @@
+---
+// The price of a schedule over shapes: max(floor, roofline · exp(B · tanh(r / B))) beside the
+// same residual left loose. Drag the shape past the ones the model was fitted on.
+import { CAP, DEVIATIONS, REACH, SEEN, bend, blackBox, capped, estimate, floor, height, interval, raw, roofline } from '../../diagrams/residual';
+import Diagram from './Diagram.astro';
+
+const shapes = Array.from({ length: 101 }, (_, i) => i / 100);
+const line = (at: (shape: number) => number) => `M${shapes.map((shape) => `${100 * shape} ${height(at(shape)).toFixed(2)}`).join('L')}`;
+const band = (deviations: number) => {
+	const edges = shapes.map((shape) => interval(shape, deviations));
+	const side = (k: number) => edges.map((edge, i) => `${i} ${height(edge[k]).toFixed(2)}`);
+	return `M${side(1).join('L')}L${side(0).reverse().join('L')}Z`;
+};
+// The timings the residual was fitted on, either side of its own curve.
+const timings = Array.from({ length: 15 }, (_, i) => {
+	const shape = SEEN[0] + ((SEEN[1] - SEEN[0]) * (i + 0.5)) / 15;
+	return [shape, blackBox(shape) + 0.1 * Math.sin(i * 2.4)];
+});
+const bends = Array.from({ length: 81 }, (_, i) => bend(REACH * (i / 40 - 1)).map((v) => v.toFixed(2)).join(' '));
+const start = 0.9;
+const against = (seconds: number, shape: number) => `${Math.exp(seconds - floor(shape)).toFixed(2)}×`;
+---
+
+<Diagram label="Predicted time against shape. A black-box predictor follows the timings where it was trained, then falls below the floor the hardware sets, predicting a time no GPU can reach. Rime's estimate takes the same residual, caps it at B times tanh of r over B, multiplies the roofline by its exponential and takes the larger of that and the floor, so it and its 80% and 95% intervals stay at or above the floor.">
+	<div class="residual" data-residual>
+		<div class="main">
+			<div class="plot chart">
+				<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+					<rect class="seen" x={100 * SEEN[0]} y="0" width={100 * (SEEN[1] - SEEN[0])} height="100"></rect>
+					<path class="never" d={`${line(floor)}L100 100L0 100Z`}></path>
+					<path class="band" d={band(DEVIATIONS[95])}></path>
+					<path class="band" d={band(DEVIATIONS[80])}></path>
+					<path class="wire roof" d={line(roofline)}></path>
+					<path class="wire bare" d={line(blackBox)}></path>
+					<path class="wire held" d={line(estimate)}></path>
+					<path class="wire ground" d={line(floor)}></path>
+					<path class="wire probe" data-probe d={`M${100 * start} 0V100`}></path>
+				</svg>
+				{timings.map(([shape, seconds]) => <i class="timing" style={`left: ${100 * shape}%; top: ${height(seconds)}%`} />)}
+				<i class="dot ice" data-held style={`--x: ${100 * start}%; --y: ${height(estimate(start))}%`}></i>
+				<i class="dot coral" data-bare style={`--x: ${100 * start}%; --y: ${height(blackBox(start))}%`}></i>
+				<span class="tag mute" style="--x: 0.6rem; --y: 0.45rem">log time</span>
+				<span class="tag mute" style={`--x: ${100 * SEEN[0] + 1.5}%; --y: calc(100% - 1.6rem)`}>shapes it trained on</span>
+				<span class="tag never-tag" style="--y: 79%">faster than the hardware</span>
+			</div>
+			<label class="slide"><span>Shape</span><input type="range" min="0.03" max="0.985" step="0.005" value={start} style={`--at: ${(100 * (start - 0.03)) / 0.955}%`} /></label>
+		</div>
+
+		<div class="side">
+			<ul class="key">
+				<li class="ice"><i class="stroke"></i>Rime, with its 80% and 95% intervals</li>
+				<li class="coral"><i class="stroke"></i>the residual left loose</li>
+				<li><i class="stroke dashed"></i>roofline</li>
+				<li class="violet"><i class="stroke"></i>physics floor</li>
+			</ul>
+			<div class="plot cap">
+				<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+					<path class="wire limit" d="M0 16H100M0 84H100"></path>
+					<path class="wire axis" d="M0 50H100M50 0V100"></path>
+					<path class="wire loose" d={`M${50 - (50 * CAP * (50 / 34)) / REACH} 100L${50 + (50 * CAP * (50 / 34)) / REACH} 0`}></path>
+					<path class="wire bent" d={`M${bends.join('L')}`}></path>
+				</svg>
+				<i class="dot ice" data-bend style={`--x: ${bend(raw(start))[0]}%; --y: ${bend(raw(start))[1]}%`}></i>
+				<span class="tag mono" style="--x: 0.5rem; --y: 0">+B</span>
+				<span class="tag mono" style="--x: 0.5rem; --y: calc(84% + 0.1rem)">−B</span>
+				<span class="tag mono" style="--x: calc(100% - 6.9rem); --y: 65%">B · tanh(r / B)</span>
+			</div>
+			<dl class="num">
+				<div><dt>residual r</dt><dd data-out="raw">{raw(start).toFixed(2)}</dd></div>
+				<div><dt>capped</dt><dd data-out="capped">{capped(raw(start)).toFixed(2)}</dd></div>
+				<div class="coral"><dt>loose, over the floor</dt><dd data-out="bare">{against(blackBox(start), start)}</dd></div>
+				<div class="ice"><dt>Rime, over the floor</dt><dd data-out="held">{against(estimate(start), start)}</dd></div>
+			</dl>
+		</div>
+	</div>
+</Diagram>
+
+<script>
+	import { bend, blackBox, capped, estimate, floor, height, raw } from '../../diagrams/residual';
+
+	for (const root of document.querySelectorAll<HTMLElement>('[data-residual]')) {
+		const input = root.querySelector('input')!;
+		const probe = root.querySelector('[data-probe]')!;
+		const out = (name: string) => root.querySelector(`[data-out='${name}']`)!;
+		const put = (name: string, x: number, y: number) => {
+			const dot = root.querySelector<HTMLElement>(`[data-${name}]`)!;
+			dot.style.setProperty('--x', `${x}%`);
+			dot.style.setProperty('--y', `${y}%`);
+		};
+		const draw = () => {
+			const shape = input.valueAsNumber;
+			input.style.setProperty('--at', `${(100 * (shape - Number(input.min))) / (Number(input.max) - Number(input.min))}%`);
+			probe.setAttribute('d', `M${100 * shape} 0V100`);
+			put('held', 100 * shape, height(estimate(shape)));
+			put('bare', 100 * shape, height(blackBox(shape)));
+			put('bend', ...bend(raw(shape)));
+			out('raw').textContent = raw(shape).toFixed(2);
+			out('capped').textContent = capped(raw(shape)).toFixed(2);
+			out('bare').textContent = `${Math.exp(blackBox(shape) - floor(shape)).toFixed(2)}×`;
+			out('held').textContent = `${Math.exp(estimate(shape) - floor(shape)).toFixed(2)}×`;
+		};
+		input.addEventListener('input', draw);
+		// The plot drags like its slider.
+		const chart = root.querySelector<HTMLElement>('.chart')!;
+		const drag = (event: PointerEvent) => {
+			if (event.type === 'pointermove' && !event.buttons) return;
+			const box = chart.getBoundingClientRect();
+			input.value = String((event.clientX - box.left) / box.width);
+			draw();
+		};
+		chart.addEventListener('pointerdown', drag);
+		chart.addEventListener('pointermove', drag);
+	}
+</script>
+
+<style>
+	.residual {
+		display: grid;
+		gap: 1.25rem;
+	}
+	@container (min-width: 38rem) {
+		.residual {
+			grid-template-columns: minmax(0, 1fr) 13.5rem;
+			gap: 1.5rem;
+		}
+	}
+	.chart {
+		height: 19rem;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.5rem;
+		overflow: hidden;
+		background: var(--card);
+		touch-action: pan-y;
+		cursor: ew-resize;
+	}
+	.seen {
+		fill: color-mix(in srgb, var(--edge) 18%, transparent);
+	}
+	.never {
+		fill: color-mix(in srgb, var(--coral) 11%, transparent);
+	}
+	.never-tag {
+		left: auto;
+		right: 0.8rem;
+		color: var(--coral);
+	}
+	.band {
+		fill: color-mix(in srgb, var(--ice) 22%, transparent);
+	}
+	.roof {
+		stroke: var(--mute);
+		stroke-dasharray: 4 5;
+	}
+	.bare {
+		stroke: var(--coral);
+		stroke-width: 2;
+	}
+	.held {
+		stroke: var(--ice);
+		stroke-width: 2.75;
+	}
+	.ground {
+		stroke: var(--violet);
+		stroke-width: 1.75;
+	}
+	.probe {
+		stroke: color-mix(in srgb, var(--ink) 40%, transparent);
+		stroke-width: 1;
+	}
+	.timing {
+		position: absolute;
+		width: 5px;
+		height: 5px;
+		margin: -2.5px 0 0 -2.5px;
+		border-radius: 50%;
+		background: var(--ink);
+		opacity: 0.75;
+	}
+	.tag.mute {
+		color: var(--mute);
+	}
+	.slide {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		align-items: center;
+		gap: 0.8rem;
+		margin-top: 0.6rem;
+		color: var(--soft);
+	}
+	.side {
+		display: grid;
+		align-content: space-between;
+		gap: 1rem;
+	}
+	.key {
+		display: grid;
+		gap: 0.3rem;
+	}
+	.key li {
+		display: flex;
+		align-items: center;
+		gap: 0.55rem;
+	}
+	.stroke {
+		flex: none;
+		width: 1.15rem;
+		border-top: 2.5px solid var(--tone, var(--mute));
+	}
+	.dashed {
+		border-top-style: dashed;
+		border-top-width: 1.5px;
+	}
+	.cap {
+		height: 7.5rem;
+		border: 1px solid var(--rime-rule);
+		border-radius: 0.5rem;
+		background: var(--card);
+		font-size: 0.72rem;
+	}
+	.axis {
+		stroke: var(--rime-rule);
+		stroke-width: 1;
+	}
+	.limit {
+		stroke: var(--violet);
+		stroke-dasharray: 3 4;
+		stroke-width: 1;
+	}
+	.loose {
+		stroke: var(--coral);
+		stroke-dasharray: 4 4;
+		stroke-width: 1.25;
+	}
+	.bent {
+		stroke: var(--ice);
+		stroke-width: 2.25;
+	}
+	dl > div {
+		display: flex;
+		justify-content: space-between;
+		padding: 0.24rem 0;
+		border-bottom: 1px solid var(--rime-rule);
+	}
+	dl > div:last-child {
+		border-bottom: 0;
+	}
+	dt {
+		color: var(--mute);
+	}
+	dd {
+		color: var(--tone, var(--ink));
+		font-weight: 600;
+	}
+</style>

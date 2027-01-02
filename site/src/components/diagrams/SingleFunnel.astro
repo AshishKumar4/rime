@@ -1,0 +1,225 @@
+---
+// Four kernel families into one schedule, and one way out per platform. A target lights its
+// way through and names what its tiles become.
+import Arrow from './Arrow.astro';
+import Diagram from './Diagram.astro';
+
+const views = { sm_80: 'sm_80', sm_90a: 'sm_90a', sm_100a: 'sm_100a', sm_120a: 'sm_120a', tpu: 'TPU' };
+const families = ['GEMM', 'attention', 'recurrence', 'rows'];
+const layers = [
+	{ name: 'rime-cute', does: 'layouts, swizzles, descriptors' },
+	{ name: 'TiledProgram', does: 'grid, tile ownership, hooks' },
+];
+const gates = [
+	{ name: 'SSA optimizer', does: ['prune barriers', 'hoist, number, sink', 'color live ranges'] },
+	{ name: 'Static checks', does: ['IR and buffer starts', 'TMA byte counts', 'PTX digest to ABI'] },
+	{ name: 'Protocol audit', does: ['happens-before', 'tensor values unknown', 'five overlap rules'] },
+];
+const lowered = {
+	sm_80: ['mma.sync', 'cp.async'],
+	sm_90a: ['wgmma', 'TMA'],
+	sm_100a: ['tcgen05.mma', 'TMEM', '2-CTA clusters'],
+	sm_120a: ['mma.sync', 'TMA'],
+};
+const tpus = ['v5e', 'v5p', 'v6e', 'tpu7x'];
+---
+
+<Diagram views={views} view="sm_90a" label="GEMM, attention, recurrence and row kernels all become one TiledProgram over rime-cute layouts. For a TPU, rime-mosaic-tpu lowers it to Mosaic MLIR. For an NVIDIA GPU, tiles lower to that architecture's tensor and copy instructions, and the kernel leaves through certify_kernel: the SSA optimizer, then the static IR, ABI and TMA checks, then the protocol and overlap audit.">
+	<div class="funnel">
+		<ul class="families">{families.map((family) => <li class="box">{family}</li>)}</ul>
+		<svg class="merge" viewBox="0 0 400 34" preserveAspectRatio="none" aria-hidden="true">
+			{[50, 150, 250, 350].map((x, i) => (
+				<g class="ice">
+					<path class="wire" d={`M${x} 0C${x} 22 200 10 200 34`} />
+					<path class="packet" d={`M${x} 0C${x} 22 200 10 200 34`} pathLength="100" style={`--lap: 2s; --wait: ${0.5 * i}s`} />
+				</g>
+			))}
+		</svg>
+		<div class="box ice layers">
+			{layers.map(({ name, does }) => <div><p class="mono name">{name}</p><p>{does}</p></div>)}
+		</div>
+
+		<div class="ways">
+			<section class="gpu">
+				<Arrow tone="ice" />
+				<div class="lower">
+					{Object.entries(lowered).map(([target, parts]) => (
+						<p class={`for-${target}`}>{parts.map((part) => <span class="chip ice mono">{part}</span>)}</p>
+					))}
+				</div>
+				<Arrow tone="ice" />
+				<div class="certify">
+					<p class="mono name">certify_kernel</p>
+					<ol>
+						{gates.map(({ name, does }, i) => (
+							<li class="box ice">
+								<p><b>{i + 1}</b><span class="name">{name}</span></p>
+								<ul>{does.map((item) => <li>{item}</li>)}</ul>
+							</li>
+						))}
+					</ol>
+				</div>
+				<Arrow tone="ice" />
+				<p class="box ice out"><b>PTX</b><span class="mute">to ptxas and the launch</span></p>
+			</section>
+			<section class="tpu">
+				<Arrow tone="violet" />
+				<div class="box violet grows">
+					<p class="mono name">rime-mosaic-tpu</p>
+					<p>the same schedule</p>
+					<p>on VMEM tiles</p>
+				</div>
+				<Arrow tone="violet" />
+				<div class="box violet out">
+					<b>Mosaic MLIR</b>
+					<p class="chips">{tpus.map((tpu) => <span class="chip mono">{tpu}</span>)}</p>
+				</div>
+			</section>
+		</div>
+	</div>
+</Diagram>
+
+<style>
+	.families {
+		display: grid;
+		grid-template-columns: repeat(4, 1fr);
+		gap: 0.5rem;
+		text-align: center;
+	}
+	.families .box {
+		padding: 0.5rem 0.15rem;
+		font-weight: 560;
+	}
+	.merge {
+		width: 100%;
+		height: 34px;
+	}
+	.merge * {
+		vector-effect: non-scaling-stroke;
+	}
+	.name {
+		font-weight: 620;
+		color: var(--ink);
+	}
+	.layers {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 1rem;
+		text-align: center;
+		color: var(--soft);
+	}
+	.layers > div + div {
+		border-left: 1px solid color-mix(in srgb, var(--ice) 35%, transparent);
+	}
+	.ways {
+		display: grid;
+		gap: 0 1.25rem;
+	}
+	@container (min-width: 38rem) {
+		.ways {
+			grid-template-columns: minmax(0, 1fr) 10.5rem;
+		}
+	}
+	section {
+		display: flex;
+		flex-direction: column;
+		transition: opacity 260ms ease;
+	}
+	.gpu > :global(.arrow),
+	.tpu > :global(.arrow) {
+		flex: none;
+	}
+	.lower {
+		display: grid;
+		justify-items: center;
+	}
+	.lower p {
+		display: flex;
+		gap: 0.35rem;
+		grid-area: 1 / 1;
+		opacity: 0;
+		transition: opacity 200ms ease;
+	}
+	:global([data-view='sm_80']) .for-sm_80,
+	:global(:is([data-view='sm_90a'], [data-view='tpu'])) .for-sm_90a,
+	:global([data-view='sm_100a']) .for-sm_100a,
+	:global([data-view='sm_120a']) .for-sm_120a {
+		opacity: 1;
+	}
+	.certify {
+		padding: 0.6rem;
+		border: 1px solid color-mix(in srgb, var(--ice) 55%, transparent);
+		border-radius: 0.75rem;
+	}
+	.certify > .name {
+		margin-bottom: 0.5rem;
+		text-align: center;
+	}
+	.certify ol {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 0.5rem;
+	}
+	.certify .box {
+		padding: 0.55rem 0.6rem;
+		color: var(--soft);
+	}
+	.certify .box > p {
+		display: flex;
+		gap: 0.4rem;
+		margin-bottom: 0.3rem;
+		font-size: 0.84rem;
+	}
+	.certify .box b {
+		color: var(--ice);
+	}
+	.certify .box ul {
+		font-size: 0.76rem;
+	}
+	@container (max-width: 30rem) {
+		.certify ol {
+			grid-template-columns: 1fr;
+		}
+		.certify .box ul {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 0 0.7rem;
+		}
+	}
+	.out {
+		text-align: center;
+	}
+	.out .mute {
+		margin-left: 0.5rem;
+	}
+	.tpu {
+		text-align: center;
+		color: var(--soft);
+	}
+	.tpu .out {
+		color: var(--ink);
+	}
+	.chips {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 0.3rem;
+		margin-top: 0.5rem;
+	}
+	.grows {
+		display: grid;
+		flex: 1;
+		align-content: center;
+	}
+	:global([data-view='tpu']) .gpu,
+	:global(.dg:not([data-view='tpu'])) .tpu {
+		opacity: 0.35;
+	}
+	/* Stacked, the two ways out would read as one after the other: show the one picked. */
+	@container (max-width: 37.99rem) {
+		:global([data-view='tpu']) .gpu,
+		:global(.dg:not([data-view='tpu'])) .tpu {
+			display: none;
+		}
+	}
+</style>

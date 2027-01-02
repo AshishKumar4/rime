@@ -1,0 +1,210 @@
+---
+// One GEMM loop as a ring and as a chain of waits, and the audit's verdict on each.
+import { RING, RULES, SERIAL, WINDOW, type Lane } from '../../diagrams/overlap';
+import Diagram from './Diagram.astro';
+
+const views = { ring: 'Pipelined ring', serial: 'Serialized loop' };
+const loops = { ring: RING, serial: SERIAL };
+const words = { load: 'load', product: 'mma', hold: 'tile', read: 'read', store: 'store' };
+const keys = { load: 'TMA load', product: 'tensor product', hold: 'tile held', read: 'read back' };
+const at = (time: number) => `${((100 * time) / WINDOW).toFixed(2)}%`;
+/** Lanes a loop allocates and never fills. */
+const idle = (lane: Lane) => lane.bars.length === 0;
+---
+
+<Diagram views={views} view="ring" label="A GEMM loop over the same stretch of time. As a ring, three shared-memory stages load while earlier ones are multiplied, tiles alternate between the two halves of tensor memory, and each half is released before its tile is stored, so the audit accepts it. Serialized, each load waits for the product before it, two stages and one half of tensor memory are never used, and the tile is stored before its memory is released: audit_protocol refuses it for needed-waits, loads-in-flight, live-buffers and release-before-store.">
+	<div class="audit">
+		<div class="loops">
+			{Object.entries(loops).map(([key, lanes]) => (
+				<div class={`loop is-${key}`}>
+					{lanes.map((lane) => (
+						<>
+							<span class="lane-name">{lane.name}</span>
+							<div class:list={['lane', { idle: idle(lane) }]}>
+								{lane.bars.map(({ from, to, kind }) => <i class={kind} style={`left: ${at(from)}; width: calc(${at(to - from)} - 1px)`}><span>{to - from > 1.4 ? words[kind] : ''}</span></i>)}
+								{idle(lane) && <em>never filled</em>}
+							</div>
+						</>
+					))}
+				</div>
+			))}
+			<p class="keys">{Object.entries(keys).map(([kind, name]) => <span><i class={kind} />{name}</span>)}</p>
+		</div>
+		<div class="verdict">
+			<p class="says"><span class="ring ice">accepted</span><span class="serial coral">refused</span><b class="mono">audit_protocol</b></p>
+			<ul>
+				{RULES.map(({ name, asks, broken }) => (
+					<li class:list={[{ broken }]}><i aria-hidden="true" /><span class="mono">{name}</span><span class="asks">{asks}</span></li>
+				))}
+			</ul>
+		</div>
+	</div>
+</Diagram>
+
+<style>
+	.audit {
+		display: grid;
+		gap: 1.25rem;
+	}
+	@container (min-width: 38rem) {
+		.audit {
+			grid-template-columns: minmax(0, 1fr) 14rem;
+			gap: 1.5rem;
+		}
+	}
+	.loops {
+		display: grid;
+		align-content: start;
+	}
+	.loop {
+		grid-area: 1 / 1;
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
+		grid-auto-rows: 1.75rem;
+		gap: 4px 0.6rem;
+		align-items: center;
+		opacity: 0;
+		visibility: hidden;
+		transition: opacity 240ms ease;
+	}
+	:global([data-view='ring']) .is-ring,
+	:global([data-view='serial']) .is-serial {
+		opacity: 1;
+		visibility: visible;
+	}
+	.lane-name {
+		color: var(--mute);
+		font-size: 0.76rem;
+		white-space: nowrap;
+	}
+	.lane {
+		position: relative;
+		height: 100%;
+		border-radius: 0.3rem;
+		background: color-mix(in srgb, var(--edge) 13%, transparent);
+		overflow: hidden;
+	}
+	.lane.idle {
+		--tone: var(--coral);
+		background: var(--hatch);
+	}
+	.lane em {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-content: center;
+		color: var(--coral);
+		font-size: 0.74rem;
+		font-style: normal;
+	}
+	.lane i,
+	.keys i {
+		border: 1px solid var(--tone);
+		border-radius: 0.25rem;
+		background: color-mix(in srgb, var(--tone) var(--deep, 18%), var(--card));
+	}
+	.lane i {
+		position: absolute;
+		inset-block: 2px;
+		display: grid;
+		place-content: center;
+		font-size: 0.66rem;
+		font-style: normal;
+		overflow: hidden;
+	}
+	.load {
+		--tone: var(--ice);
+	}
+	.product {
+		--tone: var(--ice);
+		--deep: 62%;
+		letter-spacing: -0.04em;
+	}
+	.hold {
+		--tone: var(--violet);
+		--deep: 32%;
+	}
+	.read {
+		--tone: var(--violet);
+		--deep: 75%;
+	}
+	.store {
+		--tone: var(--amber);
+		--deep: 32%;
+	}
+	@container (max-width: 30rem) {
+		.lane i span {
+			display: none;
+		}
+	}
+	.keys {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem 1rem;
+		margin-top: 0.7rem;
+		color: var(--mute);
+		font-size: 0.76rem;
+	}
+	.keys span {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.keys i {
+		width: 0.9rem;
+		height: 0.65rem;
+	}
+	.says {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		align-items: baseline;
+		margin-bottom: 0.6rem;
+	}
+	.says .ring,
+	.says .serial {
+		grid-area: 1 / 1;
+		color: var(--tone);
+		font-size: 1.05rem;
+		font-weight: 650;
+		opacity: 0;
+	}
+	:global([data-view='ring']) .says .ring,
+	:global([data-view='serial']) .says .serial {
+		opacity: 1;
+	}
+	.says b {
+		font-weight: 500;
+		color: var(--mute);
+	}
+	.verdict li {
+		display: grid;
+		grid-template-columns: 1.15rem 1fr;
+		align-items: baseline;
+		padding: 0.34rem 0;
+		border-top: 1px solid var(--rime-rule);
+	}
+	.verdict li i {
+		width: 0.6rem;
+		height: 0.34rem;
+		border: solid var(--ice);
+		border-width: 0 0 2px 2px;
+		rotate: -47deg;
+		translate: 0 -0.14rem;
+	}
+	.asks {
+		grid-column: 2;
+		color: var(--mute);
+		font-size: 0.75rem;
+	}
+	:global([data-view='serial']) .broken .mono {
+		color: var(--coral);
+	}
+	:global([data-view='serial']) .broken i {
+		width: 0.62rem;
+		height: 0.62rem;
+		border: 0;
+		rotate: 45deg;
+		translate: 0 0.06rem;
+		background: linear-gradient(var(--coral), var(--coral)) center / 100% 2px no-repeat, linear-gradient(var(--coral), var(--coral)) center / 2px 100% no-repeat;
+	}
+</style>

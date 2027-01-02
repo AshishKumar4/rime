@@ -3,6 +3,9 @@ title: Stage 5 XLA pass and Stage 6 CUDA graphs
 description: How Rime compiles ops inside XLA:GPU via librime_xla.so (Stage 5) and executes whole dynamic multi-device steps as single shape-polymorphic CUDA graphs via rime_cuda PJRT and DynamicWorkHeader (Stage 6).
 ---
 
+import TwoStages from '../../../components/diagrams/TwoStages.astro';
+import WorkHeader from '../../../components/diagrams/WorkHeader.astro';
+
 Modern training and decode steps suffer from two opposite bottlenecks: running a Python or host loop between kernels burns milliseconds in launch latency and device stalls, while capturing static CUDA graphs forces frameworks to duplicate and re-instantiate separate graphs for every batch size, sequence length, paged-KV offset, decode step count, or MoE active token count.
 
 Rime addresses execution at two integration depths, both live on `main`: **Stage 5** drops cleanly inside XLA:GPU without changing user frameworks, and **Stage 6** compiles whole StableHLO programs directly into monolithic, shape-polymorphic CUDA graphs via a standalone JAX PJRT plugin (`rime_cuda`).
@@ -23,7 +26,7 @@ Stage 5 lets existing JAX/XLA workloads adopt Rime kernels incrementally without
 1. **Post-SPMD composite lowering (`RimeCompositeRewriter`):** frontends emit `stablehlo.composite` ops named `rime.<family>` carrying the exact same computation in plain StableHLO as their decomposition body. Because lowering runs *after* SPMD partitioning, single-device and explicitly local multi-GPU ops arrive with concrete per-device shapes. `rime_xla_plan_region_or_reference` (backed by `rime-fusion` and `rime-ptx`) inspects each composite and legal surrounding epilogues. Accepted regions become layout-constrained `__rime$kernel` custom calls with explicit operand-to-output aliasing; declined regions stay intact for XLA's immediately following `CallInliner`. Wherever a vendor kernel (cuBLAS, cuDNN, or FlashAttention-3) is faster on a given shape and GPU, Rime returns `RIME_XLA_STATUS_REFERENCE` so XLA emits the vendor kernel while keeping identical math on CPU, TPU, and every GPU.
 2. **Native thunk folding (`EmitRimeNativeCustomCall`):** after XLA's layout and buffer assignment, the custom-call handler verifies exact slice equality for aliases, rejects partial overlaps, compiles the kernel through `rime_xla_compile_kernel`, and emits a native `xla::gpu::CustomKernelThunk` directly inside XLA's `ThunkSequence` with automatic payload deduplication across identical layers.
 
-<!-- ILLUSTRATION: Stage 5 XLA:GPU Seam vs Stage 6 Standalone Monolithic CUDA Graph - Side-by-side comparison showing Stage 5 intercepting rime.* composites inside XLA's HLO pipeline (with portable fallback and vendor deference) versus Stage 6 compiling an entire multi-device StableHLO step into one standalone CUDA graph under rime_cuda PJRT. -->
+<TwoStages />
 
 ## Stage 6: `rime_cuda` PJRT and monolithic shape-polymorphic CUDA graphs
 
@@ -65,7 +68,7 @@ Persistent `TiledProgram` kernels launch at fixed grid dimensions matching the d
 - **SPMD partitioning and deadlock-free collectives (`rime-pjrt/src/partition`, `Rime.Graph.Ranks`):** preserves explicit `in_shardings`, `out_shardings`, and `shard_map` constraints, solves unannotated axes via pairwise cost optimization, keeps partial sums unreduced across loop iterations until needed, lowers exchanges (`psum`, `all_gather`, `psum_scatter`, `all_to_all`, `ppermute`) to NCCL inside the CUDA graph, and checks identical branch conditions across ranks (`alike.rs`) plus extracted rank-consistency (`Rime.Graph.Ranks::never_stuck`) so multi-GPU `WHILE`/`IF` graphs cannot hang waiting on a diverging peer.
 - **Complete StableHLO lowering:** recognized `rime.*` composites and BF16 matmuls lower to Stage 4 tensor-core kernels, while all other supported StableHLO ops (elementwise, broadcasts, transposes, slices, pads, reductions, dots, gathers, atomic scatters, dynamic slices/updates, RNG, windowed reductions, convolutions, and shared-memory/merge sorts including `top_k`) lower to certified `rime_ptx::codegen::loops` kernels. Complex numbers and linear algebra are refused by name at compile time.
 
-<!-- ILLUSTRATION: 4 KiB DynamicWorkHeader + Persistent Idle-CTA Exit + PDL Graph Timeline - Interactive diagram showing a <1 us host patch to cache lines 0-2 of DynamicWorkHeader driving persistent CTAs (active CTAs compute, idle CTAs exit in ~20 ns), WHILE/IF/SWITCH device conditionals, PDL overlapped edges, and deadlock-free multi-rank NCCL collectives. -->
+<WorkHeader />
 
 ## Next
 

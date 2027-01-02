@@ -3,6 +3,8 @@ title: E-graph fusion and MILP extraction
 description: Walk through typed e-graph saturation in rime-algebra, physics-bounded roofline pricing, in-process HiGHS MILP solving, and Lean-proved primal/dual certificate checking.
 ---
 
+import WalkDecoupling from '../../../components/diagrams/WalkDecoupling.astro';
+
 Fixed compiler pass orders trap compilers in local minima whenever two rewrites interact or compete for shared memory and register pressure. Stage 2 (`rime-algebra`, `rime-highs`, `rime-fusion`) decouples rewrite exploration from global selection: saturate all legal rewrites first, price candidates with exact hardware floors, solve DAG extraction globally, and verify the result in Lean-proved Rust.
 
 For the full theory behind greedy failure modes and primal/dual certificates, read [E-graphs, MILP, and optimality certificates](/guides/egraph-milp-optimality/).
@@ -15,7 +17,7 @@ For the full theory behind greedy failure modes and primal/dual certificates, re
 - Online walk decoupling (`derive_rules.rs`) rewrites multi-pass reductions like softmax (a max pass followed by an exponential-sum pass) into one-pass online recurrences that rescale the running sum whenever the maximum grows.
 - Rewrites emit replayable certificates validated by `validate::replay::check_cert` (proved sound in `Rime.Algebra.check_cert_sound`) and can export SMT-LIB2 proofs (`smt_cert`).
 
-<!-- ILLUSTRATION: Online Walk Decoupling Step-by-Step in the E-Graph - Visual rewrite trace transforming a two-pass max + sum(exp(x - m)) DAG into a fused one-pass scan carrying (m, s) inside an e-class while sharing the input tensor leaf. -->
+<WalkDecoupling />
 
 ## 2. Physics-bounded pricing and exact summation (`rime-facts`)
 

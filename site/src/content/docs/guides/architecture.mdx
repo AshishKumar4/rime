@@ -3,6 +3,11 @@ title: Architecture and compiler pipeline
 description: How Rime unifies layout algebra (rime-cute), multi-CTA scheduling (TiledProgram), target-parameterized SSA/PTX optimization (codegen/opt/), and protocol/overlap auditing at the single certify_kernel funnel.
 ---
 
+import BankSwizzle from '../../../components/diagrams/BankSwizzle.astro';
+import LiveRanges from '../../../components/diagrams/LiveRanges.astro';
+import OverlapAudit from '../../../components/diagrams/OverlapAudit.astro';
+import SingleFunnel from '../../../components/diagrams/SingleFunnel.astro';
+
 Rime separates pure compiler logic into nine `#![forbid(unsafe_code)]` Rust crates that need neither CUDA nor Python at build time, while confining C++ solvers, POSIX syscalls, XLA, PJRT, and CUDA calls to narrow boundary crates verified with Verus, Miri, and Kani.
 
 ## Why hand-rolled per-kernel PTX breaks down
@@ -15,7 +20,7 @@ Writing separate imperative PTX emitters for GEMM, FlashAttention, linear recurr
 
 Rime eliminates per-family PTX silos by composing three shared layers across all kernel families and targets: **`rime-cute`**, **`TiledProgram`**, and the single **`certify_kernel`** optimization and audit funnel.
 
-<!-- ILLUSTRATION: Single-Funnel Compiler Architecture (rime-cute -> TiledProgram -> certify_kernel) - End-to-end flow showing GEMM, attention, recurrence, and row ops entering one rime-cute + TiledProgram IR and exiting either Mosaic TPU MLIR or NVIDIA PTX through the single certify_kernel gate (SSA opt -> static ABI/TMA check -> happens-before protocol & overlap audit). -->
+<SingleFunnel />
 
 ## Layer 1: Algebraic layouts and swizzles (`rime-cute`)
 
@@ -26,7 +31,7 @@ Rime eliminates per-family PTX silos by composing three shared layers across all
 - **Sub-byte block-scale layouts and overlay storage (`subbyte`, `storage`):** `blackwell_scale_factor_layout_128x4` computes the 512-byte Blackwell FP4/MXFP8 block-scale permutation bijectively (`Rime.Cute.blackwell_scale_factor_flat_128x4_spec`), while `SmemStorage` packs 128-byte-aligned tiles and overlays disjoint-lifetime buffers without overlap.
 - **Hardware descriptor agreement:** `encode_smem_matrix_desc` and `encode_tcgen05_smem_desc` are proved directly against `nvgpu-lean`'s `NV.Async.Wgmma.Desc.decode` and `NV.Async.Tcgen05` decoders, so Rime's descriptor bit-packing cannot drift from hardware decoding.
 
-<!-- ILLUSTRATION: B128 Shared-Memory XOR Swizzle Eliminating Bank Conflicts - Interactive 8x8 shared-memory bank grid comparing unswizzled column reads (8-way bank conflict pileup on bank 0) against rime-cute's B128 XOR permutation routing all 8 rows to 8 distinct banks with zero stalls. -->
+<BankSwizzle />
 
 ## Layer 2: Device-agnostic schedules (`TiledProgram` in `rime-schedule`)
 
@@ -71,7 +76,9 @@ Under `cargo test` and `RIME_AUDIT=1`, `certify_kernel` executes the emitted ker
 - **Five mandatory overlap rules (zero exemptions):** refuses any kernel that passes correctness by serializing its pipeline (`needed-waits`, `loads-in-flight`, `live-buffers`, `release-before-store`, and `coalesced-stores`).
 - **Isolated binary inspection:** `ptxas` and `nvdisasm` run in isolated subprocesses with version fingerprinting to verify register counts, zero local-memory spills, and SASS without linking CUDA at build time.
 
-<!-- ILLUSTRATION: SSA/PTX Optimizer Register-Interval Compression & Overlap Pipeline Audit - Two-panel visual: top shows overlapping virtual register intervals coalesced into tight physical lanes with zero local-memory spill; bottom shows a pipelined TMA/MMA ring passing live-buffers and release-before-store overlap rules versus a stalled serialized loop rejected by audit_protocol. -->
+<LiveRanges />
+
+<OverlapAudit />
 
 ## Workspace crate map
 

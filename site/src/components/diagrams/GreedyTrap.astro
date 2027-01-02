@@ -1,0 +1,217 @@
+---
+// Two plans for A, B and C. The backward pass reads A's output, so it goes to global memory
+// either way: fusing A into B saves no write, and sends B's output out and back for C.
+import Diagram from './Diagram.astro';
+
+const ops = [
+	{ key: 'A', name: 'residual add', x: 58 },
+	{ key: 'B', name: 'RMSNorm', x: 170 },
+	{ key: 'C', name: 'projection', x: 282 },
+];
+const plans = [
+	{
+		key: 'greedy',
+		title: 'Greedy, pair by pair',
+		kernels: [{ x: 4, width: 218, over: true }, { x: 230, width: 106 }],
+		held: { from: 102, to: 126 },
+		b: 226,
+		trips: [
+			{ d: 'M58 92V192', head: [58, 198, 0] },
+			{ d: 'M170 92C170 150 212 142 212 192', head: [212, 198, 0], cost: true },
+			{ d: 'M240 198C240 146 282 156 282 98', head: [282, 92, 180], cost: true },
+		],
+		memory: { width: 88, budget: 66, text: 'over budget, spills' },
+		moved: ['write a', 'write b', 'read b'],
+	},
+	{
+		key: 'global',
+		title: 'Global, the whole DAG',
+		kernels: [{ x: 4, width: 106 }, { x: 118, width: 218 }],
+		held: { from: 214, to: 238 },
+		b: null,
+		trips: [
+			{ d: 'M44 92V192', head: [44, 198, 0] },
+			{ d: 'M72 198C72 146 170 156 170 98', head: [170, 92, 180] },
+		],
+		memory: { width: 48, budget: 66, text: 'fits, no spill' },
+		moved: ['write a', 'read a'],
+	},
+];
+const GIB = 2; // one tensor
+---
+
+<Diagram label="Two plans for a residual add A, an RMSNorm B and a projection C. The backward pass also reads A's output a, so a is written to global memory in both. The greedy pass fuses A and B, which overruns shared memory and spills, and B's 2 GiB output is written to global memory and read back by C: 6 GiB moved. The global plan keeps A alone and fuses B and C, so B's output never leaves shared memory and nothing spills: 4 GiB moved.">
+	<div class="plans">
+		{
+			plans.map(({ key, title, kernels, held, b, trips, memory, moved }) => (
+				<section class:list={['plan', key]}>
+					<p class="title">{title}</p>
+					<svg viewBox="0 0 340 284" aria-hidden="true">
+						{kernels.map(({ x, width, over }, i) => (
+							<g class:list={[over ? 'coral' : 'ice']}>
+								<rect class="kernel" x={x} y="8" width={width} height="96" rx="10" />
+								<text class="small toned" x={x + 10} y="27">kernel {i + 1}</text>
+							</g>
+						))}
+						<g class="ice">
+							<path class="wire held" d={`M${held.from} 65H${held.to - 5}`} />
+							<path class="head" d={`M${held.to} 65l-7 -3.8v7.6z`} />
+						</g>
+						{ops.map(({ key: op, name, x }) => (
+							<g>
+								<rect class="shape" x={x - 44} y="38" width="88" height="54" rx="7" />
+								<text class="op mid" x={x} y="60">{op}</text>
+								<text class="small mute mid" x={x} y="79">{name}</text>
+							</g>
+						))}
+						<g class="amber">
+							<rect class="shape" x="4" y="198" width="332" height="46" rx="8" />
+							<text class="small toned end" x="324" y="226">HBM</text>
+						</g>
+						{trips.map(({ d, head: [x, y, turn], cost }, i) => (
+							<g class={cost ? 'coral' : 'amber'}>
+								<path class="wire" d={d} />
+								<path class="head" d="M0 0l-4 -7.5h8z" transform={`translate(${x} ${y}) rotate(${turn})`} />
+								<path class="packet" d={d} pathLength="100" style={`--lap: 2.6s; --wait: ${0.85 * i}s`} />
+							</g>
+						))}
+						<g class="amber tensor">
+							<rect class="shape" x="16" y="206" width="84" height="30" rx="5" />
+							<text class="mono mid" x="58" y="225">a, 2 GiB</text>
+						</g>
+						{b && (
+							<g class="coral tensor">
+								<rect class="shape" x={b - 42} y="206" width="84" height="30" rx="5" />
+								<text class="mono mid" x={b} y="225">b, 2 GiB</text>
+							</g>
+						)}
+						<path class="wire" d="M58 244V256" />
+						<path class="head" d="M58 263l-4 -7.5h8z" />
+						<text class="small mute" x="16" y="279">also read by the backward pass</text>
+						<text class="small toned ice end" x="334" y="122">b stays in shared memory</text>
+					</svg>
+					<dl>
+						<div>
+							<dt>Shared memory</dt>
+							<dd>
+								<span class="meter"><i style={`width: ${Math.min(memory.width, memory.budget)}%`} /><i class="over" style={`left: ${memory.budget}%; width: ${Math.max(0, memory.width - memory.budget)}%`} /><em style={`left: ${memory.budget}%`} /></span>
+								<b>{memory.text}</b>
+							</dd>
+						</div>
+						<div>
+							<dt>Through HBM</dt>
+							<dd>
+								<span class="trips">{moved.map((trip) => <i class:list={[trip.endsWith('b') ? 'coral' : 'amber']}>{trip}</i>)}</span>
+								<b>{moved.length * GIB} GiB</b>
+							</dd>
+						</div>
+					</dl>
+				</section>
+			))
+		}
+	</div>
+</Diagram>
+
+<style>
+	.plans {
+		display: grid;
+		gap: 1.25rem 1.5rem;
+	}
+	@container (min-width: 38rem) {
+		.plans {
+			grid-template-columns: 1fr 1fr;
+		}
+	}
+	@container (max-width: 37.99rem) {
+		.plan + .plan {
+			padding-top: 1.25rem;
+			border-top: 1px solid var(--rime-rule);
+		}
+	}
+	.title {
+		margin-bottom: 0.6rem;
+		font-size: 0.95rem;
+		font-weight: 600;
+	}
+	.greedy .title {
+		color: var(--coral);
+	}
+	.global .title {
+		color: var(--ice);
+	}
+	svg {
+		width: 100%;
+	}
+	.kernel {
+		fill: var(--fill);
+		stroke: var(--tone);
+		stroke-width: 1.25;
+	}
+	.op {
+		font-weight: 650;
+		font-size: 15px;
+	}
+	.held {
+		stroke-width: 2.5;
+	}
+	.greedy text.ice {
+		display: none;
+	}
+	dl {
+		display: grid;
+		gap: 0.6rem;
+		margin-top: 1.3rem;
+	}
+	dt {
+		color: var(--mute);
+	}
+	dd {
+		display: grid;
+		grid-template-columns: 1fr 8.2rem;
+		align-items: center;
+		gap: 0.75rem;
+		margin-top: 0.2rem;
+	}
+	.meter {
+		position: relative;
+		height: 0.6rem;
+		border-radius: 0.3rem;
+		background: color-mix(in srgb, var(--edge) 35%, transparent);
+	}
+	.meter i {
+		position: absolute;
+		inset-block: 0;
+		left: 0;
+		border-radius: 0.3rem;
+		background: var(--ice);
+	}
+	.greedy .meter i {
+		background: color-mix(in srgb, var(--coral) 55%, var(--card));
+		border-radius: 0.3rem 0 0 0.3rem;
+	}
+	.greedy .meter .over {
+		border-radius: 0 0.3rem 0.3rem 0;
+		background: var(--coral);
+	}
+	.meter em {
+		position: absolute;
+		inset-block: -0.28rem;
+		width: 2px;
+		margin-left: -1px;
+		background: var(--ink);
+	}
+	.trips {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		gap: 3px;
+	}
+	.trips i {
+		padding: 0.05rem 0;
+		border-radius: 0.25rem;
+		background: var(--fill);
+		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 55%, transparent);
+		font-size: 0.72rem;
+		font-style: normal;
+		text-align: center;
+	}
+</style>

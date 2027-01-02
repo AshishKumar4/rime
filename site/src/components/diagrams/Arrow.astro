@@ -1,0 +1,15 @@
+---
+// A short arrow between two boxes: down by default, or to the right, and it turns down
+// where a phone stacks the boxes.
+interface Props {
+	to?: 'down' | 'right';
+	tone?: 'ice' | 'violet' | 'amber' | 'coral';
+	class?: string;
+}
+const { to = 'down', tone, class: extra } = Astro.props;
+---
+
+<svg class:list={['arrow', `to-${to}`, tone, extra]} viewBox="0 0 12 30" width="12" height="30" aria-hidden="true">
+	<path class="wire" d="M6 1V27M2 22.5 6 28 10 22.5"></path>
+	<path class="packet" d="M6 1V26" pathLength="100"></path>
+</svg>
