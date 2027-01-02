@@ -39,15 +39,23 @@ impl std::error::Error for Violation {}
 
 /// Whether `plan` keeps every order `program` needs, adds none, waits for nothing twice, and never lets
 /// two tensors in use at once share memory.
+pub fn check_in(program: &Program, plan: &Plan, arena: crate::Arena) -> Result<(), Violation> {
+    check_aligned(program, plan, arena.alignment.get())
+}
+
 pub fn check(program: &Program, plan: &Plan) -> Result<(), Violation> {
+    check_aligned(program, plan, ALIGN)
+}
+
+fn check_aligned(program: &Program, plan: &Plan, alignment: u64) -> Result<(), Violation> {
     check_shape(program, plan)?;
     let kept = kept_order(plan)?;
     check_waits(program, plan, &kept)?;
     check_first_uses(program)?;
     let users = users(program);
-    check_places(program, plan, &users)?;
+    check_places(program, plan, &users, alignment)?;
     check_sharing(program, plan, &kept, &users)?;
-    check_bound(program, plan, &kept, &users)
+    check_bound(program, plan, &kept, &users, alignment)
 }
 
 fn check_shape(program: &Program, plan: &Plan) -> Result<(), Violation> {
@@ -289,8 +297,8 @@ fn write(written: &mut [bool], accesses: &[Access]) {
 }
 
 /// The workspace is whole blocks, and each workspace tensor in use starts at one and ends inside it.
-fn check_places(program: &Program, plan: &Plan, users: &[Vec<usize>]) -> Result<(), Violation> {
-    if !plan.bytes.is_multiple_of(ALIGN) {
+fn check_places(program: &Program, plan: &Plan, users: &[Vec<usize>], alignment: u64) -> Result<(), Violation> {
+    if !plan.bytes.is_multiple_of(alignment) {
         return Err(Violation::Size);
     }
     let mut tensor = 0usize;
@@ -304,7 +312,7 @@ fn check_places(program: &Program, plan: &Plan, users: &[Vec<usize>]) -> Result<
                 Some(end) => end <= plan.bytes,
                 None => false,
             };
-            if !users[tensor].is_empty() && (!inside || !offset.is_multiple_of(ALIGN)) {
+            if !users[tensor].is_empty() && (!inside || !offset.is_multiple_of(alignment)) {
                 return Err(Violation::Misplaced { tensor });
             }
         }
@@ -406,6 +414,7 @@ fn check_bound(
     plan: &Plan,
     kept: &Order,
     users: &[Vec<usize>],
+    alignment: u64,
 ) -> Result<(), Violation> {
     let tensors = &plan.bound.tensors;
     let mut bytes = 0u64;
@@ -415,7 +424,7 @@ fn check_bound(
             return Err(Violation::Bound);
         }
         let least = match program.tensors[tensors[i]] {
-            Memory::Workspace { least, .. } => aligned(least),
+            Memory::Workspace { least, .. } => aligned(least, alignment),
             _ => None,
         };
         bytes = match least {

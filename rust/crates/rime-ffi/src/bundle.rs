@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::path::Path;
 
 use rime_canon::framing::{blake3_domain, from_hex, to_hex};
 use rime_facts::TargetSm;
@@ -71,6 +72,9 @@ pub struct LaunchRecord {
     /// Optional canonical `FormalKernelAbi` wire bytes (`RABI`) bound to Stage 4 kernels
     /// (empty for legacy Stage 1 BF16 leaf records). Authenticated into `image_digest`.
     pub abi_spec: Vec<u8>,
+    /// Fingerprint of the assembler binary, version and exact flags. Absent
+    /// for explicitly imported images whose semantic contract is external.
+    assembler: Option<[u8; 32]>,
 }
 
 /// One verified launch record paired with its shared deduplicated CUBIN binary (`Arc<[u8]>`).
@@ -252,6 +256,7 @@ struct LaunchRecordFrame<'a> {
     reg_count: u32,
     frame_bytes: u32,
     abi_spec: &'a [u8],
+    assembler: Option<[u8; 32]>,
 }
 
 impl<'a> LaunchRecordFrame<'a> {
@@ -279,7 +284,15 @@ impl<'a> LaunchRecordFrame<'a> {
         if !is_valid_ptx_symbol(entry_symbol) {
             return Err(WireDecodeError::InvalidBundlePtxSymbol);
         }
-        let abi_spec = cur.read_len_bytes()?;
+        let payload = cur.read_len_bytes()?;
+        let (assembler, abi_spec) = match payload.strip_prefix(GENERATED) {
+            None => (None, payload),
+            Some(rest) => {
+                let (fp, abi) = rest.split_first_chunk::<32>().ok_or(WireDecodeError::UnexpectedEof)?;
+                if abi.is_empty() { return Err(WireDecodeError::UnexpectedEof); }
+                (Some(*fp), abi)
+            }
+        };
 
         Ok(Self {
             image_digest,
@@ -294,6 +307,7 @@ impl<'a> LaunchRecordFrame<'a> {
             reg_count,
             frame_bytes,
             abi_spec,
+            assembler,
         })
     }
 
@@ -319,6 +333,7 @@ impl<'a> LaunchRecordFrame<'a> {
             reg_count: self.reg_count,
             frame_bytes: self.frame_bytes,
             abi_spec: self.abi_spec.to_vec(),
+            assembler: self.assembler,
         }
     }
 }
@@ -358,8 +373,29 @@ impl LaunchRecord {
         );
         Self {
             image_digest, cubin_digest, recipe_key, target_sm, entry_symbol,
-            smem_bytes, uses_pdl, pdl_roles, required_features, reg_count, frame_bytes, abi_spec,
+            smem_bytes, uses_pdl, pdl_roles, required_features, reg_count, frame_bytes, abi_spec, assembler: None,
         }
+    }
+
+    pub fn assembler(&self) -> Option<&[u8; 32]> {
+        self.assembler.as_ref()
+    }
+
+    // External v5 records contain bare RABI bytes. Generated records use
+    // a tagged envelope in the same length-delimited field.
+    fn wire_abi(&self) -> Cow<'_, [u8]> {
+        match &self.assembler {
+            Some(fp) => Cow::Owned([GENERATED, fp, &self.abi_spec].concat()),
+            None => Cow::Borrowed(&self.abi_spec),
+        }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        compute_record_digest(
+            &self.cubin_digest, &self.recipe_key, self.target_sm, self.pdl_roles,
+            self.smem_bytes, self.required_features, self.reg_count, self.frame_bytes,
+            &self.entry_symbol, &self.wire_abi(),
+        )
     }
 
     /// Appends this launch record's wire frame (`image_digest` + canonical metadata) to `out`.
@@ -368,7 +404,7 @@ impl LaunchRecord {
         encode_record_metadata_into(
             out, &self.cubin_digest, &self.recipe_key, self.target_sm, self.pdl_roles,
             self.smem_bytes, self.required_features, self.reg_count, self.frame_bytes,
-            &self.entry_symbol, &self.abi_spec,
+            &self.entry_symbol, &self.wire_abi(),
         );
     }
 
@@ -400,11 +436,7 @@ impl LaunchRecord {
                 ))));
             }
         }
-        let computed = compute_record_digest(
-            &self.cubin_digest, &self.recipe_key, self.target_sm, self.pdl_roles,
-            self.smem_bytes, self.required_features, self.reg_count, self.frame_bytes,
-            &self.entry_symbol, &self.abi_spec,
-        );
+        let computed = self.digest();
         if computed != self.image_digest {
             return Err(FfiError::DigestMismatch {
                 digest: to_hex(&self.image_digest),
@@ -457,6 +489,75 @@ impl LaunchRecord {
     }
 }
 
+const GENERATED: &[u8] = b"RGEN1";
+
+/// A compiler entry with its emitted text and exact ABI. Installation
+/// assembles this text, so a caller never supplies a second binary or roles.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CertifiedSource {
+    target: TargetSm,
+    entry: String,
+    ptx: String,
+    abi: Vec<u8>,
+    smem: u32,
+}
+
+impl CertifiedSource {
+    pub fn from_kernel(kernel: &rime_ptx::codegen::ir::GeneratedKernel, abi: Vec<u8>) -> Result<Self, FfiError> {
+        use rime_ptx::codegen::abi::{decode_formal_abi, verify_ptx_header_matches_abi};
+
+        if decode_formal_abi(&abi).map_err(|msg| FfiError::InvalidBundle(msg.into()))? != kernel.formal_abi {
+            return Err(FfiError::InvalidBundle("compiler ABI mismatch".into()));
+        }
+        verify_ptx_header_matches_abi(&kernel.ptx_text, &kernel.symbol, &kernel.formal_abi)
+            .map_err(|msg| FfiError::InvalidBundle(msg.into()))?;
+        Ok(Self {
+            target: kernel.module.target_sm,
+            entry: kernel.symbol.clone(),
+            ptx: kernel.ptx_text.clone(),
+            abi,
+            smem: kernel.formal_abi.smem_bytes,
+        })
+    }
+
+    pub fn assemble(
+        &self, recipe: [u8; 32], assembler: &Path, scratch: &Path, flags: &[String],
+    ) -> Result<ImageEntry, FfiError> {
+        use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas, ptxas_flags};
+        let fp = fingerprint_ptxas(assembler, &ptxas_flags(self.target, flags)?)?;
+        let assembled = assemble_ptx(&self.ptx, self.target, assembler, scratch, flags)?;
+        let roles = rime_ptx::codegen::abi::ptx_entry_pdl_roles(&self.ptx, &self.entry);
+        let kernel = exported(&assembled.info, &self.entry)?;
+        let mut record = LaunchRecord::new_with_abi(
+            assembled.cubin_blake3, recipe, self.target, self.entry.clone(), self.smem, roles, 0,
+            kernel.registers, kernel.frame_bytes, self.abi.clone(),
+        );
+        record.assembler = Some(fp.digest());
+        record.image_digest = record.digest();
+        record.verify_resources(&assembled.info)?;
+        Ok(record.into_entry(assembled.cubin.into()))
+    }
+}
+
+fn exported<'a>(info: &'a rime_ptx::cubin::CubinInfo, symbol: &str) -> Result<&'a rime_ptx::cubin::KernelCubinInfo, FfiError> {
+    info.kernels.iter().find(|k| k.name == symbol && k.has_text && k.is_kernel_entry)
+        .ok_or_else(|| FfiError::InvalidBundle(format!("missing CUDA kernel entry {symbol:?}").into()))
+}
+
+impl LaunchRecord {
+    fn verify_resources(&self, info: &rime_ptx::cubin::CubinInfo) -> Result<(), FfiError> {
+        let kernel = exported(info, &self.entry_symbol)?;
+        let sm = info.elf_flags & 0xff;
+        if (sm != 0 || self.assembler.is_some()) && Some(sm) != self.target_sm.elf_sm_number() {
+            return Err(FfiError::InvalidBundle("kernel target disagrees with ELF".into()));
+        }
+        if (kernel.has_regcount && kernel.registers != self.reg_count) || kernel.frame_bytes != self.frame_bytes {
+            return Err(FfiError::InvalidBundle("kernel resources disagree with ELF".into()));
+        }
+        Ok(())
+    }
+}
+
 impl ImageEntry {
     /// Constructs an `ImageEntry` computing both `cubin_digest` (raw CUBIN BLAKE3) and
     /// `image_digest` (canonical launch-record BLAKE3 committing to `cubin_digest` + metadata).
@@ -472,8 +573,7 @@ impl ImageEntry {
         )
     }
 
-    /// Constructs an `ImageEntry` binding verified [`PdlRoles`] and an authenticated
-    /// Stage 4 `FormalKernelAbi` byte payload into `record.abi_spec` and `record.image_digest`.
+    /// Imports an external executable. The provider vouches for ABI and PDL semantics.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_abi(
         cubin: impl Into<Arc<[u8]>>, recipe_key: [u8; 32], target_sm: TargetSm,
@@ -523,30 +623,12 @@ impl ImageEntry {
         Ok(info)
     }
 
-    /// Requires positive evidence that `info` exports `entry_symbol` as a launchable CUDA kernel
-    /// entry (`STT_FUNC` + `STO_CUDA_ENTRY` bound to executable text).
-    pub fn verify_entry_symbol(
-        info: &rime_ptx::cubin::CubinInfo,
-        entry_symbol: &str,
-    ) -> Result<(), FfiError> {
-        if !info
-            .kernels
-            .iter()
-            .any(|k| k.name == entry_symbol && k.has_text && k.is_kernel_entry)
-        {
-            return Err(FfiError::InvalidBundle(Cow::Owned(format!(
-                "CUBIN does not export launchable CUDA kernel entry symbol {entry_symbol:?}",
-            ))));
-        }
-        Ok(())
-    }
-
     /// Verifies launch-record digest, CUBIN BLAKE3 digest, linked ELF64 `ET_EXEC` format, and
     /// exported launchable CUDA kernel entry (`STT_FUNC` + `STO_CUDA_ENTRY`).
     pub fn verify(&self) -> Result<(), FfiError> {
         self.record.verify_record_digest()?;
         let info = Self::verify_cubin_bytes(&self.cubin, &self.record.cubin_digest)?;
-        Self::verify_entry_symbol(&info, &self.record.entry_symbol)
+        self.record.verify_resources(&info)
     }
 }
 
@@ -649,7 +731,7 @@ impl KernelBundle {
                 )));
             }
             let info = &verified_cubins[&entry.record.cubin_digest];
-            ImageEntry::verify_entry_symbol(info, &entry.record.entry_symbol)?;
+            entry.record.verify_resources(info)?;
             referenced_cubins.insert(entry.record.cubin_digest);
         }
         if referenced_cubins.len() != self.cubins.len() {
@@ -753,7 +835,7 @@ impl KernelBundle {
                 ))));
             };
             let info = &cubin_infos[&record.cubin_digest];
-            ImageEntry::verify_entry_symbol(info, &record.entry_symbol)?;
+            record.verify_resources(info)?;
             referenced.insert(record.cubin_digest);
             let entry = record.into_entry(Arc::clone(cubin));
             entries.insert(entry.record.image_digest, entry);

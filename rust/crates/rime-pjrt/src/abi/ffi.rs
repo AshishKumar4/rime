@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
 use crate::abi::types::*;
 use crate::compile::{Action, Compiled, Step};
 use crate::program::{Composite, CustomCall, CustomConfig, FfiAttr, Op, Shape};
-use crate::{Code, Error};
+use crate::{Code, Element, Error};
 
 /// Device scratch allocator hook supplied by GPU backends (`cuMemAllocFromPoolAsync` /
 /// `cuMemFreeAsync` on the active execution stream).
@@ -241,11 +241,61 @@ unsafe impl Send for SendPtr {}
 // SAFETY: same as `Send`.
 unsafe impl Sync for SendPtr {}
 
+/// Named PJRT execution options carrying live bounded work. The shape
+/// extents and per-stage launch geometry remain owned by the executable.
+#[derive(Default)]
+pub struct Workload {
+    pub rows: Vec<[u32; 3]>,
+    pub decode_steps: Option<u32>,
+    pub loop_passes: Option<u32>,
+    pub early_exit: Option<u32>,
+    pub branch_selector: Option<u32>,
+    pub moe_counts: Option<[u32; 2]>,
+}
+
+impl Workload {
+    fn read(attrs: &[(String, FfiAttr)]) -> Result<Option<Self>, Error> {
+        let mut workload = None;
+        for (name, value) in attrs {
+            let Some(field) = name.strip_prefix("rime.dynamic_work.") else { continue };
+            let work = workload.get_or_insert_with(Self::default);
+            let bad = || Error::invalid(format!("invalid {name}"));
+            let word = |bytes: [u8; 8]| u32::try_from(i64::from_le_bytes(bytes)).map_err(|_| bad());
+            let scalar = || match value {
+                FfiAttr::Scalar { element: Element::S64, bytes } => word(bytes.as_slice().try_into().map_err(|_| bad())?),
+                _ => Err(bad()),
+            };
+            let list = || {
+                let FfiAttr::Array { element: Element::S64, count, bytes } = value else { return Err(bad()) };
+                let (words, tail) = bytes.as_chunks::<8>();
+                if !tail.is_empty() || words.len() != *count { return Err(bad()); }
+                words.iter().copied().map(word).collect::<Result<Vec<_>, _>>()
+            };
+            match field {
+                "decode_steps" => work.decode_steps = Some(scalar()?),
+                "loop_passes" => work.loop_passes = Some(scalar()?),
+                "early_exit" => work.early_exit = Some(scalar()?),
+                "branch_selector" => work.branch_selector = Some(scalar()?),
+                "moe_counts" => work.moe_counts = Some(list()?.try_into().map_err(|_| bad())?),
+                "rows" => {
+                    let values = list()?;
+                    let (rows, tail) = values.as_chunks::<3>();
+                    if !tail.is_empty() { return Err(bad()); }
+                    work.rows = rows.to_vec();
+                }
+                _ => return Err(bad()),
+            }
+        }
+        Ok(workload)
+    }
+}
+
 /// Per-execution opaque FFI context holding `PJRT_FFI_UserData` entries and optional
 /// per-execution custom options (`XLA_FFI_CustomOptions_Get`).
 pub struct ExecutionContext {
     user_data: Mutex<HashMap<i64, SendPtr>>,
     custom_options: Option<Arc<EncodedAttrs>>,
+    pub workload: Option<Workload>,
 }
 
 impl Default for ExecutionContext {
@@ -256,7 +306,7 @@ impl Default for ExecutionContext {
 
 impl ExecutionContext {
     pub fn new() -> Self {
-        Self { user_data: Mutex::default(), custom_options: None }
+        Self { user_data: Mutex::default(), custom_options: None, workload: None }
     }
 
     pub(crate) fn insert_user_data(&self, type_id: i64, data: *mut c_void) -> Result<(), Error> {
@@ -279,23 +329,22 @@ impl ExecutionContext {
     }
 
     pub(crate) fn with_custom_options(&self, options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
-        let mut sorted = options;
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let encoded = EncodedAttrs::try_new(&sorted)?;
-        let map = self.user_data.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Ok(Arc::new(Self {
-            user_data: Mutex::new(map),
-            custom_options: Some(Arc::new(encoded)),
-        }))
+        Self::with_data(options, self.user_data.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
-    pub(crate) fn from_custom_options(options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
-        let mut sorted = options;
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let encoded = EncodedAttrs::try_new(&sorted)?;
+    pub fn from_custom_options(options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
+        Self::with_data(options, HashMap::new())
+    }
+
+    fn with_data(mut options: Vec<(String, FfiAttr)>, data: HashMap<i64, SendPtr>) -> Result<Arc<Self>, Error> {
+        options.sort_by(|a, b| a.0.cmp(&b.0));
+        if options.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::invalid("duplicate execution option"));
+        }
         Ok(Arc::new(Self {
-            user_data: Mutex::default(),
-            custom_options: Some(Arc::new(encoded)),
+            user_data: Mutex::new(data),
+            workload: Workload::read(&options)?,
+            custom_options: Some(Arc::new(EncodedAttrs::try_new(&options)?)),
         }))
     }
 }

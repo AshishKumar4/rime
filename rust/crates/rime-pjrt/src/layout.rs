@@ -1,0 +1,193 @@
+//! Checked physical layout of one logical PJRT shape. Offsets are relative
+//! to the allocation's lowest byte. A signed stride may put element zero
+//! above it. Tiles split trailing physical axes, outer coordinates first.
+
+use crate::abi::pjrt_abi;
+use crate::options;
+use crate::program::Shape;
+use crate::Error;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub order: Option<Vec<usize>>,
+    pub strides: Vec<i64>,
+    pub tile_dims: Vec<i64>,
+    pub tile_sizes: Vec<usize>,
+    physical: Vec<u64>,
+    bits: u32,
+    span: Option<usize>,
+    pub origin: usize,
+}
+
+impl Layout {
+    pub fn dense(order: Option<Vec<usize>>) -> Self {
+        Self { order: order.filter(|p| !options::is_canonical_minor_to_major(p)), ..Self::default() }
+    }
+
+    pub fn strided(shape: &Shape, strides: &[i64]) -> Result<Self, Error> {
+        let dims = &shape.dims;
+        let span = pjrt_abi::validate_strided_span(shape.element.bytes(), dims, strides).map_err(|e| {
+            Error::invalid(format!("strides {strides:?} for {dims:?}: {e:?}"))
+        })?;
+        if span.empty {
+            return Ok(Self::default());
+        }
+        let mut order = Vec::with_capacity(dims.len());
+        let mut next = shape.element.bytes() as i64;
+        loop {
+            let follows = |d: &usize| strides[*d] == next && !order.contains(d);
+            let Some(d) = (0..dims.len()).filter(follows).min_by_key(|&d| dims[d]) else { break };
+            order.push(d);
+            next *= dims[d] as i64;
+        }
+        if dims.iter().enumerate().all(|(d, &n)| n == 1 || order.contains(&d)) {
+            for d in (0..dims.len()).rev() {
+                if !order.contains(&d) { order.push(d); }
+            }
+            return Ok(Self::dense(Some(order)));
+        }
+        Ok(Self {
+            strides: strides.to_vec(),
+            span: Some(span.total_bytes),
+            origin: span.min_offset.unsigned_abs() as usize,
+            ..Self::default()
+        })
+    }
+
+    pub fn tiled(shape: &Shape, order: &[i64], sizes: &[usize], tiles: &[i64]) -> Result<Self, Error> {
+        let mut layout = Self::dense(options::validate_minor_to_major(order, shape.dims.len())?);
+        if sizes.is_empty() { return Ok(layout); }
+        let mut physical: Vec<_> = order.iter().rev().map(|&d| shape.dims[d as usize]).collect();
+        let mut remaining = tiles;
+        for &rank in sizes {
+            if rank == 0 || rank > physical.len() || rank > remaining.len() {
+                return Err(Error::invalid("invalid tile rank"));
+            }
+            let (tile, rest) = remaining.split_at(rank);
+            remaining = rest;
+            let first = physical.len() - rank;
+            for (i, &size) in tile.iter().enumerate() {
+                if size <= 0 { return Err(Error::invalid("nonpositive tile dimension")); }
+                physical[first + i] = physical[first + i].div_ceil(size as u64);
+                physical.push(size as u64);
+            }
+        }
+        let bytes = physical.iter().try_fold(shape.element.bytes() as u64, |a, &n| a.checked_mul(n))
+            .filter(|&n| n <= isize::MAX as u64)
+            .ok_or_else(|| Error::invalid("tiled buffer exceeds address space"))?;
+        layout.tile_dims = tiles.to_vec();
+        layout.tile_sizes = sizes.to_vec();
+        layout.physical = physical;
+        layout.span = Some(bytes as usize);
+        Ok(layout)
+    }
+
+    pub fn bytes(&self, shape: &Shape) -> usize {
+        self.span.unwrap_or_else(|| shape.bytes())
+    }
+
+    pub fn dense_storage(&self) -> bool { self.span.is_none() }
+
+    pub fn packed(mut self, shape: &Shape, bits: u32, align: u64) -> Result<Self, Error> {
+        let bytes = shape.element.bytes();
+        let full = bytes as u32 * 8;
+        let bits = if bits == 0 { full } else { bits };
+        if bits != full && (bits != shape.element.width() || bits >= 8 || !8u32.is_multiple_of(bits)) {
+            return Err(Error::invalid(format!("{} cannot be stored in {bits} bits", shape.element)));
+        }
+        if bits == full && align == 1 { return Ok(self); }
+        let count = (self.bytes(shape) / bytes) as u64;
+        let padded = count.checked_next_multiple_of(align)
+            .and_then(|n| n.checked_mul(u64::from(bits)))
+            .ok_or_else(|| Error::invalid("packed storage span overflow"))?;
+        self.span = Some(padded.div_ceil(8) as usize);
+        if bits < 8 { self.bits = bits; }
+        Ok(self)
+    }
+
+    pub fn is_packed(&self) -> bool { self.bits != 0 }
+
+    /// Sub-byte elements are low-bit first. Computation uses one
+    /// byte per element, preserving all payload bits.
+    pub fn convert(&self, dst: &Self, shape: &Shape, data: &[u8], result: &mut [u8]) {
+        self.runs(dst, shape, |from, to, n| {
+            if self.bits == 0 && dst.bits == 0 {
+                result[to..to + n].copy_from_slice(&data[from..from + n]);
+                return;
+            }
+            for i in 0..n {
+                let value = if self.bits == 0 {
+                    data[from + i]
+                } else {
+                    let bit = (from + i) * self.bits as usize;
+                    (data[bit / 8] >> (bit % 8)) & ((1 << self.bits) - 1)
+                };
+                if dst.bits == 0 {
+                    result[to + i] = value;
+                } else {
+                    let bit = (to + i) * dst.bits as usize;
+                    let mask = ((1u8 << dst.bits) - 1) << (bit % 8);
+                    let slot = &mut result[bit / 8];
+                    *slot = (*slot & !mask) | ((value << (bit % 8)) & mask);
+                }
+            }
+        });
+    }
+
+    fn offset(&self, shape: &Shape, index: &[u64], scratch: &mut Vec<u64>) -> usize {
+        if !self.strides.is_empty() {
+            let delta: i64 = index.iter().zip(&self.strides).map(|(&n, &s)| n as i64 * s).sum();
+            return (self.origin as i64 + delta) as usize;
+        }
+        if self.tile_sizes.is_empty() {
+            let linear = |acc, d: usize| acc * shape.dims[d] + index[d];
+            let i = match &self.order {
+                Some(order) => order.iter().rev().copied().fold(0, linear),
+                None => (0..index.len()).fold(0, linear),
+            };
+            return i as usize * shape.element.bytes();
+        }
+        scratch.clear();
+        match &self.order {
+            None => scratch.extend_from_slice(index),
+            Some(order) => scratch.extend(order.iter().rev().map(|&d| index[d])),
+        }
+        let mut tiles = self.tile_dims.iter();
+        for &n in &self.tile_sizes {
+            for d in scratch.len() - n..scratch.len() {
+                let t = *tiles.next().unwrap() as u64;
+                let coord = scratch[d];
+                scratch[d] = coord / t;
+                scratch.push(coord % t);
+            }
+        }
+        let i = scratch.iter().zip(&self.physical).fold(0, |acc, (&c, &extent)| acc * extent + c);
+        i as usize * shape.element.bytes()
+    }
+
+    /// Visit maximal contiguous runs without retaining an entry per element.
+    pub fn runs(&self, dst: &Self, shape: &Shape, mut copy: impl FnMut(usize, usize, usize)) {
+        if shape.dims.contains(&0) { return; }
+        if self == dst && self.dense_storage() {
+            copy(0, 0, shape.bytes());
+            return;
+        }
+        let mut index = vec![0; shape.dims.len()];
+        let mut scratch = Vec::with_capacity(self.physical.len().max(dst.physical.len()));
+        let bytes = shape.element.bytes();
+        let (mut src, mut to, mut len) = (0, 0, 0);
+        loop {
+            let from = self.offset(shape, &index, &mut scratch);
+            let into = dst.offset(shape, &index, &mut scratch);
+            if from != src + len || into != to + len {
+                if len > 0 { copy(src, to, len); }
+                (src, to, len) = (from, into, 0);
+            }
+            len += bytes;
+            let Some(d) = (0..index.len()).rev().find(|&d| index[d] + 1 < shape.dims[d]) else { break };
+            index[d] += 1;
+            index[d + 1..].fill(0);
+        }
+        copy(src, to, len);
+    }
+}

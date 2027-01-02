@@ -45,6 +45,10 @@ const fn combined(by: Option<Binary>, element: Element) -> Combined {
     }
 }
 
+pub(crate) const fn ordered_fold(op: Binary, element: Element) -> bool {
+    matches!(combined(Some(op), element), Combined::OneByOne)
+}
+
 impl Maker<'_> {
     /// Has what `node`, a scatter, computes be its updates that go to one place combined in the order they are given;
     /// whether it is. It is not where they come to the same in any order, or no two go to one place.

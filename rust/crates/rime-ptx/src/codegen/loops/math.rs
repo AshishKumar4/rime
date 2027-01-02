@@ -12,6 +12,7 @@
 //! within a few units in the last place.
 
 use super::{Binary, Compare, Ty, Unary};
+use crate::codegen::inst::{Guard, PtxInst, PtxStmt, parse_ptx_body};
 use crate::codegen::ir::{PtxRegDecl, PtxType};
 
 /// The registers a value can be in.
@@ -142,7 +143,9 @@ impl FloatOps {
 /// Statements, and the registers and labels they use.
 #[derive(Default)]
 pub(super) struct Writer {
-    pub(super) text: Vec<String>,
+    statements: Vec<PtxStmt>,
+    pending: Vec<String>,
+    defect: Option<String>,
     used: [u32; Bank::ALL.len()],
     labels: u32,
     fp4_pairs: bool,
@@ -228,7 +231,53 @@ impl Writer {
     }
 
     pub(super) fn put(&mut self, statement: String) {
-        self.text.push(statement);
+        self.pending.push(statement);
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            match parse_ptx_body(&self.pending) {
+                Ok(ops) => self.statements.extend(ops),
+                Err(why) => { self.defect.get_or_insert(why); }
+            }
+            self.pending.clear();
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Result<Vec<PtxStmt>, String> {
+        self.flush();
+        self.defect.map_or(Ok(self.statements), Err)
+    }
+
+    pub(super) fn position(&mut self) -> usize {
+        self.flush();
+        self.statements.len()
+    }
+
+    pub(super) fn mark_label(&mut self, name: &str) {
+        self.flush();
+        self.statements.push(PtxStmt::Label(name.to_owned()));
+    }
+
+    pub(super) fn instruction(&mut self, inst: PtxInst) {
+        self.flush();
+        self.statements.push(PtxStmt::Op { guard: None, inst });
+    }
+
+    pub(super) fn branch(&mut self, target: &str, predicate: Option<(&str, bool)>) {
+        let at = self.position();
+        self.branch_at(at, target, predicate);
+    }
+
+    pub(super) fn branch_at(&mut self, at: usize, target: &str, predicate: Option<(&str, bool)>) {
+        let guard = predicate.map(|(name, negated)| Guard { pred: name.into(), negated });
+        let inst = PtxInst::Bra { target: target.to_owned() };
+        self.statements.insert(at, PtxStmt::Op { guard, inst });
+    }
+
+    pub(super) fn move_before(&mut self, start: usize, first: usize) {
+        self.flush();
+        self.statements[first..].rotate_left(start - first);
     }
 
     /// `op` of `args`, in a new register of `bank`.
@@ -1022,11 +1071,11 @@ impl Writer {
         let bounded = self.p("setp.lt.f64", &[&size, &f64_bits(f64::INFINITY)]);
         let far = self.p("and.pred", &[&far, &bounded]);
         let done = self.label();
-        self.put(format!("@!{far} bra {done};"));
+        self.branch(done.as_ref(), Some((far.as_ref(), true)));
         let [far_rest, far_which] = self.signed_far_quarters(a, &size);
         self.put(format!("mov.b64 {rest}, {far_rest};"));
         self.put(format!("mov.b32 {which}, {far_which};"));
-        self.put(format!("{done}:"));
+        self.mark_label(done.as_ref());
         [rest, which]
     }
 
@@ -1174,12 +1223,12 @@ impl Writer {
         let bounded = self.p("setp.lt.f32", &[size, &f32_bits(f32::INFINITY)]);
         let far = self.p("and.pred", &[&far, &bounded]);
         let done = self.label();
-        self.put(format!("@!{far} bra {done};"));
+        self.branch(done.as_ref(), Some((far.as_ref(), true)));
         let wide = self.w("cvt.f64.f32", &[a]);
         let wide_size = self.w("abs.f64", &[&wide]);
         let quarters = self.signed_far_quarters(&wide, &wide_size);
         on_far(self, &quarters);
-        self.put(format!("{done}:"));
+        self.mark_label(done.as_ref());
     }
 
     /// The sine, cosine or tangent of the 32-bit float `a`. Up to 105615, a whole number of quarters of a turn and three
@@ -1668,8 +1717,8 @@ impl Writer {
         let [val, own, left] = ["1", a, b].map(|from| self.op(bank, &format!("mov.b{bits}"), &[from]));
         let (again, done) = (self.label(), self.label());
         let none = self.p(&format!("setp.eq.u{bits}"), &[b, "0"]);
-        self.put(format!("@{none} bra {done};"));
-        self.put(format!("{again}:"));
+        self.branch(done.as_ref(), Some((none.as_ref(), false)));
+        self.mark_label(again.as_ref());
         let last = self.op(bank, &format!("and.b{bits}"), &[&left, "1"]);
         let odd = self.p(&format!("setp.ne.u{bits}"), &[&last, "0"]);
         let more = self.op(bank, &format!("mul.lo.u{bits}"), &[&val, &own]);
@@ -1677,8 +1726,8 @@ impl Writer {
         self.put(format!("mul.lo.u{bits} {own}, {own}, {own};"));
         self.put(format!("shr.u{bits} {left}, {left}, 1;"));
         let more = self.p(&format!("setp.ne.u{bits}"), &[&left, "0"]);
-        self.put(format!("@{more} bra {again};"));
-        self.put(format!("{done}:"));
+        self.branch(again.as_ref(), Some((more.as_ref(), false)));
+        self.mark_label(done.as_ref());
         if !ty.is_signed() {
             return val;
         }
@@ -1698,8 +1747,8 @@ impl Writer {
         let (again, done) = (self.label(), self.label());
         let size = self.w("abs.f64", &[a]);
         let less = self.p("setp.lt.f64", &[&size, &by]);
-        self.put(format!("@{less} bra {done};"));
-        self.put(format!("{again}:"));
+        self.branch(done.as_ref(), Some((less.as_ref(), false)));
+        self.mark_label(again.as_ref());
         // The quotient with no more digits than leave an exact product. What that leaves has as few as `a` and `b`, and
         // each time it is 2^27 times smaller.
         let size = self.w("abs.f64", &[&val]);
@@ -1713,8 +1762,8 @@ impl Writer {
         self.put(format!("fma.rn.f64 {val}, {minus}, {of}, {val};"));
         let size = self.w("abs.f64", &[&val]);
         let more = self.p("setp.ge.f64", &[&size, &by]);
-        self.put(format!("@{more} bra {again};"));
-        self.put(format!("{done}:"));
+        self.branch(again.as_ref(), Some((more.as_ref(), false)));
+        self.mark_label(done.as_ref());
         let val = self.remainder_sign_fixup(true, a, &by, &val);
         let none = self.p("setp.neu.f64", &[b, b]);
         self.w("selp.b64", &[b, &val, &none])
@@ -1745,14 +1794,14 @@ impl Writer {
         let ge = self.p("setp.ge.f32", &[&size0, &by]);
         let run = self.p("and.pred", &[&finite_a, &pos_b]);
         let run = self.p("and.pred", &[&run, &ge]);
-        self.put(format!("@!{run} bra {done};"));
+        self.branch(done.as_ref(), Some((run.as_ref(), true)));
 
         let sub_b = self.p("setp.lt.f32", &[&by, &f32_bits(f32::MIN_POSITIVE)]);
         let by_scaled = self.v("mul.f32", &[&by, &f32_bits(2f32.powi(24))]);
         let by_norm = self.v("selp.b32", &[&by_scaled, &by, &sub_b]);
         let e_by = self.v("shr.u32", &[&by_norm, "23"]);
 
-        self.put(format!("{again}:"));
+        self.mark_label(again.as_ref());
         let size = self.v("abs.f32", &[&val]);
         let e_val = self.v("shr.u32", &[&size, "23"]);
         let gap = self.v("sub.u32", &[&e_val, &e_by]);
@@ -1780,8 +1829,8 @@ impl Writer {
         self.put(format!("fma.rn.f32 {val}, {minus}, {of}, {val};"));
         let size = self.v("abs.f32", &[&val]);
         let more = self.p("setp.ge.f32", &[&size, &by]);
-        self.put(format!("@{more} bra {again};"));
-        self.put(format!("{done}:"));
+        self.branch(again.as_ref(), Some((more.as_ref(), false)));
+        self.mark_label(done.as_ref());
 
         let val = self.remainder_sign_fixup(false, a, &by, &val);
         let invalid_op = self.p("setp.ge.f32", &[&size0, &f32_bits(f32::INFINITY)]);

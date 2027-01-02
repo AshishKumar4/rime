@@ -2381,15 +2381,21 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     let got: Vec<u8> = buf.to_host(&mut stream).unwrap();
     assert_eq!(got, [7u8; 16]);
 
-    // A stream-ordered pool allocation also invalidates tail reuse so `mark()` never precedes it.
+    // Allocation is a submission in its own right, with its own tail marker.
     driver.hold(other_handle);
     let drained = drain_pool(&driver, &mut other);
     driver.hold(handle);
     buf.write(&mut stream, &[9u8; 16]).unwrap();
     let fresh = gpu.uninitialized(&mut stream, BufferDType::U8, &[256]).unwrap();
     driver.refuse_events(true);
-    assert_driver_error(stream.mark().map(drop), refused);
+    let allocated = stream.mark().expect("the allocation owns a completion marker");
     driver.refuse_events(false);
+    let dropped = gpu.uninitialized(&mut stream, BufferDType::U8, &[512]).unwrap();
+    let address = dropped.storage().cu_deviceptr();
+    drop(dropped);
+    let next = gpu.uninitialized(&mut other, BufferDType::U8, &[512]).unwrap();
+    assert_ne!(next.storage().cu_deviceptr(), address);
+    drop((next, allocated));
     driver.finish(handle);
     driver.finish(other_handle);
     drop(drained);
@@ -3163,8 +3169,8 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
             pdl_img.record.smem_bytes,
             roles,
             0,
-            0,
-            0,
+            pdl_img.record.reg_count,
+            pdl_img.record.frame_bytes,
             pdl_img.record.abi_spec.clone(),
         )
     };
@@ -3411,6 +3417,30 @@ fn post_placement_graph_pruning_eliminates_redundant_fills_identity_copies_and_d
     assert_eq!(zero_out.to_host::<u8>(&mut stream).unwrap(), [0u8; 64]);
     let memsets2 = driver.journal()[start2..].iter().filter(|l| l.starts_with("memset ")).count();
     assert_eq!(memsets2, 2, "intervening write must prevent pruning second zero");
+
+    // Assembly is initialized by both views together. The kernel on the
+    // upper half must leave the lower half's zero fill in the graph.
+    let norm = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::F32, 64));
+    let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let out = gpu.zeros(&mut stream, BufferDType::F32, &[4, 64]).unwrap();
+    let mut assemble = Step::new();
+    let (x_slot, result) = (assemble.tensor(&x), assemble.tensor(&out));
+    let bank = assemble.workspace(BufferDType::F32, &[4, 64]).unwrap();
+    let low = assemble.within(bank, 0, BufferDType::F32, &[2, 64]).unwrap();
+    let high = assemble.within(bank, 512, BufferDType::F32, &[2, 64]).unwrap();
+    let stats = assemble.workspace(BufferDType::F32, &[2]).unwrap();
+    // SAFETY: two disjoint complete writes cover bank before the copy.
+    unsafe { assemble.begin_assembling(&[(bank, 1)]) }.unwrap();
+    assemble.zero(low).unwrap();
+    assemble.launch(&norm, &[x_slot], &[high, stats], &[EPS]).unwrap();
+    assemble.copy(bank, result).unwrap();
+    let mut g = gpu.compile(&mut stream, assemble).unwrap();
+    let start = driver.journal().len();
+    stream.replay(&mut g).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out.to_host::<f32>(&mut stream).unwrap()[..128], [0.; 128]);
+    assert_eq!(driver.journal()[start..].iter().filter(|l| l.starts_with("memset ")).count(), 1);
+    drop((g, norm, x, out));
 
     // 5. Partial overlapping copy (`[0..2*ALIGN] -> [ALIGN..3*ALIGN]`) is NOT an identity copy
     //    and MUST still be refused at compile/bind time.

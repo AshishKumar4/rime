@@ -126,6 +126,7 @@ enum OpKey {
     Call(usize),
     Send(i64),
     Recv(i64),
+    Region(Box<crate::program::Region>),
     Unknown(String),
 }
 
@@ -3392,6 +3393,7 @@ fn key(
             | Op::While { .. }
             | Op::Case { .. }
             | Op::Manual { .. }
+            | Op::Region(_)
             | Op::Unknown(_)
             | Op::Barrier
             | Op::After
@@ -3486,6 +3488,7 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         Op::Send { channel } => OpKey::Send(*channel),
         Op::Recv { channel } => OpKey::Recv(*channel),
         Op::CustomCall(call) => OpKey::CustomCall(call.clone()),
+        Op::Region(region) => OpKey::Region(region.clone()),
         Op::Unknown(name) => OpKey::Unknown(name.clone()),
     }
 }
@@ -3578,6 +3581,7 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             | Op::PropagationBarrier { .. }
             | Op::Place(_)
             | Op::Barrier
+            | Op::Region(_)
             | Op::Unknown(_)
             | Op::After
             | Op::Send { .. }

@@ -21,7 +21,7 @@ pub(crate) mod pjrt_abi;
 mod tests;
 mod types;
 
-use std::borrow::Cow;
+use crate::layout::Layout;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::offset_of;
@@ -37,7 +37,7 @@ use rime_xla::wire::DeviceTarget;
 
 use crate::client::{
     AliasFulfill, AsyncH2DManager, Backend, Buffer, Client, ControlDependency, CopyRawFuture, Event, Executable, Held,
-    MetadataValue, Transfers, is_row_major_contiguous, strided,
+    MetadataValue, Transfers,
 };
 use crate::cluster::{Location, Processes, Store};
 use crate::compile::Target;
@@ -79,6 +79,102 @@ pub enum Value {
 /// The table of functions that `GetPjrtApi` returns a pointer to.
 #[repr(transparent)]
 pub struct Api(PJRT_Api);
+
+/// Registration uses the plugin's own extension table. The extension and
+/// error layouts are shared with the C header conformance test.
+impl Api {
+    fn extension(&self, kind: PJRT_Extension_Type, required: usize) -> Result<*mut PJRT_Extension_Base, Error> {
+        let mut ext = self.0.extension_start;
+        // SAFETY: the linked list and its headers live as long as this API.
+        while let Some(header) = unsafe { ext.as_ref() } {
+            if header.type_ == kind {
+                if header.struct_size < required {
+                    return Err(Error::invalid(format!("short PJRT extension {kind}")));
+                }
+                return Ok(ext);
+            }
+            ext = header.next;
+        }
+        Err(Error::invalid(format!("missing PJRT extension {kind}")))
+    }
+
+    /// # Safety
+    /// Handler pointers must implement their declared registration ABI and
+    /// outlive every execution using this plugin.
+    pub unsafe fn register_call(
+        &self, name: &[u8], version: i32, traits: u32, handlers: [*mut c_void; 5],
+    ) -> Result<(), Error> {
+        let ptr = self.extension(PJRT_Extension_Type_Gpu_Custom_Call, PJRT_Gpu_Custom_Call_STRUCT_SIZE)?;
+        // SAFETY: the tag and advertised length cover the GPU extension fields.
+        let call = unsafe { (*ptr.cast::<PJRT_Gpu_Custom_Call>()).custom_call }
+            .ok_or_else(|| Error::invalid("missing GPU custom call registration"))?;
+        let [instantiate, prepare, initialize, execute, record] = handlers;
+        let mut args = PJRT_Gpu_Register_Custom_Call_Args {
+            struct_size: size_of::<PJRT_Gpu_Register_Custom_Call_Args>(),
+            function_name: name.as_ptr().cast(),
+            function_name_size: name.len(),
+            api_version: version,
+            handler_instantiate: instantiate,
+            handler_prepare: prepare,
+            handler_initialize: initialize,
+            handler_execute: execute,
+            traits,
+            handler_record: record,
+        };
+        // SAFETY: all fields live through registration. The plugin transfers any error.
+        unsafe { registration_result(call(&mut args)) }
+    }
+
+    /// # Safety
+    /// `id` must be the writable XLA type ID of this registration. A non-null
+    /// `info` must point at an XLA type descriptor with a process-lifetime deleter.
+    pub unsafe fn register_type(&self, name: &str, id: *mut c_void, info: *const c_void) -> Result<(), Error> {
+        let ptr = self.extension(PJRT_Extension_Type_FFI, PJRT_FFI_Extension_STRUCT_SIZE)?;
+        // SAFETY: the FFI extension contains the registration function.
+        let register = unsafe { (*ptr.cast::<PJRT_FFI_Extension>()).type_register }
+            .ok_or_else(|| Error::invalid("missing FFI type registration"))?;
+        present(id)?;
+        let id = id.cast::<XLA_FFI_TypeId>();
+        let info = info.cast::<XLA_FFI_TypeInfo>();
+        // SAFETY: XLA supplies the size prefix and retains both descriptors.
+        let deleter = if info.is_null() {
+            None
+        } else {
+            unsafe { field(info, offset_of!(XLA_FFI_TypeInfo, deleter), |i| &i.deleter) }
+                .ok_or_else(|| Error::invalid("short XLA FFI type info"))?
+        };
+        let mut desc = PJRT_FFI_Type_Info { deleter, serialize: None, deserialize: None };
+        let mut args = PJRT_FFI_Type_Register_Args {
+            struct_size: PJRT_FFI_Type_Register_Args::SIZE,
+            extension_start: null_mut(),
+            type_name: name.as_ptr().cast(),
+            type_name_size: name.len(),
+            // SAFETY: the GIL serializes this registration with other Python registrars.
+            type_id: unsafe { (*id).type_id },
+            type_info: &mut desc,
+        };
+        // SAFETY: the plugin borrows the descriptors until it returns.
+        unsafe {
+            registration_result(register(&mut args))?;
+            (*id).type_id = args.type_id;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn registration_result(error: *mut PJRT_Error) -> Result<(), Error> {
+    if error.is_null() { return Ok(()); }
+    // SAFETY: PJRT owns the message up to the single destroy call.
+    unsafe {
+        let functions = &*(*error).vtable;
+        let mut message = null();
+        let mut len = 0;
+        functions.message.unwrap()(error, &mut message, &mut len);
+        let text = elements(message.cast::<u8>(), len).map(|s| String::from_utf8_lossy(s).into_owned());
+        functions.destroy.unwrap()(error);
+        Err(Error::invalid(text?))
+    }
+}
 
 // SAFETY: the table holds function pointers and a pointer to a constant, and nothing changes it.
 unsafe impl Sync for Api {}
@@ -387,7 +483,7 @@ impl TopologyHandle {
                 .topology
                 .location(id)
                 .ok_or_else(|| Error::invalid(format!("no device {id}")))?;
-            let (dev_cap, attrs) = device_attributes_for(&target, id, location);
+            let (dev_cap, attrs) = device_attributes_for(&target, id, location, target.device);
             let device = DeviceHandle {
                 client: None,
                 id,
@@ -494,8 +590,8 @@ fn named_attr(
 }
 
 /// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
-fn device_attributes_for(target: &Target, device_id: i64, location: Location) -> (String, Vec<PJRT_NamedValue>) {
-    let dev = target.device.as_ref();
+fn device_attributes_for(target: &Target, device_id: i64, location: Location, physical: Option<DeviceTarget>) -> (String, Vec<PJRT_NamedValue>) {
+    let dev = physical.as_ref();
     let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
     let mut attrs = attributes(dev, &capability);
     if let Some(bytes) = target.memory_of(device_id).filter(|&b| b > 0).and_then(|b| i64::try_from(b).ok()) {
@@ -579,7 +675,6 @@ struct BufferHandle {
     element_type: PJRT_Buffer_Type,
     dims: Vec<i64>,
     unpadded_dims: OnceLock<Vec<i64>>,
-    dynamic_dim_indices: Vec<usize>,
     minor_to_major: Vec<i64>,
 }
 
@@ -740,7 +835,9 @@ impl ClientHandle {
             });
             let text = format!("{}:{id}", handle.topology.name);
             let client = Arc::clone(&handle.client);
-            let (capability, attributes) = device_attributes_for(handle.client.backend().target(), *id, location);
+            let (capability, attributes) = device_attributes_for(
+                handle.client.backend().target(), *id, location, handle.client.backend().physical_target(*id),
+            );
             let device = DeviceHandle {
                 client: Some(client),
                 id: *id,
@@ -803,7 +900,6 @@ impl BufferHandle {
         if let Some(known) = buffer.known_unpadded_dims() {
             let _ = unpadded_dims.set(known.iter().map(|size| *size as i64).collect());
         }
-        let dynamic_dim_indices: Vec<usize> = buffer.dynamic_dim_indices().to_vec();
         let minor_to_major = match buffer.minor_to_major() {
             Some(order) => order.iter().map(|&d| d as i64).collect(),
             None => (0..dims.len() as i64).rev().collect(),
@@ -815,7 +911,6 @@ impl BufferHandle {
             element_type,
             dims,
             unpadded_dims,
-            dynamic_dim_indices,
             minor_to_major,
         }))
         .cast()
@@ -831,7 +926,6 @@ impl BufferHandle {
             element_type: PJRT_Buffer_Type_TOKEN,
             dims: Vec::new(),
             unpadded_dims,
-            dynamic_dim_indices: Vec::new(),
             minor_to_major: Vec::new(),
         }))
         .cast()
@@ -1020,6 +1114,22 @@ fn give_layout_order(minor_to_major: Option<&[usize]>, rank: usize) -> *mut PJRT
     Box::into_raw(Box::new(format!("{{{}}}", dims.join(",")))).cast()
 }
 
+fn give_storage_layout(layout: Option<&Layout>, order: Option<&[usize]>, rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
+    let Some(layout) = layout.filter(|layout| !layout.tile_sizes.is_empty()) else {
+        return give_layout_order(order, rank);
+    };
+    let order = order.map_or_else(|| (0..rank).rev().collect(), <[usize]>::to_vec);
+    let mut text = format!("{{{}:T", order.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
+    let mut dims = layout.tile_dims.iter();
+    for &size in &layout.tile_sizes {
+        text.push('(');
+        text.push_str(&dims.by_ref().take(size).map(i64::to_string).collect::<Vec<_>>().join(","));
+        text.push(')');
+    }
+    text.push('}');
+    Box::into_raw(Box::new(text)).cast()
+}
+
 fn give_layout_from_i64(minor_to_major: &[i64]) -> *mut PJRT_Layouts_MemoryLayout {
     let dims: Vec<String> = minor_to_major.iter().map(|dim| dim.to_string()).collect();
     Box::into_raw(Box::new(format!("{{{}}}", dims.join(",")))).cast()
@@ -1042,12 +1152,14 @@ impl ExecutableHandle {
                 .inputs
                 .iter()
                 .enumerate()
-                .map(|(i, input)| give_layout_order(compiled.input_layout(i), compiled.tensors[*input].shape.dims.len()))
+                .map(|(i, input)| give_storage_layout(
+                    executable.storage.inputs.get(i), compiled.input_layout(i), compiled.tensors[*input].shape.dims.len(),
+                ))
                 .collect(),
             output_layouts: outputs
                 .iter()
                 .enumerate()
-                .map(|(j, shape)| give_layout_order(compiled.output_layout(j), shape.dims.len()))
+                .map(|(j, shape)| give_storage_layout(executable.storage.outputs.get(j), compiled.output_layout(j), shape.dims.len()))
                 .collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
             output_shardings: Shardings::of_results(&compiled.splits.1[..compiled.user_outputs()]),
@@ -1562,34 +1674,6 @@ fn validate_transfer_span(buffer_bytes: usize, offset: i64, transfer_size: i64) 
         .ok_or_else(|| Error::invalid(format!("{transfer_size} bytes from byte {offset} of a buffer of {buffer_bytes}")))
 }
 
-/// Copies host bytes laid out according to `strides` (or contiguous row-major if `strides` is empty)
-/// into row-major order for `(shape, bytes)`.
-unsafe fn read_host_bytes<'a>(
-    data: *const u8,
-    shape: &Shape,
-    bytes: usize,
-    strides: &[i64],
-    staging: &'a mut Vec<u8>,
-) -> Result<&'a [u8], Error> {
-    // SAFETY: caller guarantees `data` covers the requested elements per `strides` or `bytes`.
-    unsafe {
-        if strides.is_empty() || is_row_major_contiguous(shape.element, &shape.dims, strides) {
-            return elements(data, bytes);
-        }
-        // Validate rank match and non-overflowing `i64`/`isize` offset bounds before touching `data`.
-        extent(shape.element, &shape.dims, strides)?;
-        *staging = crate::eval::zeroed(bytes)?;
-        if bytes > 0 {
-            present(data)?;
-        }
-        strided((shape.element, &shape.dims), strides, |at, there, count| {
-            // The caller's strides lead from `data` to each of its elements.
-            staging[at..at + count].copy_from_slice(slice::from_raw_parts(data.offset(there), count));
-        })?;
-        Ok(staging.as_slice())
-    }
-}
-
 fn buffer_index(raw: c_int) -> Result<usize, Error> {
     usize::try_from(raw).map_err(|_| Error::invalid(format!("negative buffer index {raw}")))
 }
@@ -1617,106 +1701,58 @@ unsafe fn validate_shape_dims(
     }
 }
 
-/// Copies host bytes laid out according to `strides` (or contiguous row-major if `strides` is empty)
-/// into the physical device order `minor_to_major` (`None` = canonical row-major) for `(shape, bytes)`.
-unsafe fn read_host_bytes_for_layout<'a>(
-    data: *const u8,
-    shape: &Shape,
-    bytes: usize,
-    strides: &[i64],
-    minor_to_major: Option<&[usize]>,
-    staging: &'a mut Vec<u8>,
-) -> Result<&'a [u8], Error> {
-    // SAFETY: caller guarantees `data` covers the requested elements per `strides` or `bytes`.
+/// Decode the two PJRT layout representations into one checked storage map.
+/// The API leaves `struct_size` unset on layout descriptors.
+unsafe fn storage_layout(layout: *const PJRT_Buffer_MemoryLayout, shape: &Shape) -> Result<Layout, Error> {
+    if layout.is_null() { return Ok(Layout::default()); }
+    // SAFETY: the discriminant selects the initialized union member and
+    // each pointer covers the number of elements supplied by the caller.
     unsafe {
-        let Some(m2m) = minor_to_major else {
-            return read_host_bytes(data, shape, bytes, strides, staging);
-        };
-        let logical_strides: Cow<'_, [i64]> = if strides.is_empty() {
-            let canon: Vec<i64> = (0..shape.dims.len() as i64).rev().collect();
-            Cow::Owned(dense(shape.element, &shape.dims, &canon))
-        } else {
-            extent(shape.element, &shape.dims, strides)?;
-            Cow::Borrowed(strides)
-        };
-        let p = crate::options::major_to_minor(m2m);
-        let phys_shape = Shape { element: shape.element, dims: crate::options::permute_dims(&shape.dims, m2m) };
-        let permuted_strides: Vec<i64> = p.iter().map(|&d| logical_strides[d]).collect();
-        read_host_bytes(data, &phys_shape, bytes, &permuted_strides, staging)
+        match (*layout).type_ {
+            PJRT_Buffer_MemoryLayout_Type_Strides => {
+                let s = (*layout).value.strides;
+                Layout::strided(shape, elements(s.byte_strides, s.num_byte_strides)?)
+            }
+            PJRT_Buffer_MemoryLayout_Type_Tiled => {
+                let t = (*layout).value.tiled;
+                let order = elements(t.minor_to_major, t.minor_to_major_size)?;
+                let sizes = elements(t.tile_dim_sizes, t.num_tiles)?;
+                let count = sizes.iter().try_fold(0usize, |n, &k| n.checked_add(k))
+                    .ok_or_else(|| Error::invalid("tile dimensions overflow"))?;
+                Layout::tiled(shape, order, sizes, elements(t.tile_dims, count)?)
+            }
+            _ => Err(Error::invalid("unknown memory layout type")),
+        }
     }
 }
 
-/// Infers a dense `minor_to_major` permutation from explicit byte strides, returning `None` for
-/// canonical row-major, `Some(order)` for a non-canonical dense permutation, or `Err(Unimplemented)`
-/// for non-dense (padded/broadcast/negative) strides. Unit axes (`dims[d] == 1`) only index `0`, so
-/// their stride does not affect density: matching strides preserve supplied order where recoverable,
-/// and other unit axes (such as stride-0 `newaxis` dimensions) are appended deterministically.
-fn dense_order_from_strides(element: Element, dims: &[u64], strides: &[i64]) -> Result<Option<Vec<usize>>, Error> {
-    if strides.len() != dims.len() {
-        return Err(Error::invalid(format!("{} strides for {} dimensions", strides.len(), dims.len())));
-    }
-    if is_dense_row_major_strides(element, dims, strides) {
-        return Ok(None);
-    }
-    let rank = dims.len();
-    let has_zero = dims.contains(&0);
-    let mut used = vec![false; rank];
-    let mut order = Vec::with_capacity(rank);
-    let mut expected = element.bytes() as i64;
-    loop {
-        while let Some(dim) = (0..rank).find(|&d| !used[d] && dims[d] == 1 && strides[d] == expected) {
-            used[dim] = true;
-            order.push(dim);
-        }
-        if let Some(dim) = (0..rank).find(|&d| !used[d] && dims[d] > 1 && strides[d] == expected) {
-            used[dim] = true;
-            order.push(dim);
-            expected = expected.wrapping_mul(dims[dim] as i64);
-            continue;
-        }
-        if !has_zero && (0..rank).any(|d| !used[d] && dims[d] > 1) {
-            return Err(Error::unimplemented("non-dense strided buffers on a device"));
-        }
-        break;
-    }
-    for d in (0..rank).rev() {
-        if !used[d] {
-            used[d] = true;
-            order.push(d);
-        }
-    }
-    Ok((!crate::options::is_canonical_minor_to_major(&order)).then_some(order))
-}
-
-/// Validates a device buffer's `(element_type, dims, optional device_layout)` and returns its
-/// `(logical_shape, byte_size, optional_non_canonical_minor_to_major)`.
 unsafe fn validate_device_shape(
     element_type: PJRT_Buffer_Type,
     dims_ptr: *const i64,
     num_dims: usize,
     layout: *const PJRT_Buffer_MemoryLayout,
-) -> Result<(Shape, usize, Option<Vec<usize>>), Error> {
-    // SAFETY: caller provides `dims_ptr` of `num_dims` elements and null or valid `layout`.
-    unsafe {
-        let (shape, bytes) = validate_shape_dims(element_type, dims_ptr, num_dims)?;
-        if layout.is_null() {
-            return Ok((shape, bytes, None));
-        }
-        present(layout)?;
-        let order = if (*layout).type_ == PJRT_Buffer_MemoryLayout_Type_Strides {
-            let s = (*layout).value.strides;
-            let strides = elements(s.byte_strides, s.num_byte_strides)?;
-            dense_order_from_strides(shape.element, &shape.dims, strides)?
-        } else {
-            let tiled = (*layout).value.tiled;
-            if tiled.num_tiles != 0 {
-                return Err(Error::unimplemented("layouts with tiles"));
-            }
-            let raw = elements(tiled.minor_to_major, tiled.minor_to_major_size)?;
-            crate::options::validate_minor_to_major(raw, shape.dims.len())?
-        };
-        Ok((shape, bytes, order))
+) -> Result<(Shape, Layout), Error> {
+    // SAFETY: the caller supplies the shape and the corresponding layout.
+    let (shape, _) = unsafe { validate_shape_dims(element_type, dims_ptr, num_dims)? };
+    let layout = unsafe { storage_layout(layout, &shape)? };
+    Ok((shape, layout))
+}
+
+unsafe fn upload_bytes<'a>(
+    data: *const u8, shape: &Shape, from: &Layout, to: &Layout, held: &'a mut Vec<u8>,
+) -> Result<&'a [u8], Error> {
+    if from == to && from.dense_storage() {
+        // SAFETY: equal dense layouts have one contiguous run.
+        return unsafe { elements(data, shape.bytes()) };
     }
+    *held = crate::eval::zeroed(to.bytes(shape))?;
+    if !held.is_empty() { present(data)?; }
+    from.runs(to, shape, |at, dest, len| {
+        // SAFETY: only logical elements, never gaps in the host span, are borrowed.
+        let src = unsafe { data.offset(at as isize - from.origin as isize) };
+        held[dest..dest + len].copy_from_slice(unsafe { slice::from_raw_parts(src, len) });
+    });
+    Ok(held.as_slice())
 }
 
 fn named_value_to_ffi_attr(value: Value) -> crate::program::FfiAttr {
@@ -1869,30 +1905,32 @@ functions! {
     fn executable_deserialize(args: PJRT_Executable_DeserializeAndLoad_Args) {
         let client: &ClientHandle = behind((*args).client)?;
         let load = (*args).load_options;
-        if !load.is_null() {
+        let origin = if load.is_null() {
+            &[][..]
+        } else {
             let load = whole(load)?;
-            if (*load).computation_origin_size > 0 || !(*load).multi_slice_config.is_null() {
-                return Err(Error::unimplemented("executables loaded at an origin or over slices"));
-            }
-        }
+            // PJRT_MultiSlice_Config is opaque. GPU placement is determined
+            // by the global topology and the executable's device assignment.
+            elements((*load).computation_origin, (*load).computation_origin_size)?
+        };
         let bytes = elements((*args).serialized_executable.cast::<u8>(), (*args).serialized_executable_size)?;
         let options = (*args).overridden_serialized_compile_options;
         let size = (*args).overridden_serialized_compile_options_size;
         let options = if options.is_null() { None } else { Some(elements(options.cast::<u8>(), size)?) };
-        let executable = client.client.deserialize(bytes, options)?;
+        let executable = client.client.deserialize_at(bytes, options, origin)?;
         (*args).loaded_executable = client.loaded(executable)?;
     }
 
     fn client_buffer_from_host(args: PJRT_Client_BufferFromHostBuffer_Args) {
         let client: &ClientHandle = behind((*args).client)?;
         let (device, space) = resolve_buffer_target(client, (*args).device, (*args).memory, "a buffer")?;
-        let (shape, bytes, order) =
+        let (shape, layout) =
             validate_device_shape((*args).type_, (*args).dims, (*args).num_dims, (*args).device_layout)?;
         let strides = elements((*args).byte_strides, (*args).num_byte_strides)?;
+        let source = if strides.is_empty() { Layout::default() } else { Layout::strided(&shape, strides)? };
         let mut held = Vec::new();
-        let content =
-            read_host_bytes_for_layout((*args).data.cast::<u8>(), &shape, bytes, strides, order.as_deref(), &mut held)?;
-        let buffer = client.client.buffer_with_layout(device, space, shape, order, content)?;
+        let content = upload_bytes((*args).data.cast(), &shape, &source, &layout, &mut held)?;
+        let buffer = client.client.buffer_in(device, space, shape, layout, content)?;
         drop(held);
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
         // The content was copied, so the caller's is no longer needed.
@@ -1902,13 +1940,13 @@ functions! {
     fn client_create_uninitialized_buffer(args: PJRT_Client_CreateUninitializedBuffer_Args) {
         let client: &ClientHandle = behind((*args).client)?;
         let (device, space) = resolve_buffer_target(client, (*args).device, (*args).memory, "a buffer")?;
-        let (shape, _, order) = validate_device_shape(
+        let (shape, storage) = validate_device_shape(
             (*args).shape_element_type,
             (*args).shape_dims,
             (*args).shape_num_dims,
             (*args).shape_layout,
         )?;
-        let buffer = client.client.uninitialized_with_layout(device, space, shape, order)?;
+        let buffer = client.client.uninitialized_in(device, space, shape, storage)?;
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
     }
 
@@ -1940,13 +1978,13 @@ functions! {
             let buffer = client.client.error_buffer(device, space, Shape::token(), error);
             (*args).buffer = BufferHandle::give_token(buffer, client.place(device)?);
         } else {
-            let (shape, _, order) = validate_device_shape(
+            let (shape, storage) = validate_device_shape(
                 (*args).shape_element_type,
                 (*args).shape_dims,
                 (*args).shape_num_dims,
                 layout,
             )?;
-            let buffer = client.client.error_buffer_with_layout(device, space, shape, order, error)?;
+            let buffer = client.client.error_buffer(device, space, shape, error).with_storage(storage);
             (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
         }
     }
@@ -1954,13 +1992,13 @@ functions! {
     fn client_create_alias_buffer(args: PJRT_Client_CreateAliasBuffer_Args) {
         let client: &ClientHandle = behind((*args).client)?;
         let (device, space) = resolve_buffer_target(client, null_mut(), (*args).memory, "an alias buffer")?;
-        let (shape, _, order) = validate_device_shape(
+        let (shape, storage) = validate_device_shape(
             (*args).shape_element_type,
             (*args).shape_dims,
             (*args).shape_num_dims,
             (*args).shape_layout,
         )?;
-        let (buffer, fulfill) = client.client.create_alias_buffer_with_layout(device, space, shape, order)?;
+        let (buffer, fulfill) = client.client.alias_in(device, space, shape, storage);
         (*args).alias_buffer = BufferHandle::give(buffer, client.place(device)?);
         (*args).fulfill_alias_buffer_cb = Box::into_raw(Box::new(fulfill)).cast();
     }
@@ -1998,11 +2036,11 @@ functions! {
                 return Err(Error::invalid("a PJRT_ShapeSpec is smaller than this PJRT version expects"));
             }
             let layout = layouts.get(nth).copied().unwrap_or(null_mut());
-            let (shape, _, order) = validate_device_shape(spec.element_type, spec.dims, spec.num_dims, layout)?;
-            shapes.push((shape, order));
+            let (shape, storage) = validate_device_shape(spec.element_type, spec.dims, spec.num_dims, layout)?;
+            shapes.push((shape, storage));
         }
         let (dev_ptr, mems) = client.place(device)?;
-        let manager = client.client.create_async_h2d_manager_with_layouts(device, space, shapes)?;
+        let manager = client.client.transfers_in(device, space, shapes);
         let handle = AsyncH2DHandle { manager, device: dev_ptr, memory: mems[space as usize] };
         (*args).transfer_manager = Box::into_raw(Box::new(handle)).cast();
     }
@@ -2045,30 +2083,15 @@ functions! {
     fn async_h2d_transfer_literal(args: PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args) {
         let handle: &AsyncH2DHandle = behind((*args).transfer_manager)?;
         let idx = buffer_index((*args).buffer_index)?;
-        let (shape, bytes) = validate_shape_dims((*args).shape_element_type, (*args).shape_dims, (*args).shape_num_dims)?;
-        let (slot_shape, dst_layout) = handle.manager.buffer_shape_and_layout(idx)?;
-        if slot_shape != shape {
-            return Err(Error::invalid(format!(
-                "literal shape {shape:?} does not match expected buffer shape {slot_shape:?}"
-            )));
-        }
-        let strides: Cow<'_, [i64]> = if (*args).shape_layout.is_null() {
-            Cow::Borrowed(&[])
-        } else {
-            match layout_strides((*args).shape_layout, shape.element, &shape.dims)? {
-                LayoutStrides::CanonicalRowMajor => Cow::Borrowed(&[]),
-                LayoutStrides::Custom(s) => s,
-            }
-        };
-        let mut held = Vec::new();
-        let content = read_host_bytes_for_layout(
-            (*args).data.cast::<u8>(),
-            &shape,
-            bytes,
-            strides.as_ref(),
-            dst_layout.as_deref(),
-            &mut held,
+        let (shape, source) = validate_device_shape(
+            (*args).shape_element_type, (*args).shape_dims, (*args).shape_num_dims, (*args).shape_layout,
         )?;
+        let (slot_shape, target) = handle.manager.storage(idx)?;
+        if slot_shape != shape {
+            return Err(Error::invalid(format!("literal shape {shape:?} does not match {slot_shape:?}")));
+        }
+        let mut held = Vec::new();
+        let content = upload_bytes((*args).data.cast(), &shape, &source, &target, &mut held)?;
         let done = handle.manager.transfer_literal(idx, &shape, content)?;
         drop(held);
         (*args).done_with_h2d_transfer = give_event(done);
@@ -2109,7 +2132,7 @@ functions! {
         let memory = field(args, offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory), |args| &args.memory)
             .unwrap_or(null_mut());
         let (device, space) = resolve_buffer_target(client, (*args).device, memory, "a view")?;
-        let (shape, _, order) = validate_device_shape((*args).element_type, (*args).dims, (*args).num_dims, (*args).layout)?;
+        let (shape, storage) = validate_device_shape((*args).element_type, (*args).dims, (*args).num_dims, (*args).layout)?;
         present((*args).device_buffer_ptr)?;
         let at = (*args).device_buffer_ptr.expose_provenance();
         // The caller's callback, with what it gave, once nothing here holds its memory.
@@ -2122,7 +2145,7 @@ functions! {
         });
         let address = at as u64;
         let stream = u64::try_from((*args).stream).ok().filter(|stream| *stream != 0);
-        let buffer = client.client.view_with_layout((device, space), shape, order, address, (release, stream))?;
+        let buffer = client.client.view_in((device, space), shape, storage, address, (release, stream))?;
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
     }
 
@@ -2223,7 +2246,7 @@ functions! {
             }
             crate::options::write_shape_proto_with_layout(XLA_FFI_DataType_TOKEN, &[], None, None)
         } else {
-            let (shape, _, order) = validate_device_shape(
+            let (shape, storage) = validate_device_shape(
                 (*args).element_type,
                 (*args).dims,
                 (*args).num_dims,
@@ -2232,7 +2255,7 @@ functions! {
             crate::options::write_shape_proto_with_layout(
                 shape.element.xla_ffi_dtype(),
                 &shape.dims,
-                order.as_deref(),
+                storage.order.as_deref(),
                 Some(xla_memory_space),
             )
         };
@@ -2552,8 +2575,15 @@ functions! {
                 field(options, offset_of!(PJRT_ExecuteOptions, $name), |options| &options.$name)
             };
         }
-        let invocation = loaded.executable.begin(option!(launch_id).unwrap_or_default());
         let count = loaded.devices.len();
+        if (*args).num_devices != count {
+            return Err(Error::invalid(format!("a program for {count} devices is run on {}", (*args).num_devices)));
+        }
+        // It names one device where the program could run on any.
+        if !(*args).execute_device.is_null() && loaded.devices != [(*args).execute_device] {
+            return Err(Error::invalid("a program is run on another device than it was compiled for"));
+        }
+        let invocation = loaded.executable.begin(option!(launch_id).unwrap_or_default());
         let (sends, recvs) = (option!(num_send_ops).unwrap_or(0), option!(num_recv_ops).unwrap_or(0));
         let mut transfers: Vec<Arc<dyn Transfers>> = Vec::new();
         if sends > 0 || recvs > 0 {
@@ -2564,13 +2594,6 @@ functions! {
                 let recvs = recvs.iter().map(|info| (info.channel_id, info.user_arg, info.recv_callback)).collect();
                 transfers.push(Arc::new(Callbacks { sends, recvs }));
             }
-        }
-        if (*args).num_devices != count {
-            return Err(Error::invalid(format!("a program for {count} devices is run on {}", (*args).num_devices)));
-        }
-        // It names one device where the program could run on any.
-        if !(*args).execute_device.is_null() && loaded.devices != [(*args).execute_device] {
-            return Err(Error::invalid("a program is run on another device than it was compiled for"));
         }
         let mut buffers: Vec<&Buffer> = Vec::with_capacity(count * (*args).num_args);
         for list in elements((*args).argument_lists, count)? {
@@ -2807,35 +2830,46 @@ functions! {
 
     fn buffer_dynamic_dims(args: PJRT_Buffer_DynamicDimensionIndices_Args) {
         let buffer: &BufferHandle = behind((*args).buffer)?;
-        if buffer.dynamic_dim_indices.is_empty() {
+        let axes = buffer.buffer.dynamic_dim_indices_result()?;
+        if axes.is_empty() {
             ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) = (null(), 0);
         } else {
             ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) =
-                (buffer.dynamic_dim_indices.as_ptr(), buffer.dynamic_dim_indices.len());
+                (axes.as_ptr(), axes.len());
         }
     }
 
     fn buffer_layout(args: PJRT_Buffer_GetMemoryLayout_Args) {
         let buffer: &BufferHandle = behind((*args).buffer)?;
-        let tiled = PJRT_Buffer_MemoryLayout_Tiled {
-            struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
-            extension_start: null_mut(),
-            minor_to_major: buffer.minor_to_major.as_ptr(),
-            minor_to_major_size: buffer.minor_to_major.len(),
-            tile_dims: null(),
-            tile_dim_sizes: null(),
-            num_tiles: 0,
+        let layout = &buffer.buffer.layout;
+        let (type_, value) = if layout.strides.is_empty() {
+            let tiled = PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: buffer.minor_to_major.as_ptr(),
+                minor_to_major_size: buffer.minor_to_major.len(),
+                tile_dims: layout.tile_dims.as_ptr(),
+                tile_dim_sizes: layout.tile_sizes.as_ptr(),
+                num_tiles: layout.tile_sizes.len(),
+            };
+            (PJRT_Buffer_MemoryLayout_Type_Tiled, PJRT_Buffer_MemoryLayout_Value { tiled })
+        } else {
+            let strides = PJRT_Buffer_MemoryLayout_Strides {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
+                extension_start: null_mut(),
+                byte_strides: layout.strides.as_ptr(),
+                num_byte_strides: layout.strides.len(),
+            };
+            (PJRT_Buffer_MemoryLayout_Type_Strides, PJRT_Buffer_MemoryLayout_Value { strides })
         };
         (*args).layout = PJRT_Buffer_MemoryLayout {
             struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
-            extension_start: null_mut(),
-            value: PJRT_Buffer_MemoryLayout_Value { tiled },
-            type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+            extension_start: null_mut(), value, type_,
         };
     }
 
     fn buffer_size(args: PJRT_Buffer_OnDeviceSizeInBytes_Args) {
-        (*args).on_device_size_in_bytes = behind::<_, BufferHandle>((*args).buffer)?.buffer.shape().bytes();
+        (*args).on_device_size_in_bytes = behind::<_, BufferHandle>((*args).buffer)?.buffer.storage_bytes();
     }
 
     fn buffer_device(args: PJRT_Buffer_Device_Args) {
@@ -2868,40 +2902,11 @@ functions! {
 
     fn buffer_to_host(args: PJRT_Buffer_ToHostBuffer_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).src)?.buffer;
-        let Shape { element, dims } = buffer.shape();
-        let dev_layout = buffer.minor_to_major();
-        // Per `PJRT_Buffer_ToHostBuffer_Args`, a null `host_layout` uses the source buffer's layout.
-        let (size, phys_dims, strides) = if (*args).host_layout.is_null() {
-            (buffer.shape().bytes(), Cow::Borrowed(dims.as_slice()), None)
-        } else if dev_layout.is_none() {
-            let (size, strides) = match layout_strides((*args).host_layout, *element, dims)? {
-                LayoutStrides::CanonicalRowMajor => (buffer.shape().bytes(), None),
-                LayoutStrides::Custom(strides) => {
-                    let size = extent(*element, dims, &strides)?;
-                    let strided_opt = (!is_row_major_contiguous(*element, dims, &strides)).then_some(strides);
-                    (size, strided_opt)
-                }
-            };
-            (size, Cow::Borrowed(dims.as_slice()), strides)
-        } else {
-            let m2m = dev_layout.expect("checked Some");
-            let (size, logical_host_strides) = match layout_strides((*args).host_layout, *element, dims)? {
-                LayoutStrides::CanonicalRowMajor => {
-                    let canon: Vec<i64> = (0..dims.len() as i64).rev().collect();
-                    (buffer.shape().bytes(), Cow::Owned(dense(*element, dims, &canon)))
-                }
-                LayoutStrides::Custom(strides) => {
-                    let size = extent(*element, dims, &strides)?;
-                    (size, strides)
-                }
-            };
-            let p = crate::options::major_to_minor(m2m);
-            let phys = crate::options::permute_dims(dims, m2m);
-            let permuted: Vec<i64> = p.iter().map(|&d| logical_host_strides[d]).collect();
-            let strided_opt =
-                (!is_row_major_contiguous(*element, &phys, &permuted)).then_some(Cow::Owned(permuted));
-            (size, Cow::Owned(phys), strided_opt)
-        };
+        let src = buffer.layout.clone();
+        let shape = buffer.shape().clone();
+        let raw = (*args).host_layout;
+        let dst = if raw.is_null() { src.clone() } else { storage_layout(raw, &shape)? };
+        let size = dst.bytes(&shape);
         if (*args).dst.is_null() {
             ((*args).dst_size, (*args).event) = (size, null_mut());
             return Ok(());
@@ -2910,28 +2915,33 @@ functions! {
             return Err(Error::invalid(format!("{} bytes do not hold a buffer of {size}", (*args).dst_size)));
         }
         let into = Destination((*args).dst.cast::<u8>());
-        let copied = match strides {
-            None => buffer.read_then(0, size, Box::new(move |bytes: &[u8]| {
-                // `dst_size >= size` and row-major contiguous layout fills `dst[0..size]` directly.
+        let physical = raw.is_null() && src.strides.is_empty();
+        let mut unpacked = if src.is_packed() && !physical {
+            crate::eval::zeroed(shape.bytes())?
+        } else { Vec::new() };
+        let copied = buffer.read_then(0, src.bytes(&shape), Box::new(move |bytes: &[u8]| {
+            if physical {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), into.at(0), bytes.len());
-            }))?,
-            Some(strides) => {
-                let mut runs = Vec::new();
-                strided((*element, &phys_dims), &strides, |at, there, count| runs.push((at, there, count)))?;
-                buffer.read_then(0, buffer.shape().bytes(), Box::new(move |bytes: &[u8]| {
-                    for (at, there, count) in runs {
-                        // `extent` checked that all of it is inside the caller's memory, which it keeps until the event is over.
-                        ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.at(there), count);
-                    }
-                }))?
+                return;
             }
-        };
+            let dense = Layout::default();
+            let (layout, bytes) = if src.is_packed() {
+                src.convert(&dense, &shape, bytes, &mut unpacked);
+                (&dense, unpacked.as_slice())
+            } else { (&src, bytes) };
+            layout.runs(&dst, &shape, |from, to, n| {
+                // The caller keeps the destination, including its signed stride
+                // range on both sides of element zero, live until completion.
+                let at = to as isize - dst.origin as isize;
+                ptr::copy_nonoverlapping(bytes[from..from + n].as_ptr(), into.at(at), n);
+            });
+        }))?;
         (*args).event = give_event(copied);
     }
 
     fn buffer_copy_raw(args: PJRT_Buffer_CopyRawToHost_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).buffer)?.buffer;
-        let (offset, size) = validate_transfer_span(buffer.shape().bytes(), (*args).offset, (*args).transfer_size)?;
+        let (offset, size) = validate_transfer_span(buffer.storage_bytes(), (*args).offset, (*args).transfer_size)?;
         if size > 0 {
             present((*args).dst)?;
         }
@@ -2947,7 +2957,7 @@ functions! {
 
     fn buffer_copy_raw_future(args: PJRT_Buffer_CopyRawToHostFuture_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).buffer)?.buffer;
-        let (offset, size) = validate_transfer_span(buffer.shape().bytes(), (*args).offset, (*args).transfer_size)?;
+        let (offset, size) = validate_transfer_span(buffer.storage_bytes(), (*args).offset, (*args).transfer_size)?;
         let (event, future) = buffer.copy_raw_future(offset, size)?;
         (*args).event = give_event(event);
         (*args).callback_data = Box::into_raw(Box::new(future)).cast();
@@ -3002,9 +3012,9 @@ functions! {
 
     fn buffer_bitcast(args: PJRT_Buffer_Bitcast_Args) {
         let src: &BufferHandle = behind((*args).buffer)?;
-        let (shape, _, order) =
+        let (shape, storage) =
             validate_device_shape((*args).element_type, (*args).dims, (*args).num_dims, (*args).device_layout)?;
-        let out = src.buffer.bitcast_with_layout(shape, order)?;
+        let out = src.buffer.bitcast_in(shape, storage)?;
         (*args).out_buffer = BufferHandle::give_in_memory(out, src.device, src.memory);
     }
 
@@ -3092,7 +3102,7 @@ functions! {
 
     fn layout_of_buffer(args: PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args) {
         let handle = behind::<_, BufferHandle>((*args).buffer)?;
-        (*args).layout = give_layout_from_i64(&handle.minor_to_major);
+        (*args).layout = give_storage_layout(Some(&handle.buffer.layout), handle.buffer.minor_to_major(), handle.dims.len());
     }
 
     fn layouts_of_outputs(args: PJRT_Layouts_PJRT_Executable_GetOutputLayouts_Args) {
@@ -3185,98 +3195,6 @@ fn sharding(split: &Split) -> Vec<u8> {
         message.extend([0x30, 1]);
     }
     message
-}
-
-/// Whether `strides` lays out `(element, dims)` in dense canonical row-major order without
-/// allocating a stride vector. Unit axes (`dims[d] == 1`) only index `0` and are ignored.
-fn is_dense_row_major_strides(element: Element, dims: &[u64], strides: &[i64]) -> bool {
-    if strides.len() != dims.len() {
-        return false;
-    }
-    if dims.contains(&0) {
-        return true;
-    }
-    let mut expected = element.bytes() as i64;
-    for (&size, &stride) in dims.iter().zip(strides).rev() {
-        if size == 1 {
-            continue;
-        }
-        if stride != expected {
-            return false;
-        }
-        expected = expected.wrapping_mul(size as i64);
-    }
-    true
-}
-
-/// Bytes from each element to the next along each dimension, with dimensions stored `minor_to_major`.
-fn dense(element: Element, dims: &[u64], minor_to_major: &[i64]) -> Vec<i64> {
-    let mut strides = vec![0; dims.len()];
-    let mut stride = element.bytes() as i64;
-    for dim in minor_to_major {
-        strides[*dim as usize] = stride;
-        stride = stride.wrapping_mul(dims[*dim as usize].max(1) as i64);
-    }
-    strides
-}
-
-/// Decoded host/device layout strides without allocating on canonical row-major tiled layouts
-/// or borrowed explicit byte-stride descriptors.
-enum LayoutStrides<'a> {
-    CanonicalRowMajor,
-    Custom(Cow<'a, [i64]>),
-}
-
-/// The strides that `layout` gives a tensor.
-///
-/// # Safety
-///
-/// `layout` is as the module's documentation says.
-unsafe fn layout_strides<'a>(
-    layout: *const PJRT_Buffer_MemoryLayout,
-    element: Element,
-    dims: &[u64],
-) -> Result<LayoutStrides<'a>, Error> {
-    // SAFETY: its type says which of the two it is, and its lists are as long as it says. Its size is not read: XLA's
-    // client leaves it unset (`ConvertToBufferMemoryLayoutData`), and the struct has had these fields from the first.
-    unsafe {
-        present(layout)?;
-        if (*layout).type_ == PJRT_Buffer_MemoryLayout_Type_Strides {
-            let strides = (*layout).value.strides;
-            return Ok(LayoutStrides::Custom(Cow::Borrowed(elements(
-                strides.byte_strides,
-                strides.num_byte_strides,
-            )?)));
-        }
-        let tiled = (*layout).value.tiled;
-        if tiled.num_tiles != 0 {
-            return Err(Error::unimplemented("layouts with tiles"));
-        }
-        let order = elements(tiled.minor_to_major, tiled.minor_to_major_size)?;
-        if order.iter().copied().eq((0..dims.len() as i64).rev()) {
-            return Ok(LayoutStrides::CanonicalRowMajor);
-        }
-        let mut sorted = order.to_vec();
-        sorted.sort_unstable();
-        if !sorted.iter().copied().eq(0..dims.len() as i64) {
-            return Err(Error::invalid(format!("{order:?} is no order of {} dimensions", dims.len())));
-        }
-        Ok(LayoutStrides::Custom(Cow::Owned(dense(element, dims, order))))
-    }
-}
-
-/// The bytes that a tensor with these strides takes, from the lowest of its elements to the highest. The first is
-/// between them where strides lead backwards.
-fn extent(element: Element, dims: &[u64], strides: &[i64]) -> Result<usize, Error> {
-    match pjrt_abi::validate_strided_span(element.bytes(), dims, strides) {
-        Ok(span) => Ok(span.total_bytes),
-        Err(pjrt_abi::StridedLayoutError::RankMismatch) => {
-            Err(Error::invalid(format!("{} strides for {} dimensions", strides.len(), dims.len())))
-        }
-        Err(pjrt_abi::StridedLayoutError::Overflow) => {
-            Err(Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))
-        }
-    }
 }
 
 // ------------------------------------------------------------------------------------------------

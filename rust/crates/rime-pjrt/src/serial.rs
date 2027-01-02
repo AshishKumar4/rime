@@ -37,7 +37,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 28;
+const FORMAT: u32 = 29;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +121,7 @@ pub(crate) fn compatible_target(made_for: Option<&DeviceTarget>, target: Option<
 
 /// What `bytes` that [`write`] made hold: the program and what it was made of, which a device of `target` runs. Bytes
 /// of another format, version, build or device are refused, saying which.
+#[cfg(test)]
 pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compiled, Made), Error> {
     let (compiled, made, made_for) = whole(bytes)?;
     if !compatible_target(made_for.as_ref(), target) {
@@ -142,7 +143,7 @@ pub(crate) fn for_plan(bytes: &[u8]) -> Result<Compiled, Error> {
 }
 
 /// [`read`], for whichever device the executable was compiled for, which it says.
-fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
+pub(crate) fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
     let mut from = Reader { bytes, at: 0, codes: Vec::new(), kernels: Vec::new() };
     let domain: String = from.field("domain")?;
     if domain != DOMAIN {
@@ -549,7 +550,7 @@ macro_rules! variants {
 fields!(StageTilesPlan { expr, bound_0, units_per_row, dim0_lanes, threads_per_group, block_threads, max_grid });
 fields!(Compiled {
     program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku,
-    stage_tiles, input_layouts, output_layouts,
+    stage_tiles, direct_tiles, input_layouts, output_layouts,
 });
 fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
@@ -559,6 +560,7 @@ variants!(Constant {
     2 => Replica,
     3 => DynamicDim(slot),
     4 => StageTiles(stage),
+    5 => LoopPasses(slot),
 });
 fields!(Step { action, reads, writes, definitions, assembling, recomputed });
 fields!(Stack { tensor, complete, suffix });
@@ -575,7 +577,7 @@ variants!(Action {
     9 => Land { sources, shapes },
     10 => CustomCall(call),
 });
-variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice, 3 => Select(selector), 4 => Arm });
+variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice, 3 => Select(selector), 4 => Arm, 5 => Extent(limit) });
 
 /// A kernel's code object is the number of its place among those written before kernels.
 impl Serial for Arc<Code> {
@@ -743,6 +745,18 @@ variants!(Space { 0 => Device, 1 => PinnedHost });
 fields!(Body { args, nodes, results });
 fields!(Node { op, operands, results, captures });
 fields!(Literal { bytes, splat });
+// Frontend regions must have been consumed before a kernel or host
+// executable is produced. No corresponding wire representation exists.
+impl Serial for crate::program::Region {
+    fn put(&self, _: &mut Writer) -> Result<(), Error> {
+        Err(Error::internal("unlowered frontend region"))
+    }
+
+    fn take(_: &mut Reader<'_>, _: &str) -> Result<Self, Error> {
+        Err(Error::invalid("unlowered region in serialized program"))
+    }
+}
+
 variants!(Op {
     0 => Constant(literal),
     1 => Iota { dim },
@@ -791,6 +805,7 @@ variants!(Op {
     44 => ReplicaId,
     45 => PropagationBarrier { forward, backward },
     46 => DynamicDim { slot, bound },
+    47 => Region(region),
 });
 fields!(CustomCall {
     target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases,

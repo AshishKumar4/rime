@@ -361,6 +361,17 @@ fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     // SAFETY: options are numbers and pointers, all of which may be zero.
     let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
     options.struct_size = size_of::<PJRT_ExecuteOptions>();
+    // An invalid empty domain owns zero callback lists. Miri checks that
+    // no part of the empty list is borrowed using the executable width.
+    let mut empty: [*mut PJRT_SendCallbackInfo; 0] = [];
+    options.num_send_ops = 1;
+    options.send_callbacks = empty.as_mut_ptr();
+    let (_, status) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: loaded, options: &raw mut options, num_devices: 0,
+    }));
+    assert_eq!(status.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    options.num_send_ops = 0;
+    options.send_callbacks = null_mut();
     let result = run(loaded, &raw mut options, argument);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: argument }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
@@ -476,7 +487,7 @@ fn only_the_elements_are_read_and_written() {
         type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
     };
     assert_eq!(read_with_layout(&tiled_layout), contig_host);
-    // Explicit device_layout accepts exact dense row-major strides and rejects non-dense strides.
+    // Padded and reversed strides round-trip through the same layout codec as dense permutations.
     let dev_strides = [12i64, 12, 4];
     let dev_layout = strided_layout(&dev_strides);
     let explicit_dev = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
@@ -491,24 +502,43 @@ fn only_the_elements_are_read_and_written() {
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: explicit_dev.done_with_host_buffer }));
     assert_eq!(values(explicit_dev.buffer), contig_host);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: explicit_dev.buffer }));
-    // Truly non-dense padded stride on a non-unit axis (`dims[0] = 2`, stride `16 != 12`) is rejected.
-    let bad_dev_strides = [16i64, 12, 4];
-    let bad_dev_layout = strided_layout(&bad_dev_strides);
-    let mut bad_dev_args = PJRT_Client_BufferFromHostBuffer_Args {
-        struct_size: size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),
-        client,
-        data: contig_host.as_ptr().cast(),
-        type_: Element::F32.code(),
-        dims: contig_dims.as_ptr(),
-        num_dims: 3,
-        device_layout: (&raw const bad_dev_layout).cast_mut(),
-        device,
-        ..unsafe { std::mem::zeroed() }
+    let tile = [1i64, 2];
+    let sizes = [2usize];
+    let mut tiled = unsafe { tiled_layout.value.tiled };
+    tiled.tile_dims = tile.as_ptr();
+    tiled.tile_dim_sizes = sizes.as_ptr();
+    tiled.num_tiles = 1;
+    let blocked = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value { tiled },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
     };
-    assert_eq!(
-        outcome(unsafe { API.0.Client_BufferFromHostBuffer.unwrap()(&raw mut bad_dev_args) }).unwrap_err().0,
-        PJRT_Error_Code_UNIMPLEMENTED
-    );
+    let padded = [16i64, 12, 4];
+    let reversed = [-16i64, 12, 4];
+    for (layout, bytes) in [(strided_layout(&padded), 28), (strided_layout(&reversed), 28), (blocked, 32)] {
+        let upload = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+            client,
+            data: contig_host.as_ptr().cast(),
+            type_: Element::F32.code(),
+            dims: contig_dims.as_ptr(),
+            num_dims: 3,
+            device_layout: (&raw const layout).cast_mut(),
+            device,
+        }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: upload.done_with_host_buffer }));
+        let storage = get!(Buffer_OnDeviceSizeInBytes(PJRT_Buffer_OnDeviceSizeInBytes_Args { buffer: upload.buffer }));
+        assert_eq!(storage.on_device_size_in_bytes, bytes);
+        let mut values = [0f32; 6];
+        let read = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+            src: upload.buffer, host_layout: (&raw const tiled_layout).cast_mut(),
+            dst: values.as_mut_ptr().cast(), dst_size: size_of_val(&values),
+        }));
+        get!(Event_Await(PJRT_Event_Await_Args { event: read.event }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: read.event }));
+        assert_eq!(values, contig_host);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: upload.buffer }));
+    }
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: contig.buffer }));
     let empty_dims = [0i64, 4];
     let bad_strides = [16i64];

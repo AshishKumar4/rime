@@ -531,6 +531,9 @@ pub struct Compiled {
     pub(crate) sku: Option<String>,
     /// Per-stage active-CTA evaluators for dynamic-work-gated `Loops` launches, indexed by `Constant::StageTiles`.
     pub stage_tiles: Vec<StageTilesPlan>,
+    /// Unique physical CTA projections of directly bound extents, with
+    /// no per-launch stage-table entry.
+    pub direct_tiles: Vec<StageTilesPlan>,
     /// Non-canonical dense `minor_to_major` layouts for `main` inputs (empty when all canonical).
     pub input_layouts: Vec<Option<Vec<usize>>>,
     /// Non-canonical dense `minor_to_major` layouts for `main` user outputs (empty when all canonical).
@@ -564,7 +567,7 @@ impl Tensor {
     /// Its elements in row-major order, where they are the same in every run of the program's device number `device`.
     pub fn content(&self, device: u32, partitions: u32) -> Result<Option<Vec<u8>>, Error> {
         match &self.constant {
-            None | Some(Constant::DynamicDim(_) | Constant::StageTiles(_)) => Ok(None),
+            None | Some(Constant::DynamicDim(_) | Constant::StageTiles(_) | Constant::LoopPasses(_)) => Ok(None),
             Some(Constant::Literal(elements)) => literal(elements, &self.shape).map(Some),
             Some(Constant::Device) => Ok(Some((device % partitions).to_le_bytes().to_vec())),
             Some(Constant::Replica) => Ok(Some((device / partitions).to_le_bytes().to_vec())),
@@ -654,6 +657,8 @@ pub struct Stack {
 #[derive(Clone, Copy, Debug)]
 pub enum Until {
     Count(u32),
+    /// Invariant runtime trip count in a U32 dynamic-work table word.
+    Extent(usize),
     /// Until the one `U32` of this tensor is zero, which is looked at before each turn.
     Zero(usize),
     /// A single pass through mutually exclusive arms, each a loop of zero
@@ -670,8 +675,15 @@ pub enum Until {
 }
 
 /// Compiles `program` for `target`.
-pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
+pub fn compile(mut program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     fit(&program, options)?;
+    let main = &mut program.functions[program.main];
+    for (arg, layout) in main.params.iter_mut().zip(&options.argument_layouts) {
+        if let Some(space) = layout.space { arg.space = space; }
+    }
+    for (result, layout) in main.spaces.iter_mut().zip(&options.result_layouts) {
+        if let Some(space) = layout.space { *result = space; }
+    }
     let assigned = target.assigned_devices(program.devices(), &options.devices);
     let (limit, device_ordinal) = target.memory_for(assigned);
     let fits = |compiled: &Compiled| limit.is_none_or(|most| compiled.bytes() <= most);
@@ -706,34 +718,16 @@ pub(crate) fn fit(program: &Program, options: &Options) -> Result<(), Error> {
         return Err(Error::invalid(format!("a program for {own} partitions is to be compiled for {asked}")));
     }
     let main_body = program.body_of(program.main);
-    if !options.argument_layouts.is_empty() {
-        if options.argument_layouts.len() != main_body.args.len() {
-            return Err(Error::invalid(format!(
-                "{} argument layouts for a program with {} arguments",
-                options.argument_layouts.len(),
-                main_body.args.len(),
-            )));
+    let outputs = main_body.results.len().saturating_sub(program.hidden_dim_outputs);
+    for (layouts, values) in [
+        (&options.argument_layouts, main_body.args.as_slice()),
+        (&options.result_layouts, &main_body.results[..outputs]),
+    ] {
+        if !layouts.is_empty() && layouts.len() != values.len() {
+            return Err(Error::invalid(format!("{} layouts for {} values", layouts.len(), values.len())));
         }
-        for (i, layout) in options.argument_layouts.iter().enumerate() {
-            if let Some(order) = layout {
-                let rank = program.values[main_body.args[i]].dims.len();
-                crate::options::validate_minor_to_major_usize(order, rank)?;
-            }
-        }
-    }
-    if !options.result_layouts.is_empty() {
-        let user_outputs = main_body.results.len().saturating_sub(program.hidden_dim_outputs);
-        if options.result_layouts.len() != user_outputs {
-            return Err(Error::invalid(format!(
-                "{} result layouts for a program with {user_outputs} outputs",
-                options.result_layouts.len(),
-            )));
-        }
-        for (i, layout) in options.result_layouts.iter().enumerate() {
-            if let Some(order) = layout {
-                let rank = program.values[main_body.results[i]].dims.len();
-                crate::options::validate_minor_to_major_usize(order, rank)?;
-            }
+        for (layout, &v) in layouts.iter().zip(values) {
+            layout.resolve(&program.values[v])?;
         }
     }
     Ok(())
@@ -831,12 +825,12 @@ fn main_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<
 /// canonical row-major order and exposing normalized layout tables.
 type BoundaryLayouts = Vec<Option<Vec<usize>>>;
 type LayoutPair = (BoundaryLayouts, BoundaryLayouts);
-type LayoutSlices<'a> = (&'a [Option<Vec<usize>>], &'a [Option<Vec<usize>>]);
+type LayoutSlices<'a> = (&'a [crate::options::BoundaryLayout], &'a [crate::options::BoundaryLayout]);
 
 fn apply_boundary_layouts(
     program: &mut Program,
-    arg_layouts: &[Option<Vec<usize>>],
-    res_layouts: &[Option<Vec<usize>>],
+    arg_layouts: &[crate::options::BoundaryLayout],
+    res_layouts: &[crate::options::BoundaryLayout],
 ) -> LayoutPair {
     let main_body = program.main().body;
     let user_outputs = program.bodies[main_body].results.len().saturating_sub(program.hidden_dim_outputs);
@@ -848,7 +842,7 @@ fn apply_boundary_layouts(
         for (i, &logical_arg) in orig_args.iter().enumerate() {
             let custom = arg_layouts
                 .get(i)
-                .and_then(Option::as_ref)
+                .and_then(|spec| spec.order.as_ref())
                 .filter(|m2m| !is_canonical_minor_to_major(m2m))
                 .cloned();
             if let Some(m2m) = custom {
@@ -886,7 +880,7 @@ fn apply_boundary_layouts(
         for j in 0..user_outputs {
             let custom = res_layouts
                 .get(j)
-                .and_then(Option::as_ref)
+                .and_then(|spec| spec.order.as_ref())
                 .filter(|m2m| !is_canonical_minor_to_major(m2m))
                 .cloned();
             if let Some(m2m) = custom {
@@ -942,6 +936,7 @@ fn finish_with_layouts(
     let (input_layouts, output_layouts) = apply_boundary_layouts(&mut local.program, arg_layouts, res_layouts);
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
+    if target.device.is_some() { crate::spaces::stage(&mut local.program); }
     let viewable = viewable(&local.program);
     let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
         .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
@@ -955,17 +950,11 @@ fn finish_with_layouts(
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;
         }
-        let main_body = &local.program.bodies[local.program.main().body];
-        let pre_aliases = main_aliases_of(&local.program, &main_body.args, &main_body.results);
-        let pre_stacks = stacks::analyze(&local.program);
         winning_tile_groups = crate::fusion::partition_unified(
             &mut local.program,
             device,
             &target.kernels,
             loop_target.parallelism(),
-            &viewable,
-            &pre_aliases,
-            &pre_stacks.fresh,
             deterministic,
         )?;
         let winning_tile_values: HashSet<Value> = winning_tile_groups.keys().copied().collect();
@@ -973,7 +962,7 @@ fn finish_with_layouts(
         crate::simplify::simplify_preserving(&mut local.program, &winning_tile_values)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let hosted = crate::spaces::hosted(&local.program)?;
+    let hosted = crate::spaces::pinned(&local.program);
     let mut stacks = stacks::analyze(&local.program);
     let mut main = frames(
         &mut local,
@@ -1423,6 +1412,7 @@ struct Placer<'p> {
     given: BTreeSet<usize>,
     stacks: stacks::Stacks,
     stage_tiles: Vec<StageTilesPlan>,
+    direct_tiles: Vec<StageTilesPlan>,
 }
 
 /// Where a frame's result goes.
@@ -2446,7 +2436,19 @@ impl Placer<'_> {
             }
             Doing::Loops(loops) => {
                 let kernel = if let Some((expr, gate)) = self.dynamic_gate_for(&writes, &loops) {
-                    if let Some(slot) = expr.as_input() {
+                    let plan = StageTilesPlan {
+                        expr,
+                        bound_0: gate.bound_0,
+                        units_per_row: gate.units_per_row,
+                        dim0_lanes: gate.dim0_lanes,
+                        threads_per_group: gate.threads_per_group,
+                        block_threads: gate.block_threads,
+                        max_grid: gate.max_grid,
+                    };
+                    if let Some(slot) = plan.expr.as_input() {
+                        if !self.direct_tiles.contains(&plan) {
+                            self.direct_tiles.push(plan);
+                        }
                         // Device-side work derivation: read `aux[slot]` directly and derive active
                         // CTAs on device (zero `StageTilesPlan` slots, O(1) host patch per replay).
                         let extent = self.add(
@@ -2463,15 +2465,6 @@ impl Placer<'_> {
                             _ => self.kernel(Plain::GatedLoops(*loops, Some(gate)))?,
                         }
                     } else {
-                        let plan = StageTilesPlan {
-                            expr,
-                            bound_0: gate.bound_0,
-                            units_per_row: gate.units_per_row,
-                            dim0_lanes: gate.dim0_lanes,
-                            threads_per_group: gate.threads_per_group,
-                            block_threads: gate.block_threads,
-                            max_grid: gate.max_grid,
-                        };
                         let stage_idx = match self.stage_tiles.iter().position(|existing| existing == &plan) {
                             Some(existing) => existing,
                             None => {
@@ -2609,6 +2602,24 @@ impl Placer<'_> {
     fn turns(&mut self, turns: Turns, body: Frame, state: &[usize], steps: &mut Vec<Step>) -> Result<(), Error> {
         let (until, condition) = match turns {
             Turns::Count(count) => (Until::Count(count), None),
+            Turns::Extent(slot) => {
+                // Reuse the primary loop count. Independent nested counts
+                // continue to address their own invariant extent words.
+                let primary = self.tensors.iter().enumerate().find_map(|(id, t)| match t.constant {
+                    Some(Constant::LoopPasses(s)) => Some((id, s)),
+                    _ => None,
+                });
+                let limit = match primary {
+                    Some((id, s)) if s == slot => id,
+                    _ => self.add(
+                        &Shape { element: Element::U32, dims: vec![1] },
+                        Some(if primary.is_none() { Constant::LoopPasses(slot) } else { Constant::DynamicDim(slot) }),
+                        Memory::Elsewhere,
+                        Space::Device,
+                    ),
+                };
+                (Until::Extent(limit), None)
+            }
             Turns::While(condition) => {
                 let flag = self.workspace(&self.program.values[condition.results[0]].clone());
                 self.start(&condition.args, state);
@@ -2642,7 +2653,7 @@ impl Placer<'_> {
             all.into_iter().filter(|&id| !self.inside.contains(&Tensor::root(&self.tensors, id))).collect()
         };
         let (mut reads, writes) = (all(|step| &step.reads), all(|step| &step.writes));
-        if let Until::Zero(flag) = until
+        if let Until::Zero(flag) | Until::Extent(flag) = until
             && !reads.contains(&flag)
         {
             reads.push(flag);
@@ -3055,6 +3066,7 @@ fn place(
         stacks,
         given: BTreeSet::new(),
         stage_tiles: Vec::new(),
+        direct_tiles: Vec::new(),
     };
     for (param, own) in main.args.iter().zip(&program.main().params) {
         let tensor = placer.add(&program.values[*param], None, Memory::Elsewhere, own.space);
@@ -3159,6 +3171,7 @@ fn place(
         fingerprint,
         sku: target.sku(),
         stage_tiles,
+        direct_tiles: placer.direct_tiles,
         input_layouts,
         output_layouts,
     })

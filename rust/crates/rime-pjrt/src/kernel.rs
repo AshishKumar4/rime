@@ -139,8 +139,7 @@ impl Kernel {
         self.updates.contains(&(write, read)) || self.optional_updates.contains(&(write, read))
     }
 
-    /// Empty non-fence [`Kernel`] metadata record (used by dry-run tile-loop proposal boundaries
-    /// and activation-planner tests without compiling PTX).
+    #[cfg(test)]
     pub(crate) fn empty(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -921,7 +920,8 @@ impl Kernel {
                         Some(gate) => DynamicWorkGate::Linear(*gate),
                         None => DynamicWorkGate::Word,
                     }),
-                    uses_pdl: device.sm_major >= 9,
+                    logical_prefix: true,
+                    uses_pdl: rime_ptx::codegen::abi::target_supports_pdl(facts.target_sm),
                 };
                 let kernel = rime_ptx::codegen::loops::emit_planned_with_launch(
                     loops,
@@ -1555,7 +1555,7 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64, Ke
             let (d, v) = (f64::from(head_dim), f64::from(value_dim));
             let keys = if let Some(pages) = surface.cache.and_then(|cache| cache.pages) {
                 let spans = surface.spans.map_or(0, |s| 2 + 2 * usize::from(s.ids) + usize::from(s.bits));
-                let table = 3 + usize::from(!surface.values_in_key) + usize::from(surface.gate.is_some()) + spans;
+                let table = 3 + usize::from(!surface.values_in_key) + spans;
                 operands[table].dims[1] as f64 * f64::from(pages.size)
             } else {
                 operands[1].dims[1] as f64

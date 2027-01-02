@@ -41,7 +41,7 @@ pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loop
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DynamicWorkGate {
     /// Gate `ctaid.x` against a 4-byte-aligned word inside the 4 KiB [`DynamicWorkHeader`]
-    /// (`p_dyn_hdr`, `U32[1024]`), matching `cute/schedule.rs`'s locked `p_dyn_hdr` ABI.
+    /// (`p_dyn_hdr`, `U8[4096]`) shared with the runtime and tiled kernels.
     ///
     /// [`DynamicWorkHeader`]: rime_schedule::dynamic_work::DynamicWorkHeader
     Header(DynamicWorkBinding),
@@ -59,6 +59,9 @@ pub enum DynamicWorkGate {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoopsLaunch {
     pub dynamic_work: Option<DynamicWorkGate>,
+    /// Every output has a bounded logical prefix. Consumers mask or
+    /// exclude all inactive elements before observing a result.
+    pub logical_prefix: bool,
     pub uses_pdl: bool,
 }
 
@@ -1749,11 +1752,11 @@ fn certified(
         let dyn_arg = place(arg_specs.len())?;
         let dyn_spec = match gate {
             DynamicWorkGate::Header(_) => FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::U32),
+                dtype_mask: dtype_bit(BufferDType::U8),
                 rank: Some(1),
                 dims: std::array::from_fn(|dim| {
                     if dim == 0 {
-                        DimConstraint::Fixed((DYNAMIC_WORK_HEADER_BYTES / 4) as u64)
+                        DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64)
                     } else {
                         DimConstraint::AnyPos
                     }
@@ -1774,9 +1777,9 @@ fn certified(
         Ok(AliasRule { arg_index: place(*input)?, ret_index: place(*output)?, required: true })
     };
     let allowed_aliases: Vec<AliasRule> = in_place.iter().map(alias).collect::<Result<_, _>>()?;
-    // A CTA the dynamic-work gate sends away writes none of its elements, so non-aliased outputs
-    // start at zeros (matching `cute/schedule.rs`'s gated-kernel contract).
-    let zeroed_ret_indices = if launch.dynamic_work.is_some() {
+    // A raw gated launch promises zero padding. A logically bounded launch
+    // promises only the prefix written by active CTAs.
+    let zeroed_ret_indices = if launch.dynamic_work.is_some() && !launch.logical_prefix {
         let rets = place(ret_specs.len())?;
         (0..rets)
             .filter(|ret| !allowed_aliases.iter().any(|rule| rule.ret_index == *ret))
@@ -1822,10 +1825,19 @@ fn certified(
     };
     let plan = legalize_nvidia_request_with_facts(request, facts).map_err(LoopsError::Target)?;
     // Programs have many of these, and in a profile each is told by its name.
-    let digest = blake3::hash(written.body.join("\n").as_bytes()).to_hex();
+    let statements = written.body.map_err(EmitError::Internal)?;
+    let mut hash = blake3::Hasher::new();
+    let mut line = String::new();
+    for stmt in &statements {
+        use std::fmt::Write;
+        line.clear();
+        writeln!(&mut line, "{stmt}").unwrap();
+        hash.update(line.as_bytes());
+    }
+    let digest = hash.finalize().to_hex();
     let kind = if emitter == Emitter::Sort { "sort" } else { "loops" };
     let turns = written.turns;
-    let mut body = PtxBody::from(written.body);
+    let mut body = PtxBody::from(statements);
     // The grid fits u32 and the parts occur in thread order. Several
     // short folds can therefore share a single probe.
     body.samples.fold_blocks = written.fold_edges.into_iter().map(|thread| (thread / threads) as u32).collect();

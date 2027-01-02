@@ -8,8 +8,7 @@
 //! operation that joins it asks for the elements of its operands that those come from. By the time an operation is
 //! looked at, everything that uses it has asked.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
 use rime_ptx::codegen::loops::{Parallelism, fits_buffer_abi};
@@ -19,7 +18,7 @@ use rime_xla::loops::{
 };
 
 use crate::frames::{Doing, Frame, Turns, Work};
-use crate::kernel::{Kernel, KernelCost, on_tensor_cores};
+use crate::kernel::KernelCost;
 use crate::number::Element;
 use crate::program::{
     Binary, Compare, Dot, Gather, Literal, Node, Op, Program, RematState, Scatter, Shape, Space, Unary, Value,
@@ -384,6 +383,7 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node, hal
             // Others stand for these here (`composed::for_kernels`).
             | Op::Order(_)
             | Op::Sort { .. }
+            | Op::Region(_)
             | Op::Unknown(_) => false,
             _ => true,
         }
@@ -1562,7 +1562,7 @@ impl Fuser<'_> {
                 Doing::Loop { turns, body } => {
                     let turns = match turns {
                         Turns::While(condition) => Turns::While(self.frame_in(condition, &[], splats, splat_consts)),
-                        count @ Turns::Count(_) => count,
+                        count @ (Turns::Count(_) | Turns::Extent(_)) => count,
                     };
                     let loop_aliases = loop_aliases_of(self.program, &body.args, &body.results);
                     Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats, splat_consts) }
@@ -1687,9 +1687,7 @@ impl Fuser<'_> {
         Frame { work: self.after(work, (&args, &results), device, splat_consts), args, results }
     }
 
-    /// Runs the reverse producer-consumer `Pass` and `fuse_fold_into_consumers` over `work`,
-    /// shared between [`Self::frame_in`] and [`propose_tile_loops`] so MILP candidate proposal
-    /// sees the exact same Stage 6 fusion legality and `FoldCache`/multi-stage fold grouping.
+    /// Materialize selected regions and fuse the remaining producer-consumer edges.
     fn fuse_work_to_groups(
         &mut self,
         args: &[Value],
@@ -1958,348 +1956,79 @@ impl Fuser<'_> {
     }
 }
 
-/// Control, collective, transfer, and external-call ops that form scheduling fences in Stage 6.
-fn is_fence_op(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::While { .. }
-            | Op::Case { .. }
-            | Op::Exchange(_)
-            | Op::Send { .. }
-            | Op::Recv { .. }
-            | Op::CustomCall(_)
-            | Op::Call { .. }
-            | Op::Manual { .. }
-            | Op::After
-    )
-}
-
-/// Whether `body_nodes[nth]` is a static, 256B-aligned contiguous slice `Op::DynamicUpdateSlice`
-/// on device memory whose slice producer is a non-escaping, single-use, non-given redirectable
-/// producer (`Placer::direct_parts`, `compile.rs:1638-1715`), eliminating the DUS copy at zero
-/// launch/traffic cost.
-fn is_static_aligned_full_slice_dus(
-    values: &[Shape],
-    body_nodes: &[Node],
-    nth: usize,
-    constants: &HashMap<Value, i128>,
-    hosted: &HashSet<Value>,
-    body_results: &HashSet<Value>,
-    val_graph: (&HashMap<Value, usize>, &HashMap<Value, Vec<usize>>),
-) -> bool {
-    let (val_to_node, val_consumers) = val_graph;
-    let node = &body_nodes[nth];
-    let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [res]) =
-        (&node.op, &node.operands[..], &node.results[..])
-    else {
-        return false;
-    };
-    if hosted.contains(old) || hosted.contains(upd) || hosted.contains(res) {
-        return false;
-    }
-    // Peel sole-use, non-escaping pure byte-preserving views (`Reshape` / same-width `Bitcast`)
-    // to locate the actual producing node that `direct_parts` would redirect into `within(bank, off)`.
-    let mut cur = *upd;
-    let producer_nth = loop {
-        if body_results.contains(&cur) || hosted.contains(&cur) {
-            return false;
-        }
-        if val_consumers.get(&cur).is_none_or(|users| users.len() != 1) {
-            return false;
-        }
-        let Some(&prod_nth) = val_to_node.get(&cur) else {
-            // Body parameter (given tensor) or outer capture: `direct_parts` cannot redirect `is_given`.
-            return false;
-        };
-        let prod = &body_nodes[prod_nth];
-        if let Some(src) = crate::apart::renamed(prod, values) {
-            cur = src;
-            continue;
-        }
-        break prod_nth;
-    };
-    let prod_node = &body_nodes[producer_nth];
-    // Reject in-place updaters, dense constants, control/fence/host ops, and multi-write aliases
-    // that `direct_parts` (`compile.rs:1695-1713`) refuses to redirect.
-    if is_fence_op(&prod_node.op)
-        || matches!(
-            prod_node.op,
-            Op::DynamicUpdateSlice
-                | Op::Scatter(_)
-                | Op::Constant(_)
-                | Op::PartitionId
-                | Op::ReplicaId
-                | Op::DynamicDim { .. }
-                | Op::Barrier
-                | Op::Place(_)
-                | Op::Constrain(_)
-                | Op::PropagationBarrier { .. }
-                | Op::Unknown(_)
-        )
-    {
-        return false;
-    }
-    let bank_shape = &values[*old];
-    let upd_shape = &values[*upd];
-    if bank_shape.dims.len() != upd_shape.dims.len() || bank_shape.dims.len() != starts.len() {
-        return false;
-    }
-    let upd_bytes = upd_shape.bytes() as u64;
-    let bank_bytes = bank_shape.bytes() as u64;
-    if upd_bytes == 0 || upd_bytes > bank_bytes {
-        return false;
-    }
-    let mut seen_wide = false;
-    let mut linear_off = 0u64;
-    for ((&b, &u), start) in bank_shape.dims.iter().zip(&upd_shape.dims).zip(starts) {
-        if u > b {
-            return false;
-        }
-        let Some(&at) = constants.get(start) else {
-            return false;
-        };
-        let Ok(s) = u64::try_from(at.clamp(0, i128::from(b - u))) else {
-            return false;
-        };
-        if seen_wide {
-            if u != b || s != 0 {
-                return false;
-            }
-        } else if u > 1 {
-            seen_wide = true;
-        }
-        linear_off = linear_off.saturating_mul(b).saturating_add(s);
-    }
-    let Some(byte_off) = linear_off.checked_mul(bank_shape.element.bytes() as u64) else {
-        return false;
-    };
-    byte_off.is_multiple_of(rime_graph::ALIGN)
-        && byte_off.checked_add(upd_bytes).is_some_and(|end| end <= bank_bytes)
-}
-
-/// One connected Stage 6 tile-loop cluster proposed by [`propose_tile_loops`] before templates are
-/// committed, ready to compete against Stage 4/5 templates in `rime_fusion::partition_milp`.
+/// A private region has a unique exit and a compatible reduction domain.
+/// Its node numbers are the ones consumed by the shared partition solver.
 #[derive(Clone, Debug)]
 pub(crate) struct ProposedTileLoop {
-    /// Sorted body node indices privately absorbed into this fused tile-loop launch.
     pub(crate) nodes: Vec<usize>,
 }
 
-/// Dry-runs Stage 6 producer-consumer loop fusion (`initial_zeros` + `Pass` + `fuse_fold_into_consumers`,
-/// before unrelated `beside()` packing) on raw `program.bodies[body]` without mutating `program` or
-/// cloning dense constant literals, returning connected tile-loop clusters (`>= 2` nodes) so templates
-/// and tile-loops compete jointly in `rime_fusion::rewrite_graph_with_tile_loops` before either commits.
+/// Work backwards from the uses. A definition belongs to a region exactly
+/// when all its uses are there. Crossing a fence closes every open region.
+/// A write into an existing tensor stays with placement, which alone knows
+/// whether that write can become a view of another producer.
 pub(crate) fn propose_tile_loops(
-    program: &mut Program,
+    program: &Program,
     body: usize,
     parallel: Parallelism,
-    viewable: &HashSet<Value>,
     hosted: &HashSet<Value>,
-    aliases: &[(Value, Value)],
-    fresh_stacks: &HashMap<Value, Value>,
 ) -> Vec<ProposedTileLoop> {
-    let body_nodes_len = program.bodies[body].nodes.len();
-    if body_nodes_len < 2 {
-        return Vec::new();
-    }
-    let args = program.bodies[body].args.clone();
-    let results = program.bodies[body].results.clone();
-    let constants = crate::flat::constants(program);
-    let mut splats: HashMap<Value, Vec<u8>> = HashMap::new();
-    let opaque = Arc::new(Kernel::empty(""));
-    let mut work = Vec::with_capacity(body_nodes_len);
-
-    // Precompute value -> producing body node index and total consumers inside `body`.
-    let mut val_to_node: HashMap<Value, usize> = HashMap::with_capacity(body_nodes_len);
-    let mut val_consumers: HashMap<Value, Vec<usize>> = HashMap::new();
-    let body_results: HashSet<Value> = results.iter().copied().collect();
-    for (nth, node) in program.bodies[body].nodes.iter().enumerate() {
-        for &r in &node.results {
-            val_to_node.insert(r, nth);
-        }
-        for &v in node.operands.iter().chain(&node.captures) {
-            val_consumers.entry(v).or_default().push(nth);
-        }
-    }
-
-    // Build dry-run frame without cloning dense non-splat `Op::Constant` payloads, sharing exact
-    // fusibility, alias, and `initial_zeros` fresh-stack semantics with `Fuser::frame_in`.
-    let orig_values_len = program.values.len();
-    for nth in 0..body_nodes_len {
-        let node = &program.bodies[body].nodes[nth];
-        let reads: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
-        let writes = node.results.clone();
-        // Dense (non-splat) constants are always `is_tensor` (opaque to loop fusion); skip cloning their bytes.
-        if let Op::Constant(literal) = &node.op
-            && !literal.splat
+    let frame = &program.bodies[body];
+    let nodes = &frame.nodes;
+    let mut owner: HashMap<Value, Option<usize>> = frame.results.iter().map(|&v| (v, None)).collect();
+    let mut regions: Vec<ProposedTileLoop> = Vec::new();
+    let mut folds: Vec<Option<(&[u64], &[usize])>> = Vec::new();
+    for (nth, node) in nodes.iter().enumerate().rev() {
+        let op = &node.op;
+        if matches!(op, Op::While { .. } | Op::Case { .. } | Op::Exchange(_) | Op::Send { .. }
+            | Op::Recv { .. } | Op::CustomCall(_) | Op::Call { .. } | Op::Manual { .. } | Op::Barrier | Op::After)
         {
-            work.push(Work::new(reads, writes, Doing::Kernel(Arc::clone(&opaque))));
-            continue;
+            owner.clear();
         }
-        if let (Op::Constant(literal), &[value]) = (&node.op, &node.results[..])
-            && literal.splat
-            && program.values[value].dims.is_empty()
-        {
-            splats.insert(value, literal.bytes.clone());
-        }
-        let fence_op = is_fence_op(&node.op);
-        let is_tensor_core_dot = matches!(
-            (&node.op, &node.operands[..], &node.results[..]),
-            (Op::Dot(dot), &[a, b], &[to])
-                if on_tensor_cores(dot, &program.values[a], &program.values[b], &program.values[to])
-        );
-        let is_opaque_op = is_tensor_core_dot
-            || program.is_no_fusion(node)
-            || matches!(
-                node.op,
-                Op::Grouped(_)
-                    | Op::Composite(_)
-                    | Op::Constrain(_)
-                    | Op::PropagationBarrier { .. }
-                    | Op::Unknown(_)
-            )
-            || (!matches!(node.op, Op::Barrier)
-                && !node_fits(&program.values, &program.bodies, node, parallel.reduces_vectors()));
-        let doing = if fence_op {
-            Doing::Transfer { channel: 0, to_host: false }
-        } else if is_opaque_op {
-            Doing::Kernel(Arc::clone(&opaque))
-        } else {
-            Doing::Node(node.clone())
-        };
-        work.push(Work::new(reads, writes, doing));
-    }
-
-    let empty_winners = HashMap::new();
-    let mut fresh = fresh_stacks.clone();
-    let mut fuser = Fuser {
-        program,
-        parallel,
-        views: Views::default(),
-        constants,
-        viewable,
-        updated: HashMap::new(),
-        refused: BTreeSet::new(),
-        hosted,
-        fresh: &mut fresh,
-        winning_group_of: &empty_winners,
-    };
-    let mut frame = Frame { args, work, results };
-    fuser.initial_zeros(&mut frame);
-    let (_, groups) = fuser.fuse_work_to_groups(&frame.args, frame.work, &frame.results, aliases, &mut splats);
-    let constants = fuser.constants;
-    // Restore `program.values` and `program.origins` to exact pre-proposal state.
-    for v in orig_values_len..fuser.program.values.len() {
-        fuser.program.origins.remove(&v);
-    }
-    fuser.program.values.truncate(orig_values_len);
-
-    let mut proposals = Vec::new();
-    for group in groups.into_iter().flatten() {
-        // Gather all original body node indices computed inside `group`.
-        let mut raw_nodes: BTreeSet<usize> = BTreeSet::new();
-        let mut root_nodes: BTreeSet<usize> = BTreeSet::new();
-        for &r in &group.results {
-            if r < orig_values_len && let Some(&nth) = val_to_node.get(&r) {
-                raw_nodes.insert(nth);
-                root_nodes.insert(nth);
-            }
-        }
-        for part in &group.parts {
-            for &(v, _) in part.known.keys() {
-                if v < orig_values_len && let Some(&nth) = val_to_node.get(&v) {
-                    raw_nodes.insert(nth);
-                }
-            }
-        }
-        // Static aligned full-slice `Op::DynamicUpdateSlice` nodes are eliminated at zero launch
-        // and traffic cost by `Placer::direct_parts` (`within` view redirection), so exclude them
-        // from MILP `TileLoop` covers (promoting their slice producer to root) so they never
-        // fabricate phantom launch/byte savings against multi-output hardware templates.
-        let excluded_dus: Vec<usize> = raw_nodes
-            .iter()
-            .copied()
-            .filter(|&nth| {
-                is_static_aligned_full_slice_dus(
-                    &program.values,
-                    &program.bodies[body].nodes,
-                    nth,
-                    &constants,
-                    hosted,
-                    &body_results,
-                    (&val_to_node, &val_consumers),
-                )
-            })
-            .collect();
-        for nth in excluded_dus {
-            raw_nodes.remove(&nth);
-            root_nodes.remove(&nth);
-            if let Some(&upd) = program.bodies[body].nodes[nth].operands.get(1)
-                && let Some(&prod_nth) = val_to_node.get(&upd)
-                && raw_nodes.contains(&prod_nth)
-            {
-                root_nodes.insert(prod_nth);
-            }
-        }
-        if raw_nodes.len() < 2 {
-            continue;
-        }
-        // Keep only nodes privately owned by this cluster at a strict fixed point: a non-root node
-        // stays in `covered` iff none of its results escape `body` AND every consumer of its
-        // results also stays in `covered`. Removing a shared intermediate (e.g. a cloned
-        // `Broadcast`, `Reshape`, or `Convert`) transitively removes its private ancestors (e.g.
-        // `Constant` or `Iota`) so sibling groups never collide on shared constants or form
-        // non-convex self-cycles `const -> shared_bcast (outside) -> root`.
-        let mut covered: BTreeSet<usize> = raw_nodes;
-        let mut prune_queue: VecDeque<usize> = VecDeque::new();
-        let mut queued: HashSet<usize> = HashSet::new();
-        for &nth in &covered {
-            if root_nodes.contains(&nth) {
-                continue;
-            }
-            let node = &program.bodies[body].nodes[nth];
-            let is_private = node.results.iter().all(|v| {
-                !body_results.contains(v)
-                    && val_consumers
-                        .get(v)
-                        .is_none_or(|users| users.iter().all(|u| covered.contains(u)))
+        let eligible = (!matches!(op, Op::Barrier) && op.is_scalar_elementwise() || matches!(op,
+            Op::Broadcast { .. } | Op::Iota { .. } | Op::Reshape | Op::Bitcast | Op::Reduce { .. }
+        ) || matches!(op, Op::Constant(literal) if literal.splat))
+            && !program.is_no_fusion(node)
+            && node.results.len() == 1
+            && !node.operands.iter().chain(&node.results).any(|v| hosted.contains(v))
+            && node_fits(&program.values, &program.bodies, node, parallel.reduces_vectors());
+        let region = if eligible {
+            let fold = match op {
+                Op::Reduce { dims, .. } => Some((program.values[node.operands[0]].dims.as_slice(), dims.as_slice())),
+                _ => None,
+            };
+            let user = owner.get(&node.results[0]).copied().flatten().filter(|&i| {
+                fold.is_none() || folds[i].is_none() || fold == folds[i]
             });
-            if !is_private && queued.insert(nth) {
-                prune_queue.push_back(nth);
-            }
+            let id = user.unwrap_or_else(|| {
+                regions.push(ProposedTileLoop { nodes: Vec::new() });
+                folds.push(None);
+                regions.len() - 1
+            });
+            if fold.is_some() { folds[id] = fold; }
+            regions[id].nodes.push(nth);
+            Some(id)
+        } else {
+            None
+        };
+        for &input in node.operands.iter().chain(&node.captures) {
+            let current = owner.entry(input).or_insert(region);
+            if *current != region { *current = None; }
         }
-        while let Some(nth) = prune_queue.pop_front() {
-            if !covered.remove(&nth) {
-                continue;
-            }
-            let node = &program.bodies[body].nodes[nth];
-            for &op_v in node.operands.iter().chain(&node.captures) {
-                if let Some(&pred_nth) = val_to_node.get(&op_v)
-                    && covered.contains(&pred_nth)
-                    && !root_nodes.contains(&pred_nth)
-                    && queued.insert(pred_nth)
-                {
-                    prune_queue.push_back(pred_nth);
-                }
-            }
-        }
-        if covered.len() < 2 {
-            continue;
-        }
-        let has_escaping_write = covered.iter().any(|&nth| {
-            program.bodies[body].nodes[nth].results.iter().any(|res_v| {
-                body_results.contains(res_v)
-                    || val_consumers
-                        .get(res_v)
-                        .is_some_and(|users| users.iter().any(|u| !covered.contains(u)))
-            })
-        });
-        if !has_escaping_write {
-            continue;
-        }
-        proposals.push(ProposedTileLoop { nodes: covered.into_iter().collect() });
     }
-    proposals
+    regions.retain_mut(|region| {
+        region.nodes.reverse();
+        if region.nodes.len() < 2 || region.nodes.iter().all(|&n| {
+            matches!(nodes[n].op, Op::Constant(_) | Op::Broadcast { .. } | Op::Reshape | Op::Bitcast)
+        }) {
+            return false;
+        }
+        let produced: HashSet<_> = region.nodes.iter().flat_map(|&n| nodes[n].results.iter().copied()).collect();
+        let inputs: HashSet<_> = region.nodes.iter().flat_map(|&n| nodes[n].operands.iter().copied())
+            .filter(|v| !produced.contains(v)).collect();
+        rime_ptx::codegen::loops::fits_buffer_abi(inputs.len(), 1, 0)
+    });
+    regions
 }
 
 impl Fuser<'_> {

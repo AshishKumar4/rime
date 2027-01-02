@@ -174,3 +174,17 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
     assert after["names"]["derive_config_key"] != before["names"]["derive_config_key"]
     assert after["files"] == before["files"]
 
+    # Exercise the inventory used by the build script and wheel under a
+    # source-only dependency change, including modules with no public name.
+    compiler, algebra = "RIME_SOURCE_DIGEST", "RIME_ALGEBRA_SOURCE_DIGEST"
+    inventory = parts._Sources(copied)
+    for crate, module in [
+        ("rime-cute", "lib"), ("rime-fusion", "lib"), ("rime-pjrt", "lib"), ("rime-graph", "lib"),
+        ("rime-py", "stated_py"), ("rime-py", "hooks_py"), ("rime-py", "plan_py"),
+    ]:
+        previous = inventory.generated(compiler), inventory.generated(algebra)
+        path = copied / "rust" / "crates" / crate / "src" / f"{module}.rs"
+        path.write_bytes(path.read_bytes() + b"\n)
+        assert inventory.generated(compiler) != previous[0]
+        assert (inventory.generated(algebra) != previous[1]) == (module == "stated_py")
+

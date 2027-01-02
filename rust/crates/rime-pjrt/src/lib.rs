@@ -37,6 +37,7 @@ mod fusion;
 mod next;
 pub mod host;
 pub mod kernel;
+mod layout;
 mod number;
 pub mod options;
 mod partition;

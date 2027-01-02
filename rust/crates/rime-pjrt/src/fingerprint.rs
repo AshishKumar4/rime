@@ -315,6 +315,7 @@ impl Writer<'_> {
                     self.out.write_str(&format!("{:?} {:?}", call.operand_logical_dims, call.result_logical_dims));
                 }
             }
+            Op::Region(region) => self.out.write_str(&format!("{region:?}")),
             Op::Unknown(name) => {
                 self.out.write_str("unknown");
                 self.out.write_str(name);

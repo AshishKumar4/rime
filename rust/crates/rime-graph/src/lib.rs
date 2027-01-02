@@ -30,14 +30,28 @@ pub mod placement;
 mod ranks;
 
 pub use certificate::certificate;
-pub use check::{Violation, check, overlap};
-pub use plan::{PlanError, plan};
+pub use check::{Violation, check, check_in, overlap};
+pub use plan::{PlanError, plan, plan_in};
 pub use ranks::{
     Collective, Disagreement, Event, Group, Kind, Reduction, Schedule, Turns, agree, last_writer,
 };
 
-/// Workspace tensors start and end on multiples of this many bytes, so no two share a cache line.
+/// Allocation alignment of the default CUDA arena.
 pub const ALIGN: u64 = 256;
+
+/// Backends name the address space independently of the byte alignment.
+/// Placements can lend space only between mutually addressable arenas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arena {
+    pub space: u32,
+    pub alignment: std::num::NonZeroU64,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self { space: 0, alignment: std::num::NonZeroU64::new(ALIGN).unwrap() }
+    }
+}
 
 /// Operations, each a list of what it touches, in an order that is correct one at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,12 +134,12 @@ pub struct Bound {
     pub bytes: u64,
 }
 
-/// `bytes` rounded up to a multiple of [`ALIGN`], or `None` where that overflows.
-fn aligned(bytes: u64) -> Option<u64> {
-    let over = bytes % ALIGN;
+/// Round to the next allocation boundary, without wrapping.
+fn aligned(bytes: u64, alignment: u64) -> Option<u64> {
+    let over = bytes % alignment;
     if over == 0 {
         Some(bytes)
     } else {
-        bytes.checked_add(ALIGN - over)
+        bytes.checked_add(alignment - over)
     }
 }

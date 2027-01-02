@@ -644,10 +644,12 @@ impl Recording<'_> {
                 }
                 let condition = state.place(pf.id, 0);
                 let decision = match until {
-                    Until::Count(_) => {
+                    Until::Count(_) | Until::Extent(_) => {
                         let counter = state.place(pf.id, 4);
                         push_plan_compute(self.tensors, state, pf, vec![write(counter)]);
-                        vec![write(condition), update(counter)]
+                        let mut decision = vec![write(condition), update(counter)];
+                        if let Until::Extent(limit) = until { decision.push(read(limit)); }
+                        decision
                     }
                     Until::Zero(flag) => vec![read(flag), write(condition)],
                     Until::Choice | Until::Select(_) | Until::Arm => unreachable!("a choice has no loop of its own"),
@@ -661,7 +663,7 @@ impl Recording<'_> {
                 let external = |id: usize| state.owners[id] != child.id;
                 let definite = placement::outside(child.ops.iter().map(Vec::as_slice), external, true);
                 let mut accesses = definite.clone();
-                if matches!(until, Until::Zero(_)) {
+                if matches!(until, Until::Zero(_) | Until::Extent(_)) {
                     for access in &mut accesses {
                         if let AccessKind::Write { all, .. } = &mut access.kind {
                             *all = false;
@@ -673,7 +675,7 @@ impl Recording<'_> {
                 Ok(definite)
             }
             (Mode::Overlap { .. }, Frame::Overlap(parent_roles)) => {
-                if matches!(until, Until::Count(_)) {
+                if matches!(until, Until::Count(_) | Until::Extent(_)) {
                     parent_roles.push(OpRole::Compute);
                 }
                 parent_roles.push(OpRole::Other);
@@ -687,7 +689,7 @@ impl Recording<'_> {
                     .map(|p| analyze_frame_overlaps(&child_roles, &p.local.waits, overlaps))
                     .unwrap_or_default();
                 let role = if summary.has_host_cut
-                    || (matches!(until, Until::Zero(_)) && summary.has_host_capturable_network)
+                    || (matches!(until, Until::Zero(_) | Until::Extent(_)) && summary.has_host_capturable_network)
                 {
                     OpRole::HostCut
                 } else if summary.has_launch {

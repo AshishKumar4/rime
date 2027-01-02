@@ -14,6 +14,7 @@ use crate::fs_abi::{
     validate_unix_component_bytes,
 };
 
+#[derive(Debug)]
 pub(crate) struct PinnedDir {
     file: std::fs::File,
 }
@@ -181,6 +182,46 @@ pub(crate) fn pin_dir_root(
 }
 
 impl PinnedDir {
+    pub(crate) fn private(&self, name: &OsStr, path: &Path) -> Result<Self, FsError> {
+        let c_name = c_component(name)?;
+        // SAFETY: the pinned parent and component live through mkdirat.
+        if unsafe { libc::mkdirat(self.file.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+            return Err(FsError::Io(std::io::Error::last_os_error().to_string()));
+        }
+        self.open_child_dir_raw(&c_name, path)
+    }
+
+    /// Delete through acquired descriptors. A replacement at the display
+    /// path never supplies a directory for recursive removal.
+    pub(crate) fn cleanup_child(&self, name: &OsStr, path: &Path, child: &Self) -> Result<(), FsError> {
+        use std::os::unix::fs::MetadataExt;
+        let error = |err: std::io::Error| FsError::Io(err.to_string());
+        let identity = |dir: &Self| dir.file.metadata().map(|m| (m.dev(), m.ino())).map_err(error);
+        if identity(&self.open_child_dir(name, false, false, path)?)? != identity(child)? {
+            return Ok(());
+        }
+        for item in std::fs::read_dir(path).map_err(error)? {
+            let item = item.map_err(error)?;
+            let file = item.file_name();
+            if item.file_type().map_err(error)?.is_dir() {
+                let sub = child.open_child_dir(&file, false, false, &item.path())?;
+                child.cleanup_child(&file, &item.path(), &sub)?;
+            } else {
+                let part = c_component(&file)?;
+                // SAFETY: unlinkat never follows the final component.
+                if unsafe { libc::unlinkat(child.file.as_raw_fd(), part.as_ptr(), 0) } != 0 {
+                    return Err(error(std::io::Error::last_os_error()));
+                }
+            }
+        }
+        let leaf = c_component(name)?;
+        // SAFETY: the parent is pinned. Only an empty directory can be unlinked.
+        if unsafe { libc::unlinkat(self.file.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     fn open_child_dir_raw(
         &self,
         c_name: &CString,

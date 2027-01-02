@@ -113,6 +113,13 @@ fn read_regular_file_enforces_size_bounds_and_private_temp_dir_drops_cleanly() {
         PrivateTempDir::new_in(&scratch, "../bad"),
         Err(FsError::Refused(_))
     ));
+    let owned = PrivateTempDir::new_in(&scratch, "tool").unwrap();
+    let path = owned.path().to_owned();
+    std::fs::rename(&path, scratch.join("moved")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("unrelated"), b"keep").unwrap();
+    drop(owned);
+    assert_eq!(std::fs::read(path.join("unrelated")).unwrap(), b"keep");
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

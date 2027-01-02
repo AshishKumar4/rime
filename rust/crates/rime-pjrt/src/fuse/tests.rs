@@ -297,6 +297,7 @@ fn steps(
                 loop {
                     let goes_on = match until {
                         Until::Count(count) => taken < *count,
+                        Until::Extent(limit) => taken < u32::from_le_bytes(memory[*limit].as_slice().try_into().unwrap()),
                         Until::Zero(flag) => memory[*flag].iter().any(|byte| *byte != 0),
                         Until::Choice | Until::Arm => taken == 0,
                         Until::Select(_) => unreachable!(),
@@ -343,7 +344,7 @@ pub(crate) fn run_with_dynamic_extents(
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             let bytes = match &tensor.constant {
-                Some(crate::frames::Constant::DynamicDim(slot)) => {
+                Some(crate::frames::Constant::DynamicDim(slot) | crate::frames::Constant::LoopPasses(slot)) => {
                     extents.get(*slot).copied().unwrap_or(0).to_le_bytes().to_vec()
                 }
                 Some(crate::frames::Constant::StageTiles(stage)) => {
@@ -13192,7 +13193,7 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
     let mut local = crate::partition::partition(program, &opts, target, true).expect("partition");
     crate::simplify::simplify(&mut local.program).expect("simplify");
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+    let hosted = crate::spaces::pinned(&local.program);
     let mut fresh = HashMap::new();
     let main = crate::frames::frames(
         &mut local,
@@ -16059,17 +16060,9 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
             let out = ms.op(0, Op::Unary(Unary::Tanh), &[b], (Element::F32, &[rows, cols]));
             outs.push(out);
         }
-        let mut prog_s = ms.returns(&outs);
+        let prog_s = ms.returns(&outs);
         let parallel = rime_xla::loops::LoopTarget::new(&B200, None).unwrap().parallelism();
-        let proposals = propose_tile_loops(
-            &mut prog_s,
-            0,
-            parallel,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &HashMap::new(),
-        );
+        let proposals = propose_tile_loops(&prog_s, 0, parallel, &HashSet::new());
         assert_eq!(
             proposals.len(),
             8,
@@ -16468,6 +16461,49 @@ fn stage6_xla_parity_ops_end_to_end() {
     }
 }
 
+#[test]
+fn broadcast_is_replica_local_and_nonmembers_receive_zero() {
+    let program = Program::read(br#""builtin.module"() ({
+      "func.func"() <{function_type = (tensor<2xi32>) -> tensor<2xi32>, sym_name = "main"}> ({
+      ^bb0(%x: tensor<2xi32>):
+        %r = "stablehlo.collective_broadcast"(%x) <{
+            replica_groups = dense<[[1,0]]> : tensor<1x2xi64>,
+            channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>
+        }> : (tensor<2xi32>) -> tensor<2xi32>
+        "func.return"(%r) : (tensor<2xi32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 3 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#).unwrap();
+    let (_, device, host) = compare_runs(&program, B200, false, |_| (1..=6).map(|r| vec![vec![r; 8]]).collect());
+    let expected: Held = [2, 2, 0, 5, 5, 0].into_iter().map(|v| vec![vec![v; 8]]).collect();
+    assert_eq!(host, expected);
+    assert_eq!(device, expected);
+}
+
+#[test]
+fn weak_float_comparisons_preserve_nan_equivalence_and_signed_zero() {
+    for (direction, expected) in [
+        ("EQ", [1, 0, 0, 1, 0]), ("NE", [0, 1, 1, 0, 1]),
+        ("LT", [0, 1, 0, 0, 1]), ("LE", [1, 1, 0, 1, 1]),
+        ("GT", [0, 0, 1, 0, 0]), ("GE", [1, 0, 1, 1, 0]),
+    ] {
+        let text = format!(r#""builtin.module"() ({{
+          "func.func"() <{{function_type = (tensor<5xf32>, tensor<5xf32>) -> tensor<5xi1>, sym_name = "main"}}> ({{
+          ^bb0(%x: tensor<5xf32>, %y: tensor<5xf32>):
+            %r = "stablehlo.compare"(%x,%y) <{{comparison_direction = #stablehlo<comparison_direction {direction}>,
+              compare_type = #stablehlo<comparison_type WEAKORDER>}}> : (tensor<5xf32>, tensor<5xf32>) -> tensor<5xi1>
+            "func.return"(%r) : (tensor<5xi1>) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let program = Program::read(text.as_bytes()).unwrap();
+        let (_, device, host) = compare_runs(&program, B200, false, |_| vec![vec![
+            f32_le_bytes(&[f32::NAN, 1., f32::NAN, -0., -1.]),
+            f32_le_bytes(&[-f32::NAN, f32::NAN, 1., 0., 2.]),
+        ]]);
+        assert_eq!(host[0][0], expected);
+        assert_eq!(device[0][0], expected);
+    }
+}
+
 fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -16840,7 +16876,11 @@ fn bounded_dynamic_device_side_gating_ptx_execution() {
             _ => None,
         })
         .flat_map(|k| &k.launches)
-        .filter(|l| l.code.ptx.contains("p_dyn_extent") && l.code.ptx.contains("griddepcontrol.launch_dependents"))
+        .filter(|l| {
+            let code = &l.code;
+            let roles = rime_ptx::codegen::abi::ptx_entry_pdl_roles(&code.ptx, &code.symbol);
+            roles == rime_ptx::codegen::abi::PdlRoles::BOTH && code.abi.zeroed_ret_indices.is_empty()
+        })
         .count();
     assert!(gated_kernels >= 2, "expected >=2 linear-gated PDL kernels, got {gated_kernels}");
 
@@ -17078,6 +17118,26 @@ fn bounded_dynamic_round2_witnesses_reshape_bcast_control_and_sharded() {
         ev_s.wait().unwrap();
         assert_eq!(read_f32s(&outs_s[0])[0], want_sum, "chained direct If output pred={pred}");
     }
+    // No producer or consumer may wait for the caller to fulfill the alias.
+    let (alias, fulfill) = client.create_alias_buffer(0, Space::Device, bvals.shape().clone());
+    let pred = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[1]).unwrap();
+    let (pending, _) = exec_if.execute(&[&alias, &pred], &[], &[]).unwrap().pop().unwrap();
+    let (through, link) = client.create_alias_buffer(0, Space::Device, bvals.shape().clone());
+    link.fulfill_buffer(&pending[0]).unwrap();
+    let (sum, end) = exec_sum.execute(&[&through], &[], &[]).unwrap().pop().unwrap();
+    let short = client.buffer_with_dynamic_dims(
+        0, Space::Device, bvals.shape().clone(), vec![3], vec![0],
+        &f32_bytes(&[10., 20., 30., 999., 999., 999., 999., 999.]),
+    ).unwrap();
+    fulfill.fulfill_buffer(&short).unwrap();
+    end.wait().unwrap();
+    assert_eq!(alias.dynamic_dim_indices(), &[0]);
+    assert_eq!(alias.unpadded_dims_result().unwrap(), &[3]);
+    assert_eq!(through.unpadded_dims_result().unwrap(), &[2]);
+    assert_eq!(read_f32s(&sum[0]), vec![30.]);
+    let (sum, end) = exec_sum.execute(&[&alias], &[], &[]).unwrap().pop().unwrap();
+    end.wait().unwrap();
+    assert_eq!(read_f32s(&sum[0]), vec![60.]);
     let (outs_w, ev_w) = exec_while.execute(&[&bvals], &[], &[]).unwrap().pop().unwrap();
     assert_eq!(outs_w.len(), 1);
     assert_eq!(outs_w[0].unpadded_dims_result().unwrap(), &[6]);
@@ -17116,6 +17176,30 @@ fn bounded_dynamic_round2_witnesses_reshape_bcast_control_and_sharded() {
     let mut opts_2p = Vec::new();
     crate::options::write_bytes_field(&mut opts_2p, 3, &build_opts);
     let exec_sh = client2.compile(mlir_sharded.as_bytes(), &opts_2p).expect("compile 2-device sharded dynamic");
+    let four = crate::client::Client::new(Box::new(crate::host::Host::new(4)));
+    let replicated = mlir_sharded.replace("mhlo.num_replicas = 1", "mhlo.num_replicas = 2");
+    let mut build = build_opts.clone();
+    crate::options::write_varint_field(&mut build, 4, 2);
+    let mut opts = Vec::new();
+    crate::options::write_bytes_field(&mut opts, 3, &build);
+    let exe = four.compile(replicated.as_bytes(), &opts).unwrap();
+    let local = [4, 2, 3, 0];
+    let args: Vec<_> = local.iter().enumerate().map(|(rank, &size)| {
+        let mut vals = [999.; 4];
+        vals[..size as usize].fill(1.);
+        four.buffer_with_dynamic_dims(
+            rank as i64, Space::Device, Shape { element: Element::F32, dims: vec![4] },
+            vec![size], vec![0], &f32_bytes(&vals),
+        ).unwrap()
+    }).collect();
+    let out = exe.execute(&args.iter().collect::<Vec<_>>(), &[], &[]).unwrap();
+    for (rank, (buffers, end)) in out.iter().enumerate() {
+        end.wait().unwrap();
+        let global = if rank < 2 { 6 } else { 3 };
+        assert_eq!(buffers[0].unpadded_dims_result().unwrap(), &[local[rank]]);
+        assert_eq!(read_f32s(&buffers[1]), vec![global as f32]);
+        assert_eq!(read_i32(&buffers[2]), global);
+    }
     let r0 = client2
         .buffer_with_dynamic_dims(
             0,
@@ -18321,7 +18405,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     let mut bad_layout_maker = Maker::new(207399);
     let bl_x = bad_layout_maker.param(Element::F32, &[2, 3]);
     let bl_prog = bad_layout_maker.returns(&[bl_x]);
-    let bad_opts = Options { argument_layouts: vec![Some(vec![0, 2])], ..Options::default() };
+    let bad_opts = Options { argument_layouts: vec![crate::options::BoundaryLayout { order: Some(vec![0, 2]), ..Default::default() }], ..Options::default() };
     assert_eq!(compile(bl_prog, &bad_opts, &b200_target()).err().map(|e| e.code), Some(crate::Code::InvalidArgument));
 
     // 7. Serializing and reloading an executable with BOTH hidden dynamic-extent outputs

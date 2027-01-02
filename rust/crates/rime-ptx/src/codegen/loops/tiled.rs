@@ -41,7 +41,6 @@ use super::{
     Node, Parallelism, Part, Store, Ty, Unary, emit_planned_with_launch,
 };
 
-const MAX_GRID_YZ: u64 = 65_535;
 
 const fn ty_to_scalar_dtype(ty: Ty) -> Option<ScalarDType> {
     match ty {
@@ -170,11 +169,23 @@ fn is_primary_hook_index(rank: usize, idx: HookIndex) -> bool {
     }
 }
 
-fn choose_elementwise_tiling(dims: &[u64]) -> Option<(Vec<u64>, [u32; 3])> {
+fn choose_elementwise_tiling(loops: &Loops, facts: &NvidiaTargetFacts) -> Option<(Vec<u64>, [u32; 3])> {
+    let dims = &loops.parts[0].dims;
     let mut tile = Vec::with_capacity(dims.len());
     let mut grid = [1u32; 3];
     let default_tiles: &[u64] = match dims.len() {
-        1 => &[256],
+        1 => {
+            // Lift the same thread distribution used by the final emitter.
+            let parallel = Parallelism::of(facts).ok()?;
+            let planned = super::write::distribution(loops, parallel, true);
+            let [share] = planned.as_slice() else { return None };
+            let block = super::threads(share.threads);
+            let width = block * share.lanes;
+            if dims[0].div_ceil(width) != share.threads.div_ceil(block) {
+                return None;
+            }
+            return Some((vec![width.min(dims[0])], [u32::try_from(share.threads.div_ceil(block)).ok()?, 1, 1]));
+        }
         2 => &[16, 16],
         3 => &[1, 16, 16],
         _ => return None,
@@ -183,7 +194,7 @@ fn choose_elementwise_tiling(dims: &[u64]) -> Option<(Vec<u64>, [u32; 3])> {
         if dim == 0 || dim > u64::from(u32::MAX) {
             return None;
         }
-        let max_g = if axis == 0 { u64::from(CUDA_MAX_GRID_X) } else { MAX_GRID_YZ };
+        let max_g = u64::from(if axis == 0 { CUDA_MAX_GRID_X } else { crate::codegen::abi::CUDA_MAX_GRID_Y });
         let t = dim.min(base).max(dim.div_ceil(max_g));
         let g = dim.div_ceil(t);
         if g == 0 || g > max_g || t > u64::from(u32::MAX) {
@@ -450,7 +461,7 @@ fn try_lift_elementwise_to_tiled(
     let Ok(hprog) = hb.finish() else {
         return Ok(None);
     };
-    let Some((tile_shape, grid)) = choose_elementwise_tiling(&part.dims) else {
+    let Some((tile_shape, grid)) = choose_elementwise_tiling(loops, facts) else {
         return Ok(None);
     };
     let Some(prim_sched_dt) = ty_to_scalar_dtype(loops.inputs[0].ty) else {
@@ -1457,6 +1468,7 @@ impl LoopsTiledLowerer {
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
             let loops_launch = LoopsLaunch {
                 dynamic_work: launch.dynamic_work.map(DynamicWorkGate::Header),
+                logical_prefix: false,
                 uses_pdl: launch.uses_pdl,
             };
             let generated = emit_planned_with_launch(&loops, facts, parallel, loops_launch)
@@ -1884,7 +1896,7 @@ mod tests {
             &big_loops,
             facts,
             parallel,
-            LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: true },
+            LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: true, ..Default::default() },
         )
         .expect("emit gated Word loops with PDL");
         let roles = crate::codegen::abi::ptx_entry_pdl_roles(&gated_word.ptx_text, &gated_word.symbol);
@@ -1934,6 +1946,7 @@ mod tests {
         let tp_big = loops_to_tiled_program(&big_loops, &facts)
             .expect("lift big loops")
             .expect("eligible 1D TiledProgram");
+        assert_eq!(tp_big.schedule.grid, [gx, 1, 1]);
         let lowered_gated = LoopsTiledLowerer
             .lower_tiled_with_launch(
                 &tp_big,
@@ -1944,6 +1957,9 @@ mod tests {
         let roles_tp = crate::codegen::abi::ptx_entry_pdl_roles(&lowered_gated.ptx_text, &lowered_gated.kernel.name);
         assert!(roles_tp.producer && roles_tp.consumer, "tiled loops PDL roles: {roles_tp:?}");
         assert_eq!(lowered_gated.abi.zeroed_ret_indices, vec![0]);
+        let page = lowered_gated.abi.arg_specs.last().unwrap();
+        assert_eq!(page.dtype_mask, super::super::dtype_bit(super::super::BufferDType::U8));
+        assert_eq!(page.dims[0], super::super::DimConstraint::Fixed(size_of::<DynamicWorkHeader>() as u64));
         let mut hdr = DynamicWorkHeader::new();
         hdr.num_tiles_x = 2;
         let out_tp = run_lowered(

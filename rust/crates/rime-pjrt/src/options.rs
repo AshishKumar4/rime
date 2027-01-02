@@ -17,12 +17,10 @@ pub struct Options {
     /// Whether runs are to agree to the bit, each sum taken in one order: what XLA's `xla_gpu_deterministic_ops` and
     /// `xla_gpu_exclude_nondeterministic_ops` ask (`DebugOptions` fields 148 and 297, xla/xla.proto).
     pub deterministic: bool,
-    /// Caller-chosen dense `minor_to_major` layouts for `main` arguments (`None` = canonical row-major).
-    /// Empty when every argument uses the canonical row-major layout.
-    pub argument_layouts: Vec<Option<Vec<usize>>>,
-    /// Caller-chosen dense `minor_to_major` layouts for `main` user outputs (`None` = canonical row-major).
-    /// Empty when every output uses the canonical row-major layout.
-    pub result_layouts: Vec<Option<Vec<usize>>>,
+    /// Caller-chosen argument layouts. Empty when all use the program default.
+    pub argument_layouts: Vec<BoundaryLayout>,
+    /// Caller-chosen result layouts. Empty when all use the program default.
+    pub result_layouts: Vec<BoundaryLayout>,
     /// Whether `CompileOptionsProto.parameter_is_tupled_arguments` was set.
     pub tupled_arguments: bool,
 }
@@ -364,9 +362,7 @@ pub(crate) fn read_topology_proto(message: &[u8]) -> Result<TopologyEnvelope<'_>
                         .map_err(|_| Error::invalid("topology proto platform_version is not UTF-8"))?,
                 );
             }
-            (4, Field::Number(subslice)) if subslice != 0 => {
-                return Err(Error::unimplemented("subslice topology descriptions"));
-            }
+            // The payload describes the logical topology. LoadOptions supplies its origin.
             (9, Field::Bytes(bytes)) => any_bytes = Some(bytes),
             _ => {}
         }
@@ -442,71 +438,115 @@ fn truths(field: &Field<'_>, into: &mut Which) -> Result<(), Error> {
     Ok(())
 }
 
-/// Extracts dense `minor_to_major` layouts from a serialized `xla::ShapeProto` (flattening nested
-/// tuple shapes recursively). Appends `None` for each canonical row-major or layout-less leaf and
-/// `Some(minor_to_major)` for each non-canonical dense permutation; refuses tiled, sparse, packed,
-/// or padded layouts as unimplemented.
-fn read_dense_shape_layouts(message: &[u8], out: &mut Vec<Option<Vec<usize>>>) -> Result<(), Error> {
+/// A serialized XLA layout, before partitioning determines the local shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundaryLayout {
+    pub order: Option<Vec<usize>>,
+    pub tiles: Vec<Vec<i64>>,
+    pub element_bits: u32,
+    pub tail_alignment: u64,
+    pub space: Option<crate::program::Space>,
+}
+
+impl BoundaryLayout {
+    pub(crate) fn resolve(&self, shape: &crate::program::Shape) -> Result<crate::layout::Layout, Error> {
+        let order = normalize_layout(self.order.as_deref(), shape.dims.len())?;
+        let layout = if self.tiles.is_empty() {
+            crate::layout::Layout::dense(order)
+        } else {
+            let order = order.unwrap_or_else(|| (0..shape.dims.len()).rev().collect());
+            let order: Vec<_> = order.into_iter().map(|d| d as i64).collect();
+            let ranks: Vec<_> = self.tiles.iter().map(Vec::len).collect();
+            crate::layout::Layout::tiled(shape, &order, &ranks, &self.tiles.concat())?
+        };
+        layout.packed(shape, self.element_bits, self.tail_alignment.max(1))
+    }
+}
+
+fn read_shape_layouts(message: &[u8], out: &mut Vec<BoundaryLayout>) -> Result<(), Error> {
     let mut element_type = 0u64;
     let mut dims = Vec::new();
-    let mut tuple_shapes: Vec<&[u8]> = Vec::new();
-    let mut layout_bytes: Option<&[u8]> = None;
+    let mut children = Vec::new();
+    let mut layout_bytes = &[][..];
     fields(message, |number, field| {
         match (number, field) {
             (2, Field::Number(v)) => element_type = v,
             (3, f) => numbers(&f, &mut dims)?,
-            (4, Field::Bytes(sub)) => tuple_shapes.push(sub),
-            (5, Field::Bytes(l)) => layout_bytes = Some(l),
+            (4, Field::Bytes(sub)) => children.push(sub),
+            (5, Field::Bytes(l)) => layout_bytes = l,
             _ => {}
         }
         Ok(())
     })?;
-    // `xla::PrimitiveType::TUPLE == 13` (including empty tuple `tuple<>`).
-    if !tuple_shapes.is_empty() || element_type == 13 {
-        for sub in tuple_shapes {
-            read_dense_shape_layouts(sub, out)?;
-        }
+    if !children.is_empty() || element_type == 13 {
+        for child in children { read_shape_layouts(child, out)?; }
         return Ok(());
     }
-    let Some(layout) = layout_bytes else {
-        out.push(None);
-        return Ok(());
-    };
-    let mut minor_to_major = Vec::new();
-    let mut non_dense = false;
-    fields(layout, |number, field| {
+    let mut order = Vec::new();
+    let mut layout = BoundaryLayout::default();
+    fields(layout_bytes, |number, field| {
         match (number, field) {
-            (1, f) => numbers(&f, &mut minor_to_major)?,
-            // Memory space (8) and default unpadded tail alignment (16 = 0 | 1) are dense.
-            (8, Field::Number(_)) => {}
-            (16, Field::Number(0 | 1)) => {}
-            (9, Field::Number(0)) => {}
-            (9, Field::Bytes(packed)) => {
+            (1, f) => numbers(&f, &mut order)?,
+            (6, Field::Bytes(tile)) => {
+                let mut sizes = Vec::new();
+                fields(tile, |n, f| if n == 1 { numbers(&f, &mut sizes) } else { malformed() })?;
+                if !sizes.is_empty() { layout.tiles.push(sizes); }
+            }
+            (7, Field::Number(bits)) => {
+                layout.element_bits = u32::try_from(bits).map_err(|_| Error::invalid("element bit width overflows"))?;
+            }
+            (8, Field::Number(v)) => {
+                use crate::program::Space;
+                layout.space = match v as i64 {
+                    0 => None,
+                    XLA_HOST_MEMORY_SPACE => Some(Space::PinnedHost),
+                    id => return Err(Error::invalid(format!("unknown memory space {id}"))),
+                };
+            }
+            (9, f) => {
                 let mut levels = Vec::new();
-                numbers(&Field::Bytes(packed), &mut levels)?;
+                numbers(&f, &mut levels)?;
                 if levels.iter().any(|&v| v != 0) {
-                    non_dense = true;
+                    return Err(Error::unimplemented("sparse dimension levels"));
                 }
             }
-            (6, Field::Bytes([])) => {}
-            // Reject packed `element_size_in_bits` (7), padded `tail_padding_alignment_in_elements`
-            // (16 > 1), non-empty `tiles` (6), sparse/non-dense dims, or any other non-default field.
-            _ => non_dense = true,
+            (16, Field::Number(n)) => layout.tail_alignment = if n > 1 { n } else { 0 },
+            _ => return Err(Error::invalid(format!("unknown layout field {number}"))),
         }
         Ok(())
     })?;
-    if non_dense {
-        return Err(Error::unimplemented("non-dense layouts chosen by the caller"));
+    if !order.is_empty() {
+        layout.order = validate_minor_to_major(&order, dims.len())?;
     }
-    if minor_to_major.is_empty() {
-        if dims.is_empty() {
-            out.push(None);
-            return Ok(());
-        }
-        return Err(Error::unimplemented("layouts without minor_to_major chosen by the caller"));
-    }
-    out.push(validate_minor_to_major(&minor_to_major, dims.len())?);
+    out.push(layout);
     Ok(())
+}
+
+fn deterministic_override(entry: &[u8]) -> Result<Option<(usize, bool)>, Error> {
+    let (mut key, mut value) = (&[][..], &[][..]);
+    fields(entry, |n, f| {
+        match (n, f) {
+            (1, Field::Bytes(name)) => key = name,
+            (2, Field::Bytes(v)) => value = v,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let index = match key {
+        b"xla_gpu_deterministic_ops" => 0,
+        b"xla_gpu_exclude_nondeterministic_ops" => 1,
+        _ => return Ok(None),
+    };
+    let mut flag = None;
+    fields(value, |n, f| {
+        flag = Some(match (n, f) {
+            (1, Field::Bytes(b"true" | b"1")) | (2 | 3, Field::Number(1)) => true,
+            (1, Field::Bytes(b"false" | b"0")) | (2 | 3, Field::Number(0)) => false,
+            _ => return Err(Error::invalid("a deterministic option must be boolean")),
+        });
+        Ok(())
+    })?;
+    flag.map(|v| Some((index, v))).ok_or_else(|| Error::invalid("missing deterministic override"))
 }
 
 impl Options {
@@ -515,54 +555,57 @@ impl Options {
     /// determinism flags.
     pub fn read(message: &[u8]) -> Result<Self, Error> {
         let mut options = Self::default();
+        let mut debug = [false; 2];
+        let mut overrides = [None; 2];
         fields(message, |number, field| {
             match (number, field) {
                 (1, Field::Bytes(layout)) if !layout.is_empty() => {
-                    read_dense_shape_layouts(layout, &mut options.argument_layouts)?;
+                    read_shape_layouts(layout, &mut options.argument_layouts)?;
                 }
                 (2, Field::Number(tupled)) => {
                     options.tupled_arguments = tupled != 0;
                 }
-                (3, Field::Bytes(build)) => options.read_build(build)?,
+                (3, Field::Bytes(build)) => options.read_build(build, &mut debug)?,
+                (7, Field::Bytes(entry)) => {
+                    if let Some((index, value)) = deterministic_override(entry)? {
+                        overrides[index] = Some(value);
+                    }
+                }
                 _ => {}
             }
             Ok(())
         })?;
-        if options.argument_layouts.iter().all(Option::is_none) {
+        options.deterministic = overrides.into_iter().zip(debug).any(|(value, default)| value.unwrap_or(default));
+        if options.argument_layouts.iter().all(|l| l == &BoundaryLayout::default()) {
             options.argument_layouts.clear();
         }
-        if options.result_layouts.iter().all(Option::is_none) {
+        if options.result_layouts.iter().all(|l| l == &BoundaryLayout::default()) {
             options.result_layouts.clear();
         }
         Ok(options)
     }
 
     /// An `ExecutableBuildOptionsProto`.
-    fn read_build(&mut self, message: &[u8]) -> Result<(), Error> {
+    fn read_build(&mut self, message: &[u8], flags: &mut [bool; 2]) -> Result<(), Error> {
         let count = |val: u64| u32::try_from(val).ok().filter(|val| *val > 0).map_or_else(malformed, Ok);
         fields(message, |number, field| {
             match (number, field) {
                 (2, Field::Bytes(layout)) if !layout.is_empty() => {
                     self.result_layouts.clear();
-                    read_dense_shape_layouts(layout, &mut self.result_layouts)?;
+                    read_shape_layouts(layout, &mut self.result_layouts)?;
                 }
-                (3, Field::Bytes(debug)) => self.read_debug(debug)?,
+                (3, Field::Bytes(debug)) => fields(debug, |n, f| {
+                    if let (148 | 297, Field::Number(value)) = (n, f) {
+                        flags[usize::from(n == 297)] = value != 0;
+                    }
+                    Ok(())
+                })?,
                 (4, Field::Number(replicas)) => self.replicas = count(replicas)?,
                 (5, Field::Number(partitions)) => self.partitions = count(partitions)?,
                 (9, Field::Bytes(assignment)) => self.read_assignment(assignment)?,
                 (12, field) => truths(&field, &mut self.outputs)?,
                 (18, field) => truths(&field, &mut self.inputs)?,
                 _ => {}
-            }
-            Ok(())
-        })
-    }
-
-    /// A `DebugOptions`: of XLA's own options, those that ask runs to agree to the bit.
-    fn read_debug(&mut self, message: &[u8]) -> Result<(), Error> {
-        fields(message, |number, field| {
-            if let (148 | 297, Field::Number(asked)) = (number, field) {
-                self.deterministic |= asked != 0;
             }
             Ok(())
         })
@@ -633,6 +676,12 @@ mod tests {
             let build = [&[0x1a, debug.len() as u8][..], debug].concat();
             Options::read(&[&[0x1a, build.len() as u8][..], &build].concat()).expect("options").deterministic
         };
+        let mut opts = Vec::new();
+        let mut entry = Vec::new();
+        write_bytes_field(&mut entry, 1, b"xla_gpu_deterministic_ops");
+        write_bytes_field(&mut entry, 2, &[0x10, 1]);
+        write_bytes_field(&mut opts, 7, &entry);
+        assert!(Options::read(&opts).unwrap().deterministic);
         assert!(deterministic(&[0x08, 1, 0xa0, 0x09, 1]));
         assert!(deterministic(&[0xc8, 0x12, 1, 0x08, 0]));
         assert!(!deterministic(&[0xa0, 0x09, 0, 0x08, 1]));
@@ -645,7 +694,7 @@ mod tests {
         let proto = write_topology_proto("rime_host", "rime 0.1", payload);
         let want = TopologyEnvelope { name: Some("rime_host"), version: Some("rime 0.1"), payload };
         assert_eq!(read_topology_proto(&proto), Ok(want));
-        // Extra platform_id (field 1) is ignored; subslice flag (field 4 = true) is rejected.
+        // The same payload describes a slice before its load origin is chosen.
         let mut with_id = vec![0x08, 42];
         with_id.extend_from_slice(&proto);
         assert_eq!(read_topology_proto(&with_id), Ok(TopologyEnvelope {
@@ -655,7 +704,7 @@ mod tests {
         }));
         let mut subslice = proto.clone();
         subslice.extend_from_slice(&[0x20, 1]);
-        assert!(read_topology_proto(&subslice).is_err());
+        assert_eq!(read_topology_proto(&subslice), read_topology_proto(&proto));
         // Missing Any or wrong type_url fails.
         assert!(read_topology_proto(&[]).is_err());
         let mut wrong_any = Vec::new();
@@ -690,14 +739,13 @@ mod tests {
         let token = write_shape_proto(17, &[], None);
         assert_eq!(read_shape_proto(&token).expect("token shape"), (17, vec![], None));
 
-        // Canonical row-major argument/result layouts normalize to empty; non-canonical dense
-        // `minor_to_major` permutations are preserved; non-dense/tiled/padded layouts are refused.
+        // Memory placement survives even for canonical permutations.
         let mut opts_ok = Vec::new();
         write_bytes_field(&mut opts_ok, 1, &arr);
         let mut build_ok = Vec::new();
         write_bytes_field(&mut build_ok, 2, &scalar);
         write_bytes_field(&mut opts_ok, 3, &build_ok);
-        assert_eq!(Options::read(&opts_ok), Ok(Options::default()));
+        assert_eq!(Options::read(&opts_ok).unwrap().argument_layouts[0].space, Some(crate::program::Space::PinnedHost));
 
         let col_major = write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
         let mut opts_col = Vec::new();
@@ -706,11 +754,10 @@ mod tests {
         write_bytes_field(&mut build_col, 2, &col_major);
         write_bytes_field(&mut opts_col, 3, &build_col);
         let parsed_col = Options::read(&opts_col).expect("dense col-major layouts");
-        assert_eq!(parsed_col.argument_layouts, vec![Some(vec![0, 1])]);
-        assert_eq!(parsed_col.result_layouts, vec![Some(vec![0, 1])]);
+        assert_eq!(parsed_col.argument_layouts[0].order, Some(vec![0, 1]));
+        assert_eq!(parsed_col.result_layouts, parsed_col.argument_layouts);
 
-        // Packed `element_size_in_bits` (field 7) and padded `tail_padding_alignment_in_elements` (field 16 > 1)
-        // must be refused as non-canonical caller layouts.
+        // Shape binding checks the element width and derives the padded allocation span.
         for (field_num, val) in [(7u8, 4u64), (16u8, 128u64)] {
             let mut l = Vec::new();
             write_packed_varint_field(&mut l, 1, [1, 0]);
@@ -721,7 +768,13 @@ mod tests {
             write_bytes_field(&mut shape, 5, &l);
             let mut opts = Vec::new();
             write_bytes_field(&mut opts, 1, &shape);
-            assert_eq!(Options::read(&opts).unwrap_err().code, crate::Code::Unimplemented);
+            let physical = &Options::read(&opts).unwrap().argument_layouts[0];
+            let logical = crate::program::Shape { element: crate::Element::F32, dims: vec![2, 3] };
+            if field_num == 7 {
+                assert!(physical.resolve(&logical).is_err());
+            } else {
+                assert_eq!(physical.resolve(&logical).unwrap().bytes(&logical), 128 * 4);
+            }
         }
     }
 }

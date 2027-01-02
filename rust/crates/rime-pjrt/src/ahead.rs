@@ -427,7 +427,7 @@ fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<
         for stack in stacks {
             remap_tensor(&mut stack.tensor, names, tensors, memory);
         }
-        if let Until::Zero(flag) | Until::Select(flag) = until {
+        if let Until::Zero(flag) | Until::Select(flag) | Until::Extent(flag) = until {
             remap_tensor(flag, names, tensors, memory);
         }
         steps.iter_mut().for_each(|step| rename(step, names, tensors, memory));
@@ -1476,7 +1476,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             let trips = match until {
                 Until::Count(count) => f64::from(*count),
                 Until::Arm => 1.0,
-                Until::Zero(_) => crate::partition::SOME,
+                Until::Zero(_) | Until::Extent(_) => crate::partition::SOME,
                 Until::Choice | Until::Select(_) => unreachable!("handled above"),
             };
             turn * trips

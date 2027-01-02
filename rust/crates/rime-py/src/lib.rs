@@ -18,6 +18,7 @@ mod hooks_py;
 mod native_algebra_py;
 mod online_cal_py;
 mod plan_py;
+mod pjrt_py;
 mod remat_py;
 mod schedule_py;
 mod sharding_py;
@@ -374,13 +375,38 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
     Ok(out)
 }
 
-/// Installs a verified compiled kernel launch record into the process `ImageRegistry`, returning
-/// its canonical launch-record digest (`image_digest`, distinct from raw CUBIN binary identity so
-/// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
+#[pyclass(frozen, eq)]
+#[derive(PartialEq, Eq)]
+struct CertifiedKernel {
+    source: std::sync::Arc<rime_ffi::bundle::CertifiedSource>,
+}
+
+/// Assemble and install exactly the kernel returned by the compiler.
+#[pyfunction]
+#[pyo3(signature = (kernel, recipe_key_hex, ptxas_path, scratch_dir, extra_flags=vec![]))]
+fn install_verified_image(
+    py: Python<'_>,
+    kernel: PyRef<'_, CertifiedKernel>,
+    recipe_key_hex: &str,
+    ptxas_path: PathBuf,
+    scratch_dir: PathBuf,
+    extra_flags: Vec<String>,
+) -> PyResult<String> {
+    let source = kernel.source.clone();
+    let recipe = parse_hash32(recipe_key_hex)?;
+    let result = py.allow_threads(move || {
+        let entry = source.assemble(recipe, &ptxas_path, &scratch_dir, &extra_flags)?;
+        registry::install_entry(entry)
+    });
+    Ok(to_hex(&result.map_err(val_err)?))
+}
+
+/// Import a trusted external binary. The provider is responsible for its
+/// semantic ABI and PDL contract, which cannot be recovered from ELF.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=None, required_features=0, abi_spec=None, pdl_producer=None, pdl_consumer=None))]
-fn install_verified_image(
+fn import_external_image(
     cubin: &[u8],
     recipe_key_hex: &str,
     target_sm: &str,
@@ -545,6 +571,7 @@ fn launch_record_to_py_dict<'py>(
     let ed = PyDict::new(py);
     ed.set_item("image_digest", to_hex(&record.image_digest))?;
     ed.set_item("cubin_digest", to_hex(&record.cubin_digest))?;
+    ed.set_item("assembler_digest", record.assembler().map(|digest| to_hex(digest)))?;
     ed.set_item("recipe_key", to_hex(&record.recipe_key))?;
     ed.set_item("target_sm", record.target_sm.to_string())?;
     ed.set_item("entry_symbol", &record.entry_symbol)?;
@@ -770,7 +797,9 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_and_inspect, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
     plan_py::register_plan(m)?;
-    m.add_function(wrap_pyfunction!(install_verified_image, m)?)?;
+    pjrt_py::register(m)?;
+    m.add_class::<CertifiedKernel>()?;
+    register_pyfunctions!(m, install_verified_image, import_external_image);
     m.add_function(wrap_pyfunction!(encode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(set_persistent_cache_dir, m)?)?;

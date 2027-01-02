@@ -2,10 +2,8 @@
 //! of that by moving it alone, until it is placed on the device again. XLA's host offloading keeps them so: JAX writes
 //! it for what is kept for the way back, and under a scan puts each turn's part into one tensor that the loop hands on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::Error;
-use crate::frames::name_of;
 use crate::program::{Node, Op, Program, Space, Value};
 
 /// Values of `program` residing in pinned host memory (`Space::PinnedHost`), propagated through
@@ -29,22 +27,32 @@ pub(crate) fn pinned(program: &Program) -> HashSet<Value> {
     hosted
 }
 
-/// The values of `program`, which is as `flat` has it, that are in the host's memory. Only what moves them reads one: its
-/// placement elsewhere, a reshape, transpose, broadcast or slice of it, an update of it or into it, or a loop that hands
-/// it on. Anything else
-/// would compute with the host's memory, over the bus, where the program says it is to be brought back first.
-pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
+/// On a device that cannot compute in the host space, stage a value at
+/// its first arithmetic use in each body. Movements keep their original
+/// placement, including host-resident loop carries.
+pub(crate) fn stage(program: &mut Program) {
     let hosted = pinned(program);
-    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
-        let read = node.operands.iter().enumerate().find(|(nth, value)| hosted.contains(value) && !moves(&node.op, *nth));
-        if let Some((nth, _)) = read {
-            return Err(Error::unimplemented(format!(
-                "{}, whose operand {nth} is in the host's memory: it is to be placed on the device first",
-                name_of(program, node)
-            )));
+    if hosted.is_empty() { return; }
+    for body in &mut program.bodies {
+        let mut resident = HashMap::new();
+        let mut nodes = Vec::with_capacity(body.nodes.len());
+        for mut node in std::mem::take(&mut body.nodes) {
+            for (nth, operand) in node.operands.iter_mut().enumerate() {
+                if !hosted.contains(operand) || moves(&node.op, nth) { continue; }
+                *operand = *resident.entry(*operand).or_insert_with(|| {
+                    let value = program.values.len();
+                    program.values.push(program.values[*operand].clone());
+                    if let Some(expr) = program.dynamic_dim0.get(operand).cloned() {
+                        program.dynamic_dim0.insert(value, expr);
+                    }
+                    nodes.push(Node { op: Op::Place(Space::Device), operands: vec![*operand], results: vec![value], captures: Vec::new() });
+                    value
+                });
+            }
+            nodes.push(node);
         }
+        body.nodes = nodes;
     }
-    Ok(hosted)
 }
 
 /// Adds to `hosted` what `node` makes in the host's memory, of what is there already.
