@@ -1189,7 +1189,8 @@ fn loops_that_make_no_sense_are_refused() {
     };
     assert_eq!([3, 5, 6, 8].map(divided), [false, false, true, true]);
 
-    // Only what was there before can be combined with, or stay; by an instruction there is, where something is true.
+    // An additive scatter either consumes its input or starts at zero.
+    // A partial overwrite still needs its original destination.
     let sums = || scattered(Ty::F32, (5, 8), 8, Some(Binary::Add));
     let is_refused = |change: &dyn Fn(&mut Loops)| {
         let mut loops = sums();
@@ -1197,7 +1198,15 @@ fn loops_that_make_no_sense_are_refused() {
         matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))
     };
     assert!(!is_refused(&|_| {}));
-    assert!(is_refused(&|loops| loops.in_place.clear()));
+    let mut fresh = sums();
+    fresh.in_place.clear();
+    let kernel = emit(&fresh, TargetSm::Sm103a).unwrap();
+    assert_eq!(kernel.formal_abi.zeroed_ret_indices, [0]);
+    assert!(kernel.formal_abi.allowed_aliases.is_empty());
+    assert!(is_refused(&|loops| {
+        loops.in_place.clear();
+        loops.parts[0].stores[0].by = None;
+    }));
     assert!(is_refused(&|loops| loops.parts[0].stores[0].by = Some(Binary::Subtract)));
     assert!(is_refused(&|loops| loops.parts[0].stores[0].when = Some(0)));
 

@@ -10370,12 +10370,15 @@ fn body_free_values<'a>(
     around
 }
 
-/// Populates `node.captures` for freshly copied `nodes` and their bottom-up nested `bodies`.
-pub(crate) fn populate_captures(program: &mut Program, nodes: &mut [Node], bodies: &[(usize, usize)]) {
-    let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bodies.len());
+/// Populates `node.captures` for new or copied nodes. Each nested body
+/// precedes its parent in `bottom_up`.
+pub(crate) fn populate_captures(
+    bodies: &mut [Body], nodes: &mut [Node], bottom_up: impl ExactSizeIterator<Item = usize>,
+) {
+    let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bottom_up.len());
     let empty = HashSet::new();
-    for &(_, body) in bodies {
-        let around = body_free_values(&mut program.bodies[body], |b| free.get(&b).unwrap_or(&empty), true);
+    for body in bottom_up {
+        let around = body_free_values(&mut bodies[body], |b| free.get(&b).unwrap_or(&empty), true);
         free.insert(body, around);
     }
     body_node_captures(nodes, |b| free.get(&b).unwrap_or(&empty), true);

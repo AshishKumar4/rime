@@ -1087,6 +1087,7 @@ impl Maker<'_> {
         let first = self.all(index, &[], 0);
         let inits: Vec<Value> = [first].into_iter().chain(state.iter().copied()).collect();
         let shapes: Vec<Shape> = inits.iter().map(|value| self.shape(*value)).collect();
+        let first_body = self.bodies.len();
         let mut condition = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
         let args = condition.values_of(&shapes);
         let limit = condition.all(index, &[], count as i64);
@@ -1103,7 +1104,9 @@ impl Maker<'_> {
         self.bodies.push(Body { args, nodes, results: [next].into_iter().chain(left).collect() });
         let body = self.bodies.len() - 1;
         let ends = self.values_of(&shapes);
-        self.nodes.push(Node { op: Op::While { condition, body }, operands: inits, results: ends.clone(), captures: Vec::new() });
+        let mut node = Node { op: Op::While { condition, body }, operands: inits, results: ends.clone(), captures: Vec::new() };
+        crate::program::populate_captures(self.bodies, std::slice::from_mut(&mut node), first_body..body + 1);
+        self.nodes.push(node);
         ends[1..].to_vec()
     }
 

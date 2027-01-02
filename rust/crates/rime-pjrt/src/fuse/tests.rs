@@ -2902,10 +2902,14 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let scatter = Scatter { unique: false, to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
     let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
     let program = maker.returns(&[found]);
-    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let options = Options { deterministic: true, ..Options::default() };
-    let refused = compile(program, &options, &on).expect_err("a refusal");
-    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    let (compiled, found, want) = compare_runs(&program, B200, true, |_| {
+        let starts = [1_i32, 1, 1, 2, 1, 8].into_iter().flat_map(i32::to_le_bytes).collect();
+        let values = [33_554_432.0f32, 1.0, -33_554_432.0, 2.0, 1.0, 3.0];
+        let updates = values.into_iter().flat_map(|x| x.to_le_bytes().repeat(4)).collect();
+        vec![vec![1.0f32.to_le_bytes().repeat(32), starts, updates]]
+    });
+    assert_eq!(found, want);
+    assert!(!adds_into_memory(&compiled));
 }
 
 /// Disjoint windows may subtract in place. An invalid index clamped onto a valid window
@@ -7460,10 +7464,6 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
     }
 }
 
-/// Verifies exact compact `O(T*D + V)` rewriting of sparse `Add(x, Scatter_Add(0, idx, upd))`
-/// across colliding adversarial floats (`x=1, upd=[+2^25,-2^25]`), untouched/touched `-0.0`,
-/// negative & `>= V` out-of-bounds indices, `deterministic=false|true`, `Convert(bf16->f32)`
-/// tied-embedding input, integer `S32`, and pre-unique float scatters.
 #[test]
 fn ordered_overlapping_windows_apply_nonassociative_updates_in_input_order() {
     for indexed in [true, false] {
@@ -7553,6 +7553,10 @@ fn cache_updates_wrap_and_follow_pages_without_touching_inactive_rows() {
     }
 }
 
+/// Verifies exact compact `O(T*D + V)` rewriting of sparse `Add(x, Scatter_Add(0, idx, upd))`
+/// across colliding adversarial floats (`x=1, upd=[+2^25,-2^25]`), untouched/touched `-0.0`,
+/// negative & `>= V` out-of-bounds indices, `deterministic=false|true`, `Convert(bf16->f32)`
+/// tied-embedding input, integer `S32`, and pre-unique float scatters.
 #[test]
 fn compact_zero_scatter_add_is_bit_exact_and_cuts_workspace() {
     let scatter_add = |unique: bool| {

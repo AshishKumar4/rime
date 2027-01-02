@@ -1743,13 +1743,13 @@ struct Buffers<'b> {
     scalars: &'b [Ty],
 }
 
-fn buffer_specs(buffers: &[Buffer]) -> Vec<FormalBufferSpec> {
-    buffers.iter().map(|buffer| FormalBufferSpec {
-        dtype_mask: dtype_bit(buffer.ty.storage()),
+fn vector_spec(dtype: BufferDType, count: u64) -> FormalBufferSpec {
+    FormalBufferSpec {
+        dtype_mask: dtype_bit(dtype),
         rank: Some(1),
-        dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(buffer.count) } else { DimConstraint::AnyPos }),
+        dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(count) } else { DimConstraint::AnyPos }),
         same_dtype_as_arg: None,
-    }).collect()
+    }
 }
 
 /// The kernel of `written`, whose blocks have so many threads and so many bytes of shared memory, once its audits accept
@@ -1766,6 +1766,7 @@ fn certified(
     let grid = grid.ok_or(LoopsError::TooLarge)?;
     let smem_bytes = u32::try_from(shared_bytes).map_err(|_| LoopsError::TooLarge)?;
 
+    let buffer_specs = |buffers: &[Buffer]| buffers.iter().map(|b| vector_spec(b.ty.storage(), b.count)).collect::<Vec<_>>();
     let (mut arg_specs, ret_specs) = (buffer_specs(inputs), buffer_specs(outputs));
     let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
     let extra = usize::from(launch.dynamic_work.is_some());

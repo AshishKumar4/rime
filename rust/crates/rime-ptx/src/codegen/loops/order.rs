@@ -5,8 +5,8 @@
 
 use super::math::{Bank, Writer};
 use super::write::Written;
-use super::{Buffer, EmitError, Emitter, FormalKernelAbi, FormalParamRole, GeneratedKernel, GridDimRule,
-    LoopsError, NvidiaTargetFacts, PtxType, ScalarParamRule, Ty, buffer_specs, emit_checked, loop_isa};
+use super::{BufferDType, EmitError, Emitter, FormalKernelAbi, FormalParamRole, GeneratedKernel, GridDimRule,
+    LoopsError, NvidiaTargetFacts, PtxType, ScalarParamRule, emit_checked, loop_isa, vector_spec};
 use crate::codegen::abi::FormalScratchSpec;
 use crate::codegen::inst::{Addr, Axis, Imm, Operand, PtxInst, Reg, ScalarOp, ShflMode, Space, SpecialReg};
 use crate::codegen::legalize::LegalizedIsaPlan;
@@ -70,9 +70,7 @@ impl StableOrder {
     }
 
     fn plan(self, scatter: bool, facts: NvidiaTargetFacts) -> Result<(FormalKernelAbi, LegalizedIsaPlan), LoopsError> {
-        let words = |n: u32| Buffer { ty: Ty::S32, count: n.into() };
-        let rows = words(self.slots);
-        let outputs = [rows, rows, words(self.buckets), rows];
+        let words = |n: u32| vector_spec(BufferDType::S32, u64::from(n));
         let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
         if scatter { param_roles.extend((0..4).map(FormalParamRole::DeviceRet)); }
         let mut scratch_specs = Vec::new();
@@ -84,8 +82,10 @@ impl StableOrder {
         let abi = FormalKernelAbi {
             scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
             param_roles, tma_expectations: Vec::new(),
-            arg_specs: buffer_specs(&[rows]),
-            ret_specs: if scatter { buffer_specs(&outputs) } else { Vec::new() },
+            arg_specs: vec![words(self.slots)],
+            ret_specs: if scatter {
+                [self.slots, self.slots, self.buckets, self.slots].into_iter().map(words).collect()
+            } else { Vec::new() },
             scratch_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(),
             required_block: [self.threads, 1, 1], required_cluster: [1; 3],
             grid_rules: [GridDimRule::Fixed(self.blocks()), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
@@ -97,13 +97,13 @@ impl StableOrder {
     }
 
     /// Every tile streams its slots once. Each placement CTA also
-    /// reads the histogram of every bucket tile through its own.
+    /// scans the shared histogram plane in increasing CTA order.
     fn work(self, scan: bool) -> rime_facts::work::Work {
         let items = f64::from(self.slots);
         let buckets = f64::from(self.buckets);
         let tiles = f64::from(self.tiles);
         let histogram = !scan || self.scratch_bytes() == 0;
-        let counter_reads = if scan { self.scratch_bytes() as f64 * f64::from(self.chunks) * (tiles + 1.0) / 2.0 } else { 0.0 };
+        let counter_reads = if scan { self.scratch_bytes() as f64 * f64::from(self.blocks()) } else { 0.0 };
         let counter_writes = if scan { 0.0 } else { self.scratch_bytes() as f64 };
         let writes = if scan { 4.0 * (3.0 * items + buckets) } else { 0.0 };
         let rounds = f64::from(u32::from(scan) + u32::from(histogram));
@@ -319,34 +319,33 @@ impl StableOrder {
             (count, zero.clone(), zero.clone())
         } else {
             let counts = ptr.last().expect("the two passes share one plane");
-            let start = block.value(MadLoU32, [reg(&tile), imm(self.threads * self.chunks), reg(&tid)]);
+            // Each thread owns its column. The fixed traversal keeps
+            // every scratch address affine in the turn and thread,
+            // independent of the bucket or chunk of the requesting CTA.
             let count = block.value(MovU32, [imm(0)]);
             let earlier = block.value(MovU32, [imm(0)]);
-            block.repeat(self.chunks, |b, j| {
-                let index = b.value(MadLoU32, [reg(j), imm(self.threads), reg(&start)]);
+            let lower = block.value(MovU32, [imm(0)]);
+            let before = block.value(SubU32, [reg(&cta), reg(&chunk)]);
+            let end = block.value(AddU32, [reg(&before), imm(self.chunks)]);
+            block.repeat(self.blocks(), |b, j| {
+                let index = b.value(MadLoU32, [reg(j), imm(self.threads), reg(&tid)]);
                 let addr = b.global(counts, &index);
                 let x = b.load(Space::Global, addr);
-                let prior = b.value(SetpLtU32, [reg(j), reg(&chunk)]);
-                let partial = b.value(SelpU32, [reg(&x), imm(0), reg(&prior)]);
-                b.assign(&count, AddU32, [reg(&count), reg(&x)]);
+                let same_tile = if self.tiles == 1 { x } else {
+                    let prior = b.value(SetpLtU32, [reg(j), reg(&before)]);
+                    let n = b.value(SelpU32, [reg(&x), imm(0), reg(&prior)]);
+                    b.assign(&lower, AddU32, [reg(&lower), reg(&n)]);
+                    let here = b.value(SetpGeU32, [reg(j), reg(&before)]);
+                    let within = b.value(SetpLtU32, [reg(j), reg(&end)]);
+                    let mine = b.value(AndPred, [reg(&here), reg(&within)]);
+                    b.value(SelpU32, [reg(&x), imm(0), reg(&mine)])
+                };
+                let prior = b.value(SetpLtU32, [reg(j), reg(&cta)]);
+                let partial = b.value(SelpU32, [reg(&same_tile), imm(0), reg(&prior)]);
+                b.assign(&count, AddU32, [reg(&count), reg(&same_tile)]);
                 b.assign(&earlier, AddU32, [reg(&earlier), reg(&partial)]);
             });
             let previous = if self.tiles == 1 { zero.clone() } else {
-                let lower = block.value(MovU32, [imm(0)]);
-                let before = block.value(MulLoU32, [reg(&tile), imm(self.chunks)]);
-                let j = block.value(MovU32, [imm(0)]);
-                let label = block.0.label();
-                let done = block.0.label();
-                block.0.mark_label(&label);
-                let stop = block.value(SetpGeU32, [reg(&j), reg(&before)]);
-                block.0.branch(&done, Some((stop.as_str(), false)));
-                let index = block.value(MadLoU32, [reg(&j), imm(self.threads), reg(&tid)]);
-                let addr = block.global(counts, &index);
-                let x = block.load(Space::Global, addr);
-                block.assign(&lower, AddU32, [reg(&lower), reg(&x)]);
-                block.assign(&j, AddU32, [reg(&j), imm(1)]);
-                block.0.branch(&label, None);
-                block.0.mark_label(&done);
                 let prefix = block.prefix(&smem, &tid, &lower, self.threads);
                 let sum = block.value(AddU32, [reg(&prefix), reg(&lower)]);
                 block.write_shared(cell.clone(), &sum);

@@ -1914,7 +1914,9 @@ fn expert_order_replays_the_priced_scratch_pipeline_in_stable_order() {
             attrs: vec![("experts".into(), AttrValue::I64(experts as i64))], has_inplace_accumulator: false,
         };
         let result = plan_region_standalone_with_output_dims(&request).unwrap();
-        let PlanOutcome::Accepted(plan) = result.outcome else { panic!("stable permutation declined") };
+        let PlanOutcome::Accepted(plan) = result.outcome else {
+            panic!("stable permutation for {experts} experts and {slots} slots: {:?}", result.outcome)
+        };
         assert!(keys.insert(plan.backend_config.clone()));
         let Found::Kernel(kernel) = Kernel::planned(request, FoldHint::None).unwrap() else {
             panic!("missing permutation kernel")

@@ -1795,17 +1795,19 @@ fn validate_stage4_launch_sequence(
         composite_name,
     )?;
     // A launch writing an aliased result consumes the previous value
-    // of its source. A later launch must not read that value again.
-    // Use the composite-wide numbers, even when stores were dropped or
-    // retained in an order different from the source program's.
-    let mut overwritten = BTreeSet::new();
+    // of its source. Only launches updating the same accumulator may
+    // read its new contents. Compare the composite-wide indices even
+    // when individual passes retain different subsets of the results.
+    let mut overwritten = BTreeMap::new();
 
     let mut initialized = ScratchIntervals::new(scratch_buffers.len());
     let mut covered_results = vec![false; composite_results.len()];
     let mut evaluated_all = Vec::with_capacity(launches.len());
 
     for (li, stage) in launches.iter().enumerate() {
-        if let Some(old) = stage.operand_indices.iter().find(|&i| overwritten.contains(i)) {
+        if let Some(old) = stage.operand_indices.iter().find(|&i| {
+            overwritten.get(i).is_some_and(|result| !stage.result_indices.contains(result))
+        }) {
             return Err(XlaError::Verification(format!(
                 "{composite_name} launch {li} reads operand {old} after an aliased result replaced it"
             )));
@@ -1817,7 +1819,7 @@ fn validate_stage4_launch_sequence(
                         "{composite_name} cannot clear retained result {index} over operand {source}"
                     )));
                 }
-                overwritten.insert(source);
+                overwritten.insert(source, *index);
             }
         }
         if smem_limit > 0 && stage.formal_abi.smem_bytes > smem_limit {
