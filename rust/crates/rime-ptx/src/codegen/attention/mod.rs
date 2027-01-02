@@ -6227,7 +6227,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.emit(Line::scalar(Alu::MadLoU32, "%r_v_addr", [vreg_op("%r_stage"), imm(v_stride as u64), vreg_op("%r_smem32")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_v_addr", [vreg_op("%r_v_addr"), imm(v_base as u64)]));
     } else {
-        emit_value_stage(body, spec, ("%r_v_addr", "%r_v_addr"), (kv_base, kv_stage_stride, k_tile_bytes));
+        emit_value_stage(&mut body, spec, ("%r_v_addr", "%r_v_addr"), (kv_base, kv_stage_stride, k_tile_bytes));
     }
     if !skip_bits {
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_more", [vreg_op("%r_qk_kv"), vreg_op("%r_kv_end")]));
@@ -17611,20 +17611,22 @@ pub(crate) mod tests {
             }
             // Verify emitted PTX from `emit_composed_place` matches `ComposedLayout::crd2idx` at runtime.
             let mut probe_body = vec![
-                "ld.param.u64 %rd_out, [ptr_out];".into(),
-                "mov.u32 %r_base, 1024;".into(),
+                Line::instruction(Typed::Load {
+                    space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_out".into()],
+                    addr: ins::Addr { base: ins::Operand::Symbol("ptr_out".into()), offset: 0 },
+                }),
+                Line::scalar(Alu::MovU32, "%r_base", [imm(1024)]),
             ];
             let pairs = [(0u32, 0u32), (1, 0), (1, 16), (3, row_bytes - 16), (7, 16)];
             for (i, &(r, c)) in pairs.iter().enumerate() {
-                probe_body.emit(Line::scalar(Alu::MovU32, "%r_row", [vreg_op(&r)]));
-                probe_body.emit(Line::scalar(Alu::MovU32, "%r_col", [vreg_op(&c)]));
+                probe_body.emit(Line::scalar(Alu::MovU32, "%r_row", [imm(r.into())]));
+                probe_body.emit(Line::scalar(Alu::MovU32, "%r_col", [imm(c.into())]));
                 emit_composed_place(&mut probe_body, &lay, ("%r_dst", "%r_base"), ("%r_row", "%r_col", "%r_tmp"));
-                probe_body.push(format!("st.global.u32 [%rd_out + {}], %r_dst;", i * 4));
+                probe_body.emit(Line::instruction(Typed::write(ins::Space::Global, PtxTy::U32, ("%rd_out", i as u32 * 4), &["%r_dst"])));
             }
-            probe_body.push("ret;".into());
-            let probe_body: crate::codegen::inst::PtxBody = probe_body.into();
+            probe_body.emit(Line::instruction(Typed::Ret));
             let run = crate::codegen::numbers::run(
-                probe_body.stmts().unwrap(),
+                &probe_body,
                 None,
                 crate::codegen::numbers::Shape { grid: [1, 1, 1], block: [1, 1, 1], cluster: [1, 1, 1], shared_bytes: 0, turns: 0 },
                 &[("ptr_out", crate::codegen::numbers::Argument::Buffer { buffer: 0, first: 0 })],

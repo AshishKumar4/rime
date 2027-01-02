@@ -234,7 +234,7 @@ use crate::codegen::attention::{
 };
 use crate::codegen::cute;
 use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
-use crate::codegen::gemm::epilogue::emit_tmem_barrier;
+use crate::codegen::cute::emit_tmem_sync_barrier;
 use crate::codegen::legalize::ProductPath;
 use crate::codegen::ir::{
     MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
@@ -2740,7 +2740,7 @@ pub(crate) fn emit_empty_gradient(
 /// Emits Blackwell TMEM gradient drain (`tcgen05.ld` + optional FP16 `dS` rescale + optional in-register
 /// inverse RoPE pullback + vectorized `st.global.v4.f32` or `red.global.add.v4.f32`), returning the body
 /// index immediately after the final `tcgen05.wait::ld.sync.aligned` so callers can insert `tcgen05.dealloc`
-/// (for `dK`/`dV`) or `emit_tmem_barrier` (for `dQ`) before the final global transaction.
+/// (for `dK`/`dV`) or `emit_tmem_sync_barrier` (for `dQ`) before the final global transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_blackwell_tmem_grad_out<B: crate::codegen::inst::EmitPtx>(
     body: &mut B,
@@ -4963,7 +4963,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 query_rope,
             );
             let mut tmem_bar = Vec::new();
-            emit_tmem_barrier(&mut tmem_bar, 1);
+            emit_tmem_sync_barrier(&mut tmem_bar, 1);
             body.splice(dq_drained..dq_drained, tmem_bar);
         }
         // The tile's columns, in the order of the warps, through the header's words past the spans' reach.
@@ -5061,7 +5061,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
             // so `OverlapRule::ReleaseBeforeStore` holds on both the keys CTA and values CTA.
             let insert_free_tagged = |body: &mut Vec<Line>, at: usize, lbl: &str| {
                 let mut free = Vec::new();
-                emit_tmem_barrier(&mut free, 1);
+                emit_tmem_sync_barrier(&mut free, 1);
                 free.emit(Line::guarded("%p_alloc", true, Typed::Bra { target: lbl.into() }));
                 cute::emit_tmem_dealloc(&mut free, 1, "%r_tmem_dk", tmem_columns, None);
                 free.emit(Line::Label(lbl.into()));
@@ -13295,7 +13295,7 @@ pub(crate) fn build_attention_delta_kernel(
                 }
                 // Every warp's reads of the diagonal come before the next tile's product, and the last before the free:
                 // tensor memory goes back before the store.
-                emit_tmem_barrier(&mut body, 1);
+                emit_tmem_sync_barrier(&mut body, 1);
                 emit_delta_store(&mut body, "%r_local_q", "%f_d0", "%p_diag");
             }
             DpFamily::Wgmma | DpFamily::MmaSync { .. } => {

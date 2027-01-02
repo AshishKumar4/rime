@@ -39,7 +39,7 @@ use crate::codegen::gemm::epilogue::{
     emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
     emit_stage_cached_gathered_rows_b128, emit_step_scale_column, emit_step_scale_row,
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_gather4_atoms,
-    emit_tma_kn_b_atoms, emit_tmem_barrier, epilogue_side_elem_bytes, gather4_registers,
+    emit_tma_kn_b_atoms, epilogue_side_elem_bytes, gather4_registers,
     step_scale_registers, step_scale_row, tcgen05_kind_for, tcgen05_sfb_panel_chunks,
     tcgen05_atom,
 };
@@ -3664,7 +3664,7 @@ fn emit_ring_post_init_sync_and_const_fp4(
         }
         cute::emit_tcgen05_wait_st(body);
         body.emit(Line::Label("L_AFTER_UNIT_SF".into()));
-        emit_tmem_barrier(body, cta_group);
+        cute::emit_tmem_sync_barrier(body, cta_group as u8);
     }
 }
 

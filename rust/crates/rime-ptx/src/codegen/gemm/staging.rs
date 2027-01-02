@@ -2150,7 +2150,7 @@ impl<'a> Staging<'a> {
             self.emit_bar_init(body, slot);
         }
         body.emit(Line::Label("L_MBAR_DONE".into()));
-        super::epilogue::emit_slot_release(body, true);
+        crate::codegen::cute::sync::emit_slot_release(body, true);
         body.emit(Line::scalar(Alu::SetpEqU32, "%p_prod", [vreg_op("%r_wg"), imm(0)]));
         body.emit(Line::guarded("%p_prod", true, Typed::Bra { target: "L_CONSUMER".into() }));
     }

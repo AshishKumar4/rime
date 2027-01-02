@@ -17,7 +17,7 @@ use crate::codegen::cute::sync::{
     emit_ring_advance,
     emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
 };
-use crate::codegen::gemm::epilogue::emit_slot_release;
+use crate::codegen::cute::sync::emit_slot_release;
 use crate::codegen::gemm::plan::GemmLaunchPlan;
 use crate::codegen::gemm::ring::{Arrival, Fetched, WsRing};
 use crate::codegen::gemm::staging::{FETCH_LANES, Staging};

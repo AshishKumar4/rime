@@ -311,18 +311,6 @@ pub const fn tcgen05_sfb_panel_chunks(tile_n: u32) -> u32 {
     if tile_n > 128 { 2 } else { 1 }
 }
 
-/// Emits Blackwell `tcgen05` unit-scale TMEM panel initialization (`[sfa]` 4 cols + `[sfb]`
-/// `4 * tcgen05_sfb_panel_chunks(tile_n)` cols) shared across `gemm::mod` and `gemm::persistent`.
-/// Ends the block's generic loads (`ldmatrix`, `ld.shared`) of a slot. Before TMA refills it each reader also
-/// fences them towards the async proxy: a barrier alone does not order the two proxies (PTX ISA §8.6).
-pub(crate) use crate::codegen::cute::sync::emit_slot_release;
-
-/// Orders every warp's finished tensor-memory loads and stores before any warp's later tensor-memory
-/// instructions, across both CTAs of a pair (PTX ISA §9.7.18.6.4.4).
-pub(crate) fn emit_tmem_barrier(body: &mut impl ins::EmitPtx, cta_group: u32) {
-    cute::emit_tmem_sync_barrier(body, cta_group as u8);
-}
-
 /// Read the two offsets bounding a routed group and clip both to the output.
 pub(super) fn emit_clamped_group_bounds(body: &mut impl ins::EmitPtx, grp_reg: &str) {
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(grp_reg), imm(4)]));
