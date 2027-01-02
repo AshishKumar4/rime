@@ -165,7 +165,7 @@ pub(super) fn emit_slot_turn(
     body.emit(Line::guarded("%p_flip", false, Typed::Scalar { op: Alu::NegF32, dst: "%f_sin".into(), srcs: vec![vreg_op("%f_sin")] }));
     neighbour(body, peers);
     for (value, peer) in values.iter().zip(peers) {
-        body.emit(Line::guarded("%p_turn", false, Typed::Scalar { op: Alu::MulF32, dst: value.to_string().into(), srcs: vec![vreg_op("%f_cos"), vreg_op(&value)] }));
+        body.emit(Line::guarded("%p_turn", false, Typed::Scalar { op: Alu::MulF32, dst: value.to_string().into(), srcs: vec![vreg_op("%f_cos"), vreg_op(value)] }));
         body.push(format!("@%p_turn fma.rn.f32 {value}, %f_sin, {peer}, {value};"));
     }
 }

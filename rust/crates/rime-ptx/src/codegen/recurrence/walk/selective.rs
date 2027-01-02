@@ -825,7 +825,7 @@ impl WalkBody<'_> {
             body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.layout.blocks as u64)]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_s")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-            body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes as u64)]));
+            body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes)]));
             body.push(format!("mul.wide.u32 %rd_k, %r_blk, {};", u64::from(rows) * row_bytes));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_lane")]));

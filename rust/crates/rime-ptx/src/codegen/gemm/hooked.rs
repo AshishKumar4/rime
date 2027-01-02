@@ -1096,12 +1096,12 @@ fn summed(
     } else {
         body.push(format!("@{stores} div.u32 %hkr0, {col}, {span};"));
     }
-    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::MulWideU32, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkr0"), vreg_op(element.rows)] }));
+    body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::MulWideU32, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkr0"), vreg_op(element.rows)] }));
     body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op(base)] }));
-    body.emit(Line::guarded(&stores, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&sum)], addr: ins::Addr::from("%hkd1") }));
+    body.emit(Line::guarded(stores, false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&sum)], addr: ins::Addr::from("%hkd1") }));
 }
 
 const fn gcd(a: u32, b: u32) -> u32 {

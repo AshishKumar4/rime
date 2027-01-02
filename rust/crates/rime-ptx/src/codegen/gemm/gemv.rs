@@ -1163,7 +1163,7 @@ fn emit_tensor_gemv(
     }
     for (reg, param) in [("%rd_x", "p_x"), ("%rd_w", "p_w"), ("%rd_out", "p_out")] {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, &reg, [vreg_op(&reg)]));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, reg, [vreg_op(reg)]));
     }
     let bias_ptr = (fused && req.epilogue.has_bias()).then_some("%rd_bias");
     let res_ptr = (fused && req.epilogue.has_residual()).then_some("%rd_res");
@@ -1171,7 +1171,7 @@ fn emit_tensor_gemv(
     for (reg, param) in [(bias_ptr, "p_bias"), (res_ptr, "p_residual"), (acc_in_ptr, "p_acc_in")] {
         if let Some(reg) = reg {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
-            body.emit(Line::scalar(Alu::CvtaGlobalU64, &reg, [vreg_op(&reg)]));
+            body.emit(Line::scalar(Alu::CvtaGlobalU64, reg, [vreg_op(reg)]));
         }
     }
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_M_out".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_m_out".into()), offset: 0 } }));
@@ -1255,7 +1255,7 @@ fn emit_tensor_gemv(
                     None => k_ok,
                 };
                 let four = &words[half as usize * 4..half as usize * 4 + 4];
-                body.emit(Line::guarded(&ok, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![ins::Reg::from(&four[0].to_string()[..]), ins::Reg::from(&four[1].to_string()[..]), ins::Reg::from(&four[2].to_string()[..]), ins::Reg::from(&four[3].to_string()[..])], addr: ins::Addr { base: vreg_op("%rd_ptr"), offset: (half * half_bytes) as i64 } }));
+                body.emit(Line::guarded(ok, false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![ins::Reg::from(&four[0].to_string()[..]), ins::Reg::from(&four[1].to_string()[..]), ins::Reg::from(&four[2].to_string()[..]), ins::Reg::from(&four[3].to_string()[..])], addr: ins::Addr { base: vreg_op("%rd_ptr"), offset: (half * half_bytes) as i64 } }));
             }
         };
         for i in 0..fragments {
@@ -1646,7 +1646,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         }
         for i in 0..parts * halves {
             let sum = if paired && i % 2 == 1 { "%f_u" } else { "%f_g" };
-            body.emit(Line::scalar(Alu::AddF32, &sum, [vreg_op(&sum), vreg_op(&format!("%f_v{i}"))]));
+            body.emit(Line::scalar(Alu::AddF32, sum, [vreg_op(sum), vreg_op(&format!("%f_v{i}"))]));
         }
     };
     if splits >= PARTS_MERGED_AT_ONCE {

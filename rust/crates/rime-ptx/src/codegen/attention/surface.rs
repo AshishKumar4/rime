@@ -2454,7 +2454,7 @@ pub(crate) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: 
     let sum = format!("{g}0");
     emit_lane_sum(body, &sum, &[2, 1]);
     if let Some(keep) = keep {
-        body.emit(Line::scalar(Alu::MovF32, &keep, [vreg_op(&sum)]));
+        body.emit(Line::scalar(Alu::MovF32, keep, [vreg_op(&sum)]));
         return;
     }
     body.emit(Line::scalar(Alu::AddU32, "%r_bias_c", [vreg_op(kv_first), vreg_op("%r_gcol")]));
@@ -3548,7 +3548,7 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
     if elem.is_power_of_two() {
         body.emit(Line::scalar(Alu::ShlB32, "%r_pl_bytes", [vreg_op(col), imm(elem.trailing_zeros() as u64)]));
     } else {
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_pl_bytes", [vreg_op(&col), imm(elem as u64)]));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_pl_bytes", [vreg_op(col), imm(elem as u64)]));
     }
     match layout {
         QueryTile::Atoms { pitch, swizzle } => {

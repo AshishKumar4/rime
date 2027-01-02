@@ -97,7 +97,7 @@ fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoD
     match io_dtype {
         ReductionIoDType::F32 => {
             for (i, reg) in src.into_iter().enumerate() {
-                body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{i}"), [vreg_op(&reg)]));
+                body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{i}"), [vreg_op(reg)]));
             }
         }
         ReductionIoDType::Bf16 => {
@@ -105,9 +105,9 @@ fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoD
             for (i, reg) in src.into_iter().enumerate() {
                 let lo = i * 2;
                 let hi = lo + 1;
-                body.emit(Line::scalar(Alu::ShlB32, "%r_u0", [vreg_op(&reg), imm(16)]));
+                body.emit(Line::scalar(Alu::ShlB32, "%r_u0", [vreg_op(reg), imm(16)]));
                 body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{lo}"), [vreg_op("%r_u0")]));
-                body.emit(Line::scalar(Alu::AndB32, "%r_u0", [vreg_op(&reg), ins::Operand::Imm(ins::Imm::Hex(0xFFFF0000))]));
+                body.emit(Line::scalar(Alu::AndB32, "%r_u0", [vreg_op(reg), ins::Operand::Imm(ins::Imm::Hex(0xFFFF0000))]));
                 body.emit(Line::scalar(Alu::MovB32, &format!("%f_u{hi}"), [vreg_op("%r_u0")]));
             }
         }
@@ -115,9 +115,9 @@ fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoD
             for (i, reg) in src.into_iter().enumerate() {
                 let lo = i * 2;
                 let hi = lo + 1;
-                body.emit(Line::scalar(Alu::CvtU16U32, "%h0", [vreg_op(&reg)]));
+                body.emit(Line::scalar(Alu::CvtU16U32, "%h0", [vreg_op(reg)]));
                 body.emit(Line::scalar(Alu::CvtF32F16, &format!("%f_u{lo}"), [vreg_op("%h0")]));
-                body.emit(Line::scalar(Alu::ShrU32, "%r_u0", [vreg_op(&reg), imm(16)]));
+                body.emit(Line::scalar(Alu::ShrU32, "%r_u0", [vreg_op(reg), imm(16)]));
                 body.emit(Line::scalar(Alu::CvtU16U32, "%h0", [vreg_op("%r_u0")]));
                 body.emit(Line::scalar(Alu::CvtF32F16, &format!("%f_u{hi}"), [vreg_op("%h0")]));
             }
@@ -618,7 +618,7 @@ fn emit_decode_gate(body: &mut Vec<String>, gate: Gate, col_chunk_reg: &str, sum
     if gate.per_head {
         column(body, "%rd_gate_row".into());
         for sum in sums {
-            body.emit(Line::scalar(Alu::MulF32, &sum, [vreg_op(&sum), vreg_op("%f_ga")]));
+            body.emit(Line::scalar(Alu::MulF32, sum, [vreg_op(sum), vreg_op("%f_ga")]));
         }
         return;
     }
@@ -632,7 +632,7 @@ fn emit_decode_gate(body: &mut Vec<String>, gate: Gate, col_chunk_reg: &str, sum
             format!("%rd_gate_at + {}", c as u32 * elem)
         };
         column(body, at);
-        body.emit(Line::scalar(Alu::MulF32, &sum, [vreg_op(&sum), vreg_op("%f_ga")]));
+        body.emit(Line::scalar(Alu::MulF32, sum, [vreg_op(sum), vreg_op("%f_ga")]));
     }
 }
 
@@ -1925,7 +1925,7 @@ pub fn emit_decode_merge_ptx_with_facts(
     }
     for (reg, param) in [("%rd_po", "p_po"), ("%rd_plse", "p_plse"), ("%rd_out", "p_out"), ("%rd_lse", "p_lse")] {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, &reg, [vreg_op(&reg)]));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, reg, [vreg_op(reg)]));
     }
     body.extend([
         "ld.param.u32 %r_BH, [p_bh];".into(),
@@ -2131,7 +2131,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         for j in 0..parts {
             body.emit(Line::scalar(Alu::SetpEqF32, "%p_wzero", [vreg_op(&format!("%f_w{j}")), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             for (c, sum) in sums.iter().enumerate().take(width as usize) {
-                body.emit(Line::guarded("%p_wzero", true, Typed::Scalar { op: Alu::FmaF32, dst: sum.to_string().into(), srcs: vec![vreg_op(&format!("%f_w{j}")), vreg_op(&format!("%f_v{j}_{c}")), vreg_op(&sum)] }));
+                body.emit(Line::guarded("%p_wzero", true, Typed::Scalar { op: Alu::FmaF32, dst: sum.to_string().into(), srcs: vec![vreg_op(&format!("%f_w{j}")), vreg_op(&format!("%f_v{j}_{c}")), vreg_op(sum)] }));
             }
         }
     };
@@ -2161,7 +2161,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         let into = if vec4 { "v4.f32 {%f_v0_0, %f_v0_1, %f_v0_2, %f_v0_3}".to_string() } else { "f32 %f_v0_0".to_string() };
         body.push(format!("ld.global.{into}, [%rd_ptr];"));
         for (c, sum) in sums.iter().enumerate().take(width as usize) {
-            body.emit(Line::scalar(Alu::FmaF32, &sum, [vreg_op("%f_cw"), vreg_op(&format!("%f_v0_{c}")), vreg_op(&sum)]));
+            body.emit(Line::scalar(Alu::FmaF32, sum, [vreg_op("%f_cw"), vreg_op(&format!("%f_v0_{c}")), vreg_op(sum)]));
         }
     }
     body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_d"), imm((width * elem_bytes) as u64)]));

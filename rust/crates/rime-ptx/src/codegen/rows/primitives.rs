@@ -4,7 +4,7 @@
 //! non-power-of-2 tail loads/stores, exact cast-site rounding, fast-vs-accurate activations,
 //! warp/half-warp/CTA reductions, Blackwell 128×4 scale-tile addressing, and kernel finalization.
 
-use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm, EmitPtx as _};
+use crate::codegen::inst::{PtxStmt as Line, PtxInst as Typed, ScalarOp as Alu, self as ins, register as vreg_op, immediate as imm};
 use crate::codegen::ir::PtxType as PtxTy;
 use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;

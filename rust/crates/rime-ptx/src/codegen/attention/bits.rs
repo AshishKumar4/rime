@@ -325,7 +325,7 @@ fn emit_preamble(body: &mut Vec<String>, pointers: &[(&str, &str)], queries: u32
     }
     for (reg, param) in pointers {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![reg.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(param.to_string()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, &reg, [vreg_op(&reg)]));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, reg, [vreg_op(reg)]));
     }
     let tiles = queries.div_ceil(BITS_QUERIES);
     body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));

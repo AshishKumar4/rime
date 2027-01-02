@@ -98,7 +98,7 @@ fn load_side(
             body.push(format!("xor.b32 %r_soff, %r_saddr, {change};"));
             "%r_soff"
         };
-        body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr { base: vreg_op(&addr), offset: (offset) as i64 } }));
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr { base: vreg_op(addr), offset: (offset) as i64 } }));
         emit_unpack_16_to_f32(body, &format!("{values}{i}"), req.dtype);
     }
     if load_logs {

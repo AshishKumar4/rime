@@ -267,11 +267,11 @@ impl StagedRows<'_> {
     fn emit_row_numbers(&self, body: &mut Vec<String>, lane: &str) {
         let TileRowSource::Gathered { base_row, row_lim, gather_ptr, .. } = self.from.rows else { return };
         for i in 0..self.rows.div_ceil(FETCH_LANES) {
-            body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op(&base_row), vreg_op(lane)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op(base_row), vreg_op(lane)]));
             if i > 0 {
                 body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op("%r_sg_tmp"), imm((i * FETCH_LANES) as u64)]));
             }
-            body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op("%r_sg_tmp"), vreg_op(&row_lim)]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op("%r_sg_tmp"), vreg_op(row_lim)]));
             body.emit(Line::scalar(Alu::MulWideU32, "%rd_sg_off", [vreg_op("%r_sg_tmp"), imm(4)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_sg_at", [vreg_op(gather_ptr), vreg_op("%rd_sg_off")]));
             body.emit(Line::scalar(Alu::MovU32, &format!("%r_sg_no{i}"), [ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
@@ -284,19 +284,19 @@ impl StagedRows<'_> {
     fn emit_which_row(&self, body: &mut Vec<String>, i: u32) {
         match self.from.rows {
             TileRowSource::Direct { base_row, row_lim } => {
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_src", [vreg_op(&base_row), vreg_op("%r_sg_row")]));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op("%r_sg_src"), vreg_op(&row_lim)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_sg_src", [vreg_op(base_row), vreg_op("%r_sg_row")]));
+                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op("%r_sg_src"), vreg_op(row_lim)]));
             }
             TileRowSource::Gathered { m_src, .. } => {
                 // No row, and a negative number, are above every count.
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op(&format!("%r_sg_no{i}")), vreg_op(&m_src)]));
+                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op(&format!("%r_sg_no{i}")), vreg_op(m_src)]));
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_ok", [vreg_op(&format!("%r_sg_no{i}")), ins::Operand::Imm(ins::Imm::Hex(0x80000000))]));
                 body.emit(Line::scalar(Alu::AndPred, "%p_sg_in", [vreg_op("%p_sg_in"), vreg_op("%p_sg_ok")]));
                 body.emit(Line::scalar(Alu::MovU32, "%r_sg_src", [vreg_op(&format!("%r_sg_no{i}"))]));
             }
             TileRowSource::GatheredCached { smem_base, smem_off } => {
                 body.emit(Line::scalar(Alu::ShlB32, "%r_sg_tmp", [vreg_op("%r_sg_row"), imm(2)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op("%r_sg_tmp"), vreg_op(&smem_base)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op("%r_sg_tmp"), vreg_op(smem_base)]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_sg_src".into()], addr: ins::Addr { base: vreg_op("%r_sg_tmp"), offset: smem_off as i64 } }));
                 body.emit(Line::scalar(Alu::SetpNeU32, "%p_sg_in", [vreg_op("%r_sg_src"), ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
             }
@@ -370,8 +370,8 @@ impl StagedRows<'_> {
                     body.emit(Line::scalar(Alu::SetpGeU32, "%p_sg_end", [vreg_op("%r_sg_row"), imm(self.rows as u64)]));
                     body.emit(Line::guarded("%p_sg_end", false, Typed::Bra { target: format!("L_FETCHED_{tag}") }));
                 }
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_src", [vreg_op(&base_row), vreg_op("%r_sg_row")]));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op("%r_sg_src"), vreg_op(&row_lim)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_sg_src", [vreg_op(base_row), vreg_op("%r_sg_row")]));
+                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_in", [vreg_op("%r_sg_src"), vreg_op(row_lim)]));
                 body.emit(Line::scalar(Alu::SelpU32, "%r_sg_src", [vreg_op("%r_sg_src"), imm(0), vreg_op("%p_sg_in")]));
                 self.emit_aligned_row_window(body, stride, stage, raw_stride);
                 for c_step in 0..c_steps {
@@ -1126,13 +1126,13 @@ impl StagedRows<'_> {
             }
             (Along::K, TileRowSource::Gathered { base_row, row_lim, gather_ptr, m_src }) => {
                 // The row a gathered row is of, as the fetching lane read it: none past the tile's own.
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op(&base_row), vreg_op("%r_sg_row")]));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_rin", [vreg_op("%r_sg_tmp"), vreg_op(&row_lim)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op(base_row), vreg_op("%r_sg_row")]));
+                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_rin", [vreg_op("%r_sg_tmp"), vreg_op(row_lim)]));
                 body.emit(Line::scalar(Alu::MulWideU32, "%rd_sg_off", [vreg_op("%r_sg_tmp"), imm(4)]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_sg_off", [vreg_op(gather_ptr), vreg_op("%rd_sg_off")]));
                 body.emit(Line::scalar(Alu::MovU32, "%r_sg_rrow", [ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
                 body.emit(Line::guarded("%p_sg_rin", false, Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_sg_rrow".into()], addr: ins::Addr::from("%rd_sg_off") }));
-                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_rin", [vreg_op("%r_sg_rrow"), vreg_op(&m_src)]));
+                body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_rin", [vreg_op("%r_sg_rrow"), vreg_op(m_src)]));
                 if self.read.is_some_and(|r| r.routed_rows) {
                     body.emit(Line::scalar(Alu::MovU32, "%r_sg_rrow", [vreg_op("%r_sg_tmp")]));
                 }
@@ -1144,7 +1144,7 @@ impl StagedRows<'_> {
                     "GatheredCached does not carry routed slot indices"
                 );
                 body.emit(Line::scalar(Alu::ShlB32, "%r_sg_tmp", [vreg_op("%r_sg_row"), imm(2)]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op("%r_sg_tmp"), vreg_op(&smem_base)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_sg_tmp", [vreg_op("%r_sg_tmp"), vreg_op(smem_base)]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_sg_rrow".into()], addr: ins::Addr { base: vreg_op("%r_sg_tmp"), offset: smem_off as i64 } }));
                 body.emit(Line::scalar(Alu::SetpNeU32, "%p_sg_rin", [vreg_op("%r_sg_rrow"), ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
                 body.emit(Line::scalar(Alu::MinU32, "%r_sg_rrow", [vreg_op("%r_sg_rrow"), vreg_op("%r_sg_rlast")]));
@@ -1523,8 +1523,8 @@ fn emit_scaled_e2m1_codes(
                 body.push(format!("shr.u32 %r_sg_pb, {low}, {low_bit};"));
                 "%r_sg_pb"
             };
-            body.emit(Line::scalar(Alu::AndB32, "%r_sg_pa", [vreg_op(&src), imm(15)]));
-            body.emit(Line::scalar(Alu::ShlB32, "%r_sg_pb", [vreg_op(&src), imm(12)]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_sg_pa", [vreg_op(src), imm(15)]));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_sg_pb", [vreg_op(src), imm(12)]));
             body.emit(Line::scalar(Alu::AndB32, "%r_sg_pb", [vreg_op("%r_sg_pb"), ins::Operand::Imm(ins::Imm::Hex(0x000F0000))]));
             body.emit(Line::scalar(Alu::OrB32, "%r_sg_pa", [vreg_op("%r_sg_pa"), vreg_op("%r_sg_pb")]));
         } else {
@@ -1627,7 +1627,7 @@ fn emit_copy_rows(
             body.emit(Line::guarded("%p_v", true, Typed::Bra { target: format!("L_RC{piece}_{tag}_{v}") }));
             body.emit(Line::scalar(Alu::DivU32, "%r_lr", [vreg_op("%r_off"), imm(row_bytes as u64)]));
             body.emit(Line::scalar(Alu::RemU32, "%r_lc", [vreg_op("%r_off"), imm(row_bytes as u64)]));
-            body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op(&sbase), vreg_op("%r_off")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op(sbase), vreg_op("%r_off")]));
             if raw > 0 {
                 body.push(format!("add.u32 %r_dst, %r_dst, {raw};"));
             }
@@ -1832,7 +1832,7 @@ pub(crate) fn emit_read_fragment(
         if j > 0 {
             body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_lr"), imm((8 * j) as u64)]));
         }
-        body.emit(Line::scalar(Alu::MadLoU32, &format!("%r_fr_raw{j}"), [vreg_op("%r_lr"), imm(tile.row_bytes as u64), vreg_op(&sbase)]));
+        body.emit(Line::scalar(Alu::MadLoU32, &format!("%r_fr_raw{j}"), [vreg_op("%r_lr"), imm(tile.row_bytes as u64), vreg_op(sbase)]));
         if tile.raw > 0 {
             body.push(format!("add.u32 %r_fr_raw{j}, %r_fr_raw{j}, {};", tile.raw));
         }
@@ -1898,7 +1898,7 @@ pub(crate) fn emit_read_fragment(
                     for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
                         body.push(format!("shr.u32 {lane}, {word}, {shift};"));
                         if plane.bits < 32 {
-                            body.emit(Line::scalar(Alu::AndB32, &lane, [vreg_op(&lane), imm(((1_u32 << plane.bits) - 1) as u64)]));
+                            body.emit(Line::scalar(Alu::AndB32, lane, [vreg_op(lane), imm(((1_u32 << plane.bits) - 1) as u64)]));
                         }
                     }
                     let made = read.hooked.element_held(body, &lanes, element, read.accurate, &held);

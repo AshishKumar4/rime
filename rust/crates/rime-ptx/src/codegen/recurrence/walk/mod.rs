@@ -1186,7 +1186,7 @@ impl WalkBody<'_> {
         let row_bytes = self.layout.row_bytes();
         let program_bytes = rows.into() * row_bytes;
         match span {
-            None => body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_prog"), imm(program_bytes as u64)])),
+            None => body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_prog"), imm(program_bytes)])),
             Some(span) => {
                 body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.layout.blocks as u64)]));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_blk")]));
@@ -1194,7 +1194,7 @@ impl WalkBody<'_> {
                 body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.layout.spans as u64)]));
                 body.push(format!("cvt.u64.u32 %rd_k, {span};"));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-                body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes as u64)]));
+                body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(program_bytes)]));
             }
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_lane")]));
@@ -1343,7 +1343,7 @@ impl WalkBody<'_> {
             self.emit_turn_stream_loads(body, "%rd_g", &as_[..1], g_stride, "%rd_gc", spec.gate_dtype);
             for lane in &as_[1..] {
                 for (dst, src) in lane.iter().zip(&as_[0]) {
-                    body.emit(Line::scalar(Alu::MovF32, &dst, [vreg_op(&src)]));
+                    body.emit(Line::scalar(Alu::MovF32, dst, [vreg_op(src)]));
                 }
             }
         } else {
@@ -1386,7 +1386,7 @@ impl WalkBody<'_> {
         if turns == 0 {
             for (current, saved) in cells.iter().flatten().zip(self.cells("%f_m").into_iter().flatten()) {
                 let (dst, src) = if save { (&saved, current) } else { (current, &saved) };
-                body.emit(Line::scalar(Alu::MovF32, &dst, [vreg_op(&src)]));
+                body.emit(Line::scalar(Alu::MovF32, dst, [vreg_op(src)]));
             }
             return;
         }

@@ -5251,11 +5251,11 @@ pub fn emit_gather_row_ptx_with_facts(
                                     "mov.b32 {{%h0, %h1}}, %b_g{slot}_{w}; {cvt_16} %f_v0, %h0; {cvt_16} %f_v1, %h1;"
                                 ));
                                 if spec.has_weights {
-                                    body.emit(Line::scalar(Alu::FmaF32, &a0, [vreg_op("%f_v0"), vreg_op(&format!("%f_rw{k}")), vreg_op(&a0)]));
-                                    body.emit(Line::scalar(Alu::FmaF32, &a1, [vreg_op("%f_v1"), vreg_op(&format!("%f_rw{k}")), vreg_op(&a1)]));
+                                    body.emit(Line::scalar(Alu::FmaF32, a0, [vreg_op("%f_v0"), vreg_op(&format!("%f_rw{k}")), vreg_op(a0)]));
+                                    body.emit(Line::scalar(Alu::FmaF32, a1, [vreg_op("%f_v1"), vreg_op(&format!("%f_rw{k}")), vreg_op(a1)]));
                                 } else {
-                                    body.emit(Line::scalar(Alu::AddF32, &a0, [vreg_op(&a0), vreg_op("%f_v0")]));
-                                    body.emit(Line::scalar(Alu::AddF32, &a1, [vreg_op(&a1), vreg_op("%f_v1")]));
+                                    body.emit(Line::scalar(Alu::AddF32, a0, [vreg_op(a0), vreg_op("%f_v0")]));
+                                    body.emit(Line::scalar(Alu::AddF32, a1, [vreg_op(a1), vreg_op("%f_v1")]));
                                 }
                             }
                         }
@@ -5312,7 +5312,7 @@ pub fn emit_gather_row_ptx_with_facts(
             spec.io_dtype,
             spec.out_dtype,
         );
-        body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes)]));
         body.emit(Line::instruction(Typed::Bra { target: "L_gc_vec".into() }));
 
         // Scalar fallback for unaligned pointers or non-multiple-of-16B row strides.
@@ -5362,8 +5362,8 @@ pub fn emit_gather_row_ptx_with_facts(
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_out_row"), vreg_op("%rd_out_coff")]));
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
-        body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(stride_in_bytes as u64)]));
-        body.emit(Line::scalar(Alu::AddU64, "%rd_out_coff", [vreg_op("%rd_out_coff"), imm(stride_out_bytes as u64)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(stride_in_bytes)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_out_coff", [vreg_op("%rd_out_coff"), imm(stride_out_bytes)]));
         body.emit(Line::instruction(Typed::Bra { target: "L_gc".into() }));
     } else {
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ag_row", [vreg_op("%r_t")]));
@@ -5387,7 +5387,7 @@ pub fn emit_gather_row_ptx_with_facts(
                 body.emit(Line::scalar(Alu::AddU64, "%rd_eoff", [vreg_op("%rd_eoff"), imm(elem_bytes as u64)]));
                 body.emit(Line::instruction(Typed::Bra { target: "L_dc_e".into() }));
                 body.emit(Line::Label("L_dc_next".into()));
-                body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes)]));
                 body.emit(Line::instruction(Typed::Bra { target: "L_dc".into() }));
                 body.emit(Line::Label("L_dce".into()));
             };
@@ -5431,7 +5431,7 @@ pub fn emit_gather_row_ptx_with_facts(
                 }
                 k0 += b as u32;
             }
-            body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes)]));
             body.emit(Line::instruction(Typed::Bra { target: "L_dc_vec".into() }));
 
             emit_dot_scalar_chunks(&mut body, &mut |body: &mut Vec<String>| {
@@ -5508,7 +5508,7 @@ pub fn emit_gather_row_ptx_with_facts(
             for (&vr, &ag_r) in v_vec[..vlen].iter().zip(&acc_vec[..vlen]) {
                 body.push(format!("fma.rn.f32 %f_acc, {vr}, {ag_r}, %f_acc;"));
             }
-            body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes as u64)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_coff", [vreg_op("%rd_coff"), imm(vstride_bytes)]));
             body.emit(Line::instruction(Typed::Bra { target: "L_dc_vec".into() }));
             emit_dot_scalar_chunks(&mut body, &mut |body: &mut Vec<String>| {
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_src_row"), vreg_op("%rd_eoff")]));

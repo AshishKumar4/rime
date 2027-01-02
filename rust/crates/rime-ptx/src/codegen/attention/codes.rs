@@ -329,7 +329,7 @@ pub(super) fn emit_code_convert(
         // The part's columns of each row of value codes, and of its scales of each 32.
         let part_codes = parted && what == "V";
         let chunks = width / 16;
-        body.emit(Line::scalar(Alu::MovU32, "%r_cc", [vreg_op(&lane)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_cc", [vreg_op(lane)]));
         body.emit(Line::Label(format!("L_CC_{tag}_{what}")));
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_cc", [vreg_op("%r_cc"), imm((rows * chunks) as u64)]));
         body.emit(Line::guarded("%p_cc", false, Typed::Bra { target: format!("L_CC_DONE_{tag}_{what}") }));

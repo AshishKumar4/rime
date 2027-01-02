@@ -224,7 +224,7 @@ fn emit_guarded_v2_store_16(body: &mut Vec<String>, ptr: &str, pk0: &str, pk1: &
     body.emit(Line::Label(format!("L_V2SS_{tag}")));
     for (w_idx, pk) in [pk0, pk1].iter().enumerate() {
         let base = w_idx * 4;
-        body.emit(Line::scalar(Alu::MovB32, "%r_cvt", [vreg_op(&pk)]));
+        body.emit(Line::scalar(Alu::MovB32, "%r_cvt", [vreg_op(pk)]));
         body.emit(Line::scalar(Alu::CvtU16U32, "%uh0", [vreg_op("%r_cvt")]));
         if base == 0 {
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::U16, src: vec![vreg_op("%uh0")], addr: ins::Addr { base: vreg_op(ptr), offset: 0 } }));
@@ -527,7 +527,7 @@ impl StepStripe {
             let gmem_disp: i32 = if held && (load ^ store) {
                 let (rebase, disp) = step_gmem_disp(&mut gmem_base, gmem_step, tail_bytes);
                 if let Some(delta) = rebase {
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(delta as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(delta)]));
                 }
                 disp
             } else {
@@ -621,9 +621,9 @@ impl StepStripe {
             body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(self.rows as u64)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm((self.rows * 4) as u64)]));
             if load && store {
-                body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), imm(row_step_bytes as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_off", [vreg_op("%rd_off"), imm(row_step_bytes)]));
             } else if load || store {
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(row_step_bytes as u64)]));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(row_step_bytes)]));
             }
             body.emit(Line::instruction(Typed::Bra { target: format!("L_{tag}") }));
         }
@@ -2743,7 +2743,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.emit(Line::Label(format!("L_CV_{tag}")));
             body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(width as u64)]));
             body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_CVE_{tag}") }));
-            body.emit(Line::scalar(Alu::AddU32, "%r_c", [vreg_op(&cbase_reg), vreg_op("%r_i")]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_c", [vreg_op(cbase_reg), vreg_op("%r_i")]));
             body.push(format!("mul.wide.u32 %rd_off, %r_c, {io_eb};"));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_tok_r"), vreg_op("%rd_off")]));
             emit_scalar_load_to_f32(&mut body, "%f_tok", "%rd_ptr", spec.io_dtype);
@@ -3059,7 +3059,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             let dec_r = if matches!(req.decay, DecayKind::PerKeyDim) { g_regs[u] } else { "%f_g_head" };
             emit_shared_load_to_f32(&mut body, "%f_h", &st_addr, spec.state_dtype);
             emit_readout_pre(&mut body, q_regs[u], dec_r);
-            body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op(&k_regs[u]), vreg_op(dec_r)]));
+            body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op(k_regs[u]), vreg_op(dec_r)]));
             body.emit(Line::scalar(Alu::FmaF32, "%f_vh", [vreg_op("%f_tmp"), vreg_op("%f_h"), vreg_op("%f_vh")]));
         }
         body.push(format!("add.u32 %r_k4, %r_k4, {}; add.u32 %r_se, %r_se, {};", k_unroll * 4, u64::from(k_unroll) * st_row_bytes));
@@ -3091,11 +3091,11 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             emit_readout_pre(&mut body, q_regs[u], dec_r);
         }
         // Overflow-safe order (`recurrence.py:323`): `(k * beta) * corr`.
-        body.emit(Line::scalar(Alu::MulF32, "%f_wr", [vreg_op(&k_regs[u]), vreg_op("%f_beta")]));
+        body.emit(Line::scalar(Alu::MulF32, "%f_wr", [vreg_op(k_regs[u]), vreg_op("%f_beta")]));
         body.emit(Line::scalar(Alu::MulF32, "%f_wr", [vreg_op("%f_wr"), vreg_op("%f_corr")]));
         body.emit(Line::scalar(Alu::FmaF32, "%f_h", [vreg_op("%f_h"), vreg_op(dec_r), vreg_op("%f_wr")]));
         if spec.readout == StagedReadout::After {
-            body.emit(Line::scalar(Alu::FmaF32, "%f_y0", [vreg_op(&q_regs[u]), vreg_op("%f_h"), vreg_op("%f_y0")]));
+            body.emit(Line::scalar(Alu::FmaF32, "%f_y0", [vreg_op(q_regs[u]), vreg_op("%f_h"), vreg_op("%f_y0")]));
         }
         let g_addr = offset_expr("%rd_ptr", st_off);
         if matches!(spec.state_dtype, ReductionIoDType::Bf16) && spec.stochastic_bf16_state {

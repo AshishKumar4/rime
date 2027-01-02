@@ -133,7 +133,7 @@ fn emit_cross_pull(
     }
     for d in 0..4 {
         let own_g = if before {
-            body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op(&GQ[d]), vreg_op(&G[d]), vreg_op("%p_pair0")]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op(GQ[d]), vreg_op(G[d]), vreg_op("%p_pair0")]));
             "%f_dg"
         } else {
             G[d]
@@ -147,16 +147,16 @@ fn emit_cross_pull(
         let tok = if same_side {
             OWN_LEFT[d]
         } else {
-            body.emit(Line::scalar(Alu::SelpF32, "%f_tmp", [vreg_op(&OWN_LEFT[d]), vreg_op(&own_right[d]), vreg_op("%p_pair0")]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_tmp", [vreg_op(OWN_LEFT[d]), vreg_op(own_right[d]), vreg_op("%p_pair0")]));
             "%f_tmp"
         };
         if docs {
             body.push(format!("selp.f32 %f_tmp, {tok}, 0f00000000, %p_pair1;"));
-            body.emit(Line::scalar(Alu::MulF32, &KEY[d], [vreg_op("%f_tmp"), vreg_op(&SCALE[d])]));
+            body.emit(Line::scalar(Alu::MulF32, KEY[d], [vreg_op("%f_tmp"), vreg_op(SCALE[d])]));
         } else {
             body.push(format!("mul.f32 {}, {tok}, {};", KEY[d], SCALE[d]));
         }
-        body.emit(Line::scalar(Alu::MovF32, &ACC[d], [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, ACC[d], [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     }
     for k in 0..size {
         body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_dend"), imm(k as u64)]));
@@ -166,12 +166,12 @@ fn emit_cross_pull(
         body.emit(Line::scalar(Alu::SelpU32, "%r_lc", [vreg_op("%r_j"), vreg_op("%r_lr"), vreg_op("%p_pair0")]));
         block.score(body, "%r_anchor", "%r_lc", "%f_tmp", false);
         for d in 0..4 {
-            body.emit(Line::scalar(Alu::FmaF32, &ACC[d], [vreg_op("%f_tmp"), vreg_op(&PART[d]), vreg_op(&ACC[d])]));
+            body.emit(Line::scalar(Alu::FmaF32, ACC[d], [vreg_op("%f_tmp"), vreg_op(PART[d]), vreg_op(ACC[d])]));
         }
     }
     for d in 0..4 {
-        body.emit(Line::guarded("%p_pair0", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&ROW[d].to_string()[..]), srcs: vec![vreg_op(&ACC[d]), vreg_op(&SCALE[d]), vreg_op(&ROW[d])] }));
-        body.emit(Line::guarded("%p_pair0", true, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&COLUMN[d].to_string()[..]), srcs: vec![vreg_op(&ACC[d]), vreg_op(&SCALE[d]), vreg_op(&COLUMN[d])] }));
+        body.emit(Line::guarded("%p_pair0", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&ROW[d].to_string()[..]), srcs: vec![vreg_op(ACC[d]), vreg_op(SCALE[d]), vreg_op(ROW[d])] }));
+        body.emit(Line::guarded("%p_pair0", true, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&COLUMN[d].to_string()[..]), srcs: vec![vreg_op(ACC[d]), vreg_op(SCALE[d]), vreg_op(COLUMN[d])] }));
     }
 }
 
@@ -382,8 +382,8 @@ impl GradientTile<'_> {
         for i in 0..2 {
             body.emit(Line::scalar(Alu::SelpF32, "%f_send", [vreg_op(&format!("%f_pair{}", i + 2)), vreg_op(&format!("%f_pair{i}")), vreg_op("%p_in")]));
             emit_exchange(body, "%f_send", "%f_tmp", 1);
-            body.emit(Line::scalar(Alu::SelpF32, &sums[i], [vreg_op(&format!("%f_pair{i}")), vreg_op("%f_tmp"), vreg_op("%p_in")]));
-            body.emit(Line::scalar(Alu::SelpF32, &sums[i + 2], [vreg_op("%f_tmp"), vreg_op(&format!("%f_pair{}", i + 2)), vreg_op("%p_in")]));
+            body.emit(Line::scalar(Alu::SelpF32, sums[i], [vreg_op(&format!("%f_pair{i}")), vreg_op("%f_tmp"), vreg_op("%p_in")]));
+            body.emit(Line::scalar(Alu::SelpF32, sums[i + 2], [vreg_op("%f_tmp"), vreg_op(&format!("%f_pair{}", i + 2)), vreg_op("%p_in")]));
         }
         self.coordinates(body);
         body.push(format!("setp.eq.u32 %p_in, %r_tile_y, {};", if column { CHUNK - 16 } else { 0 }));
@@ -405,7 +405,7 @@ impl GradientTile<'_> {
                 body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
             }
             body.push(format!("{pow} %f_dg, %f_dg;"));
-            body.emit(Line::scalar(Alu::MulF32, &sum, [vreg_op(&sum), vreg_op("%f_dg")]));
+            body.emit(Line::scalar(Alu::MulF32, sum, [vreg_op(sum), vreg_op("%f_dg")]));
         }
         body.emit(Line::Label(format!("L_{tag}_DONE")));
     }
@@ -563,9 +563,9 @@ fn emit_tc_offdiag(
                         body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
                     }
                     body.push(format!("{pow} %f_dg, %f_dg;"));
-                    body.emit(Line::scalar(Alu::MulF32, &OTHER[q], [vreg_op(&OTHER[q]), vreg_op("%f_dg")]));
+                    body.emit(Line::scalar(Alu::MulF32, OTHER[q], [vreg_op(OTHER[q]), vreg_op("%f_dg")]));
                     if docs {
-                        body.emit(Line::scalar(Alu::SelpF32, &OTHER[q], [vreg_op(&OTHER[q]), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_doc")]));
+                        body.emit(Line::scalar(Alu::SelpF32, OTHER[q], [vreg_op(OTHER[q]), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_doc")]));
                     }
                 }
                 emit_pack_quad(body, OTHER, MmaDType::Bf16);
@@ -595,7 +595,7 @@ fn emit_tc_offdiag(
                 let col_g = if offset == 0 {
                     d_reg
                 } else {
-                    body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op(&d_reg), imm(offset as u64)]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op(d_reg), imm(offset as u64)]));
                     "%r_dc"
                 };
                 emit_query_exponent(body, ChunkReadout::After, "%r_anchor", Some((col_g, width, false)), &[dst_g], "%r_saddr");
@@ -624,7 +624,7 @@ fn emit_tc_offdiag(
                         let col_g = if offset == 0 {
                             d_reg
                         } else {
-                            body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op(&d_reg), imm(offset as u64)]));
+                            body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op(d_reg), imm(offset as u64)]));
                             "%r_dc"
                         };
                         emit_query_exponent(body, g_ro, "%r_lr", Some((col_g, width, false)), &["%f_tmp"], "%r_saddr");
@@ -642,7 +642,7 @@ fn emit_tc_offdiag(
                             let dst_base = if is_dk { "%r_dk_addr" } else { "%r_dq_addr" };
                             emit_f32_swizzle_off(body, "%r_saddr", dst_base, "%r_lr", d_reg, CHUNK);
                         } else {
-                            body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_lr"), imm(CHUNK as u64), vreg_op(&d_reg)]));
+                            body.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_lr"), imm(CHUNK as u64), vreg_op(d_reg)]));
                             if is_dk {
                                 body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
                                 body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(4), vreg_op("%r_da")]));
@@ -855,13 +855,13 @@ pub(in crate::codegen::recurrence) fn pull(
     if readout == ChunkReadout::After {
         block.score(body, "%r_lr", "%r_lr", "%f_tmp", false);
         for d in 0..4 {
-            body.emit(Line::scalar(Alu::MulRnF32, "%f_dg", [vreg_op("%f_tmp"), vreg_op(&OWN_LEFT[d])]));
-            body.emit(Line::scalar(Alu::AddF32, &COLUMN[d], [vreg_op(&COLUMN[d]), vreg_op("%f_dg")]));
+            body.emit(Line::scalar(Alu::MulRnF32, "%f_dg", [vreg_op("%f_tmp"), vreg_op(OWN_LEFT[d])]));
+            body.emit(Line::scalar(Alu::AddF32, COLUMN[d], [vreg_op(COLUMN[d]), vreg_op("%f_dg")]));
             if same_side {
-                body.emit(Line::scalar(Alu::AddF32, &ROW[d], [vreg_op(&ROW[d]), vreg_op("%f_dg")]));
+                body.emit(Line::scalar(Alu::AddF32, ROW[d], [vreg_op(ROW[d]), vreg_op("%f_dg")]));
             } else {
-                body.emit(Line::scalar(Alu::MulRnF32, "%f_dg", [vreg_op("%f_tmp"), vreg_op(&own_right[d])]));
-                body.emit(Line::scalar(Alu::AddF32, &ROW[d], [vreg_op(&ROW[d]), vreg_op("%f_dg")]));
+                body.emit(Line::scalar(Alu::MulRnF32, "%f_dg", [vreg_op("%f_tmp"), vreg_op(own_right[d])]));
+                body.emit(Line::scalar(Alu::AddF32, ROW[d], [vreg_op(ROW[d]), vreg_op("%f_dg")]));
             }
         }
     }
@@ -907,15 +907,15 @@ pub(in crate::codegen::recurrence) fn pull(
                 let tok = if same_side {
                     PART[d]
                 } else {
-                    body.emit(Line::scalar(Alu::SelpF32, "%f_send", [vreg_op(&SCALE[d]), vreg_op(&PART[d]), vreg_op("%p_pair0")]));
+                    body.emit(Line::scalar(Alu::SelpF32, "%f_send", [vreg_op(SCALE[d]), vreg_op(PART[d]), vreg_op("%p_pair0")]));
                     "%f_send"
                 };
                 if before {
-                    body.emit(Line::scalar(Alu::SelpF32, "%f_keep", [vreg_op(&GQ[d]), vreg_op(&KEY[d]), vreg_op("%p_pair0")]));
-                    body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op(&OTHER[d]), vreg_op(&G[d]), vreg_op("%p_pair0")]));
+                    body.emit(Line::scalar(Alu::SelpF32, "%f_keep", [vreg_op(GQ[d]), vreg_op(KEY[d]), vreg_op("%p_pair0")]));
+                    body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op(OTHER[d]), vreg_op(G[d]), vreg_op("%p_pair0")]));
                     body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op("%f_keep"), vreg_op("%f_dg")]));
                 } else {
-                    body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(&G[d]), vreg_op(&OTHER[d])]));
+                    body.emit(Line::scalar(Alu::SubF32, "%f_dg", [vreg_op(G[d]), vreg_op(OTHER[d])]));
                     body.emit(Line::guarded("%p_pair0", true, Typed::Scalar { op: Alu::NegF32, dst: "%f_dg".into(), srcs: vec![vreg_op("%f_dg")] }));
                 }
                 if docs || matches!(readout, ChunkReadout::Apart { .. }) {
@@ -923,8 +923,8 @@ pub(in crate::codegen::recurrence) fn pull(
                 }
                 body.push(format!("{pow} %f_dg, %f_dg;"));
                 body.push(format!("mul.f32 %f_keep, %f_tmp, {tok};"));
-                body.emit(Line::guarded("%p_pair0", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&ROW[d].to_string()[..]), srcs: vec![vreg_op("%f_keep"), vreg_op("%f_dg"), vreg_op(&ROW[d])] }));
-                body.emit(Line::guarded("%p_pair1", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&COLUMN[d].to_string()[..]), srcs: vec![vreg_op("%f_keep"), vreg_op("%f_dg"), vreg_op(&COLUMN[d])] }));
+                body.emit(Line::guarded("%p_pair0", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&ROW[d].to_string()[..]), srcs: vec![vreg_op("%f_keep"), vreg_op("%f_dg"), vreg_op(ROW[d])] }));
+                body.emit(Line::guarded("%p_pair1", false, Typed::Scalar { op: Alu::FmaF32, dst: ins::Reg::from(&COLUMN[d].to_string()[..]), srcs: vec![vreg_op("%f_keep"), vreg_op("%f_dg"), vreg_op(COLUMN[d])] }));
             }
         }
     }
@@ -952,7 +952,7 @@ pub(in crate::codegen::recurrence) fn pull(
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_da"), vreg_op("%r_soff")]));
                 body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", OTHER.join(", ")));
                 for d in 0..4 {
-                    body.emit(Line::scalar(Alu::AddF32, &COLUMN[d], [vreg_op(&COLUMN[d]), vreg_op(&OTHER[d])]));
+                    body.emit(Line::scalar(Alu::AddF32, COLUMN[d], [vreg_op(COLUMN[d]), vreg_op(OTHER[d])]));
                 }
                 body.emit(Line::Label(format!("L_{tag}_NOCOL")));
             }
@@ -961,9 +961,9 @@ pub(in crate::codegen::recurrence) fn pull(
                 let (r, k, g, value, row, col) = (OWN_LEFT[d], own_right[d], G[d], PART[d], ROW[d], COLUMN[d]);
                 if use_tc_offdiag.is_none() {
                     body.push(format!("{pow} %f_dg, {g};"));
-                    body.emit(Line::scalar(Alu::MulF32, &value, [vreg_op(&value), vreg_op("%f_dg")]));
+                    body.emit(Line::scalar(Alu::MulF32, value, [vreg_op(value), vreg_op("%f_dg")]));
                 }
-                body.emit(Line::scalar(Alu::AddF32, row, [vreg_op(&value), vreg_op(row)]));
+                body.emit(Line::scalar(Alu::AddF32, row, [vreg_op(value), vreg_op(row)]));
                 body.push(format!("mul.f32 %f_tmp, {k}, {col};"));
                 body.emit(Line::scalar(Alu::NegF32, "%f_tmp", [vreg_op("%f_tmp")]));
                 body.push(format!("fma.rn.f32 {g}, {r}, {row}, %f_tmp;"));

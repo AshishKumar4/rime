@@ -182,19 +182,19 @@ pub(super) fn emit_span_quad_16_f32(
         }
         body.emit(Line::guarded("%p_in", true, Typed::Scalar { op: Alu::MovF32, dst: (*reg).into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] }));
     }
-    body.emit(Line::scalar(Alu::AddF32, scratch, [vreg_op(&out[0]), vreg_op(&out[1])]));
-    body.emit(Line::scalar(Alu::AddF32, "%f_tmp", [vreg_op(&out[2]), vreg_op(&out[3])]));
+    body.emit(Line::scalar(Alu::AddF32, scratch, [vreg_op(out[0]), vreg_op(out[1])]));
+    body.emit(Line::scalar(Alu::AddF32, "%f_tmp", [vreg_op(out[2]), vreg_op(out[3])]));
     body.emit(Line::scalar(Alu::AddF32, scratch, [vreg_op(scratch), vreg_op("%f_tmp")]));
     body.emit(Line::scalar(Alu::AndB32, "%r_soff", [vreg_op("%r_lane"), imm(15)]));
     emit_warp_scan_down_f32(body, scratch, "%f_tmp", "%r_soff", 16);
     emit_warp_shift_down1_f32(body, scratch, scratch, "%r_soff", 16);
-    body.emit(Line::scalar(Alu::AddF32, "%f_tmp", [vreg_op(scratch), vreg_op(&out[3])]));
-    body.emit(Line::scalar(Alu::MovF32, &out[3], [vreg_op(scratch)]));
-    body.emit(Line::scalar(Alu::AddF32, scratch, [vreg_op("%f_tmp"), vreg_op(&out[2])]));
-    body.emit(Line::scalar(Alu::MovF32, &out[2], [vreg_op("%f_tmp")]));
-    body.emit(Line::scalar(Alu::AddF32, "%f_tmp", [vreg_op(scratch), vreg_op(&out[1])]));
-    body.emit(Line::scalar(Alu::MovF32, &out[1], [vreg_op(scratch)]));
-    body.emit(Line::scalar(Alu::MovF32, &out[0], [vreg_op("%f_tmp")]));
+    body.emit(Line::scalar(Alu::AddF32, "%f_tmp", [vreg_op(scratch), vreg_op(out[3])]));
+    body.emit(Line::scalar(Alu::MovF32, out[3], [vreg_op(scratch)]));
+    body.emit(Line::scalar(Alu::AddF32, scratch, [vreg_op("%f_tmp"), vreg_op(out[2])]));
+    body.emit(Line::scalar(Alu::MovF32, out[2], [vreg_op("%f_tmp")]));
+    body.emit(Line::scalar(Alu::AddF32, "%f_tmp", [vreg_op(scratch), vreg_op(out[1])]));
+    body.emit(Line::scalar(Alu::MovF32, out[1], [vreg_op(scratch)]));
+    body.emit(Line::scalar(Alu::MovF32, out[0], [vreg_op("%f_tmp")]));
 }
 
 /// Reads element `row_reg` (`0..64`, per-lane or uniform) from warp-distributed 64-element

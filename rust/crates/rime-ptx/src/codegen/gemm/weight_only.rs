@@ -1108,10 +1108,10 @@ pub(crate) fn build_tcgen05_weight_only(
             body.emit(Line::scalar(Alu::CvtF32F16, "%f_w1", [vreg_op("%h1")]));
             body.emit(Line::scalar(Alu::SelpF32, "%f_sc", [vreg_op("%f_w1"), vreg_op("%f_w0"), vreg_op("%p_watom1")]));
             body.emit(Line::scalar(Alu::SelpF32, "%f_sc1", [vreg_op("%f_w0"), vreg_op("%f_w1"), vreg_op("%p_watom1")]));
-            body.emit(Line::scalar(Alu::SelpB32, "%b_wc0", [vreg_op(&codes[2]), vreg_op(&codes[0]), vreg_op("%p_watom1")]));
-            body.emit(Line::scalar(Alu::SelpB32, "%b_wc1", [vreg_op(&codes[3]), vreg_op(&codes[1]), vreg_op("%p_watom1")]));
-            body.emit(Line::scalar(Alu::SelpB32, "%b_wc2", [vreg_op(&codes[0]), vreg_op(&codes[2]), vreg_op("%p_watom1")]));
-            body.emit(Line::scalar(Alu::SelpB32, "%b_wc3", [vreg_op(&codes[1]), vreg_op(&codes[3]), vreg_op("%p_watom1")]));
+            body.emit(Line::scalar(Alu::SelpB32, "%b_wc0", [vreg_op(codes[2]), vreg_op(codes[0]), vreg_op("%p_watom1")]));
+            body.emit(Line::scalar(Alu::SelpB32, "%b_wc1", [vreg_op(codes[3]), vreg_op(codes[1]), vreg_op("%p_watom1")]));
+            body.emit(Line::scalar(Alu::SelpB32, "%b_wc2", [vreg_op(codes[0]), vreg_op(codes[2]), vreg_op("%p_watom1")]));
+            body.emit(Line::scalar(Alu::SelpB32, "%b_wc3", [vreg_op(codes[1]), vreg_op(codes[3]), vreg_op("%p_watom1")]));
             [
                 ("%f_sc", wst0, "%b_wc0", "%b_wc1"),
                 ("%f_sc1", wst1, "%b_wc2", "%b_wc3"),
