@@ -234,11 +234,11 @@ fn indexer_registers(lay: IndexerLayout, facts: &NvidiaTargetFacts) -> (u32, u32
     let consumer = ceiling.min(SETMAXNREG.below(working + i64::from(lay.block_k)));
     // Two resident blocks, each with one producer and one consumer warpgroup.
     let pool = i64::from(facts.block_registers / lay.threads);
-    let producer = SETMAXNREG.below(working.min(pool - consumer)).max(SETMAXNREG.lowest);
+    let producer = SETMAXNREG.below(working.min(ceiling).min(pool - consumer)).max(SETMAXNREG.lowest);
     (producer as u32, consumer as u32)
 }
 
-impl IndexerScoresSpec {impl IndexerScoresSpec {
+impl IndexerScoresSpec {
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         target_sm: TargetSm,
