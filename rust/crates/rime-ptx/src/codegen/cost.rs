@@ -280,7 +280,7 @@ where
 
 fn zero_fill_launch(bytes: f64, facts: &NvidiaTargetFacts) -> (Work, LaunchGeometry, u32) {
     let zero_threads = 256u32.min(facts.max_threads_per_block).max(32);
-    let zero_resident = i64::from((facts.resident_threads / zero_threads).max(1));
+    let zero_resident = i64::from(attention_cta_resident(zero_threads, 0, 0, facts));
     let zero_programs = (bytes / f64::from(zero_threads * 16)).ceil().max(1.0) as i64;
     let zero_work = Work {
         device_bytes: bytes,
@@ -443,33 +443,77 @@ pub fn tiled_transfer_bytes(
     view: &rime_schedule::ir::TensorView,
     global: &[u64],
 ) -> Option<u64> {
-    let mut elems = 1u64;
+    // Track row starts modulo one sector. Even a small tile can
+    // straddle two sectors on a non-aligned backing pitch. The period
+    // depends on the sector width alone, never on the matrix extent.
+    const BYTES: u64 = crate::codegen::machine::SECTOR_BYTES;
+    const BITS: u64 = 8 * BYTES;
+    let mut phases = None;
+    let mut aligned = 1u64;
+    let mut stride = u64::from(view.dtype.bits());
+    let mut run = None;
     for &axis in view.major_to_minor.iter().rev() {
         let axis = axis as usize;
-        let width = *view.shape.get(axis)?;
-        elems = elems.checked_mul(width)?;
-        if width != *global.get(axis)? { break; }
+        let extent = *view.shape.get(axis)?;
+        let pitch = *global.get(axis)?;
+        if run.is_some() {
+            if stride.is_multiple_of(BITS) {
+                aligned = aligned.checked_mul(extent)?;
+            } else if extent > 1 {
+                let step = stride % BITS;
+                let period = BITS / (1 << step.trailing_zeros());
+                let previous = phases.take().unwrap_or_else(|| {
+                    let mut initial = [0u64; BITS as usize];
+                    initial[0] = 1;
+                    initial
+                });
+                let mut starts = [0u64; BITS as usize];
+                for (offset, count) in previous.into_iter().enumerate().filter(|(_, n)| *n != 0) {
+                    for i in 0..extent.min(period) {
+                        let phase = (offset as u64 + step * i) % BITS;
+                        let n = count.checked_mul((extent - i).div_ceil(period))?;
+                        let slot = &mut starts[phase as usize];
+                        *slot = slot.checked_add(n)?;
+                    }
+                }
+                phases = Some(starts);
+            }
+        } else if extent != pitch {
+            run = Some(stride.checked_mul(extent)?);
+        }
+        stride = stride.checked_mul(pitch)?;
     }
-    let sector = crate::codegen::machine::SECTOR_BYTES;
-    let runs = view.checked_elements()?.checked_div(elems)?;
-    let sectors = view.dtype.checked_byte_size_of(elems)?.div_ceil(sector);
-    runs.checked_mul(sectors)?.checked_mul(sector)
+    let width = run.unwrap_or(stride);
+    let sectors = match phases {
+        Some(starts) => starts.iter().enumerate().try_fold(0u64, |sum,(phase,&n)| {
+            let sectors = (phase as u64).checked_add(width)?.div_ceil(BITS);
+            sum.checked_add(n.checked_mul(sectors)?)
+        })?,
+        None => width.div_ceil(BITS),
+    };
+    aligned.checked_mul(sectors)?.checked_mul(BYTES)
 }
 
 /// With no independently rated L2 service, the capacity misses of
 /// tiled rereads still consume DRAM. Use the same working set while
 /// ranking a candidate and quoting its selected launch.
-fn charge_capacity(work: &mut Work, facts: &NvidiaTargetFacts) -> Result<(), IsaLegalityError> {
-    let target = priced_target(facts)?;
+fn unrated_l2_capacity(facts: &NvidiaTargetFacts) -> Result<Option<f64>, IsaLegalityError> {
     // Pinned targets expose the L2 service in the nvgpu bounds used
     // by quote even if the analytic device table has no measured rate.
     let rated = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
         .is_some_and(|p| p.l2_resource.is_some() || p.l2_slices.zip(p.l2_slice_bytes_per_cycle).is_some());
-    if !rated && target.spec().l2_rate().is_none()
-        && let Some(bytes) = target.spec().l2_bytes
-        && work.device_bytes > bytes as f64 && work.l2_bytes > work.device_bytes
+    if rated { return Ok(None); }
+    let target = priced_target(facts)?;
+    Ok(if target.spec().l2_rate().is_none() {
+        target.spec().l2_bytes.map(|bytes| bytes as f64)
+    } else { None })
+}
+
+fn charge_capacity(work: &mut Work, facts: &NvidiaTargetFacts) -> Result<(), IsaLegalityError> {
+    if let Some(bytes) = unrated_l2_capacity(facts)?
+        && work.device_bytes > bytes && work.l2_bytes > work.device_bytes
     {
-        let spill = 1.0 - bytes as f64 / work.device_bytes;
+        let spill = 1.0 - bytes / work.device_bytes;
         work.device_bytes += (work.l2_bytes - work.device_bytes) * spill;
     }
     Ok(())
@@ -4430,24 +4474,12 @@ fn gemm_resident_ctas(
     facts: &NvidiaTargetFacts,
     reads: GemmReads,
 ) -> i64 {
-    let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
-    let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
-    let by_memory = u64::from(facts.smem_per_sm)
-        .checked_div(cta_smem)
-        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
-    let (by_regs, by_tmem) = match ProductStorage::gemm(req, plan) {
-        _ if req.scale_mode.is_weight_only() => (
+    let physical = attention_cta_resident(plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, facts);
+    let by_regs = match ProductStorage::gemm(req, plan) {
+        _ if req.scale_mode.is_weight_only() =>
             weight_only_cta_occupancy(*facts, plan.smem_bytes, plan.threads_per_block),
-            u32::MAX,
-        ),
-        _ if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan) => (
-            crate::codegen::gemm::plan::block_scaled_was_a_occupancy(
-                *facts,
-                plan.smem_bytes,
-                plan.tmem_columns,
-            ),
-            u32::MAX,
-        ),
+        _ if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan) =>
+            crate::codegen::gemm::plan::block_scaled_was_a_occupancy(*facts, plan.smem_bytes, plan.tmem_columns),
         ProductStorage::SharedToRegisters => {
             let (prod_regs, cons_regs) =
                 crate::codegen::gemm::persistent::hopper_gemm_setmaxnreg_budgets(
@@ -4459,12 +4491,9 @@ fn gemm_resident_ctas(
             let cta_regs = 128u32
                 .saturating_mul(prod_regs)
                 .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
-            (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
+            facts.block_registers.checked_div(cta_regs).unwrap_or(physical)
         }
-        ProductStorage::TensorMemory => {
-            let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
-            (u32::MAX, by_tmem)
-        }
+        ProductStorage::TensorMemory => physical,
         ProductStorage::Registers => {
             let (cons_threads, live) = fragment_registers(req, plan, reads);
             let cons_regs = live.min(facts.thread_registers);
@@ -4472,7 +4501,7 @@ fn gemm_resident_ctas(
             let cta_regs = cons_threads
                 .saturating_mul(cons_regs)
                 .saturating_add(prod_threads.saturating_mul(48));
-            (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
+            facts.block_registers.checked_div(cta_regs).unwrap_or(physical)
         }
     };
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
@@ -4482,7 +4511,7 @@ fn gemm_resident_ctas(
     } else {
         u32::MAX
     };
-    i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).min(facts.resident_blocks).max(1))
+    i64::from(physical.min(by_regs).min(launched).max(1))
 }
 
 #[cfg(test)]
@@ -4509,7 +4538,7 @@ fn gemm_launch_geometry_slices(
         let work = gemv_work(req, plan, facts, reads, read_hooks)?;
         let threads = plan.threads_per_block;
         let resident = if req.kind.is_gemv_merge() {
-            facts.resident_threads / threads
+            attention_cta_resident(threads, plan.smem_bytes, plan.tmem_columns, facts)
         } else {
             gemv_resident(*facts, threads, gemv_registers(plan.tile_m, plan.tile_k, req.scale_mode))
         };
@@ -6859,8 +6888,8 @@ fn mma_sync_live_regs_and_cap(
     (live, cap)
 }
 
-/// Resident CTAs per SM for an attention launch bounded by threads, shared memory (including hardware reservation),
-/// and Blackwell tensor memory columns.
+/// Common physical CTA residency. Each kernel further limits this
+/// value by its live registers and the number of blocks launched.
 pub fn attention_cta_resident(
     threads_per_block: u32,
     smem_bytes: u32,
@@ -8886,16 +8915,8 @@ fn attention_launch_entries_with_grid_and_balance(
                     };
                 let resident_slots = sms.saturating_mul(resident as u64);
                 let wave_slots = if bwd_remaps { resident_slots } else { 0 };
-                let uncalibrated_l2 = if sku_of(facts.target_sm)
-                    .and_then(rime_facts::catalog::pinned_facts_for)
-                    .is_none()
-                    && let Ok(target) = priced_target(facts)
-                    && target.spec().l2_rate().is_none()
-                {
-                    target.spec().l2_bytes.map(|b| (b as f64, resident_slots))
-                } else {
-                    None
-                };
+                let uncalibrated_l2 = unrated_l2_capacity(facts)
+                    .map_err(AttentionPlanError::Legalize)?.map(|b| (b, resident_slots));
                 let copies_per_tile = (programs as u64) / (tile_axis_n.max(1) as u64);
                 let Some((work, zero_dkv_bytes, tail_imbalance)) = backward_attention_work_with_grid_waves(
                     req,
@@ -9485,19 +9506,10 @@ fn rows_resident(
     smem_bytes: u32,
     live_regs: u32,
 ) -> Result<i64, IsaLegalityError> {
-    let by_threads = i64::from(facts.resident_threads / threads.max(1));
-    let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
-    let by_memory = u64::from(facts.smem_per_sm)
-        .checked_div(cta_smem)
-        .map_or(i64::MAX, |v| v as i64);
-    let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(live_regs);
-    let by_regs = if alloc_regs > 0 {
-        i64::from(facts.block_registers / threads.max(1).saturating_mul(alloc_regs).max(1))
-    } else {
-        i64::MAX
-    };
-    let by_blocks = i64::from(facts.resident_blocks.max(1));
-    Ok(by_threads.min(by_memory).min(by_regs).min(by_blocks).max(1))
+    let physical = attention_cta_resident(threads, smem_bytes, 0, facts);
+    let regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(live_regs);
+    let by_regs = facts.block_registers.checked_div(threads.saturating_mul(regs)).unwrap_or(physical);
+    Ok(i64::from(physical.min(by_regs).max(1)))
 }
 
 /// Validates `spec` against `facts` and returns `(Work, programs, threads, shared_bytes, live_regs)` for `(rows, cols)`.
@@ -11610,6 +11622,8 @@ mod tests {
         let mut view = TensorView::row_major(0, ScalarDType::Bf16, vec![4,8], &["m","n"], MemorySpace::Gmem, false);
         assert_eq!(tiled_transfer_bytes(&view, &[4,8]), Some(64));
         assert_eq!(tiled_transfer_bytes(&view, &[4,128]), Some(128));
+        // The fourth row starts at byte 120 and straddles byte 128.
+        assert_eq!(tiled_transfer_bytes(&view, &[4,20]), Some(160));
         view.major_to_minor.reverse();
         assert_eq!(tiled_transfer_bytes(&view, &[128,8]), Some(256));
     }

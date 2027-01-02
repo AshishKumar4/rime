@@ -680,13 +680,9 @@ fn estimate_tiled_fused_seconds(
         smem_bytes,
         peak_tmem_columns,
         &facts,
-    )
-    .min(facts.resident_blocks)
-    .max(1);
-    let per_sm = u64::try_from(programs.max(1))
-        .unwrap_or(1)
-        .div_ceil(u64::from(facts.multiprocessors.max(1)));
-    let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
+    );
+    let per_sm = u64::try_from(programs).ok()?.div_ceil(u64::from(facts.multiprocessors));
+    let resident = i64::try_from(u64::from(hw_resident).min(per_sm)).ok()?;
 
     let sw = scheduled_work(dag, prog, lowered, facts)?;
     let work = rime_facts::work::Work {
