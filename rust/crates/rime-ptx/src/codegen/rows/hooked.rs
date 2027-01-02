@@ -10,7 +10,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::hooks::emit::{
-    Site, defect, emit_load_col_side_vec, emit_store, emit_stored_address, emit_where_preloaded,
+    Site, defect, load_column_windows, emit_store, emit_stored_address, emit_where_preloaded,
 };
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -511,13 +511,7 @@ pub(crate) fn emit_load_row_col_vector_sides(
     let side_regs = site.side_regs(program);
     let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
     let hook_site = site.to_site(&[], &side_refs);
-    for &(side, base_slot) in preloaded {
-        let length = 16 / program.sides()[usize::from(side)].dtype.bytes();
-        if elem_idx.is_multiple_of(length) {
-            let step_tag = format!("{tag}_{elem_idx}");
-            emit_load_col_side_vec(body, program, &hook_site, side, length, base_slot, &step_tag);
-        }
-    }
+    load_column_windows(body, program, &hook_site, preloaded, elem_idx, false, tag);
 }
 
 /// Loads any vector-aligned side chunks starting at `elem_idx` and evaluates `program` at `site`

@@ -1150,8 +1150,17 @@ impl Products {
             }
             if reg_dst {
                 for (copy_idx, op) in schedule.ops.iter().enumerate() {
-                    if let ScheduleOp::AsyncCopy { src, dst, ring: None, role: c_role, .. } = *op
-                        && src == prod_acc
+                    let (src, dst, c_role) = match op {
+                        ScheduleOp::AsyncCopy { src, dst, ring: None, role, .. } => (*src, *dst, *role),
+                        ScheduleOp::Elementwise { inputs, output, role, .. }
+                            if !inputs.is_empty() && matches!(attachments.get(&copy_idx)
+                                .and_then(TileOpAttachment::unwrap_wrappers), Some(TileOpAttachment::Hook { .. })) =>
+                        {
+                            (inputs[0], *output, *role)
+                        }
+                        _ => continue,
+                    };
+                    if src == prod_acc
                         && c_role == prod_role
                         && (c.sub_wg.is_none()
                             || attachments.get(&copy_idx).and_then(TileOpAttachment::sub_wg) == c.sub_wg)

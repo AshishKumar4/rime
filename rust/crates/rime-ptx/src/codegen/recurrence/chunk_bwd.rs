@@ -314,10 +314,15 @@ fn score_row(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, row: &str) {
     }
 }
 
+fn load_score_gates(body: &mut Vec<String>, column: &str, regs: &[&str]) {
+    body.push(format!("mad.lo.u32 %r_saddr, {column}, 4, %r_beta_addr;"));
+    body.push(format!("ld.shared.v{}.f32 {{{}}}, [%r_saddr];", regs.len(), regs.join(", ")));
+}
+
 /// The score and its cotangent have the same support. Never form the
 /// reciprocal of a later or unrelated document's decay outside it.
 fn weigh_score(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, row: &str, col: &str, value: &str, gate: &str, scale: f32,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, row: &str, col: &str, value: &str, (gate, beta): (&str, &str), scale: f32,
 ) {
     emit_readout_mask(body, spec.readout, "%p_in", col, row);
     if documents_within(spec) {
@@ -338,9 +343,7 @@ fn weigh_score(
         body.push(format!("@%p_in mul.f32 {value}, {value}, %f_dg;"));
     }
     if spec.gated {
-        body.push(format!("mad.lo.u32 %r_saddr, {col}, 4, %r_beta_addr;"));
-        body.push("@%p_in ld.shared.f32 %f_dg, [%r_saddr];".into());
-        body.push(format!("@%p_in mul.f32 {value}, {value}, %f_dg;"));
+        body.push(format!("@%p_in mul.f32 {value}, {value}, {beta};"));
     }
     body.push(format!("@!%p_in mov.f32 {value}, 0f00000000;"));
 }
@@ -2624,8 +2627,11 @@ impl MatrixResult {
                 }
                 if score {
                     body.push("add.u32 %r_idx, %r_dc, 1;".into());
-                    weigh_score(body, spec, row, "%r_dc", &format!("{src}{lo}"), "%f_sg0", scale);
-                    weigh_score(body, spec, row, "%r_idx", &format!("{src}{}", lo + 1), "%f_sg1", scale);
+                    if spec.gated {
+                        load_score_gates(body, "%r_dc", &STAGE_F32[2..4]);
+                    }
+                    weigh_score(body, spec, row, "%r_dc", &format!("{src}{lo}"), ("%f_sg0", STAGE_F32[2]), scale);
+                    weigh_score(body, spec, row, "%r_idx", &format!("{src}{}", lo + 1), ("%f_sg1", STAGE_F32[3]), scale);
                 }
                 if eb == 4 {
                     if !held {
@@ -5059,14 +5065,12 @@ fn emit_step_decay_intra(
                 body.push(format!("mul.lo.u32 %r_j, %r_j, {ranks};"));
             }
         }
-        let emit_raw_dg_scale = |body: &mut Vec<String>, col: &str, ds_val: &str, m_reg: &str| {
+        let emit_raw_dg_scale = |body: &mut Vec<String>, dc: usize, ds_val: &str, m_reg: &str| {
             body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_in;".into());
             emit_exp2_f32(body, "%f_dg", "%f_dg", req.accurate);
             body.push(format!("mul.f32 %f_dg, %f_dg, {ds_val};"));
             if spec.gated {
-                body.push(format!("mad.lo.u32 %r_gptr, {col}, 4, %r_beta_addr;"));
-                body.push(format!("ld.shared.f32 {}, [%r_gptr];", STAGE_F32[2]));
-                body.push(format!("mul.f32 %f_dg, %f_dg, {};", STAGE_F32[2]));
+                body.push(format!("mul.f32 %f_dg, %f_dg, {};", STAGE_F32[2 + dc]));
             }
             body.push(format!("mul.f32 {m_reg}, {m_reg}, %f_dg;"));
         };
@@ -5085,6 +5089,9 @@ fn emit_step_decay_intra(
                 );
                 emit_f32_swizzle_off(body, "%r_saddr", "%r_ds_addr", row_r, "%r_dc", CHUNK);
                 body.push("ld.shared.v2.f32 {%f_qv, %f_kv}, [%r_saddr];".into());
+                if spec.gated {
+                    load_score_gates(body, "%r_dc", &STAGE_F32[2..4]);
+                }
                 for (dc, (m_reg, ds_val, span_reg)) in
                     [(&m0, "%f_qv", STAGE_F32[0]), (&m1, "%f_kv", STAGE_F32[1])].into_iter().enumerate()
                 {
@@ -5101,7 +5108,7 @@ fn emit_step_decay_intra(
                         body.push("and.pred %p_in, %p_in, %p_doc;".into());
                     }
                     body.push(format!("mov.f32 %f_dg, {span_reg};"));
-                    emit_raw_dg_scale(body, col, ds_val, m_reg);
+                    emit_raw_dg_scale(body, dc, ds_val, m_reg);
                     body.push(format!("selp.f32 {m_reg}, {m_reg}, 0f00000000, %p_in;"));
                 }
             }
@@ -5115,6 +5122,9 @@ fn emit_step_decay_intra(
                 if raw_f32 {
                     emit_f32_swizzle_off(body, "%r_saddr", "%r_ds_addr", row_r, "%r_dc", CHUNK);
                     body.push("ld.shared.v2.f32 {%f_qv, %f_kv}, [%r_saddr];".into());
+                    if spec.gated {
+                        load_score_gates(body, "%r_dc", &STAGE_F32[2..4]);
+                    }
                     body.push("mad.lo.u32 %r_gptr, %r_dc, 4, %r_g_addr;".into());
                     body.push("ld.shared.v2.f32 {%f_gj, %f_tmp}, [%r_gptr];".into());
                 } else {
@@ -5147,7 +5157,7 @@ fn emit_step_decay_intra(
                             body.push("and.pred %p_in, %p_in, %p_doc;".into());
                         }
                         body.push(format!("sub.f32 %f_dg, %f_gi, {g_col};"));
-                        emit_raw_dg_scale(body, col, ds_val, m_reg);
+                        emit_raw_dg_scale(body, dc, ds_val, m_reg);
                     } else {
                         body.push(format!("mul.f32 {m_reg}, {m_reg}, {ds_val};"));
                     }
@@ -5878,9 +5888,13 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         let rows = threads * 4 / c;
         let scores = [STAGE_F32[0], STAGE_F32[1], STAGE_F32[2], STAGE_F32[3]];
         let columns = &STAGE_F32[4..8];
+        let gates = &STAGE_F32[12..16];
         body.push(format!("rem.u32 %r_lc, %r_tid, {};", c / 4));
         body.push("shl.b32 %r_lc, %r_lc, 2;".into());
         body.push(format!("div.u32 %r_dr, %r_tid, {};", c / 4));
+        if spec.gated {
+            load_score_gates(&mut body, "%r_lc", gates);
+        }
         if decays && !spec.step_exponents {
             body.push("mad.lo.u32 %r_gptr, %r_lc, 4, %r_g_addr;".into());
             body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_gptr];", columns.join(", ")));
@@ -5907,7 +5921,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             score_row(&mut body, spec, "%r_lr");
             for (col, score) in scores.iter().enumerate() {
                 body.push(format!("add.u32 %r_lc1, %r_lc, {col};"));
-                weigh_score(&mut body, spec, "%r_lr", "%r_lc1", score, columns[col], 1.0);
+                weigh_score(&mut body, spec, "%r_lr", "%r_lc1", score, (columns[col], gates[col]), 1.0);
             }
             if eb == 4 {
                 for (col, score) in scores.iter().enumerate() {

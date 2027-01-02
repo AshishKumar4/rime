@@ -15,7 +15,7 @@ use crate::codegen::gemm::plan::{
     GemmScaleMode, RawOperand,
 };
 use crate::codegen::hooks::emit::{
-    KEPT, Run, SUM, Site, col_vector_sides, defect, emit_load_col_side_vec, emit_store,
+    KEPT, Run, SUM, Site, col_vector_sides, defect, load_column_windows, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
 use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Value};
@@ -844,13 +844,7 @@ impl<'a> Hooked<'a> {
     ) {
         if vec_sides.is_empty() { return; }
         self.at_site(&[], element, false, |site| {
-            for &(side, base_slot) in vec_sides {
-                let length = 16 / self.program.sides()[usize::from(side)].dtype.bytes();
-                if index.is_multiple_of(length) {
-                    let tag = format!("{tag}_{index}");
-                    emit_load_col_side_vec(body, self.program, site, side, length, base_slot, &tag);
-                }
-            }
+            load_column_windows(body, self.program, site, vec_sides, index, false, tag);
         });
     }
 

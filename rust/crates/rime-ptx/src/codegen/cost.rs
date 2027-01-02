@@ -4366,7 +4366,7 @@ fn tma_ring_service_slices(
         let fence_s = target.spec().fence_latency().map_or(0.0, |(fixed, per_b)| {
             fixed + per_b * (out_bytes / chunks)
         });
-        out_bytes / l1_bps + chunks * (bar_s + fence_s)
+        (out_bytes / l1_bps + chunks * (bar_s + fence_s)) * (1.0 - tiles_per_cta.recip())
     } else {
         0.0
     };
@@ -8464,7 +8464,7 @@ fn backward_attention_work_with_grid_waves(
     // overlap TMA copies with compute despite `plan.stages == 1`; WS `3K+2V` `BackwardDq` runs 3 K stages.
     let eff_stages = if bw_ws_dq {
         3
-    } else if keys_first_stages.is_some() {
+    } else if keys_first_stages.is_some() || pair_ws_3wg {
         2
     } else if split_bf16_128 || dq_asym || asym_q_ring {
         plan.stages.max(2)
@@ -15982,14 +15982,13 @@ mod tests {
             assert_eq!(planned.threads_per_block, 384);
             let stage_bytes = 128.0 * f64::from(2 * hd) * 2.0;
             let chain = &work.chains[0];
-            assert_eq!(chain.stages.get(), st, "pair bwd chain ring stages must match honest st={st}");
-            if st >= 2 {
-                assert!((chain.copy_bytes / chain.copies - 0.5 * want_mult * stage_bytes).abs() < 1.0);
-            } else {
-                let held_cta_bytes = 0.5 * 128.0 * (3.0 * f64::from(hd)) * 2.0;
-                let per_tile = (chain.whole_copy_bytes - held_cta_bytes) / (chain.whole_copies - 1.0);
-                assert!((per_tile - 0.5 * want_mult * stage_bytes).abs() < 1.0);
-            }
+            // Q-row and stats have two independent turns even with one
+            // column slot. The single-slot schedule reloads both half columns.
+            assert_eq!(chain.stages.get(), 2);
+            assert_eq!(chain.whole_copies, 1.0);
+            assert_eq!(chain.whole_copy_bytes, 0.5 * 128.0 * (3.0 * f64::from(hd)) * 2.0);
+            assert!(chain.copies > 0.0);
+            assert!((chain.copy_bytes / chain.copies - 0.5 * want_mult * stage_bytes).abs() < 1.0);
             let quote = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan| {
                 attention_plan_seconds_with_surface(r, p, grid_z, surface, &sm103).unwrap().unwrap()
             };

@@ -195,10 +195,8 @@ fn wgmma_or_tmem_acc_space(
     tile_m: u32,
     tile_n: u32,
     consumer_threads: u32,
-    allow_wgmma: bool,
 ) -> MemorySpace {
     let use_wgmma_reg = !use_tmem
-        && allow_wgmma
         && matches!(dtype, ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2)
         && tile_m >= 64
         && tile_m.is_multiple_of(64)
@@ -409,9 +407,8 @@ impl Products {
         let (threads, swizzles, acc_space, tma_store, consumer) = match pipeline {
             ProductPipeline::Scan { threads, .. } => (threads, [SwizzleMode::None; 2], stage, false, 0),
             ProductPipeline::Ring { use_tmem, consumer_threads, use_tma_store, swizzles, .. } => {
-                let allow_reg = self.outputs.len() == 1 && self.outputs[0].hook.is_none();
                 let acc = wgmma_or_tmem_acc_space(
-                    use_tmem, self.views[self.lhs as usize].dtype, m, n, consumer_threads, allow_reg,
+                    use_tmem, self.views[self.lhs as usize].dtype, m, n, consumer_threads,
                 );
                 (128 + consumer_threads, swizzles, acc, use_tma_store, 1)
             }
@@ -440,7 +437,7 @@ impl Products {
             id
         };
         let accs: Vec<_> = self.outputs.iter().map(|_| matrix(acc_space)).collect();
-        let scan = (self.outputs.len() > 1 && acc_space != MemorySpace::Tmem)
+        let scan = (self.outputs.len() > 1 && acc_space == stage)
             .then(|| (matrix(stage), matrix(stage)));
         let columns = (acc_space == MemorySpace::Tmem).then(|| crate::plan::tmem_alloc_ncols(n * accs.len() as u32));
         let mut atts = BTreeMap::new();
@@ -1147,14 +1144,28 @@ mod tests {
         verify_all(&chained, TargetSm::Sm103a);
         verify_all(&chained, TargetSm::Sm90a);
 
-        // 2b. Pipelined Blackwell TMEM ChainedGemm (shared-X single TMA, 3 outputs + bias Hook)
-        let chained_bw = MatrixProduct {
-            name: "test_chained_bw_pipe".into(), dims: [256, 256, 192], tile: [128, 64, 64],
-            dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16, grid_remap: GridRemap::Identity,
-            pipeline: ProductPipeline::Ring { stages: 3, use_tmem: true, consumer_threads: 128, consumer_regs: 216, use_tma_store: false, swizzles: [SwizzleMode::B128; 2] },
-        }.shared_left(&[128, 256, 64], true)
-        .expect("matrix product");
-        verify_all(&chained_bw, TargetSm::Sm103a);
+        // The bias epilogue reads each independent product in place, with
+        // the same single TMA transfer for X as an unbiased projection.
+        for (sm, tm, space) in [
+            (TargetSm::Sm103a, 128, MemorySpace::Tmem),
+            (TargetSm::Sm90a, 64, MemorySpace::Reg),
+        ] {
+            let chain = MatrixProduct {
+                name: "test_panel_chain".into(), dims: [256, 256, 192], tile: [tm, 64, 64],
+                dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16, grid_remap: GridRemap::Identity,
+                pipeline: ProductPipeline::Ring {
+                    stages: 3, use_tmem: space == MemorySpace::Tmem, consumer_threads: 128,
+                    consumer_regs: 216, use_tma_store: false, swizzles: [SwizzleMode::B128; 2],
+                },
+            }.shared_left(&[128, 256, 64], true).expect("matrix product");
+            verify_all(&chain, sm);
+            let inputs: std::collections::BTreeSet<_> = chain.schedule.ops.iter().filter_map(|op| match op {
+                ScheduleOp::Elementwise { inputs, .. } => Some(inputs[0]),
+                _ => None,
+            }).collect();
+            assert_eq!(inputs.len(), 3);
+            assert!(inputs.into_iter().all(|id| chain.schedule.views[id as usize].space == space));
+        }
 
         // 3. 3D Batched GEMM with GQA B-batch broadcast (`batch=16, b_batch=4 -> GridDiv(Z, 4)`)
         let batched = MatrixProduct {

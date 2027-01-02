@@ -1424,6 +1424,20 @@ fn emit_mirrored_store(
     }
     emit_tile_axis_terms(body, map, col - 1, "%rd_lcoord", tiled.active_loop_trips)?;
     emit_tile_axis_terms(body, map, col, "%rd_gidx", tiled.active_loop_trips)?;
+    if col == 1 && prior.is_none() && !tiled.tail_views.contains(&dst.id) {
+        // A complete square needs only the triangular ownership predicates.
+        // Keep the warp converged even along the diagonal.
+        for (pred, row, column) in [
+            ("le", "%rd_lcoord", "%rd_gidx"),
+            ("lt", "%rd_gidx", "%rd_lcoord"),
+        ] {
+            body.push(format!("setp.{pred}.u64 %p_inb, %rd_lcoord, %rd_gidx;"));
+            body.push(format!("mad.lo.u64 %rd_off, {row}, {side}, {column};"));
+            body.push(format!("mad.lo.u64 %rd_a, %rd_off, {eb}, %rd_buf{param_reg_idx};"));
+            emit_store_elem_f32(body, true, true, DrainMode::Store, "%rd_a", dst.dtype, value)?;
+        }
+        return Ok(());
+    }
     let done = format!("L_REFLECT_{}", body.len());
     body.extend([
         "setp.gt.u64 %p_tchk, %rd_lcoord, %rd_gidx;".into(),
@@ -1793,7 +1807,7 @@ struct TmemDrainCompletionEnv<'a> {
     tmem_peer_bar_off: Option<u32>,
 }
 
-fn emit_tmem_hook_coords(
+fn emit_product_hook_coords(
     b: &mut Vec<String>,
     rank: usize,
     gshape: &[u64],
@@ -9736,26 +9750,25 @@ fn lower_tiled_schedule_impl(
                         }
                         side_regs.push(format!("%rd_buf{param_reg_idx}"));
                     }
-                    // Direct TMEM -> GMEM Hook drain (zero SMEM staging): reads `%f_tld*` via
-                    // vectorized `tcgen05.ld`, evaluates `hprog` per element, and stores to `out_v`.
+                    // Evaluate register and TMEM products at their owning lanes before global writeback.
                     let primary = inputs[0];
                     let pv = view_by_id[&primary];
                     let pst = view_storage[&primary];
-                    if matches!(pst, ViewStorage::Tmem) {
-                        if guarded || span.threads != 128 || !span.start.is_multiple_of(128) || pv.dtype != ScalarDType::F32 {
+                    if matches!(pst, ViewStorage::Reg | ViewStorage::Tmem) {
+                        let reg = products.reg_drain_copies.get(&op_idx).copied();
+                        if guarded || (reg.is_none() && span.threads != 128) || !span.start.is_multiple_of(128) || pv.dtype != ScalarDType::F32 {
                             return Err(ScheduleLowerError::UnsupportedFeature(
-                                "TMEM Hook drain requires 128-thread warpgroup-aligned F32 TMEM input".into(),
+                                "product hook requires a warpgroup-aligned F32 product".into(),
                             ));
                         }
                         if pv.shape.len() != 2 || !matches!(pv.shape[0], 64 | 128) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                                "TMEM Hook drain requires 2D [64|128, N] TMEM view, got {:?}",
+                                "product hook requires 2D [64|128, N] input, got {:?}",
                                 pv.shape
                             )));
                         }
                         // Pop the unused scalar loop header (`L_EW_{op_idx}` + `setp`/`bra`).
                         body.truncate(body.len() - 3);
-                        let slice = &tmem.slices[&op_idx];
                         let n_cols = pv.shape[1] as u32;
                         let hook_guarded = tiled_report.views_needing_tail_bounds.contains(output);
                         let rank = out_v.shape.len();
@@ -9765,7 +9778,7 @@ fn lower_tiled_schedule_impl(
                         let store_tmem_hook = |b: &mut Vec<String>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
                             let l_skip = format!("L_TMHK_SKIP_{op_idx}_{}", b.len());
                             b.push(format!("mad.lo.u32 %r_idx, %r_row, {n_cols}, %r_col;"));
-                            emit_tmem_hook_coords(
+                            emit_product_hook_coords(
                                 b, rank, gshape, tile_map_by_id.get(output).copied(),
                                 tiled_ctx.active_loop_trips, hook_guarded, &l_skip,
                             )?;
@@ -9792,72 +9805,60 @@ fn lower_tiled_schedule_impl(
                             }
                             Ok(())
                         };
-                        let (layout_b_delta, layout_f, segments) = product::tmem_drain_layout_segments(
-                            tmem.group,
-                            pv.shape[0] as u32,
-                            n_cols,
-                            !slice.gaps.is_empty(),
-                        );
+                        let (layout_b_delta, layout_f, segments) = if reg.is_some() {
+                            (None, false, Vec::new())
+                        } else {
+                            product::tmem_drain_layout_segments(
+                                tmem.group, pv.shape[0] as u32, n_cols, !tmem.slices[&op_idx].gaps.is_empty(),
+                            )
+                        };
                         let vec_len: Option<u32> = if matches!(out_st, ViewStorage::Gmem { .. })
                             && drain_mode == DrainMode::Store
                             && out_v.major_to_minor.iter().copied().eq(0..rank as u32)
                             && tile_map_by_id.contains_key(output)
                         {
                             let cand = match out_v.dtype {
+                                ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16
+                                    if reg.is_some() && global_cols.is_multiple_of(2) => Some(2),
+                                _ if reg.is_some() => None,
                                 ScalarDType::F32 if n_cols.is_multiple_of(4) && global_cols.is_multiple_of(4) => Some(4),
                                 ScalarDType::Bf16 | ScalarDType::F16 if n_cols.is_multiple_of(8) && global_cols.is_multiple_of(8) => Some(8),
                                 _ => None,
                             };
                             cand.filter(|&vl| {
-                                segments
+                                tile_map_by_id[output].mappings.iter()
+                                    .all(|m| m.axis + 1 != rank || m.step.is_multiple_of(u64::from(vl)))
+                                    && segments
                                     .iter()
                                     .all(|&(_, out_col, seg_w)| out_col.is_multiple_of(vl) && seg_w.is_multiple_of(vl))
                             })
                         } else {
                             None
                         };
-                        if let Some(vl) = vec_len
+                        if vec_len.is_some()
                             && let ViewStorage::Gmem { is_output, slot_idx, .. } = out_st
                         {
                             let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
                             let cur = &mut starts[usize::from(slot_idx)];
-                            *cur = (*cur).max(16);
-                            let _ = vl;
+                            let align = if reg.is_some() { if out_v.dtype == ScalarDType::F32 { 8 } else { 4 } } else { 16 };
+                            *cur = (*cur).max(align);
                         }
                         let preloaded_sides: Vec<(u8, u32)> = vec_len
                             .map(|vl| crate::codegen::hooks::emit::col_vector_sides(&hprog, vl))
                             .unwrap_or_default();
+                        for &(side, _) in &preloaded_sides {
+                            if let ViewStorage::Gmem { slot_idx, .. } = view_storage[&inputs[1 + usize::from(side)]] {
+                                let alignment = &mut arg_starts[usize::from(slot_idx)];
+                                *alignment = (*alignment).max(16);
+                            }
+                        }
                         let emit_tmem_hook_vec = |b: &mut Vec<String>, regs: &[&str]| -> Result<(), ScheduleLowerError> {
-                            let vl = regs.len() as u32;
                             let tag = format!("TMHKV_{op_idx}_{}", b.len());
                             let l_skip = format!("L_{tag}_SKIP");
-                            let l_fb = format!("L_{tag}_FB");
-                            let l_end = format!("L_{tag}_END");
-                            emit_tmem_hook_coords(
+                            emit_product_hook_coords(
                                 b, rank, gshape, tile_map_by_id.get(output).copied(),
                                 tiled_ctx.active_loop_trips, hook_guarded, &l_skip,
                             )?;
-                            let base_site = crate::codegen::hooks::emit::Site {
-                                lanes: &[regs[0]],
-                                row: "%r_lcoord",
-                                col: "%r_lrem",
-                                group: groups.map(|_| "%r_group"),
-                                rows: &rows_lit,
-                                cols: &cols_lit,
-                                sides: &side_refs,
-                                accurate: schedule.precision == PrecisionMode::Accurate,
-                            };
-                            for &(side, base_slot) in &preloaded_sides {
-                                crate::codegen::hooks::emit::emit_load_col_side_vec(
-                                    b,
-                                    &hprog,
-                                    &base_site,
-                                    side,
-                                    vl,
-                                    base_slot,
-                                    &format!("{tag}_S{side}"),
-                                );
-                            }
                             let mut out_regs = Vec::with_capacity(regs.len());
                             for (e, &reg) in regs.iter().enumerate() {
                                 let e_u32 = e as u32;
@@ -9877,6 +9878,9 @@ fn lower_tiled_schedule_impl(
                                     sides: &side_refs,
                                     accurate: schedule.precision == PrecisionMode::Accurate,
                                 };
+                                crate::codegen::hooks::emit::load_column_windows(
+                                    b, &hprog, &esite, &preloaded_sides, e_u32, true, &tag,
+                                );
                                 let outs = crate::codegen::hooks::emit::emit_where_preloaded(
                                     b,
                                     &hprog,
@@ -9886,8 +9890,7 @@ fn lower_tiled_schedule_impl(
                                     e_u32,
                                 )
                                 .map_err(|err| ScheduleLowerError::Emit(err.to_string()))?;
-                                let dst_r = format!("%f_tld{e}");
-                                // Capture hook output into a distinct F32 reg (`%f_tld` is already free for <=e).
+                                let dst_r = format!("%f_hk_out{e}");
                                 b.push(format!("mov.f32 {dst_r}, {};", outs[0]));
                                 out_regs.push(dst_r);
                             }
@@ -9895,12 +9898,10 @@ fn lower_tiled_schedule_impl(
                             let (_, _) = emit_view_elem_addr(
                                 b, out_v, out_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                             )?;
-                            // Guard 16B alignment on global output address (falls back to scalar if unaligned).
-                            b.push("cvt.u32.u64 %r_tmp, %rd_a;".into());
-                            b.push("and.b32 %r_tmp, %r_tmp, 15;".into());
-                            b.push("setp.ne.u32 %p_tchk, %r_tmp, 0;".into());
-                            b.push(format!("@%p_tchk bra {l_fb};"));
                             match out_v.dtype {
+                                dtype if regs.len() == 2 => {
+                                    emit_wgmma_pair_global_store(b, dtype, "", "%rd_a", (&out_regs[0], &out_regs[1]));
+                                }
                                 ScalarDType::F32 => {
                                     b.push(format!(
                                         "st.global.v4.f32 [%rd_a], {{{}, {}, {}, {}}};",
@@ -9924,21 +9925,30 @@ fn lower_tiled_schedule_impl(
                                 }
                                 _ => unreachable!(),
                             }
-                            b.push(format!("bra {l_end};"));
-                            b.push(format!("{l_fb}:"));
-                            let eb = u64::from(scalar_elem_bytes(out_v.dtype));
-                            for (e, r) in out_regs.iter().enumerate() {
-                                if e > 0 {
-                                    b.push(format!("add.u64 %rd_a, %rd_a, {eb};"));
-                                }
-                                emit_store_from_f32(b, true, "%rd_a", out_v.dtype, r)?;
-                            }
-                            b.push(format!("{l_end}:"));
                             if hook_guarded {
                                 b.push(format!("{l_skip}:"));
                             }
                             Ok(())
                         };
+                        if let Some((prod_op, _)) = reg {
+                            let prod = &products.by_op[&prod_op];
+                            let pairs = |b: &mut Vec<String>, row: u32, col: u32, regs: &[(String, String)]| {
+                                b.push(format!("add.u32 %r_row, %r_wrow, {row};"));
+                                for (index, (a, c)) in regs.iter().enumerate() {
+                                    b.push(format!("add.u32 %r_col, %r_wcol, {};", col + index as u32 * 8));
+                                    emit_tmem_hook_vec(b, &[a, c])?;
+                                }
+                                Ok(())
+                            };
+                            max_tmem_st_regs = max_tmem_st_regs.max(1);
+                            prod.emit_fused_drain(
+                                &mut body, prod_op, role_ctx, false, None,
+                                |b, value, _| store_tmem_hook(b, value, 0), None,
+                                (vec_len == Some(2)).then_some(&pairs as product::StoreWgmmaRowPairsFn<'_>),
+                            )?;
+                            continue;
+                        }
+                        let slice = &tmem.slices[&op_idx];
                         let store_quad_hook = |b: &mut Vec<String>, regs: [&str; 4], _: u32| emit_tmem_hook_vec(b, &regs);
                         let store_oct_hook = |b: &mut Vec<String>, regs: [&str; 8], _: u32| emit_tmem_hook_vec(b, &regs);
                         consumer_ring_view_off.remove(output);
@@ -10914,6 +10924,7 @@ fn lower_tiled_schedule_impl(
     }
 
     if used_hook {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_hk_out", 8));
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_group"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_group"]));
     }

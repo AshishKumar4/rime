@@ -14544,12 +14544,12 @@ pub(crate) mod tests {
                     block_q: 128, block_kv: 128, stages: 3, ..h192_spec.clone()
                 };
                 let k_hq128 = emit_attention_ptx(&hq128_spec).expect("Hopper 128x128 q_split bwd emit");
-                assert_eq!((k_hq128.threads_per_block, k_hq128.smem_bytes), (384, 200_704));
+                assert_eq!((k_hq128.threads_per_block, k_hq128.smem_bytes), (384, 199_936));
                 let res_hq128 = run_ptx_grid_3d(
                     &k_hq128.ptx_text, [2, 1, 1], 384, k_hq128.smem_bytes,
                     &[
-                        ("tmap_q", tma_h(0, hq_h, 128, 64, 2)), ("tmap_k", tma_h(1, hkv_h, 64, 64, 2)),
-                        ("tmap_v", tma_h(2, hkv_h, 64, 64, 2)), ("tmap_do", tma_h(3, hq_h, 128, 64, 2)),
+                        ("tmap_q", tma_h(0, hq_h, 128, 64, 2)), ("tmap_k", tma_h(1, hkv_h, 128, 64, 2)),
+                        ("tmap_v", tma_h(2, hkv_h, 128, 64, 2)), ("tmap_do", tma_h(3, hq_h, 128, 64, 2)),
                         ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
                         ("tmap_dq", ParamVal::Writable(Box::new(tma_h(7, hq_h, 128, 32, 4)))),
                         ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),

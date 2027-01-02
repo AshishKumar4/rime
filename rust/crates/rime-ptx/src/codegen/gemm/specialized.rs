@@ -674,27 +674,14 @@ fn prepare_chained_gemm_tiled(
     let dtype = mma_to_scalar(spec.dtype)?;
     let out_dtype = out_to_scalar(spec.output_dtype)?;
     let tma_aligned = spec.k.is_multiple_of(tma_k_align_for(spec.dtype));
-    let hopper_acc_smem = if is_hopper {
-        u64::from((p_cnt + 2) as u32) * u64::from(plan.tile_m) * u64::from(plan.tile_n) * 4
-    } else {
-        0
-    };
-    let k_tiles = spec.k.div_ceil(plan.tile_k).max(1);
-    let pipe_stages = if is_hopper && hopper_acc_smem > 0 {
-        let rem = u64::from(facts.max_smem_bytes).saturating_sub(hopper_acc_smem + u64::from(trailer));
-        (rem / u64::from(stage_stride)).min(u64::from(plan.stages)) as u32
-    } else {
-        plan.stages
-    }
-    .min(k_tiles)
-    .max(1);
+    let pipe_stages = plan.stages.min(spec.k.div_ceil(plan.tile_k));
     let use_pipelined = plan.uses_tma
         && tma_aligned
         && matches!(
             exec_family,
             NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
         )
-        && (u64::from(pipe_stages) * u64::from(stage_stride) + hopper_acc_smem + u64::from(trailer)
+        && (u64::from(pipe_stages) * u64::from(stage_stride) + u64::from(trailer)
             <= u64::from(facts.max_smem_bytes));
     plan.uses_tma = use_pipelined;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

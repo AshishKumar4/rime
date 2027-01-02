@@ -136,7 +136,7 @@ pub(super) fn plan_tiled_exec_program(
     }
 }
 
-/// Blackwell 1-CTA 4-WG (`512t`, `144/144/144/80`) `128Q × 128K` backward (`D ∈ {64, 128}`).
+/// Blackwell 1-CTA 4-WG (`512t`, `160/160/128/64`) `128Q × 128K` backward (`D ∈ {64, 128}`).
 pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
     let head_cols = spec.head_cols();
     let d = u64::from(head_cols);
@@ -163,9 +163,9 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     let (t_s, t_dp) = (b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]), b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]));
 
     let [r_comp, r_wg2, r_ld, r_mma, r_tdq, r_st] = b.roles([
-        (RoleKind::Consumer, 256, Some(144)), (RoleKind::Consumer, 128, Some(144)),
-        (RoleKind::Producer, 32, Some(80)), (RoleKind::Consumer, 32, Some(80)),
-        (RoleKind::Producer, 32, Some(80)), (RoleKind::Producer, 32, Some(80)),
+        (RoleKind::Consumer, 256, Some(160)), (RoleKind::Consumer, 128, Some(128)),
+        (RoleKind::Producer, 32, Some(64)), (RoleKind::Consumer, 32, Some(64)),
+        (RoleKind::Producer, 32, Some(64)), (RoleKind::Producer, 32, Some(64)),
     ]);
     let [
         b_kv_full, b_kv_empty, b_q_full, b_q_empty, b_do_full, b_do_empty,
@@ -970,11 +970,13 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
 
     b.consume(c.r_q, Cycling(0));
     b.product_accum((c.k_s, c.q_s, reg_s), (128, block_q, head_cols), c.r_comp, (false, true, false, true));
-    b.product_accum((c.v_s, c.do_s, reg_dp), (128, block_q, head_cols), c.r_comp, (false, true, false, true));
     b.consume(c.r_stats, Cycling(0));
     b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::Normalize {
         stats: LogNormalizer { value: c.lse_s, residual: c.lse_tail_s }, dst_tmem_slice: None,
     });
+    // Retire scores into packed probabilities before assigning the
+    // next FP32 product its bank beside the two persistent gradients.
+    b.product_accum((c.v_s, c.do_s, reg_dp), (128, block_q, head_cols), c.r_comp, (false, true, false, true));
     b.product_accum((reg_p, c.do_s, reg_dv), (128, head_cols, block_q), c.r_comp, (false, false, true, true));
     b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Saved(reg_p),
@@ -1056,10 +1058,8 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     emit_hopper_fa3_loop_prologue(&mut b, spec, &c, 64);
 
     b.consume(c.r_q, Cycling(0));
-    b.product_accum((c.k_s, c.q_s, reg_s), (64, 64, 256), c.r_comp, (false, true, false, true));
+    b.product_accum((c.k_s, c.q_s, reg_s), (64, 64, 256), c.r_comp, (false, true, false, false));
     b.sub_wg_last(0);
-    b.product_accum((c.v_s, c.do_s, reg_dp), (64, 64, 256), c.r_comp, (false, true, false, true));
-    b.sub_wg_last(1);
     b.consume(c.r_stats, Cycling(0));
 
     b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::Normalize {
@@ -1068,9 +1068,11 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.sub_wg_last(0);
     b.fragment_copy((reg_s, p_f32_s), c.r_comp, FragmentMap::RowXor, None);
     b.sub_wg_last(0);
+    b.product_accum((c.v_s, c.do_s, reg_dp), (64, 64, 256), c.r_comp, (false, true, false, false));
+    b.sub_wg_last(1);
     b.fragment_copy((p_f32_s, reg_s), c.r_comp, FragmentMap::RowXor, None);
     b.sub_wg_last(1);
-    b.product_accum((reg_p, c.do_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, true));
+    b.product_accum((reg_p, c.do_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, false));
     b.sub_wg_last(0);
     b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Saved(reg_s),
@@ -1083,7 +1085,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
         b.proxy_fence(c.r_comp);
         b.sub_wg_last(1);
     }
-    b.product_accum((reg_ds, c.q_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, true));
+    b.product_accum((reg_ds, c.q_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, false));
     b.sub_wg_last(1);
     if let Some((_, _, ds_s, _, reg_dq)) = dq_views {
         b.product_accum((ds_s, c.k_s, reg_dq), (64, 256, 64), c.r_comp, (false, false, false, true));

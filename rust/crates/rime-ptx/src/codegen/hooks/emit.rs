@@ -442,6 +442,26 @@ pub fn emit_load_col_entry_vec(
     body.push(format!("L_HKV_END_{ltag}:"));
 }
 
+/// Each side owns one vector register window. Advance the window when
+/// its own scalar width exhausts the current 16 bytes.
+pub(crate) fn load_column_windows(
+    body: &mut Vec<String>, program: &Program, site: &Site<'_>, sides: &[(u8, u32)],
+    element: u32, aligned: bool, tag: &str,
+) {
+    for &(side, base) in sides {
+        let dtype = program.sides()[usize::from(side)].dtype;
+        let len = 16 / dtype.bytes();
+        if element.is_multiple_of(len) {
+            if aligned {
+                emit_side_addr(body, program, site, (side, 0));
+                emit_load_col_entry_vec_aligned(body, dtype, &format!("{ADDRESS}0"), 0, len, base);
+            } else {
+                emit_load_col_side_vec(body, program, site, side, len, base, &format!("{tag}_{element}"));
+            }
+        }
+    }
+}
+
 /// Loads `length` consecutive column elements of `side` starting at `(site.row, site.col)` into
 /// `%hkv{base..}` (F32) or packed `%hkvp{base..}` (BF16/F16) using 128-bit `ld.global.v4` when in-bounds
 /// and 16-byte aligned, falling back to clamped scalar loads on ragged tails or unaligned pointers.
