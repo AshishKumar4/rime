@@ -2449,7 +2449,7 @@ pub(crate) enum TileOrder {
 pub(super) struct AuditSamples {
     /// Header operand and the control field or external table this
     /// launch reads. Preserved with the optimized body and audit key.
-    pub work: Option<(u8, rime_schedule::dynamic_work::WorkSource)>,
+    pub work: Option<(u16, rime_schedule::dynamic_work::WorkSource)>,
     /// Position of the scalar logical extent that controls strided
     /// row or token iteration, independent of any storage argument.
     pub extent_operand: Option<(usize, rime_schedule::tile_graph::GridAxis)>,
@@ -2460,7 +2460,7 @@ pub(super) struct AuditSamples {
     pub extra_x_roles: u32,
     /// Argument dimensions that give each persistent consumer a turn
     /// with a nonempty reduction. The ABI fixes any packed dimensions.
-    pub turns: Vec<(u8, u8, u64)>,
+    pub turns: Vec<(u16, u8, u64)>,
     /// An extent that walks a ring past its first lap, in the units
     /// of a caller-supplied buffer dimension.
     pub walk: Option<WalkExtent>,
@@ -2468,11 +2468,11 @@ pub(super) struct AuditSamples {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct WalkExtent {
-    pub arg: u8,
+    pub arg: u16,
     pub elements: u64,
-    pub lengths: u8,
+    pub lengths: u16,
     pub keys: u32,
-    pub spans: Option<u8>,
+    pub spans: Option<u16>,
     pub bits: Option<u8>,
 }
 

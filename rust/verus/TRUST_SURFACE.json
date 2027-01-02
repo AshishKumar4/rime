@@ -136,6 +136,7 @@
     },
     "rust/verus/rime_runtime_abi.rs": {
       "sources": [
+        "rust/crates/rime-ptx/src/codegen/abi/params.rs",
         "rust/crates/rime-runtime/src/runtime_abi.rs",
         "rust/verus/rime_runtime_abi.rs"
       ],
@@ -151,7 +152,7 @@
         "runtime_abi::dynamic_work_table_layout",
         "runtime_abi::find_sorted_range_overlap",
         "runtime_abi::find_sorted_spans_write_overlap",
-        "runtime_abi::fits_kernel_param_space",
+        "params::parameter_end",
         "runtime_abi::merge_sorted_nonempty_ranges",
         "runtime_abi::peer_ragged_stripes",
         "runtime_abi::peer_table_skip_offset",

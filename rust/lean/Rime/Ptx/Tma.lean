@@ -1219,17 +1219,65 @@ theorem tma_wire_roundtrip (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) (hcan :
   step with tma_encode_wire_spec spec as ⟨wire, hwire⟩
   exact tma_decode_wire_of_matches spec (Array.to_slice wire) hcan hwire
 
+private def indexLo (i : Std.U16) : Std.U8 := (u16LeBytes i)[0]!
+private def indexHi (i : Std.U16) : Std.U8 := (u16LeBytes i)[1]!
+
+private theorem index_bytes (i : Std.U16) :
+    (core.num.U16.to_le_bytes i).val = [indexLo i, indexHi i] := by
+  have hl := u16LeBytes_length i
+  unfold indexLo indexHi
+  change u16LeBytes i = _
+  rcases hx : u16LeBytes i with _ | ⟨_, _ | ⟨_, _ | _⟩⟩ <;> simp [hx] at hl ⊢
+
+private theorem push_index_spec (out : alloc.vec.Vec Std.U8) (idx : Std.U16)
+    (h : out.length + 2 ≤ Usize.max) :
+    codegen.tma.push_index out idx ⦃ out' =>
+      out'.val = out.val ++ [indexLo idx, indexHi idx] ⦄ := by
+  unfold codegen.tma.push_index
+  simp only [lift, bind_ok]
+  step as ⟨lo, hlo⟩
+  step as ⟨mid, hmid⟩
+  have hm : mid.length = out.length + 1 := by simp [alloc.vec.Vec.length, hmid]
+  step as ⟨hi, hhi⟩
+  step as ⟨last, hlast⟩
+  simp [index_bytes] at hlo hhi
+  simp [hlast, hmid, hlo, hhi, List.append_assoc]
+
+private theorem read_index_spec (bytes : Slice Std.U8) (p : Std.Usize)
+    (h : p.val + 2 ≤ bytes.length) :
+    codegen.tma.read_index bytes p ⦃ idx =>
+      idx = core.num.U16.from_le_bytes
+        (Array.make 2#usize [bytes.val[p.val]!, bytes.val[p.val + 1]!]) ⦄ := by
+  unfold codegen.tma.read_index
+  step as ⟨lo, hlo⟩
+  step as ⟨next, hn⟩
+  step as ⟨hi, hhi⟩
+  have hlen : bytes.val.length = bytes.length := rfl
+  simp only [lift, bind_ok, WP.spec_ok, hlo, hhi, hn,
+    getElem!_pos bytes.val p.val (by omega), getElem!_pos bytes.val (p.val + 1) (by omega)]
+
+private theorem read_index_exact (bytes : Slice Std.U8) (p : Std.Usize) (idx : Std.U16)
+    (h : p.val + 2 ≤ bytes.length)
+    (lo : bytes.val[p.val]! = indexLo idx) (hi : bytes.val[p.val+1]! = indexHi idx) :
+    codegen.tma.read_index bytes p ⦃ got => got = idx ⦄ := by
+  apply WP.spec_mono (read_index_spec bytes p h)
+  intro got eq
+  have harr : Array.make 2#usize [indexLo idx, indexHi idx] = core.num.U16.to_le_bytes idx := by
+    apply Std.Array.ext
+    simp [Std.Array.make_val, index_bytes]
+  rw [eq, lo, hi, harr, from_le_bytes_u16]
+
 /-- Wire byte length of a single `KernelParamBinding`. -/
 def bindingWireLen : codegen.tma.KernelParamBinding → ℕ
-  | .DeviceArg _ => 2
-  | .DeviceRet _ => 2
-  | .TmaInput _ _ => 138
-  | .TmaOutput _ _ => 138
+  | .DeviceArg _ => 3
+  | .DeviceRet _ => 3
+  | .TmaInput _ _ => 139
+  | .TmaOutput _ _ => 139
   | .ScalarU32 _ => 5
   | .ScalarU64 _ => 9
   | .ScalarF32Bits _ => 5
   | .ScalarF64Bits _ => 9
-  | .Scratch _ => 2
+  | .Scratch _ => 3
 
 /-- Total wire byte length of a `KernelParamBinding` list (2-byte count header + payloads). -/
 def bindingsWireLen (bs : List codegen.tma.KernelParamBinding) : ℕ :=
@@ -1300,15 +1348,21 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
               cases b with
               | DeviceArg idx =>
                 simp only [bindingWireLen] at hnext_fit ⊢
-                step as ⟨o1, ho1⟩; step as ⟨o2, ho2⟩
+                step as ⟨o1, ho1⟩
+                have hl : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
+                step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
                 simp [alloc.vec.Vec.length, ho2, ho1]
               | DeviceRet idx =>
                 simp only [bindingWireLen] at hnext_fit ⊢
-                step as ⟨o1, ho1⟩; step as ⟨o2, ho2⟩
+                step as ⟨o1, ho1⟩
+                have hl : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
+                step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
                 simp [alloc.vec.Vec.length, ho2, ho1]
               | Scratch idx =>
                 simp only [bindingWireLen] at hnext_fit ⊢
-                step as ⟨o1, ho1⟩; step as ⟨o2, ho2⟩
+                step as ⟨o1, ho1⟩
+                have hl : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
+                step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
                 simp [alloc.vec.Vec.length, ho2, ho1]
               | ScalarU32 v =>
                 simp only [bindingWireLen] at hnext_fit ⊢
@@ -1381,12 +1435,13 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
               | TmaInput idx spec =>
                 simp only [bindingWireLen] at hnext_fit ⊢
                 step as ⟨o1, ho1⟩
-                step as ⟨o2, ho2⟩
+                have hl : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
+                step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
                 step with tma_encode_wire_spec spec as ⟨wire, _⟩
                 unfold codegen.tma.encode_one_param_binding_loop0
                 apply loop.spec_decr_nat
                   (fun (st : alloc.vec.Vec Std.U8 × Std.Usize) => 136 - st.2.val)
-                  (fun st => st.2.val ≤ 136 ∧ st.1.length = out.length + 2 + st.2.val)
+                  (fun st => st.2.val ≤ 136 ∧ st.1.length = out.length + 3 + st.2.val)
                 · rintro ⟨oo, k⟩ ⟨hkle, hool⟩
                   dsimp only at hkle hool ⊢
                   unfold codegen.tma.encode_one_param_binding_loop0.body
@@ -1395,7 +1450,7 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
                     step as ⟨x, _⟩
                     step as ⟨oo1, hoo1⟩
                     step as ⟨k1, hk1⟩
-                    have hool' : oo.val.length = out.length + 2 + k.val := by simpa [alloc.vec.Vec.length] using hool
+                    have hool' : oo.val.length = out.length + 3 + k.val := by simpa [alloc.vec.Vec.length] using hool
                     exact ⟨by omega, by simp [alloc.vec.Vec.length, hoo1, hool']; omega, by omega⟩
                   · have hk136 : k.val = 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
                     simp only [WP.spec_ok]; omega
@@ -1403,12 +1458,13 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
               | TmaOutput idx spec =>
                 simp only [bindingWireLen] at hnext_fit ⊢
                 step as ⟨o1, ho1⟩
-                step as ⟨o2, ho2⟩
+                have hl : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
+                step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
                 step with tma_encode_wire_spec spec as ⟨wire, _⟩
                 unfold codegen.tma.encode_one_param_binding_loop1
                 apply loop.spec_decr_nat
                   (fun (st : alloc.vec.Vec Std.U8 × Std.Usize) => 136 - st.2.val)
-                  (fun st => st.2.val ≤ 136 ∧ st.1.length = out.length + 2 + st.2.val)
+                  (fun st => st.2.val ≤ 136 ∧ st.1.length = out.length + 3 + st.2.val)
                 · rintro ⟨oo, k⟩ ⟨hkle, hool⟩
                   dsimp only at hkle hool ⊢
                   unfold codegen.tma.encode_one_param_binding_loop1.body
@@ -1417,7 +1473,7 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
                     step as ⟨x, _⟩
                     step as ⟨oo1, hoo1⟩
                     step as ⟨k1, hk1⟩
-                    have hool' : oo.val.length = out.length + 2 + k.val := by simpa [alloc.vec.Vec.length] using hool
+                    have hool' : oo.val.length = out.length + 3 + k.val := by simpa [alloc.vec.Vec.length] using hool
                     exact ⟨by omega, by simp [alloc.vec.Vec.length, hoo1, hool']; omega, by omega⟩
                   · have hk136 : k.val = 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
                     simp only [WP.spec_ok]; omega
@@ -1454,31 +1510,43 @@ theorem decode_one_param_binding_spec (bytes : Slice Std.U8) (pos : Std.Usize) :
     step as ⟨tag, _⟩
     step as ⟨p, hp⟩
     split
-    · split
-      · simp only [WP.spec_ok]
-      · rename_i hp_lt
-        have hp_lt' : p.val < bytes.length := by simp [Slice.len] at hp_lt; omega
-        step as ⟨i2, _⟩; step as ⟨i3, hi3⟩
-        simp only [bindingWireLen]; omega
-    · split
-      · simp only [WP.spec_ok]
-      · rename_i hp_lt
-        have hp_lt' : p.val < bytes.length := by simp [Slice.len] at hp_lt; omega
-        step as ⟨i2, _⟩; step as ⟨i3, hi3⟩
-        simp only [bindingWireLen]; omega
+    · simp only [lift, bind_ok]
+      cases ho : Usize.checked_add p 2#usize with
+      | none => dsimp only; simp only [WP.spec_ok]
+      | some end_u =>
+        dsimp only
+        have hend : end_u.val = p.val + 2 := usize_checked_add_some_tma ho
+        split
+        · simp only [WP.spec_ok]
+        · rename_i hle
+          have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
+          step with read_index_spec bytes p (by omega) as ⟨idx, _⟩
+          simp only [WP.spec_ok, bindingWireLen]; omega
+    · simp only [lift, bind_ok]
+      cases ho : Usize.checked_add p 2#usize with
+      | none => dsimp only; simp only [WP.spec_ok]
+      | some end_u =>
+        dsimp only
+        have hend : end_u.val = p.val + 2 := usize_checked_add_some_tma ho
+        split
+        · simp only [WP.spec_ok]
+        · rename_i hle
+          have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
+          step with read_index_spec bytes p (by omega) as ⟨idx, _⟩
+          simp only [WP.spec_ok, bindingWireLen]; omega
     · simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
       step as ⟨sz, hsz⟩
       cases ho : Usize.checked_add p sz with
       | none => dsimp only; simp only [WP.spec_ok]
       | some end_u =>
         dsimp only
-        have hend : end_u.val = p.val + 137 := by
+        have hend : end_u.val = p.val + 138 := by
           have h1 := usize_checked_add_some_tma ho; omega
         split
         · simp only [WP.spec_ok]
         · rename_i hle
           have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
-          step as ⟨idx, _⟩
+          step with read_index_spec bytes p (by omega) as ⟨idx, _⟩
           step as ⟨start_u, hstart⟩
           step as ⟨sub, hsub⟩
           step as ⟨dec, _⟩
@@ -1495,13 +1563,13 @@ theorem decode_one_param_binding_spec (bytes : Slice Std.U8) (pos : Std.Usize) :
       | none => dsimp only; simp only [WP.spec_ok]
       | some end_u =>
         dsimp only
-        have hend : end_u.val = p.val + 137 := by
+        have hend : end_u.val = p.val + 138 := by
           have h1 := usize_checked_add_some_tma ho; omega
         split
         · simp only [WP.spec_ok]
         · rename_i hle
           have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
-          step as ⟨idx, _⟩
+          step with read_index_spec bytes p (by omega) as ⟨idx, _⟩
           step as ⟨start_u, hstart⟩
           step as ⟨sub, hsub⟩
           step as ⟨dec, _⟩
@@ -1560,12 +1628,18 @@ theorem decode_one_param_binding_spec (bytes : Slice Std.U8) (pos : Std.Usize) :
           have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
           step as ⟨v, _⟩
           split <;> simp only [WP.spec_ok, bindingWireLen] <;> omega
-    · split
-      · simp only [WP.spec_ok]
-      · rename_i hp_lt
-        have hp_lt' : p.val < bytes.length := by simp [Slice.len] at hp_lt; omega
-        step as ⟨i2, _⟩; step as ⟨i3, hi3⟩
-        simp only [bindingWireLen]; omega
+    · simp only [lift, bind_ok]
+      cases ho : Usize.checked_add p 2#usize with
+      | none => dsimp only; simp only [WP.spec_ok]
+      | some end_u =>
+        dsimp only
+        have hend : end_u.val = p.val + 2 := usize_checked_add_some_tma ho
+        split
+        · simp only [WP.spec_ok]
+        · rename_i hle
+          have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
+          step with read_index_spec bytes p (by omega) as ⟨idx, _⟩
+          simp only [WP.spec_ok, bindingWireLen]; omega
     · simp only [WP.spec_ok]
 
 /-- `decode_param_bindings` never panics on ANY byte slice; rejects truncated/trailing inputs,
@@ -1664,19 +1738,19 @@ def CanonicalBinding : codegen.tma.KernelParamBinding → Prop
 
 /-- Exact canonical wire byte sequence for one `KernelParamBinding`. -/
 def BindingChunkMatches : codegen.tma.KernelParamBinding → List Std.U8 → Prop
-  | .DeviceArg idx, c => c = [0#u8, idx]
-  | .DeviceRet idx, c => c = [1#u8, idx]
+  | .DeviceArg idx, c => c = [0#u8, indexLo idx, indexHi idx]
+  | .DeviceRet idx, c => c = [1#u8, indexLo idx, indexHi idx]
   | .TmaInput idx spec, c =>
     ∃ wire : Array Std.U8 136#usize,
-      TmaWireMatches spec (Array.to_slice wire) ∧ c = 2#u8 :: idx :: wire.val
+      TmaWireMatches spec (Array.to_slice wire) ∧ c = 2#u8 :: indexLo idx :: indexHi idx :: wire.val
   | .TmaOutput idx spec, c =>
     ∃ wire : Array Std.U8 136#usize,
-      TmaWireMatches spec (Array.to_slice wire) ∧ c = 3#u8 :: idx :: wire.val
+      TmaWireMatches spec (Array.to_slice wire) ∧ c = 3#u8 :: indexLo idx :: indexHi idx :: wire.val
   | .ScalarU32 v, c => c = 4#u8 :: u32LeBytes v
   | .ScalarU64 v, c => c = 5#u8 :: u64LeBytes v
   | .ScalarF32Bits v, c => c = 6#u8 :: u32LeBytes v
   | .ScalarF64Bits v, c => c = 7#u8 :: u64LeBytes v
-  | .Scratch idx, c => c = 8#u8 :: [idx]
+  | .Scratch idx, c => c = [8#u8, indexLo idx, indexHi idx]
 
 private theorem bindingChunkMatches_length {b : codegen.tma.KernelParamBinding} {c : List Std.U8}
     (hm : BindingChunkMatches b c) : c.length = bindingWireLen b := by
@@ -1753,22 +1827,22 @@ private theorem encode_one_param_binding_exact
     simp only [bindingWireLen] at hfit
     step as ⟨o1, ho1⟩
     have ho1_l : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
-    step as ⟨o2, ho2⟩
-    refine ⟨[0#u8, idx], ?_, rfl⟩
+    step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
+    refine ⟨[0#u8, indexLo idx, indexHi idx], ?_, rfl⟩
     simp [ho2, ho1, codegen.tma.BIND_TAG_DEVICE_ARG, List.append_assoc]
   | DeviceRet idx =>
     simp only [bindingWireLen] at hfit
     step as ⟨o1, ho1⟩
     have ho1_l : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
-    step as ⟨o2, ho2⟩
-    refine ⟨[1#u8, idx], ?_, rfl⟩
+    step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
+    refine ⟨[1#u8, indexLo idx, indexHi idx], ?_, rfl⟩
     simp [ho2, ho1, codegen.tma.BIND_TAG_DEVICE_RET, List.append_assoc]
   | Scratch idx =>
     simp only [bindingWireLen] at hfit
     step as ⟨o1, ho1⟩
     have ho1_l : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
-    step as ⟨o2, ho2⟩
-    refine ⟨[8#u8, idx], ?_, rfl⟩
+    step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
+    refine ⟨[8#u8, indexLo idx, indexHi idx], ?_, rfl⟩
     simp [ho2, ho1, codegen.tma.BIND_TAG_SCRATCH, List.append_assoc]
   | ScalarU32 v =>
     simp only [bindingWireLen] at hfit
@@ -1886,21 +1960,21 @@ private theorem encode_one_param_binding_exact
     simp only [bindingWireLen] at hfit
     step as ⟨o1, ho1⟩
     have ho1_l : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
-    step as ⟨o2, ho2⟩
-    have ho2_l : o2.length = out.length + 2 := by simp [alloc.vec.Vec.length, ho2, ho1]
+    step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
+    have ho2_l : o2.length = out.length + 3 := by simp [alloc.vec.Vec.length, ho2, ho1]
     step with tma_encode_wire_spec spec as ⟨wire, hwire⟩
     unfold codegen.tma.encode_one_param_binding_loop0
     apply WP.spec_mono
       (loop.spec_decr_nat
         (fun (st : alloc.vec.Vec Std.U8 × Std.Usize) => 136 - st.2.val)
-        (fun st => st.2.val ≤ 136 ∧ st.1.val = out.val ++ [2#u8, idx] ++ wire.val.take st.2.val)
-        (fun oo => oo.val = out.val ++ (2#u8 :: idx :: wire.val)) _ _
+        (fun st => st.2.val ≤ 136 ∧ st.1.val = out.val ++ [2#u8, indexLo idx, indexHi idx] ++ wire.val.take st.2.val)
+        (fun oo => oo.val = out.val ++ (2#u8 :: indexLo idx :: indexHi idx :: wire.val)) _ _
         (by
           rintro ⟨oo, k⟩ ⟨hkle, hval⟩
           dsimp only at hkle hval ⊢
           unfold codegen.tma.encode_one_param_binding_loop0.body
           have h136 : (136#usize).val = 136 := by scalar_tac
-          have hool : oo.length = out.length + 2 + k.val := by
+          have hool : oo.length = out.length + 3 + k.val := by
             simp only [alloc.vec.Vec.length, hval, List.length_append, List.length_cons,
               List.length_nil, List.length_take, Std.Array.length_eq, h136]; omega
           split
@@ -1925,26 +1999,26 @@ private theorem encode_one_param_binding_exact
             simp [List.append_assoc])
         ⟨by scalar_tac, by simp [ho2, ho1, codegen.tma.BIND_TAG_TMA_INPUT, List.append_assoc]⟩)
     intro oo hoo
-    exact ⟨2#u8 :: idx :: wire.val, hoo, ⟨wire, hwire, rfl⟩⟩
+    exact ⟨2#u8 :: indexLo idx :: indexHi idx :: wire.val, hoo, ⟨wire, hwire, rfl⟩⟩
   | TmaOutput idx spec =>
     simp only [bindingWireLen] at hfit
     step as ⟨o1, ho1⟩
     have ho1_l : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
-    step as ⟨o2, ho2⟩
-    have ho2_l : o2.length = out.length + 2 := by simp [alloc.vec.Vec.length, ho2, ho1]
+    step with push_index_spec o1 idx (by omega) as ⟨o2, ho2⟩
+    have ho2_l : o2.length = out.length + 3 := by simp [alloc.vec.Vec.length, ho2, ho1]
     step with tma_encode_wire_spec spec as ⟨wire, hwire⟩
     unfold codegen.tma.encode_one_param_binding_loop1
     apply WP.spec_mono
       (loop.spec_decr_nat
         (fun (st : alloc.vec.Vec Std.U8 × Std.Usize) => 136 - st.2.val)
-        (fun st => st.2.val ≤ 136 ∧ st.1.val = out.val ++ [3#u8, idx] ++ wire.val.take st.2.val)
-        (fun oo => oo.val = out.val ++ (3#u8 :: idx :: wire.val)) _ _
+        (fun st => st.2.val ≤ 136 ∧ st.1.val = out.val ++ [3#u8, indexLo idx, indexHi idx] ++ wire.val.take st.2.val)
+        (fun oo => oo.val = out.val ++ (3#u8 :: indexLo idx :: indexHi idx :: wire.val)) _ _
         (by
           rintro ⟨oo, k⟩ ⟨hkle, hval⟩
           dsimp only at hkle hval ⊢
           unfold codegen.tma.encode_one_param_binding_loop1.body
           have h136 : (136#usize).val = 136 := by scalar_tac
-          have hool : oo.length = out.length + 2 + k.val := by
+          have hool : oo.length = out.length + 3 + k.val := by
             simp only [alloc.vec.Vec.length, hval, List.length_append, List.length_cons,
               List.length_nil, List.length_take, Std.Array.length_eq, h136]; omega
           split
@@ -1969,7 +2043,7 @@ private theorem encode_one_param_binding_exact
             simp [List.append_assoc])
         ⟨by scalar_tac, by simp [ho2, ho1, codegen.tma.BIND_TAG_TMA_OUTPUT, List.append_assoc]⟩)
     intro oo hoo
-    exact ⟨3#u8 :: idx :: wire.val, hoo, ⟨wire, hwire, rfl⟩⟩
+    exact ⟨3#u8 :: indexLo idx :: indexHi idx :: wire.val, hoo, ⟨wire, hwire, rfl⟩⟩
 
 private theorem decode_one_param_binding_exact
     (bytes : Slice Std.U8) (pos : Std.Usize)
@@ -2014,68 +2088,76 @@ private theorem decode_one_param_binding_exact
     simp only [BindingChunkMatches] at hmatch; subst hmatch
     have htag0 : tag = 0#u8 := by simpa using htag_eq
     rw [htag0]; split <;> try (first | contradiction | (exfalso; scalar_tac))
-    have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
-    have hp_lt : ¬ p ≥ Slice.len bytes := by simp [Slice.len]; omega
-    simp only [hp_lt, ↓reduceIte]
-    step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
-    have hi2_eq : i2 = idx := by
-      have h1 := hget 1 (by simp)
-      have h1' : bytes.val[p.val]! = idx := by simpa [hp] using h1
-      simpa [getElem!_pos bytes.val p.val (by rw [hbl]; exact hp_lt'), hi2] using h1'
-    refine ⟨i3, by rw [hi2_eq], by simp [bindingWireLen]; omega, ?_⟩
-    have : i3.val = pos.val + 2 := by omega
-    rw [this, ← List.drop_drop, hdrop]; rfl
+    simp only [lift, bind_ok]
+    obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := 2#usize) (by
+      simp [bindingWireLen] at hpos_add; scalar_tac)
+    rw [ho]; dsimp only
+    have hend : end_u.val = pos.val + 3 := by scalar_tac
+    have hnle : ¬ end_u > Slice.len bytes := by simp [Slice.len, bindingWireLen] at hpos_add ⊢; omega
+    simp only [hnle, ↓reduceIte]
+    step with read_index_exact bytes p idx (by simp [bindingWireLen] at hpos_add; omega)
+      (by simpa [hp] using hget 1 (by simp))
+      (by simpa [hp, Nat.add_assoc] using hget 2 (by simp)) as ⟨idx_r, hidx_eq⟩
+    simp only [hidx_eq, WP.spec_ok]
+    refine ⟨end_u, rfl, by simp [bindingWireLen]; omega, ?_⟩
+    rw [hend, ← List.drop_drop, hdrop]; rfl
   | DeviceRet idx =>
     simp only [BindingChunkMatches] at hmatch; subst hmatch
     have htag1 : tag = 1#u8 := by simpa using htag_eq
     rw [htag1]; split <;> try (first | contradiction | (exfalso; scalar_tac))
-    have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
-    have hp_lt : ¬ p ≥ Slice.len bytes := by simp [Slice.len]; omega
-    simp only [hp_lt, ↓reduceIte]
-    step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
-    have hi2_eq : i2 = idx := by
-      have h1 := hget 1 (by simp)
-      have h1' : bytes.val[p.val]! = idx := by simpa [hp] using h1
-      simpa [getElem!_pos bytes.val p.val (by rw [hbl]; exact hp_lt'), hi2] using h1'
-    refine ⟨i3, by rw [hi2_eq], by simp [bindingWireLen]; omega, ?_⟩
-    have : i3.val = pos.val + 2 := by omega
-    rw [this, ← List.drop_drop, hdrop]; rfl
+    simp only [lift, bind_ok]
+    obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := 2#usize) (by
+      simp [bindingWireLen] at hpos_add; scalar_tac)
+    rw [ho]; dsimp only
+    have hend : end_u.val = pos.val + 3 := by scalar_tac
+    have hnle : ¬ end_u > Slice.len bytes := by simp [Slice.len, bindingWireLen] at hpos_add ⊢; omega
+    simp only [hnle, ↓reduceIte]
+    step with read_index_exact bytes p idx (by simp [bindingWireLen] at hpos_add; omega)
+      (by simpa [hp] using hget 1 (by simp))
+      (by simpa [hp, Nat.add_assoc] using hget 2 (by simp)) as ⟨idx_r, hidx_eq⟩
+    simp only [hidx_eq, WP.spec_ok]
+    refine ⟨end_u, rfl, by simp [bindingWireLen]; omega, ?_⟩
+    rw [hend, ← List.drop_drop, hdrop]; rfl
   | Scratch idx =>
     simp only [BindingChunkMatches] at hmatch; subst hmatch
     have htag8 : tag = 8#u8 := by simpa using htag_eq
     rw [htag8]; split <;> try (first | contradiction | (exfalso; scalar_tac))
-    have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
-    have hp_lt : ¬ p ≥ Slice.len bytes := by simp [Slice.len]; omega
-    simp only [hp_lt, ↓reduceIte]
-    step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
-    have hi2_eq : i2 = idx := by
-      have h1 := hget 1 (by simp)
-      have h1' : bytes.val[p.val]! = idx := by simpa [hp] using h1
-      simpa [getElem!_pos bytes.val p.val (by rw [hbl]; exact hp_lt'), hi2] using h1'
-    refine ⟨i3, by rw [hi2_eq], by simp [bindingWireLen]; omega, ?_⟩
-    have : i3.val = pos.val + 2 := by omega
-    rw [this, ← List.drop_drop, hdrop]; rfl
+    simp only [lift, bind_ok]
+    obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := 2#usize) (by
+      simp [bindingWireLen] at hpos_add; scalar_tac)
+    rw [ho]; dsimp only
+    have hend : end_u.val = pos.val + 3 := by scalar_tac
+    have hnle : ¬ end_u > Slice.len bytes := by simp [Slice.len, bindingWireLen] at hpos_add ⊢; omega
+    simp only [hnle, ↓reduceIte]
+    step with read_index_exact bytes p idx (by simp [bindingWireLen] at hpos_add; omega)
+      (by simpa [hp] using hget 1 (by simp))
+      (by simpa [hp, Nat.add_assoc] using hget 2 (by simp)) as ⟨idx_r, hidx_eq⟩
+    simp only [hidx_eq, WP.spec_ok]
+    refine ⟨end_u, rfl, by simp [bindingWireLen]; omega, ?_⟩
+    rw [hend, ← List.drop_drop, hdrop]; rfl
   | TmaInput idx spec =>
     rcases hmatch with ⟨wire, hwire, rfl⟩
     have htag2 : tag = 2#u8 := by simpa using htag_eq
     rw [htag2]; split <;> try (first | contradiction | (exfalso; scalar_tac))
-    have hsz_fit : 1 + 136 ≤ Usize.max :=
-      le_trans (by decide) (le_trans (by rw [U32.max_eq]; decide : 137 ≤ U32.max) u32_le_usize)
+    have hsz_fit : 2 + 136 ≤ Usize.max :=
+      le_trans (by decide) (le_trans (by rw [U32.max_eq]; decide : 138 ≤ U32.max) u32_le_usize)
     simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
     step as ⟨sz, hsz⟩
     obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := sz) (by
       simp [bindingWireLen] at hpos_add; scalar_tac)
     rw [ho]; dsimp only
-    have hend : end_u.val = pos.val + 138 := by scalar_tac
+    have hend : end_u.val = pos.val + 139 := by scalar_tac
     have hnle : ¬ end_u > Slice.len bytes := by simp [Slice.len, bindingWireLen] at hpos_add ⊢; omega
     simp only [hnle, ↓reduceIte]
     have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
-    step as ⟨idx_r, hidx_r⟩
+    step with read_index_exact bytes p idx (by simp [bindingWireLen] at hpos_add; omega)
+      (by simpa [hp] using hget 1 (by simp))
+      (by simpa [hp, Nat.add_assoc] using hget 2 (by simp)) as ⟨idx_r, hidx_eq⟩
     step as ⟨start_u, hstart_u⟩
     step as ⟨sub, hsub⟩
     have hsub_val : sub.val = wire.val := by
       rw [hsub, list_slice_drop_take _ _ _ (by omega)]
-      have hs2 : start_u.val = pos.val + 2 := by omega
+      have hs2 : start_u.val = pos.val + 3 := by omega
       have hd2 : bytes.val.drop start_u.val = wire.val ++ tail := by
         rw [hs2, ← List.drop_drop, hdrop]; rfl
       rw [hd2, show end_u.val - start_u.val = wire.val.length by rw [Std.Array.length_eq]; scalar_tac]
@@ -2091,10 +2173,6 @@ private theorem decode_one_param_binding_exact
     subst hrdec
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok, codegen.tma.BIND_TAG_TMA_INPUT,
       ↓reduceIte, WP.spec_ok]
-    have hidx_eq : idx_r = idx := by
-      have h1 := hget 1 (by simp)
-      have h1' : bytes.val[p.val]! = idx := by simpa [hp] using h1
-      simpa [getElem!_pos bytes.val p.val (by rw [hbl]; exact hp_lt'), hidx_r] using h1'
     refine ⟨end_u, by rw [hidx_eq], by simp [bindingWireLen]; omega, ?_⟩
     rw [hend, ← List.drop_drop, hdrop]
     simp
@@ -2102,23 +2180,25 @@ private theorem decode_one_param_binding_exact
     rcases hmatch with ⟨wire, hwire, rfl⟩
     have htag3 : tag = 3#u8 := by simpa using htag_eq
     rw [htag3]; split <;> try (first | contradiction | (exfalso; scalar_tac))
-    have hsz_fit : 1 + 136 ≤ Usize.max :=
-      le_trans (by decide) (le_trans (by rw [U32.max_eq]; decide : 137 ≤ U32.max) u32_le_usize)
+    have hsz_fit : 2 + 136 ≤ Usize.max :=
+      le_trans (by decide) (le_trans (by rw [U32.max_eq]; decide : 138 ≤ U32.max) u32_le_usize)
     simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
     step as ⟨sz, hsz⟩
     obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := sz) (by
       simp [bindingWireLen] at hpos_add; scalar_tac)
     rw [ho]; dsimp only
-    have hend : end_u.val = pos.val + 138 := by scalar_tac
+    have hend : end_u.val = pos.val + 139 := by scalar_tac
     have hnle : ¬ end_u > Slice.len bytes := by simp [Slice.len, bindingWireLen] at hpos_add ⊢; omega
     simp only [hnle, ↓reduceIte]
     have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
-    step as ⟨idx_r, hidx_r⟩
+    step with read_index_exact bytes p idx (by simp [bindingWireLen] at hpos_add; omega)
+      (by simpa [hp] using hget 1 (by simp))
+      (by simpa [hp, Nat.add_assoc] using hget 2 (by simp)) as ⟨idx_r, hidx_eq⟩
     step as ⟨start_u, hstart_u⟩
     step as ⟨sub, hsub⟩
     have hsub_val : sub.val = wire.val := by
       rw [hsub, list_slice_drop_take _ _ _ (by omega)]
-      have hs2 : start_u.val = pos.val + 2 := by omega
+      have hs2 : start_u.val = pos.val + 3 := by omega
       have hd2 : bytes.val.drop start_u.val = wire.val ++ tail := by
         rw [hs2, ← List.drop_drop, hdrop]; rfl
       rw [hd2, show end_u.val - start_u.val = wire.val.length by rw [Std.Array.length_eq]; scalar_tac]
@@ -2134,10 +2214,6 @@ private theorem decode_one_param_binding_exact
     subst hrdec
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok, codegen.tma.BIND_TAG_TMA_INPUT,
       show (3#u8 = 2#u8) = False by decide, ↓reduceIte, WP.spec_ok]
-    have hidx_eq : idx_r = idx := by
-      have h1 := hget 1 (by simp)
-      have h1' : bytes.val[p.val]! = idx := by simpa [hp] using h1
-      simpa [getElem!_pos bytes.val p.val (by rw [hbl]; exact hp_lt'), hidx_r] using h1'
     refine ⟨end_u, by rw [hidx_eq], by simp [bindingWireLen]; omega, ?_⟩
     rw [hend, ← List.drop_drop, hdrop]
     simp

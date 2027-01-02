@@ -210,7 +210,7 @@ fn packing_plan(
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut params: Vec<PtxParam> = operands.iter().map(|(name, _)| pointer(name)).collect();
     params.push(pointer("p_out"));
-    let mut param_roles: Vec<FormalParamRole> = (0..operands.len() as u8).map(FormalParamRole::DeviceArg).collect();
+    let mut param_roles: Vec<FormalParamRole> = (0..operands.len() as u16).map(FormalParamRole::DeviceArg).collect();
     param_roles.push(FormalParamRole::DeviceRet(0));
     let formal_abi = FormalKernelAbi {
         scalar_rules: vec![crate::codegen::abi::ScalarParamRule::Any; param_roles.len()],

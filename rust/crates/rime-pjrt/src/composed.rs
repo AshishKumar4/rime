@@ -1071,6 +1071,28 @@ impl Maker<'_> {
 
     /// What a loop of `count` turns ends with that starts as `state`: `turn` adds to the body of a turn what it makes of
     /// the count, from 0, and of the state, which it says.
+    /// Execute a scalar region with control flow once for each input
+    /// coordinate. The body may capture other values, so use the same
+    /// loop construction and capture accounting as every counted loop.
+    pub(crate) fn map_scalars(
+        &mut self, operands: &[Value], result: Value, args: &[Value], body: Vec<Node>, returned: Value,
+    ) {
+        let shape = self.shape(result);
+        let count = shape.count() as u64;
+        let inputs: Vec<_> = operands.iter().map(|&v| self.reshape(v, &[count])).collect();
+        let seed = self.all(shape.element, &[count], 0);
+        let filled = self.counted(count, &[seed], |m, i, acc| {
+            for (&input, &argument) in inputs.iter().zip(args) {
+                let item = m.op(Op::DynamicSlice, &[input, i], m.values[input].element, &[1]);
+                m.becomes(item, argument);
+            }
+            m.nodes.extend(body);
+            let one = m.reshape(returned, &[1]);
+            vec![m.like(Op::DynamicUpdateSlice, &[acc[0], one, i])]
+        })[0];
+        self.becomes(filled, result);
+    }
+
     fn counted(&mut self, count: u64, state: &[Value], turn: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Vec<Value>) -> Vec<Value> {
         self.while_counted(count, state, |_, more, _| more, turn)
     }

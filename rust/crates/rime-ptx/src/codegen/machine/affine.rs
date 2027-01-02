@@ -2660,10 +2660,10 @@ struct Linear2D {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SymAtom {
-    Dim(u8, u8),
-    Div(u8, u8, u16),
-    CeilDiv(u8, u8, u32),
-    Sub(u8, u8, u32),
+    Dim(u16, u8),
+    Div(u16, u8, u16),
+    CeilDiv(u16, u8, u32),
+    Sub(u16, u8, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2851,7 +2851,7 @@ enum RegOrigin {
     SubFromConst { total: u128, sub_reg: u32 },
     SubFromConstRaw { total: u128, sub_reg: u32 },
     SubMul { minuend: u32, factor: u32, scale: u128 },
-    AddSymConst { arg: u8, dim: u8, add: u128 },
+    AddSymConst { arg: u16, dim: u8, add: u128 },
     SumLinear { row: u32, stride: u128, col: u32 },
     ScaledLinear { row: u32, stride: u128, col: u32, scale: u128 },
     LowBitsOf(u32),
@@ -3321,7 +3321,7 @@ impl AbsState {
         srcs: &[u32],
         is_const_bits: &[bool],
         is_wide_reg: &[bool],
-        valid_divs: &[(u8, u8, u16)],
+        valid_divs: &[(u16, u8, u16)],
     ) {
         let u32_max = u128::from(u32::MAX);
         let u64_max = u128::from(u64::MAX);
@@ -4655,9 +4655,9 @@ pub(crate) const fn effective_dim_rule(
 
 fn canon_arg_dim_walk(
     abi: &FormalKernelAbi,
-    mut arg: u8,
+    mut arg: u16,
     mut dim: u8,
-    seen: &mut Vec<(u8, u8)>,
+    seen: &mut Vec<(u16, u8)>,
 ) -> Result<SymAtom, u64> {
     while !seen.contains(&(arg, dim)) {
         seen.push((arg, dim));
@@ -4694,7 +4694,7 @@ fn canon_arg_dim_walk(
     Ok(SymAtom::Dim(arg, dim))
 }
 
-fn canon_arg_dim(abi: &FormalKernelAbi, arg: u8, dim: u8) -> Result<SymAtom, u64> {
+fn canon_arg_dim(abi: &FormalKernelAbi, arg: u16, dim: u8) -> Result<SymAtom, u64> {
     let mut seen = Vec::new();
     canon_arg_dim_walk(abi, arg, dim, &mut seen)
 }
@@ -5124,7 +5124,7 @@ pub(crate) fn verify_reduction_bounds_sound(
         }
     };
 
-    let valid_divs: Vec<(u8, u8, u16)> = abi
+    let valid_divs: Vec<(u16, u8, u16)> = abi
         .arg_specs
         .iter()
         .flat_map(|spec| {

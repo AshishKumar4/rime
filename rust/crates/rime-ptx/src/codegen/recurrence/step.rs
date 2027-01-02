@@ -2447,7 +2447,7 @@ fn plan_recurrence_step_staged_internal(
     abi.push_scalar_u32("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     abi.push_scalar_u32("p_steps", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
     if spec.last_only {
-        abi.alias(state_arg, u8::from(spec.has_output), false);
+        abi.alias(state_arg, u16::from(spec.has_output), false);
     }
     let planned = abi.finish_scalar(
         (spec.target_sm, spec.io_dtype.to_mma_dtype(), threads, layout.total_bytes, req.uses_pdl),

@@ -148,7 +148,7 @@ pub fn passes_for(
     before: &Loops,
     facts: &NvidiaTargetFacts,
 ) -> Result<Vec<Pass>, LoopsError> {
-    if !super::fits_buffer_abi(of.len(), of.len(), 0) {
+    if !super::fits_buffer_abi(of.len(), of.len()) {
         return Err(LoopsError::TooLarge);
     }
     let bytes = of.iter().map(|ty| ty.bytes()).sum();
@@ -299,6 +299,7 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     let registers = sorter.body.out.registers();
     // Its loops walk the line in shared memory (or stream fixed chunks in `BitonicMode::TopK`).
     let written = Written {
+        coordinate: None,
         body: sorter.body.out.finish(),
         registers,
         params,

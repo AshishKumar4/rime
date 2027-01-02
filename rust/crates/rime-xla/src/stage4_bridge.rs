@@ -1284,16 +1284,16 @@ pub(crate) fn certify_xla_launch_mapped(
     let mut local_aliases = Vec::new();
     for (local_r, &comp_res) in result_indices.iter().enumerate() {
         if let Some(&comp_op) = comp_op_of_res.get(&comp_res) {
-            let ret = u8::try_from(local_r).map_err(|_| {
+            let ret = u16::try_from(local_r).map_err(|_| {
                 XlaError::Verification(format!(
-                    "{family_label} local result index {local_r} exceeds u8::MAX"
+                    "{family_label} local result index {local_r} exceeds u16::MAX"
                 ))
             })?;
             for (local_a, &op_idx) in operand_indices.iter().enumerate() {
                 if op_idx == comp_op {
-                    let arg = u8::try_from(local_a).map_err(|_| {
+                    let arg = u16::try_from(local_a).map_err(|_| {
                         XlaError::Verification(format!(
-                            "{family_label} local operand index {local_a} exceeds u8::MAX"
+                            "{family_label} local operand index {local_a} exceeds u16::MAX"
                         ))
                     })?;
                     local_aliases.push((arg, ret));

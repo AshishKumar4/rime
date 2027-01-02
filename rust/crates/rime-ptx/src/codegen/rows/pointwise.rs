@@ -3150,15 +3150,15 @@ fn plan_mixed_sources_inner(
     // Identify which device arg carries `[R, ...]` and `[..., D]` (handles `explicit_n == 0`
     // together with `table_folded`, where `p_weights` is `[R_w, r]` and `p_query` is `[r, D]`,
     // so `p_state [R, D]` is the canonical row/col carrier).
-    let weights_arg: Option<u8> = if table_folded {
-        Some(u8::from(explicit_n > 0))
+    let weights_arg: Option<u16> = if table_folded {
+        Some(u16::from(explicit_n > 0))
     } else {
         None
     };
-    let row_dim_arg: u8 = if explicit_n > 0 || !table_folded {
+    let row_dim_arg: u16 = if explicit_n > 0 || !table_folded {
         0
     } else {
-        3 + u8::from(is_anchored) + u8::from(spec.has_known) + u8::from(spec.has_valid)
+        3 + u16::from(is_anchored) + u16::from(spec.has_known) + u16::from(spec.has_valid)
     };
     let eq_r = DimConstraint::EqArgDim { arg: row_dim_arg, dim: 0 };
     let (cols_dim, nd_dim, p_cols_rule) = if explicit_n > 0 {
@@ -3193,7 +3193,7 @@ fn plan_mixed_sources_inner(
     let mut scalar_rules = Vec::new();
     if explicit_n > 0 {
         params.push(PtxParam { name: "p_sources".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
@@ -3204,7 +3204,7 @@ fn plan_mixed_sources_inner(
     }
     if table_folded {
         params.push(PtxParam { name: "p_weights".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
@@ -3214,7 +3214,7 @@ fn plan_mixed_sources_inner(
         });
     }
     params.push(PtxParam { name: "p_query".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
     scalar_rules.push(ScalarParamRule::Any);
     arg_specs.push(FormalBufferSpec {
         dtype_mask: f32_mask,
@@ -3229,7 +3229,7 @@ fn plan_mixed_sources_inner(
         same_dtype_as_arg: None,
     });
     params.push(PtxParam { name: "p_starts".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
     scalar_rules.push(ScalarParamRule::Any);
     arg_specs.push(FormalBufferSpec {
         dtype_mask: f32_mask,
@@ -3240,7 +3240,7 @@ fn plan_mixed_sources_inner(
 
     if is_anchored {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
@@ -3257,7 +3257,7 @@ fn plan_mixed_sources_inner(
     }
     if spec.has_known {
         params.push(PtxParam { name: "p_known".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
@@ -3274,7 +3274,7 @@ fn plan_mixed_sources_inner(
     }
     if spec.has_valid {
         params.push(PtxParam { name: "p_valid".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
@@ -3284,11 +3284,11 @@ fn plan_mixed_sources_inner(
         });
     }
     let has_state = spec.shifted || opts.last_partial;
-    let state_arg_idx = has_state.then_some(arg_specs.len() as u8);
+    let state_arg_idx = has_state.then_some(arg_specs.len() as u16);
     if has_state {
         let state_is_carrier = explicit_n == 0 && table_folded;
         params.push(PtxParam { name: "p_state".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
@@ -3303,7 +3303,7 @@ fn plan_mixed_sources_inner(
     }
     if opts.last_partial {
         params.push(PtxParam { name: "p_anchor".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
@@ -3315,11 +3315,11 @@ fn plan_mixed_sources_inner(
 
     let io_same = same_src_dtype.or(state_arg_idx);
     let mut ret_specs = Vec::new();
-    let mut dq_ret_idx = 0u8;
+    let mut dq_ret_idx = 0u16;
     if !opts.backward {
         let out_mask = if spec.shifted { io_mask } else { f32_mask };
         params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec {
             dtype_mask: out_mask,
@@ -3329,7 +3329,7 @@ fn plan_mixed_sources_inner(
         });
         if opts.emit_stream {
             params.push(PtxParam { name: "p_stream_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: out_mask,
@@ -3342,7 +3342,7 @@ fn plan_mixed_sources_inner(
         // Backward cotangent inputs.
         let dout_mask = if spec.shifted { io_mask } else { f32_mask };
         params.push(PtxParam { name: "p_dout".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: dout_mask,
@@ -3352,7 +3352,7 @@ fn plan_mixed_sources_inner(
         });
         if opts.emit_stream {
             params.push(PtxParam { name: "p_dstream".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: dout_mask,
@@ -3364,7 +3364,7 @@ fn plan_mixed_sources_inner(
         // Backward cotangent outputs.
         if explicit_n > 0 {
             params.push(PtxParam { name: "p_dsources".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: io_mask,
@@ -3373,7 +3373,7 @@ fn plan_mixed_sources_inner(
                 same_dtype_as_arg: Some(0),
             });
         }
-        dq_ret_idx = ret_specs.len() as u8;
+        dq_ret_idx = ret_specs.len() as u16;
         params.push(PtxParam { name: "p_dquery".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(dq_ret_idx));
         scalar_rules.push(ScalarParamRule::Any);
@@ -3393,7 +3393,7 @@ fn plan_mixed_sources_inner(
             }
         });
         params.push(PtxParam { name: "p_dstarts".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
@@ -3403,7 +3403,7 @@ fn plan_mixed_sources_inner(
         });
         if is_anchored {
             params.push(PtxParam { name: "p_dbias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(if table_folded {
                 FormalBufferSpec {
@@ -3429,7 +3429,7 @@ fn plan_mixed_sources_inner(
         }
         if spec.has_known {
             params.push(PtxParam { name: "p_dknown".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: f32_mask,
@@ -3440,7 +3440,7 @@ fn plan_mixed_sources_inner(
         }
         if has_state {
             params.push(PtxParam { name: "p_dstate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: io_mask,
@@ -3451,7 +3451,7 @@ fn plan_mixed_sources_inner(
         }
         if opts.last_partial {
             params.push(PtxParam { name: "p_danchor".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: io_mask,
@@ -3462,7 +3462,7 @@ fn plan_mixed_sources_inner(
         }
         if opts.want_dweights {
             params.push(PtxParam { name: "p_dweights".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: f32_mask,

@@ -463,7 +463,7 @@ impl RowLaunch {
     ) -> Result<PlannedRowKernel, RowSpecError> {
         let (ra, ca) = side_slice_anchors(sides)?;
         let extent = |(idx, dim, div): RowAnchor| {
-            u8::try_from(idx).map(|arg| Extent::divided(arg, dim, div)).map_err(|_| RowSpecError::InvalidChainConfig)
+            u16::try_from(idx).map(|arg| Extent::divided(arg, dim, div)).map_err(|_| RowSpecError::InvalidChainConfig)
         };
         let (rows, cols) = (extent(ra)?, extent(ca)?);
         let any = DimConstraint::AnyPos;
@@ -479,7 +479,7 @@ impl RowLaunch {
         }
         let mut partial = None;
         for (i, (kind, dtype)) in outputs.enumerate() {
-            let idx = u8::try_from(i).map_err(|_| RowSpecError::InvalidChainConfig)?;
+            let idx = u16::try_from(i).map_err(|_| RowSpecError::InvalidChainConfig)?;
             let (mut r, mut c) = (rows.whole(), Some(cols.whole()));
             let mut parts = None;
             match kind {
@@ -514,7 +514,7 @@ impl RowLaunch {
                         _ => false,
                     };
                     if side.index.row == Axis::Block(1) && same && buffer_dtype(side.dtype) == dtype {
-                        abi.alias(arg as u8, idx, false);
+                        abi.alias(arg as u16, idx, false);
                     }
                 }
             }

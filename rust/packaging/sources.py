@@ -14,6 +14,8 @@ ALGEBRA = "RIME_ALGEBRA_SOURCE_DIGEST"
 class Inventory:
     def __init__(self, repo: Path):
         self.repo = repo
+        workspace = tomllib.loads((repo / "rust/Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        self.workspace_deps = workspace.get("dependencies", {})
         self.crates: dict[str, Path] = {}
         self.manifests: dict[str, dict] = {}
         for path in sorted((repo / "rust/crates").glob("*/Cargo.toml")):
@@ -55,14 +57,33 @@ class Inventory:
         return frozenset(crate for crate in self.crates if crate != "rime-py"
                          and re.search(rf"\b{crate.replace('-', '_')}::", self.files[path]))
 
-    def dependencies(self, roots: set[str]) -> set[str]:
+    def dependencies(self, roots: set[str], *, compiler: bool = True) -> set[str]:
+        """Follow package identities, including target-specific and renamed Cargo dependencies.
+
+        For the algebra build omit only optional direct dependencies enabled
+        exclusively by the compiler feature. New mandatory dependencies
+        and shared features are inputs without a source-code heuristic.
+        """
         used = set(roots)
         left = list(used)
         while left:
-            manifest = self.manifests[left.pop()]
+            name = left.pop()
+            manifest = self.manifests[name]
+            excluded: set[str] = set()
+            if not compiler and name == "rime-py":
+                features = manifest["features"]
+                excluded.update(item[4:] for item in features["compiler"] if item.startswith("dep:"))
+                for feature, items in features.items():
+                    if feature != "compiler":
+                        excluded.difference_update(item.removeprefix("dep:").partition("/")[0] for item in items)
             for table in (manifest, *manifest.get("target", {}).values()):
                 for kind in ("dependencies", "build-dependencies"):
                     for key, spec in table.get(kind, {}).items():
+                        if isinstance(spec, dict):
+                            if key in excluded and spec.get("optional"):
+                                continue
+                            if spec.get("workspace"):
+                                spec = self.workspace_deps[key]
                         dep = spec.get("package", key) if isinstance(spec, dict) else key
                         if dep in self.crates and dep not in used:
                             left.append(dep)
@@ -86,16 +107,15 @@ class Inventory:
         inventory = Path(__file__).resolve()
         shared.add(inventory)
         full = self.dependencies({"rime-py"})
-        # Cargo declares the algebra dependency roots. Select extension
-        # modules backed entirely by that graph, including shared helpers.
-        roots = self.manifests["rime-py"]["package"]["metadata"]["rime"]["algebra"]
-        algebra = self.dependencies(set(roots))
-        py = self.crates["rime-py"]
+        # The no-default-features build compiles the whole binding tree
+        # outside src/compiler. Cargo checks that no required dependency
+        # or shared module can live exclusively behind that feature.
+        algebra = self.dependencies({"rime-py"}, compiler=False) - {"rime-py"}
+        compiler_root = self.crates["rime-py"] / "src" / "compiler"
         algebra_files = {
-            self.repo / path for path in self.files
-            if all(self.taken_from(part) <= algebra for part in self.closure(path))
+            path for path in self.files_for_crate("rime-py")
+            if not path.is_relative_to(compiler_root)
         }
-        algebra_files.update((py / "Cargo.toml", py / "build.rs"))
         return {
             FULL: shared.union(*(self.files_for_crate(crate) for crate in full)),
             ALGEBRA: shared.union(algebra_files, *(self.files_for_crate(crate) for crate in algebra)),

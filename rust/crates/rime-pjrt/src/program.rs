@@ -5586,7 +5586,7 @@ impl Builder {
                     )))
                 }
             }
-            op if op.is_scalar_elementwise()
+            op if op.is_scalar_elementwise() || op.map_body().is_some()
                 || matches!(op, Op::Place(_) | Op::Constrain(_) | Op::PropagationBarrier { .. }) =>
             {
                 // Elementwise ops are padding-safe: propagate dynamic dims from matching-rank operands.
@@ -5827,6 +5827,10 @@ impl Builder {
                     };
                     in_logical.push(sz);
                 }
+                // Equal contiguous products delimit independent groups.
+                // A group can infer one missing extent from its input
+                // volume. Other groups may contain independent variables.
+                let groups = reshape_groups(&in_dims, &out_dims);
                 let mut out_logical = Vec::with_capacity(out_dims.len());
                 for (d, &bound) in out_dims.iter().enumerate() {
                     let is_dyn = out_flags.get(d).copied().unwrap_or(false);
@@ -5834,24 +5838,28 @@ impl Builder {
                         sv_sz
                     } else if !is_dyn {
                         self.emit_s32_const(bound as i64, &mut prefix)
-                    } else if out_dyn.len() == 1 {
-                        // Derive single unknown dynamic output dim as `prod(in_logical) / static_out_prod`.
-                        let mut prod = self.emit_s32_const(1, &mut prefix);
-                        for &isz in &in_logical {
-                            prod = self.emit_s32_binary(Binary::Multiply, prod, isz, &mut prefix);
-                        }
-                        let other_prod: u64 = out_dims
-                            .iter()
-                            .enumerate()
-                            .filter(|&(k, _)| k != d)
-                            .map(|(_, &v)| v)
-                            .product();
-                        let div_c = self.emit_s32_const(other_prod.max(1) as i64, &mut prefix);
-                        self.emit_s32_binary(Binary::Divide, prod, div_c, &mut prefix)
                     } else {
-                        return Err(Error::unimplemented(
-                            "reshape with multiple unknown dynamic output extents",
-                        ));
+                        let (input, output) = if out_dyn.len() == 1 {
+                            (0..in_dims.len(), 0..out_dims.len())
+                        } else {
+                            groups.iter().find(|(_, out)| out.contains(&d)).cloned()
+                                .ok_or_else(|| Error::invalid("dynamic reshape needs an explicit result shape"))?
+                        };
+                        if out_dyn.iter().any(|&other| other != d && output.contains(&other)) {
+                            return invalid("multiple unknown extents in one reshape group require an explicit result shape");
+                        }
+                        let mut volume = self.emit_s64_const(1, &mut prefix);
+                        for &value in &in_logical[input] {
+                            let wide = self.ensure_s64(value, &mut prefix);
+                            volume = self.emit_s64_binary(Binary::Multiply, volume, wide, &mut prefix);
+                        }
+                        let static_dims = output.filter(|&i| i != d).map(|i| out_dims[i]).product::<u64>();
+                        if static_dims == 0 {
+                            return invalid("zero-volume reshape needs an explicit dynamic extent");
+                        }
+                        let divisor = self.emit_s64_const(static_dims as i64, &mut prefix);
+                        let inferred = self.emit_s64_binary(Binary::Divide, volume, divisor, &mut prefix);
+                        self.ensure_s32(inferred, &mut prefix)
                     };
                     if is_dyn {
                         self.dim_sizes.insert((res, d), sz);
@@ -8277,28 +8285,19 @@ impl Builder {
         let upd_slice = self.fresh_value(win_sh.clone());
         b_nodes.push(Node { op: Op::Reshape, operands: vec![upd_sl], results: vec![upd_slice], captures: Vec::new() });
 
-        let mut scalar_bcasts = HashMap::new();
-        let mut visiting = vec![comb_body];
-        let comb_clone = self.bodies[comb_body].clone();
-        let lifted = lift_scalar_body_values(
-            &mut self.values,
-            &self.bodies,
-            &self.functions,
-            &comb_clone,
-            &[old_slice, upd_slice],
-            &win_dims,
-            &mut scalar_bcasts,
-            &mut visiting,
-            &mut b_nodes,
-            &mut |_, _| {},
-        )?;
-        let Some(mut comb_outs) = lifted else {
-            return Err(Error::unimplemented("stablehlo.scatter with non-elementwise combiner"));
-        };
-        if comb_outs.len() != 1 {
-            return invalid("stablehlo.scatter combiner must return one value");
+        // Both Scatter and Map invoke a scalar region on congruent
+        // windows. Lower them together, after resolving nested calls.
+        let combiner = &self.bodies[comb_body];
+        if combiner.args.len() != 2 || combiner.results.len() != 1 {
+            return invalid("stablehlo.scatter combiner requires two inputs and one result");
         }
-        let combined = comb_outs.remove(0);
+        let combined = self.fresh_value(win_sh.clone());
+        b_nodes.push(Node {
+            op: Op::Region(Box::new(Region::Map(comb_body))),
+            operands: vec![old_slice, upd_slice],
+            results: vec![combined],
+            captures: Vec::new(),
+        });
         let written = self.fresh_value(win_sh);
         b_nodes.push(Node {
             op: Op::Select,
@@ -8643,6 +8642,31 @@ fn manual_axes_valid(inputs: &[Sharding], outputs: &[Sharding], manual: &[Axis])
         .all(|dim| dim.axes.is_sorted_by_key(|axis| !is_own(axis)))
 }
 
+/// Partition a reshape at common physical element boundaries. Size-one
+/// axes that follow a boundary belong to the next contiguous group.
+fn reshape_groups(input: &[u64], output: &[u64]) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let (mut i, mut j) = (0, 0);
+    let mut groups = Vec::new();
+    while i < input.len() || j < output.len() {
+        let (start, dest) = (i, j);
+        let (mut a, mut b) = (1u64, 1u64);
+        loop {
+            if i < input.len() && (a <= b || j == output.len()) {
+                a *= input[i];
+                i += 1;
+            } else if j < output.len() {
+                b *= output[j];
+                j += 1;
+            } else {
+                return groups;
+            }
+            if a == b && (i > start || i == input.len()) && (j > dest || j == output.len()) { break; }
+        }
+        groups.push((start..i, dest..j));
+    }
+    groups
+}
+
 /// Recursively lifts a scalar `Body` (inlining scalar `Op::Call` callees and broadcasting
 /// captured outer scalars) onto `target_dims`, returning one lifted value per `body.results` entry.
 /// Shared by `stablehlo.map` lowering and bounded-dynamic `Op::Reduce` post-init application.
@@ -8827,6 +8851,7 @@ fn lower_maps_in_body(
             let mut visiting = vec![map_body];
             let origins = &mut program.origins;
             let no_fusions = &mut program.no_fusion;
+            let before = program.values.len();
             let lifted_res = if program.bodies[map_body].results.len() == 1 {
                 lift_scalar_body_values(
                     &mut program.values,
@@ -8861,7 +8886,29 @@ fn lower_maps_in_body(
                     captures: Vec::new(),
                 });
             } else {
-                next.push(node);
+                for value in before..program.values.len() {
+                    origins.remove(&value);
+                    no_fusions.remove(&value);
+                }
+                program.values.truncate(before);
+                let body = program.bodies[map_body].clone();
+                let [ret] = body.results[..] else { return invalid("map region must return a scalar") };
+                if body.args.len() != node.operands.len() { return invalid("map arity mismatch") }
+                let args: Vec<_> = body.args.iter().map(|&a| {
+                    let index = program.values.len();
+                    program.values.push(program.values[a].clone());
+                    index
+                }).collect();
+                let names = body.args.into_iter().zip(args.iter().copied()).collect();
+                let copied = copier.get_or_insert_with(|| crate::flat::Copier::new(program))
+                    .copy(program, &body.nodes, names);
+                let ret = copied.names.get(&ret).copied().unwrap_or(ret);
+                let mut maker = crate::composed::Maker {
+                    values: &mut program.values, bodies: &mut program.bodies, nodes: Vec::new(),
+                };
+                maker.map_scalars(&node.operands, map_res, &args, copied.nodes, ret);
+                next.extend(maker.nodes);
+                if no_fusion { program.no_fusion.extend(before..program.values.len()); }
             }
         }
     }

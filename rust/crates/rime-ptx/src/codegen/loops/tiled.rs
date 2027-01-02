@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use rime_facts::TargetSm;
+use rime_schedule::dynamic_work::{WorkLaunch, WorkSource};
 use rime_schedule::ir::{
     BufferId, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, PrecisionMode,
     ScalarDType, ScheduleOp, TargetCapabilities, TensorView,
@@ -1397,11 +1398,22 @@ pub(super) struct TileX {
     pub step: u64,
 }
 
+fn prepared(
+    active: &mut std::borrow::Cow<'_, TiledProgram>, caps: TargetCapabilities,
+) -> Result<(rime_schedule::verify::VerifiedReport, Option<Loops>), ScheduleLowerError> {
+    let (report, plan) = TiledProgram::prepare_access(
+        active, caps, ScheduleLowerError::Verify, ScheduleLowerError::OpContract,
+    )?;
+    validate_tiled_program_with_access_plan(active.as_ref(), Some(&plan))?;
+    Ok((report, tiled_program_to_loops(active.as_ref())?))
+}
+
 fn emit_schedule(
     program: &TiledProgram, loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism, launch: LoopsLaunch,
 ) -> Result<Option<GeneratedKernel>, EmitError<LoopsError>> {
     let mut tile = None;
-    if matches!(launch.dynamic_work, Some(DynamicWorkGate::Word | DynamicWorkGate::Header(_))) {
+    if let Some(DynamicWorkGate::Header(work)) = launch.dynamic_work {
+        if work.axis != GridAxis::X { return Ok(None); }
         let schedule = &program.schedule;
         if program.grid_remap != GridRemap::Identity || schedule.cluster != [1, 1, 1] {
             // Remapped/clustered x uses the native schedule's physical prologue.
@@ -1449,25 +1461,11 @@ impl LoopsTiledLowerer {
         parallel: Parallelism,
         launch: LoopsLaunch,
     ) -> Result<Option<GeneratedKernel>, EmitError<LoopsError>> {
-        let Some(caps) = target_caps_for(&facts) else {
-            return Ok(None);
-        };
-        let mut active = program
-            .normalize_zero_trip_loops()
-            .map_err(|e| LoopsError::Malformed(format!("tiled schedule normalize failed: {e:?}")))?;
-        let (_, access_plan) = TiledProgram::prepare_access(
-            &mut active,
-            caps,
-            |e| LoopsError::Malformed(format!("tiled schedule verify failed: {e:?}")),
-            |e| LoopsError::Malformed(format!("tiled schedule contract failed: {e}")),
-        )?;
-        validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
-            .map_err(|e| LoopsError::Malformed(format!("tiled program validation failed: {e}")))?;
-        let Some(loops) = tiled_program_to_loops(active.as_ref())
-            .map_err(|e| LoopsError::Malformed(format!("tiled program lowering failed: {e}")))?
-        else {
-            return Ok(None);
-        };
+        let Some(caps) = target_caps_for(&facts) else { return Ok(None) };
+        let mut active = program.normalize_zero_trip_loops().map_err(ScheduleLowerError::Verify)
+            .map_err(|e| LoopsError::Malformed(e.to_string()))?;
+        let (_, loops) = prepared(&mut active, caps).map_err(|e| LoopsError::Malformed(e.to_string()))?;
+        let Some(loops) = loops else { return Ok(None) };
         emit_schedule(active.as_ref(), &loops, facts, parallel, launch)
     }
 
@@ -1486,21 +1484,14 @@ impl LoopsTiledLowerer {
         let mut active = program
             .normalize_zero_trip_loops()
             .map_err(ScheduleLowerError::Verify)?;
-        let (report, access_plan) = TiledProgram::prepare_access(
-            &mut active,
-            caps,
-            ScheduleLowerError::Verify,
-            ScheduleLowerError::OpContract,
-        )?;
-        validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))?;
-        if let Some(loops) = tiled_program_to_loops(active.as_ref())? {
+        let (report, loops) = prepared(&mut active, caps)?;
+        if let Some(loops) = loops {
             let facts = NvidiaTargetFacts::for_sm(target)
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
             let parallel = Parallelism::of(&facts)
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
             let loops_launch = LoopsLaunch {
-                dynamic_work: launch.dynamic_work.map(DynamicWorkGate::Header),
-                logical_prefix: false,
+                dynamic_work: launch.dynamic_work.map(|binding| DynamicWorkGate::Header(WorkLaunch::tiles(WorkSource::Header(binding)))),
                 uses_pdl: launch.uses_pdl,
             };
             if let Some(generated) = emit_schedule(active.as_ref(), &loops, facts, parallel, loops_launch)
@@ -1913,7 +1904,7 @@ mod tests {
         assert!(LoopsTiledLowerer.lower_tiled(&bad_side_prog, &sm).is_err());
 
         // 9. DynamicWorkHeader gating + PDL on BOTH `LoopsTiledLowerer::lower_tiled_with_launch`
-        //    (`p_dyn_hdr` ABI) and `emit_planned_with_launch` (`DynamicWorkGate::Word`, unlimited
+        //    (`p_dyn_hdr` ABI) and `emit_planned_with_launch` (bound stage word, unlimited
         //    per-stage limits): active CTAs compute exact results while gated-off CTAs leave zeroed
         //    tail tiles untouched, and `griddepcontrol` PDL producer/consumer roles verify cleanly.
         use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader};
@@ -1939,7 +1930,7 @@ mod tests {
             &big_loops,
             facts,
             parallel,
-            LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: true, ..Default::default() },
+            LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Bound { projection: None, results: rime_schedule::dynamic_work::ResultExtent::Full }), uses_pdl: true },
         )
         .expect("emit gated Word loops with PDL");
         gated_word.verify_emission().unwrap();
@@ -2005,7 +1996,7 @@ mod tests {
             let binding = DynamicWorkBinding::global_tiles();
             let generated = LoopsTiledLowerer::emit_planned_tiled_with_launch(
                 &tiled, facts, parallel, LoopsLaunch {
-                    dynamic_work: Some(DynamicWorkGate::Header(binding)), ..Default::default()
+                    dynamic_work: Some(DynamicWorkGate::Header(WorkLaunch::tiles(WorkSource::Header(binding)))), ..Default::default()
                 }
             ).unwrap().unwrap();
             let lowered = LoopsTiledLowerer.lower_tiled_with_launch(&tiled, sm,
@@ -2024,6 +2015,37 @@ mod tests {
             .expect("lift big loops")
             .expect("eligible 1D TiledProgram");
         assert_eq!(tp_big.schedule.grid, [gx, 1, 1]);
+        // Replay the same capacity with partial, idle and early-exit
+        // prefixes. Active results must never clear inactive storage.
+        let work = WorkLaunch::rows(std::num::NonZeroU32::new(1024).unwrap()).active_only();
+        let prefix = LoopsTiledLowerer::emit_planned_tiled_with_launch(
+            &tp_big, facts, parallel, LoopsLaunch {
+                dynamic_work: Some(DynamicWorkGate::Header(work)), uses_pdl: true,
+            }
+        ).unwrap().unwrap();
+        assert!(prefix.formal_abi.zeroed_ret_indices.is_empty());
+        let domain = super::super::loop_domain(1, gx).unwrap();
+        let entry = &prefix.module.kernels[0];
+        let params: Vec<_> = entry.params.iter().enumerate().map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i))).collect();
+        for (rows, enabled, early) in [(0, true, false), (1025, true, false), (4096, false, false), (4096, true, true)] {
+            let mut hdr = DynamicWorkHeader::new();
+            hdr.active_rows = rows;
+            if !enabled { hdr.flags = 0; }
+            if early {
+                hdr.flags |= rime_schedule::dynamic_work::DYN_FLAG_EARLY_EXIT_ENABLED;
+                hdr.early_exit_flag = 1;
+            }
+            let active = domain.replay(work, &hdr, &[], &[], &[]).unwrap();
+            let result = try_run_ptx_stmts(
+                entry.body.stmts().unwrap(), None, [domain.workers(), 1, 1], [1; 3],
+                prefix.formal_abi.required_block[0], prefix.smem_bytes, &params,
+                vec![to_f32_bytes(&x_big), vec![0xac; n_big as usize * 4], hdr.to_le_bytes().to_vec()],
+            ).unwrap();
+            for (i, word) in result.buffers[1].chunks_exact(4).enumerate() {
+                let expected = if i < active.tiles() as usize * 1024 { (x_big[i] + 1.).to_le_bytes() } else { [0xac; 4] };
+                assert_eq!(word, expected);
+            }
+        }
         let lowered_gated = LoopsTiledLowerer
             .lower_tiled_with_launch(
                 &tp_big,

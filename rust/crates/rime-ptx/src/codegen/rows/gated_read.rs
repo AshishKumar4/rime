@@ -382,7 +382,7 @@ fn plan_gated_read_inner(
         });
     } else {
         params.push(PtxParam { name: "p_dread".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec {
             dtype_mask: out_mask,
@@ -392,7 +392,7 @@ fn plan_gated_read_inner(
         });
         if spec.has_other {
             params.push(PtxParam { name: "p_other".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: io_mask,

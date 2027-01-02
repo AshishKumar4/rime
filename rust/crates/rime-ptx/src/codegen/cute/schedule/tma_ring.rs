@@ -72,7 +72,7 @@ impl TmaViewPlan {
     }
 
     /// Derives the exact `FormalTmaExpectation` matching this descriptor's PTX issue box & swizzle.
-    pub(super) fn expectation(&self, param_index: u8) -> Result<FormalTmaExpectation, ScheduleLowerError> {
+    pub(super) fn expectation(&self, param_index: u16) -> Result<FormalTmaExpectation, ScheduleLowerError> {
         let box_rows = if self.row_wise { 1 } else { self.outer_rows };
         if self.rank == 4 {
             let mma_dt = match self.data_type {

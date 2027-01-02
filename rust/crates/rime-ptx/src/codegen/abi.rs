@@ -24,10 +24,14 @@ pub const CUDA_MAX_GRID_Y: u32 = 65_535;
 pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
-const ABI_VERSION: u8 = 6;
-/// Maximum kernel parameters in `FormalKernelAbi` (matches CUDA's universal 4,096B `.param` space:
-/// up to 255 `DeviceArg(u8)` + 255 `DeviceRet(u8)` + scalars <= 512 slots).
-pub const MAX_KERNEL_PARAMS: usize = 512;
+const ABI_VERSION: u8 = 7;
+mod params;
+pub use params::CUDA_PARAMETER_BYTES;
+
+/// Address parameters use the target's 64-bit pointer representation.
+pub const fn pointer_slots() -> usize {
+    CUDA_PARAMETER_BYTES as usize / size_of::<u64>()
+}
 
 /// Verified Programmatic Dependent Launch (PDL) roles for one CUDA kernel entry point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -215,7 +219,7 @@ pub const fn swizzle_mode_to_tma_swizzle(swz: SwizzleMode) -> TmaSwizzle {
 /// Exact hardware TMA descriptor contract bound to one `TmaInput`/`TmaOutput` kernel parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormalTmaExpectation {
-    pub param_index: u8,
+    pub param_index: u16,
     pub rank: u8,
     pub data_type: TmaDataType,
     pub box_dim: [u32; 5],
@@ -229,7 +233,7 @@ pub struct FormalTmaExpectation {
 /// for an explicit `TmaDataType` (used for both `TmaInput` and `TmaOutput` descriptors such as
 /// F32/BF16/F16/FP8 TMA stores).
 pub fn derive_expected_tma_spec_with_dtype(
-    param_index: u8,
+    param_index: u16,
     rank: u8,
     outer_box: u32,
     inner_box: u32,
@@ -265,7 +269,7 @@ pub fn derive_expected_tma_spec_with_dtype(
 /// so launch-time TMA descriptor checks verify copy box, encoding, element stride, swizzle,
 /// interleave, and OOB fill directly against what the emitted PTX expects.
 pub fn derive_expected_tma_spec(
-    param_index: u8,
+    param_index: u16,
     rank: u8,
     outer_box: u32,
     inner_box: u32,
@@ -283,7 +287,7 @@ pub fn derive_expected_tma_spec(
 /// The map of a head's rows of `[B, S, H, D]` (rank 4): `rows` tokens of one head, `inner_box` wide, which lands in shared
 /// memory as the box of `[BH, S, D]` does (`derive_expected_tma_spec`).
 pub fn derive_expected_head_tma_spec(
-    param_index: u8,
+    param_index: u16,
     rows: u32,
     inner_box: u32,
     mma_dtype: MmaDType,
@@ -326,15 +330,31 @@ pub const fn logical_pack_factor(buf_dtype: BufferDType, subbyte_fp4: bool) -> u
 /// Formal role and buffer index bound to one PTX `.param` slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FormalParamRole {
-    DeviceArg(u8),
-    DeviceRet(u8),
-    TmaInput(u8),
-    TmaOutput(u8),
+    DeviceArg(u16),
+    DeviceRet(u16),
+    TmaInput(u16),
+    TmaOutput(u16),
     ScalarU32,
     ScalarU64,
     ScalarF32,
     ScalarF64,
-    Scratch(u8),
+    Scratch(u16),
+}
+
+/// Packed PTX argument footprint. A successful result also proves
+/// that the parameter count fits a u16, even for all 32-bit scalars.
+pub fn parameter_bytes(roles: impl IntoIterator<Item = FormalParamRole>) -> Option<u16> {
+    roles.into_iter().try_fold(0, |used, role| {
+        use FormalParamRole::*;
+        let (size, alignment) = match role {
+            ScalarU32 | ScalarF32 => (4, 4),
+            DeviceArg(_) | DeviceRet(_) | Scratch(_) | ScalarU64 | ScalarF64 => (8, 8),
+            TmaInput(_) | TmaOutput(_) => (
+                super::tma::TMA_DESCRIPTOR_BYTES as u16, super::tma::TMA_DESCRIPTOR_ALIGN as u16,
+            ),
+        };
+        params::parameter_end(used, size, alignment)
+    })
 }
 
 impl FormalParamRole {
@@ -375,14 +395,14 @@ impl FormalParamRole {
 pub enum ScratchFactor {
     One,
     Fixed(u64),
-    ArgDim { arg: u8, dim: u8 },
-    CeilDivArgDim { arg: u8, dim: u8, div: u32 },
-    RetDim { ret: u8, dim: u8 },
+    ArgDim { arg: u16, dim: u8 },
+    CeilDivArgDim { arg: u16, dim: u8, div: u32 },
+    RetDim { ret: u16, dim: u8 },
     GridDim(u8),
     /// The product of `count` of an argument's dims from `first`: whole rows of it, each of its own.
-    ArgDims { arg: u8, first: u8, count: u8 },
+    ArgDims { arg: u16, first: u8, count: u8 },
     /// An argument dimension minus a constant positive offset (e.g. `offsets.len() - 1 = groups`).
-    SubArgDim { arg: u8, dim: u8, sub: u32 },
+    SubArgDim { arg: u16, dim: u8, sub: u32 },
 }
 
 /// Formal contract on one kernel-declared scratch buffer view (`FormalParamRole::Scratch(idx)`).
@@ -566,33 +586,33 @@ pub enum DimConstraint {
     MultipleOf(u32),
     LogicalMultipleOf(u32),
     LogicalFixed(u64),
-    EqArgDim { arg: u8, dim: u8 },
-    DivArgDim { arg: u8, dim: u8, div: u16 },
-    MulDivArgDim { arg: u8, dim: u8, mul: u16, div: u16 },
-    EqRetDim { ret: u8, dim: u8 },
+    EqArgDim { arg: u16, dim: u8 },
+    DivArgDim { arg: u16, dim: u8, div: u16 },
+    MulDivArgDim { arg: u16, dim: u8, mul: u16, div: u16 },
+    EqRetDim { ret: u16, dim: u8 },
     AtLeast(u32),
     /// Exact `val >= min && val % mul == 0` (e.g., grouped router `E >= G * min_per_group` with `E % G == 0`).
     AtLeastMultipleOf { min: u32, mul: u32 },
     /// Exact `val == arg[arg].dim[dim] + add` (e.g., `offsets[G + 1]` in grouped GEMM).
-    AddArgDim { arg: u8, dim: u8, add: u16 },
+    AddArgDim { arg: u16, dim: u8, add: u16 },
     /// Exact `logical(arg[arg].dim[dim])` divisible by `div` and `val == logical / div`
     /// (works identically for packed `U8` and native `F4E2M1Fn` block-scaled inputs).
-    LogicalDivArgDim { arg: u8, dim: u8, div: u16 },
+    LogicalDivArgDim { arg: u16, dim: u8, div: u16 },
     /// Exact `arg[arg].dim[dim] > sub` and `val == (arg[arg].dim[dim] - sub) * mul`
     /// (e.g., `dW[splits * G, N, K]` where `G = offsets.len() - 1`).
-    SubMulArgDim { arg: u8, dim: u8, sub: u16, mul: u16 },
+    SubMulArgDim { arg: u16, dim: u8, sub: u16, mul: u16 },
     /// Exact `val == ceil(arg[arg].dim[dim] / div)` (e.g., vocab-tiled `LinearCe` summaries
     /// `[ceil(V / tile_n), M]`).
-    CeilDivArgDim { arg: u8, dim: u8, div: u16 },
+    CeilDivArgDim { arg: u16, dim: u8, div: u16 },
     /// Exact `val > 0 && arg[arg].dim[dim] > 0 && val % arg[arg].dim[dim] == 0`
     /// (e.g., routed decode `routes[M_out]` requiring integral positive `slots = M_out / M_src`).
-    MultipleOfArgDim { arg: u8, dim: u8 },
+    MultipleOfArgDim { arg: u16, dim: u8 },
     /// Exact `val == ceil(logical(arg[arg].dim[dim]) / div)` (e.g., tiled block-scale K tiles
     /// `ceil((K / blk) / 4)` working uniformly for packed `U8` FP4 and `F8E4M3Fn` inputs).
-    LogicalCeilDivArgDim { arg: u8, dim: u8, div: u16 },
+    LogicalCeilDivArgDim { arg: u16, dim: u8, div: u16 },
     /// Exact `val == ceil(arg[arg].dim[dim] / div) * mul` (e.g., a chunked recurrence's states
     /// `[BH, ceil(T / C) * Dk, Bv]`, a state of `Dk` rows each chunk of a sequence ending in a tail).
-    CeilDivMulArgDim { arg: u8, dim: u8, div: u16, mul: u16 },
+    CeilDivMulArgDim { arg: u16, dim: u8, div: u16, mul: u16 },
 }
 
 /// Formal contract on one operand or result buffer.
@@ -603,18 +623,18 @@ pub struct FormalBufferSpec {
     pub rank: Option<u8>,
     pub dims: [DimConstraint; 5],
     /// When `Some(arg_i)`, this buffer's `BufferDType` must exactly equal `arg_contracts[arg_i].dtype`.
-    pub same_dtype_as_arg: Option<u8>,
+    pub same_dtype_as_arg: Option<u16>,
 }
 
 /// Validation rule for one scalar `.param` binding (parallel to `FormalKernelAbi::param_roles`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScalarParamRule {
     Any,
-    EqArgDim { arg: u8, dim: u8 },
-    EqArgDiv { arg: u8, dim: u8, div: u32 },
-    EqArgLogicalDiv { arg: u8, dim: u8, div: u32 },
+    EqArgDim { arg: u16, dim: u8 },
+    EqArgDiv { arg: u16, dim: u8, div: u32 },
+    EqArgLogicalDiv { arg: u16, dim: u8, div: u32 },
     /// Exact `val == arg[arg].dim[dim] - sub` (requiring `arg[arg].dim[dim] > sub`).
-    SubArgDim { arg: u8, dim: u8, sub: u32 },
+    SubArgDim { arg: u16, dim: u8, sub: u32 },
     /// Exact compile-time constant integer value.
     Fixed(u32),
 }
@@ -623,18 +643,18 @@ pub enum ScalarParamRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GridDimRule {
     Fixed(u32),
-    EqArgDim { arg: u8, dim: u8 },
-    CeilDivArgDim { arg: u8, dim: u8, div: u32, mul: u32 },
-    EqRetDim { ret: u8, dim: u8 },
+    EqArgDim { arg: u16, dim: u8 },
+    CeilDivArgDim { arg: u16, dim: u8, div: u32, mul: u32 },
+    EqRetDim { ret: u16, dim: u8 },
     /// Clamped tile grid `min(ceil(arg[arg].dim[dim] / div) * mul, max)` for grid-strided kernels.
-    CeilDivArgDimClamped { arg: u8, dim: u8, div: u32, mul: u32, max: u32 },
+    CeilDivArgDimClamped { arg: u16, dim: u8, div: u32, mul: u32, max: u32 },
 }
 
 /// Explicit buffer aliasing permission between operand `arg_index` and result `ret_index`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AliasRule {
-    pub arg_index: u8,
-    pub ret_index: u8,
+    pub arg_index: u16,
+    pub ret_index: u16,
     pub required: bool,
 }
 
@@ -659,7 +679,7 @@ pub struct FormalKernelAbi {
     pub allowed_aliases: Vec<AliasRule>,
     /// Output buffer indices that MUST be zero-initialized before every launch (e.g. Split-K
     /// `red.global.add.f32` accumulators).
-    pub zeroed_ret_indices: Vec<u8>,
+    pub zeroed_ret_indices: Vec<u16>,
     pub required_block: [u32; 3],
     pub required_cluster: [u32; 3],
     pub grid_rules: [GridDimRule; 3],
@@ -678,29 +698,19 @@ impl FormalKernelAbi {
             .collect()
     }
 
-    /// Validates that ABI table lengths fit the canonical `u8` wire counts (usable before PTX
-    /// emission binds `starts` and `ptx_blake3`).
+    /// Check the parameter segment before emission binds starts and PTX.
     pub fn validate_wire_counts(&self) -> Result<(), String> {
         if self.param_roles.len() != self.scalar_rules.len() {
             return Err("FormalKernelAbi param_roles/scalar_rules length mismatch".into());
         }
-        let max_params = if self.tma_expectations.is_empty() {
-            MAX_KERNEL_PARAMS
-        } else {
-            // `TmaParamExpectation::param_index` is encoded as `u8`.
-            u8::MAX as usize
-        };
-        if self.param_roles.is_empty()
-            || self.param_roles.len() > max_params
-            || self.tma_expectations.len() > u8::MAX as usize
-            || self.arg_specs.len() > u8::MAX as usize
-            || self.ret_specs.len() > u8::MAX as usize
-            || self.scratch_specs.len() > u8::MAX as usize
-            || self.allowed_aliases.len() > u8::MAX as usize
-            || self.zeroed_ret_indices.len() > u8::MAX as usize
-        {
+        if self.param_roles.is_empty() || [
+            self.arg_specs.len(), self.ret_specs.len(), self.scratch_specs.len(),
+            self.tma_expectations.len(), self.allowed_aliases.len(), self.zeroed_ret_indices.len(),
+        ].into_iter().any(|n| u16::try_from(n).is_err()) {
             return Err("FormalKernelAbi table length out of range".into());
         }
+        parameter_bytes(self.param_roles.iter().copied())
+            .ok_or_else(|| format!("parameters exceed the {CUDA_PARAMETER_BYTES}-byte CUDA parameter segment"))?;
         Ok(())
     }
 
@@ -812,9 +822,9 @@ impl FormalKernelAbi {
         if self.required_block.contains(&0) || self.required_cluster.contains(&0) {
             return Err("FormalKernelAbi block/cluster dims must be > 0".into());
         }
-        let n_args = self.arg_specs.len() as u8;
-        let n_rets = self.ret_specs.len() as u8;
-        let n_scratches = self.scratch_specs.len() as u8;
+        let n_args = self.arg_specs.len() as u16;
+        let n_rets = self.ret_specs.len() as u16;
+        let n_scratches = self.scratch_specs.len() as u16;
         let mut ret_written = vec![false; n_rets as usize];
         for (idx, role) in self.param_roles.iter().enumerate() {
             match *role {
@@ -1083,25 +1093,25 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
         }
         DimConstraint::EqArgDim { arg, dim } => {
             out.push(5);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
         }
         DimConstraint::DivArgDim { arg, dim, div } => {
             out.push(6);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
         }
         DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
             out.push(7);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&mul.to_le_bytes());
             out.extend_from_slice(&div.to_le_bytes());
         }
         DimConstraint::EqRetDim { ret, dim } => {
             out.push(8);
-            out.push(ret);
+            out.extend_from_slice(&ret.to_le_bytes());
             out.push(dim);
         }
         DimConstraint::AtLeast(min) => {
@@ -1115,43 +1125,43 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
         }
         DimConstraint::AddArgDim { arg, dim, add } => {
             out.push(10);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&add.to_le_bytes());
         }
         DimConstraint::LogicalDivArgDim { arg, dim, div } => {
             out.push(11);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
         }
         DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
             out.push(12);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&sub.to_le_bytes());
             out.extend_from_slice(&mul.to_le_bytes());
         }
         DimConstraint::CeilDivArgDim { arg, dim, div } => {
             out.push(13);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
         }
         DimConstraint::MultipleOfArgDim { arg, dim } => {
             out.push(14);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
         }
         DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
             out.push(15);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
         }
         DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
             out.push(16);
-            out.push(arg);
+            out.extend_from_slice(&arg.to_le_bytes());
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
             out.extend_from_slice(&mul.to_le_bytes());
@@ -1162,16 +1172,8 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
 fn encode_buffer_spec(out: &mut Vec<u8>, spec: &FormalBufferSpec) {
     out.extend_from_slice(&spec.dtype_mask.to_le_bytes());
     out.push(spec.rank.unwrap_or(0));
-    match spec.same_dtype_as_arg {
-        Some(a) => {
-            out.push(1);
-            out.push(a);
-        }
-        None => {
-            out.push(0);
-            out.push(0);
-        }
-    }
+    out.push(u8::from(spec.same_dtype_as_arg.is_some()));
+    out.extend_from_slice(&spec.same_dtype_as_arg.unwrap_or(0).to_le_bytes());
     for dc in spec.dims {
         encode_dim_constraint(out, dc);
     }
@@ -1200,24 +1202,24 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             }
             GridDimRule::EqArgDim { arg, dim } => {
                 out.push(1);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
             }
             GridDimRule::CeilDivArgDim { arg, dim, div, mul } => {
                 out.push(2);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
                 out.extend_from_slice(&div.to_le_bytes());
                 out.extend_from_slice(&mul.to_le_bytes());
             }
             GridDimRule::EqRetDim { ret, dim } => {
                 out.push(3);
-                out.push(ret);
+                out.extend_from_slice(&ret.to_le_bytes());
                 out.push(dim);
             }
             GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
                 out.push(4);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
                 out.extend_from_slice(&div.to_le_bytes());
                 out.extend_from_slice(&mul.to_le_bytes());
@@ -1230,19 +1232,19 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
         match role {
             FormalParamRole::DeviceArg(i) => {
                 out.push(0);
-                out.push(i);
+                out.extend_from_slice(&i.to_le_bytes());
             }
             FormalParamRole::DeviceRet(i) => {
                 out.push(1);
-                out.push(i);
+                out.extend_from_slice(&i.to_le_bytes());
             }
             FormalParamRole::TmaInput(i) => {
                 out.push(2);
-                out.push(i);
+                out.extend_from_slice(&i.to_le_bytes());
             }
             FormalParamRole::TmaOutput(i) => {
                 out.push(3);
-                out.push(i);
+                out.extend_from_slice(&i.to_le_bytes());
             }
             FormalParamRole::ScalarU32 => out.push(4),
             FormalParamRole::ScalarU64 => out.push(5),
@@ -1250,31 +1252,31 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             FormalParamRole::ScalarF64 => out.push(7),
             FormalParamRole::Scratch(i) => {
                 out.push(8);
-                out.push(i);
+                out.extend_from_slice(&i.to_le_bytes());
             }
         }
         match rule {
             ScalarParamRule::Any => out.push(0),
             ScalarParamRule::EqArgDim { arg, dim } => {
                 out.push(1);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
             }
             ScalarParamRule::EqArgDiv { arg, dim, div } => {
                 out.push(2);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
                 out.extend_from_slice(&div.to_le_bytes());
             }
             ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
                 out.push(3);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
                 out.extend_from_slice(&div.to_le_bytes());
             }
             ScalarParamRule::SubArgDim { arg, dim, sub } => {
                 out.push(4);
-                out.push(arg);
+                out.extend_from_slice(&arg.to_le_bytes());
                 out.push(dim);
                 out.extend_from_slice(&sub.to_le_bytes());
             }
@@ -1284,23 +1286,23 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             }
         }
     }
-    out.push(abi.arg_specs.len() as u8);
+    out.extend_from_slice(&(abi.arg_specs.len() as u16).to_le_bytes());
     for spec in &abi.arg_specs {
         encode_buffer_spec(&mut out, spec);
     }
-    out.push(abi.ret_specs.len() as u8);
+    out.extend_from_slice(&(abi.ret_specs.len() as u16).to_le_bytes());
     for spec in &abi.ret_specs {
         encode_buffer_spec(&mut out, spec);
     }
-    out.push(abi.allowed_aliases.len() as u8);
+    out.extend_from_slice(&(abi.allowed_aliases.len() as u16).to_le_bytes());
     for al in &abi.allowed_aliases {
-        out.push(al.arg_index);
-        out.push(al.ret_index);
+        out.extend_from_slice(&al.arg_index.to_le_bytes());
+        out.extend_from_slice(&al.ret_index.to_le_bytes());
         out.push(u8::from(al.required));
     }
-    out.push(abi.tma_expectations.len() as u8);
+    out.extend_from_slice(&(abi.tma_expectations.len() as u16).to_le_bytes());
     for exp in &abi.tma_expectations {
-        out.push(exp.param_index);
+        out.extend_from_slice(&exp.param_index.to_le_bytes());
         out.push(exp.rank);
         out.extend_from_slice(&(exp.data_type as u32).to_le_bytes());
         for d in exp.box_dim {
@@ -1317,12 +1319,14 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&abi.starts.rets);
     if !abi.zeroed_ret_indices.is_empty() {
         out.push(1);
-        out.push(abi.zeroed_ret_indices.len() as u8);
-        out.extend_from_slice(&abi.zeroed_ret_indices);
+        out.extend_from_slice(&(abi.zeroed_ret_indices.len() as u16).to_le_bytes());
+        for &index in &abi.zeroed_ret_indices {
+            out.extend_from_slice(&index.to_le_bytes());
+        }
     }
     if !abi.scratch_specs.is_empty() {
         out.push(2);
-        out.push(abi.scratch_specs.len() as u8);
+        out.extend_from_slice(&(abi.scratch_specs.len() as u16).to_le_bytes());
         for s in &abi.scratch_specs {
             out.extend_from_slice(&s.min_align.to_le_bytes());
             let flags = u8::from(s.needs_initialized)
@@ -1338,18 +1342,18 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                     }
                     ScratchFactor::ArgDim { arg, dim } => {
                         out.push(2);
-                        out.push(arg);
+                        out.extend_from_slice(&arg.to_le_bytes());
                         out.push(dim);
                     }
                     ScratchFactor::CeilDivArgDim { arg, dim, div } => {
                         out.push(3);
-                        out.push(arg);
+                        out.extend_from_slice(&arg.to_le_bytes());
                         out.push(dim);
                         out.extend_from_slice(&div.to_le_bytes());
                     }
                     ScratchFactor::RetDim { ret, dim } => {
                         out.push(4);
-                        out.push(ret);
+                        out.extend_from_slice(&ret.to_le_bytes());
                         out.push(dim);
                     }
                     ScratchFactor::GridDim(axis) => {
@@ -1357,11 +1361,13 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                         out.push(axis);
                     }
                     ScratchFactor::ArgDims { arg, first, count } => {
-                        out.extend([6, arg, first, count]);
+                        out.push(6);
+                        out.extend_from_slice(&arg.to_le_bytes());
+                        out.extend([first, count]);
                     }
                     ScratchFactor::SubArgDim { arg, dim, sub } => {
                         out.push(7);
-                        out.push(arg);
+                        out.extend_from_slice(&arg.to_le_bytes());
                         out.push(dim);
                         out.extend_from_slice(&sub.to_le_bytes());
                     }
@@ -1425,26 +1431,26 @@ impl<'a> AbiCursor<'a> {
             0 => Ok(ScratchFactor::One),
             1 => Ok(ScratchFactor::Fixed(self.read_u64()?)),
             2 => Ok(ScratchFactor::ArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
             }),
             3 => Ok(ScratchFactor::CeilDivArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 div: self.read_u32()?,
             }),
             4 => Ok(ScratchFactor::RetDim {
-                ret: self.read_u8()?,
+                ret: self.read_u16()?,
                 dim: self.read_u8()?,
             }),
             5 => Ok(ScratchFactor::GridDim(self.read_u8()?)),
             6 => Ok(ScratchFactor::ArgDims {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 first: self.read_u8()?,
                 count: self.read_u8()?,
             }),
             7 => Ok(ScratchFactor::SubArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 sub: self.read_u32()?,
             }),
@@ -1460,57 +1466,57 @@ impl<'a> AbiCursor<'a> {
             3 => Ok(DimConstraint::LogicalMultipleOf(self.read_u32()?)),
             4 => Ok(DimConstraint::LogicalFixed(self.read_u64()?)),
             5 => Ok(DimConstraint::EqArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
             }),
             6 => Ok(DimConstraint::DivArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
             }),
             7 => Ok(DimConstraint::MulDivArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 mul: self.read_u16()?,
                 div: self.read_u16()?,
             }),
             8 => Ok(DimConstraint::EqRetDim {
-                ret: self.read_u8()?,
+                ret: self.read_u16()?,
                 dim: self.read_u8()?,
             }),
             9 => Ok(DimConstraint::AtLeast(self.read_u32()?)),
             10 => Ok(DimConstraint::AddArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 add: self.read_u16()?,
             }),
             11 => Ok(DimConstraint::LogicalDivArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
             }),
             12 => Ok(DimConstraint::SubMulArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 sub: self.read_u16()?,
                 mul: self.read_u16()?,
             }),
             13 => Ok(DimConstraint::CeilDivArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
             }),
             14 => Ok(DimConstraint::MultipleOfArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
             }),
             15 => Ok(DimConstraint::LogicalCeilDivArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
             }),
             16 => Ok(DimConstraint::CeilDivMulArgDim {
-                arg: self.read_u8()?,
+                arg: self.read_u16()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
                 mul: self.read_u16()?,
@@ -1528,7 +1534,7 @@ impl<'a> AbiCursor<'a> {
         let rank_raw = self.read_u8()?;
         let rank = if rank_raw == 0 { None } else { Some(rank_raw) };
         let has_same = self.read_u8()?;
-        let same_arg = self.read_u8()?;
+        let same_arg = self.read_u16()?;
         let same_dtype_as_arg = match has_same {
             0 => {
                 if same_arg != 0 {
@@ -1582,21 +1588,21 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
         *slot = match cur.read_u8()? {
             0 => GridDimRule::Fixed(cur.read_u32()?),
             1 => GridDimRule::EqArgDim {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
             },
             2 => GridDimRule::CeilDivArgDim {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
                 div: cur.read_u32()?,
                 mul: cur.read_u32()?,
             },
             3 => GridDimRule::EqRetDim {
-                ret: cur.read_u8()?,
+                ret: cur.read_u16()?,
                 dim: cur.read_u8()?,
             },
             4 => GridDimRule::CeilDivArgDimClamped {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
                 div: cur.read_u32()?,
                 mul: cur.read_u32()?,
@@ -1610,35 +1616,35 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
     let mut scalar_rules = Vec::with_capacity(n_params);
     for _ in 0..n_params {
         let role = match cur.read_u8()? {
-            0 => FormalParamRole::DeviceArg(cur.read_u8()?),
-            1 => FormalParamRole::DeviceRet(cur.read_u8()?),
-            2 => FormalParamRole::TmaInput(cur.read_u8()?),
-            3 => FormalParamRole::TmaOutput(cur.read_u8()?),
+            0 => FormalParamRole::DeviceArg(cur.read_u16()?),
+            1 => FormalParamRole::DeviceRet(cur.read_u16()?),
+            2 => FormalParamRole::TmaInput(cur.read_u16()?),
+            3 => FormalParamRole::TmaOutput(cur.read_u16()?),
             4 => FormalParamRole::ScalarU32,
             5 => FormalParamRole::ScalarU64,
             6 => FormalParamRole::ScalarF32,
             7 => FormalParamRole::ScalarF64,
-            8 => FormalParamRole::Scratch(cur.read_u8()?),
+            8 => FormalParamRole::Scratch(cur.read_u16()?),
             tag => return Err(format!("unknown FormalParamRole tag {tag}")),
         };
         let rule = match cur.read_u8()? {
             0 => ScalarParamRule::Any,
             1 => ScalarParamRule::EqArgDim {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
             },
             2 => ScalarParamRule::EqArgDiv {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
                 div: cur.read_u32()?,
             },
             3 => ScalarParamRule::EqArgLogicalDiv {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
                 div: cur.read_u32()?,
             },
             4 => ScalarParamRule::SubArgDim {
-                arg: cur.read_u8()?,
+                arg: cur.read_u16()?,
                 dim: cur.read_u8()?,
                 sub: cur.read_u32()?,
             },
@@ -1648,21 +1654,21 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
         param_roles.push(role);
         scalar_rules.push(rule);
     }
-    let n_args = cur.read_u8()? as usize;
+    let n_args = cur.read_u16()? as usize;
     let mut arg_specs = Vec::with_capacity(n_args);
     for _ in 0..n_args {
         arg_specs.push(cur.read_buffer_spec()?);
     }
-    let n_rets = cur.read_u8()? as usize;
+    let n_rets = cur.read_u16()? as usize;
     let mut ret_specs = Vec::with_capacity(n_rets);
     for _ in 0..n_rets {
         ret_specs.push(cur.read_buffer_spec()?);
     }
-    let n_aliases = cur.read_u8()? as usize;
+    let n_aliases = cur.read_u16()? as usize;
     let mut allowed_aliases = Vec::with_capacity(n_aliases);
     for _ in 0..n_aliases {
-        let arg_index = cur.read_u8()?;
-        let ret_index = cur.read_u8()?;
+        let arg_index = cur.read_u16()?;
+        let ret_index = cur.read_u16()?;
         let req = match cur.read_u8()? {
             0 => false,
             1 => true,
@@ -1674,10 +1680,10 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             required: req,
         });
     }
-    let n_tma = cur.read_u8()? as usize;
+    let n_tma = cur.read_u16()? as usize;
     let mut tma_expectations = Vec::with_capacity(n_tma);
     for _ in 0..n_tma {
-        let param_index = cur.read_u8()?;
+        let param_index = cur.read_u16()?;
         let rank = cur.read_u8()?;
         let data_type = match cur.read_u32()? {
             0 => TmaDataType::Uint8,
@@ -1757,17 +1763,17 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
         last_ext_tag = ext_tag;
         match ext_tag {
             1 => {
-                let n_zero = usize::from(cur.read_u8()?);
+                let n_zero = usize::from(cur.read_u16()?);
                 if n_zero == 0 {
                     return Err("non-canonical empty zeroed_ret_indices extension in FormalKernelAbi".into());
                 }
                 zeroed_ret_indices.reserve(n_zero);
                 for _ in 0..n_zero {
-                    zeroed_ret_indices.push(cur.read_u8()?);
+                    zeroed_ret_indices.push(cur.read_u16()?);
                 }
             }
             2 => {
-                let n_scratch = usize::from(cur.read_u8()?);
+                let n_scratch = usize::from(cur.read_u16()?);
                 if n_scratch == 0 {
                     return Err("non-canonical empty scratch_specs extension in FormalKernelAbi".into());
                 }
@@ -1975,8 +1981,8 @@ pub fn verify_ptx_header_matches_abi(
 /// One operand or result buffer of a launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferRef {
-    Arg(u8),
-    Ret(u8),
+    Arg(u16),
+    Ret(u16),
 }
 
 /// Why a launch does not fit its kernel's formal ABI: plain data naming the violated rule (no text),
@@ -2003,8 +2009,8 @@ pub enum AbiError {
     /// The buffer's rank or dtype has no tensor map of the shape the kernel copies.
     TmaIncompatible { param: u16, rank: u8, dtype: BufferDType },
     TmaIllegal { param: u16, error: TmaSpecError },
-    AliasNotAllowed { arg: u8, ret: u8 },
-    AliasMissing { arg: u8, ret: u8 },
+    AliasNotAllowed { arg: u16, ret: u16 },
+    AliasMissing { arg: u16, ret: u16 },
     BlockMismatch { got: [u32; 3], expected: [u32; 3] },
     ClusterMismatch { got: [u32; 3], expected: [u32; 3] },
     SmemMismatch { got: u32, expected: u32 },
@@ -2038,7 +2044,7 @@ impl CertifiedLaunch {
     }
 }
 
-fn extent_of(buffers: &[BufferContract], index: u8, dim: u8) -> Option<u64> {
+fn extent_of(buffers: &[BufferContract], index: u16, dim: u8) -> Option<u64> {
     if index as usize >= buffers.len() {
         return None;
     }
@@ -2052,7 +2058,7 @@ fn extent_of(buffers: &[BufferContract], index: u8, dim: u8) -> Option<u64> {
 
 fn logical_extent_of(
     buffers: &[BufferContract],
-    index: u8,
+    index: u16,
     dim: u8,
     subbyte_fp4: bool,
 ) -> Option<u64> {
@@ -2233,13 +2239,13 @@ fn check_buffers(
     let mut found: Option<AbiError> = None;
     let mut a = 0usize;
     while found.is_none() && a < args.len() {
-        let at = BufferRef::Arg(a as u8);
+        let at = BufferRef::Arg(a as u16);
         found = buffer_violation(at, args[a], abi.arg_specs[a], args, rets, abi.subbyte_fp4);
         a += 1;
     }
     let mut r = 0usize;
     while found.is_none() && r < rets.len() {
-        let at = BufferRef::Ret(r as u8);
+        let at = BufferRef::Ret(r as u16);
         found = buffer_violation(at, rets[r], abi.ret_specs[r], args, rets, abi.subbyte_fp4);
         r += 1;
     }
@@ -2547,7 +2553,7 @@ fn eval_bindings(
     }
 }
 
-fn allows_alias(rules: &[AliasRule], arg: u8, ret: u8) -> bool {
+fn allows_alias(rules: &[AliasRule], arg: u16, ret: u16) -> bool {
     let mut allowed = false;
     let mut i = 0usize;
     while !allowed && i < rules.len() {
@@ -2557,7 +2563,7 @@ fn allows_alias(rules: &[AliasRule], arg: u8, ret: u8) -> bool {
     allowed
 }
 
-fn declares_alias(aliases: &[(u8, u8)], arg: u8, ret: u8) -> bool {
+fn declares_alias(aliases: &[(u16, u16)], arg: u16, ret: u16) -> bool {
     let mut declared = false;
     let mut i = 0usize;
     while !declared && i < aliases.len() {
@@ -2567,7 +2573,7 @@ fn declares_alias(aliases: &[(u8, u8)], arg: u8, ret: u8) -> bool {
     declared
 }
 
-fn check_aliases(rules: &[AliasRule], aliases: &[(u8, u8)]) -> Result<(), AbiError> {
+fn check_aliases(rules: &[AliasRule], aliases: &[(u16, u16)]) -> Result<(), AbiError> {
     let mut found: Option<AbiError> = None;
     let mut i = 0usize;
     while found.is_none() && i < aliases.len() {
@@ -2604,7 +2610,7 @@ impl FormalKernelAbi {
         args: &[BufferContract],
         rets: &[BufferContract],
         free_scalars: &[KernelParamBinding],
-        aliases: Option<&[(u8, u8)]>,
+        aliases: Option<&[(u16, u16)]>,
     ) -> Result<CertifiedLaunch, AbiError> {
         check_buffers(self, args, rets)?;
         let grid = eval_grid(self, args, rets)?;
@@ -2649,7 +2655,7 @@ pub fn validate_stage4_launch_against_abi(
     block: [u32; 3],
     cluster: [u32; 3],
     smem_bytes: u32,
-    declared_aliases: Option<&[(u8, u8)]>,
+    declared_aliases: Option<&[(u16, u16)]>,
 ) -> Result<(), AbiError> {
     if block != abi.required_block {
         return Err(AbiError::BlockMismatch {
@@ -2824,7 +2830,7 @@ pub fn check_operands_and_grid_against_abi(
             }
         }
         if let Some(violation) =
-            buffer_violation(BufferRef::Arg(a as u8), buf, deferred_spec, args, &[], abi.subbyte_fp4)
+            buffer_violation(BufferRef::Arg(a as u16), buf, deferred_spec, args, &[], abi.subbyte_fp4)
         {
             return Err(violation);
         }
@@ -2849,6 +2855,19 @@ mod tests {
     };
     use crate::codegen::ir::MmaDType;
     use crate::codegen::reduction::ReductionIoDType;
+
+    #[test]
+    fn parameter_budget_aligns_tensor_maps_and_mixed_scalar_widths() {
+        use FormalParamRole::*;
+        assert_eq!(parameter_bytes([ScalarU32, DeviceArg(300), TmaInput(301), ScalarF32]), Some(196));
+        let prefix = || std::iter::repeat_n(DeviceRet(257), pointer_slots());
+        let full = prefix().chain([ScalarU32]);
+        assert_eq!(u32::from(parameter_bytes(full.clone()).unwrap()), CUDA_PARAMETER_BYTES);
+        for role in [ScalarU32, DeviceArg(0), DeviceRet(0), Scratch(0), TmaOutput(0)] {
+            assert_eq!(parameter_bytes(full.clone().chain([role])), None);
+        }
+        assert_eq!(parameter_bytes(prefix().chain([TmaInput(0)])), None);
+    }
 
     #[test]
     fn packed_global_pitches_match_the_backing_allocation() {

@@ -3,13 +3,14 @@
 
 use rime_ptx::codegen::certify::EmitError;
 pub use rime_ptx::codegen::loops::{
-    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, LoopsTiledLowerer, MOST_BUFFERS, Node, Part, Pass, Phases,
+    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, LoopsTiledLowerer, Node, Part, Pass, Phases,
     Sort, Store, Ty, Unary, has_binary, has_reduction, has_unary, loops_to_tiled_program, parameterize_loops,
     parameterize_phases, tiled_program_to_loops,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
-use rime_ptx::codegen::loops::Parallelism;
+use rime_ptx::codegen::loops::{DynamicWorkGate, LinearDim0Gate, LoopsLaunch, Parallelism};
+use rime_schedule::dynamic_work::ResultExtent;
 
 use crate::XlaError;
 use crate::compile::EmittedKernel;
@@ -36,16 +37,37 @@ impl LoopTarget {
     pub fn parallelism(&self) -> Parallelism { self.parallel }
 
     pub fn loops(&self, loops: &Loops) -> Result<EmittedKernel, XlaError> {
-        // Lower eligible Stage 6 tile-loops cleanly through verified `TiledProgram` (`9e7aa6c50`),
-        // emitting vectorized `FoldCache`/block-cooperative PTX via `LoopsTiledLowerer`.
-        if let Some(tiled) = loops_to_tiled_program(loops, &self.facts)
-            .map_err(|why| XlaError::Verification(format!("Stage 6 TiledProgram lift failed: {why}")))?
-            && let Some(kernel) = LoopsTiledLowerer::emit_planned_tiled(&tiled, self.facts, self.parallel)
-                .transpose()
-        {
-            return emitted(kernel, &loops.inputs, &loops.outputs);
+        self.emit(loops, LoopsLaunch::default())
+    }
+
+    /// PJRT binds one table word directly. Its users observe only the
+    /// active prefix, including when the logical input is empty.
+    pub fn bounded(&self, loops: &Loops, projection: Option<LinearDim0Gate>) -> Result<EmittedKernel, XlaError> {
+        let launch = LoopsLaunch {
+            dynamic_work: Some(DynamicWorkGate::Bound { projection, results: ResultExtent::Active }),
+            uses_pdl: rime_ptx::codegen::abi::target_supports_pdl(self.facts.target_sm),
+        };
+        self.emit(loops, launch)
+    }
+
+    fn emit(&self, loops: &Loops, launch: LoopsLaunch) -> Result<EmittedKernel, XlaError> {
+        let tiled = loops_to_tiled_program(loops, &self.facts)
+            .map_err(|why| XlaError::Verification(format!("Stage 6 TiledProgram lift failed: {why}")))?;
+        let kernel = match tiled.as_ref().and_then(|program| {
+            LoopsTiledLowerer::emit_planned_tiled_with_launch(program, self.facts, self.parallel, launch).transpose()
+        }) {
+            Some(kernel) => kernel,
+            None => rime_ptx::codegen::loops::emit_planned_with_launch(loops, self.facts, self.parallel, launch),
+        };
+        let mut code = emitted(kernel, &loops.inputs, &loops.outputs)?;
+        if let Some(DynamicWorkGate::Bound { .. }) = launch.dynamic_work {
+            code.operands.push(code.args.len() as u32);
+            code.args.push(rime_ptx::codegen::tma::BufferContract {
+                dtype: rime_ptx::codegen::tma::BufferDType::U32,
+                rank: 1, dims: [1, 0, 0, 0, 0],
+            });
         }
-        emitted(rime_ptx::codegen::loops::emit_planned(loops, self.facts, self.parallel), &loops.inputs, &loops.outputs)
+        Ok(code)
     }
 
     pub fn phases(&self, phases: &Phases) -> Result<EmittedKernel, XlaError> {

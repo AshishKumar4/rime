@@ -166,7 +166,7 @@ fn kernel_to_py<'py>(py: Python<'py>, k: &GeneratedKernel) -> PyResult<Bound<'py
     d.set_item("param_signature", param_sig)?;
     d.set_item("abi_spec", PyBytes::new(py, &abi_bytes))?;
     let source = rime_ffi::bundle::CertifiedSource::from_kernel(k, abi_bytes).map_err(val_err)?;
-    d.set_item("certified", crate::CertifiedKernel { source: source.into() })?;
+    d.set_item("certified", super::CertifiedKernel { source: source.into() })?;
     d.set_item(
         "zeroed_ret_indices",
         PyList::new(py, k.formal_abi.zeroed_ret_indices.iter().copied())?,
@@ -923,28 +923,28 @@ fn parse_param_bindings_list(bindings: &Bound<'_, PyList>) -> PyResult<Vec<Kerne
             .extract()?;
         let b = match kind.as_str() {
             "device_arg" => {
-                let idx: u8 = d
+                let idx: u16 = d
                     .get_item("index")?
                     .ok_or_else(|| val_err("device_arg missing `index`"))?
                     .extract()?;
                 KernelParamBinding::DeviceArg(idx)
             }
             "device_ret" => {
-                let idx: u8 = d
+                let idx: u16 = d
                     .get_item("index")?
                     .ok_or_else(|| val_err("device_ret missing `index`"))?
                     .extract()?;
                 KernelParamBinding::DeviceRet(idx)
             }
             "scratch" => {
-                let idx: u8 = d
+                let idx: u16 = d
                     .get_item("index")?
                     .ok_or_else(|| val_err("scratch missing `index`"))?
                     .extract()?;
                 KernelParamBinding::Scratch(idx)
             }
             "tma_input" => {
-                let idx: u8 = d
+                let idx: u16 = d
                     .get_item("index")?
                     .ok_or_else(|| val_err("tma_input missing `index`"))?
                     .extract()?;
@@ -958,7 +958,7 @@ fn parse_param_bindings_list(bindings: &Bound<'_, PyList>) -> PyResult<Vec<Kerne
                 }
             }
             "tma_output" => {
-                let idx: u8 = d
+                let idx: u16 = d
                     .get_item("index")?
                     .ok_or_else(|| val_err("tma_output missing `index`"))?
                     .extract()?;
@@ -1136,7 +1136,7 @@ fn codegen_validate_stage4_launch(
     block: (u32, u32, u32),
     cluster: (u32, u32, u32),
     smem_bytes: u32,
-    aliases: Option<Vec<(u8, u8)>>,
+    aliases: Option<Vec<(u16, u16)>>,
 ) -> PyResult<()> {
     let abi = decode_formal_abi(abi_spec).map_err(val_err)?;
     let parsed_bindings = parse_param_bindings_list(bindings)?;

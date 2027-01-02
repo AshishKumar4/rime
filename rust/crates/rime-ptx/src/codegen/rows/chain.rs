@@ -220,7 +220,7 @@ pub fn parse_row_chain_ops(raw: &str) -> Result<Vec<RowChainOp>, String> {
 }
 
 /// Validates elementwise `RowChainOp` prologue/epilogue list invariants against `spec`.
-/// Launch/ABI-param constraints (`ROW_CHAIN_MAX_ABI_PARAMS`, `weight_offset`, PDL, SMEM) are owned
+/// Launch/ABI-param constraints (`ROW_CHAIN_PARAMETER_SLOTS`, `weight_offset`, PDL, SMEM) are owned
 /// by `validate_row_chain_spec`; both PTX emission and `rime-xla` wire encode/decode reuse both.
 pub fn validate_row_chain_ops(
     pre_ops: &[RowChainOp],

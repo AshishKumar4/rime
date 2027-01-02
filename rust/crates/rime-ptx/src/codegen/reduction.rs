@@ -851,22 +851,22 @@ fn build_reduction_formal_abi(
     let mut scalar_rules = vec![ScalarParamRule::Any, ScalarParamRule::Any];
 
     if spec.has_weight {
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_cols, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if spec.has_bias {
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_cols, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if spec.has_residual {
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_rows, eq_cols, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if matches!(spec.epilogue, ReductionEpilogue::SiluGate) {
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_rows, eq_cols, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }

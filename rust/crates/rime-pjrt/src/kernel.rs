@@ -12,7 +12,6 @@ use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedRea
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
-use rime_ptx::codegen::loops::{DynamicWorkGate, LoopsLaunch};
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
@@ -325,12 +324,6 @@ type PlainCache = Cache<Scoped<PlainKey>, Arc<Kernel>, Error>;
 type NarrowCache = Cache<Scoped<(Vec<u8>, Vec<u8>, bool)>, bool, Error>;
 type AdmitCache = Cache<Scoped<Vec<u8>>, rime_fusion::AdmitOutcome, Error>;
 
-/// What a backend compiled and cached across programs on one `Target`: both composite kernels
-/// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
-/// kernels ([`Kernels::plain`], keyed by `(DeviceTarget, sku, Plain)`), compiled once per key
-/// across concurrent threads for the lifetime of the backend. Keeping `Plain` IR keys directly
-/// avoids digest collisions and stays small in practice because parameterization collapses
-/// per-layer variants to a few dozen distinct entries per model/bucket.
 /// Hint controlling whether a validated Stage 4 plan may fold into `Found::Loops` instead of
 /// emitting a standalone kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -340,12 +333,27 @@ pub(crate) enum FoldHint {
     StridedRowNorm,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Backend-local retention matches the admission and compilation
+/// caches that supply these entries. Profiles use private instances
+/// dropped at the end of the compile, including on error.
+#[derive(Clone, Debug)]
 pub struct Kernels {
     nodes: Arc<NodeCache>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
     admitted: Arc<AdmitCache>,
+}
+
+impl Default for Kernels {
+    fn default() -> Self {
+        use rime_xla::{compile::COMPILED_CACHE_ENTRIES, plan::PLAN_CACHE_ENTRIES};
+        Self {
+            nodes: Arc::new(Cache::with_capacity(COMPILED_CACHE_ENTRIES)),
+            plains: Arc::new(Cache::with_capacity(COMPILED_CACHE_ENTRIES)),
+            narrowed: Arc::new(Cache::with_capacity(PLAN_CACHE_ENTRIES)),
+            admitted: Arc::new(Cache::with_capacity(PLAN_CACHE_ENTRIES)),
+        }
+    }
 }
 
 impl Kernels {
@@ -359,7 +367,7 @@ impl Kernels {
     ) -> Result<Arc<Kernel>, Error> {
         let key = (device, sku, plain.clone());
         self.plains
-            .get_or_build(scoped(key), move || Kernel::for_plain(&plain, &device, target).map(Arc::new))
+            .get_or_build(scoped(key), move || Kernel::for_plain(&plain, target).map(Arc::new))
     }
 
     /// Returns Stage 4 standalone admission and calibrated `PlanResult::plan_seconds()` for
@@ -906,52 +914,10 @@ impl Kernel {
     }
 
     /// The kernel for `plain` on `target`.
-    pub(crate) fn for_plain(plain: &Plain, device: &DeviceTarget, target: &LoopTarget) -> Result<Self, Error> {
+    pub(crate) fn for_plain(plain: &Plain, target: &LoopTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", target.loops(loops), loops.in_place.clone()),
-            Plain::GatedLoops(loops, linear) => {
-                let facts = rime_xla::loops::facts(device).map_err(|why| Error::internal(why.to_string()))?;
-                let launch = LoopsLaunch {
-                    dynamic_work: Some(match linear {
-                        Some(gate) => DynamicWorkGate::Linear(*gate),
-                        None => DynamicWorkGate::Word,
-                    }),
-                    logical_prefix: true,
-                    uses_pdl: rime_ptx::codegen::abi::target_supports_pdl(facts.target_sm),
-                };
-                let kernel = rime_ptx::codegen::loops::emit_planned_with_launch(
-                    loops,
-                    facts,
-                    target.parallelism(),
-                    launch,
-                )
-                .map_err(|why| match why {
-                    rime_ptx::codegen::certify::EmitError::Plan(
-                        why @ (rime_xla::loops::LoopsError::TooLarge | rime_xla::loops::LoopsError::Target(_)),
-                    ) => Error::unimplemented(format!("{why:?}")),
-                    other => Error::internal(format!("{plain:?}: {other:?}")),
-                })?;
-                let mut args: Vec<BufferContract> =
-                    loops.inputs.iter().map(rime_xla::loops::Buffer::contract).collect();
-                args.push(BufferContract {
-                    dtype: rime_ptx::codegen::tma::BufferDType::U32,
-                    rank: 1,
-                    dims: [1, 0, 0, 0, 0],
-                });
-                let rets: Vec<BufferContract> =
-                    loops.outputs.iter().map(rime_xla::loops::Buffer::contract).collect();
-                let emitted = EmittedKernel {
-                    kernel,
-                    operands: (0..args.len() as u32).collect(),
-                    results: (0..rets.len() as u32).collect(),
-                    args,
-                    rets,
-                    scalars: Vec::new(),
-                    scratch: Vec::new(),
-                    zeroed_scratch: Vec::new(),
-                };
-                ("loops", Ok(emitted), loops.in_place.clone())
-            }
+            Plain::GatedLoops(loops, linear) => ("loops", target.bounded(loops, *linear), loops.in_place.clone()),
             Plain::Phases(phases) => ("loops", target.phases(phases), phases.in_place()),
             Plain::Sort(sort) => ("sort", target.sort(sort), Vec::new()),
         };

@@ -190,7 +190,7 @@ fn layout_transfer_ptx_matches_signed_tiled_and_subbyte_storage() {
         let mut expected = vec![0; transfer.bytes()];
         transfer.source.convert(&transfer.target, shape, &memory[0], &mut expected);
         let ty = transfer.word(0x1000, 0x2000);
-        let kernel = Kernel::for_plain(&Plain::Loops(transfer.loops(ty)), &B200, &target).unwrap();
+        let kernel = Kernel::for_plain(&Plain::Loops(transfer.loops(ty)), &target).unwrap();
         launch_kernel(&kernel, &[0], &[1], &mut memory);
         assert_eq!(memory[1], expected, "{transfer:?}");
     };
@@ -4866,7 +4866,7 @@ fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
 /// When a large training step (>255 total buffer slots across parameter banks) updates donated Adam
 /// `m`/`v` moments before late `bf16` compute-weight casts absorb the `p` update, co-packing and
 /// alias-aware ordering must preserve every requested input/output alias without losing `m`/`v`
-/// donation to horizontal `MOST_BUFFERS` saturation.
+/// donation to horizontal parameter saturation.
 #[test]
 fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
     // 45 banks × (p, m, v, g) = 180 inputs + 45 × (p, m, v, p_bf16) = 180 outputs (360 slots > 255).
@@ -16406,6 +16406,66 @@ fn sm90_plus_bf16_scatter_add_stays_native_without_f32_widening_or_workspace() {
 }
 
 #[test]
+fn bounded_reshape_infers_independent_groups_and_maps_the_live_prefix() {
+    let module = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main",
+        function_type = (tensor<?x2x?x3xi32, #stablehlo.bounds<4, ?, 5, ?>>)
+          -> tensor<?x?xi32, #stablehlo.bounds<8, 15>>}> ({
+      ^bb0(%x: tensor<?x2x?x3xi32, #stablehlo.bounds<4, ?, 5, ?>>):
+        %r = "stablehlo.reshape"(%x) : (tensor<?x2x?x3xi32, #stablehlo.bounds<4, ?, 5, ?>>)
+          -> tensor<?x?xi32, #stablehlo.bounds<8, 15>>
+        %y = "stablehlo.map"(%r) <{dimensions = array<i64: 0, 1>}> ({
+        ^bb0(%v: tensor<i32>):
+          %twice = "stablehlo.add"(%v, %v) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+          "stablehlo.return"(%twice) : (tensor<i32>) -> ()
+        }) : (tensor<?x?xi32, #stablehlo.bounds<8, 15>>) -> tensor<?x?xi32, #stablehlo.bounds<8, 15>>
+        "func.return"(%y) : (tensor<?x?xi32, #stablehlo.bounds<8, 15>>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let program = Program::read(module).unwrap();
+    let raw: Vec<_> = (0..120i32).flat_map(i32::to_le_bytes).collect();
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let plan = compile(program, &Options::default(), &target).unwrap();
+    for extents in [[0, 5], [2, 3], [4, 5]] {
+        let [rows, cols] = extents.map(|n| n as usize);
+        let got = run_with_dynamic_extents(&plan, &vec![vec![raw.clone()]], &extents, None).unwrap();
+        for i in 0..(rows * 2) {
+            let live = &got[0][0][60*i..60*i + 12*cols];
+            let expected: Vec<_> = (15*i..15*i + 3*cols).flat_map(|k| (2*k as i32).to_le_bytes()).collect();
+            assert_eq!(live, expected);
+        }
+    }
+}
+
+#[test]
+fn scatter_regions_with_local_vectors_execute_per_element_in_input_order() {
+    let module = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main",
+        function_type = (tensor<2x3xi32>, tensor<2x1xi32>, tensor<2x3xi32>) -> tensor<2x3xi32>}> ({
+      ^bb0(%x: tensor<2x3xi32>, %i: tensor<2x1xi32>, %v: tensor<2x3xi32>):
+        %out = "stablehlo.scatter"(%x, %i, %v) <{
+          scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1],
+            inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({
+        ^bb0(%old: tensor<i32>, %val: tensor<i32>):
+          %vec = "stablehlo.broadcast_in_dim"(%old) <{broadcast_dimensions = array<i64>}> : (tensor<i32>) -> tensor<2xi32>
+          %n = "stablehlo.reduce"(%vec, %val) <{dimensions = array<i64: 0>}> ({
+          ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+            %s = "stablehlo.add"(%a, %b) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+            "stablehlo.return"(%s) : (tensor<i32>) -> ()
+          }) : (tensor<2xi32>, tensor<i32>) -> tensor<i32>
+          "stablehlo.return"(%n) : (tensor<i32>) -> ()
+        }) : (tensor<2x3xi32>, tensor<2x1xi32>, tensor<2x3xi32>) -> tensor<2x3xi32>
+        "func.return"(%out) : (tensor<2x3xi32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let bytes = |v: &[i32]| v.iter().copied().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+    let input = vec![vec![bytes(&[1,2,3,4,5,6]), bytes(&[1,1]), bytes(&[2,1,3,4,5,6])]];
+    let (_, got, host) = compare_runs(&Program::read(module).unwrap(), B200, true, |_| input);
+    assert_eq!(got, host);
+    assert_eq!(got, vec![vec![bytes(&[1,2,3,24,27,36])]]);
+}
+
+#[test]
 fn bounded_dynamic_end_to_end_masked_reduce_dot_gated_loops_and_serial_v27() {
     // Bounded-dynamic input `x: tensor<?x4xf32, #stablehlo.bounds<16, ?>>` and weight `w: tensor<4x3xf32>`:
     // returns (scaled: [?<=16, 4], col_sum: [4], dot_t: [4, 3], dyn_iota: [?<=16, 4], dyn_bcast: [?<=16, 4])
@@ -18124,14 +18184,14 @@ fn bounded_dynamic_phase2_ops_end_to_end() {
 }
 
 #[test]
-fn phase2_loops_fusion_320buf_cross_fence_and_concat_reshape() {
-    // 1. 160-input + 160-output = 320-buffer horizontal fusion (> old 255 cap) compiles into ONE
+fn wide_loops_fusion_cross_fence_and_concat_reshape() {
+    // 1. 320-input + 320-output = 640-buffer horizontal fusion (> old 255 cap) compiles into ONE
     //    loops launch on B200, executes bit-exact on PTX interpreter, and round-trips via `serial`.
     let mut m1 = Maker::new(207601);
     let vec_sh = (Element::F32, &[16u64][..]);
     let lr = m1.param(Element::F32, &[16]);
-    let mut outs1 = Vec::with_capacity(160);
-    for _ in 0..159 {
+    let mut outs1 = Vec::with_capacity(320);
+    for _ in 0..319 {
         let p = m1.param(Element::F32, &[16]);
         outs1.push(m1.op(0, Op::Binary(Binary::Add), &[p, lr], vec_sh));
     }
@@ -18139,10 +18199,16 @@ fn phase2_loops_fusion_320buf_cross_fence_and_concat_reshape() {
     let prog1 = m1.returns(&outs1);
     let (c1, got1, want1) = both_on(&prog1, &mut Random(207601), B200);
     near(&got1, &want1, &c1);
-    assert_eq!(launch_names(&c1), vec!["loops"], "320-buffer horizontal fusion must pack into 1 launch");
-    let ser1 = crate::serial::write(&c1, (b"", &[]), &[0], Some(&B200)).expect("serialize 320-buffer AOT");
-    let (re1, _) = crate::serial::read(&ser1, Some(&B200)).expect("deserialize 320-buffer AOT");
+    assert_eq!(launch_names(&c1), vec!["loops"], "640-buffer horizontal fusion must pack into 1 launch");
+    let ser1 = crate::serial::write(&c1, (b"", &[]), &[0], Some(&B200)).expect("serialize 640-buffer AOT");
+    let (re1, _) = crate::serial::read(&ser1, Some(&B200)).expect("deserialize 640-buffer AOT");
     assert_eq!(launch_names(&re1), vec!["loops"]);
+    let Action::Launch(k) = &re1.steps[0].action else { panic!("missing wide launch") };
+    assert_eq!((k.launches[0].args.len(), k.launches[0].rets.len()), (320, 320));
+    let sample = c1.inputs.iter().enumerate().map(|(i, _)| (i as f32).to_le_bytes().repeat(16)).collect();
+    let expected: Vec<_> = (1..320).map(|i| (i as f32).to_le_bytes().repeat(16))
+        .chain([(-0.0f32).to_le_bytes().repeat(16)]).collect();
+    assert_eq!(run(&re1, &vec![sample]), vec![expected]);
 
     // 2. Cross-fence shared-read horizontal fusion: two independent heavy loops sharing `[64, 64]`
     //    inputs across an unrelated `Op::Barrier` fence fuse into ONE launch reading each shared
@@ -18181,16 +18247,17 @@ fn phase2_loops_fusion_320buf_cross_fence_and_concat_reshape() {
     assert_eq!(launch_names(&c3), vec!["loops"], "nested concat-through-reshape must flatten to 1 launch");
     assert_eq!(c3.workspace, 0, "flattened concat-through-reshape must use 0 workspace bytes");
 
-    // 4. 255-input Concatenate fits in ONE single `loops` kernel under lifted `fits_buffer_abi`
-    //    (255 inputs + 1 output = 256 params <= 512, no split at 254).
-    let mut m4 = Maker::new(207604);
-    let parts255: Vec<Value> = (0..255).map(|_| m4.param(Element::F32, &[4])).collect();
-    let cat255 = m4.op(0, Op::Concatenate { dim: 0 }, &parts255, (Element::F32, &[255 * 4]));
-    let prog4 = m4.returns(&[cat255]);
-    let (c4, got4, want4) = both_on(&prog4, &mut Random(207604), B200);
-    near(&got4, &want4, &c4);
-    assert_eq!(launch_names(&c4), vec!["loops"], "255-input concat must emit 1 loops launch without splitting at 254");
-    assert_eq!(c4.workspace, 0);
+    // Input ordinals past 255 share a launch when their pointers fit.
+    for n in [255, 513] {
+        let mut m4 = Maker::new(207604);
+        let parts: Vec<_> = (0..n).map(|_| m4.param(Element::F32, &[4])).collect();
+        let cat = m4.op(0, Op::Concatenate { dim: 0 }, &parts, (Element::F32, &[n * 4]));
+        let prog4 = m4.returns(&[cat]);
+        let (c4, got4, want4) = both_on(&prog4, &mut Random(207604), B200);
+        near(&got4, &want4, &c4);
+        assert_eq!(launch_names(&c4), vec!["loops"]);
+        assert_eq!(c4.workspace, 0);
+    }
 }
 
 #[test]

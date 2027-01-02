@@ -20,6 +20,9 @@
 #[path = "../crates/rime-runtime/src/runtime_abi.rs"]
 pub mod runtime_abi;
 
+#[path = "../crates/rime-ptx/src/codegen/abi/params.rs"]
+pub mod params;
+
 use vstd::prelude::*;
 
 use runtime_abi::*;
@@ -375,20 +378,34 @@ fn verify_dynamic_work_table_bounds(rows: u32, stages: u32, aux: u32, stage_idx:
     assert(a_oob.is_none());
 }
 
-/// Proves the lifted kernel parameter space bound (`<= 255` inputs, `<= 255` outputs, `<= 512`
-/// total `.param` slots) strictly satisfies CUDA's universal 4,096-byte `.param` limit.
-fn verify_kernel_param_space_bounds(inputs: u32, outputs: u32, scalars: u32) {
-    let ok = fits_kernel_param_space(inputs, outputs, scalars);
-    if ok {
-        assert(inputs <= 255 && outputs <= 255);
-        assert(((inputs as nat) + (outputs as nat) + (scalars as nat)) * 8 <= 4096);
+/// Every prefix of a sequence of parameters starts the next one at
+/// exactly the first PTX-aligned address. The full parameter span fits
+/// the device, and its count fits the wire even at the smallest width.
+fn verify_kernel_param_space_bounds(used: u16, count: u16, size: u16, alignment: u16)
+    requires
+        (size == 4 && alignment == 4) || (size == 8 && alignment == 8)
+            || (size == 128 && alignment == 64),
+        4 * (count as nat) <= used as nat,
+{
+    if let Some(end) = params::parameter_end(used, size, alignment) {
+        assert(end as nat <= params::CUDA_PARAMETER_BYTES as nat);
+        if alignment == 4 {
+            assert((end as int - size as int) % 4 == 0);
+        } else if alignment == 8 {
+            assert((end as int - size as int) % 8 == 0);
+        } else {
+            assert((end as int - size as int) % 64 == 0);
+        }
+        assert(end as int >= used as int + size as int);
+        assert(4 * (count as int + 1) <= end as int);
+        assert(count as int + 1 <= u16::MAX as int);
     }
-    let ok_max = fits_kernel_param_space(255, 255, 2);
-    let too_many_in = fits_kernel_param_space(256, 0, 0);
-    let too_many_total = fits_kernel_param_space(255, 255, 3);
-    assert(ok_max);
-    assert(!too_many_in);
-    assert(!too_many_total);
+    let last = params::parameter_end(32760, 4, 4);
+    let full = params::parameter_end(32760, 8, 8);
+    let padded = params::parameter_end(32640, 128, 64);
+    assert(last == Some(32764u16));
+    assert(full == None);
+    assert(padded == None);
 }
 
 fn main() {}

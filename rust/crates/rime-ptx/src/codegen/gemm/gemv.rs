@@ -472,7 +472,7 @@ pub fn plan_splitk_gemv_hooked(
         };
         ab.push_device_arg("p_wsf", sf_spec);
     }
-    let m_out_arg: u8 = if has_routes { 2 } else { 0 };
+    let m_out_arg: u16 = if has_routes { 2 } else { 0 };
     let eq_m_out = DimConstraint::EqArgDim { arg: m_out_arg, dim: 0 };
     if fused_epilogue && req.epilogue.has_bias() {
         let b_spec = if has_routes {

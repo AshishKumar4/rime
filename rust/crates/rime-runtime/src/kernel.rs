@@ -106,17 +106,7 @@ impl Kernel {
         target: TargetSm,
         pdl: PdlRoles,
     ) -> Result<Self, RuntimeError> {
-        let scalars = abi
-            .param_roles
-            .len()
-            .saturating_sub(abi.arg_specs.len() + abi.ret_specs.len());
-        if !crate::runtime_abi::fits_kernel_param_space(
-            abi.arg_specs.len() as u32,
-            abi.ret_specs.len() as u32,
-            scalars as u32,
-        ) {
-            return Err(RuntimeError::Abi("kernel ABI exceeds 4,096B parameter space".into()));
-        }
+        abi.validate_wire_counts().map_err(RuntimeError::Abi)?;
         let function = module.load_function(symbol)?;
         let function = EntryPoint::new(function.context().clone(), function);
         // Above the portable limit, the driver refuses shared memory a function has not opted into.

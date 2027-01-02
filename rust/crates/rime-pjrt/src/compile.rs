@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
+pub use rime_facts::{online_cal::NodeSiliconProfile, quote::PlanningContext};
 use rime_facts::catalog::{catalog_skus, pinned_facts_for};
 use rime_facts::quote::{sku_of, sku_of_device};
 use rime_graph::{Access, AccessKind, Memory};
@@ -473,35 +474,20 @@ impl Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageTilesPlan {
     pub expr: crate::program::DimExpr,
-    pub bound_0: u64,
-    pub units_per_row: u64,
-    pub dim0_lanes: u64,
-    pub threads_per_group: u64,
-    pub block_threads: u64,
-    pub max_grid: u32,
+    pub gate: rime_ptx::codegen::loops::LinearDim0Gate,
 }
 
 impl StageTilesPlan {
     /// Active CTAs needed to cover rows `0..expr.eval(dynamic_extents).min(bound_0)`.
     pub fn eval(&self, dynamic_extents: &[u32]) -> u32 {
-        self.gate().active_ctas(self.expr.eval(dynamic_extents))
+        self.gate.active_ctas(self.expr.eval(dynamic_extents))
     }
 
     /// Zero-allocation active-CTA evaluation reusing caller-provided `scratch` for `> 64`-node DAGs.
     pub fn eval_with_scratch(&self, dynamic_extents: &[u32], scratch: &mut Vec<i64>) -> u32 {
-        self.gate().active_ctas(self.expr.eval_with_scratch(dynamic_extents, scratch))
+        self.gate.active_ctas(self.expr.eval_with_scratch(dynamic_extents, scratch))
     }
 
-    const fn gate(&self) -> rime_ptx::codegen::loops::LinearDim0Gate {
-        rime_ptx::codegen::loops::LinearDim0Gate {
-            bound_0: self.bound_0,
-            units_per_row: self.units_per_row,
-            dim0_lanes: self.dim0_lanes,
-            threads_per_group: self.threads_per_group,
-            block_threads: self.block_threads,
-            max_grid: self.max_grid,
-        }
-    }
 }
 
 /// A program ready to run.
@@ -676,8 +662,23 @@ pub enum Until {
     Arm,
 }
 
-/// Compiles `program` for `target`.
+/// Bind an operating point for the whole compilation, from partition
+/// candidates to admission and emission. Workers inherit this scope,
+/// and the caller's prior scope is restored on all exits.
+pub fn compile_with_context(
+    program: Program, options: &Options, target: &Target, context: &PlanningContext,
+) -> Result<Compiled, Error> {
+    context.run(|| compile(program, options, target))
+}
+
+/// Compiles `program` for `target` with the caller's active pricing.
 pub fn compile(mut program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
+    if let Some(profile) = PlanningContext::current().profile() {
+        let sku = target.sku().ok_or_else(|| Error::invalid("a silicon profile needs a device target"))?;
+        if !sku.eq_ignore_ascii_case(profile.sku()) {
+            return Err(Error::invalid(format!("profile for {} cannot price target {sku}", profile.sku())));
+        }
+    }
     fit(&program, options)?;
     let main = &mut program.functions[program.main];
     for (arg, layout) in main.params.iter_mut().zip(&options.argument_layouts) {
@@ -761,9 +762,11 @@ fn each_way(
     let fingerprint = to_hex(&fingerprint(program, options, target));
     let assigned = target.assigned_devices(program.devices(), &options.devices);
     let (limit, _) = target.memory_for(assigned);
-    let narrowed = (assigned != target.devices.as_slice() || limit != target.memory).then(|| Target {
+    let measured = PlanningContext::cache_id() != 0;
+    let narrowed = (measured || assigned != target.devices.as_slice() || limit != target.memory).then(|| Target {
         devices: assigned.to_vec(),
         memory: limit,
+        kernels: if measured { Kernels::default() } else { target.kernels.clone() },
         ..target.clone()
     });
     let target = narrowed.as_ref().unwrap_or(target);
@@ -2439,15 +2442,7 @@ impl Placer<'_> {
             }
             Doing::Loops(loops) => {
                 let kernel = if let Some((expr, gate)) = self.dynamic_gate_for(&writes, &loops) {
-                    let plan = StageTilesPlan {
-                        expr,
-                        bound_0: gate.bound_0,
-                        units_per_row: gate.units_per_row,
-                        dim0_lanes: gate.dim0_lanes,
-                        threads_per_group: gate.threads_per_group,
-                        block_threads: gate.block_threads,
-                        max_grid: gate.max_grid,
-                    };
+                    let plan = StageTilesPlan { expr, gate };
                     if let Some(slot) = plan.expr.as_input() {
                         if !self.direct_tiles.contains(&plan) {
                             self.direct_tiles.push(plan);
@@ -3192,6 +3187,48 @@ fn place(
 #[cfg(test)]
 mod tests {
     use rime_graph::{Access, AccessKind, Memory, Program};
+
+    #[test]
+    #[cfg(not(miri))]
+    fn compile_scopes_measured_rates_and_keeps_cache_identity_reproducible() {
+        use super::{NodeSiliconProfile, PlanningContext, Target, compile, compile_with_context};
+        use crate::options::Options;
+        use rime_facts::online_cal::SiliconProbeReading;
+        let target = Target::cuda_offline("h100", &[]).unwrap();
+        let gpu = NodeSiliconProfile::catalog("h100").unwrap();
+        let slow = NodeSiliconProfile::from_probe(&SiliconProbeReading {
+            sku: "h100".into(), sm_clock_mhz: gpu.spec_clock_mhz() * 0.75,
+            dram_bytes_per_s: None, l2_bytes_per_s: None, tensor16_flops_per_s: None,
+            launch_gap_seconds: Some(gpu.launch_gap_seconds() * 2.0),
+        }).unwrap();
+        let program = crate::program::Program::read(br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>}> ({
+          ^bb0(%a: tensor<2048x2048xbf16>, %b: tensor<2048x2048xbf16>):
+            %v = "stablehlo.dot_general"(%a, %b) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>
+            "func.return"(%v) : (tensor<2048x2048xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#).unwrap();
+        let measure = |plan: super::Compiled| {
+            let seconds = plan.steps.iter().filter_map(|s| match &s.action {
+                super::Action::Launch(k) => k.estimated_seconds,
+                _ => None,
+            }).sum::<f64>();
+            (plan.fingerprint, seconds)
+        };
+        let options = Options::default();
+        let reference = || measure(compile(program.clone(), &options, &target).unwrap());
+        let measured = || measure(compile_with_context(
+            program.clone(), &options, &target, &PlanningContext::new(slow.clone(), None),
+        ).unwrap());
+        let catalog = reference();
+        let local = measured();
+        assert!(catalog.1 > 0.0 && local.1 > catalog.1);
+        assert_ne!(catalog.0, local.0);
+        assert_eq!(local, measured());
+        let wrong = PlanningContext::new(NodeSiliconProfile::catalog("b300").unwrap(), None);
+        assert!(compile_with_context(program.clone(), &options, &target, &wrong).is_err());
+        assert_eq!(catalog, reference());
+    }
 
     /// Scratch live on either side of a registered exchange can occupy
     /// the registered ranges when their lifetimes permit it.

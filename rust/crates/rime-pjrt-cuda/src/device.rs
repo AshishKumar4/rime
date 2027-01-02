@@ -215,9 +215,13 @@ impl Device {
         let gpu = Gpu::open(ordinal)?;
         // Its programs run one at a time, on `work`, so their workspaces may be one.
         gpu.share_workspace()?;
+        let physical = Self::target(&gpu)?;
+        // Retain one transfer variant per SM. Eviction releases the
+        // cache's reference, leaving in-flight submissions independent.
+        let layout_kernels = LayoutKernels::with_capacity(physical.sm_count as usize);
         Ok(Self {
-            physical: Self::target(&gpu)?,
-            layout_kernels: LayoutKernels::default(),
+            physical,
+            layout_kernels,
             kind: gpu.context().device_name()?,
             limit: gpu.free_memory()?,
             work: Arc::new(Mutex::new(gpu.stream()?)),
@@ -1153,9 +1157,9 @@ fn live_input(step: &mut Step, tensor: &Shaped, cache: &RowTables) -> Result<Opt
         }
         Some(Constant::DynamicDim(slot)) => {
             let dtype = if tensor.shape.element == Element::U32 { BufferDType::U32 } else { BufferDType::S32 };
-            step.dynamic_work_aux_field(slot as u32, dtype)?
+            step.dynamic_work_word(dynamic_work::WorkSource::Auxiliary(slot as u32), dtype)?
         }
-        Some(Constant::StageTiles(stage)) => step.dynamic_work_stage_field(stage as u32)?,
+        Some(Constant::StageTiles(stage)) => step.dynamic_work_word(dynamic_work::WorkSource::Stage(stage as u32), BufferDType::U32)?,
         _ => return Ok(None),
     };
     step.view(value, BufferDType::U8, &[tensor.shape.bytes() as u64]).map(Some)

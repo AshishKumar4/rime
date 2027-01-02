@@ -17,7 +17,7 @@ use crate::codegen::tma::BufferDType;
 /// two-part B whose concatenated output has `2 * W.dims[1]` columns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Extent {
-    pub arg: u8,
+    pub arg: u16,
     pub dim: u8,
     pub mul: u16,
     pub div: u16,
@@ -37,15 +37,15 @@ const fn reduce_extent_ratio(num: u16, den: u16) -> (u16, u16) {
 }
 
 impl Extent {
-    pub const fn of(arg: u8, dim: u8) -> Self {
+    pub const fn of(arg: u16, dim: u8) -> Self {
         Self { arg, dim, mul: 1, div: 1 }
     }
 
-    pub const fn divided(arg: u8, dim: u8, div: u16) -> Self {
+    pub const fn divided(arg: u16, dim: u8, div: u16) -> Self {
         Self { arg, dim, mul: 1, div }
     }
 
-    pub const fn scaled(arg: u8, dim: u8, mul: u16, div: u16) -> Self {
+    pub const fn scaled(arg: u16, dim: u8, mul: u16, div: u16) -> Self {
         Self { arg, dim, mul, div }
     }
 

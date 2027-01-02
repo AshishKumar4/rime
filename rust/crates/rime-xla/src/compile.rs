@@ -619,9 +619,11 @@ pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
 #[cfg(not(miri))]
 type CompileCache = Cache<(u64, [u8; 32]), Arc<CompiledKernel>, ()>;
 
+/// Shared retention policy for compiled entries and their PJRT wrappers.
+pub const COMPILED_CACHE_ENTRIES: usize = 1024;
 #[cfg(not(miri))]
 static COMPILE_CACHE: LazyLock<CompileCache> =
-    LazyLock::new(|| Cache::with_capacity(1024));
+    LazyLock::new(|| Cache::with_capacity(COMPILED_CACHE_ENTRIES));
 
 fn compile_kernel_cached(req: &CompileKernelRequest) -> Result<Arc<CompiledKernel>, XlaError> {
     #[cfg(not(miri))]

@@ -296,7 +296,7 @@ impl Default for BlockQuantizePlanOpts {
 /// Canonical serialized Stage 4 `rows` kernel plan carried inside `backend_config` (`"RXS4"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4RowsPlan {
-    ExpertOrder { target_sm: TargetSm, experts: u32, slots: u32, uses_pdl: bool },
+    ExpertOrder { target_sm: TargetSm, experts: u32, slots: u32, uses_pdl: bool, chunks: Option<u32> },
     RowNorm {
         spec: RowNormSpec,
         backward: bool,
@@ -842,9 +842,9 @@ impl Stage4RowsPlan {
             }));
         }
         Ok(RowSchedule::Single(match self {
-            Self::ExpertOrder { experts, slots, uses_pdl, .. } => {
+            Self::ExpertOrder { experts, slots, uses_pdl, chunks, .. } => {
                 let buckets = experts.checked_add(1).ok_or_else(|| XlaError::Wire("bucket count overflow".into()))?;
-                let order = StableOrder::new(*slots, buckets, *uses_pdl, facts)
+                let order = StableOrder::from_choice(*slots, buckets, *uses_pdl, facts, *chunks)
                     .map_err(XlaError::UnsupportedLoops)?;
                 return Ok(RowSchedule::Permutation(order));
             }
@@ -1195,8 +1195,10 @@ impl WireCodec for MixedSourcesOptions {
 }
 
 plan_codec!(Stage4RowsPlan(out, cur, target_sm) {
-    TAG_EXPERT_ORDER => ExpertOrder { target_sm, experts, slots, uses_pdl } {
+    TAG_EXPERT_ORDER => ExpertOrder { target_sm, experts, slots, uses_pdl, chunks } {
         fields(experts, slots, uses_pdl)
+        write { if let Some(count) = chunks { write_wire(out, count)?; } }
+        read { let chunks = (cur.remaining() != 0).then(|| cur.read_u32()).transpose()?; }
     }
     TAG_ROW_NORM => RowNorm {
         spec: RowNormSpec {
@@ -2425,7 +2427,7 @@ fn build_rows_plan(
             }
             let slots = crate::stage4_bridge::positive_u32_dim(n, "slots").map_err(XlaError::Wire)?;
             let experts = attrs.take_req_u32("experts")?;
-            Stage4RowsPlan::ExpertOrder { target_sm, experts, slots, uses_pdl }
+            Stage4RowsPlan::ExpertOrder { target_sm, experts, slots, uses_pdl, chunks: None }
         }
         COMPOSITE_ROUTER => {
             let top_k = attrs.take_req_u32("top_k")?;
@@ -2911,11 +2913,16 @@ pub(crate) fn plan_rows_composite_detailed(
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     plan.select_ranked_threads(&req.operands, &req.results, &facts);
-    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     let single = match plan.schedule(facts)? {
-        RowSchedule::Permutation(order) => return plan_order(req, facts, order, backend_config, results_optional),
+        RowSchedule::Permutation(order) => {
+            let Stage4RowsPlan::ExpertOrder { chunks, .. } = &mut plan else { unreachable!() };
+            *chunks = Some(order.chunks());
+            let config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
+            return plan_order(req, facts, order, config, results_optional);
+        }
         RowSchedule::Single(single) => single,
     };
+    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     let planned = match single.plan_kernel_with_facts(facts) {
         Ok(planned) => planned,
         Err(reason) => {
@@ -3024,6 +3031,41 @@ mod tests {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    /// Independently recorded RXS4 payloads. The outer RABI pointer
+    /// format can evolve without reinterpreting a saved plan.
+    #[test]
+    fn frozen_row_plans_cover_every_wire_tag() {
+        const HEADER: &[u8] = b"RXS4\x06\0\0\0\x07\x04\0\x8c\x03\0\x94\0\0\0";
+        let fixtures: &[(&str, &[u8])] = &[
+            (COMPOSITE_ROW_NORM_BWD, &[1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1,0,0,0, 1,0,0,0,
+                128,0,0,0, 0,1,0,0, 0xbd,0x37,0x86,0x35]),
+            (COMPOSITE_SWIGLU, &[2, 1, 0, 8, 128,0,0,0, 0,4,0,0, 0]),
+            (COMPOSITE_MHC_COLLAPSED_NORM, &[3, 1, 1, 4,0,0,0, 128,0,0,0, 0,4,0,0, 0xbd,0x37,0x86,0x35]),
+            (COMPOSITE_MHC_STREAM_MIX, &[4, 1, 1, 8, 4,0,0,0, 128,0,0,0, 0,4,0,0]),
+            (COMPOSITE_SINKHORN, &[5, 0, 8, 4,0,0,0, 20,0,0,0, 128,0,0,0, 0xbd,0x37,0x86,0x35]),
+            (COMPOSITE_MIXED_SOURCES, &[6, 1, 1, 1, 4,0,0,0, 128,0,0,0, 0,4,0,0, 0xbd,0x37,0x86,0x35]),
+            (COMPOSITE_ROUTER, &[7, 3, 8,0,0,0, 128,0,0,0]),
+            (COMPOSITE_GATHER_ROW, &[8, 1, 0, 1, 8,0,0,0, 128,0,0,0, 0,4,0,0]),
+            (COMPOSITE_BLOCK_QUANTIZE, &[9, 1, 0, 2, 128,0,0,0, 0]),
+            (COMPOSITE_TOP_K_MASK, &[10, 1, 3, 8,0,0,0, 128,0,0,0]),
+            (COMPOSITE_CHUNKED_PREFIX_SCAN, &[11, 0, 0x20, 128,0,0,0]),
+            (COMPOSITE_ROW_CHAIN, &[12, 1, 1, 0, 0, 0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 128,0,0,0, 0,4,0,0,
+                1,0, 5, 1,0, 10]),
+            (COMPOSITE_GATED_READ, &[13, 1, 1, 1, 0, 4,0,0,0, 64,0,0,0, 128,0,0,0, 0,4,0,0]),
+            (COMPOSITE_ROW_MAP, b"\x0e\0\x80\0\0\0\0\x04\0\0\x1e\0\0\0h1 l0;s f32 * *;side 0;o 0 f32\x01\0\x01\0"),
+            (COMPOSITE_EXPERT_ORDER, &[15, 0,2,0,0, 0,0,1,0, 1]),
+        ];
+        for &(name, payload) in fixtures {
+            let bytes = [HEADER, payload].concat();
+            let (plan, shared, sms) = Stage4RowsPlan::decode(&bytes)
+                .unwrap_or_else(|why| panic!("decode {name}: {why}"));
+            assert_eq!((plan.target_sm(), shared, sms), (TargetSm::Sm103a, 232_448, 148));
+            assert_eq!(plan.composite_name(), name);
+            assert_eq!(plan.encode(shared, sms).unwrap(), bytes);
+            assert!(Stage4RowsPlan::decode(&bytes[..bytes.len() - 1]).is_err());
         }
     }
 

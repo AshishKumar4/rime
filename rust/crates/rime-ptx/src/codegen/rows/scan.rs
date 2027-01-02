@@ -120,13 +120,13 @@ fn plan_top_k_mask_inner(
 
     if spec.emit_indices {
         params.push(PtxParam { name: "p_indices".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
         ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(top_k.into()), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if spec.emit_values {
         params.push(PtxParam { name: "p_values".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
         ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(top_k.into()), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
@@ -1573,10 +1573,10 @@ fn plan_chunked_prefix_scan_inner(
         };
         params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         if output {
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             ret_specs.push(buffer);
         } else {
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
             arg_specs.push(buffer);
         }
         scalar_rules.push(ScalarParamRule::Any);

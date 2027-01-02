@@ -1279,9 +1279,9 @@ fn build_stage4_gemm_abi_and_params(
             Some([blocks(sfa_rows, sfa_tiles), blocks(sfb_rows, sfb_tiles)])
         }
     };
-    let mut sfb_spec_for_part1: Option<(u8, FormalBufferSpec)> = None;
+    let mut sfb_spec_for_part1: Option<(u16, FormalBufferSpec)> = None;
     for (name, scales) in ["p_sfa", "p_sfb"].into_iter().zip(input_scales.into_iter().flatten()) {
-        let idx = ab.arg_specs.len() as u8;
+        let idx = ab.arg_specs.len() as u16;
         if name == "p_sfb"
             && parted
             && matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4)

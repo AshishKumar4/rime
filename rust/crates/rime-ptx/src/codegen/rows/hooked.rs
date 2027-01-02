@@ -41,7 +41,7 @@ use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
-use crate::codegen::rows::plan::{ROW_CHAIN_MAX_ABI_PARAMS, RowSpecError};
+use crate::codegen::rows::plan::{ROW_CHAIN_PARAMETER_SLOTS, RowSpecError};
 
 /// Which element program role a `rows` kernel runs, naming its side pointer params and registers
 /// in `hooks::emit`'s reserved `%hk*` banks.
@@ -254,9 +254,9 @@ pub(crate) fn validate_collapsed_hooks(
     Ok(())
 }
 
-/// Ensures total kernel parameters fit `FormalKernelAbi`'s `u8::MAX` ceiling.
+/// Checks the row kernel parameter budget, including its scalar extents.
 pub(crate) fn check_param_budget(param_count: usize) -> Result<(), RowSpecError> {
-    if param_count > ROW_CHAIN_MAX_ABI_PARAMS as usize {
+    if param_count > ROW_CHAIN_PARAMETER_SLOTS as usize {
         Err(RowSpecError::InvalidChainConfig)
     } else {
         Ok(())
@@ -275,7 +275,7 @@ pub(crate) fn declare_sides(
     let specs = crate::codegen::hooks::side_specs(program, rows, cols, DimConstraint::AnyPos)
         .ok_or(RowSpecError::InvalidChainConfig)?;
     for (idx, spec) in specs.into_iter().enumerate() {
-        let arg_idx = u8::try_from(tables.arg_specs.len())
+        let arg_idx = u16::try_from(tables.arg_specs.len())
             .map_err(|_| RowSpecError::InvalidChainConfig)?;
         tables.params.push(PtxParam {
             name: format!("{param_prefix}{idx}"),
@@ -299,7 +299,7 @@ pub(crate) fn declare_collapsed_cotangent_outputs(
 ) -> Result<(), RowSpecError> {
     let streams_u16 = u16::try_from(streams).map_err(|_| RowSpecError::InvalidStreamCount)?;
     for (idx, out) in outs.iter().enumerate() {
-        let ret_idx = u8::try_from(tables.ret_specs.len())
+        let ret_idx = u16::try_from(tables.ret_specs.len())
             .map_err(|_| RowSpecError::InvalidChainConfig)?;
         tables.params.push(PtxParam {
             name: format!("{OUTPUT_PARAM}{idx}"),
@@ -805,7 +805,7 @@ mod tests {
             ]);
             let mut bindings: Vec<KernelParamBinding> =
                 (0..7u8).map(KernelParamBinding::DeviceArg).collect();
-            bindings.extend((0..rets.len() as u8).map(KernelParamBinding::DeviceRet));
+            bindings.extend((0..rets.len() as u16).map(KernelParamBinding::DeviceRet));
             bindings.extend([
                 KernelParamBinding::ScalarU32(rows as u32),
                 KernelParamBinding::ScalarU32(test_cols as u32),

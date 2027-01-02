@@ -224,7 +224,7 @@ fn rank_of(spec: &FormalBufferSpec) -> usize {
     spec.rank.map_or(1, usize::from)
 }
 
-fn arg_dim(arg: u8, dim: u8) -> DimRef {
+fn arg_dim(arg: u16, dim: u8) -> DimRef {
     DimRef { side: Side::Arg, buffer: arg.into(), dim: dim.into() }
 }
 
@@ -715,7 +715,7 @@ fn build_launch(
             words,
             word_bytes: width.unwrap_or(contract.dtype.element_bytes() as u32),
             writable: !is_arg || (0..rets.len()).any(|ret| storage_slot(abi, ret) == i),
-            initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
+            initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u16)),
             is_scratch: false,
             unique_writes: false,
             async_rows,
@@ -824,7 +824,7 @@ fn min_dim_lower_bound(constraint: Option<DimConstraint>) -> i128 {
 /// divisors (`gd' == sd' == 1`) and exact multiples lose zero precision.
 fn arg_dim_ceil_div_axis_bound(
     abi: &FormalKernelAbi,
-    arg: u8,
+    arg: u16,
     dim: u8,
     sdiv: u32,
 ) -> Option<(usize, AxisSizeBound)> {
@@ -876,7 +876,7 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
         }
     }
     // An argument's dim: fixed, bound by a grid axis, or at least its least extent.
-    fn arg_dim(abi: &FormalKernelAbi, axes: &mut [AxisSizeBound; 3], base_bytes: &mut i128, (arg, dim): (u8, u8)) {
+    fn arg_dim(abi: &FormalKernelAbi, axes: &mut [AxisSizeBound; 3], base_bytes: &mut i128, (arg, dim): (u16, u8)) {
         let c = abi.arg_specs.get(usize::from(arg)).and_then(|s| effective_dim_rule(s, dim));
         if let Some(DimConstraint::Fixed(v)) = c {
             *base_bytes = base_bytes.saturating_mul(i128::from(v));
@@ -996,7 +996,7 @@ fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, ta
 
 /// Whether operand axis `(arg, dim)` can grow across launches admitted by `abi` (not pinned to a
 /// constant `DimConstraint::Fixed(_)` directly or through a single-hop constraint).
-fn arg_dim_grows(abi: &FormalKernelAbi, arg: u8, dim: u8) -> bool {
+fn arg_dim_grows(abi: &FormalKernelAbi, arg: u16, dim: u8) -> bool {
     let Some(spec) = abi.arg_specs.get(usize::from(arg)) else {
         return false;
     };
@@ -1667,7 +1667,7 @@ impl Audit<'_> {
                     .enumerate()
                     .filter(|&(arg, spec)| {
                         (0..rank_of(spec)).any(|dim| {
-                            root_of(self.abi, arg_dim(arg as u8, dim as u8)).is_some_and(|(r, _)| r == at)
+                            root_of(self.abi, arg_dim(arg as u16, dim as u8)).is_some_and(|(r, _)| r == at)
                         })
                     })
                     .map(|(_, spec)| {

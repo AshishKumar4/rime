@@ -703,7 +703,7 @@ fn prepare_chained_gemm_tiled(
         .map(|p| {
             [
                 eq_m,
-                DimConstraint::EqArgDim { arg: (1 + p) as u8, dim: 0 },
+                DimConstraint::EqArgDim { arg: (1 + p) as u16, dim: 0 },
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,

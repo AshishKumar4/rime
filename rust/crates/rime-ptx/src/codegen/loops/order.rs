@@ -9,7 +9,7 @@ use super::{BufferDType, EmitError, Emitter, FormalKernelAbi, FormalParamRole, G
     LoopsError, NvidiaTargetFacts, PtxType, ScalarParamRule, emit_checked, loop_isa, vector_spec};
 use crate::codegen::abi::FormalScratchSpec;
 use crate::codegen::inst::{Addr, Axis, Imm, Operand, PtxInst, Reg, ScalarOp, ShflMode, Space, SpecialReg};
-use crate::codegen::cost::{attention_cta_resident, calibrated_launch_seconds, priced_target};
+use crate::codegen::cost::calibrated_launch_seconds;
 use crate::codegen::legalize::{IsaLegalityError, LegalizedIsaPlan};
 
 const WARP: u32 = super::write::WARP as u32;
@@ -37,6 +37,14 @@ impl StableOrder {
     pub fn new(
         slots: u32, buckets: u32, uses_pdl: bool, facts: NvidiaTargetFacts,
     ) -> Result<Self, LoopsError> {
+        Self::from_choice(slots, buckets, uses_pdl, facts, None)
+    }
+
+    /// Rebuild a measured schedule without consulting another node's
+    /// timing oracle. A saved split must still be a legal candidate.
+    pub fn from_choice(
+        slots: u32, buckets: u32, uses_pdl: bool, facts: NvidiaTargetFacts, chosen: Option<u32>,
+    ) -> Result<Self, LoopsError> {
         // Both positions and bucket ids are signed 32-bit outputs.
         if slots == 0 || buckets == 0 || slots > i32::MAX as u32 || buckets - 1 > i32::MAX as u32 {
             return Err(LoopsError::Malformed("stable permutation requires positive s32 extents".into()));
@@ -53,7 +61,6 @@ impl StableOrder {
         // CTA also reads the complete histogram. Compare both passes on
         // the busiest SM, including their different residency and fills.
         // For a fixed number of turns extra chunks only add padded work.
-        let target = priced_target(&facts).map_err(LoopsError::Target)?;
         let mut best = None;
         let rounds = slots.div_ceil(threads);
         let mut chunks = 1;
@@ -62,18 +69,23 @@ impl StableOrder {
             if cells > u64::from(u32::MAX) { break; }
             let turns = rounds.div_ceil(chunks);
             let order = Self { slots, buckets, threads, chunks, tiles, turns, uses_pdl };
-            let seconds = order.passes().map(|pass| {
-                let (blocks, resident, ..) = pass.geometry(&facts);
-                rime_facts::work::launch_seconds(&pass.work(), blocks, &target, resident, f64::from(warps), None)
-            }).sum::<f64>();
-            if best.is_none_or(|(time, _)| seconds < time) {
-                best = Some((seconds, order));
+            if let Some(n) = chosen {
+                if chunks == n { return Ok(order); }
+            } else {
+                let seconds = order.passes().try_fold(0.0, |total, pass| {
+                    pass.seconds(&facts).map(|time| total + time)
+                }).map_err(LoopsError::Target)?;
+                if best.is_none_or(|(time, _)| seconds < time) {
+                    best = Some((seconds, order));
+                }
             }
             if turns == 1 { break; }
             chunks = rounds.div_ceil(turns - 1);
         }
         best.map(|(_, order)| order).ok_or(LoopsError::TooLarge)
     }
+
+    pub fn chunks(self) -> u32 { self.chunks }
 
     pub fn blocks(self) -> u32 { self.tiles * self.chunks }
 
@@ -179,7 +191,8 @@ impl OrderPass {
     fn geometry(self, facts: &NvidiaTargetFacts) -> (i64, i64, u32, u32) {
         let threads = self.order.threads;
         let shared = self.order.shared_storage(self.scatter);
-        let resident = attention_cta_resident(threads, shared, 0, facts).min(facts.resident_blocks);
+        let resident = facts.resident_blocks.min(facts.resident_threads / threads)
+            .min(facts.smem_per_sm / (shared + facts.reserved_smem_per_cta));
         (i64::from(self.order.blocks()), i64::from(resident), threads, shared)
     }
 
@@ -194,7 +207,7 @@ impl OrderPass {
     pub fn emit(self, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
         let (abi, isa) = self.plan(facts)?;
         let written = self.order.write(self.scatter, &abi, facts);
-        emit_checked(Emitter::Loops, facts, written, abi, isa)
+        emit_checked(Emitter::Loops, facts, written, abi, isa, None)
     }
 }
 
@@ -474,6 +487,7 @@ impl StableOrder {
         block.0.instruction(PtxInst::Ret);
         let registers = block.0.registers();
         Written {
+            coordinate: None,
             body: block.0.finish(), registers, params, steps: u64::from(self.tiles * self.chunks * self.threads),
             fold_edges: Vec::new(), turns: u64::from(self.turns.max(self.tiles * self.chunks)),
             shared_bytes: u64::from(abi.smem_bytes),

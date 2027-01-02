@@ -1053,17 +1053,3 @@ pub const fn dynamic_work_aux_offset(rows: u32, stages: u32, aux: u32, index: u3
     }
     Some((rows as u64) * 12 + (stages as u64) * 4 + (index as u64) * 4)
 }
-
-/// Validates that `(inputs, outputs, scalars)` fits `FormalKernelAbi` (`u8` arg/ret indices and
-/// universal 4,096B CUDA `.param` space: `<= 512` 8-byte parameter slots).
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
-    ensures
-        ret <==> (inputs <= 255 && outputs <= 255
-            && (inputs as nat) + (outputs as nat) + (scalars as nat) <= 512),
-        ret ==> ((inputs as nat) + (outputs as nat) + (scalars as nat)) * 8 <= 4096,
-))]
-pub const fn fits_kernel_param_space(inputs: u32, outputs: u32, scalars: u32) -> bool {
-    inputs <= 255
-        && outputs <= 255
-        && (inputs as u64) + (outputs as u64) + (scalars as u64) <= 512
-}

@@ -767,32 +767,35 @@ impl Step {
         })
     }
 
-    /// Views the `U32[1]` active-CTA limit `stage_tiles[index]` in the dynamic-work tables beside the header.
-    pub fn dynamic_work_stage_field(&mut self, index: u32) -> Result<Value, RuntimeError> {
-        let tables = self.dynamic_tables;
-        let offset = crate::runtime_abi::dynamic_work_stage_offset(
-            tables.rows,
-            tables.stages,
-            tables.aux,
-            index,
-        )
-        .ok_or_else(|| {
-            RuntimeError::Buffers(format!(
-                "dynamic work stage index {index} out of range (capacity {})",
-                tables.stages
-            ))
-        })?;
-        let base = self.dynamic_work_tables_value()?;
-        self.view_from(base, offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
-    }
-
-    /// Views the 4-byte scalar word `aux[index]` (as `U32`, `S32`, or `F32`) in the dynamic-work tables beside the header.
-    pub fn dynamic_work_aux_field(
-        &mut self,
-        index: u32,
-        dtype: BufferDType,
+    /// A single work word at a stable graph address. The same source
+    /// selector drives both header-based and pre-bound loop projections.
+    pub fn dynamic_work_word(
+        &mut self, source: crate::dynamic_work::WorkSource, dtype: BufferDType,
     ) -> Result<Value, RuntimeError> {
-        self.dynamic_work_aux_view(index, 1, dtype)
+        use crate::dynamic_work::{RowKv, WorkSource};
+        if dtype.element_bytes() != size_of::<u32>() as u64 {
+            return Err(RuntimeError::Buffers(format!("work word dtype {dtype:?} is not 4 bytes")));
+        }
+        let tables = self.dynamic_tables;
+        let at = match source {
+            WorkSource::Header(binding) => {
+                if !binding.is_valid() {
+                    return Err(RuntimeError::Buffers("invalid dynamic work header word".into()));
+                }
+                let header = self.dynamic_work_header()?;
+                return self.view_from(header, binding.tile_limit_offset.into(), dtype, &[1], size_of::<u32>() as u64);
+            }
+            WorkSource::Stage(index) => crate::runtime_abi::dynamic_work_stage_offset(
+                tables.rows, tables.stages, tables.aux, index,
+            ),
+            WorkSource::Auxiliary(index) => crate::runtime_abi::dynamic_work_aux_offset(
+                tables.rows, tables.stages, tables.aux, index,
+            ),
+            WorkSource::RowReads(index) => (index < tables.rows)
+                .then_some(u64::from(index) * size_of::<RowKv>() as u64),
+        }.ok_or_else(|| RuntimeError::Buffers(format!("work source {source:?} outside the allocated table")))?;
+        let base = self.dynamic_work_tables_value()?;
+        self.view_from(base, at, dtype, &[1], size_of::<u32>() as u64)
     }
 
     /// A live vector in the same graph-owned auxiliary table as extents.

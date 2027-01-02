@@ -126,33 +126,33 @@ impl KernelAbiBuilder {
         role: FormalParamRole,
         mut tma: FormalTmaExpectation,
     ) {
-        tma.param_index = self.params.len() as u8;
+        tma.param_index = self.params.len() as u16;
         self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::TensorMap });
         self.param_roles.push(role);
         self.scalar_rules.push(ScalarParamRule::Any);
         self.tma_expectations.push(tma);
     }
 
-    pub(crate) fn push_tma_clone_param(&mut self, name: &str, arg_idx: u8, template_idx: usize) {
+    pub(crate) fn push_tma_clone_param(&mut self, name: &str, arg_idx: u16, template_idx: usize) {
         let tma = self.tma_expectations[template_idx];
         self.push_tma_param(name, FormalParamRole::TmaInput(arg_idx), tma);
     }
 
-    pub(crate) fn push_device_arg(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u8 {
-        let idx = self.arg_specs.len() as u8;
+    pub(crate) fn push_device_arg(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u16 {
+        let idx = self.arg_specs.len() as u16;
         self.push_ptr_param(name, FormalParamRole::DeviceArg(idx));
         self.arg_specs.push(spec);
         idx
     }
 
     pub(crate) fn push_scratch(&mut self, name: impl Into<String>, spec: FormalScratchSpec) {
-        let idx = self.scratch_specs.len() as u8;
+        let idx = self.scratch_specs.len() as u16;
         self.push_ptr_param(name, FormalParamRole::Scratch(idx));
         self.scratch_specs.push(spec);
     }
 
-    pub(crate) fn push_ret(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u8 {
-        let idx = self.ret_specs.len() as u8;
+    pub(crate) fn push_ret(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u16 {
+        let idx = self.ret_specs.len() as u16;
         self.push_ptr_param(name, FormalParamRole::DeviceRet(idx));
         self.ret_specs.push(spec);
         idx
@@ -176,7 +176,7 @@ impl KernelAbiBuilder {
         self.scalar_rules.push(rule);
     }
 
-    pub(crate) fn buf_spec(mask: u16, dims: &[DimConstraint], same_dtype_as_arg: Option<u8>) -> FormalBufferSpec {
+    pub(crate) fn buf_spec(mask: u16, dims: &[DimConstraint], same_dtype_as_arg: Option<u16>) -> FormalBufferSpec {
         FormalBufferSpec { same_dtype_as_arg, ..buf_spec_slice(mask, dims) }
     }
 
@@ -185,8 +185,8 @@ impl KernelAbiBuilder {
         name: impl Into<String>,
         dtype_mask: u16,
         dims: &[DimConstraint],
-        same_dtype_as_arg: Option<u8>,
-    ) -> u8 {
+        same_dtype_as_arg: Option<u16>,
+    ) -> u16 {
         self.push_device_arg(name, Self::buf_spec(dtype_mask, dims, same_dtype_as_arg))
     }
 
@@ -195,12 +195,12 @@ impl KernelAbiBuilder {
         name: impl Into<String>,
         dtype_mask: u16,
         dims: &[DimConstraint],
-        same_dtype_as_arg: Option<u8>,
-    ) -> u8 {
+        same_dtype_as_arg: Option<u16>,
+    ) -> u16 {
         self.push_ret(name, Self::buf_spec(dtype_mask, dims, same_dtype_as_arg))
     }
 
-    pub(crate) fn alias(&mut self, arg_index: u8, ret_index: u8, required: bool) {
+    pub(crate) fn alias(&mut self, arg_index: u16, ret_index: u16, required: bool) {
         self.allowed_aliases.push(AliasRule { arg_index, ret_index, required });
     }
 
@@ -213,7 +213,7 @@ impl KernelAbiBuilder {
         self.finish((threads, 1, grid, smem_bytes), false, vec![])
     }
 
-    pub(crate) fn push_acc_in(&mut self, spec: FormalBufferSpec, required: bool) -> u8 {
+    pub(crate) fn push_acc_in(&mut self, spec: FormalBufferSpec, required: bool) -> u16 {
         let idx = self.push_device_arg("p_acc_in", spec);
         self.alias(idx, 0, required);
         idx
@@ -223,7 +223,7 @@ impl KernelAbiBuilder {
         self,
         (block, cluster, grid_rules, smem_bytes): (u32, u32, [GridDimRule; 3], u32),
         subbyte_fp4: bool,
-        zeroed_ret_indices: Vec<u8>,
+        zeroed_ret_indices: Vec<u16>,
     ) -> (Vec<PtxParam>, FormalKernelAbi) {
         let abi = FormalKernelAbi {
             param_roles: self.param_roles,

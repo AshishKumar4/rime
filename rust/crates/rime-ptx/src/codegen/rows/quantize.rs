@@ -754,13 +754,13 @@ fn plan_block_quantize_single_inner(
 
     if spec.has_live {
         params.push(PtxParam { name: "p_live".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if spec.dynamic_tensor_scale {
         params.push(PtxParam { name: "p_tscale_buf".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
         arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
@@ -884,7 +884,7 @@ fn plan_block_quantize_single_inner(
 
         if opts.per_row_46_mae {
             params.push(PtxParam { name: "p_row_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: dtype_bit(BufferDType::F32),
@@ -896,7 +896,7 @@ fn plan_block_quantize_single_inner(
         if keep_act {
             let kept_same = (kept_dt == spec.io_dtype).then_some(0);
             params.push(PtxParam { name: "p_kept".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: kept_mask,
@@ -1050,7 +1050,7 @@ fn plan_block_quantize_dual_inner(
 
     for (idx, name) in ["p_codes_r", "p_scales_r", "p_codes_c", "p_scales_c"].iter().enumerate() {
         params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
+        param_roles.push(FormalParamRole::DeviceRet(idx as u16));
         scalar_rules.push(ScalarParamRule::Any);
     }
     let ret_specs = vec![
@@ -4451,13 +4451,13 @@ fn plan_gather_row_inner(
     } else {
         if spec.has_weights {
             params.push(PtxParam { name: "p_weights".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(routes.into()), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         }
         if spec.has_initial {
             params.push(PtxParam { name: "p_init".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u16));
             scalar_rules.push(ScalarParamRule::Any);
             arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: (spec.out_dtype == spec.io_dtype).then_some(0) });
         }

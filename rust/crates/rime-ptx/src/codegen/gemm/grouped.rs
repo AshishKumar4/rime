@@ -490,8 +490,8 @@ fn emit_local_gmm_tma_atoms(
 /// Operand index of the `[G+1]` group-offsets tensor in `rime.grouped_gmm` / `rime.grouped_tgmm`
 /// (`[a, w, (w1), (a1, w1), offsets, ...]`). Shared across ABI construction, Stage 4 XLA planning,
 /// and PJRT FLOP accounting.
-pub const fn grouped_offsets_arg_index(b_parts: u8, k_parted: bool) -> u8 {
-    2 + (b_parts == 2) as u8 + 2 * (k_parted as u8)
+pub const fn grouped_offsets_arg_index(b_parts: u8, k_parted: bool) -> u16 {
+    2 + (b_parts == 2) as u16 + 2 * (k_parted as u16)
 }
 
 /// Shared eligibility rule for `k_parts=2` dual-pair `GroupedGmm` across launch planning and ABI
@@ -765,7 +765,7 @@ fn build_gmm_abi_and_params(
     let gather_arg_idx = if has_gather {
         ab.push_device_arg("p_gather", gemm_buf_1d(s32_mask, d_any))
     } else {
-        ab.arg_specs.len() as u8
+        ab.arg_specs.len() as u16
     };
     ab.push_epilogue_scales(spec.epilogue_scales, gemm_buf_2d(f32_mask, eq_w_g, eq_n), false);
     if req.epilogue.has_bias() {
@@ -5868,7 +5868,7 @@ fn plan_grouped_tgmm_internal(
         }
         for (arg, box_dims) in tgmm_operand_tma_boxes(req, *plan, loads).into_iter().enumerate() {
             if let Some((outer, inner, swizzle)) = box_dims {
-                derive_expected_tma_spec(arg as u8, 2, outer, inner, req.dtype, swizzle)
+                derive_expected_tma_spec(arg as u16, 2, outer, inner, req.dtype, swizzle)
                     .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
             }
         }
@@ -5976,7 +5976,7 @@ fn plan_grouped_tgmm_internal(
     let mut ab = GemmAbiBuilder::new(14);
     let operands = tgmm_operand_tma_boxes(req, plan, loads);
     for (arg, (box_dims, (map, pointer))) in operands.into_iter().zip([("tmap_a", "p_dy"), ("tmap_b", "p_x")]).enumerate() {
-        let arg = arg as u8;
+        let arg = arg as u16;
         if let Some((outer, inner, swizzle)) = box_dims {
             let tma = derive_expected_tma_spec(arg, 2, outer, inner, req.dtype, swizzle)
                 .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
@@ -6023,7 +6023,7 @@ fn plan_grouped_tgmm_internal(
         let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
         if spec.input_tiled_scales {
             let m_scale_tiles = DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
-            for (name, arg) in [("p_sfa", 0u8), ("p_sfb", 1u8)] {
+            for (name, arg) in [("p_sfa", 0u16), ("p_sfb", 1u16)] {
                 ab.push_device_arg(name, FormalBufferSpec {
                     dtype_mask: sf_mask,
                     rank: Some(4),
@@ -6097,7 +6097,7 @@ fn plan_grouped_tgmm_internal(
         hooked.declare_epilogue(&mut ab.declared(), Extents { rows, cols, groups: groups_dim }, &mut allowed_aliases, false)?;
         ab.allowed_aliases = allowed_aliases;
     }
-    for (read, role, arg) in [(hooks.a, Role::A, 0u8), (hooks.b, Role::B, 1u8)] {
+    for (read, role, arg) in [(hooks.a, Role::A, 0u16), (hooks.b, Role::B, 1u16)] {
         let Some(read) = read else { continue };
         let extents = Extents { rows: Extent::of(arg, 0), cols: Extent::of(arg, 1), groups: groups_dim };
         Hooked::of(read.program, role).declare(&mut ab.declared(), extents)?;

@@ -32,39 +32,34 @@ mod transpose;
 mod write;
 
 use rime_facts::TargetSm;
-use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkBinding};
+use rime_schedule::dynamic_work::{ResultExtent, WorkLaunch, WorkSource};
+use rime_schedule::tile_graph::{WorkDomain, WorkPartitionMode};
 
 pub use index::Index;
 pub use param::{parameterize_loops, parameterize_loops_with_extra_inputs, parameterize_phases};
 pub use sort::{Pass, Sort, passes, passes_for};
 pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loops};
 
-/// Dynamic-work CTA gating for a [`Loops`] kernel (`ctaid.x >= limit => ret;` at entry).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A replay either passes the shared header or has already bound a
+/// table word as an operand. The latter can supply a stage tile count
+/// directly or an extent to be projected by the consuming loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DynamicWorkGate {
-    /// Gate `ctaid.x` against a 4-byte-aligned word inside the 4 KiB [`DynamicWorkHeader`]
-    /// (`p_dyn_hdr`, `U8[4096]`) shared with the runtime and tiled kernels.
-    ///
-    /// [`DynamicWorkHeader`]: rime_schedule::dynamic_work::DynamicWorkHeader
-    Header(DynamicWorkBinding),
-    /// Gate `ctaid.x` against a trailing `U32[1]` word (`p_dyn_limit`), such as a runtime view
-    /// into `DynamicWorkHeader::stage_tiles_table[slot]` for derived per-stage tile counts.
-    Word,
-    /// Gate `ctaid.x` against a trailing `U32[1]` active logical extent (`p_dyn_extent`), deriving
-    /// the stage's exact active CTA count on device via [`LinearDim0Gate`] (`O(1)` host work
-    /// independent of stage count).
-    Linear(LinearDim0Gate),
+    Header(WorkLaunch),
+    Bound { projection: Option<LinearDim0Gate>, results: ResultExtent },
 }
 
-/// Optional dynamic-work CTA gating and Programmatic Dependent Launch (`PDL`) roles for
-/// [`emit_planned_with_launch`] and [`LoopsTiledLowerer`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoopsLaunch {
     pub dynamic_work: Option<DynamicWorkGate>,
-    /// Every output has a bounded logical prefix. Consumers mask or
-    /// exclude all inactive elements before observing a result.
-    pub logical_prefix: bool,
     pub uses_pdl: bool,
+}
+
+/// A loop worker owns one physical block. Its logical prefix can be
+/// empty on replay, while the compiled physical grid stays fixed.
+fn loop_domain(groups: u32, tiles: u32) -> Result<WorkDomain, LoopsError> {
+    WorkDomain::new(groups, tiles, 1, tiles, WorkPartitionMode::DataParallel)
+        .map_err(|why| LoopsError::Malformed(why.into()))
 }
 
 /// Exact runtime active-CTA layout for a single-part non-folding row-major [`Loops`] kernel whose
@@ -81,7 +76,7 @@ pub struct LinearDim0Gate {
 
 impl LinearDim0Gate {
     /// Active CTAs required to cover all elements in rows `0..actual_0.min(bound_0)`.
-    pub const fn active_ctas(&self, actual_0: u64) -> u32 {
+    pub fn active_ctas(&self, actual_0: u64) -> u32 {
         let rows = if actual_0 > self.bound_0 { self.bound_0 } else { actual_0 };
         if rows == 0 {
             return 0;
@@ -90,19 +85,20 @@ impl LinearDim0Gate {
         let active_groups = active_units.div_ceil(self.dim0_lanes);
         let active_threads = active_groups.saturating_mul(self.threads_per_group);
         let ctas = active_threads.div_ceil(self.block_threads);
-        if ctas > self.max_grid as u64 { self.max_grid } else { ctas as u32 }
+        let domain = loop_domain(1, self.max_grid).expect("a certified loop grid");
+        domain.active(u32::try_from(ctas).unwrap_or(u32::MAX)).tiles()
     }
 }
 
 /// Computes the exact [`LinearDim0Gate`] when `loops` is a single non-folding row-major part
-/// eligible for `DynamicWorkGate::Word` CTA gating along an outermost logical dimension of bound
+/// eligible for bound-word CTA gating along an outermost logical dimension of bound
 /// `bound_0` (`total % bound_0 == 0`).
 pub fn linear_dim0_gate_layout(loops: &Loops, parallel: Parallelism, bound_0: u64) -> Option<LinearDim0Gate> {
     if bound_0 == 0
         || loops.parts.len() != 1
         || loops.outputs.is_empty()
         || !loops.in_place.is_empty()
-        || !fits_buffer_abi(loops.inputs.len() + 1, loops.outputs.len(), loops.scalars.len())
+        || !fits_parameter_abi(loops.inputs.len(), loops.outputs.len(), loops.scalars.iter().copied(), 1)
     {
         return None;
     }
@@ -192,19 +188,20 @@ const fn threads(steps: u64) -> u64 {
 /// The most threads a block of a loops kernel has, and so a phase of [`Phases`].
 pub const BLOCK: u64 = 256;
 
-/// Maximum inputs or maximum outputs per kernel (`FormalParamRole::DeviceArg(u8)` / `DeviceRet(u8)`).
-pub const MOST_BUFFERS: usize = u8::MAX as usize;
+/// Every buffer occupies a pointer. Scalars follow the pointers, in
+/// declaration order. The optional work source is the final pointer.
+pub const fn fits_buffer_abi(inputs: usize, outputs: usize) -> bool {
+    inputs.saturating_add(outputs) <= crate::codegen::abi::pointer_slots()
+}
 
-/// Maximum combined `.param` slots (inputs + outputs + scalars) per kernel (matches `MAX_KERNEL_PARAMS`
-/// and CUDA's universal 4,096B parameter space: up to 255 inputs + 255 outputs = 510 buffers).
-pub const MOST_PARAMS: usize = crate::codegen::abi::MAX_KERNEL_PARAMS;
-
-/// Whether `(inputs, outputs, scalars)` fits within the kernel ABI (`<= 255` inputs, `<= 255`
-/// outputs, and `<= MOST_PARAMS` total `.param` slots).
-pub const fn fits_buffer_abi(inputs: usize, outputs: usize, scalars: usize) -> bool {
-    inputs <= MOST_BUFFERS
-        && outputs <= MOST_BUFFERS
-        && inputs.saturating_add(outputs).saturating_add(scalars) <= MOST_PARAMS
+pub fn fits_parameter_abi(
+    inputs: usize, outputs: usize, scalars: impl IntoIterator<Item = Ty>, trailing: usize,
+) -> bool {
+    use crate::codegen::abi::{FormalParamRole as Role, parameter_bytes};
+    if !fits_buffer_abi(inputs.saturating_add(trailing), outputs) { return false; }
+    let roles = scalars.into_iter().map(|ty| if ty.bytes() == 8 { Role::ScalarU64 } else { Role::ScalarU32 });
+    let pointers = |n| std::iter::repeat_n(Role::DeviceArg(0), n);
+    parameter_bytes(pointers(inputs + outputs).chain(roles).chain(pointers(trailing))).is_some()
 }
 
 /// The type of a number.
@@ -1510,17 +1507,13 @@ fn emit_grid(
     launch: LoopsLaunch, tile: Option<tiled::TileX>,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check_for(loops, parallel.sums)?;
-    if let Some(DynamicWorkGate::Header(binding)) = launch.dynamic_work
-        && !binding.is_valid()
+    if let Some(DynamicWorkGate::Header(work)) = launch.dynamic_work
+        && let WorkSource::Header(word) = work.source && !word.is_valid()
     {
-        return Err(LoopsError::Malformed(format!(
-            "invalid DynamicWorkBinding tile_limit_offset {} (must be 4B-aligned within {} bytes)",
-            binding.tile_limit_offset, DYNAMIC_WORK_HEADER_BYTES
-        ))
-        .into());
+        return Err(LoopsError::Malformed("invalid dynamic work header offset".into()).into());
     }
     let extra_params = usize::from(launch.dynamic_work.is_some());
-    if !fits_buffer_abi(loops.inputs.len() + extra_params, loops.outputs.len(), loops.scalars.len()) {
+    if !fits_parameter_abi(loops.inputs.len(), loops.outputs.len(), loops.scalars.iter().copied(), extra_params) {
         return Err(LoopsError::TooLarge.into());
     }
     if loops.parts.is_empty() || loops.outputs.is_empty() {
@@ -1726,7 +1719,7 @@ pub fn emit_phases_planned(
     }
     let [inputs, outputs] = simple.buffers();
     let scalars = simple.scalars();
-    if !fits_buffer_abi(inputs.len(), outputs.len(), scalars.len()) {
+    if !fits_parameter_abi(inputs.len(), outputs.len(), scalars.iter().copied(), 0) {
         return Err(LoopsError::TooLarge.into());
     }
     let written = write::write_phases(&simple, &facts, parallel)?;
@@ -1751,7 +1744,7 @@ pub fn emit_phases_planned(
 /// elements.
 pub fn emit_sort(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let [inputs, outputs] = sort.buffers()?;
-    if !fits_buffer_abi(inputs.len(), outputs.len(), 0) {
+    if !fits_buffer_abi(inputs.len(), outputs.len()) {
         return Err(LoopsError::TooLarge.into());
     }
     let sort::Sorting { written, threads, shared_bytes } = sort::write(sort, facts)?;
@@ -1793,7 +1786,8 @@ fn certified(
 
     let buffer_specs = |buffers: &[Buffer]| buffers.iter().map(|b| vector_spec(b.ty.storage(), b.count)).collect::<Vec<_>>();
     let (mut arg_specs, ret_specs) = (buffer_specs(inputs), buffer_specs(outputs));
-    let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
+    let domain = loop_domain(1, grid)?;
+    let place = |nth: usize| u16::try_from(nth).map_err(|_| LoopsError::TooLarge);
     let extra = usize::from(launch.dynamic_work.is_some());
     let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len() + scalars.len() + extra);
     for nth in 0..inputs.len() {
@@ -1805,30 +1799,9 @@ fn certified(
     for ty in *scalars {
         param_roles.push(if ty.bytes() == 8 { FormalParamRole::ScalarU64 } else { FormalParamRole::ScalarU32 });
     }
-    if let Some(gate) = launch.dynamic_work {
-        let dyn_arg = place(arg_specs.len())?;
-        let dyn_spec = match gate {
-            DynamicWorkGate::Header(_) => FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::U8),
-                rank: Some(1),
-                dims: std::array::from_fn(|dim| {
-                    if dim == 0 {
-                        DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64)
-                    } else {
-                        DimConstraint::AnyPos
-                    }
-                }),
-                same_dtype_as_arg: None,
-            },
-            DynamicWorkGate::Word | DynamicWorkGate::Linear(_) => FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::U32),
-                rank: Some(1),
-                dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(1) } else { DimConstraint::AnyPos }),
-                same_dtype_as_arg: None,
-            },
-        };
-        arg_specs.push(dyn_spec);
-        param_roles.push(FormalParamRole::DeviceArg(dyn_arg));
+    if let Some(DynamicWorkGate::Bound { .. }) = launch.dynamic_work {
+        param_roles.push(FormalParamRole::DeviceArg(place(arg_specs.len())?));
+        arg_specs.push(vector_spec(BufferDType::U32, 1));
     }
     let alias = |(output, input): &(usize, usize)| -> Result<AliasRule, LoopsError> {
         Ok(AliasRule { arg_index: place(*input)?, ret_index: place(*output)?, required: true })
@@ -1836,7 +1809,8 @@ fn certified(
     let allowed_aliases: Vec<AliasRule> = in_place.iter().map(alias).collect::<Result<_, _>>()?;
     // A raw gated launch promises zero padding. A logically bounded launch
     // promises only the prefix written by active CTAs.
-    let zeroed_ret_indices = if launch.dynamic_work.is_some() && !launch.logical_prefix {
+    let zeroed_ret_indices = if matches!(launch.dynamic_work,
+        Some(DynamicWorkGate::Bound { results: ResultExtent::Full, .. })) {
         let rets = place(ret_specs.len())?;
         (0..rets)
             .filter(|ret| !allowed_aliases.iter().any(|rule| rule.ret_index == *ret))
@@ -1855,14 +1829,18 @@ fn certified(
         zeroed_ret_indices,
         required_block: [threads as u32, 1, 1],
         required_cluster: [1; 3],
-        grid_rules: [GridDimRule::Fixed(grid), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        grid_rules: [GridDimRule::Fixed(domain.workers()), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
         subbyte_fp4: false,
         starts: Default::default(),
         ptx_blake3: [0; 32],
     };
     let plan = loop_isa(facts, &abi, launch.uses_pdl)?;
-    emit_checked(emitter, facts, written, abi, plan)
+    let work = match launch.dynamic_work {
+        Some(DynamicWorkGate::Header(work)) => Some(work),
+        _ => None,
+    };
+    emit_checked(emitter, facts, written, abi, plan, work)
 }
 
 fn loop_isa(
@@ -1892,21 +1870,12 @@ fn loop_isa(
 
 fn emit_checked(
     emitter: Emitter, facts: NvidiaTargetFacts, written: write::Written, abi: FormalKernelAbi,
-    plan: crate::codegen::legalize::LegalizedIsaPlan,
+    plan: crate::codegen::legalize::LegalizedIsaPlan, work: Option<WorkLaunch>,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let threads = u64::from(abi.required_block[0]);
     let smem_bytes = abi.smem_bytes;
     // Programs have many of these, and in a profile each is told by its name.
     let statements = written.body.map_err(EmitError::Internal)?;
-    let mut hash = blake3::Hasher::new();
-    let mut line = String::new();
-    for stmt in &statements {
-        use std::fmt::Write;
-        line.clear();
-        writeln!(&mut line, "{stmt}").unwrap();
-        hash.update(line.as_bytes());
-    }
-    let digest = hash.finalize().to_hex();
     let kind = if emitter == Emitter::Sort { "sort" } else { "loops" };
     let turns = written.turns;
     let mut body = PtxBody::from(statements);
@@ -1926,14 +1895,28 @@ fn emit_checked(
             PtxParam { name, kind: PtxParamKind::Scalar(ty) }
         })
         .collect();
-    let kernel = PtxKernel {
-        name: format!("rime_{kind}_{}", &digest[..16]),
+    let mut kernel = PtxKernel {
+        name: String::new(),
         params,
         directives: KernelDirectives { reqntid: Some([threads as u32, 1, 1]), ..KernelDirectives::default() },
         extern_shared_sym: (smem_bytes > 0).then(|| sort::SHARED.into()),
         reg_decls: written.registers,
         body,
     };
+    let mut abi = abi;
+    if let Some(work) = work {
+        crate::codegen::cute::schedule::work::bind_loop(&mut kernel, &mut abi, work, written.coordinate)
+            .map_err(|e| EmitError::Internal(e.to_string()))?;
+    }
+    let mut hash = blake3::Hasher::new();
+    let mut line = String::new();
+    for stmt in kernel.body.stmts().map_err(EmitError::Internal)? {
+        use std::fmt::Write;
+        line.clear();
+        writeln!(&mut line, "{stmt}").unwrap();
+        hash.update(line.as_bytes());
+    }
+    kernel.name = format!("rime_{kind}_{}", &hash.finalize().to_hex()[..16]);
     certify_kernel_turning(emitter, facts, plan, 0, kernel, abi, turns)
 }
 

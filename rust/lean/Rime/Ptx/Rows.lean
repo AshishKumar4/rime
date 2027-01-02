@@ -2487,7 +2487,7 @@ def rowChainExtraNormParams (reduce : codegen.rows.plan.RowChainReduce) : Nat :=
   | _ => 0
 
 /-- `validate_row_chain_spec` never panics and certifies PDL, valid `RmsNorm` weight-offset
-config, joint ABI parameter count `4 + extra_norm + num_sides + num_aux_outs <= 255` (zero
+config, joint ABI parameter count `4 + extra_norm + num_sides + num_aux_outs <= 4096` (zero
 artificial 8-side or 4-aux cap), and `RowPlanOk` (with zero static row-width cap). -/
 theorem validate_row_chain_spec_sound
     (spec : codegen.rows.plan.RowChainSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -2497,7 +2497,7 @@ theorem validate_row_chain_spec_sound
       | .Ok p =>
         (spec.uses_pdl = true → facts.supports_pdl = true) ∧
         spec.reduce ≠ .RmsNorm false true ∧
-        4 + rowChainExtraNormParams spec.reduce + spec.num_sides.val + spec.num_aux_outs.val ≤ 255 ∧
+        4 + rowChainExtraNormParams spec.reduce + spec.num_sides.val + spec.num_aux_outs.val ≤ 4096 ∧
         RowPlanOk p facts ⦄ := by
   unfold codegen.rows.plan.validate_row_chain_spec
   by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
@@ -2566,12 +2566,12 @@ theorem validate_row_chain_spec_sound
       | some v1 =>
         dsimp only
         have hv1 := u32_checked_add_some_rows ha1
-        by_cases hgt : v1 > codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS
+        by_cases hgt : v1 > codegen.rows.plan.ROW_CHAIN_PARAMETER_SLOTS
         · simp only [hgt, ↓reduceIte, WP.spec_ok]
         · simp only [hgt, ↓reduceIte]
-          have hcap : 4 + rowChainExtraNormParams spec.reduce + spec.num_sides.val + spec.num_aux_outs.val ≤ 255 := by
-            have hv1_le : v1.val ≤ 255 := by
-              simp only [codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS] at hgt; scalar_tac
+          have hcap : 4 + rowChainExtraNormParams spec.reduce + spec.num_sides.val + spec.num_aux_outs.val ≤ 4096 := by
+            have hv1_le : v1.val ≤ 4096 := by
+              simp only [codegen.rows.plan.ROW_CHAIN_PARAMETER_SLOTS] at hgt; scalar_tac
             omega
           have hred :
               (match spec.reduce with

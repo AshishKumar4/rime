@@ -509,15 +509,15 @@ pub fn derive_tma_3d_plan(
 /// `EXECUTE`, and CUDA Graph `RECORD` (`CREATE` / `UPDATE`) for every Stage 4 kernel family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KernelParamBinding {
-    DeviceArg(u8),
-    DeviceRet(u8),
-    TmaInput { arg_index: u8, spec: TmaTiledSpec },
-    TmaOutput { ret_index: u8, spec: TmaTiledSpec },
+    DeviceArg(u16),
+    DeviceRet(u16),
+    TmaInput { arg_index: u16, spec: TmaTiledSpec },
+    TmaOutput { ret_index: u16, spec: TmaTiledSpec },
     ScalarU32(u32),
     ScalarU64(u64),
     ScalarF32Bits(u32),
     ScalarF64Bits(u64),
-    Scratch(u8),
+    Scratch(u16),
 }
 
 const BIND_TAG_DEVICE_ARG: u8 = 0;
@@ -530,19 +530,29 @@ const BIND_TAG_SCALAR_F32: u8 = 6;
 const BIND_TAG_SCALAR_F64: u8 = 7;
 const BIND_TAG_SCRATCH: u8 = 8;
 
+fn push_index(out: &mut Vec<u8>, index: u16) {
+    let bytes = index.to_le_bytes();
+    out.push(bytes[0]);
+    out.push(bytes[1]);
+}
+
+fn read_index(bytes: &[u8], p: usize) -> u16 {
+    u16::from_le_bytes([bytes[p], bytes[p + 1]])
+}
+
 fn encode_one_param_binding(binding: &KernelParamBinding, out: &mut Vec<u8>) {
     match *binding {
         KernelParamBinding::DeviceArg(idx) => {
             out.push(BIND_TAG_DEVICE_ARG);
-            out.push(idx);
+            push_index(out, idx);
         }
         KernelParamBinding::DeviceRet(idx) => {
             out.push(BIND_TAG_DEVICE_RET);
-            out.push(idx);
+            push_index(out, idx);
         }
         KernelParamBinding::TmaInput { arg_index, spec } => {
             out.push(BIND_TAG_TMA_INPUT);
-            out.push(arg_index);
+            push_index(out, arg_index);
             let wire = spec.encode_wire();
             let mut k = 0usize;
             while k < TMA_SPEC_WIRE_BYTES {
@@ -552,7 +562,7 @@ fn encode_one_param_binding(binding: &KernelParamBinding, out: &mut Vec<u8>) {
         }
         KernelParamBinding::TmaOutput { ret_index, spec } => {
             out.push(BIND_TAG_TMA_OUTPUT);
-            out.push(ret_index);
+            push_index(out, ret_index);
             let wire = spec.encode_wire();
             let mut k = 0usize;
             while k < TMA_SPEC_WIRE_BYTES {
@@ -596,7 +606,7 @@ fn encode_one_param_binding(binding: &KernelParamBinding, out: &mut Vec<u8>) {
         }
         KernelParamBinding::Scratch(idx) => {
             out.push(BIND_TAG_SCRATCH);
-            out.push(idx);
+            push_index(out, idx);
         }
     }
 }
@@ -631,26 +641,34 @@ fn decode_one_param_binding(
     let p = pos + 1;
     match tag {
         BIND_TAG_DEVICE_ARG => {
-            if p >= bytes.len() {
-                return Err(TmaWireError::UnexpectedEof);
-            }
-            Ok((KernelParamBinding::DeviceArg(bytes[p]), p + 1))
-        }
-        BIND_TAG_DEVICE_RET => {
-            if p >= bytes.len() {
-                return Err(TmaWireError::UnexpectedEof);
-            }
-            Ok((KernelParamBinding::DeviceRet(bytes[p]), p + 1))
-        }
-        BIND_TAG_TMA_INPUT | BIND_TAG_TMA_OUTPUT => {
-            let Some(end) = p.checked_add(1 + TMA_SPEC_WIRE_BYTES) else {
+            let Some(end) = p.checked_add(2) else {
                 return Err(TmaWireError::UnexpectedEof);
             };
             if end > bytes.len() {
                 return Err(TmaWireError::UnexpectedEof);
             }
-            let idx = bytes[p];
-            let spec = TmaTiledSpec::decode_wire(&bytes[p + 1..end])?;
+            let idx = read_index(bytes, p);
+            Ok((KernelParamBinding::DeviceArg(idx), end))
+        }
+        BIND_TAG_DEVICE_RET => {
+            let Some(end) = p.checked_add(2) else {
+                return Err(TmaWireError::UnexpectedEof);
+            };
+            if end > bytes.len() {
+                return Err(TmaWireError::UnexpectedEof);
+            }
+            let idx = read_index(bytes, p);
+            Ok((KernelParamBinding::DeviceRet(idx), end))
+        }
+        BIND_TAG_TMA_INPUT | BIND_TAG_TMA_OUTPUT => {
+            let Some(end) = p.checked_add(2 + TMA_SPEC_WIRE_BYTES) else {
+                return Err(TmaWireError::UnexpectedEof);
+            };
+            if end > bytes.len() {
+                return Err(TmaWireError::UnexpectedEof);
+            }
+            let idx = read_index(bytes, p);
+            let spec = TmaTiledSpec::decode_wire(&bytes[p + 2..end])?;
             let b = if tag == BIND_TAG_TMA_INPUT {
                 KernelParamBinding::TmaInput {
                     arg_index: idx,
@@ -695,10 +713,14 @@ fn decode_one_param_binding(
             Ok((b, end))
         }
         BIND_TAG_SCRATCH => {
-            if p >= bytes.len() {
+            let Some(end) = p.checked_add(2) else {
+                return Err(TmaWireError::UnexpectedEof);
+            };
+            if end > bytes.len() {
                 return Err(TmaWireError::UnexpectedEof);
             }
-            Ok((KernelParamBinding::Scratch(bytes[p]), p + 1))
+            let idx = read_index(bytes, p);
+            Ok((KernelParamBinding::Scratch(idx), end))
         }
         other => Err(TmaWireError::UnknownBindingTag(other)),
     }
@@ -883,12 +905,11 @@ pub fn encode_buffer_contracts(
     args: &[BufferContract],
     rets: &[BufferContract],
 ) -> Result<Vec<u8>, TmaWireError> {
-    if args.len() > u8::MAX as usize || rets.len() > u8::MAX as usize {
-        return Err(TmaWireError::TooManyBindings(args.len().max(rets.len())));
-    }
-    let mut out = Vec::with_capacity(2 + (args.len() + rets.len()) * BUFFER_CONTRACT_WIRE_BYTES);
-    out.push(args.len() as u8);
-    out.push(rets.len() as u8);
+    let count = |n| u16::try_from(n).map_err(|_| TmaWireError::TooManyBindings(n));
+    let (a, b) = (count(args.len())?, count(rets.len())?);
+    let mut out = Vec::with_capacity(4 + (args.len() + rets.len()) * BUFFER_CONTRACT_WIRE_BYTES);
+    out.extend_from_slice(&a.to_le_bytes());
+    out.extend_from_slice(&b.to_le_bytes());
     for c in args.iter().chain(rets.iter()) {
         if c.rank > 5 || c.checked_byte_len().is_none() {
             return Err(TmaWireError::NonCanonicalUnusedSlot(u32::from(c.rank)));
@@ -912,19 +933,17 @@ pub fn encode_buffer_contracts(
 pub fn decode_buffer_contracts(
     bytes: &[u8],
 ) -> Result<(Vec<BufferContract>, Vec<BufferContract>), TmaWireError> {
-    if bytes.len() < 2 {
-        return Err(TmaWireError::UnexpectedEof);
-    }
-    let n_args = bytes[0] as usize;
-    let n_rets = bytes[1] as usize;
-    let expected_len = 2 + (n_args + n_rets) * BUFFER_CONTRACT_WIRE_BYTES;
+    let [a, b, c, d, ..] = *bytes else { return Err(TmaWireError::UnexpectedEof) };
+    let n_args = usize::from(u16::from_le_bytes([a, b]));
+    let n_rets = usize::from(u16::from_le_bytes([c, d]));
+    let expected_len = 4 + (n_args + n_rets) * BUFFER_CONTRACT_WIRE_BYTES;
     if bytes.len() < expected_len {
         return Err(TmaWireError::UnexpectedEof);
     }
     if bytes.len() > expected_len {
         return Err(TmaWireError::TrailingBytes);
     }
-    let mut pos = 2usize;
+    let mut pos = 4usize;
     let decode_one = |pos: &mut usize| -> Result<BufferContract, TmaWireError> {
         let dtype = BufferDType::from_u8(bytes[*pos])
             .ok_or(TmaWireError::UnknownBindingTag(bytes[*pos]))?;
@@ -1751,7 +1770,19 @@ mod tests {
             Err(TmaWireError::NonCanonicalUnusedSlot(2))
         );
 
-        let bindings = tma_gemm_bindings(a, b, 32, 4096);
+        let mut bindings = tma_gemm_bindings(a, b, 32, 4096).to_vec();
+        bindings.extend([
+            KernelParamBinding::DeviceArg(512),
+            KernelParamBinding::DeviceRet(256),
+            KernelParamBinding::Scratch(511),
+            KernelParamBinding::TmaInput { arg_index: 1024, spec: a },
+            KernelParamBinding::TmaOutput { ret_index: 1023, spec: b },
+        ]);
+        let large = vec![BufferContract { dtype: BufferDType::F32, rank: 1, dims: [4,0,0,0,0] }; 320];
+        let desc = encode_buffer_contracts(&large, &large[..257]).unwrap();
+        assert_eq!(&desc[..4], &[64, 1, 1, 1]);
+        assert_eq!(decode_buffer_contracts(&desc).unwrap(), (large.clone(), large[..257].to_vec()));
+        assert_eq!(decode_buffer_contracts(&desc[..desc.len() - 1]), Err(TmaWireError::UnexpectedEof));
         let encoded = encode_param_bindings(&bindings).unwrap();
         assert_eq!(decode_param_bindings(&encoded).unwrap(), bindings);
         assert_eq!(

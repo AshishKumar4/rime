@@ -190,9 +190,29 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
     ]:
         previous = inventory.generated(compiler), inventory.generated(algebra)
         path = copied / "rust" / "crates" / crate / "src" / f"{module}.rs"
+        if crate == "rime-py":
+            path = copied / inventory.modules[module]
         path.write_bytes(path.read_bytes() + b"\n")
         assert inventory.generated(compiler) != previous[0]
         assert (inventory.generated(algebra) != previous[1]) == (module in {"stated_py", "pricing", "pricing_api"})
+
+
+    # Neither a Rust import nor a name convention is needed. An
+    # inherited, renamed dependency becomes part of algebra even when
+    # it is also reachable via a compiler-only package.
+    cargo = copied / "rust/Cargo.toml"
+    cargo.write_text(cargo.read_text().replace(
+        "[workspace.dependencies]", '[workspace.dependencies]\nlayout = { package = "rime-graph", path = "crates/rime-graph" }'
+    ))
+    manifest = bindings.parent / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace(
+        "[dependencies]", "[dependencies]\nlayout.workspace = true"
+    ))
+    widened = parts._Sources(copied)
+    previous = widened.generated(algebra)
+    graph = copied / "rust/crates/rime-graph/src/lib.rs"
+    graph.write_bytes(graph.read_bytes() + b"\n")
+    assert widened.generated(algebra) != previous
 
 
 def test_optional_cuda_registration_preserves_import_and_abi_errors(monkeypatch) -> None:

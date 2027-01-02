@@ -1406,8 +1406,9 @@ pub const fn validate_gather_row_spec(
     }
 }
 
-/// Maximum kernel parameter count representable in `FormalKernelAbi` (`u8::MAX`, `abi.rs:278`).
-pub const ROW_CHAIN_MAX_ABI_PARAMS: u32 = 255;
+/// Capacity for address parameters plus the two 32-bit extents
+/// that share one pointer-sized slot on a row launch.
+pub const ROW_CHAIN_PARAMETER_SLOTS: u32 = crate::codegen::abi::pointer_slots() as u32 + 1;
 
 /// Optional fused row-level reduction stage inside a composable `RowChainSpec` kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1514,8 +1515,7 @@ pub struct ChunkedPrefixScanSpec {
 }
 
 /// Certifies `RowChainSpec` against `facts` and derives its launch & SMEM staging plan (Aeneas-clean).
-/// Side-input and auxiliary-output capacity is derived strictly from `FormalKernelAbi`'s 255-param limit
-/// (zero artificial 8-side or 4-aux ceiling).
+/// Side operands and auxiliary results share the same parameter segment.
 pub const fn validate_row_chain_spec(
     spec: RowChainSpec,
     facts: NvidiaTargetFacts,
@@ -1545,7 +1545,7 @@ pub const fn validate_row_chain_spec(
             Some(v) => v,
             None => return Err(RowSpecError::InvalidChainConfig),
         };
-        if total_params > ROW_CHAIN_MAX_ABI_PARAMS {
+        if total_params > ROW_CHAIN_PARAMETER_SLOTS {
             Err(RowSpecError::InvalidChainConfig)
         } else if matches!(spec.reduce, RowChainReduce::None) {
             let requested = if spec.threads_per_block == 0 {

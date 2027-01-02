@@ -645,14 +645,14 @@ fn planned_chunk_launch(
         &spec_key,
     );
     params.extend(["p_batch", "p_seq"].map(scalar));
-    let (args, rets) = (arg_specs.len() as u8, ret_specs.len() as u8);
+    let (args, rets) = (arg_specs.len() as u16, ret_specs.len() as u16);
     let mut param_roles: Vec<FormalParamRole> = (0..args).map(FormalParamRole::DeviceArg).collect();
     let mut tma_expectations: Vec<FormalTmaExpectation> = Vec::with_capacity(tma_params.len());
     for (name, smem_cols, dt, elem_bytes) in tma_params {
         if let Some(idx) = params[..usize::from(args)].iter().position(|p| p.name == name) {
             params[idx] = tmap_param(name);
-            param_roles[idx] = FormalParamRole::TmaInput(idx as u8);
-            push_head_tma(&mut tma_expectations, idx as u8, CHUNK, smem_cols, dt, elem_bytes)?;
+            param_roles[idx] = FormalParamRole::TmaInput(idx as u16);
+            push_head_tma(&mut tma_expectations, idx as u16, CHUNK, smem_cols, dt, elem_bytes)?;
         }
     }
     let uses_tma = !tma_expectations.is_empty();

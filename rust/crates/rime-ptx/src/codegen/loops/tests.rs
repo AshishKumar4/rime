@@ -7581,11 +7581,11 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
 }
 
 #[test]
-fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
+fn lifted_param_abi_emits_and_executes_wide_loops_kernel() {
     use crate::codegen::abi::{decode_formal_abi, encode_formal_abi};
     let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
     let parallel = Parallelism::of(&facts).expect("sm100a parallelism");
-    let n_pairs = 160usize; // 160 inputs + 160 outputs = 320 buffers (> old 255 u8 cap)
+    let n_pairs = 320usize;
     let len = 8u64;
     let inputs = vec![buffer(Ty::F32, len); n_pairs];
     let outputs = vec![buffer(Ty::F32, len); n_pairs];
@@ -7603,14 +7603,14 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
         });
     }
     let loops = Loops { inputs, outputs, parts, in_place: Vec::new(), scalars: Vec::new() };
-    let kernel = emit_planned(&loops, facts, parallel).expect("emit 320-buffer loops kernel");
-    assert_eq!(kernel.formal_abi.param_roles.len(), 320);
-    let wire = encode_formal_abi(&kernel.formal_abi).expect("encode ABI v6");
-    let decoded = decode_formal_abi(&wire).expect("decode ABI v6");
+    let kernel = emit_planned(&loops, facts, parallel).expect("emit wide loops kernel");
+    assert_eq!(kernel.formal_abi.param_roles.len(), 2 * n_pairs);
+    let wire = encode_formal_abi(&kernel.formal_abi).expect("encode ABI v7");
+    let decoded = decode_formal_abi(&wire).expect("decode ABI v7");
     assert_eq!(decoded, kernel.formal_abi);
 
-    let mut arg_names = Vec::with_capacity(320);
-    let mut buffers = Vec::with_capacity(320);
+    let mut arg_names = Vec::with_capacity(2 * n_pairs);
+    let mut buffers = Vec::with_capacity(2 * n_pairs);
     for i in 0..n_pairs {
         arg_names.push(format!("in{i}"));
         let vals: Vec<f32> = (0..len).map(|j| (i as f32) * 0.25 + j as f32).collect();
@@ -7625,11 +7625,11 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
         .enumerate()
         .map(|(idx, name)| (name.as_str(), Argument::Buffer { buffer: idx, first: 0 }))
         .collect();
-    let out = numbers::launch(&kernel, &args, buffers).expect("emulate 320-buffer kernel");
-    for i in [0, 79, 159] {
+    let out = numbers::launch(&kernel, &args, buffers).expect("emulate wide kernel");
+    for i in 0..n_pairs {
         let got = read(&out.buffers[n_pairs + i]);
         let want: Vec<f32> = (0..len).map(|j| (i as f32) * 0.25 + j as f32 + (i + 1) as f32).collect();
-        assert_eq!(got, want, "320-buffer output pair {i} mismatch");
+        assert_eq!(got, want, "wide output pair {i} mismatch");
     }
 
     // Verify `AbiError` reports full `u16` parameter ordinal (>= 256, e.g. slot 300, NOT truncated 44).
@@ -7641,7 +7641,7 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
     let launch = kernel
         .formal_abi
         .eval_launch(TargetSm::Sm100a, &arg_contracts, &ret_contracts, &[], None)
-        .expect("eval_launch on 320-buffer ABI");
+        .expect("eval_launch on wide ABI");
     let mut bad_bindings = launch.bindings().to_vec();
     bad_bindings[300] = KernelParamBinding::ScalarU32(0);
     let err = validate_stage4_launch_against_abi(
@@ -7662,13 +7662,13 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
         "expected BindingMismatch at param 300, got {err:?}"
     );
 
-    // Verify `parameterize_loops_with_extra_inputs` accounts for hidden dynamic-work gate slot (`+1`)
-    // when hoisting constants right at the 512-param boundary (254 in + 255 out + 3 hoisted scalars = 512).
+    // The two final f32s occupy one pointer slot. A third fits in
+    // the remaining four bytes, but the next aligned gate does not.
+    let pairs = (crate::codegen::abi::pointer_slots() - 1) / 2;
     let make_edge_loops = |base: f32| {
-        let mut parts = Vec::with_capacity(255);
-        for i in 0..254 {
+        let parts = (0..pairs).map(|i| {
             let c = if i < 3 { base + i as f32 } else { 1.0 };
-            parts.push(Part {
+            Part {
                 dims: vec![len],
                 nodes: vec![
                     Node::Load { input: i, at: Index::dim(0) },
@@ -7677,31 +7677,23 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
                 ],
                 fold: None,
                 stores: vec![Store::new(i, Index::dim(0), 2)],
-            });
-        }
-        parts.push(Part {
-            dims: vec![len],
-            nodes: vec![Node::Load { input: 0, at: Index::dim(0) }],
-            fold: None,
-            stores: vec![Store::new(254, Index::dim(0), 0)],
-        });
+            }
+        }).collect();
         Loops {
-            inputs: vec![buffer(Ty::F32, len); 254],
-            outputs: vec![buffer(Ty::F32, len); 255],
-            parts,
-            in_place: Vec::new(),
-            scalars: Vec::new(),
+            inputs: vec![buffer(Ty::F32, len); pairs],
+            outputs: vec![buffer(Ty::F32, len); pairs],
+            parts, in_place: Vec::new(), scalars: Vec::new(),
         }
     };
     let l1 = make_edge_loops(10.0);
     let l2 = make_edge_loops(20.0);
     assert!(
         parameterize_loops(&[&l1, &l2]).iter().all(Option::is_some),
-        "254 in + 255 out + 3 scalars = 512 fits without gate slot"
+        "the last f32 fits"
     );
     assert!(
         parameterize_loops_with_extra_inputs(&[&l1, &l2], 1).iter().all(Option::is_none),
-        "254 in + 1 gate + 255 out + 3 scalars = 513 must decline hoisting so emit_planned_with_launch never fails TooLarge"
+        "the aligned gate pointer would exceed the segment"
     );
 }
 

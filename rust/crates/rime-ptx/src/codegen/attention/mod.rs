@@ -1677,7 +1677,7 @@ fn build_attention_formal_abi(
     let buffer = crate::codegen::cute::schedule::builder::KernelAbiBuilder::buf_spec;
     // Rows of heads `width` wide like those of argument `like` (`[BH, S, W]` or `[B, S, H, W]`), or, for the queries
     // and keys themselves, their own.
-    let rows_like = |dtype_mask: u16, like: u8, width: Dim, same: Option<u8>| {
+    let rows_like = |dtype_mask: u16, like: u16, width: Dim, same: Option<u16>| {
         let at = |dim: u8| Dim::EqArgDim { arg: like, dim };
         if tokens {
             buffer(dtype_mask, &[at(0), at(1), at(2), width], same)
@@ -1685,7 +1685,7 @@ fn build_attention_formal_abi(
             buffer(dtype_mask, &[at(0), at(1), width], same)
         }
     };
-    let (q, k) = (0u8, 1u8);
+    let (q, k) = (0u16, 1u16);
     let q_spec = if tokens {
         buffer(in_mask, &[any, any, Dim::LogicalFixed(heads.into()), Dim::LogicalFixed(spec.head_dim.into())], None)
     } else {
@@ -1694,7 +1694,7 @@ fn build_attention_formal_abi(
     // A cache's keys: a pool of pages, or rows of which the batch rows read their own or those `sources` names.
     let head_width = Dim::EqArgDim { arg: q, dim: if tokens { 3 } else { 2 } };
     // Keys in the queries' type, or codes, the values' of the keys' kind.
-    let cache_keys = |width: Dim, like: Option<u8>| {
+    let cache_keys = |width: Dim, like: Option<u16>| {
         let at = |dim: u8| like.map_or(any, |arg| Dim::EqArgDim { arg, dim });
         let same = if codes.is_some() { like } else { Some(q) };
         match surface.cache {
@@ -1736,7 +1736,7 @@ fn build_attention_formal_abi(
     };
     let gate_after_values = surface.gate.filter(|_| surface.cache.is_none()).map(|gate| {
         args.push(gate_spec(gate));
-        (args.len() - 1) as u8
+        (args.len() - 1) as u16
     });
     // Statistics of each query and head: `[BH, Sq]`, or `[B, Hq, Sq]`.
     let stats = if tokens {
@@ -1777,17 +1777,17 @@ fn build_attention_formal_abi(
         }
         // The output before its gate, and the queries the products took.
         if surface.gate.is_some_and(|gate| gate.keeps_ungated) {
-            roles.push(Role::DeviceRet(rets.len() as u8));
+            roles.push(Role::DeviceRet(rets.len() as u16));
             rets.push(rets[0]);
         }
         if surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
-            roles.push(Role::DeviceRet(rets.len() as u8));
+            roles.push(Role::DeviceRet(rets.len() as u16));
             rets.push(rows_like(in_mask, q, Dim::Fixed(spec.head_dim.into()), Some(q)));
         }
         (rets, Vec::new())
     } else {
         // The output gradient: in the queries' type, or fp32 beside them (`AttentionSurface::split_grads`).
-        let d_out = args.len() as u8;
+        let d_out = args.len() as u16;
         let grads = if surface.split_grads { (f32_mask, None) } else { (in_mask, Some(q)) };
         args.push(rows_like(grads.0, q, Dim::LogicalFixed(spec.value_dim.into()), grads.1));
         args.extend(std::iter::repeat_n(stats, 1 + tail));
@@ -1806,9 +1806,9 @@ fn build_attention_formal_abi(
         let caller_omits_dq_init = !surface.delta && bwd::caller_two_passes(&surface);
         let dq_init = (writes_dq && !spec.walks_keys() && !caller_omits_dq_init).then(|| {
             args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
-            (args.len() - 1) as u8
+            (args.len() - 1) as u16
         });
-        let ptrs_end = dq_init.unwrap_or(args.len() as u8);
+        let ptrs_end = dq_init.unwrap_or(args.len() as u16);
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
         roles.extend((d_out + 1..ptrs_end).map(Role::DeviceArg));
         let mut rets = Vec::new();
@@ -1818,7 +1818,7 @@ fn build_attention_formal_abi(
             rets.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
         }
         if spec.makes_key_grads() {
-            roles.extend([Role::DeviceRet(rets.len() as u8), Role::DeviceRet(rets.len() as u8 + 1)]);
+            roles.extend([Role::DeviceRet(rets.len() as u16), Role::DeviceRet(rets.len() as u16 + 1)]);
             rets.extend([
                 rows_like(f32_mask, k, Dim::Fixed(spec.head_dim.into()), None),
                 rows_like(f32_mask, k, Dim::Fixed(spec.value_dim.into()), None),
@@ -1826,7 +1826,7 @@ fn build_attention_formal_abi(
         }
         // A gated delta call's output gradient through the gate, of the type it came in (`grads`), and the gate's own.
         if let Some(gate) = surface.gate {
-            roles.extend([Role::DeviceRet(rets.len() as u8), Role::DeviceRet(rets.len() as u8 + 1)]);
+            roles.extend([Role::DeviceRet(rets.len() as u16), Role::DeviceRet(rets.len() as u16 + 1)]);
             rets.extend([
                 rows_like(grads.0, q, Dim::Fixed(spec.value_dim.into()), grads.1),
                 gate_spec(gate),
@@ -1840,8 +1840,8 @@ fn build_attention_formal_abi(
         let ticket = buffer(i32_mask, &[Dim::Fixed(1)], None);
         for counter in [turns, ticket] {
             if bwd::takes_turns(spec) {
-                aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: rets.len() as u8, required: true });
-                roles.push(Role::DeviceRet(rets.len() as u8));
+                aliases.push(AliasRule { arg_index: args.len() as u16, ret_index: rets.len() as u16, required: true });
+                roles.push(Role::DeviceRet(rets.len() as u16));
                 rets.push(counter);
                 args.push(counter);
             }
@@ -1858,9 +1858,9 @@ fn build_attention_formal_abi(
     // A cache's keys span its reach: a row of the table's pages (of a size the validation holds to 16 bits), or its
     // rows' keys.
     let pages = surface.cache.and_then(|cache| cache.pages);
-    let bounds = args.len() as u8;
-    let bits_at = bounds + surface.spans.map_or(0, |spans| 2 + 2 * u8::from(spans.ids));
-    let lengths = bits_at + u8::from(surface.spans.is_some_and(|s| s.bits));
+    let bounds = args.len() as u16;
+    let bits_at = bounds + surface.spans.map_or(0, |spans| 2 + 2 * u16::from(spans.ids));
+    let lengths = bits_at + u16::from(surface.spans.is_some_and(|s| s.bits));
     let table = lengths + 1;
     let seq_kv = match pages {
         Some(pages) => Dim::MulDivArgDim { arg: table, dim: 1, mul: pages.size as u16, div: 1 },
@@ -1945,13 +1945,13 @@ fn build_attention_formal_abi(
         None => Vec::new(),
     };
     // The bias's first operand, among the arguments that `extra` follows them as.
-    let bias_at = (args.len() + extra.len()) as u8;
+    let bias_at = (args.len() + extra.len()) as u16;
     extra.extend(bias_terms.iter().copied());
     if let Some(Bias::Band { origin_rows, .. }) = surface.bias {
         extra.push(buffer(i32_mask, &[own(origin_rows, batch), seq_q], None));
     }
     for operand in extra {
-        roles.push(Role::DeviceArg(args.len() as u8));
+        roles.push(Role::DeviceArg(args.len() as u16));
         args.push(operand);
     }
     // The bias's gradient: results laid out as its terms, each added into an operand of zeros that is its storage; or,
@@ -1963,7 +1963,7 @@ fn build_attention_formal_abi(
         scratch_specs.push(gathered_bias_grads(spec, bias_at));
     } else if surface.bias_grads {
         for terms in &bias_terms {
-            let ret = rets.len() as u8;
+            let ret = rets.len() as u16;
             roles.push(Role::DeviceRet(ret));
             rets.push(*terms);
         }
@@ -2019,27 +2019,27 @@ fn build_attention_formal_abi(
         }
     }
     for operand in places.into_iter().chain(initial) {
-        roles.push(Role::DeviceArg(args.len() as u8));
+        roles.push(Role::DeviceArg(args.len() as u16));
         args.push(operand);
     }
     if let (Some(gate), Some(role_idx)) = (surface.gate.filter(|_| surface.cache.is_some()), gate_role_idx) {
-        let gate_arg = args.len() as u8;
+        let gate_arg = args.len() as u16;
         args.push(gate_spec(gate));
         roles[role_idx] = Role::DeviceArg(gate_arg);
     }
     for operand in prologue {
-        roles.push(Role::DeviceArg(args.len() as u8));
+        roles.push(Role::DeviceArg(args.len() as u16));
         args.push(operand);
     }
     if surface.precomputed_support {
-        let idx = scratch_specs.len() as u8;
+        let idx = scratch_specs.len() as u16;
         roles.push(Role::Scratch(idx));
         scratch_specs.push(row_support_scratch(surface.support_heads(), bounds, true));
     }
     if surface.bias_grads && !gathers {
         let first = rets.len() - bias_terms.len();
         for (i, terms) in bias_terms.iter().enumerate() {
-            aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: (first + i) as u8, required: true });
+            aliases.push(AliasRule { arg_index: args.len() as u16, ret_index: (first + i) as u16, required: true });
             args.push(*terms);
         }
     }
@@ -2080,23 +2080,23 @@ fn build_attention_formal_abi(
 
     // Each map's box: `rows` rows of a head `inner` wide; the queries' of the heads a tile packs, and a head-major
     // pool's of a page.
-    let map_of = |dtype: MmaDType, param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| {
+    let map_of = |dtype: MmaDType, param: u16, rows: u32, inner: u32, swizzle: SwizzleMode| {
         if tokens {
             derive_expected_head_tma_spec(param, rows, inner, dtype, swizzle)
         } else {
             derive_expected_tma_spec(param, 3, rows, inner, dtype, swizzle)
         }
     };
-    let map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| map_of(spec.dtype, param, rows, inner, swizzle);
-    let packed_map_of = |dtype: MmaDType, param: u8, rows_tok: u32, inner: u32, swizzle: SwizzleMode| {
+    let map = |param: u16, rows: u32, inner: u32, swizzle: SwizzleMode| map_of(spec.dtype, param, rows, inner, swizzle);
+    let packed_map_of = |dtype: MmaDType, param: u16, rows_tok: u32, inner: u32, swizzle: SwizzleMode| {
         let head_rows = derive_expected_head_tma_spec(param, rows_tok, inner, dtype, swizzle)?;
         let [inner, _, rows, ..] = head_rows.box_dim;
         Ok::<_, String>(crate::codegen::abi::FormalTmaExpectation { box_dim: [inner, spec.packed_heads, rows, 1, 1], ..head_rows })
     };
-    let packed_map = |param: u8, rows_tok: u32, inner: u32, swizzle: SwizzleMode| {
+    let packed_map = |param: u16, rows_tok: u32, inner: u32, swizzle: SwizzleMode| {
         packed_map_of(spec.dtype, param, rows_tok, inner, swizzle)
     };
-    let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| match pages {
+    let key_map = |param: u16, rows: u32, inner: u32, swizzle: SwizzleMode| match pages {
         Some(Pages { head_major: true, .. }) => {
             let page_rows = derive_expected_tma_spec(param, 3, rows, inner, spec.dtype, swizzle)?;
             let [inner, rows, ..] = page_rows.box_dim;
@@ -2169,7 +2169,7 @@ fn build_attention_formal_abi(
         if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
             let (swizzle, _) = bwd::dq_tile(spec);
             let dq_box_rows = boxes[4].unwrap_or(spec.block_q);
-            tma_expectations.push(map_of(MmaDType::Tf32, param as u8, dq_box_rows, spec.head_cols(), swizzle)?);
+            tma_expectations.push(map_of(MmaDType::Tf32, param as u16, dq_box_rows, spec.head_cols(), swizzle)?);
         }
         // Attention reads full 32-bit IEEE FP32 words from SMEM (`emit_tf32_split` for `precision="highest"`,
         // `emit_halves_tiles_bar` for FP32 `dO` `split_grads`, and RNA `emit_tf32_round_tile` for default
@@ -2275,7 +2275,7 @@ fn build_attention_formal_abi(
         zeroed_ret_indices.push(0);
     }
     if !forward && spec.bwd_gqa_splits() > 1 {
-        let dk_ret = u8::from(bwd::writes_dq(spec));
+        let dk_ret = u16::from(bwd::writes_dq(spec));
         zeroed_ret_indices.push(dk_ret);
         zeroed_ret_indices.push(dk_ret + 1);
     }
@@ -2324,10 +2324,10 @@ fn build_attention_formal_abi(
 /// bias's terms for each batch row and query head, `[B * Hq, ..]` (`surface::emit_row_terms`), its keys' `Skv`, a dense
 /// bias's `Sq x Skv` or a band's `Sq|1 x width` (the width its operand, argument `bias_at`, holds). Each factor of its
 /// size is an operand's extent, as a result's are: a launch before zeroes it and the launch only adds into it.
-pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u8) -> crate::codegen::abi::FormalScratchSpec {
+pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u16) -> crate::codegen::abi::FormalScratchSpec {
     use crate::codegen::abi::{FormalScratchSpec, ScratchFactor};
 
-    let (q, k) = (0u8, 1u8);
+    let (q, k) = (0u16, 1u16);
     // `[B, Sq, Hq, D]` queries hold a batch row's heads apart from it, its queries between; `[BH, Sq, D]` both first.
     let (rows, queried) = if spec.surface.layout == AttentionLayout::Bshd {
         (vec![ScratchFactor::ArgDim { arg: q, dim: 0 }, ScratchFactor::ArgDim { arg: q, dim: 2 }], ScratchFactor::ArgDims { arg: q, first: 0, count: 3 })
@@ -2387,7 +2387,7 @@ fn scalar_helper_isa_request(target_sm: TargetSm, threads_per_block: u32) -> Isa
 /// `DimConstraint::Fixed(H_eff)` by `valid_key_id_heads`), keeping the fixed element width at 4 bytes (`u32`).
 pub fn row_support_scratch(
     support_heads: u32,
-    starts_arg: u8,
+    starts_arg: u16,
     consumer: bool,
 ) -> crate::codegen::abi::FormalScratchSpec {
     use crate::codegen::abi::{FormalScratchSpec, ScratchFactor};
@@ -2491,14 +2491,14 @@ pub fn emit_attention_row_support_ptx(
     let mut param_roles = vec![Role::DeviceArg(0), Role::DeviceArg(1)];
     if spans.ids {
         params.extend([pointer("ptr_query_ids"), pointer("ptr_key_ids")]);
-        param_roles.extend([Role::DeviceArg(arg_specs.len() as u8), Role::DeviceArg((arg_specs.len() + 1) as u8)]);
+        param_roles.extend([Role::DeviceArg(arg_specs.len() as u16), Role::DeviceArg((arg_specs.len() + 1) as u16)]);
         arg_specs.push(buffer(&[batch, seq_q]));
         arg_specs.push(match key_id_heads {
             Some(n) => buffer(&[batch, Dim::Fixed(u64::from(n)), Dim::AnyPos]),
             None => buffer(&[batch, Dim::AnyPos]),
         });
     }
-    let bits_arg = arg_specs.len() as u8;
+    let bits_arg = arg_specs.len() as u16;
     if spans.bits {
         params.push(pointer("ptr_key_bits"));
         param_roles.push(Role::DeviceArg(bits_arg));

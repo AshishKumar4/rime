@@ -27,9 +27,8 @@ use crate::FfiError;
 /// producer/consumer `PdlRoles` bits alongside Stage 4 `FormalKernelAbi` metadata inside
 /// `LaunchRecord`, `RIMEREC1`, and `KernelBundle`).
 pub const BUNDLE_SCHEMA_VERSION: u32 = 5;
-/// Provisional launch descriptor ABI version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
-/// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
-pub const LAUNCH_ABI_VERSION: u32 = 2;
+/// Launch descriptor ABI v3 carries both operand counts as LE u16.
+pub const LAUNCH_ABI_VERSION: u32 = 3;
 /// Domain tag authenticating every launch-record identity (`image_digest`).
 pub const LAUNCH_RECORD_DOMAIN: &[u8] = b"dew.rime.launch_record.v1";
 
@@ -37,7 +36,7 @@ const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
 const RECORD_FILE_MAGIC: &[u8; 8] = b"RIMEREC1";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
 /// Fixed byte header before `entry_symbol` in `LaunchDescriptor` (magic + abi + 2x32B digests + sm + args/rets + 3x12B dims + smem + flags + u32 sym_len).
-pub(crate) const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 1 + 1 + 12 + 12 + 12 + 4 + 4 + 4;
+pub(crate) const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 2 + 2 + 12 + 12 + 12 + 4 + 4 + 4;
 pub(crate) const LAUNCH_CHECKSUM_BYTES: usize = 4;
 
 /// Portable CUDA cluster CTA limit for `target_sm`, read directly from `rime-facts`'s
@@ -873,8 +872,8 @@ pub struct LaunchDescriptor {
     pub cluster: [u32; 3],
     pub smem_bytes: u32,
     pub flags: u32,
-    pub expected_args: u8,
-    pub expected_rets: u8,
+    pub expected_args: u16,
+    pub expected_rets: u16,
     pub entry_symbol: String,
 }
 
@@ -890,8 +889,8 @@ struct LaunchDescriptorRef<'a> {
     cluster: [u32; 3],
     smem_bytes: u32,
     flags: u32,
-    expected_args: u8,
-    expected_rets: u8,
+    expected_args: u16,
+    expected_rets: u16,
     entry_symbol: &'a [u8],
 }
 
@@ -918,7 +917,7 @@ fn copy_32_bytes(dst: &mut [u8], off: usize, src: &[u8]) {
 }
 
 impl<'a> LaunchDescriptorRef<'a> {
-    /// Writes the fixed 124-byte header directly into `dst[..LAUNCH_HEADER_BYTES]` (zero heap
+    /// Writes the fixed descriptor header directly into `dst[..LAUNCH_HEADER_BYTES]` (zero heap
     /// allocations, zero `memcpy` intrinsics).
     fn encode_header_into(&self, dst: &mut [u8]) {
         dst[0] = LAUNCH_MAGIC[0];
@@ -929,20 +928,20 @@ impl<'a> LaunchDescriptorRef<'a> {
         copy_32_bytes(dst, 8, self.image_digest);
         copy_32_bytes(dst, 40, self.recipe_key);
         write_u16_le(dst, 72, self.target_sm.as_u16());
-        dst[74] = self.expected_args;
-        dst[75] = self.expected_rets;
-        write_u32_le(dst, 76, self.grid[0]);
-        write_u32_le(dst, 80, self.grid[1]);
-        write_u32_le(dst, 84, self.grid[2]);
-        write_u32_le(dst, 88, self.block[0]);
-        write_u32_le(dst, 92, self.block[1]);
-        write_u32_le(dst, 96, self.block[2]);
-        write_u32_le(dst, 100, self.cluster[0]);
-        write_u32_le(dst, 104, self.cluster[1]);
-        write_u32_le(dst, 108, self.cluster[2]);
-        write_u32_le(dst, 112, self.smem_bytes);
-        write_u32_le(dst, 116, self.flags);
-        write_u32_le(dst, 120, self.entry_symbol.len() as u32);
+        write_u16_le(dst, 74, self.expected_args);
+        write_u16_le(dst, 76, self.expected_rets);
+        write_u32_le(dst, 78, self.grid[0]);
+        write_u32_le(dst, 82, self.grid[1]);
+        write_u32_le(dst, 86, self.grid[2]);
+        write_u32_le(dst, 90, self.block[0]);
+        write_u32_le(dst, 94, self.block[1]);
+        write_u32_le(dst, 98, self.block[2]);
+        write_u32_le(dst, 102, self.cluster[0]);
+        write_u32_le(dst, 106, self.cluster[1]);
+        write_u32_le(dst, 110, self.cluster[2]);
+        write_u32_le(dst, 114, self.smem_bytes);
+        write_u32_le(dst, 118, self.flags);
+        write_u32_le(dst, 122, self.entry_symbol.len() as u32);
     }
 
     /// Decodes a launch descriptor body directly from `body` without heap allocations or `memcmp`.
@@ -967,8 +966,8 @@ impl<'a> LaunchDescriptorRef<'a> {
         let recipe_key = cur.read_exact(32)?;
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code).ok_or(WireDecodeError::UnknownTargetSm(sm_code))?;
-        let expected_args = cur.read_u8()?;
-        let expected_rets = cur.read_u8()?;
+        let expected_args = cur.read_u16()?;
+        let expected_rets = cur.read_u16()?;
         let grid = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
         let block = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
         let cluster = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
@@ -2032,14 +2031,12 @@ mod kani_proofs {
         write_u32_le(&mut body, 4, abi);
         let sm_code: u16 = kani::any();
         write_u16_le(&mut body, 72, sm_code);
-        body[74] = kani::any();
-        body[75] = kani::any();
-        let sym_len: u32 = kani::any();
-        write_u32_le(&mut body, 120, sym_len);
-        body[124] = kani::any();
-        body[125] = kani::any();
-        body[126] = kani::any();
-        body[127] = kani::any();
+        write_u16_le(&mut body, 74, kani::any());
+        write_u16_le(&mut body, 76, kani::any());
+        write_u32_le(&mut body, LAUNCH_HEADER_BYTES - 4, kani::any());
+        for byte in &mut body[LAUNCH_HEADER_BYTES..] {
+            *byte = kani::any();
+        }
         let body_len: usize = kani::any();
         kani::assume(body_len <= body.len());
         let _ = LaunchDescriptorRef::decode_from(&body[..body_len]);

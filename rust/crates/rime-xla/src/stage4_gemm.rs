@@ -625,7 +625,7 @@ impl Stage4GemmPlan {
     }
 
     /// Operand index of the `[G+1]` group-offsets tensor for grouped GEMMs (`None` for dense/other).
-    pub const fn grouped_offsets_arg_index(&self) -> Option<u8> {
+    pub const fn grouped_offsets_arg_index(&self) -> Option<u16> {
         match self.req.kind {
             GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
                 Some(rime_ptx::codegen::gemm::grouped_offsets_arg_index(self.b_parts, self.k_parted))
@@ -2951,7 +2951,7 @@ fn aliases_of(
             .len()
             .checked_sub(ep_sides + trailing)
             .and_then(|base| base.checked_add(side as usize))
-            .and_then(|idx| u8::try_from(idx).ok())
+            .and_then(|idx| u16::try_from(idx).ok())
         else {
             return Err(format!("in-place epilogue side {side} out of range for {name}"));
         };

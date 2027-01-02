@@ -22,6 +22,7 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 pub(super) const VECTOR: u64 = 16;
 
 pub(super) struct Written {
+    pub(super) coordinate: Option<crate::codegen::cute::schedule::work::LogicalTile>,
     pub(super) body: Result<Vec<crate::codegen::inst::PtxStmt>, String>,
     pub(super) registers: Vec<PtxRegDecl>,
     /// The names of the parameters: a pointer to each input, then to each output.
@@ -1235,43 +1236,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     write_with_launch(loops, facts, device, LoopsLaunch::default(), None)
 }
 
-/// Project each issuing group back to its source schedule tile. A fold
-/// shares one coordinate across its whole cooperative group. A vector
-/// must stay inside a tile even when the source maps x to columns.
-#[derive(Clone, Copy)]
-struct Coordinate {
-    threads: u64,
-    period: u64,
-    divisor: u64,
-}
-
-impl Coordinate {
-    fn emit(self, out: &mut Writer, cta: &str) -> String {
-        use crate::codegen::inst::{Axis, Imm, Operand, PtxInst, ScalarOp, SpecialReg};
-        if self.period <= self.divisor {
-            let zero = out.reg(Bank::B32);
-            out.instruction(PtxInst::Scalar {
-                op: ScalarOp::MovU32, dst: zero.as_str().into(), srcs: vec![Operand::Imm(Imm::Dec(0))],
-            });
-            return zero;
-        }
-        let mut emit = |bank, op, srcs| {
-            let dst = out.reg(bank);
-            out.instruction(PtxInst::Scalar { op, dst: dst.as_str().into(), srcs });
-            Operand::Reg(dst.as_str().into())
-        };
-        let number = |n| Operand::Imm(Imm::Dec(n));
-        let first = emit(Bank::B64, ScalarOp::MulWideU32, vec![Operand::Reg(cta.into()), number(self.threads)]);
-        let tid = emit(Bank::B32, ScalarOp::MovU32, vec![Operand::Special(SpecialReg::Tid(Axis::X))]);
-        let tid = emit(Bank::B64, ScalarOp::CvtU64U32, vec![tid]);
-        let step = emit(Bank::B64, ScalarOp::AddU64, vec![first, tid]);
-        let local = emit(Bank::B64, ScalarOp::RemU64, vec![step, number(self.period)]);
-        let x = emit(Bank::B64, ScalarOp::DivU64, vec![local, number(self.divisor)]);
-        let dst = out.reg(Bank::B32);
-        out.instruction(PtxInst::Scalar { op: ScalarOp::CvtU32U64, dst: dst.as_str().into(), srcs: vec![x] });
-        dst
-    }
-}
+use crate::codegen::cute::schedule::work::LogicalTile;
 
 pub(super) fn write_with_launch(
     loops: &Loops,
@@ -1297,7 +1262,7 @@ pub(super) fn write_with_launch(
         let divisor = (period / (dim / lanes)) * (tile.step.min(dim) / lanes);
         let block = super::threads(share.threads);
         if divisor != block || outer != 1 {
-            coordinate = Some(Coordinate { threads: block, period, divisor });
+            coordinate = Some(LogicalTile { threads: block, period, divisor });
         }
     }
     let shares = scheduling;
@@ -1329,7 +1294,7 @@ pub(super) fn write_with_launch(
         wide,
         device.sums,
         facts,
-        (launch, coordinate),
+        launch,
     );
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -1387,7 +1352,7 @@ pub(super) fn write_with_launch(
     if !fold_edges.is_empty() && !covers_results(loops) {
         fold_edges.clear();
     }
-    Ok(Written { body: body.out.finish(), registers, params, steps, turns, fold_edges, shared_bytes })
+    Ok(Written { coordinate, body: body.out.finish(), registers, params, steps, turns, fold_edges, shared_bytes })
 }
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
@@ -1464,7 +1429,7 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
         })
         .fold(0u64, u64::saturating_add);
     // All phases execute in one block.
-    Ok(Written { body: body.out.finish(), registers, params, steps, turns, fold_edges: Vec::new(), shared_bytes: 0 })
+    Ok(Written { coordinate: None, body: body.out.finish(), registers, params, steps, turns, fold_edges: Vec::new(), shared_bytes: 0 })
 }
 
 impl<'a> Body<'a> {
@@ -1485,7 +1450,7 @@ impl<'a> Body<'a> {
             wide,
             sums,
             facts,
-            (LoopsLaunch::default(), None),
+            LoopsLaunch::default(),
         )
     }
 
@@ -1496,7 +1461,7 @@ impl<'a> Body<'a> {
         wide: bool,
         sums: bool,
         facts: &NvidiaTargetFacts,
-        (launch, coordinate): (LoopsLaunch, Option<Coordinate>),
+        launch: LoopsLaunch,
     ) -> (Self, Vec<String>) {
         let mut out = Writer::new(facts.target_sm);
         if launch.uses_pdl {
@@ -1506,41 +1471,23 @@ impl<'a> Body<'a> {
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
         let scalar_names = named("s", scalar_tys.len());
         let mut params = [&inputs[..], &outputs[..], &scalar_names[..]].concat();
-        if let Some(gate) = launch.dynamic_work {
-            let dyn_name = match gate {
-                DynamicWorkGate::Header(_) => "p_dyn_hdr",
-                DynamicWorkGate::Word => "p_dyn_limit",
-                DynamicWorkGate::Linear(_) => "p_dyn_extent",
-            };
+        if let Some(DynamicWorkGate::Bound { projection, .. }) = launch.dynamic_work {
+            let dyn_name = if projection.is_some() { "p_dyn_extent" } else { "p_dyn_limit" };
             params.push(dyn_name.to_owned());
             let cta = out.reg(Bank::B32);
             out.put(format!("mov.u32 {cta}, %ctaid.x;"));
-            let cta = match coordinate {
-                Some(index) => index.emit(&mut out, &cta),
-                None => cta,
-            };
             let raw_hdr = out.reg(Bank::B64);
             out.put(format!("ld.param.u64 {raw_hdr}, [{dyn_name}];"));
-            let mut hdr = out.op(Bank::B64, "cvta.to.global.u64", &[&raw_hdr]);
-            let active = match gate {
-                DynamicWorkGate::Header(binding) => {
-                    if binding.tile_limit_offset > 0 {
-                        hdr = out.op(Bank::B64, "add.u64", &[&hdr, &binding.tile_limit_offset.to_string()]);
-                    }
+            let hdr = out.op(Bank::B64, "cvta.to.global.u64", &[&raw_hdr]);
+            let active = match projection {
+                None => {
                     let limit = out.reg(Bank::B32);
                     out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
                     let p = out.reg(Bank::Pred);
                     out.put(format!("setp.lt.u32 {p}, {cta}, {limit};"));
                     p
                 }
-                DynamicWorkGate::Word => {
-                    let limit = out.reg(Bank::B32);
-                    out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
-                    let p = out.reg(Bank::Pred);
-                    out.put(format!("setp.lt.u32 {p}, {cta}, {limit};"));
-                    p
-                }
-                DynamicWorkGate::Linear(g) => {
+                Some(g) => {
                     let raw_ext = out.reg(Bank::B32);
                     out.put(format!("ld.global.u32 {raw_ext}, [{hdr}];"));
                     let ext = out.op(Bank::B64, "cvt.u64.u32", &[&raw_ext]);

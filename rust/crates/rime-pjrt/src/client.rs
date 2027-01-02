@@ -752,10 +752,18 @@ impl Client {
 
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
+        self.compile_with_context(code, options, &crate::compile::PlanningContext::current())
+    }
+
+    /// Plan this executable with measured rates. The context may be
+    /// shared across calls on this node and owns its own pricing caches.
+    pub fn compile_with_context(
+        &self, code: &[u8], options: &[u8], context: &crate::compile::PlanningContext,
+    ) -> Result<Executable, Error> {
         let (program, parsed) = assigned_program(self.devices(), code, options)?;
         let devices = parsed.devices.clone();
         let target = self.backend.compilation_target(&devices)?;
-        let compiled = compile(program, &parsed, &target)?;
+        let compiled = crate::compile::compile_with_context(program, &parsed, &target, context)?;
         self.load(Arc::new(compiled), (code.to_vec(), options.to_vec()), devices)
     }
 

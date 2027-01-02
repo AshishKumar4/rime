@@ -64,6 +64,7 @@ pub(super) fn group_width(axis: GridAxis, group: u8) -> u32 {
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
     Entry,
+    Lane(LogicalTile),
     Ordered(super::order::TileOrder),
     Grid([u32; 3], GridRemap, u32),
     Persistent(PersistentGrid, u32),
@@ -134,6 +135,52 @@ pub(super) fn project_persistent(body: &mut Vec<String>, layout: PersistentGrid)
     }
 }
 
+/// A vector or cooperative group in a flattened loop still belongs to
+/// the tile selected by the source TiledProgram. The period resets
+/// after every repetition of the original axis.
+#[derive(Clone, Copy)]
+pub(crate) struct LogicalTile {
+    pub threads: u64,
+    pub period: u64,
+    pub divisor: u64,
+}
+
+impl LogicalTile {
+    fn project(self, ops: &mut Vec<PtxStmt>) {
+        use crate::codegen::inst::{Axis, Imm, ScalarOp, SpecialReg};
+        use ScalarOp::*;
+        let mut emit = |name: &str, op, srcs| {
+            let dst = name.into();
+            ops.push(PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } });
+            Operand::Reg(name.into())
+        };
+        let number = |n| Operand::Imm(Imm::Dec(n));
+        if self.period <= self.divisor {
+            emit("%r_work_worker", MovU32, vec![number(0)]);
+            return;
+        }
+        let block = emit("%r_work_worker", MovU32, vec![Operand::Special(SpecialReg::Ctaid(Axis::X))]);
+        let first = emit("%rd_work_header", MulWideU32, vec![block, number(self.threads)]);
+        let lane = emit("%r_work_tmp", MovU32, vec![Operand::Special(SpecialReg::Tid(Axis::X))]);
+        let lane = emit("%rd_work_lane", CvtU64U32, vec![lane]);
+        let step = emit("%rd_work_lane", AddU64, vec![first, lane]);
+        let local = emit("%rd_work_lane", RemU64, vec![step, number(self.period)]);
+        let tile = emit("%rd_work_lane", DivU64, vec![local, number(self.divisor)]);
+        emit("%r_work_worker", CvtU32U64, vec![tile]);
+    }
+}
+
+/// Entry point for loops that keep a verified tile map while
+/// vectorizing or distributing a reduction across a warp.
+pub(crate) fn bind_loop(
+    kernel: &mut PtxKernel, abi: &mut FormalKernelAbi, launch: WorkLaunch, tile: Option<LogicalTile>,
+) -> Result<(), ScheduleLowerError> {
+    if tile.is_some() {
+        kernel.reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_work_lane"]));
+    }
+    bind(kernel, abi, launch, tile.map_or(Projection::Entry, Projection::Lane))
+}
+
 fn gate(
     launch: WorkLaunch, cluster: [u32; 3], projection: Projection,
     producer: bool,
@@ -168,7 +215,13 @@ fn gate(
             body.push(format!("mul.lo.u32 %r_work_limit, %r_work_limit, {group};"));
         }
     }
+    let mut entry = Vec::new();
     match projection {
+        Projection::Lane(tile) => {
+            entry = parse_ptx_body(&body).map_err(ScheduleLowerError::Emit)?;
+            body.clear();
+            tile.project(&mut entry);
+        }
         Projection::Ordered(order) => order.ordinal(&mut body, launch.axis),
         Projection::Persistent(layout, group) => {
             let [m, n] = layout.tiles;
@@ -214,7 +267,8 @@ fn gate(
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.extend(["ret;".into(), "L_WORK_ACTIVE:".into()]);
-    parse_ptx_body(&body).map_err(ScheduleLowerError::Emit)
+    entry.extend(parse_ptx_body(&body).map_err(ScheduleLowerError::Emit)?);
+    Ok(entry)
 }
 
 /// Bind a new trailing argument without shifting tensor map indices,
@@ -223,7 +277,7 @@ pub(super) fn bind(
     kernel: &mut PtxKernel, abi: &mut FormalKernelAbi, launch: WorkLaunch,
     projection: Projection,
 ) -> Result<(), ScheduleLowerError> {
-    let index = u8::try_from(abi.arg_specs.len()).map_err(|_| ScheduleLowerError::Emit("work header argument index overflow".into()))?;
+    let index = u16::try_from(abi.arg_specs.len()).map_err(|_| ScheduleLowerError::Emit("work header argument index overflow".into()))?;
     let extent = kernel.body.samples.extent_operand.map(|(i, _)| {
         match (kernel.params.get(i), abi.param_roles.get(i)) {
             (Some(PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U32) }), Some(FormalParamRole::ScalarU32)) => Ok(name.clone()),
@@ -240,7 +294,7 @@ pub(super) fn bind(
         // required donations, whose inactive values remain observable.
         abi.allowed_aliases.retain(|rule| rule.required);
         for ret in 0..abi.ret_specs.len() {
-            let ret = ret as u8;
+            let ret = ret as u16;
             if !abi.allowed_aliases.iter().any(|r| r.ret_index == ret) && !abi.zeroed_ret_indices.contains(&ret) {
                 abi.zeroed_ret_indices.push(ret);
             }

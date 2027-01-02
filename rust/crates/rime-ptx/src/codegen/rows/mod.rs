@@ -46,7 +46,7 @@ pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     DEFAULT_SCAN_THREADS, GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
-    ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
+    ROW_CHAIN_PARAMETER_SLOTS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
     RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan,
     RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES,
     SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
@@ -2127,7 +2127,7 @@ mod tests {
         assert_eq!(
             emit_row_chain_ptx(
                 RowChainSpec {
-                    num_sides: ROW_CHAIN_MAX_ABI_PARAMS,
+                    num_sides: ROW_CHAIN_PARAMETER_SLOTS,
                     num_aux_outs: 0,
                     reduce: RowChainReduce::None,
                     ..base_chain

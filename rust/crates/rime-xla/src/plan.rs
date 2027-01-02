@@ -169,9 +169,11 @@ struct PlanCacheKey {
     defer_to_xla_reference: bool,
 }
 
+/// Admission keys retained per compiler, including downstream decisions.
+pub const PLAN_CACHE_ENTRIES: usize = 2048;
 #[cfg(not(miri))]
 static PLAN_CACHE: LazyLock<Cache<PlanCacheKey, PlanResult, ()>> =
-    LazyLock::new(|| Cache::with_capacity(2048));
+    LazyLock::new(|| Cache::with_capacity(PLAN_CACHE_ENTRIES));
 
 fn dispatch_plan(
     req: &RegionPlanRequest,

@@ -43,6 +43,18 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_bool(target.device.is_some());
     if let Some(device) = &target.device {
         out.write_str(target.sku().as_deref().unwrap_or_default());
+        // Process-local context IDs partition in-memory caches only.
+        // Executable identity follows the measured rates themselves.
+        if let Some(profile) = rime_facts::quote::PlanningContext::current().profile() {
+            out.write_str("node-silicon");
+            out.write_str(profile.sku());
+            for rate in [
+                profile.measured_clock_mhz(), profile.dram_scale(), profile.l2_scale(),
+                profile.tensor_scale(), profile.launch_gap_seconds(),
+            ] {
+                out.write_u64(rate.to_bits());
+            }
+        }
         out.write_u16(device.sm_major);
         out.write_u16(device.sm_minor);
         out.write_str(&format!("{:?}", device.arch_suffix));

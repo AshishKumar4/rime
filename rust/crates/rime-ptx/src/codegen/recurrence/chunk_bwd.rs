@@ -666,7 +666,7 @@ fn push_table_role(
     let before = arg_specs.len();
     push_chunk_table(spec, params, arg_specs);
     for arg in before..arg_specs.len() {
-        param_roles.push(FormalParamRole::DeviceArg(arg as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg as u16));
         scalar_rules.push(ScalarParamRule::Any);
     }
 }
@@ -723,7 +723,7 @@ pub(super) fn tmap_param(name: &str) -> PtxParam {
 /// swizzle-matched `box_inner` elements of `data_type` (`elem_bytes` per element).
 pub(super) fn push_head_tma(
     tma_expectations: &mut Vec<FormalTmaExpectation>,
-    param_index: u8,
+    param_index: u16,
     rows: u32,
     smem_cols: u32,
     data_type: TmaDataType,
@@ -3160,10 +3160,10 @@ fn plan_chunk_bwd_dq_dh_internal(
     let uses_tma = !extra.striped && uses_chunk_tma(facts.family, spec);
     let tok_tma_dt = mma_dtype_to_tma_dtype(req.dtype);
     let mut abi = super::KernelAbiBuilder::default();
-    let mut push_maybe_tma = |name: &str, buf: FormalBufferSpec, tma: Option<(u32, TmaDataType, u32)>| -> Result<u8, RecurrencePlanError> {
-        let idx = abi.arg_specs.len() as u8;
+    let mut push_maybe_tma = |name: &str, buf: FormalBufferSpec, tma: Option<(u32, TmaDataType, u32)>| -> Result<u16, RecurrencePlanError> {
+        let idx = abi.arg_specs.len() as u16;
         if uses_tma && let Some((cols, dt, elem_bytes)) = tma {
-            let p_idx = abi.params.len() as u8;
+            let p_idx = abi.params.len() as u16;
             abi.params.push(tmap_param(name));
             abi.param_roles.push(FormalParamRole::TmaInput(idx));
             abi.scalar_rules.push(ScalarParamRule::Any);
@@ -3178,7 +3178,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     push_maybe_tma("p_k", token_operand(io_mask, hk, dk), Some((dk_pad, tok_tma_dt, 2)))?;
     push_maybe_tma("p_do", token_operand(io_mask, hv, dv), Some((bv, tok_tma_dt, 2)))?;
 
-    let mut dhf_arg_idx: Option<u8> = None;
+    let mut dhf_arg_idx: Option<u16> = None;
     let terminal_g = spec.terminal_gate();
     for (name, arg, tma) in [
         req.delta_rule.then(|| ("p_w", token_operand(io_mask, hv, dk), Some((dk_pad, tok_tma_dt, 2u32)))),

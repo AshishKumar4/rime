@@ -21,7 +21,7 @@ pub(crate) mod rows;
 pub(crate) mod fragment;
 mod softmax;
 mod tma_ring;
-mod work;
+pub(crate) mod work;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -227,8 +227,8 @@ impl TiledScheduleLowerer for NvidiaPtxLowerer {
 
 #[derive(Debug, Clone, Copy)]
 enum ViewStorage {
-    Gmem { param_reg_idx: usize, is_output: bool, slot_idx: u8 },
-    Tma { param_reg_idx: usize, is_output: bool, slot_idx: u8 },
+    Gmem { param_reg_idx: usize, is_output: bool, slot_idx: u16 },
+    Tma { param_reg_idx: usize, is_output: bool, slot_idx: u16 },
     Smem { offset: u32, matrix: Option<product::Matrix> },
     Tmem,
     Reg,
@@ -2501,9 +2501,9 @@ fn lower_tiled_schedule_impl(
     let mut tma_expectations = Vec::new();
     let (mut arg_specs, mut ret_specs, mut arg_starts, mut ret_starts) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut arg_id_to_slot, mut ret_alias_pairs): (BTreeMap<BufferId, u8>, Vec<(BufferId, u8)>) =
+    let (mut arg_id_to_slot, mut ret_alias_pairs): (BTreeMap<BufferId, u16>, Vec<(BufferId, u16)>) =
         Default::default();
-    let mut zeroed_ret_indices: Vec<u8> = Vec::new();
+    let mut zeroed_ret_indices: Vec<u16> = Vec::new();
 
     let mut gmem_param_count = 0usize;
     // Identify SMEM views written exclusively through a ring copy and read exclusively while held
@@ -2851,14 +2851,14 @@ fn lower_tiled_schedule_impl(
                 gmem_param_count += 1;
                 let tma_vp = tma_plan.views.get(&view.id);
                 if view.is_output {
-                    let ret_idx = u8::try_from(ret_specs.len()).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("output count exceeds 255".into())
+                    let ret_idx = u16::try_from(ret_specs.len()).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("output count exceeds 65535".into())
                     })?;
                     if tiled_report.reduce_add_outputs.contains(&view.id) {
                         zeroed_ret_indices.push(ret_idx);
                     }
-                    let param_index = u8::try_from(params.len()).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("parameter count exceeds 255".into())
+                    let param_index = u16::try_from(params.len()).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("parameter count exceeds 65535".into())
                     })?;
                     if let Some(vp) = tma_vp {
                         params.push(PtxParam {
@@ -2889,11 +2889,11 @@ fn lower_tiled_schedule_impl(
                         ret_alias_pairs.push((in_id, ret_idx));
                     }
                 } else {
-                    let arg_idx = u8::try_from(arg_specs.len()).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into())
+                    let arg_idx = u16::try_from(arg_specs.len()).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("operand count exceeds 65535".into())
                     })?;
-                    let param_index = u8::try_from(params.len()).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("parameter count exceeds 255".into())
+                    let param_index = u16::try_from(params.len()).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("parameter count exceeds 65535".into())
                     })?;
                     if let Some(vp) = tma_vp {
                         params.push(PtxParam {

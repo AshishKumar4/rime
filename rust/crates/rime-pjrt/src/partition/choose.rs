@@ -313,11 +313,14 @@ impl Speeds {
                 .map_or(1.0, |(n, all)| f64::from(n) / f64::from(all.get()));
             Some(facts.bf16_peak()? * fraction / 2.0)
         }).unwrap_or(cores);
+        let context = rime_facts::quote::PlanningContext::current();
+        let measured = context.profile().filter(|p| target.sku().is_some_and(|sku| sku.eq_ignore_ascii_case(p.sku())));
         // NCCL's baseLatencies in src/tuning/cost_model.cc give 7 to 14 us.
         Self {
-            memory: rate(|facts| facts.memory_bandwidth.or_else(|| facts.memory_rate())),
-            products,
-            cores,
+            memory: rate(|facts| facts.memory_bandwidth.or_else(|| facts.memory_rate()))
+                * measured.map_or(1.0, |p| p.dram_scale()),
+            products: products * measured.map_or(1.0, |p| p.tensor_scale()),
+            cores: cores * measured.map_or(1.0, |p| p.clock_scale()),
             link: peer_link_rate(&target.model).unwrap_or_else(|| rate(TargetSpec::peer_link_rate)),
             links: links.to_vec(),
             start: 1e-5,

@@ -293,7 +293,7 @@ impl Stored {
 
     /// The extent its rows span along K as it lies, from K's (dimension `dim` of argument `arg`): K itself, or
     /// its groups' words; none where a packing's counts exceed what the ABI states.
-    pub fn depth_rule(self, arg: u8, dim: u8) -> Option<DimConstraint> {
+    pub fn depth_rule(self, arg: u16, dim: u8) -> Option<DimConstraint> {
         match self {
             Stored::Elements(_) | Stored::SignedI8 => Some(DimConstraint::EqArgDim { arg, dim }),
             Stored::Packed(packing) => Some(DimConstraint::MulDivArgDim {
@@ -629,7 +629,7 @@ impl<'a> Hooked<'a> {
             });
             declared
                 .param_roles
-                .push(FormalParamRole::DeviceArg(declared.arg_specs.len() as u8));
+                .push(FormalParamRole::DeviceArg(declared.arg_specs.len() as u16));
             declared.arg_specs.push(spec);
             declared.scalar_rules.push(ScalarParamRule::Any);
         }
@@ -641,7 +641,7 @@ impl<'a> Hooked<'a> {
             });
             declared
                 .param_roles
-                .push(FormalParamRole::DeviceRet(declared.ret_specs.len() as u8));
+                .push(FormalParamRole::DeviceRet(declared.ret_specs.len() as u16));
             let mut dims = [DimConstraint::AnyPos; 5];
             match made.summed {
                 Some(span) => {
@@ -673,7 +673,7 @@ impl<'a> Hooked<'a> {
         allowed_aliases: &mut Vec<AliasRule>,
         scatter: bool,
     ) -> Result<(), GemmPlanError> {
-        let side_arg_start = declared.arg_specs.len() as u8;
+        let side_arg_start = declared.arg_specs.len() as u16;
         self.declare(declared, extents)?;
         allowed_aliases.extend(self.element_aliases(
             side_arg_start,
@@ -693,7 +693,7 @@ impl<'a> Hooked<'a> {
     /// `KernelArguments` cannot bind simultaneously as a descriptor and a raw `DeviceArg` pointer).
     pub fn element_aliases(
         &self,
-        side_arg_start: u8,
+        side_arg_start: u16,
         param_roles: &[FormalParamRole],
         arg_specs: &[FormalBufferSpec],
         ret_specs: &[FormalBufferSpec],
@@ -724,7 +724,7 @@ impl<'a> Hooked<'a> {
             .iter()
             .enumerate()
             .filter_map(|(s, side)| {
-                let arg_index = side_arg_start.checked_add(u8::try_from(s).ok()?)?;
+                let arg_index = side_arg_start.checked_add(u16::try_from(s).ok()?)?;
                 let spec = arg_specs.get(usize::from(arg_index))?;
                 (side.index == expected_index
                     && side.dtype == out0.dtype

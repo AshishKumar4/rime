@@ -10,10 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
+use rime_ptx::codegen::abi::{CUDA_MAX_GRID_X, pointer_slots};
 use rime_ptx::codegen::loops::{Parallelism, fits_buffer_abi};
 use rime_xla::loops::{
-    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary,
+    self, BLOCK, Buffer, Fold, Index, Loops, Part, Phases, Sort, Store, Ty, has_binary,
     has_unary,
 };
 
@@ -1242,9 +1242,7 @@ impl Fuser<'_> {
                     .collect();
                 let fits = fits_buffer_abi(
                     before.reads.len() + given.len(),
-                    before.writes.len() + next.writes.len(),
-                    0,
-                );
+                    before.writes.len() + next.writes.len());
                 let updates = next.updates().into_iter().all(|(_, input)| {
                     let value = next.reads[input];
                     if given.contains(&input) {
@@ -1290,9 +1288,7 @@ impl Fuser<'_> {
                             && small(&copy)
                             && fits_buffer_abi(
                                 before.reads.len() + copy.reads.len(),
-                                before.writes.len() + copy.writes.len(),
-                                0,
-                            )
+                                before.writes.len() + copy.writes.len())
                             && !renamed(before, &copy)
                     });
                     match chained.pop() {
@@ -2069,7 +2065,7 @@ pub(crate) fn propose_tile_loops(
         let produced: HashSet<_> = region.nodes.iter().flat_map(|&n| nodes[n].results.iter().copied()).collect();
         let inputs: HashSet<_> = region.nodes.iter().flat_map(|&n| nodes[n].operands.iter().copied())
             .filter(|v| !produced.contains(v)).collect();
-        rime_ptx::codegen::loops::fits_buffer_abi(inputs.len(), 1, 0)
+        rime_ptx::codegen::loops::fits_buffer_abi(inputs.len(), 1)
     });
     regions
 }
@@ -2245,9 +2241,7 @@ impl Fuser<'_> {
                                 .collect();
                             let fits_buffers = fits_buffer_abi(
                                 merged_asks.len(),
-                                use_grp.results.len() + fold_grp.results.len(),
-                                0,
-                            );
+                                use_grp.results.len() + fold_grp.results.len());
                             if no_lifetime_growth && fits_buffers {
                                 let map_row_indices = |use_rows: usize| -> (Vec<Index>, Vec<Index>) {
                                     let use_row_dims = &use_part.dims[..use_rows];
@@ -2987,7 +2981,7 @@ fn creates_reverse_alias_hazard_spans(moving_later: &[&WorkSpans], staying_earli
 }
 
 /// Co-packs donated alias writers with same-shape `Doing::Loops` siblings that still read their
-/// donated input before unrelated horizontal packing consumes the `MOST_BUFFERS` budget. Moving an
+/// donated input before unrelated horizontal packing consumes the the parameter budget budget. Moving an
 /// earlier alias writer (such as Adam `m`/`v`) forward into its later reader (such as a parameter
 /// update fused with a late bf16 cast) lets `Loops::try_update` merge both into one part via
 /// `Part::together`, preserving in-place aliasing and deduplicating shared arithmetic.
@@ -3030,7 +3024,7 @@ fn copack_alias_siblings(
             {
                 // No later reader: check the latest earlier compatible `Doing::Loops` reader of our
                 // donated root (closing cyclic permutations like `A=a-b, B=b-c, C=c-a` even past
-                // unrelated banks before `beside` saturates `MOST_BUFFERS`).
+                // unrelated banks before `beside` saturates the parameter budget).
                 let legal = matches!(slots[p].as_ref().map(|w| &w.doing), Some(Doing::Loops(_)))
                     && fit_beside(slots[p].as_ref().unwrap(), slots[i].as_ref().unwrap())
                     && !index.has_data_wait_in(&spans[i], p..i, &spans, |k| slots[k].is_some())
@@ -3264,7 +3258,7 @@ type FreeBuckets = std::collections::BTreeMap<usize, BTreeSet<usize>>;
 struct BesideIndex {
     spans: SpanIndex,
     /// Open `Doing::Loops` indices in the current segment indexed by `epoch -> free_inputs`,
-    /// where `free_inputs = MOST_BUFFERS - reads.len()` (when `writes.len() < MOST_BUFFERS`).
+    /// after reserving at least one new output for the joining work.
     open_by_free: HashMap<usize, FreeBuckets>,
     /// Open `Doing::Loops` indices in the current segment indexed by `(epoch, exact_read_value) -> free_inputs`.
     shared_by_free: HashMap<(usize, Value), FreeBuckets>,
@@ -3291,13 +3285,13 @@ impl BesideIndex {
     }
 
     fn has_room(work: &Work) -> bool {
-        work.writes.len() < MOST_BUFFERS && fits_buffer_abi(work.reads.len(), work.writes.len() + 1, 0)
+        fits_buffer_abi(work.reads.len(), work.writes.len() + 1)
     }
 
     fn insert(&mut self, idx: usize, work: &Work, epoch: usize, depth: usize, in_run: bool, sp: &WorkSpans) {
         self.spans.insert(idx, sp);
         if matches!(work.doing, Doing::Loops(_)) && Self::has_room(work) {
-            let free_in = MOST_BUFFERS.saturating_sub(work.reads.len());
+            let free_in = pointer_slots() - work.reads.len() - work.writes.len() - 1;
             Self::insert_bucket(self.open_by_free.entry(epoch).or_default(), free_in, idx);
             for &r in &work.reads {
                 Self::insert_bucket(self.shared_by_free.entry((epoch, r)).or_default(), free_in, idx);
@@ -3312,7 +3306,7 @@ impl BesideIndex {
     fn remove(&mut self, idx: usize, work: &Work, epoch: usize, depth: usize, in_run: bool, sp: &WorkSpans) {
         self.spans.remove(idx, sp);
         if matches!(work.doing, Doing::Loops(_)) && Self::has_room(work) {
-            let free_in = MOST_BUFFERS.saturating_sub(work.reads.len());
+            let free_in = pointer_slots() - work.reads.len() - work.writes.len() - 1;
             if let Some(buckets) = self.open_by_free.get_mut(&epoch) {
                 Self::remove_bucket(buckets, free_in, idx);
             }
@@ -3865,13 +3859,12 @@ fn merge_beside_reads(
 fn fit_beside(before: &Work, next: &Work) -> bool {
     let (Doing::Loops(mine), Doing::Loops(theirs)) = (&before.doing, &next.doing) else {
         let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
-        return fits_buffer_abi(before.reads.len() + more, before.writes.len() + next.writes.len(), 0);
+        return fits_buffer_abi(before.reads.len() + more, before.writes.len() + next.writes.len());
     };
     let (reads, _) = merge_beside_reads(&before.reads, &mine.in_place, &next.reads, &theirs.in_place);
-    fits_buffer_abi(
-        reads.len(),
-        before.writes.len() + next.writes.len(),
-        mine.scalars.len() + theirs.scalars.len(),
+    rime_ptx::codegen::loops::fits_parameter_abi(
+        reads.len(), before.writes.len() + next.writes.len(),
+        mine.scalars.iter().chain(&theirs.scalars).copied(), 0,
     )
 }
 
@@ -4798,7 +4791,7 @@ impl Pass<'_, '_> {
                     continue;
                 }
                 let more = usize::from(!asks.contains(&src));
-                if fits_buffer_abi(asks.len().saturating_sub(1) + more, results.len(), 0) {
+                if fits_buffer_abi(asks.len().saturating_sub(1) + more, results.len()) {
                     eligible.insert(group);
                 }
             }
@@ -5053,7 +5046,7 @@ impl Pass<'_, '_> {
             _ => return None,
         };
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
-        if !fits_buffer_abi(asks.len().saturating_sub(1) + more, results.len() + 1, 0) {
+        if !fits_buffer_abi(asks.len().saturating_sub(1) + more, results.len() + 1) {
             return None;
         }
         let (leaves, visited, reindexed_roots) = self.trace_operand_leaves(&node.operands);
@@ -5205,7 +5198,7 @@ impl Pass<'_, '_> {
 
     /// Whether `node`'s result is an elementwise epilogue of an un-needed `Op::Reduce` whose
     /// entire intermediate path stays unmaterialized/single-use and whose actual
-    /// [`Self::fold_within_part_plan`] (`fold_plan`, `MOST_BUFFERS`, `!split`, warp-shared `then`)
+    /// [`Self::fold_within_part_plan`] (`fold_plan`, the parameter budget, `!split`, warp-shared `then`)
     /// succeeds on every asking consumer part so the fold will inline and hoist `node` out of
     /// `then` (1× per reduced row rather than once per broadcast element).
     fn is_hoistable_fold_epilogue(
@@ -5310,7 +5303,7 @@ impl Pass<'_, '_> {
         let few = asked.iter().all(|(group, _, _)| {
             let Group { asks, results, .. } = &self.groups[*group];
             let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
-            fits_buffer_abi(asks.len() - 1 + more, results.len(), 0)
+            fits_buffer_abi(asks.len() - 1 + more, results.len())
         });
         if is_free(&node.op) {
             return few;
@@ -5556,8 +5549,8 @@ impl Pass<'_, '_> {
     /// The parts of `node`'s result, each from one operand, or from one of several nodes that join as many as fit.
     fn concatenate(&mut self, dim: usize, node: &Node, result: &Shape) {
         let operands: Vec<Value> = node.operands.iter().copied().filter(|value| self.shape(*value).count() > 0).collect();
-        if !fits_buffer_abi(operands.len(), 1, 0) {
-            let joined: Vec<Node> = operands.chunks(MOST_BUFFERS).map(|some| {
+        if !fits_buffer_abi(operands.len(), 1) {
+            let joined: Vec<Node> = operands.chunks(pointer_slots() - 1).map(|some| {
                 let size = some.iter().map(|value| self.shape(*value).dims[dim]).sum();
                 let mut dims = result.dims.clone();
                 dims[dim] = size;
@@ -5972,7 +5965,7 @@ impl Pass<'_, '_> {
 
     /// Shared per-consumer fold eligibility check used by both [`Self::folded_within`] and
     /// [`Self::is_hoistable_fold_epilogue`]: verifies that folding `(inputs, inits, over, place)`
-    /// into `(group, part, at)` fits `MOST_BUFFERS`, does not split, and uses warp-shared
+    /// into `(group, part, at)` fits the parameter budget, does not split, and uses warp-shared
     /// `fold_plan` whenever `then` is non-empty.
     fn fold_within_part_plan(
         &self,
@@ -5995,7 +5988,7 @@ impl Pass<'_, '_> {
             self.fold_plan(inputs, &place(at, &turn), (&own, over), (count, steps));
         let Group { asks, results, updates, .. } = &self.groups[group];
         let more = inputs.iter().chain(inits).filter(|value| !asks.contains(value)).count();
-        let few = fits_buffer_abi(asks.len().saturating_sub(1) + more + extra_buffers, results.len(), 0);
+        let few = fits_buffer_abi(asks.len().saturating_sub(1) + more + extra_buffers, results.len());
         // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
         // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
         // are not.
