@@ -50,13 +50,16 @@ pub use step::{
     plan_recurrence_step_staged_with_facts, plan_recurrence_step_with_facts,
 };
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_cute::LayoutError;
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::abi::{FormalKernelAbi, GridDimRule};
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl};
+use crate::codegen::ir::{
+    GeneratedKernel, MmaDType, PtxParam, PtxRegDecl,
+};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request_with_facts,
@@ -82,17 +85,8 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
     }
 }
 
-/// The facts a chunked launch plans its products on. Its products are a chunk's 64-row tiles, each on the launch's
-/// serial path: on a `tcgen05` part one thread issues each, it completes through a commit and an mbarrier wait, and
-/// its result reaches the next step through tensor memory, registers and shared memory; a walk's first product reads
-/// the state the chunk before accumulated as its `B` operand, which `tcgen05.mma` takes from shared memory alone
-/// (PTX ISA, `tcgen05.mma`). Warp tensor cores (`mma.sync`, its tiles still loaded by TMA: the consumer family's,
-/// which every Blackwell part runs, `family_runs_on`) accumulate in the registers the next step reads. A B300's
-/// gated delta net of 32768 tokens (row 20729): the walks took a third and nearly half less, the WY-key backward
-/// 3.33 ms against 2.82, the WY form 0.80 against 0.57, its backward 1.40 against 1.06 and the output 0.64 against
-/// 0.65, its tensor cores 2% of the WY-key backward's cycles on an emulated B300. The planner prices neither family
-/// yet, as the catalog pins no B200 or B300 product, MMA or tensor-memory clocks (row 20742), which the launches'
-/// family takes once it has them (row 20743).
+/// Maps `BlackwellTcgen05Tmem` chunked launches onto `BlackwellConsumerMmaTma` (`mma.sync` with TMA)
+/// so 64-row chunk products accumulate directly in warp registers without TMEM round-trips.
 pub(super) fn chunk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
     match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -258,7 +252,7 @@ pub enum RecurrenceStage {
     ChunkOutput,
 }
 
-/// Decay parameterization matching Dew's `recurrence.Hooks`.
+/// Decay parameterization for chunked and stepped recurrences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecayKind {
     None,
@@ -307,19 +301,11 @@ pub(crate) fn finalize_planned_recurrence_kernel(
     if facts.target_sm != planned.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([planned.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_cta_per_sm),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [planned.threads_per_block, 1, 1],
+        (Some(min_cta_per_sm), None), extern_shared_sym,
+        reg_decls, body.into(),
+    );
     certify_kernel(
         emitter,
         facts,
@@ -328,6 +314,74 @@ pub(crate) fn finalize_planned_recurrence_kernel(
         kernel,
         planned.formal_abi,
     )
+}
+
+use crate::codegen::cute::schedule::builder::{KernelAbiBuilder, emit_load_global_ptrs, emit_pdl_barrier_exit};
+
+impl KernelAbiBuilder {
+    pub(crate) fn finish_scalar(
+        self,
+        (target_sm, mma_dtype, threads, smem_bytes, uses_pdl): (TargetSm, MmaDType, u32, u32, bool),
+        grid_rules: [GridDimRule; 3],
+        kernel_name: String,
+        launch_plan: Option<RecurrenceLaunchPlan>,
+        facts: NvidiaTargetFacts,
+    ) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+        let (params, formal_abi) = self.build_abi(threads, grid_rules, smem_bytes);
+        let isa_plan = legalize_recurrence_request(
+            IsaRequest {
+                target_sm,
+                mma_dtype,
+                tile_m: 16,
+                tile_n: 8,
+                tile_k: 16,
+                stages: 1,
+                smem_bytes,
+                tmem_columns: 0,
+                threads_per_block: threads,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_tma: false,
+                uses_mma: false,
+                uses_cta_group_2: false,
+                uses_clc: false,
+                uses_pdl,
+            },
+            facts,
+        )?;
+        Ok(PlannedRecurrenceKernel {
+            target_sm,
+            isa_plan,
+            launch_plan,
+            tmem_columns: 0,
+            threads_per_block: threads,
+            formal_abi,
+            kernel_name,
+            params,
+        })
+    }
+}
+
+pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
+    body.push("L_EXIT:".into());
+    emit_pdl_barrier_exit(body, uses_pdl, Some("bar.sync 0;"));
+}
+
+/// Emits a strided `for (idx = init; idx < limit; idx += step)` loop.
+pub(crate) fn emit_strided_u32_loop(
+    body: &mut Vec<String>,
+    (idx, init, limit, step): (&str, &str, u32, u32),
+    (lbl, end_lbl, pred): (&str, &str, &str),
+    emit_body: impl FnOnce(&mut Vec<String>),
+) {
+    body.push(format!("mov.u32 {idx}, {init};"));
+    body.push(format!("{lbl}:"));
+    body.push(format!("setp.ge.u32 {pred}, {idx}, {limit};"));
+    body.push(format!("@{pred} bra {end_lbl};"));
+    emit_body(body);
+    body.push(format!("add.u32 {idx}, {idx}, {step};"));
+    body.push(format!("bra {lbl};"));
+    body.push(format!("{end_lbl}:"));
 }
 
 #[cfg(test)]
@@ -2720,8 +2774,44 @@ mod tests {
             (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off, has_cp_async_16)
         };
         let head = DecayKind::PerHead;
-        // A B300's single value block of its keys whole lays its state over its scores and copies nothing ahead.
+        // A B300's single value block of its keys whole lays its state over its scores:
+        // Dk=64 leaves no free upper dK half for `dO` (no `overlay_async`), while Dk=128 Dv=128
+        // pipelines all five 16 KiB loads via `overlay_async` `cp.async.cg` with zero extra SMEM.
         assert_eq!(launch(TargetSm::Sm103a, head, 64, 128, 128), (false, true, false, false));
+        assert_eq!(launch(TargetSm::Sm103a, head, 128, 128, 128), (false, true, false, true));
+        // B300 Dk=Dv=128 GDN occupancy tiers: `cfwd_o` `DisjointH` fits 3 CTAs/SM (`<= 76,800 B`),
+        // `cfwd_wu` `v_overlaps_a` fits 5 CTAs/SM (`<= 45,670 B`), and single-CTA/SM walk rings
+        // (`B=1, Hv=32` -> 128 CTAs on 160 SMs) promote `cfwd_h` to 4 stages and `cbwd_dqdh` to 3.
+        {
+            let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let mk_b300_req = |kind, heads, seq| RecurrencePlanRequest {
+                kind, dtype: MmaDType::Bf16, decay: head, delta_rule: true, batch: 1, seq_len: seq,
+                num_heads: heads, key_dim: 128, value_dim: 128, conv_width: 0, has_skip: false,
+                has_silu: false, has_bias: false, has_state_in: false, has_state_out: false,
+                accurate: false, uses_pdl: false, requested_chunk_size: 64, requested_value_block: 0,
+            };
+            let o_spec = ChunkRecurrenceBwdSpec {
+                token_tape: true,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkOutput, 32, 4096))
+            };
+            let o_plan = chunk_fwd::plan_recurrence_chunk_fwd_o_with_facts(o_spec, sm103).unwrap();
+            assert!(o_plan.formal_abi.smem_bytes <= 76_800, "cfwd_o DisjointH must fit 3 CTAs/SM on B300: {}", o_plan.formal_abi.smem_bytes);
+            let wu_spec = ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkIntra, 32, 4096));
+            let wu_plan = chunk_fwd::plan_recurrence_chunk_fwd_wu_with_facts(wu_spec, sm103).unwrap();
+            assert!(wu_plan.formal_abi.smem_bytes <= 45_670, "cfwd_wu v_overlaps_a must fit 5 CTAs/SM on B300: {}", wu_plan.formal_abi.smem_bytes);
+            let h_spec = ChunkRecurrenceBwdSpec {
+                token_tape: true,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkState, 32, 4096))
+            };
+            let h_plan = chunk_fwd::plan_recurrence_chunk_fwd_h_with_facts(h_spec, sm103).unwrap();
+            assert!(h_plan.launch_plan.unwrap().stages >= 4, "cfwd_h single-CTA/SM walk should promote to 4 stages: {:?}", h_plan.launch_plan);
+            let dq_spec = ChunkRecurrenceBwdSpec {
+                token_tape: true,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkBwdDqDh, 32, 4096))
+            };
+            let dq_plan = plan_recurrence_chunk_bwd_dq_dh_with_facts(dq_spec, sm103).unwrap();
+            assert!(dq_plan.launch_plan.unwrap().stages >= 3, "cbwd_dqdh single-CTA/SM walk should promote to 3 stages: {:?}", dq_plan.launch_plan);
+        }
         // Keys in stripes keep their scores and copy ahead into tiles of their own: a B300's of a keywise decay,
         // whose whole keys' layout exceeds its shared memory, an A100's, and an A10's (`Dv=16` double-buffers `(Q, K)`).
         assert_eq!(launch(TargetSm::Sm103a, DecayKind::PerKeyDim, 256, 128, 128), (true, false, true, true));

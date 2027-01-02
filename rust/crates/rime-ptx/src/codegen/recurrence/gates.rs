@@ -1,5 +1,5 @@
 //! The gates of a recurrence's step, formed where they are read: where its decay and write gate come from
-//! (`StepGates`), the gate law of their pre-activations (`GateLaw`, Dew's `gate_law`), and its emission, one owner
+//! (`StepGates`), the gate law of their pre-activations (`GateLaw`), and its emission, one owner
 //! for every launch that forms them in its registers (the staged decode step, the chunked forms).
 
 use crate::codegen::reduction::ReductionIoDType;
@@ -67,7 +67,7 @@ impl StepGates {
     }
 }
 
-/// The gate law (Dew's `gate_law`): the log decay `-exp(log_a) softplus(gate + gbias)`, the softplus step held
+/// The gate law: the log decay `-exp(log_a) softplus(gate + gbias)`, the softplus step held
 /// within its limits where given (Mamba-2's `dt_limit`, either end open), or `bound sigmoid(exp(log_a) (gate +
 /// gbias))` where bounded (Kimi's, a negative bound, its step unclipped); the write gate `sigmoid(beta)`, or the
 /// step itself (Mamba-2's `dt`). The softplus is `max(x, 0) + log1p(exp(-|x|))`, exact to its working precision

@@ -1,9 +1,4 @@
-//! Shared CuTe (`rime-cute`) -> PTX lowering seam for `gemm/`, `attention/`, and `recurrence/`.
-//!
-//! Bridges `rime-cute`'s 100%-Lean-4-verified algebraic types (`ComposedLayout`, `Swizzle`,
-//! `SwizzleMode`, `SmemStorage`, `MmaAtom`, `TiledMma`, `DerivedTile`, `CopyAtom`, `TiledCopy`)
-//! directly to certified PTX instructions without duplicating descriptor math, swizzle formulas,
-//! or instruction formatting across kernel families.
+//! PTX lowering of CuTe layouts, copy and product atoms, and synchronization.
 
 pub mod copy;
 pub mod layout;
@@ -18,7 +13,7 @@ pub use copy::{
     emit_tcgen05_cp_32x128b, emit_tcgen05_ld, emit_tcgen05_row_map, emit_tcgen05_st,
     emit_tcgen05_wait_ld, emit_tcgen05_wait_st, emit_tma_copy, emit_tma_expect_tx,
     emit_tma_expect_tx_expr, emit_tma_tile_atoms_offset, emit_vec_global_load,
-    emit_vec_global_store,
+    emit_vec_global_store, emit_warp_transpose_f32_smem_off, warp_transpose_f32_col_swz,
 };
 pub use layout::{
     ComposedLayout, FlatLayout, IntTuple, Layout, SmemMatrixDesc, SmemStorage, Swizzle,

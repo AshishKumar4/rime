@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 use rime_schedule::ir::LaunchVariant;
 use rime_schedule::tile_graph::{
-    RowOutputKind, RowReduceMode, RowReduceProgramConfig, TiledProgram, build_tiled_row_program,
-    build_tiled_row_reduce_program,
+    RowInputAxis, RowOutputKind, RowReduceMode,  RowReduceStats,
+    TiledProgram, build_tiled_row_program,
 };
 
 use crate::codegen::certify::EmitError;
@@ -507,20 +507,20 @@ fn build_row_chain_reduce_tiled_program(
     let out_scalar = hook_dtype_to_scalar(out_dt);
 
     // Kernel GMEM inputs in exact ABI order: `[p_x, p_side0..S-1, (p_w?), (p_b?)]`.
-    let mut inputs: Vec<(rime_schedule::ir::ScalarDType, bool)> =
+    let mut inputs: Vec<(rime_schedule::ir::ScalarDType, RowInputAxis)> =
         Vec::with_capacity(1 + spec.num_sides as usize + usize::from(has_weight) + usize::from(has_bias));
-    inputs.push((io_scalar, false));
+    inputs.push((io_scalar, RowInputAxis::Elem2D));
     for _ in 0..spec.num_sides {
-        inputs.push((io_scalar, false));
+        inputs.push((io_scalar, RowInputAxis::Elem2D));
     }
     let w_arg = has_weight.then(|| {
         let idx = inputs.len();
-        inputs.push((io_scalar, true));
+        inputs.push((io_scalar, RowInputAxis::Col1D));
         idx
     });
     let b_arg = has_bias.then(|| {
         let idx = inputs.len();
-        inputs.push((io_scalar, true));
+        inputs.push((io_scalar, RowInputAxis::Col1D));
         idx
     });
 
@@ -644,28 +644,12 @@ fn build_row_chain_reduce_tiled_program(
     let mut output_dtypes = vec![out_scalar];
     output_dtypes.extend(std::iter::repeat_n(io_scalar, num_aux));
     let kernel_name = row_chain_kernel_name(spec, pre_ops, post_ops, plan.threads_per_block, stage_cap_elems);
-    build_tiled_row_reduce_program(RowReduceProgramConfig {
-        name: kernel_name,
-        variant: LaunchVariant::Main,
-        block_threads: plan.threads_per_block,
-        min_cta_per_sm: plan.min_cta_per_sm,
-        row_width_hint: spec.row_width_hint,
-        accurate: spec.accurate,
-        uses_pdl: spec.uses_pdl,
-        reduce,
-        pre_program: pre_prog.canonical(),
-        pre_side_indices,
-        post_program: post_prog.canonical(),
-        post_side_indices,
-        inputs,
-        output_dtypes,
-        aux_sources,
-        stage_cap_elems,
-        smem_bytes: plan.total_smem_bytes,
-        runtime_eps: false,
-        stat_output: false,
-    })
-    .map_err(|_| RowSpecError::InvalidChainConfig)
+    crate::codegen::cute::schedule::rows::row_reduction(
+        plan, (kernel_name, spec.row_width_hint, spec.accurate, spec.uses_pdl), reduce,
+        [(pre_prog.canonical(), pre_side_indices), (post_prog.canonical(), post_side_indices)],
+        (inputs, output_dtypes, aux_sources),
+        (stage_cap_elems, plan.total_smem_bytes, false), (false, RowReduceStats::None, None, false),
+    )
 }
 
 /// Emits a composable fused pointwise + optional row-reduction chain direct PTX kernel.

@@ -1,15 +1,4 @@
-//! Strictly backend-agnostic typed kernel schedule IR.
-//!
-//! Design invariants:
-//! - One shared role-, address-space-, phase-, and scope-typed event vocabulary across GEMM,
-//!   Attention, Recurrence, and Reduction — NOT one generic mainloop.
-//! - Mechanically derives `operand_dims` and `output_dims` directly from typed `TensorView`s on
-//!   every schedule so no kernel variant can omit buffer dimension provenance.
-//! - Every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`, `Backward`, `Hooked`) is represented
-//!   in this IR, and `verify::verify_schedule` decides whether a schedule is sound. Both the
-//!   NVIDIA PTX backend (`rime_ptx::codegen::cute::schedule::NvidiaPtxLowerer`) and the Google
-//!   Cloud TPU Mosaic MLIR backend (`rime_mosaic_tpu::MosaicTpuLowerer`) lower directly from this
-//!   IR via [`ScheduleLowerer`].
+//! Role, address-space, and phase contracts for kernel schedules.
 
 pub type BufferId = u32;
 pub type RoleId = u32;
@@ -741,6 +730,18 @@ impl TmemSliceBinding {
         }
     }
 
+    /// A streaming pair packs each workgroup's own input half in place.
+    /// A different placement must not overwrite the next chunk or the
+    /// other workgroup's still-live input.
+    fn preserves_packed_input(self, input: Self) -> bool {
+        if !self.overlaps_physical(input) {
+            return true;
+        }
+        let half = self.cols / 2;
+        half > 0 && self.cols * 2 == input.cols
+            && (0..self.cols).all(|c| self.physical_col(c) == input.physical_col(c + (c / half) * half))
+    }
+
     /// Returns true if `self` and `other` share any physical TMEM column in the same allocation.
     pub fn overlaps_physical(self, other: Self) -> bool {
         if self.alloc_id != other.alloc_id {
@@ -769,6 +770,10 @@ pub struct ScheduleAccessPlan {
     /// Live TMEM slice binding for `ScheduleOp::Product::lhs` when `lhs` resides in
     /// `MemorySpace::Tmem` (Blackwell `tcgen05.mma` TS-form).
     pub tmem_lhs_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+    /// A pullback's saved probabilities or gradient alongside its primary input.
+    pub tmem_aux_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+    /// Secondary output published beside the primary reduction result.
+    pub tmem_aux_write_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
     /// Authoritative publication site (`op_idx` of either an early `BarrierWait` or
     /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
     /// `(barrier_id, slot, arrival_count, producer_role)`.
@@ -784,6 +789,28 @@ pub struct ScheduleAccessPlan {
     /// Total checked physical SMEM extent (slabs + non-slab views + non-slab rings) when
     /// `PhysicalSmemLayout` is present.
     pub physical_smem_bytes: Option<u64>,
+}
+
+impl ScheduleAccessPlan {
+    /// Every physical slice touched by an operation and whether it is
+    /// written. Both completion verification and implicit waits use this
+    /// projection, including outputs hidden in reduction attachments.
+    pub fn tmem_accesses(
+        &self, index: usize, op: &ScheduleOp,
+        views: &std::collections::BTreeMap<BufferId, &TensorView>,
+    ) -> impl Iterator<Item = (TmemSliceBinding, bool)> {
+        let writes = match op {
+            ScheduleOp::Product { .. } | ScheduleOp::Reduce { .. } => true,
+            ScheduleOp::AsyncCopy { dst, .. } => views[dst].space == MemorySpace::Tmem,
+            _ => false,
+        };
+        [
+            (self.tmem_lhs_bindings.get(&index).copied(), false),
+            (self.tmem_aux_bindings.get(&index).copied(), false),
+            (self.tmem_bindings.get(&index).copied(), writes),
+            (self.tmem_aux_write_bindings.get(&index).copied(), true),
+        ].into_iter().filter_map(|(slice, write)| slice.map(|s| (s, write)))
+    }
 }
 
 #[derive(Default)]
@@ -1542,8 +1569,13 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 let dv = find_view(*dst)?;
                 let explicit_tmem = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
                     Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src: es, dst: ed, .. }) => (*es, *ed),
+                    Some(crate::tile_graph::TileOpAttachment::FragmentCopy { tmem_slice, .. }) => (
+                        tmem_slice.filter(|_| sv.space == MemorySpace::Tmem),
+                        tmem_slice.filter(|_| dv.space == MemorySpace::Tmem),
+                    ),
                     _ => (None, None),
                 };
+                let second_panel = attachments.get(&op_idx).and_then(crate::tile_graph::TileOpAttachment::second_panel);
                 if sv.space == MemorySpace::Tmem
                     && let Some(src_pl) = explicit_tmem.0
                 {
@@ -1590,7 +1622,19 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 }
                 check_writable(dv, "AsyncCopy dst")?;
                 if sv.space == MemorySpace::Tmem {
-                    let shape_ok = sv.shape == dv.shape
+                    let split_panel_ok = if let Some(p1_id) = second_panel {
+                        let p1v = find_view(p1_id)?;
+                        check_writable(p1v, "AsyncCopy panel1_dst")?;
+                        sv.shape.len() == 2
+                            && dv.shape.len() == 2
+                            && p1v.shape == dv.shape
+                            && sv.shape[0] == dv.shape[0] * 2
+                            && sv.shape[1] == dv.shape[1]
+                    } else {
+                        false
+                    };
+                    let shape_ok = split_panel_ok
+                        || sv.shape == dv.shape
                         || (sv.shape.len() == 2
                             && dv.shape.len() == 3
                             && dv.shape[0] == 1
@@ -1603,6 +1647,12 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         return Err(ScheduleContractError::CopyExtentMismatch {
                             src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
                         });
+                    }
+                    if let Some(p1_id) = second_panel {
+                        let p1v = find_view(p1_id)?;
+                        hb.check_write(p1v, role, epoch, None)?;
+                        consumer_active.remove(&p1_id);
+                        mark_written(p1_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     let binding = if let Some(src_pl) = explicit_tmem.0 {
                         let raw_cols = match sv.dtype {
@@ -1995,6 +2045,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     red_att,
                     Some(
                         crate::tile_graph::ReduceKind::SoftmaxBwdGrad { .. }
+                            | crate::tile_graph::ReduceKind::Normalize { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { .. }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd { .. }
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
@@ -2332,7 +2384,9 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         }
                     }
                     Some(
-                        k @ (crate::tile_graph::ReduceKind::ChunkCumsum { .. }
+                        k @ (crate::tile_graph::ReduceKind::Normalize { .. }
+                        | crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
+                        | crate::tile_graph::ReduceKind::ChunkCumsum { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
                         | crate::tile_graph::ReduceKind::RowDotSum { .. }
@@ -2379,9 +2433,92 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     hb.check_tmem_read(sb, sv.id, role, epoch)?;
                     plan.tmem_lhs_bindings.insert(op_idx, sb);
                 }
+                if let Some(aux_tmem_r) = red_att.and_then(crate::tile_graph::ReduceKind::probability_operand)
+                    && let Some(&ab) = tmem_view_owner.get(&aux_tmem_r)
+                {
+                    hb.check_tmem_read(ab, aux_tmem_r, role, epoch)?;
+                    plan.tmem_aux_bindings.insert(op_idx, ab);
+                }
+                let saved = red_att.and_then(crate::tile_graph::ReduceKind::probability_store);
+                if let Some(crate::tile_graph::ProbabilityStore { view: p_view, tmem: p_tmem_slice, .. }) = saved {
+                    let pv = find_view(p_view)?;
+                    check_writable(pv, "saved probability")?;
+                    if pv.space == MemorySpace::Tmem
+                        && let Some(p_pl) = p_tmem_slice
+                    {
+                        let p_want = match pv.dtype {
+                            ScalarDType::Bf16 | ScalarDType::F16 if pv.shape.last().is_some_and(|c| c.is_multiple_of(2)) => {
+                                (*pv.shape.last().unwrap() / 2) as u32
+                            }
+                            _ => *pv.shape.last().unwrap_or(&0) as u32,
+                        };
+                        let pb = validate_explicit_tmem_placement(
+                            &live_tmem_allocs,
+                            p_pl,
+                            p_want,
+                            matches!(pv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
+                            "Reduce saved probability",
+                        )?;
+                        hb.check_tmem_write(pb, p_view, role, epoch)?;
+                        plan.tmem_aux_write_bindings.insert(op_idx, pb);
+                        commit_tmem_write(
+                            &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
+                            &mut live_tmem_allocs, pb, p_view,
+                        );
+                    }
+                    hb.check_write(pv, role, epoch, None)?;
+                    consumer_active.remove(&p_view);
+                    mark_written(p_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                }
+                if dv.space == MemorySpace::Tmem {
+                    let explicit_dst = match red_att {
+                        Some(
+                            crate::tile_graph::ReduceKind::Normalize { dst_tmem_slice, .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxPullback { dst_tmem_slice, .. },
+                        ) => dst_tmem_slice,
+                        _ => None,
+                    };
+                    let want_cols = match dv.dtype {
+                        ScalarDType::Bf16 | ScalarDType::F16 if dv.shape.last().is_some_and(|c| c.is_multiple_of(2)) => {
+                            (*dv.shape.last().unwrap() / 2) as u32
+                        }
+                        _ => *dv.shape.last().unwrap_or(&0) as u32,
+                    };
+                    if let Some(dst_pl) = explicit_dst {
+                        let b = validate_explicit_tmem_placement(
+                            &live_tmem_allocs,
+                            dst_pl,
+                            want_cols,
+                            matches!(dv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
+                            "Reduce TMEM dst",
+                        )?;
+                        if let Some(&p) = plan.tmem_aux_write_bindings.get(&op_idx) {
+                            let inputs = [plan.tmem_lhs_bindings.get(&op_idx), plan.tmem_aux_bindings.get(&op_idx)];
+                            if p.overlaps_physical(b) || inputs.into_iter().flatten().any(|&input| {
+                                !p.preserves_packed_input(input) || !b.preserves_packed_input(input)
+                            }) {
+                                return Err(ScheduleContractError::TmemLifetimeError {
+                                    detail: format!("reduction {op_idx} clobbers a live tensor memory slice"),
+                                });
+                            }
+                        }
+                        hb.check_tmem_write(b, *dst, role, epoch)?;
+                        commit_tmem_write(
+                            &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
+                            &mut live_tmem_allocs, b, *dst,
+                        );
+                        plan.tmem_bindings.insert(op_idx, b);
+                    }
+                }
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                if let Some(ddv) = saved.and_then(|output| output.peer) {
+                    let wv = find_view(ddv)?;
+                    hb.check_write(wv, role, epoch, None)?;
+                    consumer_active.remove(&ddv);
+                    mark_written(ddv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                }
                 match red_att {
                     Some(crate::tile_graph::ReduceKind::OnlineSoftmax {
                         p_view,
@@ -2544,7 +2681,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     });
                 }
                 let extra_row_outs: Vec<BufferId> = match op_att {
-                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => {
+                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. })
+                    | Some(crate::tile_graph::TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                         outputs.iter().map(|&(oid, _)| oid).collect()
                     }
                     Some(crate::tile_graph::TileOpAttachment::RowReduceProgram { outputs, .. }) => {

@@ -294,8 +294,12 @@ pub fn verify_tiled_tpu_program(
         if let Some(op) = match att {
             TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
+            TileOpAttachment::RowPersistentReduce { .. } => Some("TileOpAttachment::RowPersistentReduce"),
+            TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::SymmetricMirror { .. }) => Some("DrainMode::SymmetricMirror"),
             TileOpAttachment::PredicatedOob => Some("TileOpAttachment::PredicatedOob"),
             TileOpAttachment::PersistentTileLoop { .. } => Some("TileOpAttachment::PersistentTileLoop"),
+            TileOpAttachment::LoopDomain(_) => Some("TileOpAttachment::LoopDomain"),
+            TileOpAttachment::FragmentCopy { .. } => Some("TileOpAttachment::FragmentCopy"),
             TileOpAttachment::LoopReuseWait { .. } => Some("TileOpAttachment::LoopReuseWait"),
             TileOpAttachment::SubWg { .. } => Some("TileOpAttachment::SubWg"),
             TileOpAttachment::SharedBacking { .. } => Some("TileOpAttachment::SharedBacking"),

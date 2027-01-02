@@ -820,7 +820,8 @@ fn lap(loops: &[Loop], closed_by: &BTreeSet<usize>, batch: &Batch) -> u32 {
         .sum()
 }
 
-/// Groups batches that share a closing statement or a stage, each group in issue order.
+/// Group by closing instruction or the entire physical stage. A tile can
+/// overlay a different, shorter transfer beginning at the same SMEM address.
 fn rings_of(batches: &[Batch]) -> Vec<Vec<usize>> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
@@ -832,7 +833,7 @@ fn rings_of(batches: &[Batch]) -> Vec<Vec<usize>> {
     let mut parents: Vec<usize> = (0..batches.len()).collect();
     let (mut by_stage, mut by_statement) = (BTreeMap::new(), BTreeMap::new());
     for (i, batch) in batches.iter().enumerate() {
-        let same_stage = *by_stage.entry(batch.stage).or_insert(i);
+        let same_stage = *by_stage.entry((batch.stage, batch.end)).or_insert(i);
         let same_statement = *by_statement.entry(batch.closed_by).or_insert(i);
         for other in [same_stage, same_statement] {
             let (a, b) = (root(&mut parents, other), root(&mut parents, i));
@@ -849,6 +850,31 @@ fn rings_of(batches: &[Batch]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_panels_can_reuse_the_same_base_before_a_rotating_load() {
+        let transient = 49_152;
+        let visit = |site, stage, bytes, time| Batch {
+            closed_by: site, paired: false, stage, end: stage + bytes, bytes,
+            done: (0, time), known: vec![time - 1], needed: vec![time - 1],
+            live: Vec::new(), laps: Vec::new(),
+        };
+        let check = |prologue, loop_body| {
+            let mut seen = Pipelines::new(98_304);
+            seen.note_batches(None, &[], &Queues::default(), &[prologue, loop_body],
+                &OwnWaits::Nothing, |_| unreachable!());
+            seen.defects(98_304, 232_448, |pc| pc.to_string())
+                .into_iter().any(|d| d.rule == OverlapRule::LoadsInFlight)
+        };
+        let fill = visit(2, transient, 16_384, 2);
+        // A prologue that fills two panels once is a different transfer.
+        assert!(!check(visit(1, transient, 32_768, 1), fill.clone()));
+        // Separate prologue and steady-state instructions with one physical
+        // stage must still expose serialization.
+        assert!(check(visit(1, transient, 16_384, 1), fill.clone()));
+        // A single copy site rotating between stages remains one stream.
+        assert!(check(visit(2, 32_768, 16_384, 1), fill));
+    }
 
     /// A store's statement, address, bytes and synchronizations before it.
     type Store = (usize, u64, u32, u32);

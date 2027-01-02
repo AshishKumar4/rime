@@ -10,20 +10,21 @@
 //!   or NVFP4 codes or through its program): 16 columns a block, each thread's four columns' 16-byte W words loaded
 //!   at once and reduced across its K-lanes by one warp butterfly; a gated pair's halves 8 K-lanes × 2 columns.
 //!   Routed rows take zero-copy `src_row = m / slots`, a dropped route (`expert >= G`) sums nothing.
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cute::{self, MmaSyncScale};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gelu_f32,
-    legalize_gemm_aux_request,
+    GemmAbiBuilder, PlannedGemmKernel, emit_epilogue_elem_f32, emit_epilogue_store_f32,
+    emit_gelu_f32, emit_load_global_ptr, emit_load_global_ptrs, emit_load_u32_params, gemm_buf,
+    gemm_buf_1d, gemm_buf_2d, gemm_buf_3d, legalize_gemm_aux_request,
 };
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, Stored};
+use crate::codegen::gemm::hooked::{Element, Extents, Hooked, Hooks, Role, Stored};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, PARTS_MERGED_AT_ONCE, derive_gemm_plan,
@@ -32,8 +33,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::staging::emit_read_lanes;
 use crate::codegen::hooks::Extent;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
-    PtxType,
+    GeneratedKernel, PtxRegDecl, PtxType,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
@@ -450,145 +450,70 @@ pub fn plan_splitk_gemv_hooked(
         eq_n
     };
 
-    let mut params = vec![
-        PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ];
-    let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, x_k_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
-        if has_routes {
-            FormalBufferSpec { dtype_mask: w_mask, rank: Some(3), dims: [d_any, d_any, w_k_rule, d_any, d_any], same_dtype_as_arg: w_same_dtype }
-        } else {
-            FormalBufferSpec { dtype_mask: w_mask, rank: Some(2), dims: [d_any, w_k_rule, d_any, d_any, d_any], same_dtype_as_arg: w_same_dtype }
-        },
-    ];
-    let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1)];
-    let mut scalar_rules = vec![ScalarParamRule::Any; 2];
-    let mut allowed_aliases = Vec::new();
-
+    let mut ab = GemmAbiBuilder::new(14);
+    ab.push_device_arg("p_x", gemm_buf_2d(in_mask, d_any, x_k_rule));
+    let w_spec = if has_routes {
+        FormalBufferSpec { same_dtype_as_arg: w_same_dtype, ..gemm_buf_3d(w_mask, d_any, d_any, w_k_rule) }
+    } else {
+        FormalBufferSpec { same_dtype_as_arg: w_same_dtype, ..gemm_buf_2d(w_mask, d_any, w_k_rule) }
+    };
+    ab.push_device_arg("p_w", w_spec);
     if has_routes {
-        params.push(PtxParam { name: "p_routes".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::MultipleOfArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_routes", gemm_buf_1d(s32_mask, DimConstraint::MultipleOfArgDim { arg: 0, dim: 0 }));
     }
     if is_quant_w {
         let sf_div: u16 = if is_nvfp4_w { 16 } else { 32 };
         let sf_mask = if is_nvfp4_w { fp8_u8_mask } else { e8m0_u8_mask };
         let sf_k = DimConstraint::DivArgDim { arg: 0, dim: 1, div: sf_div };
-        params.push(PtxParam { name: "p_wsf".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(if has_routes {
-            FormalBufferSpec { dtype_mask: sf_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, eq_n, sf_k, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
+        let sf_spec = if has_routes {
+            gemm_buf_3d(sf_mask, DimConstraint::EqArgDim { arg: 1, dim: 0 }, eq_n, sf_k)
         } else {
-            FormalBufferSpec { dtype_mask: sf_mask, rank: Some(2), dims: [eq_n, sf_k, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
-        });
-        scalar_rules.push(ScalarParamRule::Any);
+            gemm_buf_2d(sf_mask, eq_n, sf_k)
+        };
+        ab.push_device_arg("p_wsf", sf_spec);
     }
     let m_out_arg: u8 = if has_routes { 2 } else { 0 };
     let eq_m_out = DimConstraint::EqArgDim { arg: m_out_arg, dim: 0 };
-
     if fused_epilogue && req.epilogue.has_bias() {
-        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(if has_routes {
-            FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
+        let b_spec = if has_routes {
+            gemm_buf_2d(f32_mask, DimConstraint::EqArgDim { arg: 1, dim: 0 }, eq_n)
         } else {
-            FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
-        });
-        scalar_rules.push(ScalarParamRule::Any);
+            gemm_buf_1d(f32_mask, eq_n)
+        };
+        ab.push_device_arg("p_bias", b_spec);
     }
     if fused_epilogue && req.epilogue.has_residual() {
-        params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m_out, out_n_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_residual", gemm_buf_2d(out_mask, eq_m_out, out_n_dim));
     }
     if fused_epilogue && req.accumulate {
-        let acc_idx = arg_specs.len() as u8;
-        params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(acc_idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m_out, out_n_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-        allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
+        ab.push_acc_in(gemm_buf_2d(out_mask, eq_m_out, out_n_dim), false);
     }
-
-    let mut ret_specs = if splits == 1 {
-        vec![FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(2),
-            dims: [eq_m_out, out_n_dim, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        }]
+    let ret_spec = if splits == 1 {
+        gemm_buf_2d(out_mask, eq_m_out, out_n_dim)
     } else if paired {
-        vec![FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(4),
-            dims: [eq_m_out, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(2), out_n_dim, d_any],
-            same_dtype_as_arg: None,
-        }]
+        gemm_buf(f32_mask, 4, [eq_m_out, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(2), out_n_dim, d_any])
     } else {
-        vec![FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(3),
-            dims: [eq_m_out, DimConstraint::Fixed(splits.into()), out_n_dim, d_any, d_any],
-            same_dtype_as_arg: None,
-        }]
+        gemm_buf_3d(f32_mask, eq_m_out, DimConstraint::Fixed(splits.into()), out_n_dim)
     };
-    params.extend([
-        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_m_src".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_m_out".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_groups".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-    ]);
-    param_roles.extend([
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ]);
-    scalar_rules.extend([
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: m_out_arg, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: w_n_dim },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        if has_routes {
-            ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
-        } else {
-            ScalarParamRule::Fixed(1)
-        },
+    ab.push_ret("p_out", ret_spec);
+    ab.push_scalar_u32s(&[
+        ("p_m_src", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_m_out", ScalarParamRule::EqArgDim { arg: m_out_arg, dim: 0 }),
+        ("p_n", ScalarParamRule::EqArgDim { arg: 1, dim: w_n_dim }),
+        ("p_k", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
+        ("p_groups", if has_routes { ScalarParamRule::EqArgDim { arg: 1, dim: 0 } } else { ScalarParamRule::Fixed(1) }),
     ]);
     if is_nvfp4_w {
-        params.push(PtxParam { name: "p_w_tscale".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
-        param_roles.push(FormalParamRole::ScalarF32);
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_scalar_f32("p_w_tscale", ScalarParamRule::Any);
     }
-    // W's program's sides over W's `[N, K]` (K X's, however W lies), a routed W's expert the group.
     if let Some(read) = hooks.b {
-        let mut declared = Declared {
-            params: &mut params,
-            param_roles: &mut param_roles,
-            scalar_rules: &mut scalar_rules,
-            arg_specs: &mut arg_specs,
-            ret_specs: &mut ret_specs,
-        };
-        let groups = if has_routes { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { DimConstraint::AnyPos };
+        let groups = if has_routes { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { d_any };
         let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups };
-        Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
+        Hooked::of(read.program, Role::B).declare(&mut ab.declared(), extents)?;
     }
 
     let grid_n_div = if paired { block_n * 2 } else { block_n };
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
+    let grid = [
         GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
         if rows > 1 {
             GridDimRule::CeilDivArgDim { arg: m_out_arg, dim: 0, div: rows, mul: 1 }
@@ -596,24 +521,8 @@ pub fn plan_splitk_gemv_hooked(
             GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 }
         },
         GridDimRule::Fixed(splits),
-    ],
-    smem_bytes: 0,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
-
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family: plan.family,
-        b_kn_swz: None,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    ];
+    Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
 /// Emits Stage 4 skinny-M / decode Split-K GEMV under explicit [`NvidiaTargetFacts`].
@@ -667,40 +576,30 @@ pub fn emit_splitk_gemv_ptx_hooked(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    body.push("ld.param.u64 %rd_x, [p_x];".into());
-    body.push("cvta.to.global.u64 %rd_x, %rd_x;".into());
-    body.push("ld.param.u64 %rd_w, [p_w];".into());
-    body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
+    emit_load_global_ptrs(&mut body, &[("%rd_x", "p_x"), ("%rd_w", "p_w")]);
     if has_routes {
-        body.push("ld.param.u64 %rd_routes, [p_routes];".into());
-        body.push("cvta.to.global.u64 %rd_routes, %rd_routes;".into());
+        emit_load_global_ptr(&mut body, "%rd_routes", "p_routes");
     }
     if is_quant_w {
-        body.push("ld.param.u64 %rd_wsf, [p_wsf];".into());
-        body.push("cvta.to.global.u64 %rd_wsf, %rd_wsf;".into());
+        emit_load_global_ptr(&mut body, "%rd_wsf", "p_wsf");
     }
     if is_nvfp4_w {
         body.push("ld.param.f32 %f_wtscale, [p_w_tscale];".into());
     }
     if fused_epilogue && req.epilogue.has_bias() {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
+        emit_load_global_ptr(&mut body, "%rd_bias", "p_bias");
     }
     if fused_epilogue && req.epilogue.has_residual() {
-        body.push("ld.param.u64 %rd_res, [p_residual];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+        emit_load_global_ptr(&mut body, "%rd_res", "p_residual");
     }
     if fused_epilogue && req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
     }
-    body.push("ld.param.u64 %rd_out, [p_out];".into());
-    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
-    body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
-    body.push("ld.param.u32 %r_N, [p_n];".into());
-    body.push("ld.param.u32 %r_K, [p_k];".into());
-    body.push("ld.param.u32 %r_G, [p_groups];".into());
+    emit_load_global_ptr(&mut body, "%rd_out", "p_out");
+    emit_load_u32_params(
+        &mut body,
+        &[("%r_M_src", "p_m_src"), ("%r_M_out", "p_m_out"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_G", "p_groups")],
+    );
     hooks.loads(&mut body);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
@@ -915,7 +814,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         // lies, made the product's element by the program at its row and depth, and multiplied by X's.
         let hooked = Hooked::of(read.program, Role::B);
         let lanes: Vec<String> = match read.stored {
-            Stored::Elements(_) => vec!["%f_w1".into()],
+            Stored::Elements(_) | Stored::SignedI8 => vec!["%f_w1".into()],
             Stored::Packed(packing) => (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect(),
         };
         let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
@@ -1235,19 +1134,11 @@ pub fn emit_splitk_gemv_ptx_hooked(
     }
 
     let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, req.scale_mode));
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(resident),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [threads, 1, 1],
+        (Some(resident), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 
@@ -1515,19 +1406,11 @@ fn emit_tensor_gemv(
         ),
     ];
     let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, req.scale_mode));
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(resident),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [plan.threads_per_block, 1, 1],
+        (Some(resident), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 
@@ -1660,115 +1543,40 @@ pub fn plan_splitk_gemv_merge_with_facts(
     let out_n_dim_idx: u8 = if paired { 3 } else { 2 };
     let eq_out_n = DimConstraint::EqArgDim { arg: 0, dim: out_n_dim_idx };
 
-    let mut params = vec![PtxParam { name: "p_partials".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
-    let mut arg_specs = vec![if paired {
-        FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(4),
-            dims: [d_any, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(2), d_any, d_any],
-            same_dtype_as_arg: None,
-        }
+    let mut ab = GemmAbiBuilder::new(10);
+    let part_spec = if paired {
+        gemm_buf(f32_mask, 4, [d_any, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(2), d_any, d_any])
     } else {
-        FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(3),
-            dims: [d_any, DimConstraint::Fixed(splits.into()), d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        }
-    }];
-    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
-    let mut scalar_rules = vec![ScalarParamRule::Any];
-    let mut allowed_aliases = Vec::new();
-
+        gemm_buf_3d(f32_mask, d_any, DimConstraint::Fixed(splits.into()), d_any)
+    };
+    ab.push_device_arg("p_partials", part_spec);
     if has_routes && req.epilogue.has_bias() {
-        params.push(PtxParam { name: "p_routes".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_routes", gemm_buf_1d(s32_mask, eq_m));
     }
-    let mut bias_arg_idx: Option<u8> = None;
-    if req.epilogue.has_bias() {
-        let idx = arg_specs.len() as u8;
-        bias_arg_idx = Some(idx);
-        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(if has_routes {
-            FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, eq_out_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
-        } else {
-            FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_out_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
-        });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
+    let bias_arg_idx = req.epilogue.has_bias().then(|| {
+        let b_spec = if has_routes { gemm_buf_2d(f32_mask, d_any, eq_out_n) } else { gemm_buf_1d(f32_mask, eq_out_n) };
+        ab.push_device_arg("p_bias", b_spec)
+    });
     if req.epilogue.has_residual() {
-        params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, eq_out_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_residual", gemm_buf_2d(out_mask, eq_m, eq_out_n));
     }
     if req.accumulate {
-        let acc_idx = arg_specs.len() as u8;
-        params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(acc_idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, eq_out_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-        allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
+        ab.push_acc_in(gemm_buf_2d(out_mask, eq_m, eq_out_n), false);
     }
-
-    let ret_specs = vec![FormalBufferSpec {
-        dtype_mask: out_mask,
-        rank: Some(2),
-        dims: [eq_m, eq_out_n, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    }];
-    params.extend([
-        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_out_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-    ]);
-    param_roles.extend([
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ]);
-    scalar_rules.extend([
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: out_n_dim_idx },
+    ab.push_ret("p_out", gemm_buf_2d(out_mask, eq_m, eq_out_n));
+    ab.push_scalar_u32s(&[
+        ("p_m", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_out_n", ScalarParamRule::EqArgDim { arg: 0, dim: out_n_dim_idx }),
     ]);
     if has_routes && req.epilogue.has_bias() {
-        let b_arg = bias_arg_idx.unwrap_or(2);
-        params.push(PtxParam { name: "p_groups".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::EqArgDim { arg: b_arg, dim: 0 });
+        ab.push_scalar_u32("p_groups", ScalarParamRule::EqArgDim { arg: bias_arg_idx.unwrap_or(2), dim: 0 });
     }
-
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
+    let grid = [
         GridDimRule::CeilDivArgDim { arg: 0, dim: out_n_dim_idx, div: threads, mul: 1 },
         GridDimRule::EqArgDim { arg: 0, dim: 0 },
         GridDimRule::Fixed(1),
-    ],
-    smem_bytes: 0,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
-
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family: plan.family,
-        b_kn_swz: None,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    ];
+    Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
 /// Emits the companion Split-K GEMV reduction kernel under explicit [`NvidiaTargetFacts`].
@@ -1948,19 +1756,11 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         ),
     ];
 
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(2),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [threads, 1, 1],
+        (Some(2), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(
         Emitter::SplitKGemvMerge,
         facts,

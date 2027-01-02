@@ -201,18 +201,30 @@ pub fn validate_tma_tiled_spec(
     validate_tma_inner_box(spec, req_align)
 }
 
-/// Selects the widest bank-conflict-free TMA swizzle legal for `inner_box_bytes`.
-#[inline]
+// The ABI uses u64 extents and the matrix planner uses u32. Keep the
+// selection in the caller's integer and descriptor types.
+macro_rules! select_swizzle {
+    ($bytes:ident, $mode:ident) => {
+        if $bytes >= 128 && $bytes.is_multiple_of(128) {
+            $mode::B128
+        } else if $bytes >= 64 && $bytes.is_multiple_of(64) {
+            $mode::B64
+        } else if $bytes >= 32 && $bytes.is_multiple_of(32) {
+            $mode::B32
+        } else {
+            $mode::None
+        }
+    };
+}
+pub(crate) use select_swizzle;
+
 pub const fn optimal_swizzle_for_inner_bytes(inner_box_bytes: u64) -> TmaSwizzle {
-    if inner_box_bytes >= 128 && inner_box_bytes.is_multiple_of(128) {
-        TmaSwizzle::B128
-    } else if inner_box_bytes >= 64 && inner_box_bytes.is_multiple_of(64) {
-        TmaSwizzle::B64
-    } else if inner_box_bytes >= 32 && inner_box_bytes.is_multiple_of(32) {
-        TmaSwizzle::B32
-    } else {
-        TmaSwizzle::None
-    }
+    select_swizzle!(inner_box_bytes, TmaSwizzle)
+}
+
+pub(crate) const fn tile_swizzle(row_bytes: u32) -> rime_cute::SwizzleMode {
+    use rime_cute::SwizzleMode;
+    select_swizzle!(row_bytes, SwizzleMode)
 }
 
 /// Derived 2D TMA descriptor plus explicit inner-dimension sub-tile split count.

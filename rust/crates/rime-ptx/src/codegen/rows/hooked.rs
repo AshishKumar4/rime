@@ -6,13 +6,38 @@
 //! `FormalKernelAbi`, emits pointer loads once at kernel entry, invokes the one `hooks::emit::emit`
 //! seam, and stores results via shared `hooks::emit::emit_store`.
 
+/// One 128-bit packed input per lane. A non-power-of-two partition
+/// uses the contiguous vector loop and its scalar tail instead.
+pub(crate) const fn warp_row_elements(columns: u32) -> Option<u32> {
+    let elems = columns / 32;
+    if columns.is_multiple_of(32) && elems.is_power_of_two() && elems <= 16 / 2 {
+        Some(elems)
+    } else {
+        None
+    }
+}
+
+pub(crate) const fn warp_partial_bytes(warps: u32, columns: u32, partials: u32) -> u64 {
+    warps as u64 * columns as u64 * partials as u64 * 4
+}
+
+pub(crate) const fn persistent_reduce_scratch(
+    warps: u32, warp_per_row: bool, reduces: bool, stage_bytes: u32,
+) -> u32 {
+    if !warp_per_row && ((warps > 1 && reduces) || stage_bytes > 0) {
+        (warps * 8).next_multiple_of(128)
+    } else {
+        0
+    }
+}
+
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::hooks::emit::{
-    Site, defect, emit_load_col_side_vec, emit_store, emit_stored_address, emit_where_preloaded,
+    ColumnWindow, Site, defect, load_column_windows, emit_store, emit_stored_address, emit_where_preloaded,
 };
-use crate::codegen::hooks::{Axis, Dtype, Extent, Program};
+use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
@@ -26,8 +51,6 @@ pub(crate) enum RowHookRole {
     Cotangent,
     /// Pre-collapse formed-input prologue (`p_hook_a*`, `%hka*`).
     Formed,
-    /// Post-norm forward/backward epilogue (`p_hook_b*`, `%hkb*`).
-    Epilogue,
 }
 
 impl RowHookRole {
@@ -35,7 +58,6 @@ impl RowHookRole {
         match self {
             Self::Cotangent => ("p_hook_s", "%hks"),
             Self::Formed => ("p_hook_a", "%hka"),
-            Self::Epilogue => ("p_hook_b", "%hkb"),
         }
     }
 }
@@ -266,88 +288,6 @@ pub(crate) fn declare_sides(
     check_param_budget(tables.params.len())
 }
 
-/// Declares a `formed` prologue's side operands when no prior argument pins `cols` (`collapsed_fwd`
-/// without weight): locates the first side spanning columns (`EACH`, `Part` or a whole `Parts`) as the column anchor,
-/// derives `cols` from it, and declares every side cleanly without self-referential constraints.
-pub(crate) fn declare_formed_sides_anchoring_cols(
-    tables: &mut RowAbiTables<'_>,
-    formed: &Program,
-    rows: Extent,
-) -> Result<Extent, RowSpecError> {
-    let base_arg = tables.arg_specs.len();
-    let (anchor_idx, div, anchor_col_dim) = formed
-        .sides()
-        .iter()
-        .enumerate()
-        .find_map(|(i, s)| {
-            // `Axis::Member` spans two dimensions along `row`, so for rank-1 column axes
-            // (`Block(1)` / `Part` / `Parts`) the column dimension sits at `s.index.rank() - 1`.
-            let col_dim = u8::try_from(s.index.rank().checked_sub(1)?).ok()?;
-            match s.index.col {
-                Axis::Block(1) => Some((i, 1u16, col_dim)),
-                Axis::Part { count, .. } | Axis::Parts(count) => Some((i, count, col_dim)),
-                _ => None,
-            }
-        })
-        .ok_or(RowSpecError::InvalidChainConfig)?;
-    let anchor_arg = u8::try_from(base_arg + anchor_idx)
-        .map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let cols = Extent::divided(anchor_arg, anchor_col_dim, div);
-
-    let (param_prefix, _) = RowHookRole::Formed.prefixes();
-    let mut specs = crate::codegen::hooks::side_specs(formed, rows, cols, DimConstraint::AnyPos)
-        .ok_or(RowSpecError::InvalidChainConfig)?;
-    // Replace the anchor side's self-referential column constraint with its intrinsic divisibility.
-    specs[anchor_idx].dims[usize::from(anchor_col_dim)] = if div == 1 {
-        DimConstraint::AnyPos
-    } else {
-        DimConstraint::MultipleOf(u32::from(div))
-    };
-    for (idx, spec) in specs.into_iter().enumerate() {
-        let arg_idx = u8::try_from(tables.arg_specs.len())
-            .map_err(|_| RowSpecError::InvalidChainConfig)?;
-        tables.params.push(PtxParam {
-            name: format!("{param_prefix}{idx}"),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        tables.param_roles.push(FormalParamRole::DeviceArg(arg_idx));
-        tables.scalar_rules.push(ScalarParamRule::Any);
-        tables.arg_specs.push(spec);
-    }
-    check_param_budget(tables.params.len())?;
-    Ok(cols)
-}
-
-/// Appends every output of a `rms_bwd` cotangent `Program` (`outputs[0..]`) as extra `[R, C]`
-/// device return buffers `p_hook_o0..`.
-pub(crate) fn declare_rms_cotangent_outputs(
-    tables: &mut RowAbiTables<'_>,
-    program: &Program,
-    rows: Extent,
-    cols: Extent,
-) -> Result<(), RowSpecError> {
-    for (idx, out) in program.outputs().iter().enumerate() {
-        let ret_idx = u8::try_from(tables.ret_specs.len())
-            .map_err(|_| RowSpecError::InvalidChainConfig)?;
-        tables.params.push(PtxParam {
-            name: format!("{OUTPUT_PARAM}{idx}"),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        tables.param_roles.push(FormalParamRole::DeviceRet(ret_idx));
-        tables.scalar_rules.push(ScalarParamRule::Any);
-        let mut dims = [DimConstraint::AnyPos; 5];
-        dims[0] = rows.whole();
-        dims[1] = cols.whole();
-        tables.ret_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(crate::codegen::hooks::buffer_dtype(out.dtype)),
-            rank: Some(2),
-            dims,
-            same_dtype_as_arg: None,
-        });
-    }
-    check_param_budget(tables.params.len())
-}
-
 /// Appends `collapsed_bwd` cotangent hook return buffers (`Row`: `[R, C]`, `Parted`: `[R, S*C]`,
 /// `RowSums`: `[R, S]`) as `p_hook_o0..`.
 pub(crate) fn declare_collapsed_cotangent_outputs(
@@ -476,6 +416,7 @@ pub(crate) fn emit_vec_store_b32(
         }
         4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
         2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
+        1 => body.push(format!("st.global.b32 [{ptr}], {pfx}0;")),
         other => unreachable!("unsupported row vector store word count: {other}"),
     }
 }
@@ -564,7 +505,7 @@ pub(crate) fn emit_program_where_preloaded(
     site: RowHookSite<'_>,
     lanes: &[&str],
     wanted: impl Fn(usize) -> bool,
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
 ) -> Vec<String> {
     let side_regs = site.side_regs(program);
@@ -585,7 +526,7 @@ pub(crate) fn emit_load_row_col_vector_sides(
     body: &mut Vec<String>,
     program: &Program,
     site: RowHookSite<'_>,
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
     tag: &str,
 ) {
@@ -595,13 +536,7 @@ pub(crate) fn emit_load_row_col_vector_sides(
     let side_regs = site.side_regs(program);
     let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
     let hook_site = site.to_site(&[], &side_refs);
-    for &(side, base_slot) in preloaded {
-        let length = 16 / program.sides()[usize::from(side)].dtype.bytes();
-        if elem_idx.is_multiple_of(length) {
-            let step_tag = format!("{tag}_{elem_idx}");
-            emit_load_col_side_vec(body, program, &hook_site, side, length, base_slot, &step_tag);
-        }
-    }
+    load_column_windows(body, program, &hook_site, preloaded, elem_idx, false, tag);
 }
 
 /// Loads any vector-aligned side chunks starting at `elem_idx` and evaluates `program` at `site`
@@ -611,7 +546,7 @@ pub(crate) fn emit_program_preloaded_at(
     program: &Program,
     site: RowHookSite<'_>,
     lanes: &[&str],
-    preloaded: &[(u8, u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
     tag: &str,
 ) -> Vec<String> {
@@ -766,8 +701,9 @@ mod tests {
     use rime_facts::TargetSm;
 
     use super::*;
+    use crate::codegen::rows::tests::{row_params, run_pos_grid};
     use crate::codegen::abi::validate_stage4_launch_against_abi;
-    use crate::codegen::hooks::{Binary, Builder, Index};
+    use crate::codegen::hooks::{Axis, Binary, Builder, Index};
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
     };
@@ -888,14 +824,14 @@ mod tests {
             )
             .unwrap();
 
-            let mut params: Vec<(&str, ParamVal)> = vec![
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_w", ParamVal::Buf(3)),
-                ("p_ds", ParamVal::Buf(4)),
-                ("p_hook_s0", ParamVal::Buf(5)),
-                ("p_hook_s1", ParamVal::Buf(6)),
+            let mut param_vals: Vec<ParamVal> = vec![
+                ParamVal::Buf(0),
+                ParamVal::Buf(1),
+                ParamVal::Buf(2),
+                ParamVal::Buf(3),
+                ParamVal::Buf(4),
+                ParamVal::Buf(5),
+                ParamVal::Buf(6),
             ];
             let mut bufs = vec![
                 bf16_bytes(&tx),
@@ -907,19 +843,21 @@ mod tests {
                 f32_bytes(&s_row),
             ];
             if !omit_dx {
-                params.push(("p_dx", ParamVal::Buf(bufs.len())));
+                param_vals.push(ParamVal::Buf(bufs.len()));
                 bufs.push(vec![0u8; rows * test_cols * 2]);
             }
-            for (name, bytes) in [
-                ("p_dw", 2 * test_cols * 4),
-                ("p_hook_o0", rows * test_cols * 2),
-                ("p_hook_o1", rows * test_cols * 4),
-            ] {
-                params.push((name, ParamVal::Buf(bufs.len())));
+            for bytes in [2 * test_cols * 4, rows * test_cols * 2, rows * test_cols * 4] {
+                param_vals.push(ParamVal::Buf(bufs.len()));
                 bufs.push(vec![0u8; bytes]);
             }
-            params.push(("p_rows", ParamVal::U32(rows as u32)));
-            params.push(("p_cols", ParamVal::U32(test_cols as u32)));
+            param_vals.push(ParamVal::U32(rows as u32));
+            param_vals.push(ParamVal::U32(test_cols as u32));
+            let kparams = &kernel.module.kernels[0].params;
+            let params: Vec<(&str, ParamVal)> = kparams
+                .iter()
+                .zip(param_vals)
+                .map(|(p, v)| (p.name.as_str(), v))
+                .collect();
             let res = run_ptx_grid(
                 &kernel.ptx_text,
                 [2, 1],
@@ -1117,38 +1055,19 @@ mod tests {
 
         // Buffers: 0=pre, 1=dy, 2=msq, 3=w, 4=dread, 5=branch, 6=rates, 7=prev,
         //          8=dpre, 9=dw, 10=out_parted, 11=out_row, 12=out_rowsums.
+        let bwd_vals = row_params(&[0, 1, 2, 3, 4, 5, 6, 7, 6, 7, 6, 7, 5, 6, 6, 6, 8, 9, 10, 11, 12], rows as u32, cols as u32, &[]);
+        let bwd_params: Vec<(&str, ParamVal)> = bwd_k.module.kernels[0]
+            .params
+            .iter()
+            .zip(bwd_vals)
+            .map(|(p, v)| (p.name.as_str(), v))
+            .collect();
         let res = run_ptx_grid(
             &bwd_k.ptx_text,
             [2, 1],
             bwd_k.threads_per_block,
             bwd_k.smem_bytes,
-            &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_msq", ParamVal::Buf(2)),
-                ("p_w", ParamVal::Buf(3)),
-                ("p_dread", ParamVal::Buf(4)),
-                // formed sides: branch, (rate_0, prev_0), (rate_1, prev_1), (rate_2, prev_2)
-                ("p_hook_a0", ParamVal::Buf(5)),
-                ("p_hook_a1", ParamVal::Buf(6)),
-                ("p_hook_a2", ParamVal::Buf(7)),
-                ("p_hook_a3", ParamVal::Buf(6)),
-                ("p_hook_a4", ParamVal::Buf(7)),
-                ("p_hook_a5", ParamVal::Buf(6)),
-                ("p_hook_a6", ParamVal::Buf(7)),
-                // cotangent sides: branch, rate_0, rate_1, rate_2
-                ("p_hook_s0", ParamVal::Buf(5)),
-                ("p_hook_s1", ParamVal::Buf(6)),
-                ("p_hook_s2", ParamVal::Buf(6)),
-                ("p_hook_s3", ParamVal::Buf(6)),
-                ("p_dpre", ParamVal::Buf(8)),
-                ("p_dw", ParamVal::Buf(9)),
-                ("p_hook_o0", ParamVal::Buf(10)),
-                ("p_hook_o1", ParamVal::Buf(11)),
-                ("p_hook_o2", ParamVal::Buf(12)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-            ],
+            &bwd_params,
             vec![
                 f32_bytes(&pre),
                 bf16_bytes(&dy),
@@ -1353,22 +1272,9 @@ mod tests {
         let mem: Vec<f32> = (0..rows * 2 * cols)
             .map(|i| round_bf16((((i * 17 + 5) % 29) as f32 - 14.0) * 0.0625))
             .collect();
-        let res = run_ptx_grid(
-            &fwd_k.ptx_text,
-            [rows as u32, 1],
-            fwd_k.threads_per_block,
-            fwd_k.smem_bytes,
-            &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_hook_a0", ParamVal::Buf(1)),
-                ("p_hook_a1", ParamVal::Buf(1)),
-                ("p_y", ParamVal::Buf(2)),
-                ("p_read", ParamVal::Buf(3)),
-                ("p_msq", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-                ("p_eps", ParamVal::U32(1e-6f32.to_bits())),
-            ],
+        let res = run_pos_grid(
+            &fwd_k, [rows as u32, 1],
+            &row_params(&[0, 1, 1, 2, 3, 4], rows as u32, cols as u32, &[ParamVal::U32(1e-6f32.to_bits())]),
             vec![
                 f32_bytes(&pre),
                 bf16_bytes(&mem),
@@ -1465,21 +1371,9 @@ mod tests {
         let side: Vec<f32> = (0..rows * 2 * cols)
             .map(|i| round_bf16((((i * 13 + 3) % 31) as f32 - 15.0) * 0.0625))
             .collect();
-        let res = run_ptx_grid(
-            &fwd_k.ptx_text,
-            [rows as u32, 1],
-            fwd_k.threads_per_block,
-            fwd_k.smem_bytes,
-            &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_hook_a0", ParamVal::Buf(1)),
-                ("p_y", ParamVal::Buf(2)),
-                ("p_read", ParamVal::Buf(3)),
-                ("p_msq", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-                ("p_eps", ParamVal::U32(1e-6f32.to_bits())),
-            ],
+        let res = run_pos_grid(
+            &fwd_k, [rows as u32, 1],
+            &row_params(&[0, 1, 2, 3, 4], rows as u32, cols as u32, &[ParamVal::U32(1e-6f32.to_bits())]),
             vec![
                 f32_bytes(&pre),
                 bf16_bytes(&side),
@@ -1533,21 +1427,9 @@ mod tests {
             facts,
         )
         .unwrap();
-        let fwd_res = run_ptx_grid(
-            &fwd_k.ptx_text,
-            [1, 1],
-            fwd_k.threads_per_block,
-            fwd_k.smem_bytes,
-            &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_hook_a0", ParamVal::Buf(1)),
-                ("p_y", ParamVal::Buf(2)),
-                ("p_read", ParamVal::Buf(3)),
-                ("p_msq", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
-            ],
+        let fwd_res = run_pos_grid(
+            &fwd_k, [1, 1],
+            &row_params(&[0, 1, 2, 3, 4], 1, 4, &[ParamVal::U32(0.0f32.to_bits())]),
             vec![
                 f32_bytes(&[1.0]),
                 f32_bytes(&[1.0625; 4]),
@@ -1566,22 +1448,29 @@ mod tests {
             facts,
         )
         .unwrap();
+        let bwd_vals = [
+            ParamVal::Buf(0),
+            ParamVal::Buf(1),
+            ParamVal::Buf(2),
+            ParamVal::Buf(3),
+            ParamVal::Buf(4),
+            ParamVal::Buf(6), // DeviceRet(0): dstreams
+            ParamVal::Buf(5), // DeviceRet(1): dpre
+            ParamVal::U32(1),
+            ParamVal::U32(4),
+        ];
+        let bwd_params: Vec<(&str, ParamVal)> = bwd_k.module.kernels[0]
+            .params
+            .iter()
+            .zip(bwd_vals)
+            .map(|(p, v)| (p.name.as_str(), v))
+            .collect();
         let bwd_res = run_ptx_grid(
             &bwd_k.ptx_text,
             [1, 1],
             bwd_k.threads_per_block,
             bwd_k.smem_bytes,
-            &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_msq", ParamVal::Buf(2)),
-                ("p_dread", ParamVal::Buf(3)),
-                ("p_hook_a0", ParamVal::Buf(4)),
-                ("p_dpre", ParamVal::Buf(5)),
-                ("p_dstreams", ParamVal::Buf(6)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-            ],
+            &bwd_params,
             vec![
                 f32_bytes(&[1.0]),
                 f32_bytes(&[0.0; 4]),

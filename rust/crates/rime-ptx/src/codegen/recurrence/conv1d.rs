@@ -10,7 +10,7 @@
 //! `documents` keeps a token's window to its
 //! own document's tokens (packed rows); `valid` zeroes an invalid token's output; `state_in` and `state_out`
 //! carry the `K - 1` inputs before and after the call. The pre-activation sums its taps from the oldest, then
-//! adds the bias, as Dew's conv does (`short_conv.preactivation`).
+//! adds the bias.
 //!
 //! Each program's span (`ConvLayout::tokens`) is planned here, from the target's multiprocessors and the
 //! programs a register file holds: a decode token's conv is one span, a training batch's as many spans a row as
@@ -23,11 +23,10 @@ use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalKernelAbi, FormalScratchSpec, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
@@ -35,7 +34,10 @@ use crate::codegen::recurrence::lanes::{
     emit_lanes_widen, emit_mask_ptr, emit_packed_lanes_fetch, emit_scratch_lanes, emit_token_ptr, emit_widened,
     lane_names, lane_registers, plan_lane_kernel,
 };
-use crate::codegen::recurrence::{PlannedRecurrenceKernel, finalize_planned_recurrence_kernel};
+use crate::codegen::recurrence::{
+    PlannedRecurrenceKernel, KernelAbiBuilder, emit_load_global_ptrs,
+    finalize_planned_recurrence_kernel,
+};
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
     derive_recurrence_plan,
@@ -263,12 +265,8 @@ pub fn derive_conv1d_layout(
     }
     let base_threads = plan.threads_per_block;
     let budget = register_budget(facts);
-    // A walk whose taps and window one channel's registers cannot hold at all streams them from memory: its
-    // registers then a channel's few values beside its scalars, whatever its taps.
-    // A packed walk (`documents`) also holds each window input's document and, the backward, each later token's,
-    // each with its predicate (past the hardware's few, held in registers too), and the next token's in flight:
-    // ptxas's spills of the packed backward at 10 taps where they went uncounted (row 19648).
-    // Counted wide: no count of taps a spec states wraps a count of registers into a small one.
+    // Stream taps from memory when a single channel's taps and window exceed thread registers;
+    // packed walks also count per-tap document IDs and predicates so register estimates stay accurate.
     let wide = u64::from(taps);
     let documents = match (spec.has_documents, backward) {
         (false, _) => 0,
@@ -364,7 +362,7 @@ pub fn derive_conv1d_layout(
             while cand >= mult.max(128) {
                 if cand.is_multiple_of(mult)
                     && let Some((smem, ctas, active)) = occ_t(cand)
-                    && (active > best_active || (!backward && active == best_active && cand < best_t))
+                    && (active > best_active || (active == best_active && cand < best_t))
                 {
                     best_t = cand;
                     best_smem = smem;
@@ -377,9 +375,10 @@ pub fn derive_conv1d_layout(
         Some(ConvVecPlan { sums, threads: best_t, smem_bytes: best_smem, resident: best_ctas, active: best_active })
     };
     let target_active = u64::from((facts.resident_threads / 2).max(1));
-    let vec = if can_vec8 {
+    let min_occ_vec = if can_vec8 { 4u32 } else { 2u32 };
+    let vec = if can_vec8 || (backward && !streamed && spec.io_dtype.element_bytes() == 2) {
         let best_wl = fitting(warp_budget)
-            .filter(|&v| v >= 4 && warp_local(v))
+            .filter(|&v| v >= min_occ_vec && warp_local(v))
             .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |p| p.active).min(target_active), v));
         best_wl
             .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
@@ -901,77 +900,38 @@ fn conv1d_fwd_planned(
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let fixed_c = DimConstraint::Fixed(channels.into());
     let held = DimConstraint::Fixed(hist.into());
-    let mut params = Vec::new();
-    let mut param_roles = Vec::new();
-    let mut scalar_rules = Vec::new();
-    let mut arg_specs = Vec::new();
-    let mut ret_specs = Vec::new();
-    let mut arg = |name: &str, spec_: FormalBufferSpec| {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(spec_);
-    };
-    arg("p_x", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, fixed_c, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_w", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count.into()), d_any, d_any, d_any], same_dtype_as_arg: None });
+    let mut abi = KernelAbiBuilder::default();
+    abi.arg("p_x", io_mask, &[d_any, d_any, fixed_c], None);
+    abi.arg("p_w", dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), &[fixed_c, DimConstraint::Fixed(count.into())], None);
     if req.has_bias {
-        arg("p_bias", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+        abi.arg("p_bias", dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), &[fixed_c], None);
     }
     if req.has_state_in {
-        arg("p_state_in", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
+        abi.arg("p_state_in", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
     for (flag, name) in [(spec.has_valid, "p_valid"), (spec.has_documents, "p_documents")] {
         if flag {
-            arg(name, FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_t, d_any, d_any, d_any], same_dtype_as_arg: None });
+            abi.arg(name, s32_mask, &[eq_b, eq_t], None);
         }
     }
-    let mut ret = |name: String, spec_: FormalBufferSpec| {
-        params.push(PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(spec_);
-    };
     for (index, piece) in spec.pieces.iter().enumerate() {
-        ret(format!("p_out{index}"), FormalBufferSpec {
-            dtype_mask: dtype_bit(io_to_buffer_dtype(piece.out_dtype)),
-            rank: Some(3),
-            dims: [eq_b, eq_t, DimConstraint::Fixed(piece.width.into()), d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        abi.ret(format!("p_out{index}"), dtype_bit(io_to_buffer_dtype(piece.out_dtype)), &[eq_b, eq_t, DimConstraint::Fixed(piece.width.into())], None);
     }
     if req.has_state_out {
-        ret("p_state_out".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
+        abi.ret("p_state_out", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
-    for name in ["p_batch", "p_seq", "p_channels"] {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-    }
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 2 },
-    ]);
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+    abi.push_scalar_u32("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.push_scalar_u32("p_seq", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+    abi.push_scalar_u32("p_channels", ScalarParamRule::EqArgDim { arg: 0, dim: 2 });
+    let (params, formal_abi) = abi.build_abi(
+        threads,
+        [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
             GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: layout.tokens, mul: layout.blocks },
             GridDimRule::Fixed(1),
         ],
-        smem_bytes: layout.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        layout.smem_bytes,
+    );
     let planned = plan_conv_kernel(spec.target_sm, facts, req, &layout, kernel_name, params, formal_abi)?;
     Ok((planned, layout))
 }
@@ -1029,28 +989,21 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    let mut pointers = vec!["p_x", "p_w"];
-    let mut registers = vec!["%rd_x", "%rd_w"];
-    for (flag, param, reg) in [
-        (req.has_bias, "p_bias", "%rd_bias"),
-        (req.has_state_in, "p_state_in", "%rd_sin"),
-        (req.has_state_out, "p_state_out", "%rd_sout"),
-        (spec.has_valid, "p_valid", "%rd_valid"),
-        (spec.has_documents, "p_documents", "%rd_docs"),
+    emit_load_global_ptrs(&mut body, &[("%rd_x", "p_x"), ("%rd_w", "p_w")]);
+    for (flag, reg, param) in [
+        (req.has_bias, "%rd_bias", "p_bias"),
+        (req.has_state_in, "%rd_sin", "p_state_in"),
+        (req.has_state_out, "%rd_sout", "p_state_out"),
+        (spec.has_valid, "%rd_valid", "p_valid"),
+        (spec.has_documents, "%rd_docs", "p_documents"),
     ] {
         if flag {
-            pointers.push(param);
-            registers.push(reg);
+            emit_load_global_ptrs(&mut body, &[(reg, param)]);
         }
-    }
-    for (param, reg) in pointers.iter().zip(&registers) {
-        body.push(format!("ld.param.u64 {reg}, [{param}];"));
-        body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
     }
     let outs: Vec<String> = (0..spec.pieces.len()).map(|index| format!("%rd_out{index}")).collect();
     for (index, out) in outs.iter().enumerate() {
-        body.push(format!("ld.param.u64 {out}, [p_out{index}];"));
-        body.push(format!("cvta.to.global.u64 {out}, {out};"));
+        emit_load_global_ptrs(&mut body, &[(out.as_str(), &format!("p_out{index}"))]);
     }
     emit_program_tokens(&mut body, &layout, hist);
     if spec.has_documents {
@@ -1935,95 +1888,48 @@ fn conv1d_bwd_planned(
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let s32_mask = dtype_bit(BufferDType::S32);
-    let d_any = DimConstraint::AnyPos;
     let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let fixed_c = DimConstraint::Fixed(channels.into());
     let held = DimConstraint::Fixed(hist.into());
-    let mut params = Vec::new();
-    let mut param_roles = Vec::new();
-    let mut scalar_rules = Vec::new();
-    let mut arg_specs = Vec::new();
-    let mut ret_specs = Vec::new();
-    let mut arg = |name: String, spec_: FormalBufferSpec| {
-        params.push(PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(spec_);
-    };
     let (rows, tokens) = (DimConstraint::Fixed(req.batch.into()), DimConstraint::Fixed(req.seq_len.into()));
-    arg("p_x".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [rows, tokens, fixed_c, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_w".into(), FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count.into()), d_any, d_any, d_any], same_dtype_as_arg: None });
+    let mut abi = KernelAbiBuilder::default();
+    abi.arg("p_x", io_mask, &[rows, tokens, fixed_c], None);
+    abi.arg("p_w", dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), &[fixed_c, DimConstraint::Fixed(count.into())], None);
     for (index, piece) in spec.pieces.iter().enumerate() {
-        arg(format!("p_dy{index}"), FormalBufferSpec {
-            dtype_mask: dtype_bit(io_to_buffer_dtype(piece.out_dtype)),
-            rank: Some(3),
-            dims: [eq_b, eq_t, DimConstraint::Fixed(piece.width.into()), d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        abi.arg(format!("p_dy{index}"), dtype_bit(io_to_buffer_dtype(piece.out_dtype)), &[eq_b, eq_t, DimConstraint::Fixed(piece.width.into())], None);
     }
     if req.has_bias {
-        arg("p_bias".into(), FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+        abi.arg("p_bias", dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), &[fixed_c], None);
     }
     if req.has_state_in {
-        arg("p_state_in".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
+        abi.arg("p_state_in", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
     if req.has_state_out {
-        arg("p_dstate_out".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
+        abi.arg("p_dstate_out", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
     for (flag, name) in [(spec.has_valid, "p_valid"), (spec.has_documents, "p_documents")] {
         if flag {
-            arg(name.into(), FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_t, d_any, d_any, d_any], same_dtype_as_arg: None });
+            abi.arg(name, s32_mask, &[eq_b, eq_t], None);
         }
     }
-    let mut ret = |name: &str, spec_: FormalBufferSpec| {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(spec_);
-    };
-    // The input's and `state_in`'s gradients in their own dtype, rounded once from the walk's fp32 sums.
-    ret("p_dx", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_t, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
+    abi.ret("p_dx", io_mask, &[eq_b, eq_t, fixed_c], Some(0));
     if req.has_state_in {
-        ret("p_dstate_in", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
+        abi.ret("p_dstate_in", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
-    // Its programs' sums, written whole; a streamed walk's slab, written whole and read back.
     let scratch = conv1d_scratch(req, &layout)?;
-    let mut scratch_specs = vec![FormalScratchSpec::fixed(16, scratch.sums_bytes, false, true)];
+    abi.push_scratch("p_scratch", FormalScratchSpec::fixed(16, scratch.sums_bytes, false, true));
     if layout.streamed {
-        scratch_specs.push(FormalScratchSpec::fixed(16, scratch.slab_bytes, false, true));
-    }
-    for (index, name) in ["p_scratch", "p_slab"].into_iter().enumerate().take(scratch_specs.len()) {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::Scratch(index as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+        abi.push_scratch("p_slab", FormalScratchSpec::fixed(16, scratch.slab_bytes, false, true));
     }
     for (name, value) in [("p_batch", req.batch), ("p_seq", req.seq_len), ("p_channels", channels)] {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::Fixed(value));
+        abi.push_scalar_u32(name, ScalarParamRule::Fixed(value));
     }
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        scratch_specs,
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::Fixed(req.batch),
-            GridDimRule::Fixed(layout.spans),
-            GridDimRule::Fixed(layout.blocks),
-        ],
-        smem_bytes: layout.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    let (params, formal_abi) = abi.build_abi(
+        threads,
+        [GridDimRule::Fixed(req.batch), GridDimRule::Fixed(layout.spans), GridDimRule::Fixed(layout.blocks)],
+        layout.smem_bytes,
+    );
     let planned = plan_conv_kernel(spec.target_sm, facts, req, &layout, kernel_name, params, formal_abi)?;
     Ok((planned, layout))
 }
@@ -2436,41 +2342,18 @@ fn conv1d_bwd_sums_planned(
     let kernel_name = crate::codegen::ir::kernel_symbol("rime_rec_conv1d_bwd_sums", &spec_key);
     let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
     let bias_mask = dtype_bit(io_to_buffer_dtype(spec.bias_dtype));
-    let d_any = DimConstraint::AnyPos;
     let fixed_c = DimConstraint::Fixed(channels.into());
-    let mut params = vec![PtxParam { name: "p_scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
-    let mut param_roles = vec![FormalParamRole::Scratch(0)];
-    let mut ret_specs = vec![FormalBufferSpec {
-        dtype_mask: taps_mask,
-        rank: Some(2),
-        dims: [fixed_c, DimConstraint::Fixed(count.into()), d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    }];
-    params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceRet(0));
+    let mut abi = KernelAbiBuilder::default();
+    abi.push_scratch("p_scratch", FormalScratchSpec::fixed(16, conv1d_scratch(req, &layout)?.sums_bytes, true, false));
+    abi.ret("p_dw", taps_mask, &[fixed_c, DimConstraint::Fixed(count.into())], None);
     if req.has_bias {
-        ret_specs.push(FormalBufferSpec { dtype_mask: bias_mask, rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
-        params.push(PtxParam { name: "p_db".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(1));
+        abi.ret("p_db", bias_mask, &[fixed_c], None);
     }
-    let formal_abi = FormalKernelAbi {
-        scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
-        param_roles,
-        arg_specs: Vec::new(),
-        ret_specs,
-        // The walk's sums, read.
-        scratch_specs: vec![FormalScratchSpec::fixed(16, conv1d_scratch(req, &layout)?.sums_bytes, true, false)],
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [layout.threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::Fixed(layout.blocks), GridDimRule::Fixed(slots), GridDimRule::Fixed(1)],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    let (params, formal_abi) = abi.build_abi(
+        layout.threads,
+        [GridDimRule::Fixed(layout.blocks), GridDimRule::Fixed(slots), GridDimRule::Fixed(1)],
+        0,
+    );
     let sum_layout = ConvLayout { smem_bytes: 0, ..layout.clone() };
     let planned = plan_conv_kernel(spec.target_sm, facts, req, &sum_layout, kernel_name, params, formal_abi)?;
     Ok((planned, layout))

@@ -8,12 +8,12 @@ use super::{
     TileOpAttachment, TmemPlan, TmemSlice, ViewStorage, emit_cluster_barrier,
     emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_init, emit_mbar_try_wait_spin,
     emit_proxy_fence, emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d,
-    supports_tmem_ops,
+    supports_tmem_ops, supports_wgmma_ops,
 };
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
-    Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix, emit_mma_sync_atom,
-    emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
+    Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
+    emit_smem_desc_base, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
     emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
     swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
@@ -101,6 +101,11 @@ impl Matrix {
             (SwizzleMode::None, 16)
         };
         Self { rows, row_bytes, elem_bytes, swizzle, atom_bytes, atom32b }
+    }
+
+    pub(super) fn panel(self) -> (u32, rime_cute::Swizzle) {
+        let transform = if self.atom32b { rime_cute::Swizzle::B128_ATOM32B } else { self.swizzle.swizzle() };
+        (self.atom_bytes, transform)
     }
 
     /// 128B shared-memory alignment matching `.extern .shared .align 128` so post-base XOR
@@ -349,7 +354,7 @@ pub(super) struct Products {
     pub(super) reg_f32_banks: BTreeMap<BufferId, u32>,
     /// Per-`BufferId` register-resident RS WGMMA packed `B32` operand banks (`MemorySpace::Reg` `lhs`).
     pub(super) reg_b32_banks: BTreeMap<BufferId, u32>,
-    pub(super) matrix_aligns: BTreeMap<BufferId, u32>,
+    pub(super) matrices: BTreeMap<BufferId, Matrix>,
     /// Second SMEM layout (`B128_ATOM32B`) materialized for views that are used as BOTH standard
     /// swizzle (K-major / non-TF32) and MN-major TF32 `tcgen05` operands (e.g. row-major `X @ X`).
     pub(super) atom32b_shadow_mats: BTreeMap<BufferId, Matrix>,
@@ -376,6 +381,9 @@ pub(super) struct Product {
     pub(super) a_tmem_cols: Option<Vec<u32>>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
+    /// Enclosing loop depth when a non-accumulating TMEM product alternates across 2 ping-pong
+    /// 64-column score/dP turn slots (`tmem_dst + (lp{depth} & 1) * 64`).
+    pub(super) dyn_tmem_turn_depth: Option<u8>,
     /// True when `acc` lives in `MemorySpace::Reg` (explicit register accumulator drained by a
     /// subsequent `AsyncCopy(reg -> gmem)` after loop exit / order barriers).
     pub(super) reg_dst: bool,
@@ -394,6 +402,7 @@ pub(super) struct Product {
     pub(super) defer_wait: bool,
     /// True when `emit_tmem_role_sync` is hoisted once before the enclosing K-loop (`pre_loop_tmem_sync`).
     pub(super) hoist_tmem_sync: bool,
+    multiple_products: bool,
     /// Optional single-WG restriction inside a multi-WG role (`TileOpAttachment::SubWg`).
     pub(super) sub_wg: Option<u8>,
     /// True when a multi-WG role (`groups > 1`) partitions `N` across WGs (`m == 64`).
@@ -469,6 +478,18 @@ pub(super) fn attachment_touches(att: &TileOpAttachment, vid: BufferId) -> (bool
             pre_side_views.contains(&vid) || post_side_views.contains(&vid),
             outputs.contains(&vid),
         ),
+        TileOpAttachment::RowPersistentReduce {
+            pass1_side_views,
+            pass2_side_views,
+            single_reg_pass2_side_views,
+            outputs,
+            ..
+        } => (
+            pass1_side_views.contains(&vid)
+                || pass2_side_views.contains(&vid)
+                || single_reg_pass2_side_views.contains(&vid),
+            outputs.iter().any(|&(v, _)| v == vid),
+        ),
         _ => (false, false),
     }
 }
@@ -512,22 +533,10 @@ pub(super) const fn tmem_drain_chunk(n_cols: u32, max_chunk: u32) -> u32 {
     1
 }
 
-/// Explicit N-atom decomposition `(col_offset, atom_width)` for Blackwell `tcgen05` products.
-/// Uses unequal `256 + 128` (2 atoms instead of 3×128) for paired `N = 384`, and `256 + 256`
-/// for paired `N = 512`.
-pub(super) fn tcgen_n_atoms(n: u32, paired: bool) -> Option<Vec<(u32, u32)>> {
-    if paired && n == 384 {
-        return Some(vec![(0, 256), (256, 128)]);
-    }
-    if paired && n == 512 {
-        return Some(vec![(0, 256), (256, 256)]);
-    }
-    let step_n = if paired { 16 } else { 8 };
-    let width = (1..=(n / step_n).min(256 / step_n))
-        .rev()
-        .map(|v| v * step_n)
-        .find(|&w| n.is_multiple_of(w))?;
-    Some((0..n).step_by(width as usize).map(|c| (c, width)).collect())
+/// A tcgen05 instruction owns at most 256 columns, in eight-column
+/// increments per CTA. Each final instruction owns exactly its tail.
+fn tcgen_n_atoms(n: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..n).step_by(256).map(move |col| (col, (n - col).min(256)))
 }
 
 /// Contiguous split-B TMEM drain segments `(tmem_col_offset, out_col_base, seg_width)` for
@@ -535,11 +544,8 @@ pub(super) fn tcgen_n_atoms(n: u32, paired: bool) -> Option<Vec<(u32, u32)>> {
 /// each atom `(col_off, atom_w)` stores CTA-0 half `col_off/2..` in TMEM `col_off..col_off+atom_w/2`
 /// and CTA-1 half `n/2 + col_off/2..` in TMEM `col_off+atom_w/2..col_off+atom_w`.
 fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
-    let Some(atoms) = tcgen_n_atoms(n, true) else {
-        return vec![(0, 0, n)];
-    };
-    let mut segs = Vec::with_capacity(atoms.len() * 2);
-    for (col_off, atom_w) in atoms {
+    let mut segs = Vec::new();
+    for (col_off, atom_w) in tcgen_n_atoms(n) {
         let half_w = atom_w / 2;
         segs.push((col_off, col_off / 2, half_w));
         segs.push((col_off + half_w, n / 2 + col_off / 2, half_w));
@@ -708,6 +714,17 @@ impl Products {
         let mut result = Self::default();
 
         for (idx, op) in schedule.ops.iter().enumerate() {
+            if let ScheduleOp::Reduce { src, dst, .. } = *op
+                && views[&dst].space == MemorySpace::Reg
+                && let Some(&source_words) = result.reg_f32_banks.get(&src)
+            {
+                if views[&dst].dtype == ScalarDType::F32 {
+                    result.reg_f32_banks.insert(dst, source_words);
+                }
+                // A transpose into a 16-bit matrix consumes the packed
+                // form of this same fragment, two elements per word.
+                result.reg_b32_banks.insert(dst, source_words / 2);
+            }
             let ScheduleOp::Product { lhs, rhs, acc, m, n, k, role, cta_group } = *op else {
                 continue;
             };
@@ -767,7 +784,7 @@ impl Products {
                 && tma_ring_views.contains(&rhs);
             let mut a_needs_atom32b = false;
             let mut b_needs_atom32b = false;
-            let atom = if target == TargetSm::Sm90a
+            let atom = if supports_wgmma_ops(target)
                 && cta_group == 1
                 && !a_is_tmem
                 && (!a_is_reg || !a_mn)
@@ -853,10 +870,10 @@ impl Products {
                     a_needs_atom32b = a_mn;
                     b_needs_atom32b = b_mn;
                 }
-                let Some(n_atoms) = tcgen_n_atoms(n, paired) else {
+                if !n.is_multiple_of(8 * u32::from(cta_group)) {
                     continue;
-                };
-                let width = n_atoms[0].1;
+                }
+                let width = n.min(256);
                 let atom_k = dtype.tcgen05_k();
                 if a_is_tmem {
                     if a_mn || layout_b || m == 64 {
@@ -881,12 +898,8 @@ impl Products {
                     a_tmem_cols = Some(cols);
                 }
                 if let Some(slice) = tmem.slices.get(&idx) {
-                    // Explicit TMEM accumulators support 1-CTA (Layout D M=128 & Layout F M=64),
-                    // single-atom M=128 & Layout B M=64 2-CTA, and wide-N 2-atom M=128 2-CTA (`N ∈ {384, 512}`).
-                    if !slice.gaps.is_empty()
-                        || (layout_b && width != n)
-                        || (paired && width != n && !matches!(n, 384 | 512))
-                    {
+                    // Layout B keeps both column halves within one atom.
+                    if !slice.gaps.is_empty() || (layout_b && width != n) {
                         continue;
                     }
                     tmem_dst = Some(slice.start);
@@ -945,12 +958,8 @@ impl Products {
             };
             let is_ms = matches!(atom.kind, MmaAtomKind::MmaSync);
             let a_align_cap = if !is_ms && a_mn && m > atom.m { atom.m * elem_b } else { 128 };
-            let min_atom_n = if matches!(atom.kind, MmaAtomKind::Tcgen05 { .. }) && cta_group == 2 && n == 384 {
-                128u32
-            } else {
-                atom.n
-            };
-            let b_step_n = if cta_group == 2 { min_atom_n / 2 } else { min_atom_n };
+            let last_atom = (n - 1) % atom.n + 1;
+            let b_step_n = last_atom / u32::from(cta_group);
             let b_align_cap = if !is_ms && b_mn && n > atom.n { b_step_n * elem_b } else { 128 };
 
             cands.push(Cand {
@@ -1017,11 +1026,27 @@ impl Products {
             }
         }
 
-        let mut matrices: BTreeMap<BufferId, Matrix> = BTreeMap::new();
+        // A declared swizzle also binds a standalone tensor panel.
+        // Its ordinary copies, TMA descriptors and tensor instructions
+        // all read the same resolved layout, even without a product.
+        for (&idx, att) in attachments {
+            if let Some(TileOpAttachment::FragmentCopy {
+                map: rime_schedule::tile_graph::FragmentMap::Identity
+                    | rime_schedule::tile_graph::FragmentMap::SplitRows { .. }, ..
+            }) = att.unwrap_wrappers()
+                && let ScheduleOp::AsyncCopy { src, dst, .. } = schedule.ops[idx]
+                && (views[&src].space == MemorySpace::Tmem || views[&dst].space == MemorySpace::Tmem)
+            {
+                for vid in [src, dst].into_iter().chain(att.second_panel()) {
+                    let view = views[&vid];
+                    if view.space == MemorySpace::Smem && view.swizzle != SwizzleMode::None {
+                        view_align_cap.entry(vid).or_insert(view.swizzle.bytes());
+                    }
+                }
+            }
+        }
         for (&vid, &cap) in &view_align_cap {
-            let m = Matrix::of(views[&vid], cap, view_atom32b.contains(&vid));
-            result.matrix_aligns.insert(vid, m.required_align());
-            matrices.insert(vid, m);
+            result.matrices.insert(vid, Matrix::of(views[&vid], cap, view_atom32b.contains(&vid)));
             if conflicted_atom32b.contains(&vid) {
                 result.atom32b_shadow_mats.insert(vid, Matrix::of(views[&vid], cap, true));
             }
@@ -1036,7 +1061,7 @@ impl Products {
                 if a_atom32b_shadow {
                     result.atom32b_shadow_mats[&c.lhs]
                 } else {
-                    matrices[&c.lhs]
+                    result.matrices[&c.lhs]
                 }
             });
             let a_reg_bank = c.a_is_reg.then(|| format!("%r_rv{}_", c.lhs));
@@ -1044,7 +1069,7 @@ impl Products {
             let b_mat = if b_atom32b_shadow {
                 result.atom32b_shadow_mats[&c.rhs]
             } else {
-                matrices[&c.rhs]
+                result.matrices[&c.rhs]
             };
             if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) && c.tmem_dst.is_none() {
                 let drain_w = if c.cta_group == 2 && (c.m == 64 || c.atom.n < c.n) {
@@ -1135,8 +1160,17 @@ impl Products {
             }
             if reg_dst {
                 for (copy_idx, op) in schedule.ops.iter().enumerate() {
-                    if let ScheduleOp::AsyncCopy { src, dst, ring: None, role: c_role, .. } = *op
-                        && src == prod_acc
+                    let (src, dst, c_role) = match op {
+                        ScheduleOp::AsyncCopy { src, dst, ring: None, role, .. } => (*src, *dst, *role),
+                        ScheduleOp::Elementwise { inputs, output, role, .. }
+                            if !inputs.is_empty() && matches!(attachments.get(&copy_idx)
+                                .and_then(TileOpAttachment::unwrap_wrappers), Some(TileOpAttachment::Hook { .. })) =>
+                        {
+                            (inputs[0], *output, *role)
+                        }
+                        _ => continue,
+                    };
+                    if src == prod_acc
                         && c_role == prod_role
                         && (c.sub_wg.is_none()
                             || attachments.get(&copy_idx).and_then(TileOpAttachment::sub_wg) == c.sub_wg)
@@ -1145,6 +1179,19 @@ impl Products {
                     }
                 }
             }
+            let dyn_tmem_turn_depth = if c.tmem_dst.is_some()
+                && native_accum_depth.is_none()
+                && !always_accum
+                && let Some((depth, ls)) = op_loop_info[c.idx]
+                && matches!(
+                    attachments.get(&ls).and_then(TileOpAttachment::unwrap_wrappers),
+                    Some(TileOpAttachment::LoopDomain(d)) if d.ping_pong_wgs
+                )
+            {
+                u8::try_from(depth).ok()
+            } else {
+                None
+            };
             result.by_op.insert(
                 c.idx,
                 Product {
@@ -1160,6 +1207,7 @@ impl Products {
                     a_tmem_cols: c.a_tmem_cols,
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
+                    dyn_tmem_turn_depth,
                     reg_dst,
                     native_accum_depth,
                     always_accum,
@@ -1168,6 +1216,9 @@ impl Products {
                     ms_grid: c.ms_grid,
                     defer_wait: c.defer_wait && !matches!(c.atom.kind, MmaAtomKind::MmaSync),
                     hoist_tmem_sync: false,
+                    multiple_products: op_loop_info[c.idx].is_some_and(|(_, ls)| {
+                        loop_product_count[&(ls, prod_role)] > 1
+                    }),
                     sub_wg: c.sub_wg,
                     n_split_across_groups: c.n_split_across_groups,
                     a_atom32b_shadow,
@@ -1277,49 +1328,8 @@ impl Products {
         })
     }
 
-    /// Returns the planned swizzle mode for an SMEM view consumed by any native tensor product.
-    pub(super) fn matrix_swizzle_for_view(
-        &self,
-        schedule: &KernelSchedule,
-        vid: BufferId,
-    ) -> Option<SwizzleMode> {
-        for (&op_idx, prod) in &self.by_op {
-            if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
-                if rhs == vid && !prod.b_atom32b_shadow {
-                    return Some(prod.b.swizzle);
-                }
-                if lhs == vid
-                    && !prod.a_atom32b_shadow
-                    && let Some(am) = prod.a_smem
-                {
-                    return Some(am.swizzle);
-                }
-            }
-        }
-        None
-    }
-
-    /// Assigns the exact planned `Matrix` onto each SMEM `ViewStorage` directly by buffer ID.
-    pub(super) fn attach_to_storage(
-        &self,
-        schedule: &KernelSchedule,
-        storage: &mut BTreeMap<BufferId, ViewStorage>,
-    ) {
-        for (&op_idx, prod) in &self.by_op {
-            if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
-                if !prod.a_atom32b_shadow
-                    && let Some(am) = prod.a_smem
-                    && let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&lhs)
-                {
-                    *matrix = Some(am);
-                }
-                if !prod.b_atom32b_shadow
-                    && let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&rhs)
-                {
-                    *matrix = Some(prod.b);
-                }
-            }
-        }
+    pub(super) fn matrix_alignment(&self, vid: BufferId) -> u32 {
+        self.matrices.get(&vid).map_or(16, |m| m.required_align())
     }
 
     /// Detects `(GenericStore(state), LoopStart, ..., Product(partial), ScanStep(state, partial, out), LoopEnd)`
@@ -1574,13 +1584,16 @@ impl Products {
     }
 
     pub(super) fn registers(&self, regs: &mut Vec<PtxRegDecl>) {
+        if !self.matrices.is_empty() {
+            regs.push(PtxRegDecl::named(PtxType::U32, &["%r_mrow", "%r_mpanel"]));
+        }
         if self.by_op.is_empty() && self.max_tmem_drain_regs == 0 {
             return;
         }
         if !self.by_op.is_empty() {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_mrow", "%r_mpanel", "%r_da_base", "%r_db_base", "%r_da", "%r_db"],
+                &["%r_da_base", "%r_db_base", "%r_da", "%r_db"],
             ));
             // Descriptor and TMEM operands have bit types in the tensor instruction ABI.
             regs.push(PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]));
@@ -2153,6 +2166,7 @@ pub(super) fn emit_tmem_drain_vec(
         if loop_end > chunk {
             body.push("mov.u32 %r_tcidx, 0;".into());
             body.push(format!("L_TD_{tag}:"));
+            body.push(".pragma \"nounroll\";".into());
             body.push("add.u32 %r_idx, %r_off, %r_tcidx;".into());
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &refs, "%r_idx");
             emit_tcgen05_wait_ld(body);
@@ -2795,40 +2809,22 @@ impl Product {
                 }
             };
 
-            // Software-pipelined double-buffered K-subtile fragment prefetch: preload `ks = 0`,
-            // then overlap `ks + 1` swizzled `ldmatrix` loads ahead of `ks` `mma.sync` waves.
-            emit_load_ks(body, 0, 0);
-            for ks in 0..k_subtiles {
-                let cur = ks & 1;
-                if ks + 1 < k_subtiles {
-                    emit_load_ks(body, ks + 1, cur ^ 1);
-                }
-                for mi in 0..m_atoms {
-                    let a0 = format!("%r_msa{cur}_{}", mi * 4);
-                    let a1 = format!("%r_msa{cur}_{}", mi * 4 + 1);
-                    let a2 = format!("%r_msa{cur}_{}", mi * 4 + 2);
-                    let a3 = format!("%r_msa{cur}_{}", mi * 4 + 3);
-                    for ni in 0..n_atoms {
-                        let b0 = format!("%r_msb{cur}_{}", ni * 2);
-                        let b1 = format!("%r_msb{cur}_{}", ni * 2 + 1);
-                        let base = (mi * n_atoms + ni) * 4;
-                        let c0 = format!("%f_ms_{base}");
-                        let c1 = format!("%f_ms_{}", base + 1);
-                        let c2 = format!("%f_ms_{}", base + 2);
-                        let c3 = format!("%f_ms_{}", base + 3);
-                        let acc = [c0.as_str(), c1.as_str(), c2.as_str(), c3.as_str()];
-                        emit_mma_sync_atom(
-                            body,
-                            self.dtype,
-                            &acc,
-                            &[a0.as_str(), a1.as_str(), a2.as_str(), a3.as_str()],
-                            &[b0.as_str(), b1.as_str()],
-                            &acc,
-                            MmaSyncScale::None,
-                        );
-                    }
-                }
-            }
+            let tile = TiledMma::new(self.atom, [wm, wn, 1], [m_atoms, n_atoms, k_subtiles])
+                .expect("validated warp grid");
+            crate::codegen::cute::mma::emit_fragment_pipeline(
+                body, tile, std::num::NonZeroU32::new(n_atoms).expect("nonempty matrix tile"),
+                |body, step| emit_load_ks(body, step.k, step.a_bank as u32),
+                |body, step| {
+                    let a: Vec<String> = (0..m_atoms * 4).map(|i| format!("%r_msa{}_{i}", step.a_bank)).collect();
+                    let b: Vec<String> = (0..n_atoms * 2).map(|i| format!("%r_msb{}_{i}", step.b_bank)).collect();
+                    crate::codegen::cute::emit_mma_sync_warp_tile(
+                        body, tile, self.dtype, "%f_ms_", 0,
+                        |mi| std::array::from_fn(|i| a[mi as usize * 4 + i].as_str()),
+                        |ni| std::array::from_fn(|i| b[ni as usize * 2 + i].as_str()),
+                        |_, _| MmaSyncScale::None,
+                    );
+                },
+            );
             if !in_fused_loop && !self.reg_dst {
                 if let Some((d, trips)) = final_iter_drain {
                     body.push(format!("setp.ne.u64 %p_done, %rd_lp{d}, {};", trips - 1));
@@ -2848,8 +2844,7 @@ impl Product {
                 MmaDType::Tf32 => Tcgen05Kind::Tf32,
                 _ => Tcgen05Kind::F16,
             };
-            let n_atoms = tcgen_n_atoms(self.n, self.cta_group == 2)
-                .unwrap_or_else(|| vec![(0, self.atom.n)]);
+            let n_atoms: Vec<_> = tcgen_n_atoms(self.n).collect();
             let defer_here = self.defer_wait && (self.tmem_dst.is_some() || in_fused_loop);
             let mcast = (self.cta_group == 2).then_some("%rh_mcast");
             let tcgen_sub_spec = |column: u32, atom_n: u32| -> (TiledMma, u32, u32) {
@@ -2867,7 +2862,14 @@ impl Product {
                 (tiled, idesc, self.tmem_dst.map_or(0, |start| start + column))
             };
             let emit_tcgen_tcd = |body: &mut Vec<String>, base_col: u32| {
-                if let Some(tr) = tmem_turn_reg {
+                if let Some(depth) = self.dyn_tmem_turn_depth {
+                    body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
+                    body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                    body.push("mad.lo.u32 %r_tcd, %r_tmp, 64, %r_tmem;".into());
+                    if base_col != 0 {
+                        body.push(format!("add.u32 %r_tcd, %r_tcd, {base_col};"));
+                    }
+                } else if let Some(tr) = tmem_turn_reg {
                     body.push(format!("add.u32 %r_tcd, %r_tmem, {tr};"));
                     if base_col != 0 {
                         body.push(format!("add.u32 %r_tcd, %r_tcd, {base_col};"));
@@ -2938,6 +2940,33 @@ impl Product {
                         .step_by(self.atom.k as usize)
                         .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
                         .collect();
+                    // Repeated shared-input projections otherwise keep
+                    // both descriptor words for every K step and every
+                    // destination live at once. A constant step needs
+                    // just one pair, independent of the number of outputs.
+                    if self.hoist_tmem_sync && self.multiple_products
+                        && let &[(a0, b0), (a1, b1), ..] = offs.as_slice()
+                        && a1 >= a0 && b1 >= b0
+                        && offs.windows(2).all(|p| p[1].0 == p[0].0 + (a1 - a0)
+                            && p[1].1 == p[0].1 + (b1 - b0))
+                    {
+                        let loop_label = format!("L_PANEL_{op_idx}_{column}");
+                        emit_smem_desc_base(body, "%rd_da", "%r_da_base", smem_base_reg, a_extra_reg, a0, a_desc);
+                        emit_smem_desc_base(body, "%rd_db", "%r_db_base", smem_base_reg, None, b0, b_desc);
+                        body.push(format!("mov.u32 %r_k, {};", offs.len()));
+                        body.push(format!("{loop_label}:"));
+                        body.push(".pragma \"nounroll\";".into());
+                        emit_tcgen_ss_mma(body, tiled, "%rd_da", "%rd_db");
+                        body.extend([
+                            format!("add.u64 %rd_da, %rd_da, {};", (a1 - a0) / 16),
+                            format!("add.u64 %rd_db, %rd_db, {};", (b1 - b0) / 16),
+                            "setp.eq.u32 %p_acc, %r_smem, %r_smem;".into(),
+                            "sub.u32 %r_k, %r_k, 1;".into(),
+                            "setp.ne.u32 %p_kdone, %r_k, 0;".into(),
+                            format!("@%p_kdone bra {loop_label};"),
+                        ]);
+                        return;
+                    }
                     emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
@@ -3089,6 +3118,26 @@ impl Product {
         let skip_wg_drain = in_fused_loop || self.reg_dst;
         let keep_in_rv_bank = self.acc_reg_bank.is_some();
         let groups = ctx.span.threads / self.atom.threads();
+        let split_b = (self.n_split_across_groups && skip_wg_drain && self.sub_wg.is_none()
+            && self.a_reg_bank.is_none()).then(|| {
+            let width = self.n / groups;
+            let stride = self.b.offset(bm, width, 0) - self.b.offset(bm, 0, 0);
+            (1..groups).all(|wg| (0..self.k).step_by(self.atom.k as usize).all(|k| {
+                self.b.offset(bm, wg * width, k) == self.b.offset(bm, 0, k) + wg * stride
+            })).then_some(stride)
+        }).flatten();
+        // A and B share the descriptor base. Move it to the current
+        // column partition and subtract that same delta on A.
+        let (smem_base_reg, a_extra_reg) = if let Some(stride) = split_b {
+            emit_role_local_tid(body, ctx.span, "%r_i");
+            body.push("shr.u32 %r_wg, %r_i, 7;".into());
+            body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
+            body.push(format!("add.u32 %r_col, {smem_base_reg}, %r_row;"));
+            body.push(format!("sub.u32 %r_row, {}, %r_row;", a_extra_reg.unwrap_or("0")));
+            ("%r_col", Some("%r_row"))
+        } else {
+            (smem_base_reg, a_extra_reg)
+        };
         let emit_wgmma_kloop = |body: &mut Vec<String>,
                                 row: u32,
                                 b_col: u32,
@@ -3150,13 +3199,14 @@ impl Product {
             .clone()
             .unwrap_or_else(|| format!("%f_wg{}_", self.atom.n));
 
-        if self.sub_wg.is_none()
+        if split_b.is_some() || (self.sub_wg.is_none()
             && !self.n_split_across_groups
             && self.a_reg_bank.is_some()
             && keep_in_rv_bank
-            && self.m == groups * self.atom.m
+            && self.m == groups * self.atom.m)
         {
-            for column in (0..self.n).step_by(self.atom.n as usize) {
+            let width = if split_b.is_some() { self.n / groups } else { self.n };
+            for column in (0..width).step_by(self.atom.n as usize) {
                 emit_wgmma_kloop(body, 0, column / b_col_div, &bank, column / 2, a_extra_reg);
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
@@ -3241,5 +3291,35 @@ impl Product {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paired_columns_round_trip_through_each_instruction_tail() {
+        let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for n in (16..=facts.max_tmem_columns).step_by(16) {
+            let mut physical = Vec::new();
+            for (offset, width) in tcgen_n_atoms(n) {
+                assert!(width.is_multiple_of(16) && width <= 256);
+                for peer in [0, 1] {
+                    let base = (peer * n + offset) / 2;
+                    physical.extend(base..base + width / 2);
+                }
+            }
+            assert_eq!(physical.len(), n as usize);
+            let (_, _, segments) = tmem_drain_layout_segments(2, 128, n, false);
+            let mut result = vec![None; n as usize];
+            for (src, dst, len) in segments {
+                for col in 0..len {
+                    let slot = &mut result[(dst + col) as usize];
+                    assert!(slot.replace(physical[(src + col) as usize]).is_none());
+                }
+            }
+            assert!(result.into_iter().eq((0..n).map(Some)));
+        }
     }
 }

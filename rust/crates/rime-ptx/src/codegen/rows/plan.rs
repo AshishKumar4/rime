@@ -434,7 +434,7 @@ pub struct GatherRowSpec {
     pub row_width_hint: u32,
 }
 
-/// Pure Aeneas-extractable warp selector implementing Dew's measured `ROW_SHARE = 40` policy
+/// Pure Aeneas-extractable warp selector implementing the `ROW_SHARE = 40` policy
 /// while strictly enforcing hardware thread/warp bounds.
 pub const fn derive_row_warps(
     width_hint: u32,
@@ -1500,7 +1500,7 @@ impl PrefixScanOp {
     }
 }
 
-/// Complete specification for a hierarchical chunked prefix scan (`triton_scan` replacement).
+/// Complete specification for a hierarchical chunked prefix scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChunkedPrefixScanSpec {
     pub target_sm: TargetSm,

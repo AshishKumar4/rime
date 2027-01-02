@@ -9,6 +9,7 @@
 pub mod batched_graph;
 pub mod dynamic_work;
 pub mod fused_dag;
+pub mod gemm_programs;
 pub mod hook_ir;
 pub mod ir;
 pub mod physical_layout;

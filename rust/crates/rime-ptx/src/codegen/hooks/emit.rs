@@ -63,7 +63,7 @@ const INTEGER: &str = "%hki";
 /// A family's running sums of an epilogue's summed outputs over a row's run of columns
 /// (`gemm::hooked::Summing`).
 pub const SUM: &str = "%hku";
-/// Contiguous vector-loaded F32 side values over a run of columns (`emit_load_col_side_vec`).
+/// Contiguous F32 values in a side's column window.
 const VECTOR_SIDE: &str = "%hkv";
 /// Contiguous vector-loaded packed 16-bit side pairs (`bf16x2`/`f16x2` in `.b32`, half the registers).
 const VECTOR_PAIR: &str = "%hkvp";
@@ -165,16 +165,18 @@ pub struct Run {
     pub length: u16,
 }
 
-/// Whether each of `program`'s nodes takes one value at every element of `run`: none reading a lane, which
-/// each element holds its own of, the coordinate along the run, or a side at a place that moves along it. A
-/// side broadcast along the run's coordinate or read at one slot of it keeps its place, and one laid in blocks
-/// along it keeps it where a block is a whole number of runs long, the run starting at a multiple of its length.
-/// A family runs the held nodes once at the run's first element and the rest at each (`emit_where`).
-pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
+/// Whether each of `program`'s nodes takes one value at every element of `run`, treating any lane
+/// whose index bit is set in `invariant_lane_mask` as constant across `run` (e.g. per-row
+/// reduction statistics `[sum0, sum1, cols, inv_cols]` during a column walk).
+pub fn held_over_with_invariant_lanes(
+    program: &Program,
+    run: Run,
+    invariant_lane_mask: u64,
+) -> Vec<bool> {
     let mut held: Vec<bool> = Vec::with_capacity(program.nodes().len());
     for node in program.nodes() {
         let own = match *node {
-            Node::Lane(_) => false,
+            Node::Lane(lane) => u32::from(lane) < 64 && ((invariant_lane_mask >> lane) & 1) != 0,
             Node::Side(side) | Node::Entry(side, _) => {
                 let index = program.sides()[usize::from(side)].index;
                 let along = if run.along == Coordinate::Col { index.col } else { index.row };
@@ -194,180 +196,138 @@ pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
     held
 }
 
+/// Whether each of `program`'s nodes takes one value at every element of `run`: none reading a lane, which
+/// each element holds its own of, the coordinate along the run, or a side at a place that moves along it. A
+/// side broadcast along the run's coordinate or read at one slot of it keeps its place, and one laid in blocks
+/// along it keeps it where a block is a whole number of runs long, the run starting at a multiple of its length.
+/// A family runs the held nodes once at the run's first element and the rest at each (`emit_where`).
+pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
+    held_over_with_invariant_lanes(program, run, 0)
+}
+
 /// The register `value`'s node writes (`emit`), which a family reads a held value from (`held_over`).
 pub fn register(program: &Program, value: Value) -> String {
     self::value(program, value)
 }
 
-/// Contiguous column-aligned `Node::Side` operands of `program` eligible for 128-bit `v4` vector loads
-/// over a run of `length` columns, returned as `(side_index, base_slot)`.
-/// Each side keeps exactly one 16-byte instruction's result live,
-/// reusing the same four registers when its next columns are needed.
-pub fn col_vector_sides(program: &Program, length: u32) -> Vec<(u8, u32)> {
-    let mut out = Vec::new();
-    let mut f32_slot = 0u32;
-    let mut pair_slot = 0u32;
-    for (idx, laid) in program.sides().iter().enumerate() {
-        let side = idx as u8;
-        let used_as_side = program.nodes().iter().any(|n| matches!(*n, Node::Side(s) if s == side));
-        if !used_as_side {
-            continue;
-        }
-        if laid.index.col != Axis::Block(1) || matches!(laid.index.row, Axis::Slots(_) | Axis::Parts(_)) {
-            continue;
-        }
-        if !matches!(laid.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
-            continue;
-        }
-        if !(length * laid.dtype.bytes()).is_multiple_of(16) {
-            continue;
-        }
-        let base = match laid.dtype {
-            Dtype::Bf16 | Dtype::F16 => {
-                let b = pair_slot;
-                pair_slot += 4;
-                b
-            }
-            Dtype::F32 => {
-                let b = f32_slot;
-                f32_slot += 4;
-                b
-            }
-            _ => unreachable!(),
-        };
-        out.push((side, base));
-    }
-    out
+/// Register interval for one contiguous side entry. Streaming users
+/// keep a single load live. CTA-invariant users retain the whole run.
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnWindow {
+    pub(crate) entry: (u8, u16),
+    pub(crate) dtype: Dtype,
+    pub(crate) base: u32,
+    resident: u32,
 }
 
-/// Contiguous column-aligned `Node::Side` or `Node::Entry` (`Axis::Block(1)` / `Axis::Part` /
-/// `Axis::Parts`) operands of `program` eligible for 128-bit `v4` (or 64-bit `v2` for 4×16-bit)
-/// vector loads over a run of `length` columns, returned as `((side, entry), base_slot)`.
-pub fn col_vector_entries(program: &Program, length: u32) -> Vec<((u8, u16), u32)> {
+impl ColumnWindow {
+    pub(crate) fn eligible(dtype: Dtype, length: u32) -> bool {
+        matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
+            && length != 0 && (length == 2 || length.is_multiple_of(16 / dtype.bytes())
+                || (length == 4 && dtype.bytes() == 2))
+    }
+
+    pub(crate) fn chunk(self) -> u32 {
+        self.resident.min(16 / self.dtype.bytes())
+    }
+
+    pub(crate) fn words(self) -> u32 {
+        self.resident * self.dtype.bytes() / 4
+    }
+
+    /// Index relative to the most recent refill of this operand.
+    fn slot(self, element: u32) -> u32 {
+        self.base + (element % self.resident) * self.dtype.bytes() / 4
+    }
+
+    pub(crate) fn load_aligned(self, body: &mut Vec<String>, ptr: &str, byte_off: u32) {
+        let (prefix, ty) = if self.dtype == Dtype::F32 {
+            (VECTOR_SIDE, "f32")
+        } else {
+            (VECTOR_PAIR, "b32")
+        };
+        let n = self.chunk() * self.dtype.bytes() / 4;
+        for e in (0..self.resident).step_by(self.chunk() as usize) {
+            let base = self.slot(e);
+            let off = byte_off + e * self.dtype.bytes();
+            let addr = if off == 0 { format!("[{ptr}]") } else { format!("[{ptr} + {off}]") };
+            if n == 1 {
+                body.push(format!("ld.global.{ty} {prefix}{base}, {addr};"));
+            } else {
+                let regs = (base..base + n).map(|r| format!("{prefix}{r}")).collect::<Vec<_>>().join(", ");
+                body.push(format!("ld.global.v{n}.{ty} {{{regs}}}, {addr};"));
+            }
+        }
+    }
+}
+
+/// Packed halves and F32 values occupy separate register files.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ColumnSlots {
+    floats: u32,
+    pairs: u32,
+}
+
+impl ColumnSlots {
+    pub(crate) fn reserve(&mut self, entry: (u8, u16), dtype: Dtype, resident: u32) -> ColumnWindow {
+        let next = if dtype == Dtype::F32 { &mut self.floats } else { &mut self.pairs };
+        let window = ColumnWindow { entry, dtype, base: *next, resident };
+        *next += window.words();
+        window
+    }
+}
+
+/// Full-width unparted columns used by GEMM and row hooks.
+pub fn col_vector_sides(program: &Program, length: u32) -> Vec<ColumnWindow> {
+    column_windows(program, length, false)
+}
+
+/// Includes column parts and narrow, naturally aligned row vectors.
+pub fn col_vector_entries(program: &Program, length: u32) -> Vec<ColumnWindow> {
+    column_windows(program, length, true)
+}
+
+fn column_windows(program: &Program, length: u32, allow_parts: bool) -> Vec<ColumnWindow> {
+    let mut slots = ColumnSlots::default();
     let mut out = Vec::new();
-    let mut f32_slot = 0u32;
-    let mut pair_slot = 0u32;
     for (idx, laid) in program.sides().iter().enumerate() {
         let side = idx as u8;
-        if matches!(laid.index.row, Axis::Slots(_) | Axis::Parts(_)) {
+        if !ColumnWindow::eligible(laid.dtype, length)
+            || matches!(laid.index.row, Axis::Slots(_) | Axis::Parts(_))
+            || (!allow_parts && (laid.index.col != Axis::Block(1)
+                || !length.is_multiple_of(16 / laid.dtype.bytes())))
+        {
             continue;
         }
-        if !matches!(laid.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
-            continue;
-        }
-        let chunk_bytes = length.saturating_mul(laid.dtype.bytes());
-        let ok_width = chunk_bytes.is_multiple_of(16)
-            || (matches!(laid.dtype, Dtype::Bf16 | Dtype::F16) && length == 4);
-        if !ok_width {
-            continue;
-        }
-        let entries: Vec<u16> = match laid.index.col {
+        let chunk = length.min(16 / laid.dtype.bytes());
+        match laid.index.col {
             Axis::Block(1) | Axis::Part { .. } => {
-                if program.nodes().iter().any(|n| matches!(*n, Node::Side(s) if s == side)) {
-                    vec![0]
-                } else {
-                    Vec::new()
+                if program.nodes().contains(&Node::Side(side)) {
+                    out.push(slots.reserve((side, 0), laid.dtype, chunk));
                 }
             }
-            Axis::Parts(count) => (0..count)
-                .filter(|&at| program.nodes().iter().any(|n| matches!(*n, Node::Entry(s, e) if s == side && e == at)))
-                .collect(),
-            _ => Vec::new(),
-        };
-        for at in entries {
-            let base = match laid.dtype {
-                Dtype::Bf16 | Dtype::F16 => {
-                    let b = pair_slot;
-                    pair_slot += if length == 4 { 2 } else { 4 };
-                    b
+            Axis::Parts(count) => {
+                for at in 0..count {
+                    if program.nodes().contains(&Node::Entry(side, at)) {
+                        out.push(slots.reserve((side, at), laid.dtype, chunk));
+                    }
                 }
-                Dtype::F32 => {
-                    let b = f32_slot;
-                    f32_slot += 4;
-                    b
-                }
-                _ => unreachable!(),
-            };
-            out.push(((side, at), base));
+            }
+            _ => {}
         }
     }
     out
 }
 
-/// Loads `length` consecutive column elements of `(side, entry)` from an already-verified aligned
-/// and in-bounds global pointer `ptr` into `%hkv{base..}` (F32) or `%hkvp{base..}` (BF16/F16)
-/// with ZERO per-iteration bounds or alignment branches.
-pub(crate) fn emit_load_col_entry_vec_aligned(
-    body: &mut Vec<String>,
-    dtype: Dtype,
-    ptr: &str,
-    byte_off: u32,
-    length: u32,
-    base_slot: u32,
+/// Load one streaming window, clamping individual addresses on a ragged tail.
+fn emit_load_col_entry_vec(
+    body: &mut Vec<String>, program: &Program, site: &Site<'_>, window: ColumnWindow, tag: &str,
 ) {
-    let addr = if byte_off == 0 {
-        format!("[{ptr}]")
-    } else {
-        format!("[{ptr} + {byte_off}]")
-    };
-    match dtype {
-        Dtype::F32 => {
-            for v in 0..length / 4 {
-                let s = base_slot + v * 4;
-                let off = byte_off + v * 16;
-                let a = if off == 0 {
-                    format!("[{ptr}]")
-                } else {
-                    format!("[{ptr} + {off}]")
-                };
-                body.push(format!(
-                    "ld.global.v4.f32 {{{VECTOR_SIDE}{s}, {VECTOR_SIDE}{}, {VECTOR_SIDE}{}, {VECTOR_SIDE}{}}}, {a};",
-                    s + 1, s + 2, s + 3
-                ));
-            }
-        }
-        Dtype::Bf16 | Dtype::F16 if length == 4 => {
-            body.push(format!(
-                "ld.global.v2.b32 {{{VECTOR_PAIR}{base_slot}, {VECTOR_PAIR}{}}}, {addr};",
-                base_slot + 1
-            ));
-        }
-        Dtype::Bf16 | Dtype::F16 => {
-            for v in 0..length / 8 {
-                let s = base_slot + v * 4;
-                let off = byte_off + v * 16;
-                let a = if off == 0 {
-                    format!("[{ptr}]")
-                } else {
-                    format!("[{ptr} + {off}]")
-                };
-                body.push(format!(
-                    "ld.global.v4.b32 {{{VECTOR_PAIR}{s}, {VECTOR_PAIR}{}, {VECTOR_PAIR}{}, {VECTOR_PAIR}{}}}, {a};",
-                    s + 1, s + 2, s + 3
-                ));
-            }
-        }
-        _ => unreachable!(),
-    }
-}
-
-/// Loads `length` consecutive column elements of `(side, entry)` starting at `(site.row, site.col)`
-/// into `%hkv{base..}` (F32) or packed `%hkvp{base..}` (BF16/F16) using 128-bit `ld.global.v4` (or
-/// 64-bit `ld.global.v2.b32` for `length == 4` 16-bit) when in-bounds and aligned, falling back to
-/// clamped scalar loads on ragged tails or unaligned pointers.
-pub fn emit_load_col_entry_vec(
-    body: &mut Vec<String>,
-    program: &Program,
-    site: &Site<'_>,
-    entry: (u8, u16),
-    length: u32,
-    base_slot: u32,
-    tag: &str,
-) {
+    let entry = window.entry;
     let (side, part) = entry;
-    let laid = program.sides()[usize::from(side)];
-    let narrow_v2 = matches!(laid.dtype, Dtype::Bf16 | Dtype::F16) && length == 4;
-    let align_mask = if narrow_v2 { 7 } else { 15 };
+    let length = window.chunk();
+    let base_slot = window.base;
+    let align_mask = length * window.dtype.bytes() - 1;
     let ltag = format!("{tag}_{side}_{part}");
     // Fast-path eligibility: `col < cols && (cols - col) >= length && (addr & align_mask) == 0`.
     body.push(format!("setp.lt.u32 {SCRATCH_PREDICATE}1, {}, {};", site.col, site.cols));
@@ -380,7 +340,7 @@ pub fn emit_load_col_entry_vec(
     body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}2, {INDEX}4, 0;"));
     body.push(format!("and.pred {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}2;"));
     body.push(format!("@!{SCRATCH_PREDICATE}1 bra L_HKV_SC_{ltag};"));
-    emit_load_col_entry_vec_aligned(body, laid.dtype, &format!("{ADDRESS}0"), 0, length, base_slot);
+    window.load_aligned(body, &format!("{ADDRESS}0"), 0);
     body.push(format!("bra L_HKV_END_{ltag};"));
     body.push(format!("L_HKV_SC_{ltag}:"));
     body.push(format!("sub.u32 {INDEX}5, {}, 1;", site.cols));
@@ -395,7 +355,7 @@ pub fn emit_load_col_entry_vec(
             body.push(format!("min.u32 {INDEX}4, {INDEX}4, {INDEX}5;"));
         }
     };
-    match laid.dtype {
+    match window.dtype {
         Dtype::F32 => {
             for e in 0..length {
                 emit_clamped_col(body, e);
@@ -418,19 +378,22 @@ pub fn emit_load_col_entry_vec(
     body.push(format!("L_HKV_END_{ltag}:"));
 }
 
-/// Loads `length` consecutive column elements of `side` starting at `(site.row, site.col)` into
-/// `%hkv{base..}` (F32) or packed `%hkvp{base..}` (BF16/F16) using 128-bit `ld.global.v4` when in-bounds
-/// and 16-byte aligned, falling back to clamped scalar loads on ragged tails or unaligned pointers.
-pub fn emit_load_col_side_vec(
-    body: &mut Vec<String>,
-    program: &Program,
-    site: &Site<'_>,
-    side: u8,
-    length: u32,
-    base_slot: u32,
-    tag: &str,
+/// Each side owns one vector register window. Advance the window when
+/// its own scalar width exhausts the current 16 bytes.
+pub(crate) fn load_column_windows(
+    body: &mut Vec<String>, program: &Program, site: &Site<'_>, sides: &[ColumnWindow],
+    element: u32, aligned: bool, tag: &str,
 ) {
-    emit_load_col_entry_vec(body, program, site, (side, 0), length, base_slot, tag);
+    for &window in sides {
+        if element.is_multiple_of(window.chunk()) {
+            if aligned {
+                emit_side_addr(body, program, site, window.entry);
+                window.load_aligned(body, &format!("{ADDRESS}0"), 0);
+            } else {
+                emit_load_col_entry_vec(body, program, site, window, &format!("{tag}_{element}"));
+            }
+        }
+    }
 }
 
 /// [`emit`] of the nodes `wanted` names alone, each into its own register, every output's register returned:
@@ -445,26 +408,13 @@ pub fn emit_where(
     emit_where_preloaded(body, program, site, wanted, &[], 0)
 }
 
-/// [`emit_where`] reading any side in `preloaded` (`(side, base_hkv_slot)`) from `%hkv{base + elem_idx}`.
+/// Read each preloaded side or part from its own resident register interval.
 pub fn emit_where_preloaded(
     body: &mut Vec<String>,
     program: &Program,
     site: &Site<'_>,
     wanted: impl Fn(usize) -> bool,
-    preloaded: &[(u8, u32)],
-    elem_idx: u32,
-) -> Result<Vec<String>, SiteError> {
-    let entries: Vec<((u8, u16), u32)> = preloaded.iter().map(|&(s, b)| ((s, 0), b)).collect();
-    emit_where_preloaded_entries(body, program, site, wanted, &entries, elem_idx)
-}
-
-/// [`emit_where`] reading any `(side, entry)` in `preloaded` from `%hkv*`/`%hkvp*` at `elem_idx`.
-pub fn emit_where_preloaded_entries(
-    body: &mut Vec<String>,
-    program: &Program,
-    site: &Site<'_>,
-    wanted: impl Fn(usize) -> bool,
-    preloaded: &[((u8, u16), u32)],
+    preloaded: &[ColumnWindow],
     elem_idx: u32,
 ) -> Result<Vec<String>, SiteError> {
     if site.lanes.len() < usize::from(program.lanes()) {
@@ -477,11 +427,11 @@ pub fn emit_where_preloaded_entries(
         return Err(SiteError::Group);
     }
     let emit_preloaded_or_side = |body: &mut Vec<String>, entry: (u8, u16), dst: &str| {
-        if let Some(&(_, base)) = preloaded.iter().find(|&&(e, _)| e == entry) {
-            match program.sides()[usize::from(entry.0)].dtype {
-                Dtype::F32 => body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{};", base + elem_idx % 4)),
+        if let Some(window) = preloaded.iter().find(|w| w.entry == entry) {
+            let word = window.slot(elem_idx);
+            match window.dtype {
+                Dtype::F32 => body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{word};")),
                 Dtype::Bf16 => {
-                    let word = base + elem_idx / 2 % 4;
                     if elem_idx.is_multiple_of(2) {
                         body.push(format!("shl.b32 {INDEX}3, {VECTOR_PAIR}{word}, 16;"));
                     } else {
@@ -490,7 +440,6 @@ pub fn emit_where_preloaded_entries(
                     body.push(format!("mov.b32 {dst}, {INDEX}3;"));
                 }
                 Dtype::F16 => {
-                    let word = base + elem_idx / 2 % 4;
                     body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {VECTOR_PAIR}{word};"));
                     let h = if elem_idx.is_multiple_of(2) { format!("{HALF}0") } else { format!("{HALF}1") };
                     body.push(format!("cvt.f32.f16 {dst}, {h};"));
@@ -558,8 +507,11 @@ pub fn emit_where_preloaded_entries(
             Node::Binary(op, a, b) => {
                 let (a, b) = (of(a), of(b));
                 let line = match op {
+                    Binary::Add if site.accurate => format!("add.rn.f32 {dst}, {a}, {b};"),
                     Binary::Add => format!("add.f32 {dst}, {a}, {b};"),
+                    Binary::Sub if site.accurate => format!("sub.rn.f32 {dst}, {a}, {b};"),
                     Binary::Sub => format!("sub.f32 {dst}, {a}, {b};"),
+                    Binary::Mul if site.accurate => format!("mul.rn.f32 {dst}, {a}, {b};"),
                     Binary::Mul => format!("mul.f32 {dst}, {a}, {b};"),
                     Binary::Div if site.accurate => format!("div.rn.f32 {dst}, {a}, {b};"),
                     Binary::Div => format!("div.approx.f32 {dst}, {a}, {b};"),
@@ -732,6 +684,15 @@ pub(crate) fn emit_load_in(body: &mut Vec<String>, space: &str, dtype: Dtype, ad
     }
 }
 
+/// Loads one signed 8-bit integer from `space` (`global` or `shared`) at `address` and widens
+/// it to FP32 in `dst` via sign-extending shifts (`%hkr3` `.u32` and `%hkw0` `.b32`).
+pub(crate) fn emit_load_s8_in(body: &mut Vec<String>, space: &str, address: &str, dst: &str) {
+    body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
+    body.push(format!("shl.b32 {PAIR}0, {INDEX}3, 24;"));
+    body.push(format!("shr.s32 {PAIR}0, {PAIR}0, 24;"));
+    body.push(format!("cvt.rn.f32.s32 {dst}, {PAIR}0;"));
+}
+
 /// `%hkd0`, the 64-bit global byte address of `(row, col)` in a `[_, cols]` buffer of `dtype` at `base`.
 pub(crate) fn emit_stored_address(
     body: &mut Vec<String>,
@@ -841,15 +802,6 @@ pub fn emit_e5m2_nonsat_byte(body: &mut Vec<String>, val_f32: &str, dst_u32: &st
     body.push(format!("and.b32 {INDEX}4, {INDEX}4, 128;"));
     body.push(format!("or.b32 {INDEX}4, {INDEX}4, 124;"));
     body.push(format!("selp.u32 {dst_u32}, {INDEX}4, {dst_u32}, {SCRATCH_PREDICATE}0;"));
-}
-
-/// Packs two FP32 elements into one 16-bit word of non-saturating `E5M2` bytes in `out_b16`.
-pub(crate) fn emit_e5m2_nonsat_half(body: &mut Vec<String>, lo_f32: &str, hi_f32: &str, out_b16: &str) {
-    emit_e5m2_nonsat_byte(body, lo_f32, &format!("{INDEX}5"));
-    emit_e5m2_nonsat_byte(body, hi_f32, &format!("{INDEX}3"));
-    body.push(format!("shl.b32 {INDEX}3, {INDEX}3, 8;"));
-    body.push(format!("or.b32 {INDEX}3, {INDEX}3, {INDEX}5;"));
-    body.push(format!("cvt.u16.u32 {out_b16}, {INDEX}3;"));
 }
 
 /// Packs four FP32 elements into one 32-bit word of non-saturating `E5M2` bytes in `out_u32`.
@@ -1395,5 +1347,62 @@ mod tests {
         let want_88 = (-88.0_f64 / (1.0 + 88.0_f64.exp())) as f32;
         assert!(got[0] < 0.0 && (got[0] - want_88).abs() <= 1e-2 * want_88.abs(), "silu(-88)={:e} want={:e}", got[0], want_88);
         assert_eq!(got[1], 0.0);
+
+        // Accurate binary mul/add/sub emit explicit `.rn.f32` (forbidding ptxas FFMA contraction),
+        // preserving exact separate-op rounding on cancellation inputs while default mode keeps
+        // contractible `mul.f32`/`add.f32`/`sub.f32`.
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let s_mul = b.side(Dtype::F32, Index::COL).unwrap();
+        let s_off = b.side(Dtype::F32, Index::COL).unwrap();
+        let p = b.binary(Binary::Mul, x, s_mul).unwrap();
+        let added = b.binary(Binary::Add, p, s_off).unwrap();
+        let diff = b.binary(Binary::Sub, added, s_off).unwrap();
+        b.output(diff, Dtype::F32).unwrap();
+        let nc_prog = b.finish().unwrap();
+
+        let xv = f32::from_bits(0x3F80_0001); // 1 + 2^-23
+        let mv = f32::from_bits(0x3F80_0001);
+        let ov = -(xv * mv);
+        let to_bytes = |v: f32| v.to_le_bytes().to_vec();
+        let got_acc = run(&nc_prog, 1, 1, &[xv], vec![to_bytes(mv), to_bytes(ov)], true);
+        assert_eq!(got_acc[0].to_bits(), ((xv * mv) + ov - ov).to_bits());
+
+        let mut acc_body = Vec::new();
+        let mut fast_body = Vec::new();
+        let mk_site = |accurate| Site {
+            lanes: &["%f0"],
+            row: "%r0",
+            col: "%r1",
+            group: None,
+            rows: "1",
+            cols: "1",
+            sides: &["%rd0", "%rd1"],
+            accurate,
+        };
+        emit(&mut acc_body, &nc_prog, &mk_site(true)).unwrap();
+        emit(&mut fast_body, &nc_prog, &mk_site(false)).unwrap();
+        let parse_ops = |lines: &[String]| -> Vec<crate::codegen::inst::ScalarOp> {
+            crate::codegen::inst::parse_ptx_body(lines)
+                .expect("lowered scalar hook")
+                .into_iter()
+                .filter_map(|stmt| match stmt {
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Scalar { op, .. },
+                        ..
+                    } => Some(op),
+                    _ => None,
+                })
+                .collect()
+        };
+        let acc_ops = parse_ops(&acc_body);
+        assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::MulRnF32));
+        assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::AddRnF32));
+        assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::SubRnF32));
+        assert!(!acc_ops.contains(&crate::codegen::inst::ScalarOp::MulF32));
+        let fast_ops = parse_ops(&fast_body);
+        assert!(fast_ops.contains(&crate::codegen::inst::ScalarOp::MulF32));
+        assert!(fast_ops.contains(&crate::codegen::inst::ScalarOp::AddF32));
+        assert!(fast_ops.contains(&crate::codegen::inst::ScalarOp::SubF32));
     }
 }

@@ -37,11 +37,10 @@ mod wkv4;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalScratchSpec, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxType};
+use crate::codegen::ir::GeneratedKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
@@ -932,63 +931,31 @@ fn plan_stage(
         &kernel_name,
     );
 
-    let mut params = Vec::new();
-    let mut param_roles = Vec::new();
-    let mut scalar_rules = Vec::new();
-    let mut arg_specs = Vec::new();
-    let mut ret_specs = Vec::new();
+    let mut abi = crate::codegen::recurrence::KernelAbiBuilder::default();
     let mut operands = Vec::new();
     let mut results = Vec::new();
     for part in &buffers.args {
-        params.push(PtxParam { name: part.param().into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(part.buffer(spec, layout));
+        abi.push_device_arg(part.param(), part.buffer(spec, layout));
         operands.push(part.binding(spec, backward));
     }
     for part in &buffers.rets {
-        params.push(PtxParam { name: part.param().into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(part.buffer(spec, layout));
+        abi.push_ret(part.param(), part.buffer(spec, layout));
         results.push(part.binding(spec, backward));
     }
-    let mut scratch_specs = Vec::new();
     let mut scratch_bindings = Vec::new();
-    for (index, (buffer, writes)) in buffers.scratch.iter().enumerate() {
-        params.push(PtxParam { name: buffer.param().into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::Scratch(index as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        scratch_specs.push(FormalScratchSpec::fixed(16, buffer.bytes(scratch), !writes, *writes));
+    for (buffer, writes) in &buffers.scratch {
+        abi.push_scratch(buffer.param(), FormalScratchSpec::fixed(16, buffer.bytes(scratch), !writes, *writes));
         scratch_bindings.push(buffer.binding(scratch));
     }
     for (name, value) in [("p_batch", spec.batch), ("p_seq", spec.seq_len), ("p_channels", spec.channels)] {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::Fixed(value));
+        abi.push_scalar_u32(name, ScalarParamRule::Fixed(value));
     }
     let smem = match spec.kind {
         WalkKind::Selective { .. } => selective::smem(spec, facts, layout, backward, stage)?,
         WalkKind::Diagonal => grouped::smem(layout, stage)?,
         WalkKind::Wkv4 => WalkSmem::default(),
     };
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        scratch_specs,
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [layout.threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: buffers.grid.map(GridDimRule::Fixed),
-        smem_bytes: smem.bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    let (params, formal_abi) = abi.build_abi(layout.threads, buffers.grid.map(GridDimRule::Fixed), smem.bytes);
     let launch =
         LaneLaunch { dtype: spec.io_dtype.to_mma_dtype(), threads: layout.threads, smem_bytes: smem.bytes, uses_pdl: spec.uses_pdl };
     let planned = plan_lane_kernel(spec.target_sm, facts, launch, kernel_name, params, formal_abi)?;

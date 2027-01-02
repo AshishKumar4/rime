@@ -4,6 +4,7 @@
 //! non-power-of-2 tail loads/stores, exact cast-site rounding, fast-vs-accurate activations,
 //! warp/half-warp/CTA reductions, Blackwell 128×4 scale-tile addressing, and kernel finalization.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -11,7 +12,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel_turning};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
+use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxRegDecl};
 use crate::codegen::legalize::{
     IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
@@ -81,52 +82,6 @@ pub(crate) fn emit_branch_unless_vector_aligned(body: &mut Vec<String>, ptr_u64:
     body.push("and.b32 %r_low, %r_low, 15;".into());
     body.push("setp.ne.u32 %p_low, %r_low, 0;".into());
     body.push(format!("@%p_low bra {unaligned};"));
-}
-
-/// Scalar load from shared memory (`saddr_u32`) into `dst_f32`.
-pub fn emit_smem_scalar_load_to_f32(
-    body: &mut Vec<String>,
-    dst_f32: &str,
-    saddr_u32: &str,
-    io_dtype: ReductionIoDType,
-) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.push(format!("ld.shared.f32 {dst_f32}, [{saddr_u32}];"));
-        }
-        ReductionIoDType::Bf16 => {
-            body.push(format!("ld.shared.u16 %uh0, [{saddr_u32}];"));
-            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
-            body.push("shl.b32 %r_cvt, %r_cvt, 16;".into());
-            body.push(format!("mov.b32 {dst_f32}, %r_cvt;"));
-        }
-        ReductionIoDType::F16 => {
-            body.push(format!("ld.shared.b16 %h0, [{saddr_u32}];"));
-            body.push(format!("cvt.f32.f16 {dst_f32}, %h0;"));
-        }
-    }
-}
-
-/// Scalar store from `src_f32` to shared memory (`saddr_u32`).
-pub fn emit_smem_scalar_store_from_f32(
-    body: &mut Vec<String>,
-    saddr_u32: &str,
-    src_f32: &str,
-    io_dtype: ReductionIoDType,
-) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.push(format!("st.shared.f32 [{saddr_u32}], {src_f32};"));
-        }
-        ReductionIoDType::Bf16 => {
-            body.push(format!("cvt.rn.bf16.f32 %h0, {src_f32};"));
-            body.push(format!("st.shared.b16 [{saddr_u32}], %h0;"));
-        }
-        ReductionIoDType::F16 => {
-            body.push(format!("cvt.rn.f16.f32 %h0, {src_f32};"));
-            body.push(format!("st.shared.b16 [{saddr_u32}], %h0;"));
-        }
-    }
 }
 
 fn emit_unpack_b32s_to_f32s(
@@ -1205,64 +1160,6 @@ pub struct PlannedRowKernel {
     pub formal_abi: FormalKernelAbi,
 }
 
-/// Unpacks element pair `(2*p, 2*p+1)` from raw `.b32` register bank `r_pfx` into FP32 pair `(f0, f1)`.
-pub(crate) fn emit_unpack_b32_pair(
-    body: &mut Vec<String>,
-    r_pfx: &str,
-    f0: &str,
-    f1: &str,
-    p: u32,
-    dt: ReductionIoDType,
-) {
-    match dt {
-        ReductionIoDType::F32 => {
-            body.push(format!(
-                "mov.b32 {f0}, {r_pfx}{}; mov.b32 {f1}, {r_pfx}{};",
-                2 * p,
-                2 * p + 1
-            ));
-        }
-        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            let cvt = if matches!(dt, ReductionIoDType::Bf16) {
-                "cvt.f32.bf16"
-            } else {
-                "cvt.f32.f16"
-            };
-            body.push(format!(
-                "mov.b32 {{%h0, %h1}}, {r_pfx}{p}; {cvt} {f0}, %h0; {cvt} {f1}, %h1;"
-            ));
-        }
-    }
-}
-
-/// Packs FP32 element pair `(f0, f1)` into raw `.b32` register bank `r_pfx` at pair index `p`.
-pub(crate) fn emit_pack_b32_pair(
-    body: &mut Vec<String>,
-    f0: &str,
-    f1: &str,
-    r_pfx: &str,
-    p: u32,
-    dt: ReductionIoDType,
-) {
-    match dt {
-        ReductionIoDType::F32 => {
-            body.push(format!(
-                "mov.b32 {r_pfx}{}, {f0}; mov.b32 {r_pfx}{}, {f1};",
-                2 * p,
-                2 * p + 1
-            ));
-        }
-        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            let pack = if matches!(dt, ReductionIoDType::Bf16) {
-                "cvt.rn.bf16x2.f32"
-            } else {
-                "cvt.rn.f16x2.f32"
-            };
-            body.push(format!("{pack} {r_pfx}{p}, {f1}, {f0};"));
-        }
-    }
-}
-
 /// Hardware-derived `.minnctapersm` residency target for a `target_regs`-register row kernel with
 /// `threads` threads/CTA and `smem_bytes` dynamic SMEM, bounded by registers, resident threads,
 /// per-SM shared memory (including per-CTA reservation), and resident block slots.
@@ -1362,11 +1259,7 @@ pub fn plan_row_kernel(
 /// Shared row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
 pub(crate) fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
     body.push("L_exit:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    crate::codegen::cute::schedule::builder::emit_pdl_barrier_exit(body, uses_pdl, Some("bar.sync 0;"));
 }
 
 /// Certifies an assembled `rows` kernel body using the [`PlannedRowKernel`] built by its
@@ -1407,18 +1300,10 @@ pub fn finalize_planned_row_kernel_turning(
     if facts.target_sm != planned.target_sm {
         return Err(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable).into());
     }
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([planned.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(planned.min_cta_per_sm),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        kernel_name, planned.params, [planned.threads_per_block, 1, 1],
+        (Some(planned.min_cta_per_sm), None), extern_shared_sym,
+        reg_decls, body.into(),
+    );
     certify_kernel_turning(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi, turns)
 }

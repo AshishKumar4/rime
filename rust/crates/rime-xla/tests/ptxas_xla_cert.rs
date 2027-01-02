@@ -488,6 +488,12 @@ fn ptxas_certifies_rime_xla_composites_part_4_of_4() {
 
 fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
     use KernelArgBinding::{Operand, Result as Res, ScalarF32Bits, ScalarU32};
+    let row_bindings = |args: u32, outputs: u32, rows, cols, eps: Option<f32>| {
+        (0..args).map(Operand).chain((0..outputs).map(Res))
+            .chain([ScalarU32(rows), ScalarU32(cols)])
+            .chain(eps.map(|e| ScalarF32Bits(e.to_bits())))
+            .collect::<Vec<_>>()
+    };
 
     assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
     let ptxas = resolve_ptxas_from_env()
@@ -537,7 +543,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
         operands: vec![tensor(Dtype::Bf16, &[2048, 512]), tensor(Dtype::Bf16, &[512, 2048])],
         results: vec![tensor(Dtype::Bf16, &[2048, 2048])],
         expect_tma: 3,
-        expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(2048), ScalarU32(2048), ScalarU32(512)],
+        expect_bindings: vec![Operand(0), Operand(1), Res(0)],
         ..kn.clone()
     };
     kn_b300.attrs.push(("requested_tile_m".into(), AttrValue::I64(256)));
@@ -932,15 +938,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 0,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Res(0),
-                Res(1),
-                Operand(1),
-                ScalarU32(512),
-                ScalarU32(2560),
-                ScalarF32Bits((1e-6_f32).to_bits()),
-            ],
+            expect_bindings: row_bindings(2, 2, 512, 2560, Some(1e-6)),
         },
         CertCase {
             label: "row_norm_bwd_b300",
@@ -964,16 +962,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 0,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                Res(1),
-                ScalarU32(512),
-                ScalarU32(2560),
-            ],
+            expect_bindings: row_bindings(4, 2, 512, 2560, None),
         },
         CertCase {
             label: "swiglu_packed_b300",
@@ -1013,17 +1002,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 0,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Res(0),
-                Res(1),
-                Res(2),
-                ScalarU32(64),
-                ScalarU32(64),
-                ScalarF32Bits((1e-6_f32).to_bits()),
-            ],
+            expect_bindings: row_bindings(3, 3, 64, 64, Some(1e-6)),
         },
         CertCase {
             label: "mhc_stream_mix_b300",
@@ -1408,18 +1387,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 0,
             expect_pdl: true,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                Res(1),
-                Res(2),
-                ScalarU32(32),
-                ScalarU32(512),
-                ScalarF32Bits(1e-6_f32.to_bits()),
-            ],
+            expect_bindings: row_bindings(4, 3, 32, 512, Some(1e-6)),
         },
         CertCase {
             label: "block_quant_decoded_group4_b300",
@@ -2925,10 +2893,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             }],
             expect_bindings: vec![
                 Operand(0),
-                Operand(1),
                 Res(0),
-                ScalarU32(256),
-                ScalarU32(128),
+                Operand(1),
             ],
         },
         CertCase {
@@ -2968,11 +2934,6 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 Res(0),
                 Res(1),
                 Res(2),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarU32(256),
-                ScalarU32(128),
-                ScalarU32(128),
             ],
         },
         CertCase {
@@ -2996,12 +2957,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_bindings: vec![
                 Operand(0),
                 Operand(1),
-                Operand(2),
                 Res(0),
-                ScalarU32(4),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarU32(128),
+                Operand(2),
             ],
         },
         // B300 NVFP4 dense 8192x4096x4096 -> 2-CTA 256x256x256, >=4 stages, batched TMEM scales.

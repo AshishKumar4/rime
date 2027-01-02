@@ -95,6 +95,29 @@ fn swizzle_2d(gx: u32, gy: u32, group_x: u32, rx: u32, ry: u32) -> (u32, u32) {
     (lx, ly)
 }
 
+/// A register fragment remains live until the last consumer of its K slice.
+/// A is reused across all N panels. B can rotate sooner, at every panel.
+/// The final partial panel issues exactly the atoms it owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentStep {
+    pub k: u32,
+    pub first_n: u32,
+    pub count: u32,
+    pub a_bank: usize,
+    pub b_bank: usize,
+}
+
+pub fn product_fragments(tile: rime_cute::TiledMma, panel: std::num::NonZeroU32) -> impl Iterator<Item = FragmentStep> {
+    let panel = panel.get();
+    let [_, n, k] = tile.val_reps;
+    (0..k).flat_map(move |step| {
+        (0..n).step_by(panel as usize).map(move |first_n| (step, first_n))
+    }).enumerate().map(move |(i, (step, first_n))| FragmentStep {
+        k: step, first_n, count: (n - first_n).min(panel),
+        a_bank: (step & 1) as usize, b_bank: i & 1,
+    })
+}
+
 /// Source coordinate driving a [`TileDimMap`] offset along a backing tensor axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TileIndexSource {
@@ -166,9 +189,15 @@ pub struct AttentionScoreConfig {
     pub kv_seg_view: Option<BufferId>,
     /// Optional staged `[1]` i32 per-batch `q_start[b]` offset.
     pub q_start_view: Option<BufferId>,
+    /// Optional `[tile_q]` F32 LSE compensation tail (`lse_tail`) for exact backward softmax.
+    pub lse_tail_view: Option<BufferId>,
 }
 
 impl AttentionScoreConfig {
+    fn auxiliary_views(self) -> impl Iterator<Item = BufferId> {
+        [self.q_seg_view, self.kv_seg_view, self.q_start_view, self.lse_tail_view].into_iter().flatten()
+    }
+
     pub const fn is_default(&self) -> bool {
         self.softcap_bits == 0
             && !self.causal
@@ -178,7 +207,39 @@ impl AttentionScoreConfig {
             && self.q_seg_view.is_none()
             && self.kv_seg_view.is_none()
             && self.q_start_view.is_none()
+            && self.lse_tail_view.is_none()
     }
+}
+
+/// A base-2 log normalizer and the optional residual discarded when it was rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogNormalizer {
+    pub value: BufferId,
+    pub residual: Option<BufferId>,
+}
+
+/// Save reconstructed probabilities for another consumer. Paired row
+/// partitions may also publish the transposed gradient to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProbabilityStore {
+    pub view: BufferId,
+    pub tmem: Option<TmemSlicePlacement>,
+    pub peer: Option<BufferId>,
+    pub turn: FragmentTurn,
+}
+
+/// A pullback can reuse a live probability fragment or compute it from
+/// logits and the same normalizer used by a stand-alone normalization.
+/// With saved probabilities the primary reduction input is dP. Otherwise
+/// that input supplies logits and `gradient` supplies dP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProbabilityInput {
+    Saved(BufferId),
+    Recompute {
+        gradient: BufferId,
+        stats: LogNormalizer,
+        save: Option<ProbabilityStore>,
+    },
 }
 
 /// Reduction semantics attached to a [`ScheduleOp::Reduce`] inside a [`TiledProgram`].
@@ -222,6 +283,14 @@ pub enum ReduceKind {
         kv_bounds_from: Option<(BufferId, usize)>,
         score_cfg: AttentionScoreConfig,
         lse_log2: bool,
+    },
+    /// Base-2 normalization and its pullback. The reduction axis identifies the
+    /// varying dimension of the logits, the other dimension indexes statistics.
+    Normalize { stats: LogNormalizer, dst_tmem_slice: Option<TmemSlicePlacement> },
+    SoftmaxPullback {
+        probability: ProbabilityInput,
+        d_view: BufferId,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
     },
     /// Post-KV-loop FlashAttention forward finalization anchored on
     /// `ScheduleOp::Reduce { src: acc_unnorm [M, Dv], dst: o_norm [M, Dv], axis: 1 }`:
@@ -369,6 +438,29 @@ pub struct SoftmaxBackward {
 }
 
 impl ReduceKind {
+    pub fn probability_store(self) -> Option<ProbabilityStore> {
+        match self {
+            Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { save, .. }, .. } => save,
+            _ => None,
+        }
+    }
+
+    pub fn normalizer(self) -> Option<LogNormalizer> {
+        match self {
+            Self::Normalize { stats, .. }
+            | Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { stats, .. }, .. } => Some(stats),
+            _ => None,
+        }
+    }
+
+    pub fn probability_operand(self) -> Option<BufferId> {
+        match self {
+            Self::SoftmaxPullback { probability: ProbabilityInput::Saved(view), .. }
+            | Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { gradient: view, .. }, .. } => Some(view),
+            _ => None,
+        }
+    }
+
     pub fn softmax_backward(self) -> Option<SoftmaxBackward> {
         match self {
             Self::SoftmaxBwdAccumD {
@@ -398,9 +490,7 @@ impl ReduceKind {
                     .into_iter()
                     .chain(mask_view)
                     .chain(bias_view)
-                    .chain(score_cfg.q_seg_view)
-                    .chain(score_cfg.kv_seg_view)
-                    .chain(score_cfg.q_start_view)
+                    .chain(score_cfg.auxiliary_views())
                 {
                     read(id)?;
                 }
@@ -411,9 +501,7 @@ impl ReduceKind {
                     .into_iter()
                     .chain(mask_view)
                     .chain(bias_view)
-                    .chain(score_cfg.q_seg_view)
-                    .chain(score_cfg.kv_seg_view)
-                    .chain(score_cfg.q_start_view)
+                    .chain(score_cfg.auxiliary_views())
                 {
                     read(id)?;
                 }
@@ -429,9 +517,7 @@ impl ReduceKind {
                     .chain(mask_view)
                     .chain(bias_view)
                     .chain(vis_view)
-                    .chain(score_cfg.q_seg_view)
-                    .chain(score_cfg.kv_seg_view)
-                    .chain(score_cfg.q_start_view)
+                    .chain(score_cfg.auxiliary_views())
                 {
                     read(id)?;
                 }
@@ -441,6 +527,20 @@ impl ReduceKind {
                 }
                 if let Some(id) = dbias_view {
                     visit(id, false)?;
+                }
+            }
+            Self::Normalize { .. } | Self::SoftmaxPullback { .. } => {
+                if let Some(view) = self.probability_operand() {
+                    read(view)?;
+                }
+                if let Some(stats) = self.normalizer() {
+                    read(stats.value)?;
+                    if let Some(tail) = stats.residual { read(tail)?; }
+                }
+                if let Self::SoftmaxPullback { d_view, .. } = self { read(d_view)?; }
+                if let Some(store) = self.probability_store() {
+                    visit(store.view, false)?;
+                    if let Some(peer) = store.peer { visit(peer, false)?; }
                 }
             }
             Self::FlashSoftmaxFinalize { max_view, sum_view, lse_view, sinks_view, .. } => {
@@ -573,6 +673,8 @@ pub enum DrainMode {
     ReduceAdd,
     /// Double-buffered TMEM/reg drain releasing stage before writing global memory.
     ReleaseBeforeStore,
+    /// One triangle owns both destinations. Accumulation reads each destination's own prior value.
+    SymmetricMirror { acc_in: Option<BufferId> },
 }
 
 /// Logical per-output layout & reduction mode for [`TileOpAttachment::RowProgram`].
@@ -586,6 +688,9 @@ pub enum RowOutputKind {
     RowSums { count: u16 },
     /// Rank-1 `[R]` scalar per-row FP32 CTA-reduced output (consumes 1 program output).
     RowSumScalar,
+    /// Persistent per-CTA `[G, C]` FP32 column-partial sum output (`dim 0` constrained to
+    /// `MultipleOf(period)` on the first `ColPartial`, `EqRetDim` on subsequent ones).
+    ColPartial { period: u32 },
 }
 
 /// Reduction / normalization kernel mode for [`TileOpAttachment::RowReduceProgram`].
@@ -599,10 +704,104 @@ pub enum RowReduceMode {
     Softmax,
 }
 
+/// Rank-1 `[R]` F32 statistic outputs emitted by [`TileOpAttachment::RowReduceProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RowReduceStats {
+    #[default]
+    None,
+    /// One `[R]` F32 stat: `msq` (RmsNorm/LayerNorm), `sum` (Softmax), or `red0` (Sum/Max/Mean).
+    Primary,
+    /// Two `[R]` F32 stats for LayerNorm: `mean` then `msq` (`var + eps`).
+    MeanAndMsq,
+    /// One `[R]` F32 stat: `inv_std` (for stats-only RMSNorm).
+    InvStd,
+    /// Two `[R]` F32 stats: `inv_std` then `msq` (for stats-only RMSNorm with `emit_msq`).
+    InvStdAndMsq,
+}
+
+impl RowReduceStats {
+    pub const fn count(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Primary | Self::InvStd => 1,
+            Self::MeanAndMsq | Self::InvStdAndMsq => 2,
+        }
+    }
+}
+
+/// Dimensional layout of a kernel GMEM input view in [`RowReduceProgramConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowInputAxis {
+    /// C contiguous elements for each of the `parts` independently indexed streams.
+    Parted { parts: u16 },
+    Elem2D,
+    Col1D,
+    Row1D,
+}
+
 pub use crate::physical_layout::{
     PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout,
     TmemSlicePlacement,
 };
+
+/// Region of an indexed tile participating in a row reduction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TileMask {
+    Full,
+    LowerTriangle,
+    LowerBand { width: u32 },
+}
+
+/// Iteration walk order for [`LoopDomain`] attached to `ScheduleOp::LoopStart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoopWalkOrder {
+    Forward,
+    CyclicFull,
+    ReverseCausal,
+}
+
+/// Runtime-parametric loop iteration domain attached to `ScheduleOp::LoopStart`.
+/// Separates accepted iteration `ordinal` (ring slot, parity, first-accum predicate) from
+/// physical token `origin` (masking, RoPE, stats, TMA coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoopDomain {
+    pub walk_order: LoopWalkOrder,
+    pub tile_step: u32,
+    /// True when trip count and origins derive from runtime sequence/mask bounds.
+    pub runtime_bounded: bool,
+    /// Empty physical tiles do not advance the accepted ordinal.
+    pub sparse: Option<SparseTraversal>,
+    /// True when a 2-WG (256-thread) consumer role ping-pongs even/odd accepted tiles across
+    /// `WG0` (`lp % 2 == 0`) and `WG1` (`lp % 2 == 1`) with 1-tile-ahead score lookahead.
+    pub ping_pong_wgs: bool,
+}
+
+/// A fragment can be placed statically or alternate by accepted loop ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FragmentTurn {
+    Fixed(u8),
+    Alternating,
+}
+
+/// The endpoints supply the memory spaces, scalar types, swizzles and fragment extent.
+/// Only the non-identity coordinate/value transformation belongs to the edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FragmentMap {
+    Identity,
+    Transpose,
+    RowXor,
+    SplitRows { second: BufferId },
+    InterleaveRows { offset: u32 },
+    Negate { normalize_infinity: bool },
+}
+
+/// Sparse traversal publishes accepted physical coordinates through the named ring.
+/// A handoff through the compute issuer needs both completion tokens on the empty path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SparseTraversal {
+    pub ring: crate::ir::RingId,
+    pub completion: Option<[crate::ir::BarrierId; 2]>,
+}
 
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,16 +899,48 @@ pub enum TileOpAttachment {
         /// Maps each side of `post_program` to an input view in `ScheduleOp::Elementwise::inputs`.
         post_side_views: Vec<BufferId>,
         reduce: RowReduceMode,
-        /// Maps each auxiliary output view (`outputs[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
+        /// Maps each auxiliary output view to `(is_post, prog_out_idx)`.
         aux_sources: Vec<(bool, u16)>,
         /// Optional SMEM single-load staging capacity in FP32 elements (`0` = stream only).
         stage_cap_elems: u32,
-        /// All output GMEM views (`[primary_out, aux0, ..., stat_out?]`).
+        /// All output GMEM views (`[primary_out?, aux0.., stat_outs.., fp8_scale?]`).
         outputs: Vec<BufferId>,
         /// When true, appends a runtime `p_eps: F32` scalar parameter instead of baking `eps_bits`.
         runtime_eps: bool,
-        /// When true, the trailing view in `outputs` is a rank-1 `[R]` F32 row statistic (`msq`).
-        stat_output: bool,
+        /// Rank-1 `[R]` F32 row statistics emitted after row outputs.
+        stat_outputs: RowReduceStats,
+        /// When true, assigns one 32-lane warp per row (`grid.x = ceil(R / warps_per_block)`),
+        /// using warp-only shuffle reductions with zero SMEM and zero CTA barriers.
+        warp_per_row: bool,
+        /// Optional rank-1 `[R]` F32 input view supplying the Pass-1 reduction sum directly.
+        precomputed_sum_view: Option<BufferId>,
+        /// When true, runs an FP8 E4M3 absmax + quantize Pass 2 writing `outputs[0]` (`F8E4M3Fn`)
+        /// and trailing `[R]` F32 absmax scale output.
+        fp8_scale_output: bool,
+        accurate: bool,
+        uses_pdl: bool,
+        min_cta_per_sm: u32,
+        row_width_hint: u32,
+    },
+    /// Unified persistent grid-stride 1- or 2-pass row-reduction + column-partial program
+    /// (`pass1_program` -> `num_row_reds` sum reductions -> `pass2_program` / optional
+    /// `single_reg_pass2_program`) supporting arbitrary `RowOutputKind` outputs including
+    /// persistent per-CTA `ColPartial { period }` accumulators in registers, SMEM, or GMEM.
+    RowPersistentReduce {
+        pass1_program: String,
+        pass1_side_views: Vec<BufferId>,
+        pass2_program: String,
+        pass2_side_views: Vec<BufferId>,
+        single_reg_pass2_program: String,
+        single_reg_pass2_side_views: Vec<BufferId>,
+        num_row_reds: u8,
+        carried_count: u8,
+        outputs: Vec<(BufferId, RowOutputKind)>,
+        stage_smem_bytes: u32,
+        warp_per_row: bool,
+        single_reg_eligible: bool,
+        single_reg_col_align: u32,
+        wpr_multi_elems: u8,
         accurate: bool,
         uses_pdl: bool,
         min_cta_per_sm: u32,
@@ -730,6 +961,12 @@ pub enum TileOpAttachment {
         group_x: u32,
         unit_ctas: u32,
         k_tiles: u64,
+    },
+    /// Runtime-parametric loop iteration domain attached to `ScheduleOp::LoopStart`.
+    LoopDomain(LoopDomain),
+    FragmentCopy {
+        map: FragmentMap,
+        tmem_slice: Option<TmemSlicePlacement>,
     },
     /// Loop-carried reuse barrier wait (`ord >= 1`) hoisted to execute immediately before the
     /// enclosing role's operation that writes `before_view` (preserving overlap across iterations).
@@ -755,6 +992,14 @@ pub enum TileOpAttachment {
 }
 
 impl TileOpAttachment {
+    /// A split transfer initializes two disjoint SMEM backing regions.
+    pub fn second_panel(&self) -> Option<BufferId> {
+        match self.unwrap_wrappers()? {
+            Self::FragmentCopy { map: FragmentMap::SplitRows { second }, .. } => Some(*second),
+            _ => None,
+        }
+    }
+
     /// Returns the optional warpgroup index restricting this op inside a multi-WG role.
     pub fn sub_wg(&self) -> Option<u8> {
         match self {
@@ -1270,17 +1515,23 @@ impl TiledProgram {
 
     // A reduction can expose more than its named destination. Track all writes
     // for output ownership, including scan carry and auxiliary statistics.
-    fn visit_writes(&self, idx: usize, mut write: impl FnMut(BufferId, DrainMode)) {
+    pub fn visit_writes(&self, idx: usize, mut write: impl FnMut(BufferId, DrainMode)) {
         let attachment = self.op_attachment(idx);
         let mode = match attachment {
             Some(TileOpAttachment::Drain(mode)) | Some(TileOpAttachment::TmaTransfer { drain: mode, .. }) => *mode,
             _ => DrainMode::Store,
         };
         match self.schedule.ops[idx] {
-            ScheduleOp::GenericStore { dst, .. } | ScheduleOp::AsyncCopy { dst, .. } => write(dst, mode),
+            ScheduleOp::GenericStore { dst, .. } | ScheduleOp::AsyncCopy { dst, .. } => {
+                write(dst, mode);
+                if let Some(second) = attachment.and_then(TileOpAttachment::second_panel) {
+                    write(second, mode);
+                }
+            }
             ScheduleOp::Product { acc, .. } => write(acc, mode),
             ScheduleOp::Elementwise { output, .. } => match attachment {
-                Some(TileOpAttachment::RowProgram { outputs, .. }) => {
+                Some(TileOpAttachment::RowProgram { outputs, .. })
+                | Some(TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                     for &(oid, _) in outputs {
                         write(oid, mode);
                     }
@@ -1314,8 +1565,15 @@ impl TiledProgram {
                         | ReduceKind::GatedRmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
                         ReduceKind::RmsNormBwd { dw_view, .. } => dw_view.into_iter().for_each(aux),
                         ReduceKind::PerKeyIntraGrad { dk_view, .. } => aux(dk_view),
+                        ReduceKind::SoftmaxPullback { .. } => {
+                            if let Some(store) = kind.probability_store() {
+                                aux(store.view);
+                                store.peer.into_iter().for_each(aux);
+                            }
+                        }
                         ReduceKind::Sum
                         | ReduceKind::Max
+                        | ReduceKind::Normalize { .. }
                         | ReduceKind::ChunkDecay { .. }
                         | ReduceKind::ChunkCumsum { .. }
                         | ReduceKind::UnitLowerTriSolve
@@ -1699,6 +1957,20 @@ fn validate_attention_score_cfg(
             }
         }
     }
+    if let Some(vid) = cfg.lse_tail_view {
+        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: format!("{tag} unknown lse_tail_view {vid}"),
+            });
+        };
+        if v.shape != [m] || v.dtype != ScalarDType::F32 {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: format!("{tag} lse_tail_view {vid} must be F32 [{m}]"),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -2065,6 +2337,45 @@ pub fn validate_tiled_program_with_access_plan(
                                 op_idx: *op_idx,
                                 detail: format!("{tag} kv_bounds_from mismatch"),
                             });
+                        }
+                    }
+                } else if matches!(kind, ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. }) {
+                    let bad = |detail| TiledProgramError::InvalidAttachment { op_idx: *op_idx, detail };
+                    let view = |id| sched.views.iter().find(|v| v.id == id)
+                        .ok_or_else(|| bad(format!("missing softmax fragment {id}")));
+                    let shape = &view(src)?.shape;
+                    let row_major = matches!(kind, ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Recompute { save: None, .. }, .. });
+                    let expected_axis = u32::from(row_major);
+                    if axis != expected_axis || shape.len() != 2 {
+                        return Err(bad(format!("invalid softmax fragment shape {shape:?} or reduction axis {axis}")));
+                    }
+                    let stat = shape[1 - axis as usize];
+                    let matrix = |id| -> Result<(), TiledProgramError> {
+                        if &view(id)?.shape != shape {
+                            return Err(bad(format!("softmax fragment {id} must match {shape:?}")));
+                        }
+                        Ok(())
+                    };
+                    matrix(dst)?;
+                    if let Some(view) = kind.probability_operand() { matrix(view)?; }
+                    if let Some(store) = kind.probability_store() {
+                        matrix(store.view)?;
+                        if let Some(peer) = store.peer {
+                            let v = view(peer)?;
+                            if !matches!(store.turn, FragmentTurn::Fixed(i) if i < sched.cta_group)
+                                || v.space != MemorySpace::Smem || v.shape != [shape[0] * u64::from(sched.cta_group), shape[1]] {
+                                return Err(bad(format!("invalid peer projection {peer}")));
+                            }
+                        }
+                    }
+                    let stats = kind.normalizer();
+                    let (lse, tail) = (stats.map(|s| s.value), stats.and_then(|s| s.residual));
+                    let delta = if let ReduceKind::SoftmaxPullback { d_view, .. } = *kind { Some(d_view) } else { None };
+                    let packed = lse == delta && tail.is_none();
+                    for id in [lse, delta, tail].into_iter().flatten() {
+                        let v = view(id)?;
+                        if v.dtype != ScalarDType::F32 || v.shape != [if packed { stat * 3 } else { stat }] {
+                            return Err(bad(format!("statistics {id} do not cover fragment {shape:?}")));
                         }
                     }
                 } else if let ReduceKind::FlashSoftmaxFinalize {
@@ -2873,7 +3184,7 @@ pub fn validate_tiled_program_with_access_plan(
                         }
                     }
                     (MemorySpace::Smem | MemorySpace::Tmem | MemorySpace::Reg, MemorySpace::Gmem) => {
-                        if ring.is_some() || *drain == DrainMode::ReleaseBeforeStore {
+                        if ring.is_some() || !matches!(drain, DrainMode::Store | DrainMode::ReduceAdd) {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
                                 detail: "TmaTransfer SMEM/TMEM/Reg->GMEM store requires ring=None and Store|ReduceAdd".into(),
@@ -3009,6 +3320,31 @@ pub fn validate_tiled_program_with_access_plan(
                         });
                     }
                     reduce_add_outputs.insert(dst);
+                } else if let DrainMode::SymmetricMirror { acc_in } = *mode {
+                    let invalid = || TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "mirrored drain requires a square mapped output and matching accumulator".into(),
+                    };
+                    let output = sched.views.iter().find(|v| v.id == dst).ok_or_else(invalid)?;
+                    let map = prog.tile_maps.iter().find(|m| m.view_id == dst).ok_or_else(invalid)?;
+                    let rank = output.rank();
+                    if !matches!(op, ScheduleOp::AsyncCopy { ring: None, .. } | ScheduleOp::Elementwise { .. })
+                        || output.space != MemorySpace::Gmem || !output.is_output
+                        || !matches!(rank, 2 | 3) || map.global_shape.len() != rank
+                        || (rank == 3 && output.shape[0] != 1)
+                        || output.shape[rank - 1] != output.shape[rank - 2]
+                        || map.global_shape[rank - 1] != map.global_shape[rank - 2]
+                        || !output.major_to_minor.iter().copied().eq(0..rank as u32)
+                        || sched.grid[0] != sched.grid[1]
+                        || acc_in.is_some_and(|id| !sched.views.iter().any(|v| {
+                            v.id == id && v.space == MemorySpace::Gmem && !v.is_output
+                                && v.dtype == output.dtype && v.shape == output.shape
+                                && v.major_to_minor == output.major_to_minor
+                                && prog.tile_maps.iter().any(|m| m.view_id == id && m.global_shape == map.global_shape && m.mappings == map.mappings)
+                        }))
+                    {
+                        return Err(invalid());
+                    }
                 }
             }
             TileOpAttachment::Hook { program_canonical } => {
@@ -3202,10 +3538,105 @@ pub fn validate_tiled_program_with_access_plan(
                             detail: format!("RowProgram output view {oid} must be a GMEM output"),
                         });
                     }
-                    if matches!(kind, RowOutputKind::Parted { parts: 0 } | RowOutputKind::RowSums { count: 0 }) {
+                    if matches!(
+                        kind,
+                        RowOutputKind::Parted { parts: 0 }
+                            | RowOutputKind::RowSums { count: 0 }
+                            | RowOutputKind::ColPartial { .. }
+                    ) {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: format!("RowProgram output view {oid} requires positive parts/count"),
+                            detail: format!("RowProgram output view {oid} has invalid kind"),
+                        });
+                    }
+                }
+            }
+            TileOpAttachment::RowPersistentReduce {
+                pass1_program,
+                pass1_side_views,
+                pass2_program,
+                pass2_side_views,
+                single_reg_pass2_program,
+                single_reg_pass2_side_views,
+                num_row_reds,
+                outputs,
+                min_cta_per_sm,
+                ..
+            } => {
+                let ScheduleOp::Elementwise { inputs, output, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowPersistentReduce attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if pass2_program.trim().is_empty()
+                    || (*num_row_reds > 0 && pass1_program.trim().is_empty())
+                    || (*num_row_reds == 0 && !pass1_program.trim().is_empty())
+                    || *num_row_reds > 2
+                    || outputs.is_empty()
+                    || *min_cta_per_sm == 0
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowPersistentReduce requires valid pass1/pass2 programs, outputs, and min_cta_per_sm >= 1".into(),
+                    });
+                }
+                if single_reg_pass2_program.trim().is_empty() && !single_reg_pass2_side_views.is_empty() {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowPersistentReduce single_reg_pass2_side_views requires single_reg_pass2_program".into(),
+                    });
+                }
+                for &sv in pass1_side_views
+                    .iter()
+                    .chain(pass2_side_views.iter())
+                    .chain(single_reg_pass2_side_views.iter())
+                {
+                    if !inputs.contains(&sv) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce side view {sv} not in Elementwise inputs"),
+                        });
+                    }
+                }
+                if outputs[0].0 != *output {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "RowPersistentReduce outputs[0] ({}) must match Elementwise output ({output})",
+                            outputs[0].0
+                        ),
+                    });
+                }
+                let mut seen_outs = BTreeSet::new();
+                for &(oid, kind) in outputs {
+                    if !seen_outs.insert(oid) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce duplicates output view {oid}"),
+                        });
+                    }
+                    let Some(ov) = sched.views.iter().find(|v| v.id == oid) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce unknown output view {oid}"),
+                        });
+                    };
+                    if ov.space != MemorySpace::Gmem || !ov.is_output {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce output view {oid} must be a GMEM output"),
+                        });
+                    }
+                    if matches!(
+                        kind,
+                        RowOutputKind::Parted { parts: 0 }
+                            | RowOutputKind::RowSums { count: 0 }
+                            | RowOutputKind::ColPartial { period: 0 }
+                    ) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce output view {oid} requires positive parts/count/period"),
                         });
                     }
                 }
@@ -3217,7 +3648,9 @@ pub fn validate_tiled_program_with_access_plan(
                 post_side_views,
                 aux_sources,
                 outputs,
-                stat_output,
+                stat_outputs,
+                precomputed_sum_view,
+                fp8_scale_output,
                 min_cta_per_sm,
                 ..
             } => {
@@ -3227,17 +3660,26 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: "RowReduceProgram attachment requires ScheduleOp::Elementwise".into(),
                     });
                 };
+                let stats_only = post_program.trim().is_empty();
                 if pre_program.trim().is_empty()
-                    || post_program.trim().is_empty()
                     || outputs.is_empty()
                     || *min_cta_per_sm == 0
+                    || (stats_only
+                        && (!matches!(stat_outputs, RowReduceStats::InvStd | RowReduceStats::InvStdAndMsq)
+                            || *fp8_scale_output
+                            || !post_side_views.is_empty()
+                            || aux_sources.iter().any(|&(is_post, _)| is_post)))
                 {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
-                        detail: "RowReduceProgram requires non-empty pre/post programs, outputs, and min_cta_per_sm >= 1".into(),
+                        detail: "RowReduceProgram requires valid pre/post programs, outputs, and min_cta_per_sm >= 1".into(),
                     });
                 }
-                for &sv in pre_side_views.iter().chain(post_side_views.iter()) {
+                for &sv in pre_side_views
+                    .iter()
+                    .chain(post_side_views.iter())
+                    .chain(precomputed_sum_view.iter())
+                {
                     if !inputs.contains(&sv) {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -3251,10 +3693,14 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: format!("RowReduceProgram outputs[0] ({}) must match Elementwise output ({output})", outputs[0]),
                     });
                 }
-                if aux_sources.len() + 1 + usize::from(*stat_output) != outputs.len() {
+                let expected_outs = usize::from(!stats_only)
+                    + aux_sources.len()
+                    + stat_outputs.count()
+                    + usize::from(*fp8_scale_output);
+                if expected_outs != outputs.len() {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
-                        detail: "RowReduceProgram aux_sources + stat_output length must equal outputs.len() - 1".into(),
+                        detail: "RowReduceProgram output count mismatch against aux/stat/scale outputs".into(),
                     });
                 }
                 let mut seen_outs = BTreeSet::new();
@@ -3331,6 +3777,56 @@ pub fn validate_tiled_program_with_access_plan(
                             "PersistentTileLoop trip_count_hint ({trip_count_hint}) must equal ceil({total_tiles} / {resident_workers}) = {want_waves}"
                         ),
                     });
+                }
+            }
+            TileOpAttachment::LoopDomain(dom) => {
+                if !matches!(op, ScheduleOp::LoopStart { .. }) || dom.tile_step == 0 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "LoopDomain attachment requires ScheduleOp::LoopStart with tile_step > 0".into(),
+                    });
+                }
+                if let Some(sparse) = dom.sparse
+                    && (!sched.rings.iter().any(|r| r.id == sparse.ring)
+                        || dom.ping_pong_wgs == sparse.completion.is_some()
+                        || sparse.completion.is_some_and(|ids| ids[0] == ids[1]
+                            || ids.iter().any(|id| !sched.barriers.iter().any(|b| b.id == *id))))
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx, detail: "sparse loop ring or completion does not match traversal".into(),
+                    });
+                }
+            }
+            TileOpAttachment::FragmentCopy { map, tmem_slice } => {
+                use MemorySpace::{Gmem, Reg, Smem, Tmem};
+                let invalid = || TiledProgramError::InvalidAttachment {
+                    op_idx: *op_idx, detail: format!("invalid fragment transfer for {map:?}"),
+                };
+                let ScheduleOp::AsyncCopy { src, dst, .. } = *op else { return Err(invalid()) };
+                let view = |id| sched.views.iter().find(|v| v.id == id).ok_or_else(invalid);
+                let (s, d) = (view(src)?, view(dst)?);
+                let valid = match (s.space, d.space, map) {
+                    (Tmem, Smem, FragmentMap::SplitRows { second }) => {
+                        let panel = view(*second)?;
+                        panel.id != dst && panel.space == Smem && panel.shape == d.shape
+                            && panel.dtype == d.dtype && panel.swizzle == d.swizzle
+                    }
+                    (Gmem, Smem, FragmentMap::Negate { .. } | FragmentMap::InterleaveRows { .. }) =>
+                        s.dtype == ScalarDType::F32 && d.dtype == ScalarDType::F32,
+                    (Reg, Smem, FragmentMap::Transpose) => {
+                        matches!(s.dtype, ScalarDType::Bf16 | ScalarDType::F32)
+                            && d.dtype == ScalarDType::Bf16
+                            && s.shape.len() == 2 && d.shape == [s.shape[1], s.shape[0]]
+                    }
+                    (Reg | Tmem, Gmem, FragmentMap::Identity)
+                    | (Smem, Gmem, FragmentMap::RowXor) => d.is_output,
+                    (Smem, Tmem, FragmentMap::Identity)
+                    | (Reg | Tmem, Smem, FragmentMap::Identity)
+                    | (Tmem, Smem, FragmentMap::RowXor) => s.dtype == d.dtype,
+                    _ => false,
+                };
+                if !valid || tmem_slice.is_some() != (s.space == Tmem || d.space == Tmem) {
+                    return Err(invalid());
                 }
             }
             TileOpAttachment::LoopReuseWait { loop_depth, before_view } => {
@@ -3542,7 +4038,8 @@ pub fn validate_tiled_program_with_access_plan(
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
                 match prog.op_attachment(op_idx) {
-                    Some(TileOpAttachment::RowProgram { outputs, .. }) => {
+                    Some(TileOpAttachment::RowProgram { outputs, .. })
+                    | Some(TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                         for &(oid, _) in outputs {
                             if oid != *output {
                                 refs.push(oid);
@@ -3560,6 +4057,10 @@ pub fn validate_tiled_program_with_access_plan(
                 }
             }
             _ => {}
+        }
+        if let Some(TileOpAttachment::Drain(DrainMode::SymmetricMirror { acc_in: Some(id) })) = prog.op_attachment(op_idx) {
+            refs.push(*id);
+            reads.push(*id);
         }
         prog.visit_writes(op_idx, |vid, mode| {
             if mode != DrainMode::ReduceAdd && !loop_stack.contains(&0) {
@@ -5571,6 +6072,7 @@ fn push_bhsd_prolog_aux_and_score_cfg(
         q_seg_view: aux.q_seg_s,
         kv_seg_view: aux.kv_seg_s,
         q_start_view: aux.q_start_s,
+        lse_tail_view: None,
     }
 }
 
@@ -6705,6 +7207,12 @@ pub fn build_tiled_row_program(
             RowOutputKind::Parted { parts } => (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"]),
             RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
             RowOutputKind::RowSumScalar => (vec![1], &["r"]),
+            RowOutputKind::ColPartial { .. } => {
+                return Err(TiledProgramError::InvalidGlobalShape {
+                    view: 0,
+                    detail: "RowProgram does not support ColPartial outputs".into(),
+                });
+            }
         };
         let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
         out_bindings.push((oid, kind));
@@ -6754,63 +7262,80 @@ pub struct RowReduceProgramConfig {
     pub pre_side_indices: Vec<usize>,
     pub post_program: String,
     pub post_side_indices: Vec<usize>,
-    /// `(dtype, is_1d_col_broadcast)` per kernel GMEM input view in exact ABI order.
-    pub inputs: Vec<(ScalarDType, bool)>,
-    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ..., stat_out?]`).
+    /// `(dtype, layout)` per kernel GMEM input view in exact ABI order.
+    pub inputs: Vec<(ScalarDType, RowInputAxis)>,
+    /// Output GMEM view dtypes in exact ABI order (`[primary_out?, aux0.., stat_outs.., fp8_scale?]`).
     pub output_dtypes: Vec<ScalarDType>,
-    /// Maps each auxiliary output (`output_dtypes[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
+    /// Maps each auxiliary row output to `(is_post, prog_out_idx)`.
     pub aux_sources: Vec<(bool, u16)>,
     pub stage_cap_elems: u32,
     pub smem_bytes: u32,
     pub runtime_eps: bool,
-    pub stat_output: bool,
+    pub stat_outputs: RowReduceStats,
+    pub warp_per_row: bool,
+    pub precomputed_sum_index: Option<usize>,
+    pub fp8_scale_output: bool,
+}
+
+fn row_inputs(views: &mut TileViews, inputs: &[(ScalarDType, RowInputAxis)], cols: u64) -> Vec<BufferId> {
+    inputs.iter().map(|&(dt, axis)| match axis {
+        RowInputAxis::Col1D => views.add(dt, vec![cols], &["c"], MemorySpace::Gmem, false),
+        RowInputAxis::Row1D => views.add(dt, vec![1], &["r"], MemorySpace::Gmem, false),
+        RowInputAxis::Elem2D => views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, false),
+        RowInputAxis::Parted { parts } => views.add(dt, vec![1, parts.into(), cols], &["r", "p", "c"], MemorySpace::Gmem, false),
+    }).collect()
+}
+
+fn row_side_views(inputs: &[BufferId], indices: &[usize]) -> Result<Vec<BufferId>, TiledProgramError> {
+    indices.iter().map(|&idx| inputs.get(idx).copied().ok_or_else(|| TiledProgramError::InvalidGlobalShape {
+        view: 0, detail: format!("row program side index {idx} out of range"),
+    })).collect()
+}
+
+fn finish_row_program(
+    name: String, variant: LaunchVariant, threads: u32, mut views: TileViews, smem: u32,
+    (inputs, output): (Vec<BufferId>, BufferId), attachment: TileOpAttachment,
+) -> Result<TiledProgram, TiledProgramError> {
+    if smem > 0 {
+        views.add(ScalarDType::U32, vec![smem.div_ceil(4).into()], &["s"], MemorySpace::Smem, false);
+    }
+    tiled_program(name, (KernelFamily::Reduction, variant), [1; 3], threads, views.0,
+        vec![ScheduleOp::elementwise(inputs, output, 0)], GridRemap::Identity, vec![], BTreeMap::from([(0, attachment)]))
 }
 
 /// Builds a device-agnostic multi-pass row-reduction [`TiledProgram`] (`pre_program` ->
-/// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`) lowered through `cute/schedule/rows.rs`.
+/// `RowReduceMode` -> `post_program`) lowered through `cute/schedule/rows.rs`.
 pub fn build_tiled_row_reduce_program(
     cfg: RowReduceProgramConfig,
 ) -> Result<TiledProgram, TiledProgramError> {
+    let stats_only = cfg.post_program.trim().is_empty();
+    let row_out_count = usize::from(!stats_only) + cfg.aux_sources.len();
+    let expected_outs =
+        row_out_count + cfg.stat_outputs.count() + usize::from(cfg.fp8_scale_output);
     if cfg.inputs.is_empty()
         || cfg.output_dtypes.is_empty()
-        || cfg.aux_sources.len() + 1 + usize::from(cfg.stat_output) != cfg.output_dtypes.len()
+        || expected_outs != cfg.output_dtypes.len()
         || cfg.block_threads == 0
         || cfg.min_cta_per_sm == 0
     {
         return Err(TiledProgramError::InvalidGlobalShape {
             view: 0,
-            detail: "RowReduceProgram requires non-empty inputs/outputs, matching aux_sources, and positive threads/min_cta".into(),
+            detail: "RowReduceProgram requires non-empty inputs/outputs, matching aux/stat/scale counts, and positive threads/min_cta".into(),
         });
     }
     let cols = u64::from(cfg.row_width_hint.max(1));
     let mut views = TileViews::default();
-    let mut input_ids = Vec::with_capacity(cfg.inputs.len());
-    for &(dt, is_1d) in &cfg.inputs {
-        let id = if is_1d {
-            views.add(dt, vec![cols], &["c"], MemorySpace::Gmem, false)
-        } else {
-            views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, false)
-        };
-        input_ids.push(id);
-    }
-    let resolve_sides = |indices: &[usize]| -> Result<Vec<BufferId>, TiledProgramError> {
-        indices
-            .iter()
-            .map(|&idx| {
-                input_ids
-                    .get(idx)
-                    .copied()
-                    .ok_or_else(|| TiledProgramError::InvalidGlobalShape {
-                        view: 0,
-                        detail: format!("RowReduceProgram side index {idx} out of range"),
-                    })
-            })
-            .collect()
+    let input_ids = row_inputs(&mut views, &cfg.inputs, cols);
+    let pre_side_views = row_side_views(&input_ids, &cfg.pre_side_indices)?;
+    let post_side_views = row_side_views(&input_ids, &cfg.post_side_indices)?;
+    let precomputed_sum_view = match cfg.precomputed_sum_index {
+        Some(idx) => Some(*input_ids.get(idx).ok_or_else(|| TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: format!("RowReduceProgram precomputed_sum index {idx} out of range"),
+        })?),
+        None => None,
     };
-    let pre_side_views = resolve_sides(&cfg.pre_side_indices)?;
-    let post_side_views = resolve_sides(&cfg.post_side_indices)?;
     let mut out_ids = Vec::with_capacity(cfg.output_dtypes.len());
-    let row_out_count = cfg.output_dtypes.len() - usize::from(cfg.stat_output);
     for (i, &dt) in cfg.output_dtypes.iter().enumerate() {
         if i < row_out_count {
             out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
@@ -6818,14 +7343,8 @@ pub fn build_tiled_row_reduce_program(
             out_ids.push(views.add(dt, vec![1], &["r"], MemorySpace::Gmem, true));
         }
     }
-    if cfg.smem_bytes > 0 {
-        let words = u64::from(cfg.smem_bytes.div_ceil(4));
-        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
-    }
-    let ops = vec![ScheduleOp::elementwise(input_ids, out_ids[0], 0)];
-    let mut op_attachments = BTreeMap::new();
-    op_attachments.insert(
-        0,
+    finish_row_program(cfg.name, cfg.variant, cfg.block_threads, views, cfg.smem_bytes,
+        (input_ids, out_ids[0]),
         TileOpAttachment::RowReduceProgram {
             pre_program: cfg.pre_program,
             pre_side_views,
@@ -6836,23 +7355,105 @@ pub fn build_tiled_row_reduce_program(
             stage_cap_elems: cfg.stage_cap_elems,
             outputs: out_ids,
             runtime_eps: cfg.runtime_eps,
-            stat_output: cfg.stat_output,
+            stat_outputs: cfg.stat_outputs,
+            warp_per_row: cfg.warp_per_row,
+            precomputed_sum_view,
+            fp8_scale_output: cfg.fp8_scale_output,
             accurate: cfg.accurate,
             uses_pdl: cfg.uses_pdl,
             min_cta_per_sm: cfg.min_cta_per_sm,
             row_width_hint: cfg.row_width_hint,
         },
-    );
-    tiled_program(
-        cfg.name,
-        (KernelFamily::Reduction, cfg.variant),
-        [1, 1, 1],
-        cfg.block_threads,
-        views.0,
-        ops,
-        GridRemap::Identity,
-        Vec::new(),
-        op_attachments,
+    )
+}
+
+/// Configuration for [`build_tiled_row_persistent_reduce_program`].
+#[derive(Debug, Clone)]
+pub struct RowPersistentReduceConfig {
+    pub name: String,
+    pub variant: LaunchVariant,
+    pub block_threads: u32,
+    pub min_cta_per_sm: u32,
+    pub row_width_hint: u32,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub pass1_program: String,
+    pub pass1_side_indices: Vec<usize>,
+    pub pass2_program: String,
+    pub pass2_side_indices: Vec<usize>,
+    pub single_reg_pass2_program: String,
+    pub single_reg_pass2_side_indices: Vec<usize>,
+    pub num_row_reds: u8,
+    pub carried_count: u8,
+    /// `(dtype, layout)` per kernel GMEM input view in exact ABI order.
+    pub inputs: Vec<(ScalarDType, RowInputAxis)>,
+    /// `(dtype, kind)` per kernel GMEM output view in exact ABI order.
+    pub outputs: Vec<(ScalarDType, RowOutputKind)>,
+    pub stage_smem_bytes: u32,
+    pub smem_bytes: u32,
+    pub warp_per_row: bool,
+    pub single_reg_eligible: bool,
+    pub single_reg_col_align: u32,
+    pub wpr_multi_elems: u8,
+}
+
+/// Builds a device-agnostic persistent row-reduction + column-partial [`TiledProgram`] lowered
+/// through `cute/schedule/rows.rs`.
+pub fn build_tiled_row_persistent_reduce_program(
+    cfg: RowPersistentReduceConfig,
+) -> Result<TiledProgram, TiledProgramError> {
+    if cfg.inputs.is_empty()
+        || cfg.outputs.is_empty()
+        || cfg.pass2_program.trim().is_empty()
+        || cfg.block_threads == 0
+        || cfg.min_cta_per_sm == 0
+    {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "RowPersistentReduce requires non-empty inputs/outputs, pass2_program, and positive threads/min_cta".into(),
+        });
+    }
+    let cols = u64::from(cfg.row_width_hint.max(1));
+    let mut views = TileViews::default();
+    let input_ids = row_inputs(&mut views, &cfg.inputs, cols);
+    let pass1_side_views = row_side_views(&input_ids, &cfg.pass1_side_indices)?;
+    let pass2_side_views = row_side_views(&input_ids, &cfg.pass2_side_indices)?;
+    let single_reg_pass2_side_views = row_side_views(&input_ids, &cfg.single_reg_pass2_side_indices)?;
+    let mut out_bindings = Vec::with_capacity(cfg.outputs.len());
+    for &(dt, kind) in &cfg.outputs {
+        let (shape, names): (Vec<u64>, &[&str]) = match kind {
+            RowOutputKind::Row | RowOutputKind::ColPartial { .. } => (vec![1, cols], &["r", "c"]),
+            RowOutputKind::Parted { parts } => {
+                (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"])
+            }
+            RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
+            RowOutputKind::RowSumScalar => (vec![1], &["r"]),
+        };
+        let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
+        out_bindings.push((oid, kind));
+    }
+    finish_row_program(cfg.name, cfg.variant, cfg.block_threads, views, cfg.smem_bytes,
+        (input_ids, out_bindings[0].0),
+        TileOpAttachment::RowPersistentReduce {
+            pass1_program: cfg.pass1_program,
+            pass1_side_views,
+            pass2_program: cfg.pass2_program,
+            pass2_side_views,
+            single_reg_pass2_program: cfg.single_reg_pass2_program,
+            single_reg_pass2_side_views,
+            num_row_reds: cfg.num_row_reds,
+            carried_count: cfg.carried_count,
+            outputs: out_bindings,
+            stage_smem_bytes: cfg.stage_smem_bytes,
+            warp_per_row: cfg.warp_per_row,
+            single_reg_eligible: cfg.single_reg_eligible,
+            single_reg_col_align: cfg.single_reg_col_align,
+            wpr_multi_elems: cfg.wpr_multi_elems,
+            accurate: cfg.accurate,
+            uses_pdl: cfg.uses_pdl,
+            min_cta_per_sm: cfg.min_cta_per_sm,
+            row_width_hint: cfg.row_width_hint,
+        },
     )
 }
 
@@ -7345,6 +7946,29 @@ mod tests {
         BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
         Scope, TensorView,
     };
+
+    #[test]
+    fn fragments_cover_each_k_and_n_atom_once_without_clobbering_live_inputs() {
+        use rime_cute::{MmaAtom, MmaOperandType, TiledMma};
+        let atom = MmaAtom::mma_sync(MmaOperandType::Bf16);
+        for (n, k, width) in [(1, 3, 2), (5, 4, 2), (6, 3, 3), (8, 2, 8)] {
+            let tile = TiledMma::new(atom, [4, 1, 1], [1, n, k]).unwrap();
+            let mut counts = vec![0u32; (n * k) as usize];
+            let mut prior: Option<FragmentStep> = None;
+            for step in product_fragments(tile, std::num::NonZeroU32::new(width).unwrap()) {
+                if let Some(prev) = prior {
+                    assert_eq!(prev.a_bank == step.a_bank, prev.k == step.k);
+                    assert_ne!(prev.b_bank, step.b_bank);
+                }
+                assert!(step.count <= width && step.first_n + step.count <= n);
+                for col in step.first_n..step.first_n + step.count {
+                    counts[(step.k * n + col) as usize] += 1;
+                }
+                prior = Some(step);
+            }
+            assert!(counts.into_iter().all(|count| count == 1));
+        }
+    }
 
     #[test]
     fn grid_remaps_are_exact_bijections_across_irregular_grids() {
@@ -8560,6 +9184,82 @@ mod tests {
             verify_work_partition(&oob).is_err(),
             "out-of-range split_tile_id >= split_tile_count must be rejected"
         );
+    }
+
+    #[test]
+    fn pullback_waits_for_secondary_tensor_reads_and_writes() {
+        use crate::ir::{ScheduleContractError, validate_schedule_op_contracts_with_attachments_and_layout};
+        use MemorySpace::{Smem, Tmem};
+        use ScalarDType::{Bf16, F32};
+        let verify = |pending_gradient, wait_first, probability_base| {
+            let tile = |id, dtype, space| TensorView::row_major(id, dtype, vec![128, 128], &["m", "n"], space, false);
+            let views = vec![
+                tile(0, Bf16, Smem), tile(1, F32, Smem),
+                TensorView::row_major(2, F32, vec![128], &["m"], Smem, false),
+                tile(3, Bf16, Tmem), tile(4, F32, Tmem), tile(5, F32, Tmem),
+                tile(6, F32, Tmem), tile(7, Bf16, Tmem), tile(8, Bf16, Tmem),
+            ];
+            let slice = |physical_base, logical_columns| TmemSlicePlacement {
+                alloc_id: 0, physical_base, logical_columns, layout: TmemColumnLayout::Contiguous,
+            };
+            let mut ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 },
+            ];
+            for dst in 0..3 {
+                ops.push(ScheduleOp::GenericStore { dst, space: Smem, role: 0 });
+            }
+            let mut atts = BTreeMap::new();
+            for (src, dst, base, cols) in [(0, 3, 0, 64), (1, 4, 128, 128), (1, 5, 256, 128)] {
+                if pending_gradient && dst == 5 {
+                    continue;
+                }
+                atts.insert(ops.len(), TileOpAttachment::TmemSliceSpec {
+                    src: None, dst: Some(slice(base, cols)), product_flags: None,
+                });
+                ops.push(ScheduleOp::AsyncCopy {
+                    src, dst, ring: None, slot: 0, bytes: views[dst as usize].bytes(), role: 0, multicast_mask: 0,
+                });
+            }
+            let (acc, base) = if pending_gradient { (5, 256) } else { (6, 384) };
+            atts.insert(ops.len(), TileOpAttachment::TmemSliceSpec {
+                src: Some(slice(0, 64)), dst: Some(slice(base, 128)), product_flags: Some((false, false, false, true)),
+            });
+            ops.push(ScheduleOp::Product { lhs: 3, rhs: 0, acc, m: 128, n: 128, k: 128, cta_group: 1, role: 0 });
+            atts.insert(ops.len(), TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
+            ops.push(ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+            let wait = ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 };
+            if wait_first {
+                ops.push(wait.clone());
+            }
+            atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::SoftmaxPullback {
+                probability: ProbabilityInput::Recompute {
+                    gradient: 5, stats: LogNormalizer { value: 2, residual: None },
+                    save: Some(ProbabilityStore { view: 7, tmem: Some(slice(probability_base, 64)), peer: None, turn: FragmentTurn::Fixed(0) }),
+                },
+                d_view: 2, dst_tmem_slice: Some(TmemSlicePlacement {
+                    layout: TmemColumnLayout::GappedHalfK { half_cols: 32, stride: 64 }, ..slice(128, 64)
+                }),
+            }));
+            ops.push(ScheduleOp::Reduce { src: 4, dst: 8, axis: 0, role: 0 });
+            if !wait_first {
+                ops.push(wait);
+            }
+            ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 });
+            let mut schedule = KernelSchedule::uniform_single_role(
+                "pullback_completion", KernelFamily::Gemm, LaunchVariant::Backward, [1; 3], 128, views, ops,
+            );
+            schedule.barriers.push(BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
+            validate_schedule_op_contracts_with_attachments_and_layout(&schedule, &atts, None, None)
+        };
+        for (pending_gradient, probability_base) in [(true, 64), (false, 0)] {
+            verify(pending_gradient, true, probability_base).unwrap();
+            assert!(matches!(verify(pending_gradient, false, probability_base),
+                Err(ScheduleContractError::TmemLifetimeError { .. })));
+        }
+        // Disjoint storage is available even before the TS reader retires.
+        verify(false, false, 64).unwrap();
+        assert!(matches!(verify(true, true, 288), Err(ScheduleContractError::TmemLifetimeError { .. })));
     }
 
     #[test]

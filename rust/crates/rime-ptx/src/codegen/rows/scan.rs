@@ -2490,6 +2490,7 @@ mod tests {
         // and numerical exactness across Affine/Add + grid-stride clamping.
         for (rows, len, channels, op) in [
             (2usize, 137usize, 35usize, PrefixScanOp::Affine),
+            (1usize, 33usize, 511usize, PrefixScanOp::Add),
             (2usize, 137usize, 70usize, PrefixScanOp::Affine),
             (2usize, 137usize, 132usize, PrefixScanOp::Affine),
             (2usize, 64usize, 256usize, PrefixScanOp::Add),

@@ -301,14 +301,43 @@ pub fn emit_mma_sync_warp_tile<'a>(
         for ni in 0..n_reps {
             let b = b_for_n(ni);
             let base = acc_offset + (mi * n_reps + ni) * 4;
-            let r0 = format!("{acc_prefix}{base}");
-            let r1 = format!("{acc_prefix}{}", base + 1);
-            let r2 = format!("{acc_prefix}{}", base + 2);
-            let r3 = format!("{acc_prefix}{}", base + 3);
-            let acc = [r0.as_str(), r1.as_str(), r2.as_str(), r3.as_str()];
-            emit_mma_sync_atom(body, dtype, &acc, &a, &b, &acc, scale_for_mn(mi, ni));
+            emit_fragment_product(body, dtype, (acc_prefix, base), a, b, scale_for_mn(mi, ni));
         }
     }
+}
+
+/// Schedule the next A/B fragment before the current MMA, without
+/// overwriting a live A bank at an N-panel boundary.
+pub(crate) fn emit_fragment_pipeline(
+    body: &mut Vec<String>,
+    tile: TiledMma,
+    panel: std::num::NonZeroU32,
+    load: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
+    issue: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
+) {
+    let mut steps = rime_schedule::tile_graph::product_fragments(tile, panel).peekable();
+    if let Some(&first) = steps.peek() {
+        load(body, first);
+    }
+    while let Some(step) = steps.next() {
+        if let Some(&next) = steps.peek() {
+            load(body, next);
+        }
+        issue(body, step);
+    }
+}
+
+pub(crate) fn emit_fragment_product(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (prefix, offset): (&str, u32),
+    a: [&str; 4],
+    b: [&str; 2],
+    scale: MmaSyncScale<'_>,
+) {
+    let names: [String; 4] = std::array::from_fn(|i| format!("{prefix}{}", offset + i as u32));
+    let acc = names.each_ref().map(String::as_str);
+    emit_mma_sync_atom(body, dtype, &acc, &a, &b, &acc, scale);
 }
 
 /// Destination registers populated by [`emit_mma_sync_coords`].

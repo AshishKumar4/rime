@@ -1,35 +1,34 @@
-//! Stage 4 Production Dense / Persistent / Planar-Snake / CLC / Hopper Ping-Pong / Block-Scaled
-//! Direct PTX GEMM Emitters (`sm_80`..`sm_120a`).
-//!
-//! Every kernel derives its complete launch plan through the Aeneas-certified `derive_gemm_plan`,
-//! legalizes through `legalize_nvidia_request`, passes `audit_kernel_ir`, binds `FormalKernelAbi`
-//! v2 (including PTX BLAKE3 digest and exact TMA expectations), and shares `gemm::epilogue` +
-//! `rows::primitives` with zero duplicated PTX conversion helpers.
+//! Dense products with persistent work distribution and shared-memory staging.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
+use rime_schedule::gemm_programs::{ClusterProduct, Distribution, build_cluster_product};
+use rime_schedule::tile_graph::{GridRemap, TiledScheduleLowerer};
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
-    ScalarParamRule, ScratchFactor, derive_expected_tma_spec, derive_expected_tma_spec_with_dtype, dtype_bit,
-    mma_dtype_mask,
+    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
+    GridDimRule, ScalarParamRule, ScratchFactor, derive_expected_tma_spec,
+    derive_expected_tma_spec_with_dtype, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer};
 use crate::codegen::cute::{self, CopyAtom, MmaAtom, TmaCopyMode, WgmmaA};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::gemm::hooked::{
-    Declared, Element, Extents, Hooked, Hooks, Read, Role, epilogue_element,
-};
+use crate::codegen::gemm::hooked::{Extents, Hooked, Hooks, Read, Role};
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, TmaLoadCluster,
-    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
-    emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word,
-    emit_load_epilogue_scales, emit_pdl_consumer_exit, emit_planar_snake_coords, emit_quadlane_block_quantize_store,
-    emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store, NMinorB, StageLayout,
-    emit_mma_sync_quad, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
-    emit_step_scale_row, hopper_mcast_b_peer_sliced, mma_sync_row_swizzle, emit_tma_kn_b_atoms,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
-    step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
+    GemmAbiBuilder, GemmEpilogueScales, NMinorB, PlannedGemmKernel, SplitFinishMode, StageLayout,
+    StepPromoteMode, TileRowSource, TmaLoadCluster, build_gemm_split_finish_kernel,
+    emit_epilogue_store_f32, emit_fragment_block_quant_epilogue, emit_fragment_elem_quad,
+    emit_fragment_gated_prepass, emit_hopper_step_scale_promote, emit_kbytes_from_k,
+    emit_load_block_scale_word, emit_load_epilogue_scales, emit_load_global_ptr,
+    emit_load_global_ptrs, emit_load_tma_or_ptr, emit_mma_sync_quad, emit_mma_sync_row_swizzle,
+    emit_pdl_barrier_exit, emit_pdl_consumer_exit, emit_planar_snake_coords,
+    emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
+    emit_step_scale_row, emit_tma_kn_b_atoms, gemm_buf_1d, gemm_buf_2d,
+    hopper_mcast_b_peer_sliced, legalize_gemm_aux_request, legalize_gemm_isa_request,
+    mma_sync_row_swizzle, smem_offset_expr, step_scale_registers, step_scale_row,
+    validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
@@ -50,7 +49,7 @@ use crate::codegen::gemm::staging::{
     emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
@@ -662,8 +661,8 @@ pub(crate) fn emit_load_b_part(body: &mut Vec<String>, b_parts: u8, tma: bool, n
 }
 
 /// Whether a request takes B in `b_parts` parts (`Stage4GemmSpec::b_parts`): one, a gated pair's two
-/// halves (unscaled or weight-only grouped), or two side-by-side block-scaled grouped banks written
-/// to `[M, 2I]` (`epilogue == Plain`, Blackwell `tcgen05`).
+/// halves (unscaled or weight-only grouped), or two side-by-side block-scaled dense/grouped banks
+/// written to `[M, 2I]` (`epilogue == Plain`, Blackwell `tcgen05`).
 pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bool {
     b_parts == 1
         || (b_parts == 2
@@ -672,12 +671,36 @@ pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bo
                 && (matches!(req.scale_mode, GemmScaleMode::None)
                     || (matches!(req.kind, GemmKernelKind::GroupedGmm)
                         && req.scale_mode.is_weight_only())))
-                || (matches!(req.kind, GemmKernelKind::GroupedGmm)
+                || (matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
                     && matches!(req.epilogue, GemmEpilogue::Plain)
                     && matches!(
                         req.scale_mode,
                         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
                     ))))
+}
+
+/// Shared eligibility rule for two-part plain block-scaled (`b_parts == 2`, `epilogue == Plain`,
+/// `BlockScaledMxFp8 | BlockScaledNvFp4`) kernels across `persistent.rs` (`Dense`) and
+/// `grouped.rs` (`GroupedGmm`): requires Blackwell `tcgen05` with TMA B and each bank width
+/// (`N / 2`) divisible by `plan.tile_n` so every output tile lies strictly in bank 0 or bank 1.
+pub(crate) fn plain_parted_bs_admitted(
+    b_parts: u8,
+    req: GemmPlanRequest,
+    ef: NvidiaIsaFamily,
+    plan: GemmLaunchPlan,
+) -> bool {
+    let is_block_scaled_in = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if !(is_block_scaled_in && b_parts == 2) {
+        return true;
+    }
+    matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && plan.b_uses_tma
+        && req.n.is_multiple_of(2)
+        && (req.n / 2).is_multiple_of(plan.tile_n)
 }
 
 /// Sets `%r_ldo`, the output's columns, from `%r_N`, the product's: half of them for a gated pair (`gated`), all
@@ -771,6 +794,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     k_reg: &str,
     m_reg: &str,
     n_reg: &str,
+    b_map: &str,
     (up_map, up_rows): (&str, &str),
     bar_reg: &str,
     a_bytes: u32,
@@ -811,14 +835,14 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         let b_mode = TmaCopyMode::Load { bar: bar_reg, cluster: cl.to_cute() };
         let b_off = atom * b_atom_bytes;
         let segs: &[(u32, &str, &str)] = match swiglu_b_segments {
-            2 => &[(0, n_reg, "%rd_tmap_b"), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
+            2 => &[(0, n_reg, b_map), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
             4 => &[
-                (0, n_reg, "%rd_tmap_b"),
+                (0, n_reg, b_map),
                 ((rows_b / 4) * atom_bytes, "%r_bcol_u", up_map),
-                ((rows_b / 2) * atom_bytes, "%r_bcol_g1", "%rd_tmap_b"),
+                ((rows_b / 2) * atom_bytes, "%r_bcol_g1", b_map),
                 ((rows_b / 4) * 3 * atom_bytes, "%r_bcol_u1", up_map),
             ],
-            _ => &[(0, n_reg, "%rd_tmap_b")],
+            _ => &[(0, n_reg, b_map)],
         };
         for &(seg_off, row_r, map) in segs {
             let dst = smem_offset_expr(b_base_reg, b_off + seg_off);
@@ -828,7 +852,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, cl: TmaLoadCluster<'_>| {
         if let Some(b_swz) = b_kn_swz {
             emit_tma_kn_b_atoms(
-                body, dtype, b_swz, tile_k, rows_b, "%rd_tmap_b", b_base_reg, n_reg, k_cur,
+                body, dtype, b_swz, tile_k, rows_b, b_map, b_base_reg, n_reg, k_cur,
                 None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, cl,
             );
         } else if swiglu_b_segments == 2 {
@@ -1053,52 +1077,35 @@ fn build_stage4_gemm_abi_and_params(
         dense_a_box_rows(&req, &plan) / plan.blackwell_a_mcast_peers()
     };
 
-    let (mut params, mut param_roles, mut scalar_rules) =
-        (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
-    let (mut tma_expectations, mut allowed_aliases) = (Vec::new(), Vec::new());
+    let mut ab = GemmAbiBuilder::new(16);
 
     // A finish reads none of A and B, whose extents alone it takes from its first two arguments.
     if launch.multiplies() {
         if plan.uses_tma {
-            params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
-            param_roles.push(FormalParamRole::TmaInput(0));
-            tma_expectations.push(
-                derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
-                    .map_err(EmitError::<GemmPlanError>::Internal)?,
-            );
+            let tma = derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
+                .map_err(EmitError::<GemmPlanError>::Internal)?;
+            ab.push_tma_param("tmap_a", FormalParamRole::TmaInput(0), tma);
         } else {
-            params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(0));
+            ab.push_ptr_param("p_a", FormalParamRole::DeviceArg(0));
         }
         if plan.b_uses_tma {
-            params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
-            param_roles.push(FormalParamRole::TmaInput(1));
-            let tma_b_exp = if let Some(b_swz) = b_kn_swz {
+            let tma_b = if let Some(b_swz) = b_kn_swz {
                 derive_expected_tma_spec(1, 2, plan.tile_k, tma_box_n, req.dtype, b_swz)
             } else {
                 derive_expected_tma_spec(1, 2, tma_box_n, plan.tile_k, req.dtype, plan.swizzle)
-            };
-            tma_expectations.push(tma_b_exp.map_err(EmitError::<GemmPlanError>::Internal)?);
+            }
+            .map_err(EmitError::<GemmPlanError>::Internal)?;
+            ab.push_tma_param("tmap_b", FormalParamRole::TmaInput(1), tma_b);
         } else {
-            params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(1));
+            ab.push_ptr_param("p_b", FormalParamRole::DeviceArg(1));
         }
-        scalar_rules.push(ScalarParamRule::Any);
-        scalar_rules.push(ScalarParamRule::Any);
         // B's second part, the next argument, read as the first (`emit_load_b_part`).
         if parted {
             if plan.b_uses_tma {
-                params.push(PtxParam { name: "tmap_b1".into(), kind: PtxParamKind::TensorMap });
-                param_roles.push(FormalParamRole::TmaInput(2));
-                // Its map is the first's, for the next parameter.
-                let mut second = tma_expectations[tma_expectations.len() - 1];
-                second.param_index = (params.len() - 1) as u8;
-                tma_expectations.push(second);
+                ab.push_tma_clone_param("tmap_b1", 2, ab.tma_expectations.len() - 1);
             } else {
-                params.push(PtxParam { name: "p_b1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-                param_roles.push(FormalParamRole::DeviceArg(2));
+                ab.push_ptr_param("p_b1", FormalParamRole::DeviceArg(2));
             }
-            scalar_rules.push(ScalarParamRule::Any);
         }
     }
 
@@ -1165,6 +1172,14 @@ fn build_stage4_gemm_abi_and_params(
         let b_n = if residual2 {
             let row_mult = if spec.input_tiled_scales { 256u32 } else { 2u32 };
             DimConstraint::MultipleOf(row_mult.max(tma_out_align.map_or(2, |a| a * 2)))
+        } else if parted
+            && matches!(
+                req.scale_mode,
+                GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+            )
+            && !req.epilogue.is_gated_packed()
+        {
+            DimConstraint::MultipleOf(plan.tile_n.max(tma_out_align.unwrap_or(1)))
         } else {
             tma_out_align.map_or(d_any, DimConstraint::MultipleOf)
         };
@@ -1178,13 +1193,8 @@ fn build_stage4_gemm_abi_and_params(
     } else {
         d_any
     };
-    let mut arg_specs = vec![
-        FormalBufferSpec {
-            dtype_mask: read_mask(hooks.a),
-            rank: Some(2),
-            dims: [a_m_rule, k_dim_rule, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
+    ab.arg_specs = vec![
+        gemm_buf_2d(read_mask(hooks.a), a_m_rule, k_dim_rule),
         FormalBufferSpec {
             dtype_mask: read_mask(hooks.b),
             rank: Some(2),
@@ -1196,13 +1206,10 @@ fn build_stage4_gemm_abi_and_params(
     let ordered_sums = launch.is_sums() && ordered_splits > 1;
     let b_n_fixed = if parted { req.n / 2 } else { req.n };
     if launch.finishes() || ordered_sums {
-        // A finish (and an ordered partial-plane sums launch paired with it) fixes its planned
-        // extents as planned (`Stage4GemmPlan`) so its `[S, M, N]` scratch is closed and
-        // exhaustively verified across all clusters.
-        arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
-        arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(b_n_fixed.into());
+        ab.arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
+        ab.arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(b_n_fixed.into());
         if ordered_sums {
-            arg_specs[0].dims[1] = match hooks.packed_depth(req) {
+            ab.arg_specs[0].dims[1] = match hooks.packed_depth(req) {
                 Some(planned) => planned,
                 None if req.dtype.is_block_scaled_fp4() => DimConstraint::LogicalFixed(req.k.into()),
                 None => DimConstraint::Fixed(req.k.into()),
@@ -1210,14 +1217,17 @@ fn build_stage4_gemm_abi_and_params(
         }
     }
     if tma_box_m < tile_box_m {
-        // A's box holds its rows, and no more of them.
-        arg_specs[0].dims[0] = DimConstraint::Fixed(u64::from(req.m) * u64::from(slice_div));
+        ab.arg_specs[0].dims[0] = DimConstraint::Fixed(u64::from(req.m) * u64::from(slice_div));
     }
     if parted {
-        // Its second part lies as the first, row for row.
         let mut dims = b_dims;
         dims[usize::from(b_n_dim)] = DimConstraint::EqArgDim { arg: 1, dim: b_n_dim };
-        arg_specs.push(FormalBufferSpec { dtype_mask: read_mask(hooks.b), rank: Some(2), dims, same_dtype_as_arg: Some(1) });
+        ab.arg_specs.push(FormalBufferSpec {
+            dtype_mask: read_mask(hooks.b),
+            rank: Some(2),
+            dims,
+            same_dtype_as_arg: Some(1),
+        });
     }
 
     // Optional input scale tensors (`StepScales1x128`, `BlockScaledMxFp8`, `BlockScaledNvFp4`): A's, then B's.
@@ -1225,22 +1235,14 @@ fn build_stage4_gemm_abi_and_params(
         GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 | GemmScaleMode::WeightOnlyNvFp4 => None,
         GemmScaleMode::StepScales1x128 => {
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: 128 };
-            // B's a scale each column, or each 128 (`input_tiled_scales`, `step_scale_row`).
             let b_columns = if spec.input_tiled_scales {
                 DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 }
             } else {
                 eq_n
             };
-            let steps = |columns| FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(2),
-                dims: [k_blocks, columns, d_any, d_any, DimConstraint::AnyPos],
-                same_dtype_as_arg: None,
-            };
-            Some([steps(eq_m), steps(b_columns)])
+            Some([gemm_buf_2d(f32_mask, k_blocks, eq_m), gemm_buf_2d(f32_mask, k_blocks, b_columns)])
         }
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 => {
-            // Derive scale extent from logical K for both packed `U8 [M, K/2]` and native `F4E2M1Fn [M, K]`.
             let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
             let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
             let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
@@ -1255,14 +1257,10 @@ fn build_stage4_gemm_abi_and_params(
                     }
                 } else {
                     let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
-                    FormalBufferSpec {
-                        dtype_mask: sf_mask,
-                        rank: Some(2),
-                        dims: [rows, k_blocks, d_any, d_any, d_any],
-                        same_dtype_as_arg: None,
-                    }
+                    gemm_buf_2d(sf_mask, rows, k_blocks)
                 }
             };
+            let sfb_rows = if parted { DimConstraint::EqArgDim { arg: 1, dim: b_n_dim } } else { eq_n };
             let (sfa_rows, sfa_tiles, sfb_rows, sfb_tiles) = if residual2 {
                 (
                     DimConstraint::EqArgDim { arg: 0, dim: 0 },
@@ -1274,53 +1272,45 @@ fn build_stage4_gemm_abi_and_params(
                 (
                     eq_m,
                     DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
-                    eq_n,
+                    sfb_rows,
                     DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 },
                 )
             };
             Some([blocks(sfa_rows, sfa_tiles), blocks(sfb_rows, sfb_tiles)])
         }
     };
+    let mut sfb_spec_for_part1: Option<(u8, FormalBufferSpec)> = None;
     for (name, scales) in ["p_sfa", "p_sfb"].into_iter().zip(input_scales.into_iter().flatten()) {
-        if launch.multiplies() {
-            params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            scalar_rules.push(ScalarParamRule::Any);
+        let idx = ab.arg_specs.len() as u8;
+        if name == "p_sfb"
+            && parted
+            && matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4)
+            && !req.epilogue.is_gated_packed()
+        {
+            sfb_spec_for_part1 = Some((idx, scales));
         }
-        arg_specs.push(scales);
+        if launch.multiplies() {
+            ab.push_device_arg(name, scales);
+        } else {
+            ab.arg_specs.push(scales);
+        }
+    }
+    if let Some((sfb0_idx, sfb1_spec)) = sfb_spec_for_part1 {
+        let spec1 = FormalBufferSpec { same_dtype_as_arg: Some(sfb0_idx), ..sfb1_spec };
+        if launch.multiplies() {
+            ab.push_device_arg("p_sfb1", spec1);
+        } else {
+            ab.arg_specs.push(spec1);
+        }
     }
 
     // Optional traced device-buffer epilogue scales (`a_tensor_scale`, `b_tensor_scale`,
     // `b_column_scales`, `out_tensor_scale_buf`).
     let scales = spec.epilogue_scales;
-    if scales.has_a_tensor_scale {
-        params.push(PtxParam { name: "p_a_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    if scales.has_b_tensor_scale {
-        params.push(PtxParam { name: "p_b_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    if scales.has_b_column_scales {
-        params.push(PtxParam { name: "p_b_col_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    if scales.has_out_tensor_scale_buf {
-        params.push(PtxParam { name: "p_out_tscale_buf".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
+    ab.push_epilogue_scales(scales, gemm_buf_1d(f32_mask, eq_n), true);
 
     // Optional epilogue side inputs (`bias[N]`, `residual[M, N_out]`, `acc_in[M, N_out]`).
     let is_swiglu = req.epilogue.is_gated_packed();
-    // A gated pair's outputs half its product's columns: half B's rows, or a part's.
     let halved = u16::from(is_swiglu && !parted) + 1;
     let out_n_dim = if residual2 {
         DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 * halved }
@@ -1332,16 +1322,11 @@ fn build_stage4_gemm_abi_and_params(
         }
     };
     if req.epilogue.has_bias() {
-        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_bias", gemm_buf_1d(f32_mask, eq_n));
     }
     if req.epilogue.has_residual() {
-        params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: if req.output_dtype.is_block_quant() { f32_mask } else { out_mask }, rank: Some(2), dims: [eq_m, out_n_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        let res_mask = if req.output_dtype.is_block_quant() { f32_mask } else { out_mask };
+        ab.push_device_arg("p_residual", gemm_buf_2d(res_mask, eq_m, out_n_dim));
     }
 
     // Output buffer(s): `p_out` (+ `p_out_scales` for post-GEMM MXFP8 / NVFP4 quantizing epilogue).
@@ -1351,19 +1336,8 @@ fn build_stage4_gemm_abi_and_params(
         out_n_dim
     };
     if req.accumulate {
-        let acc_arg_idx = arg_specs.len() as u8;
-        params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(acc_arg_idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, out_code_cols, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-        allowed_aliases.push(AliasRule {
-            arg_index: acc_arg_idx,
-            ret_index: 0,
-            required: false,
-        });
+        ab.push_acc_in(gemm_buf_2d(out_mask, eq_m, out_code_cols), false);
     }
-    // The product's FP32 sums in scratch: `[M, N]` zeroed for unordered atomic split-K, or
-    // `[S, M, N]` disjoint planes with `needs_initialized = false` for ordered split-K.
     let sums = || FormalScratchSpec {
         min_align: 16,
         size_factors: [
@@ -1376,43 +1350,19 @@ fn build_stage4_gemm_abi_and_params(
         writes_output: launch.is_sums(),
         unique_writes: ordered_splits > 1 && !launch.finishes(),
     };
-    let mut scratch_specs = Vec::new();
     if launch.finishes() {
-        params.push(PtxParam { name: "p_sums".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::Scratch(0));
-        scalar_rules.push(ScalarParamRule::Any);
-        scratch_specs.push(sums());
+        ab.push_scratch("p_sums", sums());
     }
-    let mut ret_specs = Vec::new();
     if launch.is_sums() {
-        params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::Scratch(0));
-        scratch_specs.push(sums());
+        ab.push_scratch("p_out", sums());
     } else if let Some((box_rows, cols, tma_dtype, swizzle)) = out_tma {
-        let out_param_idx = params.len() as u8;
-        params.push(PtxParam { name: "tmap_out".into(), kind: PtxParamKind::TensorMap });
-        param_roles.push(FormalParamRole::TmaOutput(0));
-        tma_expectations.push(
-            derive_expected_tma_spec_with_dtype(out_param_idx, 2, box_rows, cols, tma_dtype, swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(2),
-            dims: [eq_m, out_code_cols, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        let tma = derive_expected_tma_spec_with_dtype(0, 2, box_rows, cols, tma_dtype, swizzle)
+            .map_err(EmitError::<GemmPlanError>::Internal)?;
+        ab.push_tma_param("tmap_out", FormalParamRole::TmaOutput(0), tma);
+        ab.ret_specs.push(gemm_buf_2d(out_mask, eq_m, out_code_cols));
     } else {
-        params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(0));
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(2),
-            dims: [eq_m, out_code_cols, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ab.push_ret("p_out", gemm_buf_2d(out_mask, eq_m, out_code_cols));
     }
-    scalar_rules.push(ScalarParamRule::Any);
 
     if req.output_dtype.is_block_quant() {
         let is_nvfp4_out = matches!(req.output_dtype, GemmOutputDType::NvFp4);
@@ -1420,96 +1370,64 @@ fn build_stage4_gemm_abi_and_params(
         let out_sf_mask = if is_nvfp4_out { e4m3_u8_mask } else { e8m0_u8_mask };
         let mul = halved;
         let scale_spec = if req.tiled_scales {
-            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 * slice_div }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul * slice_div }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            FormalBufferSpec {
+                dtype_mask: out_sf_mask,
+                rank: Some(4),
+                dims: [
+                    DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 * slice_div },
+                    DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul * slice_div },
+                    DimConstraint::Fixed(32),
+                    DimConstraint::Fixed(16),
+                    d_any,
+                ],
+                same_dtype_as_arg: None,
+            }
         } else {
-            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(2), dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul * slice_div }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
+            gemm_buf_2d(out_sf_mask, eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul * slice_div })
         };
-        params.push(PtxParam { name: "p_out_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(1));
-        ret_specs.push(scale_spec);
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_out_scales", scale_spec);
     }
 
     // Problem dimensions `(M, N, K)` (+ optional NVFP4 output `tensor_scale`).
-    params.push(PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ]);
-    if launch.finishes() || ordered_sums {
-        scalar_rules.extend([req.m, b_n_fixed, req.k].map(ScalarParamRule::Fixed));
+    let mnk_rules = if launch.finishes() || ordered_sums {
+        [req.m, b_n_fixed, req.k].map(ScalarParamRule::Fixed)
     } else {
-        scalar_rules.extend([
-            if residual2 {
-                ScalarParamRule::EqArgDiv { arg: 0, dim: 0, div: 2 }
-            } else {
-                ScalarParamRule::EqArgDim { arg: 0, dim: 0 }
-            },
-            if residual2 {
-                ScalarParamRule::EqArgDiv { arg: 1, dim: b_n_dim, div: 2 }
-            } else {
-                ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim }
-            },
-            if req.dtype.is_block_scaled_fp4() {
-                ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
-            } else {
-                ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
-            },
-        ]);
-    }
-    if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !scales.has_out_tensor_scale_buf {
-        params.push(PtxParam {
-            name: "p_out_tscale".into(),
-            kind: PtxParamKind::Scalar(PtxType::F32),
-        });
-        param_roles.push(FormalParamRole::ScalarF32);
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    let mut declared = Declared {
-        params: &mut params,
-        param_roles: &mut param_roles,
-        scalar_rules: &mut scalar_rules,
-        arg_specs: &mut arg_specs,
-        ret_specs: &mut ret_specs,
+        [
+            if residual2 { ScalarParamRule::EqArgDiv { arg: 0, dim: 0, div: 2 } }
+            else { ScalarParamRule::EqArgDim { arg: 0, dim: 0 } },
+            if residual2 { ScalarParamRule::EqArgDiv { arg: 1, dim: b_n_dim, div: 2 } }
+            else { ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim } },
+            if req.dtype.is_block_scaled_fp4() { ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 } }
+            else { ScalarParamRule::EqArgDim { arg: 0, dim: 1 } },
+        ]
     };
+    ab.push_scalar_u32s(&[("p_m", mnk_rules[0]), ("p_n", mnk_rules[1]), ("p_k", mnk_rules[2])]);
+    if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !scales.has_out_tensor_scale_buf {
+        ab.push_scalar_f32("p_out_tscale", ScalarParamRule::Any);
+    }
     let groups = DimConstraint::Fixed(1);
     if let Some(hooked) = hooks.epilogue() {
-        // The element program's sides and further outputs over the output's `[M, N_out]`.
         let rows = Extent::divided(0, 0, slice_div);
         let cols = Extent::divided(1, b_n_dim, halved * slice_div);
-        hooked.declare_epilogue(
-            &mut declared,
-            Extents { rows, cols, groups },
-            &mut allowed_aliases,
-            false,
-        )?;
+        let mut allowed_aliases = std::mem::take(&mut ab.allowed_aliases);
+        hooked.declare_epilogue(&mut ab.declared(), Extents { rows, cols, groups }, &mut allowed_aliases, false)?;
+        ab.allowed_aliases = allowed_aliases;
     }
-    // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
-    // however B lies (packed words, or as [K, N]). The last arguments, which a finish does not take.
     if let Some(read) = hooks.a.filter(|_| launch.multiplies()) {
         let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
-        Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
+        Hooked::of(read.program, Role::A).declare(&mut ab.declared(), extents)?;
     }
     if let Some(read) = hooks.b.filter(|_| launch.multiplies()) {
         let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(0, 1), groups };
-        Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
+        Hooked::of(read.program, Role::B).declare(&mut ab.declared(), extents)?;
     }
-
 
     // CLC dynamic work-stealing requires the full 2D tile grid so `try_cancel` steals pending tiles;
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
     let grid_rules = if let Launch::Finish { col_blocks, .. } = launch {
-        // `col_blocks` column tiles per row (`build_dense_finish`).
         [GridDimRule::Fixed(req.m), GridDimRule::Fixed(col_blocks), GridDimRule::Fixed(1)]
     } else if plan.persistent && !plan.uses_clc {
-        [
-            GridDimRule::Fixed(plan.active_ctas),
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ]
+        [GridDimRule::Fixed(plan.active_ctas), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]
     } else if ordered_sums {
         let tiles_n = req.n.div_ceil(plan.tile_n);
         let tiles_m = req.m.div_ceil(plan.tile_m);
@@ -1524,18 +1442,10 @@ fn build_stage4_gemm_abi_and_params(
             GridDimRule::CeilDivArgDim {
                 arg: 1,
                 dim: b_n_dim,
-                // A tile's B rows: `tile_n` of one B (or half of each part), multiplied by `bw_a_peers`
-                // so 4-CTA multicast-A clusters always launch whole cluster pairs along N.
-                div: (if parted { plan.tile_n / 2 } else { plan.tile_n * u32::from(slice_div) })
-                    * bw_a_peers,
+                div: (if parted { plan.tile_n / 2 } else { plan.tile_n * u32::from(slice_div) }) * bw_a_peers,
                 mul: cta_div * bw_a_peers,
             },
-            GridDimRule::CeilDivArgDim {
-                arg: 0,
-                dim: 0,
-                div: plan.tile_m * u32::from(slice_div),
-                mul: 1,
-            },
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m * u32::from(slice_div), mul: 1 },
             GridDimRule::Fixed(plan.splits.max(1)),
         ]
     };
@@ -1549,24 +1459,7 @@ fn build_stage4_gemm_abi_and_params(
         Launch::Finish { threads, .. } => (threads, 1, 0),
         Launch::Whole | Launch::Sums { .. } => (plan.threads_per_block, plan.cluster_ctas, plan.smem_bytes),
     };
-    let abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        scratch_specs,
-        allowed_aliases,
-        zeroed_ret_indices,
-        required_block: [block, 1, 1],
-        required_cluster: [cluster, 1, 1],
-        grid_rules,
-        smem_bytes,
-        subbyte_fp4: req.dtype.is_block_scaled_fp4(),
-        tma_expectations,
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
-    // Its tables' counts as the wire carries them, past which no plan stands (a program's many sides).
+    let (params, abi) = ab.finish((block, cluster, grid_rules, smem_bytes), req.dtype.is_block_scaled_fp4(), zeroed_ret_indices);
     abi.validate_wire_counts().map_err(|_| GemmPlanError::InvalidDimensions)?;
     Ok((params, abi))
 }
@@ -1768,46 +1661,26 @@ fn build_stage4_hopper_wgmma(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    for (tma, name) in [(a_uses_tma, "a"), (b_uses_tma, "b")] {
-        if tma {
-            body.push(format!("mov.u64 %rd_tmap_{name}, tmap_{name};"));
-            body.push(format!("cvta.param.u64 %rd_tmap_{name}, %rd_tmap_{name};"));
-        } else {
-            body.push(format!("ld.param.u64 %rd_{name}, [p_{name}];"));
-            body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
-        }
-    }
+    emit_load_tma_or_ptr(&mut body, a_uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", "p_a"));
+    emit_load_tma_or_ptr(&mut body, b_uses_tma, ("%rd_tmap_b", "tmap_b"), ("%rd_b", "p_b"));
     emit_load_b_part(&mut body, spec.b_parts, b_uses_tma, "b");
     if has_step_scales {
-        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
-        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-        body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
-        body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
+        emit_load_global_ptrs(&mut body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb", "p_sfb")]);
     }
     if req.epilogue.has_bias() {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
+        emit_load_global_ptr(&mut body, "%rd_bias", "p_bias");
     }
     if req.epilogue.has_residual() {
-        body.push("ld.param.u64 %rd_res, [p_residual];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+        emit_load_global_ptr(&mut body, "%rd_res", "p_residual");
     }
     if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
     }
-    if tma_ep.is_some() {
-        body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
-        body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
-    } else {
-        let out_param = if legacy_params { "out_ptr" } else { "p_out" };
-        body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
-        body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    }
+    let out_param = if legacy_params { "out_ptr" } else { "p_out" };
+    emit_load_tma_or_ptr(&mut body, tma_ep.is_some(), ("%rd_tmap_out", "tmap_out"), ("%rd_out", out_param));
     hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
-        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
-        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
+        emit_load_global_ptr(&mut body, "%rd_os", "p_out_scales");
     }
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
     emit_dense_dim_loads(&mut body, legacy_params, plan.tile_m, plan.tile_k);
@@ -2054,6 +1927,7 @@ fn build_stage4_hopper_wgmma(
             "%r_kcoord",
             "%r_arow",
             "%r_bcol",
+            "%rd_tmap_b",
             tma_up(spec.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
             bar,
             a_bytes,
@@ -2232,78 +2106,16 @@ fn build_stage4_hopper_wgmma(
     // zero (the tile's first step's are zeroed before its walk).
     let promote = |body: &mut Vec<String>, _kidx: &str| {
         if has_step_scales {
-            // Compute thread's two rows (`r_gr0`, `r_gr1`) and base col (`r_gc0`) for step-scale promotion.
-            emit_wgmma_rows(body, "%r_pr");
-            body.push(format!("mad.lo.u32 %r_gc0, %r_nt, {out_tile_n}, %r_pr;"));
-            // Load row0/row1 scales.
-            for (rreg, sreg, lbl) in [("%r_gr0", "%f_rs0", "L_HR0"), ("%r_gr1", "%f_rs1", "L_HR1")] {
-                body.push(format!("mov.f32 {sreg}, 0f00000000;"));
-                body.push(format!("setp.lt.u32 %p_m_ok, {rreg}, %r_M;"));
-                body.push(format!("@!%p_m_ok bra {lbl};"));
-                body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_M;".into());
-                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {rreg};"));
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                body.push("add.u64 %rd_ep_ptr, %rd_sfa, %rd_ep_off;".into());
-                body.push(format!("ld.global.f32 {sreg}, [%rd_ep_ptr];"));
-                body.push(format!("{lbl}:"));
-            }
-            let hoist_tiled_b_scale =
-                spec.input_tiled_scales && !is_swiglu && 128u32.is_multiple_of(plan.tile_n);
-            if hoist_tiled_b_scale {
-                body.push("mov.f32 %f_cs, 0f00000000;".into());
-                body.push("setp.lt.u32 %p_col_ok, %r_gc0, %r_N;".into());
-                body.push("@!%p_col_ok bra L_HC_HOIST_DONE;".into());
-                let col = emit_step_scale_column(body, "%r_gc0", true);
-                body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(true)));
-                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
-                body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
-                body.push("L_HC_HOIST_DONE:".into());
-                body.push("mul.f32 %f_rs0, %f_rs0, %f_cs;".into());
-                body.push("mul.f32 %f_rs1, %f_rs1, %f_cs;".into());
-            }
-            let half_groups = n_groups / 2;
-            for g in 0..n_groups {
-                let br = g * 4;
-                if hoist_tiled_b_scale {
-                    body.push(format!("fma.rn.f32 %f_s{br}, %f{br}, %f_rs0, %f_s{br};"));
-                    body.push(format!("fma.rn.f32 %f_s{}, %f{}, %f_rs0, %f_s{};", br + 1, br + 1, br + 1));
-                    body.push(format!("fma.rn.f32 %f_s{}, %f{}, %f_rs1, %f_s{};", br + 2, br + 2, br + 2));
-                    body.push(format!("fma.rn.f32 %f_s{}, %f{}, %f_rs1, %f_s{};", br + 3, br + 3, br + 3));
-                    continue;
-                }
-                let (base_c, is_up_g) = if is_swiglu && g >= half_groups {
-                    ((g - half_groups) * 8, true)
-                } else {
-                    (g * 8, false)
-                };
-                let c0 = base_c;
-                let c1 = c0 + 1;
-                for (coff, r_even, r_odd, lbl) in [(c0, br, br + 2, format!("L_HC_{g}_0")), (c1, br + 1, br + 3, format!("L_HC_{g}_1"))] {
-                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                    if is_up_g {
-                        body.push("add.u32 %r_gcol, %r_gcol, %r_ldo;".into());
-                    }
-                    body.push("mov.f32 %f_cs, 0f00000000;".into());
-                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
-                    body.push(format!("@!%p_col_ok bra {lbl};"));
-                    let col = emit_step_scale_column(body, "%r_gcol", spec.input_tiled_scales);
-                    body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(spec.input_tiled_scales)));
-                    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                    body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
-                    body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
-                    body.push(format!("{lbl}:"));
-                    body.push(format!("mul.f32 %f_ep_tmp, %f{r_even}, %f_rs0;"));
-                    body.push(format!("fma.rn.f32 %f_s{r_even}, %f_ep_tmp, %f_cs, %f_s{r_even};"));
-                    body.push(format!("mul.f32 %f_ep_tmp, %f{r_odd}, %f_rs1;"));
-                    body.push(format!("fma.rn.f32 %f_s{r_odd}, %f_ep_tmp, %f_cs, %f_s{r_odd};"));
-                }
-            }
+            emit_hopper_step_scale_promote(
+                body,
+                n_groups,
+                StepPromoteMode::Dense { tiled: spec.input_tiled_scales, is_gated: is_swiglu },
+                |body| {
+                    emit_wgmma_rows(body, "%r_pr");
+                    body.push(format!("mad.lo.u32 %r_gc0, %r_nt, {out_tile_n}, %r_pr;"));
+                },
+                "%r_gc0",
+            );
             for fi in 0..n_acc_regs {
                 body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
             }
@@ -2346,38 +2158,14 @@ fn build_stage4_hopper_wgmma(
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_groups = if is_swiglu { n_groups / 2 } else { n_groups };
     if is_swiglu {
-        // Concatenated halves `[gate | up]`: group `g` holds gate and `eff_groups + g` holds up
-        // in identical Table 139 lane registers -> compute `silu(gate) * up` in place!
-        for g in 0..eff_groups {
-            let gb = g * 4;
-            let ub = (g + eff_groups) * 4;
-            for sub in 0..4u32 {
-                let gr = format!("%f{}", gb + sub);
-                let ur = format!("%f{}", ub + sub);
-                if spec.epilogue_scales.has_input_scales() {
-                    let coff = g * 8 + (sub & 1);
-                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                    body.push(format!("@!%p_col_ok bra L_HSWSC_{g}_{sub};"));
-                    emit_apply_gated_input_scales_f32(
-                        &mut body, &gr, &ur, "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
-                    );
-                    body.push(format!("L_HSWSC_{g}_{sub}:"));
-                }
-                if hooked.is_none() {
-                    emit_gated_pair_f32(
-                        &mut body,
-                        req.epilogue,
-                        req.output_dtype,
-                        &gr,
-                        &ur,
-                        &gr,
-                        spec.round_pre_act,
-                        req.accurate,
-                    );
-                }
-            }
-        }
+        emit_fragment_gated_prepass(
+            &mut body,
+            (req, spec.epilogue_scales, spec.round_pre_act, hooked.is_none()),
+            (0, eff_groups),
+            "%r_gc0",
+            b_col_ptr,
+            "L_HSWSC",
+        );
     }
     let emit_ep_row_setup = |body: &mut Vec<String>, ep: HopperTmaEpilogue| {
         // Base global row of this consumer warpgroup's 64-row SMEM output box.
@@ -2406,94 +2194,14 @@ fn build_stage4_hopper_wgmma(
         body.push("add.u64 %rd_plane_out, %rd_out, %rd_out_off;".into());
     }
     if matches!(req.output_dtype, GemmOutputDType::MxFp8) {
-        let blocks_32 = eff_groups / 4;
-        for blk in 0..blocks_32 {
-            let col_off = blk * 32;
-            body.push(format!("add.u32 %r_bcol_ep, %r_gc_tile, {col_off};"));
-            let mut r0_regs = Vec::with_capacity(8);
-            let mut r1_regs = Vec::with_capacity(8);
-            for sg in 0..4u32 {
-                let g = blk * 4 + sg;
-                let br = g * 4;
-                r0_regs.push(format!("%f{br}"));
-                r0_regs.push(format!("%f{}", br + 1));
-                r1_regs.push(format!("%f{}", br + 2));
-                r1_regs.push(format!("%f{}", br + 3));
-            }
-            if hooked.is_some()
-                || (!is_swiglu
-                    && (!matches!(req.epilogue, GemmEpilogue::Plain)
-                        || spec.epilogue_scales.has_input_scales()))
-            {
-                for (row_reg, rok, regs, rtag, roff) in [
-                    ("%r_gr0", "%p_r0_ok", &r0_regs, "r0", 0u32),
-                    ("%r_gr1", "%p_r1_ok", &r1_regs, "r1", 2u32),
-                ] {
-                    for sg in 0..4usize {
-                        for sub in 0..2usize {
-                            let reg = &regs[sg * 2 + sub];
-                            let up = format!("%f{}", (blk * 4 + sg as u32) * 4 + roff + sub as u32 + eff_groups * 4);
-                            let coff = sg * 8 + sub;
-                            body.push("add.u32 %r_gcol, %r_bcol_ep, %r_pr;".into());
-                            if coff > 0 {
-                                body.push(format!("add.u32 %r_gcol, %r_gcol, {coff};"));
-                            }
-                            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                            body.push(format!("@!%p_store bra L_HMQE_{blk}_{rtag}_{sg}_{sub};"));
-                            if !is_swiglu {
-                                emit_apply_epilogue_input_scales_f32(
-                                    &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-                                );
-                            }
-                            let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
-                            let element =
-                                Element { row: row_reg, col: "%r_gcol", stored: row_reg, group: None, rows: "%r_M", cols: "%r_ldo" };
-                            let out = epilogue_element(
-                                &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
-                                res_ptr, None,
-                            );
-                            if out != *reg {
-                                body.push(format!("mov.f32 {reg}, {out};"));
-                            }
-                            body.push(format!("L_HMQE_{blk}_{rtag}_{sg}_{sub}:"));
-                        }
-                    }
-                }
-            }
-            emit_quadlane_block_quantize_store(
-                &mut body,
-                &r0_regs,
-                GemmOutputDType::MxFp8,
-                req.tiled_scales,
-                req.accurate,
-                "%rd_out",
-                "%rd_os",
-                None,
-                "%r_gr0",
-                "%p_r0_ok",
-                "%r_bcol_ep",
-                "%r_pr",
-                "%r_ldo",
-                &format!("hmx0_{blk}"),
-            );
-            emit_quadlane_block_quantize_store(
-                &mut body,
-                &r1_regs,
-                GemmOutputDType::MxFp8,
-                req.tiled_scales,
-                req.accurate,
-                "%rd_out",
-                "%rd_os",
-                None,
-                "%r_gr1",
-                "%p_r1_ok",
-                "%r_bcol_ep",
-                "%r_pr",
-                "%r_ldo",
-                &format!("hmx1_{blk}"),
-            );
-        }
+        emit_fragment_block_quant_epilogue(
+            &mut body,
+            (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+            (0, eff_groups),
+            "%r_gc_tile",
+            (bias_ptr, res_ptr, b_col_ptr, None),
+            "hmx",
+        );
     } else if let Some(ep) = tma_ep {
         let ep_groups = ep.cols / 8;
         let needs_elem_ep = hooked.is_some()
@@ -2517,42 +2225,13 @@ fn build_stage4_hopper_wgmma(
                 for s in s0..s1 {
                     let g_start = s * ep_groups;
                     for g in g_start..g_start + ep_groups {
-                        let br = g * 4;
-                        for (row_reg, rok, reg_i, coff, tag) in [
-                            ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HTE0_{g}")),
-                            ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HTE1_{g}")),
-                            ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HTE2_{g}")),
-                            ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HTE3_{g}")),
-                        ] {
-                            let reg = format!("%f{reg_i}");
-                            let up = format!("%f{}", reg_i + eff_groups * 4);
-                            body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                            body.push(format!("@!%p_store bra {tag};"));
-                            if !is_swiglu {
-                                emit_apply_epilogue_input_scales_f32(
-                                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-                                );
-                            }
-                            let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
-                            let element = Element {
-                                row: row_reg,
-                                col: "%r_gcol",
-                                stored: row_reg,
-                                group: None,
-                                rows: "%r_M",
-                                cols: "%r_ldo",
-                            };
-                            let out = epilogue_element(
-                                &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
-                                res_ptr, acc_in_ptr,
-                            );
-                            if out != reg {
-                                body.push(format!("mov.f32 {reg}, {out};"));
-                            }
-                            body.push(format!("{tag}:"));
-                        }
+                        emit_fragment_elem_quad(
+                            &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                            (g * 4, eff_groups * 4, g * 8, true),
+                            ("%r_gr0", "%r_gr1", "%r_gc0", "%r_ldo", "%r_M", "%r_ldo", None),
+                            (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_HTE_{g}_"),
+                            super::epilogue::keep_fragment_value,
+                        );
                     }
                 }
             }
@@ -2659,57 +2338,37 @@ fn build_stage4_hopper_wgmma(
         }
     } else {
         for g in 0..eff_groups {
-            let br = g * 4;
-            for (row_reg, rok, reg_i, coff, tag) in [
-                ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HE0_{g}")),
-                ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HE1_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HE2_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HE3_{g}")),
-            ] {
-                let reg = format!("%f{reg_i}");
-                let up = format!("%f{}", reg_i + eff_groups * 4);
-                body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                body.push(format!("@!%p_store bra {tag};"));
-                if !is_swiglu {
-                    emit_apply_epilogue_input_scales_f32(
-                        &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-                    );
-                }
-                let out = if is_swiglu && hooked.is_none() {
-                    reg
-                } else {
-                    let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
-                    let element = Element { row: row_reg, col: "%r_gcol", stored: row_reg, group: None, rows: "%r_M", cols: "%r_ldo" };
-                    epilogue_element(
-                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr, res_ptr,
-                        acc_in_ptr,
-                    )
-                };
-                if ordered_planes {
-                    crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
-                        &mut body,
-                        &out,
-                        GemmOutputDType::F32,
-                        "%rd_plane_out",
-                        ("%rd_out_off", "%rd_out_ptr"),
-                        row_reg,
-                        "%r_gcol",
-                        "%r_ldo",
-                    );
-                } else if dense_split_k {
-                    body.push(format!("mul.wide.u32 %rd_out_off, {row_reg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_out_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
-                    body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
-                    body.push("add.u64 %rd_red_ptr, %rd_out, %rd_out_off;".into());
-                    body.push(format!("red.global.add.f32 [%rd_red_ptr], {out};"));
-                } else {
-                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
-                }
-                body.push(format!("{tag}:"));
-            }
+            emit_fragment_elem_quad(
+                &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                (g * 4, eff_groups * 4, g * 8, true),
+                ("%r_gr0", "%r_gr1", "%r_gc0", "%r_ldo", "%r_M", "%r_ldo", None),
+                (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_HE_{g}_"),
+                |body, out, _, row_reg, _, _| {
+                    if ordered_planes {
+                        crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
+                            body,
+                            out,
+                            GemmOutputDType::F32,
+                            "%rd_plane_out",
+                            ("%rd_out_off", "%rd_out_ptr"),
+                            row_reg,
+                            "%r_gcol",
+                            "%r_ldo",
+                        );
+                    } else if dense_split_k {
+                        body.extend([
+                            format!("mul.wide.u32 %rd_out_off, {row_reg}, %r_ldo;"),
+                            "cvt.u64.u32 %rd_out_ptr, %r_gcol;".into(),
+                            "add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into(),
+                            "shl.b64 %rd_out_off, %rd_out_off, 2;".into(),
+                            "add.u64 %rd_red_ptr, %rd_out, %rd_out_off;".into(),
+                            format!("red.global.add.f32 [%rd_red_ptr], {out};"),
+                        ]);
+                    } else {
+                        emit_epilogue_store_f32(body, out, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
+                    }
+                },
+            );
         }
     }
     if dense_split_k && !ordered_planes {
@@ -2823,19 +2482,11 @@ fn build_stage4_hopper_wgmma(
     }
     let reg_decls = staging.with_registers(reg_decls);
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Emits Stage 4 `2×2` warp-grid `mma.sync` persistent GEMM for Ampere (`sm_80`/`sm_86`),
@@ -2929,44 +2580,26 @@ fn build_stage4_mma_sync(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    if uses_tma {
-        body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-        body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-        body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-        body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
-    } else {
-        let (a_param, b_param) = if legacy_params { ("a_ptr", "b_ptr") } else { ("p_a", "p_b") };
-        body.push(format!("ld.param.u64 %rd_a, [{a_param}];"));
-        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-        body.push(format!("ld.param.u64 %rd_b, [{b_param}];"));
-        body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
-    }
+    let (a_param, b_param) = if legacy_params { ("a_ptr", "b_ptr") } else { ("p_a", "p_b") };
+    emit_load_tma_or_ptr(&mut body, uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", a_param));
+    emit_load_tma_or_ptr(&mut body, uses_tma, ("%rd_tmap_b", "tmap_b"), ("%rd_b", b_param));
     emit_load_b_part(&mut body, spec.b_parts, uses_tma, "b");
     if has_step_scales || is_block_scaled_in {
-        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
-        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-        body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
-        body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
+        emit_load_global_ptrs(&mut body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb", "p_sfb")]);
     }
     if req.epilogue.has_bias() {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
+        emit_load_global_ptr(&mut body, "%rd_bias", "p_bias");
     }
     if req.epilogue.has_residual() {
-        body.push("ld.param.u64 %rd_res, [p_residual];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+        emit_load_global_ptr(&mut body, "%rd_res", "p_residual");
     }
     if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
     }
-    let out_param = if legacy_params { "out_ptr" } else { "p_out" };
-    body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
-    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    emit_load_global_ptr(&mut body, "%rd_out", if legacy_params { "out_ptr" } else { "p_out" });
     hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
-        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
-        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
+        emit_load_global_ptr(&mut body, "%rd_os", "p_out_scales");
     }
     emit_dense_dim_loads(&mut body, legacy_params, plan.tile_m, plan.tile_k);
     if matches!(req.output_dtype, GemmOutputDType::NvFp4)
@@ -2977,19 +2610,7 @@ fn build_stage4_mma_sync(
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
     emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
     emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
-    // Row byte stride of K for `cp.async.cg` bounds checks.
-    let k_elem_shift = match req.dtype {
-        MmaDType::Tf32 => 2u32,
-        MmaDType::Bf16 | MmaDType::F16 => 1u32,
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => 0u32,
-    };
-    if req.dtype.is_block_scaled_fp4() {
-        body.push("shr.u32 %r_kbytes, %r_K, 1;".into());
-    } else if k_elem_shift > 0 {
-        body.push(format!("shl.b32 %r_kbytes, %r_K, {k_elem_shift};"));
-    } else {
-        body.push("mov.u32 %r_kbytes, %r_K;".into());
-    }
+    emit_kbytes_from_k(&mut body, req.dtype, "%r_K", "%r_kbytes");
 
     body.push(format!("add.u32 %r_tm, %r_M, {};", plan.tile_m - 1));
     body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
@@ -3940,7 +3561,6 @@ fn build_stage4_mma_sync(
             }
     };
 
-
     // `sm_120a`'s ring: warp 4's TMA producer beside the multiplying warpgroup.
     let ws_ring = WsRing::acquiring(stages, stage_stride, "%r_bars", "%r_ebars");
     if uses_tma {
@@ -4155,131 +3775,24 @@ fn build_stage4_mma_sync(
         body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_M;".into());
         body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_M;".into());
         if is_swiglu {
-            // Concatenated halves `[gate | up]`: atom `ni` holds gate and `ni + eff_atoms` holds up
-            // in identical lane registers -> compute `silu(gate) * up` in place!
-            for ni in 0..eff_atoms {
-                let gb = (mi * n_atoms + ni) * 4;
-                let ub = (mi * n_atoms + ni + eff_atoms) * 4;
-                for sub in 0..4u32 {
-                    let gr = format!("%f{}", gb + sub);
-                    let ur = format!("%f{}", ub + sub);
-                    if spec.epilogue_scales.has_input_scales() {
-                        let coff = ni * 8 + (sub & 1);
-                        body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
-                        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                        body.push(format!("@!%p_col_ok bra L_MSWSC_{mi}_{ni}_{sub};"));
-                        emit_apply_gated_input_scales_f32(
-                            &mut body, &gr, &ur, "%r_gcol", "%r_ldo",
-                            spec.epilogue_scales, b_col_ptr,
-                        );
-                        body.push(format!("L_MSWSC_{mi}_{ni}_{sub}:"));
-                    }
-                    if hooked.is_none() {
-                        emit_gated_pair_f32(
-                            &mut body,
-                            req.epilogue,
-                            req.output_dtype,
-                            &gr,
-                            &ur,
-                            &gr,
-                            spec.round_pre_act,
-                            req.accurate,
-                        );
-                    }
-                }
-            }
+            emit_fragment_gated_prepass(
+                &mut body,
+                (req, spec.epilogue_scales, spec.round_pre_act, hooked.is_none()),
+                (mi * n_atoms, eff_atoms),
+                "%r_cbase",
+                b_col_ptr,
+                &format!("L_MSWSC_{mi}"),
+            );
         }
         if req.output_dtype.is_block_quant() {
-            let group_span = if matches!(req.output_dtype, GemmOutputDType::NvFp4) { 2u32 } else { 4u32 };
-            let col_span = group_span * 8;
-            let n_blks = eff_atoms / group_span;
-            for blk in 0..n_blks {
-                body.push(format!("add.u32 %r_bcol_ep, %r_cbase_tile, {};", blk * col_span));
-                let mut r0_regs = Vec::with_capacity((group_span * 2) as usize);
-                let mut r1_regs = Vec::with_capacity((group_span * 2) as usize);
-                for sg in 0..group_span {
-                    let ni = blk * group_span + sg;
-                    let fb = (mi * n_atoms + ni) * 4;
-                    r0_regs.push(format!("%f{fb}"));
-                    r0_regs.push(format!("%f{}", fb + 1));
-                    r1_regs.push(format!("%f{}", fb + 2));
-                    r1_regs.push(format!("%f{}", fb + 3));
-                }
-                if hooked.is_some()
-                    || (!is_swiglu
-                        && (!matches!(req.epilogue, GemmEpilogue::Plain)
-                            || spec.epilogue_scales.has_input_scales()))
-                {
-                    for (row_reg, rok, regs, rtag, roff) in [
-                        ("%r_gr0", "%p_r0_ok", &r0_regs, "r0", 0u32),
-                        ("%r_gr1", "%p_r1_ok", &r1_regs, "r1", 2u32),
-                    ] {
-                        for sg in 0..(group_span as usize) {
-                            for sub in 0..2usize {
-                                let reg = &regs[sg * 2 + sub];
-                                let ni = blk * group_span + sg as u32;
-                                let up = format!("%f{}", (mi * n_atoms + ni + eff_atoms) * 4 + roff + sub as u32);
-                                let coff = sg * 8 + sub;
-                                body.push("add.u32 %r_gcol, %r_bcol_ep, %r_pr;".into());
-                                if coff > 0 {
-                                    body.push(format!("add.u32 %r_gcol, %r_gcol, {coff};"));
-                                }
-                                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                                body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                                body.push(format!("@!%p_store bra L_MMQE_{mi}_{blk}_{rtag}_{sg}_{sub};"));
-                                if !is_swiglu {
-                                    emit_apply_epilogue_input_scales_f32(
-                                        &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-                                    );
-                                }
-                                let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
-                                let element =
-                                    Element { row: row_reg, col: "%r_gcol", stored: row_reg, group: None, rows: "%r_M", cols: "%r_ldo" };
-                                let out = epilogue_element(
-                                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
-                                    res_ptr, None,
-                                );
-                                if out != *reg {
-                                    body.push(format!("mov.f32 {reg}, {out};"));
-                                }
-                                body.push(format!("L_MMQE_{mi}_{blk}_{rtag}_{sg}_{sub}:"));
-                            }
-                        }
-                    }
-                }
-                emit_quadlane_block_quantize_store(
-                    &mut body,
-                    &r0_regs,
-                    req.output_dtype,
-                    req.tiled_scales,
-                    req.accurate,
-                    "%rd_out",
-                    "%rd_os",
-                    out_tscale,
-                    "%r_gr0",
-                    "%p_r0_ok",
-                    "%r_bcol_ep",
-                    "%r_pr",
-                    "%r_ldo",
-                    &format!("mq0_{mi}_{blk}"),
-                );
-                emit_quadlane_block_quantize_store(
-                    &mut body,
-                    &r1_regs,
-                    req.output_dtype,
-                    req.tiled_scales,
-                    req.accurate,
-                    "%rd_out",
-                    "%rd_os",
-                    out_tscale,
-                    "%r_gr1",
-                    "%p_r1_ok",
-                    "%r_bcol_ep",
-                    "%r_pr",
-                    "%r_ldo",
-                    &format!("mq1_{mi}_{blk}"),
-                );
-            }
+            emit_fragment_block_quant_epilogue(
+                &mut body,
+                (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                (mi * n_atoms, eff_atoms),
+                "%r_cbase_tile",
+                (bias_ptr, res_ptr, b_col_ptr, out_tscale),
+                &format!("mq_{mi}"),
+            );
             continue;
         }
         if plain_pair && !atomic_split {
@@ -4381,55 +3894,35 @@ fn build_stage4_mma_sync(
             continue;
         }
         for ni in 0..eff_atoms {
-            let fb = (mi * n_atoms + ni) * 4;
-            for (rreg, rok, ri, coff, tag) in [
-                ("%r_gr0", "%p_r0_ok", fb, ni * 8, format!("L_ME0_{mi}_{ni}")),
-                ("%r_gr0", "%p_r0_ok", fb + 1, ni * 8 + 1, format!("L_ME1_{mi}_{ni}")),
-                ("%r_gr1", "%p_r1_ok", fb + 2, ni * 8, format!("L_ME2_{mi}_{ni}")),
-                ("%r_gr1", "%p_r1_ok", fb + 3, ni * 8 + 1, format!("L_ME3_{mi}_{ni}")),
-            ] {
-                let reg = format!("%f{ri}");
-                let up = format!("%f{}", ri + eff_atoms * 4);
-                body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                body.push(format!("@!%p_store bra {tag};"));
-                if !is_swiglu {
-                    emit_apply_epilogue_input_scales_f32(
-                        &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-                    );
-                }
-                let out = if is_swiglu && hooked.is_none() {
-                    reg
-                } else {
-                    let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
-                    let element = Element { row: rreg, col: "%r_gcol", stored: rreg, group: None, rows: "%r_M", cols: "%r_ldo" };
-                    epilogue_element(
-                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr, res_ptr,
-                        acc_in_ptr,
-                    )
-                };
-                if atomic_split {
-                    body.push(format!("mul.wide.u32 %rd_out_off, {rreg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_out_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
-                    body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
-                    body.push("add.u64 %rd_out_ptr, %rd_out, %rd_out_off;".into());
-                    body.push(format!("red.global.add.f32 [%rd_out_ptr], {out};"));
-                } else {
-                    crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
-                        &mut body,
-                        &out,
-                        req.output_dtype,
-                        ep_out_ptr,
-                        ("%rd_out_off", "%rd_out_ptr"),
-                        rreg,
-                        "%r_gcol",
-                        "%r_ldo",
-                    );
-                }
-                body.push(format!("{tag}:"));
-            }
+            emit_fragment_elem_quad(
+                &mut body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()),
+                ((mi * n_atoms + ni) * 4, eff_atoms * 4, ni * 8, true),
+                ("%r_gr0", "%r_gr1", "%r_cbase", "%r_ldo", "%r_M", "%r_ldo", None),
+                (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_ME_{mi}_{ni}_"),
+                |body, out, _, rreg, _, _| {
+                    if atomic_split {
+                        body.extend([
+                            format!("mul.wide.u32 %rd_out_off, {rreg}, %r_ldo;"),
+                            "cvt.u64.u32 %rd_out_ptr, %r_gcol;".into(),
+                            "add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into(),
+                            "shl.b64 %rd_out_off, %rd_out_off, 2;".into(),
+                            "add.u64 %rd_out_ptr, %rd_out, %rd_out_off;".into(),
+                            format!("red.global.add.f32 [%rd_out_ptr], {out};"),
+                        ]);
+                    } else {
+                        crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
+                            body,
+                            out,
+                            req.output_dtype,
+                            ep_out_ptr,
+                            ("%rd_out_off", "%rd_out_ptr"),
+                            rreg,
+                            "%r_gcol",
+                            "%r_ldo",
+                        );
+                    }
+                },
+            );
         }
     }
     if smem_v4_ep && plan.persistent {
@@ -4486,6 +3979,7 @@ fn build_stage4_mma_sync(
                 "%r_kcoord",
                 "%r_arow",
                 "%r_bcol",
+                "%rd_tmap_b",
                 tma_up(spec.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
                 pbar,
                 a_region,
@@ -4507,11 +4001,7 @@ fn build_stage4_mma_sync(
     }
 
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -4633,19 +4123,11 @@ fn build_stage4_mma_sync(
         }
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_ctas_per_sm),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(min_ctas_per_sm), (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1])), Some("smem_pool".into()),
+        reg_decls, crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Emits a complete, hardware-certified Stage 4 dense/persistent GEMM kernel across `sm_80`..`sm_120a`.
@@ -4726,6 +4208,108 @@ fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>)
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct DenseTile {
+    distribution: Distribution,
+    stages: u32,
+    use_tma_store: bool,
+    columns: u32,
+}
+
+fn dense_tile(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> Option<DenseTile> {
+    let req = spec.req;
+    if !matches!(launch, Launch::Whole) || !hooks.is_empty() || spec.b_parts != 1
+        || req.accumulate || req.accurate || req.uses_pdl || req.uses_clc || spec.epilogue_scales.any()
+        || plan.splits != 1 || !plan.uses_tma || !plan.b_uses_tma || plan.stages < 2
+        || !matches!(req.kind, GemmKernelKind::Dense) || !matches!(req.scale_mode, GemmScaleMode::None)
+        || !matches!(req.epilogue, GemmEpilogue::Plain)
+        || !matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32)
+    {
+        return None;
+    }
+    let wide = super::plan::is_blackwell_wide_n_2subtile(req, plan);
+    let (distribution, rows, columns, peers) = match plan.exec_family() {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem if plan.uses_cta_group_2 && matches!(plan.cluster_ctas, 2 | 4)
+            && !super::plan::is_blackwell_dense_swapped_ab(req, plan)
+            && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
+            && (wide || (matches!(plan.tile_m, 128 | 256) && matches!(plan.tile_n, 128 | 192 | 256))) =>
+        {
+            let local_rows = plan.tile_m / 2;
+            (Distribution::SplitColumns { local_rows, group: 2, available_columns: facts.max_tmem_columns },
+                local_rows, plan.tile_n / 2, plan.blackwell_a_mcast_peers())
+        }
+        NvidiaIsaFamily::HopperWgmmaTma if !plan.pingpong && plan.warpgroups == 2
+            && plan.tile_m == 128 * plan.cluster_ctas && matches!(plan.cluster_ctas, 1 | 2)
+            && matches!(plan.tile_n, 128 | 192 | 256) && req.m >= plan.tile_m
+            && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) =>
+        {
+            (Distribution::Cooperative, 128, plan.tile_n, 1)
+        }
+        _ => return None,
+    };
+    let units = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n * peers));
+    let waves = if plan.persistent { units.div_ceil(u64::from(plan.active_ctas / plan.cluster_ctas)) } else { 1 };
+    let steps = waves * u64::from(req.k.div_ceil(plan.tile_k));
+    if !wide && steps < 2 {
+        return None;
+    }
+    let stages = u64::from(plan.stages).min(steps.max(2)) as u32;
+    let input_bytes = u64::from(rows + columns) * u64::from(plan.tile_k) * u64::from(req.dtype.element_bits() / 8);
+    let output_bytes = u64::from(req.n) * u64::from(super::epilogue::epilogue_side_elem_bytes(req.output_dtype));
+    let ring = u64::from(stages) * input_bytes;
+    let cooperative = matches!(distribution, Distribution::Cooperative);
+    let needed = if cooperative {
+        ring.next_multiple_of(1024) + 16_384 + 512
+    } else {
+        ring + 2_048 + if rows == 64 { 16_384 } else { 8_192 }
+    };
+    let use_tma_store = output_bytes >= 128 && output_bytes.is_multiple_of(16) && needed <= u64::from(facts.max_smem_bytes);
+    (!cooperative || use_tma_store).then_some(DenseTile { distribution, stages, use_tma_store, columns })
+}
+
+fn lower_dense_tile(
+    tile: DenseTile, spec: Stage4GemmSpec, plan: GemmLaunchPlan, name: String,
+) -> Result<LoweredSchedule, EmitError<GemmPlanError>> {
+    let dtype = super::specialized::mma_to_scalar(spec.req.dtype)?;
+    let prog = build_cluster_product(ClusterProduct {
+        name,
+        dims: [spec.req.m, spec.req.n, spec.req.k].map(u64::from),
+        distribution: tile.distribution,
+        tile_n: plan.tile_n,
+        tile_k: plan.tile_k,
+        stages: tile.stages,
+        cluster_x: plan.cluster_ctas,
+        dtype,
+        out_dtype: super::specialized::out_to_scalar(spec.req.output_dtype)?,
+        swizzles: super::specialized::input_swizzles(dtype, [plan.tile_k, if spec.b_kn { tile.columns } else { plan.tile_k }]),
+        use_tma_store: tile.use_tma_store,
+        b_kn: spec.b_kn,
+        grid_remap: GridRemap::SwizzleGroup { group_x: plan.grid_block_n.max(1) },
+        persistent_workers: plan.persistent.then_some(plan.active_ctas / plan.cluster_ctas),
+    }).map_err(|e| EmitError::Internal(format!("cluster product: {e:?}")))?;
+    let mut lowered = NvidiaPtxLowerer
+        .lower_tiled(&prog, &spec.target_sm)
+        .map_err(|e| EmitError::Internal(format!("lower dense product: {e:?}")))?;
+    let b_n_dim = u8::from(spec.b_kn);
+    if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
+        ret0.dims = [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ];
+    }
+    lowered.abi.validate_self().map_err(EmitError::Internal)?;
+    Ok(lowered)
+}
+
 /// The whole product, or the sums feeding `finish`, of the admitted dense product `spec` (`admit_dense`) planned on a
 /// target of `facts`: the kernel its request costs least on (`cheapest_gemm_request_for_layout`).
 fn plan_dense(
@@ -4747,7 +4331,15 @@ fn plan_dense(
         if super::plan::is_blackwell_dense_swapped_ab(spec.req, *plan) && hooks.epilogue.is_some() {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
+        if super::plan::is_blackwell_wide_n_2subtile(spec.req, *plan)
+            && dense_tile(spec, *plan, facts, hooks, launch).is_none()
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         let ef = plan.exec_family();
+        if !plain_parted_bs_admitted(spec.b_parts, spec.req, ef, *plan) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         hooks.sums_on(ef, plan, spec.req)?;
         if matches!(
             ef,
@@ -4837,8 +4429,14 @@ fn plan_dense(
         ep_tag,
     );
     let narrow_ep = super::ring::blackwell_epilogue_narrow(spec.req, plan);
+    let tiled = dense_tile(spec, plan, facts, hooks, launch);
+    let tiled_wn_tag = if tiled.is_some() {
+        format!("_twn_{}x{}x{}", spec.req.m, spec.req.n, spec.req.k)
+    } else {
+        String::new()
+    };
     let spec_key = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -4857,6 +4455,7 @@ fn plan_dense(
         },
         cl_tag,
         geom_tag,
+        tiled_wn_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.input_tiled_scales { "_its" } else { "" },
@@ -4875,6 +4474,28 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
+    if let Some(tile) = tiled {
+        let lowered = lower_dense_tile(tile, spec, plan, kernel_name)?;
+        let mut plan_mut = plan;
+        plan_mut.smem_bytes = lowered.smem_bytes;
+        plan_mut.tmem_columns = lowered.peak_tmem_columns;
+        plan_mut.threads_per_block = lowered.abi.required_block[0];
+        let mut plan_abi = lowered.abi;
+        plan_abi.ptx_blake3 = [0u8; 32];
+        plan_abi.starts = Default::default();
+        return Ok(PlannedGemmKernel {
+            target_sm: spec.target_sm,
+            isa_plan,
+            launch_plan: Some(plan_mut),
+            exec_family,
+            b_kn_swz,
+            tmem_columns: lowered.peak_tmem_columns,
+            threads_per_block: plan_mut.threads_per_block,
+            formal_abi: plan_abi,
+            kernel_name: lowered.kernel.name,
+            params: lowered.kernel.params,
+        });
+    }
     let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, (launch, false))?;
     Ok(PlannedGemmKernel::for_plan(
         spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
@@ -4937,6 +4558,13 @@ fn emit_dense(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
+    if !ordered_planes && let Some(tile) = dense_tile(spec, plan, facts, hooks, Launch::Whole) {
+        let lowered = lower_dense_tile(tile, spec, plan, kernel_name)?;
+        return certify_kernel(
+            Emitter::PersistentGemm, facts, planned.isa_plan,
+            lowered.peak_tmem_columns, lowered.kernel, lowered.abi,
+        );
+    }
     let mut kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, ordered_planes, kernel_name, params, hooks)
@@ -5371,368 +4999,23 @@ pub fn emit_stage4_gemm_pair_for(
         GridDimRule::Fixed(n) => n.max(1),
         _ => 1,
     };
-    let kernel = build_dense_finish(spec, hooks, threads_per_block, col_blocks, ordered_splits, kernel_name, params);
+    let kernel = build_gemm_split_finish_kernel(
+        SplitFinishMode::Dense {
+            req: spec.req,
+            scales: spec.epilogue_scales,
+            b_parts: spec.b_parts,
+            round_pre_act: spec.round_pre_act,
+            col_blocks,
+            ordered_splits,
+            vec4: finish_vectorized_v4(spec, hooks),
+        },
+        hooks,
+        threads_per_block,
+        kernel_name,
+        params,
+    );
     let finish = certify_kernel(Emitter::PersistentGemm, facts, isa_plan, 0, kernel, formal_abi)?;
     Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch }))
-}
-
-/// The finish of a dense product's split sums (`SplitPair`): `col_blocks` blocks per output row,
-/// each with `threads` threads (`finish_geometry`) walking columns side by side (4 elements per
-/// thread on plain aligned BF16/F16/F32 via `ld.global.v4.f32` + `st.global.v2.b32`/`v4.f32`).
-/// When `ordered_splits > 1`, reduces `[ordered_splits, M, N]` planes in strict ascending order
-/// `0..ordered_splits` before running the epilogue.
-fn build_dense_finish(
-    spec: Stage4GemmSpec,
-    hooks: Hooks<'_>,
-    threads: u32,
-    col_blocks: u32,
-    ordered_splits: u32,
-    kernel_name: String,
-    params: Vec<PtxParam>,
-) -> PtxKernel {
-    let req = spec.req;
-    let scales = spec.epilogue_scales;
-    let gated = req.epilogue.is_gated_packed();
-    let hooked = hooks.epilogue();
-    let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
-    let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
-    let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
-    let mut body: Vec<String> = Vec::with_capacity(96);
-    emit_load_epilogue_scales(&mut body, scales, false);
-    let buffers = [
-        (Some("%rd_sums"), "p_sums"),
-        (bias_ptr, "p_bias"),
-        (res_ptr, "p_residual"),
-        (acc_in_ptr, "p_acc_in"),
-        (Some("%rd_out"), "p_out"),
-    ];
-    for (register, param) in buffers {
-        if let Some(register) = register {
-            body.push(format!("ld.param.u64 {register}, [{param}];"));
-            body.push(format!("cvta.to.global.u64 {register}, {register};"));
-        }
-    }
-    if let Some(hooked) = &hooked {
-        hooked.loads(&mut body);
-    }
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_N, [p_n];".into());
-    emit_gated_rows(&mut body, gated, spec.b_parts);
-    let quantized = req.output_dtype.is_block_quant();
-    let out_tscale = matches!(req.output_dtype, GemmOutputDType::NvFp4).then_some("%f_otscale");
-    if quantized {
-        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
-        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
-        if out_tscale.is_some() && !scales.has_out_tensor_scale_buf {
-            body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
-        }
-    }
-    body.push("mov.u32 %r_row, %ctaid.x;".into());
-    if ordered_splits > 1 {
-        body.push("mul.wide.u32 %rd_plane_stride, %r_M, %r_N;".into());
-        body.push("shl.b64 %rd_plane_stride, %rd_plane_stride, 2;".into());
-    }
-    let stride = threads * col_blocks;
-    let out_cols = req.n / (1 + u32::from(gated));
-    let vec4 = finish_vectorized_v4(spec, hooks);
-    let work_cols = if vec4 { out_cols / 4 } else { out_cols };
-    let exact_iters = (col_blocks > 1 && work_cols.is_multiple_of(stride)).then_some(work_cols / stride);
-    if vec4 {
-        if col_blocks > 1 {
-            body.extend([
-                "mov.u32 %r_qtmp, %ctaid.y;".into(),
-                "mov.u32 %r_col, %tid.x;".into(),
-                format!("mad.lo.u32 %r_col, %r_qtmp, {threads}, %r_col;"),
-            ]);
-        } else {
-            body.push("mov.u32 %r_col, %tid.x;".into());
-        }
-        body.push("shl.b32 %r_col, %r_col, 2;".into());
-        match exact_iters {
-            Some(1) => {}
-            Some(iters) => {
-                body.extend([
-                    "mov.u32 %r_col_stride, 0;".into(),
-                    "L_COLUMN:".into(),
-                    format!("setp.ge.u32 %p_oob, %r_col_stride, {iters};"),
-                    "@%p_oob bra L_EXIT;".into(),
-                ]);
-            }
-            None => {
-                body.extend([
-                    "L_COLUMN:".into(),
-                    "setp.ge.u32 %p_oob, %r_col, %r_ldo;".into(),
-                    "@%p_oob bra L_EXIT;".into(),
-                ]);
-            }
-        }
-        body.extend([
-            "mul.wide.u32 %rd_off, %r_row, %r_N;".into(),
-            "cvt.u64.u32 %rd_ptr, %r_col;".into(),
-            "add.u64 %rd_off, %rd_off, %rd_ptr;".into(),
-            "shl.b64 %rd_ptr, %rd_off, 2;".into(),
-            "add.u64 %rd_ptr, %rd_sums, %rd_ptr;".into(),
-            "ld.global.v4.f32 {%f_g, %f_u, %f_ep_tmp, %f_ep_tmp2}, [%rd_ptr];".into(),
-        ]);
-        if ordered_splits > 1 {
-            body.extend([
-                "mov.u32 %r_sp, 1;".into(),
-                "L_SP_V4:".into(),
-                "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                "ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ptr];".into(),
-                "add.f32 %f_g, %f_g, %f_v0;".into(),
-                "add.f32 %f_u, %f_u, %f_v1;".into(),
-                "add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into(),
-                "add.f32 %f_ep_tmp2, %f_ep_tmp2, %f_v3;".into(),
-                "add.u32 %r_sp, %r_sp, 1;".into(),
-                format!("setp.lt.u32 %p_sp, %r_sp, {ordered_splits};"),
-                "@%p_sp bra L_SP_V4;".into(),
-            ]);
-        }
-        let out_shift = if matches!(req.output_dtype, GemmOutputDType::F32) { 2 } else { 1 };
-        body.push(format!("shl.b64 %rd_ep_off, %rd_off, {out_shift};"));
-        if matches!(req.epilogue, GemmEpilogue::ResidualAdd) {
-            body.push("add.u64 %rd_ep_ptr, %rd_res, %rd_ep_off;".into());
-            match req.output_dtype {
-                GemmOutputDType::F32 => {
-                    body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ep_ptr];".into());
-                }
-                GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
-                    let unpack = if matches!(req.output_dtype, GemmOutputDType::F16) {
-                        "cvt.f32.f16"
-                    } else {
-                        "cvt.f32.bf16"
-                    };
-                    body.extend([
-                        "ld.global.v2.b32 {%b_qf16x2, %b_qpair}, [%rd_ep_ptr];".into(),
-                        format!("mov.b32 {{%h0, %h1}}, %b_qf16x2; {unpack} %f_v0, %h0; {unpack} %f_v1, %h1;"),
-                        format!("mov.b32 {{%h0, %h1}}, %b_qpair; {unpack} %f_v2, %h0; {unpack} %f_v3, %h1;"),
-                    ]);
-                }
-                _ => unreachable!("finish_vectorized_v4 only admits F32/Bf16/F16"),
-            }
-            body.extend([
-                "add.f32 %f_g, %f_g, %f_v0;".into(),
-                "add.f32 %f_u, %f_u, %f_v1;".into(),
-                "add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into(),
-                "add.f32 %f_ep_tmp2, %f_ep_tmp2, %f_v3;".into(),
-            ]);
-        }
-        body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-        match req.output_dtype {
-            GemmOutputDType::F32 => {
-                body.push("st.global.v4.f32 [%rd_ep_ptr], {%f_g, %f_u, %f_ep_tmp, %f_ep_tmp2};".into());
-            }
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
-                let pack = if matches!(req.output_dtype, GemmOutputDType::F16) {
-                    "cvt.rn.f16x2.f32"
-                } else {
-                    "cvt.rn.bf16x2.f32"
-                };
-                body.extend([
-                    format!("{pack} %b_qf16x2, %f_u, %f_g;"),
-                    format!("{pack} %b_qpair, %f_ep_tmp2, %f_ep_tmp;"),
-                    "st.global.v2.b32 [%rd_ep_ptr], {%b_qf16x2, %b_qpair};".into(),
-                ]);
-            }
-            _ => unreachable!("finish_vectorized_v4 only admits F32/Bf16/F16"),
-        }
-        match exact_iters {
-            Some(1) => body.push("ret;".into()),
-            Some(_) => {
-                body.extend([
-                    format!("add.u32 %r_col, %r_col, {};", stride * 4),
-                    "add.u32 %r_col_stride, %r_col_stride, 1;".into(),
-                    "bra L_COLUMN;".into(),
-                    "L_EXIT:".into(),
-                    "ret;".into(),
-                ]);
-            }
-            None => {
-                body.extend([
-                    format!("add.u32 %r_col, %r_col, {};", stride * 4),
-                    "bra L_COLUMN;".into(),
-                    "L_EXIT:".into(),
-                    "ret;".into(),
-                ]);
-            }
-        }
-    } else {
-        if col_blocks > 1 {
-            body.extend([
-                "mov.u32 %r_qtmp, %ctaid.y;".into(),
-                "mov.u32 %r_col, %tid.x;".into(),
-                format!("mad.lo.u32 %r_col, %r_qtmp, {threads}, %r_col;"),
-            ]);
-        } else {
-            body.push("mov.u32 %r_col, %tid.x;".into());
-        }
-        match exact_iters {
-            Some(1) => {
-                if quantized {
-                    body.push("setp.eq.u32 %p_in, %r_col, %r_col;".into());
-                }
-            }
-            Some(iters) => {
-                body.extend([
-                    "mov.u32 %r_col_stride, 0;".into(),
-                    "L_COLUMN:".into(),
-                    format!("setp.ge.u32 %p_oob, %r_col_stride, {iters};"),
-                    "@%p_oob bra L_EXIT;".into(),
-                ]);
-                if quantized {
-                    body.push("setp.eq.u32 %p_in, %r_col, %r_col;".into());
-                }
-            }
-            None => {
-                body.push("L_COLUMN:".into());
-                if quantized {
-                    body.push("and.b32 %r_wcol, %r_col, 0xFFFFFFE0;".into());
-                    body.push("setp.ge.u32 %p_oob, %r_wcol, %r_ldo;".into());
-                    body.push("@%p_oob bra L_EXIT;".into());
-                    body.push("setp.lt.u32 %p_in, %r_col, %r_ldo;".into());
-                    body.push("@!%p_in bra L_NO_VALUE;".into());
-                } else {
-                    body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
-                    body.push("@%p_oob bra L_EXIT;".into());
-                }
-            }
-        }
-        body.push("mul.wide.u32 %rd_off, %r_row, %r_N;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_sums, %rd_off;".into());
-        body.push("ld.global.f32 %f_g, [%rd_ptr];".into());
-        let b_col_ptr = scales.has_b_column_scales.then_some("%rd_b_col_s");
-        let lanes: &[&str] = if gated {
-            body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
-            body.push("add.u64 %rd_uptr, %rd_ptr, %rd_off;".into());
-            body.push("ld.global.f32 %f_u, [%rd_uptr];".into());
-            if ordered_splits > 1 {
-                body.extend([
-                    "mov.u32 %r_sp, 1;".into(),
-                    "L_SP_G:".into(),
-                    "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                    "add.u64 %rd_uptr, %rd_uptr, %rd_plane_stride;".into(),
-                    "ld.global.f32 %f_v0, [%rd_ptr];".into(),
-                    "ld.global.f32 %f_v1, [%rd_uptr];".into(),
-                    "add.f32 %f_g, %f_g, %f_v0;".into(),
-                    "add.f32 %f_u, %f_u, %f_v1;".into(),
-                    "add.u32 %r_sp, %r_sp, 1;".into(),
-                    format!("setp.lt.u32 %p_sp, %r_sp, {ordered_splits};"),
-                    "@%p_sp bra L_SP_G;".into(),
-                ]);
-            }
-            emit_apply_gated_input_scales_f32(&mut body, "%f_g", "%f_u", "%r_col", "%r_ldo", scales, b_col_ptr);
-            &["%f_g", "%f_u"]
-        } else {
-            if ordered_splits > 1 {
-                body.extend([
-                    "mov.u32 %r_sp, 1;".into(),
-                    "L_SP_S:".into(),
-                    "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                    "ld.global.f32 %f_v0, [%rd_ptr];".into(),
-                    "add.f32 %f_g, %f_g, %f_v0;".into(),
-                    "add.u32 %r_sp, %r_sp, 1;".into(),
-                    format!("setp.lt.u32 %p_sp, %r_sp, {ordered_splits};"),
-                    "@%p_sp bra L_SP_S;".into(),
-                ]);
-            }
-            emit_apply_epilogue_input_scales_f32(&mut body, "%f_g", "%r_col", scales, b_col_ptr);
-            &["%f_g"]
-        };
-        let element = Element { row: "%r_row", col: "%r_col", stored: "%r_row", group: None, rows: "%r_M", cols: "%r_ldo" };
-        let out = epilogue_element(
-            &mut body,
-            req,
-            spec.round_pre_act,
-            hooked.as_ref(),
-            lanes,
-            element,
-            None,
-            bias_ptr,
-            res_ptr,
-            acc_in_ptr,
-        );
-        if quantized {
-            body.push(format!("mov.f32 %f_qv, {out};"));
-            if exact_iters.is_none() {
-                body.push("bra L_VALUED;".into());
-                body.push("L_NO_VALUE:".into());
-                body.push("mov.f32 %f_qv, 0f00000000;".into());
-                body.push("L_VALUED:".into());
-            }
-            emit_warp_block_quantize_store(
-                &mut body,
-                "%f_qv",
-                req.output_dtype,
-                req.tiled_scales,
-                req.accurate,
-                ("%rd_out", "%rd_os"),
-                out_tscale,
-                ("%r_row", "%r_col", "%r_ldo"),
-                "%p_in",
-            );
-        } else {
-            emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_col", "%r_ldo");
-        }
-        match exact_iters {
-            Some(1) => body.push("ret;".into()),
-            Some(_) => {
-                body.extend([
-                    format!("add.u32 %r_col, %r_col, {stride};"),
-                    "add.u32 %r_col_stride, %r_col_stride, 1;".into(),
-                    "bra L_COLUMN;".into(),
-                    "L_EXIT:".into(),
-                    "ret;".into(),
-                ]);
-            }
-            None => {
-                body.extend([
-                    format!("add.u32 %r_col, %r_col, {stride};"),
-                    "bra L_COLUMN;".into(),
-                    "L_EXIT:".into(),
-                    "ret;".into(),
-                ]);
-            }
-        }
-    }
-
-    let reg_decls = vec![
-        PtxRegDecl::named(
-            PtxType::Pred,
-            &["%p_oob", "%p_sp", "%p_sig_zero", "%p_in", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"],
-        ),
-        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair", "%r_pk0", "%r_pk1"]),
-        PtxRegDecl::named(
-            PtxType::U32,
-            &[
-                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_col_stride", "%r_wcol", "%r_cvt",
-                "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
-                "%r_qnblks", "%r_st0", "%r_st1", "%r_sp",
-            ],
-        ),
-        PtxRegDecl::named(
-            PtxType::U64,
-            &[
-                "%rd_sums", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_b_col_s", "%rd_off",
-                "%rd_ptr", "%rd_uptr", "%rd_plane_stride", "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
-            ],
-        ),
-        PtxRegDecl::named(
-            PtxType::F32,
-            &[
-                "%f_g", "%f_u", "%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_ab_ts", "%f_otscale", "%f_ep_tmp",
-                "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
-                "%f_qv", "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qdec", "%f_qden", "%f_qodd",
-            ],
-        ),
-    ];
-    crate::codegen::gemm::epilogue::finish_ptx_kernel(kernel_name, params, threads, reg_decls, body)
 }
 
 /// Plans a single-kernel fused 2-slice residual NVFP4 Blackwell `tcgen05` GEMM

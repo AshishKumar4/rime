@@ -20,6 +20,12 @@
   [{"type": "f32", "bits": 32, "basic": "float"},
    {"type": "f32", "bits": 32, "basic": "float"}],
   "compare": null},
+ {"result": {"type": "f32", "bits": 32, "basic": "float"},
+  "opcode": "add.rn.f32",
+  "inputs":
+  [{"type": "f32", "bits": 32, "basic": "float"},
+   {"type": "f32", "bits": 32, "basic": "float"}],
+  "compare": null},
  {"result": {"type": "f32x2", "bits": 64, "basic": "format"},
   "opcode": "add.rn.f32x2",
   "inputs":
@@ -960,6 +966,12 @@
   "compare": null},
  {"result": {"type": "f32", "bits": 32, "basic": "float"},
   "opcode": "sub.f32",
+  "inputs":
+  [{"type": "f32", "bits": 32, "basic": "float"},
+   {"type": "f32", "bits": 32, "basic": "float"}],
+  "compare": null},
+ {"result": {"type": "f32", "bits": 32, "basic": "float"},
+  "opcode": "sub.rn.f32",
   "inputs":
   [{"type": "f32", "bits": 32, "basic": "float"},
    {"type": "f32", "bits": 32, "basic": "float"}],

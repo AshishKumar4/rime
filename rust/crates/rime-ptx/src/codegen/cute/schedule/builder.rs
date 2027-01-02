@@ -1,0 +1,958 @@
+//! Typed launch parameters, view placement, and schedule construction.
+
+use std::collections::BTreeMap;
+
+use rime_cute::CopyAtom;
+use rime_facts::TargetSm;
+use rime_schedule::ir::{
+    BarrierId, BarrierSpec, BufferId, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
+    PrecisionMode, RingId, RingSpec, RoleId, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope,
+    TensorView,
+};
+use rime_schedule::physical_layout::{
+    PhysicalSmemLayout, SmemOverlaySlab, SmemSlabMember, TmemSlicePlacement,
+};
+use rime_schedule::tile_graph::{
+    FragmentMap, DrainMode, GridAxis, GridRemap, LoopDomain, ReduceKind, TileDimMap,
+    TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
+};
+
+use super::{BoundGmemView, plan_tiled_schedule_smem};
+use crate::codegen::abi::{
+    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
+    FormalScratchSpec, GridDimRule, ScalarParamRule, FormalTmaExpectation,
+};
+use crate::codegen::cute;
+use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode};
+use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
+
+/// Form the launch from the verified block and any explicitly requested residency and cluster.
+/// The body owns its audit samples and synchronization evidence.
+pub(crate) fn block_kernel(
+    name: String,
+    params: Vec<PtxParam>,
+    block: [u32; 3],
+    (minnctapersm, reqnctapercluster): (Option<u32>, Option<[u32; 3]>),
+    extern_shared_sym: Option<String>,
+    reg_decls: Vec<crate::codegen::ir::PtxRegDecl>,
+    body: crate::codegen::inst::PtxBody,
+) -> crate::codegen::ir::PtxKernel {
+    crate::codegen::ir::PtxKernel {
+        name, params,
+        directives: crate::codegen::ir::KernelDirectives {
+            reqntid: Some(block), maxntid: None, minnctapersm, reqnctapercluster,
+        },
+        extern_shared_sym, reg_decls, body,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct KernelAbiBuilder {
+    pub params: Vec<PtxParam>,
+    pub param_roles: Vec<FormalParamRole>,
+    pub scalar_rules: Vec<ScalarParamRule>,
+    pub arg_specs: Vec<FormalBufferSpec>,
+    pub ret_specs: Vec<FormalBufferSpec>,
+    pub scratch_specs: Vec<FormalScratchSpec>,
+    pub tma_expectations: Vec<FormalTmaExpectation>,
+    pub allowed_aliases: Vec<AliasRule>,
+}
+
+pub(crate) fn buf_spec(dtype_mask: u16, rank: u8, dims: [DimConstraint; 5]) -> FormalBufferSpec {
+    FormalBufferSpec { dtype_mask, rank: Some(rank), dims, same_dtype_as_arg: None }
+}
+
+pub(crate) fn buf_spec_1d(dtype_mask: u16, d0: DimConstraint) -> FormalBufferSpec {
+    let a = DimConstraint::AnyPos;
+    buf_spec(dtype_mask, 1, [d0, a, a, a, a])
+}
+
+pub(crate) fn buf_spec_2d(
+    dtype_mask: u16,
+    d0: DimConstraint,
+    d1: DimConstraint,
+) -> FormalBufferSpec {
+    let a = DimConstraint::AnyPos;
+    buf_spec(dtype_mask, 2, [d0, d1, a, a, a])
+}
+
+pub(crate) fn buf_spec_3d(
+    dtype_mask: u16,
+    d0: DimConstraint,
+    d1: DimConstraint,
+    d2: DimConstraint,
+) -> FormalBufferSpec {
+    let a = DimConstraint::AnyPos;
+    buf_spec(dtype_mask, 3, [d0, d1, d2, a, a])
+}
+
+pub(crate) fn buf_spec_4d(
+    dtype_mask: u16,
+    d0: DimConstraint,
+    d1: DimConstraint,
+    d2: DimConstraint,
+    d3: DimConstraint,
+) -> FormalBufferSpec {
+    buf_spec(dtype_mask, 4, [d0, d1, d2, d3, DimConstraint::AnyPos])
+}
+
+pub(crate) fn buf_spec_slice(dtype_mask: u16, dims: &[DimConstraint]) -> FormalBufferSpec {
+    buf_spec(
+        dtype_mask,
+        dims.len() as u8,
+        std::array::from_fn(|i| dims.get(i).copied().unwrap_or(DimConstraint::AnyPos)),
+    )
+}
+
+impl KernelAbiBuilder {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            params: Vec::with_capacity(cap),
+            param_roles: Vec::with_capacity(cap),
+            scalar_rules: Vec::with_capacity(cap),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn push_ptr_param(&mut self, name: impl Into<String>, role: FormalParamRole) {
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        self.param_roles.push(role);
+        self.scalar_rules.push(ScalarParamRule::Any);
+    }
+
+    pub(crate) fn push_tma_param(
+        &mut self,
+        name: &str,
+        role: FormalParamRole,
+        mut tma: FormalTmaExpectation,
+    ) {
+        tma.param_index = self.params.len() as u8;
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::TensorMap });
+        self.param_roles.push(role);
+        self.scalar_rules.push(ScalarParamRule::Any);
+        self.tma_expectations.push(tma);
+    }
+
+    pub(crate) fn push_tma_clone_param(&mut self, name: &str, arg_idx: u8, template_idx: usize) {
+        let tma = self.tma_expectations[template_idx];
+        self.push_tma_param(name, FormalParamRole::TmaInput(arg_idx), tma);
+    }
+
+    pub(crate) fn push_device_arg(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u8 {
+        let idx = self.arg_specs.len() as u8;
+        self.push_ptr_param(name, FormalParamRole::DeviceArg(idx));
+        self.arg_specs.push(spec);
+        idx
+    }
+
+    pub(crate) fn push_scratch(&mut self, name: impl Into<String>, spec: FormalScratchSpec) {
+        let idx = self.scratch_specs.len() as u8;
+        self.push_ptr_param(name, FormalParamRole::Scratch(idx));
+        self.scratch_specs.push(spec);
+    }
+
+    pub(crate) fn push_ret(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u8 {
+        let idx = self.ret_specs.len() as u8;
+        self.push_ptr_param(name, FormalParamRole::DeviceRet(idx));
+        self.ret_specs.push(spec);
+        idx
+    }
+
+    pub(crate) fn push_scalar_u32(&mut self, name: impl Into<String>, rule: ScalarParamRule) {
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        self.param_roles.push(FormalParamRole::ScalarU32);
+        self.scalar_rules.push(rule);
+    }
+
+    pub(crate) fn push_scalar_u32s(&mut self, entries: &[(&str, ScalarParamRule)]) {
+        for &(name, rule) in entries {
+            self.push_scalar_u32(name, rule);
+        }
+    }
+
+    pub(crate) fn push_scalar_f32(&mut self, name: &str, rule: ScalarParamRule) {
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::F32) });
+        self.param_roles.push(FormalParamRole::ScalarF32);
+        self.scalar_rules.push(rule);
+    }
+
+    pub(crate) fn buf_spec(mask: u16, dims: &[DimConstraint], same_dtype_as_arg: Option<u8>) -> FormalBufferSpec {
+        FormalBufferSpec { same_dtype_as_arg, ..buf_spec_slice(mask, dims) }
+    }
+
+    pub(crate) fn arg(
+        &mut self,
+        name: impl Into<String>,
+        dtype_mask: u16,
+        dims: &[DimConstraint],
+        same_dtype_as_arg: Option<u8>,
+    ) -> u8 {
+        self.push_device_arg(name, Self::buf_spec(dtype_mask, dims, same_dtype_as_arg))
+    }
+
+    pub(crate) fn ret(
+        &mut self,
+        name: impl Into<String>,
+        dtype_mask: u16,
+        dims: &[DimConstraint],
+        same_dtype_as_arg: Option<u8>,
+    ) -> u8 {
+        self.push_ret(name, Self::buf_spec(dtype_mask, dims, same_dtype_as_arg))
+    }
+
+    pub(crate) fn alias(&mut self, arg_index: u8, ret_index: u8, required: bool) {
+        self.allowed_aliases.push(AliasRule { arg_index, ret_index, required });
+    }
+
+    pub(crate) fn build_abi(
+        self,
+        threads: u32,
+        grid: [GridDimRule; 3],
+        smem_bytes: u32,
+    ) -> (Vec<PtxParam>, FormalKernelAbi) {
+        self.finish((threads, 1, grid, smem_bytes), false, vec![])
+    }
+
+    pub(crate) fn push_acc_in(&mut self, spec: FormalBufferSpec, required: bool) -> u8 {
+        let idx = self.push_device_arg("p_acc_in", spec);
+        self.alias(idx, 0, required);
+        idx
+    }
+
+    pub(crate) fn finish(
+        self,
+        (block, cluster, grid_rules, smem_bytes): (u32, u32, [GridDimRule; 3], u32),
+        subbyte_fp4: bool,
+        zeroed_ret_indices: Vec<u8>,
+    ) -> (Vec<PtxParam>, FormalKernelAbi) {
+        let abi = FormalKernelAbi {
+            param_roles: self.param_roles,
+            scalar_rules: self.scalar_rules,
+            arg_specs: self.arg_specs,
+            ret_specs: self.ret_specs,
+            scratch_specs: self.scratch_specs,
+            allowed_aliases: self.allowed_aliases,
+            zeroed_ret_indices,
+            required_block: [block, 1, 1],
+            required_cluster: [cluster, 1, 1],
+            grid_rules,
+            smem_bytes,
+            subbyte_fp4,
+            tma_expectations: self.tma_expectations,
+            starts: Default::default(),
+            ptx_blake3: [0u8; 32],
+        };
+        (self.params, abi)
+    }
+}
+
+pub(crate) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
+    body.push(format!("ld.param.u64 {reg}, [{param}];"));
+    body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
+}
+
+pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
+    for &(reg, param) in pairs {
+        emit_load_global_ptr(body, reg, param);
+    }
+}
+
+pub(crate) fn emit_load_tma_map(body: &mut Vec<String>, reg: &str, param: &str) {
+    body.push(format!("mov.u64 {reg}, {param};"));
+    body.push(format!("cvta.param.u64 {reg}, {reg};"));
+}
+
+pub(crate) fn emit_load_tma_or_ptr(
+    body: &mut Vec<String>,
+    use_tma: bool,
+    (tma_reg, tma_param): (&str, &str),
+    (ptr_reg, ptr_param): (&str, &str),
+) {
+    if use_tma {
+        emit_load_tma_map(body, tma_reg, tma_param);
+    } else {
+        emit_load_global_ptr(body, ptr_reg, ptr_param);
+    }
+}
+
+pub(crate) fn emit_load_u32_params(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
+    for &(reg, param) in pairs {
+        body.push(format!("ld.param.u32 {reg}, [{param}];"));
+    }
+}
+
+pub(crate) fn emit_kbytes_from_k(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    k_reg: &str,
+    dst: &str,
+) {
+    if dtype.is_block_scaled_fp4() {
+        body.push(format!("shr.u32 {dst}, {k_reg}, 1;"));
+    } else {
+        let shift = match dtype {
+            MmaDType::Tf32 => 2u32,
+            MmaDType::Bf16 | MmaDType::F16 => 1u32,
+            _ => 0u32,
+        };
+        if shift > 0 {
+            body.push(format!("shl.b32 {dst}, {k_reg}, {shift};"));
+        } else {
+            body.push(format!("mov.u32 {dst}, {k_reg};"));
+        }
+    }
+}
+
+pub(crate) fn emit_stage_advance_parity(
+    body: &mut Vec<String>,
+    stages: u32,
+    stage_reg: &str,
+    par_reg: &str,
+) {
+    body.push(format!("add.u32 {stage_reg}, {stage_reg}, 1;"));
+    body.push(format!("setp.eq.u32 %p_wrap, {stage_reg}, {stages};"));
+    body.push(format!("@%p_wrap mov.u32 {stage_reg}, 0;"));
+    body.push(format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"));
+}
+
+pub(crate) fn emit_mbar_spin_wait(
+    body: &mut Vec<String>,
+    bar_reg: &str,
+    parity_reg: &str,
+    scope: &str,
+    label: &str,
+) {
+    body.push(format!("{label}:"));
+    body.push(format!(
+        "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_wait, [{bar_reg}], {parity_reg};"
+    ));
+    body.push(format!("@!%p_wait bra {label};"));
+}
+
+/// Emits the standard PDL launch-dependents epilogue tail (with optional barrier instruction) before `ret;`.
+pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option<&str>) {
+    if uses_pdl {
+        if let Some(bar) = sync {
+            body.push(bar.into());
+        }
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
+/// Emits a spinning `mbarrier.try_wait.parity.acquire.{cta,cluster}` loop via `cute::sync`.
+pub(crate) fn emit_mbar_wait(
+    body: &mut Vec<String>,
+    label: &str,
+    wait_pred: &str,
+    bar_reg: &str,
+    parity: &str,
+    scope: Scope,
+) {
+    cute::emit_mbar_try_wait_spin(body, label, wait_pred, bar_reg, parity, scope)
+        .expect("CTA/Cluster mbarrier wait");
+}
+
+/// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
+/// wide `STTM.x32` (`%r_p0..31`) for 64 BF16/F16 probabilities starting at score column `col_base`.
+pub(crate) fn emit_tmem_probabilities_f32x2(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    fused_scale: bool,
+    ex2: &str,
+    col_base: u32,
+    tmem_dst: &str,
+) {
+    let cvt = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    for g8 in 0..8u32 {
+        let r0 = col_base + g8 * 8;
+        super::softmax::emit_f32x2_scale_ex2_8(
+            body, "%f_s", r0, fused_scale.then_some("%rd_s_eff2"), ["%rd_tmp2"; 4], None, ex2,
+        );
+        for p in 0..4u32 {
+            let c = r0 + p * 2;
+            let acc = if (p & 1) == 0 { "%rd_rsum0" } else { "%rd_rsum1" };
+            body.extend([
+                format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1),
+                format!("add.rn.f32x2 {acc}, {acc}, %rd_v{p};"),
+                format!("{cvt} %r_p{}, %f_s{}, %f_s{c};", g8 * 4 + p, c + 1),
+            ]);
+        }
+    }
+    let p32: Vec<String> = (0..32u32).map(|i| format!("%r_p{i}")).collect();
+    let p32_ref: Vec<&str> = p32.iter().map(String::as_str).collect();
+    cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, tmem_dst, &p32_ref);
+}
+
+/// Emits packed `mul.rn.f32x2` TMEM `O` scaling for `step` (16 or 32) registers in `bank[base..]`.
+pub(crate) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u32, step: u32, scale2_reg: &str) {
+    debug_assert!(step.is_multiple_of(2));
+    for p in 0..(step / 2) {
+        let c = base + p * 2;
+        body.extend([
+            format!("mov.b64 %rd_v0, {{{bank}{c}, {bank}{}}};", c + 1),
+            format!("mul.rn.f32x2 %rd_v0, %rd_v0, {scale2_reg};"),
+            format!("mov.b64 {{{bank}{c}, {bank}{}}}, %rd_v0;", c + 1),
+        ]);
+    }
+}
+
+/// Returns whether [`emit_two_row_stmatrix`] applies to a TMA-swizzled 16-bit store.
+pub(crate) fn supports_two_row_stmatrix(
+    dtype: MmaDType,
+    swizzle: SwizzleMode,
+    tile_cols: u32,
+    part: u32,
+) -> bool {
+    if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) || !part.is_multiple_of(16) {
+        return false;
+    }
+    let atom = tma_atom_bytes(dtype, swizzle, tile_cols);
+    atom >= 32 && ((part * 2).is_multiple_of(atom) || (part * 2) < atom)
+}
+
+/// Packs WGMMA Table-139 FP32 fragments into BF16/F16 and stores into TMA-swizzled SMEM via `stmatrix.m8n8.x4`.
+pub(crate) fn emit_two_row_stmatrix(
+    body: &mut Vec<String>,
+    (dtype, swizzle): (MmaDType, SwizzleMode),
+    (rows, tile_cols): (u32, u32),
+    (grid_cols, part): (u32, u32),
+    (dst_base_reg, val_prefix): (&str, &str),
+) {
+    let cvt = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    let atom = tma_atom_bytes(dtype, swizzle, tile_cols);
+    let part_bytes = part * 2;
+    let wcol_in_atom = grid_cols > 1 && part_bytes < atom;
+    body.extend([
+        "sub.u32 %r_fs_atom, %r_local_q, %r_group;".into(),
+        "and.b32 %r_swz, %r_lane, 15;".into(),
+        "add.u32 %r_fs_atom, %r_fs_atom, %r_swz;".into(),
+        format!("mul.lo.u32 %r_fs_atom, %r_fs_atom, {atom};"),
+        "shr.u32 %r_swz, %r_lane, 4;".into(),
+        "shl.b32 %r_swz, %r_swz, 4;".into(),
+        "add.u32 %r_fs_atom, %r_fs_atom, %r_swz;".into(),
+    ]);
+    if wcol_in_atom {
+        body.push(format!("mad.lo.u32 %r_fs_atom, %r_wcol, {part_bytes}, %r_fs_atom;"));
+        body.push(format!("mov.u32 %r_fs_col, {dst_base_reg};"));
+    } else if grid_cols > 1 {
+        let wcol_box = (part_bytes / atom) * rows * atom;
+        body.push(format!("mad.lo.u32 %r_fs_col, %r_wcol, {wcol_box}, {dst_base_reg};"));
+    } else {
+        body.push(format!("mov.u32 %r_fs_col, {dst_base_reg};"));
+    }
+    for q in 0..(part / 16) {
+        let (br0, br1) = ((2 * q) * 4, (2 * q + 1) * 4);
+        body.extend([
+            format!("{cvt} %r_stm0, {val_prefix}{}, {val_prefix}{br0};", br0 + 1),
+            format!("{cvt} %r_stm1, {val_prefix}{}, {val_prefix}{};", br0 + 3, br0 + 2),
+            format!("{cvt} %r_stm2, {val_prefix}{}, {val_prefix}{br1};", br1 + 1),
+            format!("{cvt} %r_stm3, {val_prefix}{}, {val_prefix}{};", br1 + 3, br1 + 2),
+        ]);
+        let byte_col = q * 32;
+        let box_off = (byte_col / atom) * rows * atom;
+        let in_atom = byte_col % atom;
+        if in_atom == 0 {
+            body.push("mov.u32 %r_p_off, %r_fs_atom;".into());
+        } else {
+            body.push(format!("add.u32 %r_p_off, %r_fs_atom, {in_atom};"));
+        }
+        emit_tma_swizzle(body, "%r_p_off", "%r_swz", swizzle);
+        body.push("add.u32 %r_p_off, %r_fs_col, %r_p_off;".into());
+        if box_off != 0 {
+            body.push(format!("add.u32 %r_p_off, %r_p_off, {box_off};"));
+        }
+        cute::emit_stmatrix(
+            body,
+            CopyAtom::StMatrix { matrices: 4, transpose: false },
+            "%r_p_off",
+            &["%r_stm0", "%r_stm1", "%r_stm2", "%r_stm3"],
+        );
+    }
+}
+
+/// Stage paired accumulator lanes directly in the swizzled TMA boxes.
+pub(crate) fn emit_panel_slice(
+    body: &mut Vec<String>,
+    (bank, dq_stage_base): (&str, &str),
+    (block_q, col0, len, reg_g0): (u32, u32, u32, u32),
+    (span, swizzle): (u32, SwizzleMode),
+    (accumulate, f16_ds): (bool, bool),
+) {
+    body.extend([
+        format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
+        "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
+        format!("and.b32 %r_dq_y, %r_dq_y, {};", swizzle.tma_xor_mask()),
+        "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
+        "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
+        format!("add.u32 %r_dq_l0, %r_dq_line0, {dq_stage_base};"),
+    ]);
+    for g in 0..len / 8 {
+        let at = 4 * (col0 + 8 * g);
+        let (boxed, in_line) = (at / span * block_q * span, at % span);
+        if in_line == 0 {
+            body.push("add.u32 %r_dq_at, %r_dq_y, %r_dq_l0;".into());
+        } else {
+            body.extend([
+                format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
+                "add.u32 %r_dq_at, %r_dq_at, %r_dq_l0;".into(),
+            ]);
+        }
+        for (row_off, row) in [(0u32, 0u32), (8 * span, 2u32)] {
+            let off = boxed + row_off;
+            let (even, odd) = (
+                format!("{bank}{}", 4 * (reg_g0 + g) + row),
+                format!("{bank}{}", 4 * (reg_g0 + g) + row + 1),
+            );
+            if accumulate {
+                body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {off}];"));
+                if f16_ds {
+                    body.extend([
+                        format!("fma.rn.f32 %f_dq_add0, {even}, %f_ds_scale, %f_dq_add0;"),
+                        format!("fma.rn.f32 %f_dq_add1, {odd}, %f_ds_scale, %f_dq_add1;"),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("add.f32 %f_dq_add0, {even}, %f_dq_add0;"),
+                        format!("add.f32 %f_dq_add1, {odd}, %f_dq_add1;"),
+                    ]);
+                }
+                body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"));
+            } else if f16_ds {
+                body.extend([
+                    format!("mul.f32 %f_dq_add0, {even}, %f_ds_scale;"),
+                    format!("mul.f32 %f_dq_add1, {odd}, %f_ds_scale;"),
+                    format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"),
+                ]);
+            } else {
+                body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{{even}, {odd}}};"));
+            }
+        }
+    }
+}
+
+/// Executable `TiledProgram` lowered directly by `cute::schedule::lower_tiled_schedule`.
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedTiledSchedule<const N: usize, B> {
+    pub(crate) program: TiledProgram,
+    pub(crate) view_bindings: BTreeMap<BufferId, BoundGmemView>,
+    pub(crate) aux_smem_view: Option<BufferId>,
+    pub(crate) minnctapersm: Option<u32>,
+    pub(crate) bindings: B,
+    pub(crate) tma_boxes: [Option<u32>; N],
+    pub(crate) smem_bytes: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Slot {
+    Fixed(u8),
+    Cycling(u8),
+}
+
+impl Slot {
+    fn phase(self) -> u8 {
+        match self { Self::Fixed(p) => p, Self::Cycling(_) => 0 }
+    }
+    fn depth(self) -> Option<u8> {
+        match self { Self::Fixed(_) => None, Self::Cycling(d) => Some(d) }
+    }
+}
+pub(crate) struct TiledScheduleBuilder {
+    name: String,
+    family: KernelFamily,
+    variant: LaunchVariant,
+    grid: [u32; 3],
+    block: [u32; 3],
+    cluster: [u32; 3],
+    cta_group: u8,
+    roles: Vec<RoleSpec>,
+    views: Vec<TensorView>,
+    barriers: Vec<BarrierSpec>,
+    rings: Vec<RingSpec>,
+    ops: Vec<ScheduleOp>,
+    atts: BTreeMap<usize, TileOpAttachment>,
+    tile_maps: Vec<ViewTileMap>,
+}
+
+impl TiledScheduleBuilder {
+    pub(crate) fn new(
+        name: impl Into<String>,
+        family: KernelFamily,
+        variant: LaunchVariant,
+        threads: u32,
+        cluster_x: u32,
+        cta_group: u8,
+    ) -> Self {
+        let cx = cluster_x.max(1);
+        Self {
+            name: name.into(),
+            family,
+            variant,
+            grid: [cx, 1, 1],
+            block: [threads, 1, 1],
+            cluster: [cx, 1, 1],
+            cta_group,
+            roles: Vec::new(),
+            views: Vec::new(),
+            barriers: Vec::new(),
+            rings: Vec::new(),
+            ops: Vec::new(),
+            atts: BTreeMap::new(),
+            tile_maps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn gmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str], out: bool) -> BufferId {
+        let id = self.views.len() as BufferId;
+        let mut global_shape = shape.clone();
+        let mut mappings = Vec::new();
+        if out && self.grid[0] > 1 {
+            let step = shape[0];
+            global_shape[0] = step * u64::from(self.grid[0]);
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step });
+        }
+        self.tile_maps.push(ViewTileMap { view_id: id, global_shape, mappings });
+        self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Gmem, out));
+        id
+    }
+
+    pub(crate) fn view_in(
+        &mut self,
+        space: MemorySpace,
+        dtype: ScalarDType,
+        shape: Vec<u64>,
+        axes: &[&str],
+        swizzle: rime_schedule::ir::SwizzleMode,
+    ) -> BufferId {
+        let id = self.views.len() as BufferId;
+        let mut v = TensorView::row_major(id, dtype, shape, axes, space, false);
+        v.swizzle = swizzle;
+        self.views.push(v);
+        id
+    }
+
+    pub(crate) fn smem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
+        self.view_in(MemorySpace::Smem, dtype, shape, axes, rime_schedule::ir::SwizzleMode::None)
+    }
+
+    pub(crate) fn smem_swizzled(
+        &mut self,
+        dtype: ScalarDType,
+        shape: Vec<u64>,
+        axes: &[&str],
+        swizzle: rime_schedule::ir::SwizzleMode,
+    ) -> BufferId {
+        self.view_in(MemorySpace::Smem, dtype, shape, axes, swizzle)
+    }
+
+    pub(crate) fn tmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
+        self.view_in(MemorySpace::Tmem, dtype, shape, axes, rime_schedule::ir::SwizzleMode::None)
+    }
+
+    pub(crate) fn reg(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
+        self.view_in(MemorySpace::Reg, dtype, shape, axes, rime_schedule::ir::SwizzleMode::None)
+    }
+
+    pub(crate) fn roles<const N: usize>(&mut self, specs: [(RoleKind, u32, Option<u32>); N]) -> [RoleId; N] {
+        specs.map(|(kind, threads, reg_target)| {
+            let id = self.roles.len() as RoleId;
+            self.roles.push(RoleSpec { id, kind, threads, reg_target });
+            id
+        })
+    }
+
+    pub(crate) fn bars<const N: usize>(&mut self, specs: [(Scope, u32, bool); N]) -> [BarrierId; N] {
+        specs.map(|(scope, expected_arrivals, track_tx_bytes)| {
+            let id = self.barriers.len() as BarrierId;
+            self.barriers.push(BarrierSpec { id, scope, expected_arrivals, track_tx_bytes });
+            id
+        })
+    }
+
+    pub(crate) fn ring(
+        &mut self,
+        stages: u32,
+        bytes_per_stage: u64,
+        full_barrier: BarrierId,
+        empty_barrier: BarrierId,
+        producer_role: RoleId,
+        consumer_role: RoleId,
+    ) -> RingId {
+        let id = self.rings.len() as RingId;
+        self.rings.push(RingSpec {
+            id,
+            space: MemorySpace::Smem,
+            stages,
+            bytes_per_stage,
+            full_barrier,
+            empty_barrier,
+            producer_role,
+            consumer_role,
+        });
+        id
+    }
+
+    fn push_att(&mut self, op: ScheduleOp, att: TileOpAttachment) {
+        let idx = self.ops.len();
+        self.ops.push(op);
+        self.atts.insert(idx, att);
+    }
+
+    pub(crate) fn init_all_bars(&mut self, role: RoleId) {
+        for b in 0..self.barriers.len() as BarrierId {
+            self.ops.push(ScheduleOp::BarrierInit { barrier: b, role });
+        }
+    }
+
+    pub(crate) fn tmem_alloc(&mut self, role: RoleId, columns: u32) {
+        self.ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns, cta_group: self.cta_group, role });
+    }
+
+    pub(crate) fn tmem_dealloc(&mut self, role: RoleId, columns: u32) {
+        self.ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns, cta_group: self.cta_group, role });
+    }
+
+    pub(crate) fn cluster_peer_release(&mut self, role: RoleId) {
+        self.ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role });
+    }
+
+    pub(crate) fn loop_start_domain(&mut self, role: RoleId, trip_count_hint: u32, domain: LoopDomain) {
+        self.push_att(
+            ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role },
+            TileOpAttachment::LoopDomain(domain),
+        );
+    }
+
+    pub(crate) fn loop_end(&mut self, role: RoleId) {
+        self.ops.push(ScheduleOp::LoopEnd { role });
+    }
+
+    fn rotation(&mut self, slot: Slot, op: ScheduleOp) {
+        if let Some(loop_depth) = slot.depth() {
+            self.push_att(op, TileOpAttachment::RingCycle { loop_depth });
+        } else {
+            self.ops.push(op);
+        }
+    }
+
+    pub(crate) fn consume(&mut self, ring: RingId, slot: Slot) {
+        let r = &self.rings[ring as usize];
+        let (barrier, role, phase) = (r.full_barrier, r.consumer_role, slot.phase());
+        let scope = self.barriers[barrier as usize].scope;
+        self.rotation(slot, ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase });
+        self.rotation(slot, ScheduleOp::RingAcquire { ring, slot: 0, phase, for_producer: false, role });
+    }
+
+    pub(crate) fn release(&mut self, ring: RingId, slot: Slot) {
+        let role = self.rings[ring as usize].consumer_role;
+        self.rotation(slot, ScheduleOp::RingRelease { ring, slot: 0, for_producer: false, role });
+    }
+
+    pub(crate) fn fill(&mut self, ring: RingId, slot: Slot, transfers: &[(BufferId, BufferId, Option<FragmentMap>)]) {
+        self.stage(ring, slot, transfers);
+        self.publish(ring, slot);
+    }
+
+    pub(crate) fn stage(&mut self, ring: RingId, slot: Slot, transfers: &[(BufferId, BufferId, Option<FragmentMap>)]) {
+        let r = &self.rings[ring as usize];
+        let (barrier, role) = (r.full_barrier, r.producer_role);
+        let scope = self.barriers[barrier as usize].scope;
+        let tx_bytes = transfers.iter().filter(|t| t.2.is_none()).map(|t| self.views[t.1 as usize].bytes()).sum();
+        self.rotation(slot, ScheduleOp::RingAcquire { ring, slot: 0, phase: slot.phase(), for_producer: true, role });
+        self.rotation(slot, ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes, masked_drain: false });
+        for &(src, dst, transform) in transfers {
+            let bytes = self.views[dst as usize].bytes();
+            let kind = match transform {
+                Some(map) => TileOpAttachment::FragmentCopy { map, tmem_slice: None },
+                None => TileOpAttachment::TmaTransfer { ring_cycle_depth: slot.depth(), drain: DrainMode::Store, defer_wait: false },
+            };
+            self.push_att(ScheduleOp::AsyncCopy { src, dst, ring: Some(ring), slot: 0, bytes, role, multicast_mask: 0 }, kind);
+        }
+    }
+
+    pub(crate) fn publish(&mut self, ring: RingId, slot: Slot) {
+        let role = self.rings[ring as usize].producer_role;
+        self.rotation(slot, ScheduleOp::RingRelease { ring, slot: 0, for_producer: true, role });
+    }
+
+    pub(crate) fn bar_arrive(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, tx_bytes: u64) {
+        self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes, masked_drain: false });
+    }
+
+    pub(crate) fn bar_arrive_cycled(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, tx_bytes: u64, depth: u8) {
+        self.push_att(
+            ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes, masked_drain: false },
+            TileOpAttachment::RingCycle { loop_depth: depth },
+        );
+    }
+
+    pub(crate) fn bar_wait(&mut self, barrier: BarrierId, role: RoleId, scope: Scope) {
+        self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 });
+    }
+
+    pub(crate) fn bar_wait_phase(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, phase: u8) {
+        self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase });
+    }
+
+    pub(crate) fn bar_wait_cycled(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, depth: u8) {
+        self.push_att(
+            ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 },
+            TileOpAttachment::RingCycle { loop_depth: depth },
+        );
+    }
+
+    pub(crate) fn bar_wait_reuse(
+        &mut self,
+        barrier: BarrierId,
+        role: RoleId,
+        scope: Scope,
+        loop_depth: u8,
+        before_view: BufferId,
+    ) {
+        let earlier = self.ops.iter().filter(|op| matches!(op,
+            ScheduleOp::BarrierWait { barrier: b, role: r, slot: 0, .. } if *r == role && *b == barrier
+        )).count();
+        self.push_att(
+            ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: (earlier & 1) as u8 },
+            TileOpAttachment::LoopReuseWait { loop_depth, before_view },
+        );
+    }
+
+    pub(crate) fn tcgen_commit(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, multicast_mask: u16) {
+        self.push_att(
+            ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes: 0, masked_drain: false },
+            TileOpAttachment::TcgenCommit { cta_group: self.cta_group, multicast_mask },
+        );
+    }
+
+    pub(crate) fn fragment_copy(
+        &mut self,
+        (src, dst): (BufferId, BufferId),
+        role: RoleId,
+        map: FragmentMap,
+        tmem_slice: Option<TmemSlicePlacement>,
+    ) {
+        let bytes = self.views[dst as usize].bytes();
+        self.push_att(
+            ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role, multicast_mask: 0 },
+            TileOpAttachment::FragmentCopy { map, tmem_slice },
+        );
+    }
+
+    pub(crate) fn reduce(&mut self, src: BufferId, dst: BufferId, axis: u32, role: RoleId, kind: ReduceKind) {
+        self.push_att(ScheduleOp::Reduce { src, dst, axis, role }, TileOpAttachment::Reduce(kind));
+    }
+
+    pub(crate) fn tma_reduce_deferred(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId) {
+        self.push_att(
+            ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role, multicast_mask: 0 },
+            TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::ReduceAdd, defer_wait: true },
+        );
+    }
+
+    pub(crate) fn tma_bulk_wait(&mut self, role: RoleId, read_remaining: u8) {
+        self.push_att(
+            ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role },
+            TileOpAttachment::TmaBulkWait { read_remaining },
+        );
+    }
+
+    pub(crate) fn tmem_product(
+        &mut self,
+        (lhs, rhs, acc): (BufferId, BufferId, BufferId),
+        (m, n, k): (u32, u32, u32),
+        role: RoleId,
+        (src_slice, dst_slice): (Option<TmemSlicePlacement>, TmemSlicePlacement),
+        flags: (bool, bool, bool, bool),
+    ) {
+        self.push_att(
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group: self.cta_group, role },
+            TileOpAttachment::TmemSliceSpec { src: src_slice, dst: Some(dst_slice), product_flags: Some(flags) },
+        );
+    }
+
+    pub(crate) fn product_accum(
+        &mut self,
+        (lhs, rhs, acc): (BufferId, BufferId, BufferId),
+        (m, n, k): (u32, u32, u32),
+        role: RoleId,
+        (transpose_lhs, transpose_rhs, accumulate_after_first, defer_wait): (bool, bool, bool, bool),
+    ) {
+        self.push_att(
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group: self.cta_group, role },
+            TileOpAttachment::ProductAccum {
+                transpose_lhs, transpose_rhs, accumulate_after_first, defer_wait,
+            },
+        );
+    }
+
+    /// Restricts the most recently pushed schedule op to warpgroup `wg` inside a multi-WG role.
+    pub(crate) fn sub_wg_last(&mut self, wg: u8) {
+        let idx = self.ops.len().checked_sub(1).expect("sub_wg_last requires a prior op");
+        let prev = self.atts.remove(&idx).map(Box::new);
+        self.atts.insert(idx, TileOpAttachment::SubWg { wg, inner: prev });
+    }
+
+    pub(crate) fn proxy_fence(&mut self, role: RoleId) {
+        self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role });
+    }
+
+    pub(crate) fn proxy_fence_scope(&mut self, role: RoleId, scope: Scope) {
+        self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope, role });
+    }
+
+    /// Builds an executable [`PlannedTiledSchedule`] whose shared memory and descriptor box heights
+    /// derive directly from `plan_tiled_schedule_smem`.
+    pub(crate) fn finish_tiled_schedule<const N: usize, B>(
+        self,
+        (slab_name, target_sm, minnctapersm): (&str, TargetSm, Option<u32>),
+        aux_smem_view: Option<BufferId>,
+        view_bindings: BTreeMap<BufferId, BoundGmemView>,
+        bindings: B,
+        tma_views: [Option<BufferId>; N],
+        members: Vec<SmemSlabMember>,
+    ) -> PlannedTiledSchedule<N, B> {
+        let program = TiledProgram {
+            schedule: KernelSchedule {
+                name: self.name,
+                family: self.family,
+                variant: self.variant,
+                precision: PrecisionMode::FastDefault,
+                grid: self.grid,
+                block: self.block,
+                cluster: self.cluster,
+                cta_group: self.cta_group,
+                roles: self.roles,
+                views: self.views,
+                barriers: self.barriers,
+                rings: self.rings,
+                ops: self.ops,
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: self.tile_maps,
+            op_attachments: self.atts,
+            physical_layout: Some(PhysicalSmemLayout {
+                slabs: vec![SmemOverlaySlab { name: slab_name.into(), align_bytes: 1024, members }],
+                compact_tail_packing: true,
+            }),
+        };
+        let smem_bytes = plan_tiled_schedule_smem(&program, target_sm)
+            .expect("executable TiledProgram must verify and fit SMEM");
+        let view_rows = |vid: Option<BufferId>| -> Option<u32> {
+            let id = vid?;
+            let v = program.schedule.views.iter().find(|v| v.id == id)?;
+            u32::try_from(*v.shape.first()?).ok()
+        };
+        let tma_boxes = tma_views.map(view_rows);
+        PlannedTiledSchedule {
+            program,
+            view_bindings,
+            aux_smem_view,
+            minnctapersm,
+            tma_boxes,
+            bindings,
+            smem_bytes,
+        }
+    }
+}

@@ -14,6 +14,7 @@
 //! - Companion `emit_linear_ce_merge_ptx`: merges `[col_tiles, M]` summaries into exact per-row
 //!   `(loss, peak, l, rest[, best])` of shape `[M]`, handling out-of-range/padded targets cleanly.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -35,10 +36,10 @@ use crate::codegen::gemm::ring::{
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, StageLayout, TileRowSource, blackwell_half_smem_stages,
-    blackwell_min_cta_per_sm, emit_mma_sync_quad, emit_pdl_consumer_exit,
-    emit_stage_rowmajor_tile_to_smem,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
+    GemmAbiBuilder, PlannedGemmKernel, StageLayout, TileRowSource, blackwell_half_smem_stages,
+    blackwell_min_cta_per_sm, emit_kbytes_from_k, emit_load_tma_or_ptr, emit_mma_sync_quad,
+    emit_pdl_barrier_exit, emit_pdl_consumer_exit, emit_stage_rowmajor_tile_to_smem, gemm_buf_1d,
+    gemm_buf_2d, legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
     tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
@@ -48,9 +49,9 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
+    SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
+    hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
@@ -309,102 +310,69 @@ fn build_linear_ce_fwd_abi(
         d_any
     };
 
-    let mut params = Vec::with_capacity(14);
-    let mut param_roles = Vec::with_capacity(14);
-    let mut scalar_rules = Vec::with_capacity(14);
-    let mut tma_expectations = Vec::new();
-
+    let mut ab = GemmAbiBuilder::new(14);
     if plan.uses_tma {
-        params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
-        params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
-        param_roles.push(FormalParamRole::TmaInput(0));
-        param_roles.push(FormalParamRole::TmaInput(1));
-        tma_expectations.push(
-            derive_expected_tma_spec(0, 2, plan.tile_m, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
-        tma_expectations.push(
-            derive_expected_tma_spec(1, 2, plan.tile_n, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
+        let ta = derive_expected_tma_spec(0, 2, plan.tile_m, plan.tile_k, req.dtype, plan.swizzle)
+            .map_err(EmitError::<GemmPlanError>::Internal)?;
+        let tb = derive_expected_tma_spec(1, 2, plan.tile_n, plan.tile_k, req.dtype, plan.swizzle)
+            .map_err(EmitError::<GemmPlanError>::Internal)?;
+        ab.push_tma_param("tmap_a", FormalParamRole::TmaInput(0), ta);
+        ab.push_tma_param("tmap_b", FormalParamRole::TmaInput(1), tb);
     } else {
-        params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(0));
-        param_roles.push(FormalParamRole::DeviceArg(1));
+        ab.push_ptr_param("p_a", FormalParamRole::DeviceArg(0));
+        ab.push_ptr_param("p_b", FormalParamRole::DeviceArg(1));
     }
-    scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
-
-    let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, k_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, eq_k, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+    ab.arg_specs = vec![
+        gemm_buf_2d(in_mask, d_any, k_rule),
+        FormalBufferSpec { same_dtype_as_arg: Some(0), ..gemm_buf_2d(in_mask, d_any, eq_k) },
     ];
-
-    // arg 2: `p_targets [M]` (`S32`).
-    params.push(PtxParam { name: "p_targets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(2));
-    arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    // Optional arg 3: `p_bias [V]` (`F32`).
+    ab.push_device_arg("p_targets", gemm_buf_1d(s32_mask, eq_m));
     if req.epilogue.has_bias() {
-        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(3));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_v, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_bias", gemm_buf_1d(f32_mask, eq_v));
     }
-
-    // Results: `out_m`, `out_l`, `out_t`, `out_r` `[col_tiles, M]` (`F32`), + optional `out_b` (`S32`).
-    let sum_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
-    let mut ret_specs = vec![sum_spec, sum_spec, sum_spec, sum_spec];
-    for (idx, name) in ["p_out_m", "p_out_l", "p_out_t", "p_out_r"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+    let sum_spec = gemm_buf_2d(f32_mask, ct_dim, eq_m);
+    for name in ["p_out_m", "p_out_l", "p_out_t", "p_out_r"] {
+        ab.push_ret(name, sum_spec);
     }
     if spec.emit_best {
-        ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        params.push(PtxParam { name: "p_out_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(4));
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_out_b", gemm_buf_2d(s32_mask, ct_dim, eq_m));
     }
-    // Optional `out_z [M, V]` in the input dtype, after the summaries (`store_logits`).
     if spec.store_logits {
-        ret_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [eq_m, eq_v, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
-        params.push(PtxParam { name: "p_out_z".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(4 + u8::from(spec.emit_best)));
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_out_z", FormalBufferSpec { same_dtype_as_arg: Some(0), ..gemm_buf_2d(in_mask, eq_m, eq_v) });
     }
-
-    params.push(PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
+    ab.push_scalar_u32s(&[
+        ("p_m", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_v", ScalarParamRule::EqArgDim { arg: 1, dim: 0 }),
+        ("p_k", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
     ]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-    ]);
-
-    let abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
+    let grid = [
         GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
         GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
         GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations,
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
-    Ok((params, abi))
+    ];
+    Ok(ab.finish((plan.threads_per_block, 1, grid, plan.smem_bytes), false, Vec::new()))
+}
+
+/// Swizzles 2D launch coordinates `(ctaid.x = vocab tile, ctaid.y = row tile)` into 16-row
+/// M-fastest horizontal bands so concurrent CTAs share each `W_vocab` tile in L2 (cutting
+/// `[V, K]` HBM reads up to 16× without changing `FormalKernelAbi::grid_rules`).
+fn emit_lce_swizzled_tile_coords(body: &mut Vec<String>) {
+    body.extend([
+        "mov.u32 %r_nt, %ctaid.x;".into(),
+        "mov.u32 %r_mt, %ctaid.y;".into(),
+        "mov.u32 %r_arow, %nctaid.x;".into(),
+        "mov.u32 %r_bcol, %nctaid.y;".into(),
+        "mad.lo.u32 %r_kcoord, %r_mt, %r_arow, %r_nt;".into(),
+        "shl.b32 %r_nt, %r_arow, 4;".into(),
+        "div.u32 %r_mt, %r_kcoord, %r_nt;".into(),
+        "rem.u32 %r_kcoord, %r_kcoord, %r_nt;".into(),
+        "shl.b32 %r_mt, %r_mt, 4;".into(),
+        "sub.u32 %r_bcol, %r_bcol, %r_mt;".into(),
+        "min.u32 %r_bcol, %r_bcol, 16;".into(),
+        "div.u32 %r_nt, %r_kcoord, %r_bcol;".into(),
+        "rem.u32 %r_arow, %r_kcoord, %r_bcol;".into(),
+        "add.u32 %r_mt, %r_mt, %r_arow;".into(),
+    ]);
 }
 
 /// Emits 2D TMA loads for A `[rows_a, tile_k]` and W `[rows_b, tile_k]` in `LinearCe`.
@@ -475,6 +443,139 @@ fn emit_store_summary(
 }
 
 /// Blackwell DC (`sm_100a`/`sm_103a`) `tcgen05` + TMEM zero-shuffle 1-thread-per-row `LinearCe`.
+fn lce_tiled_prologue(staging: &Staging<'_>, spec: LinearCeSpec, plan: GemmLaunchPlan) -> Vec<String> {
+    let req = spec.req;
+    let mut body = Vec::with_capacity(420);
+    if req.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    staging.emit_operand(&mut body, 0, "a");
+    staging.emit_operand(&mut body, 1, "b");
+    emit_lce_common_params(&mut body, spec, plan.tile_k);
+    staging.emit_setup(&mut body);
+
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body
+}
+
+fn emit_lce_common_params(body: &mut Vec<String>, spec: LinearCeSpec, tile_k: u32) {
+    body.extend([
+        "ld.param.u64 %rd_tgt, [p_targets];".into(),
+        "cvta.to.global.u64 %rd_tgt, %rd_tgt;".into(),
+    ]);
+    if spec.req.epilogue.has_bias() {
+        body.extend([
+            "ld.param.u64 %rd_bias, [p_bias];".into(),
+            "cvta.to.global.u64 %rd_bias, %rd_bias;".into(),
+        ]);
+    }
+    for (p, r) in [
+        ("p_out_m", "%rd_out_m"),
+        ("p_out_l", "%rd_out_l"),
+        ("p_out_t", "%rd_out_t"),
+        ("p_out_r", "%rd_out_r"),
+    ] {
+        body.push(format!("ld.param.u64 {r}, [{p}];"));
+        body.push(format!("cvta.to.global.u64 {r}, {r};"));
+    }
+    if spec.emit_best {
+        body.extend([
+            "ld.param.u64 %rd_out_b, [p_out_b];".into(),
+            "cvta.to.global.u64 %rd_out_b, %rd_out_b;".into(),
+        ]);
+    }
+    if spec.store_logits {
+        body.extend([
+            "ld.param.u64 %rd_out_z, [p_out_z];".into(),
+            "cvta.to.global.u64 %rd_out_z, %rd_out_z;".into(),
+        ]);
+    }
+    body.extend([
+        "ld.param.u32 %r_M, [p_m];".into(),
+        "ld.param.u32 %r_V, [p_v];".into(),
+        "ld.param.u32 %r_K, [p_k];".into(),
+        format!("add.u32 %r_kt, %r_K, {};", tile_k - 1),
+        format!("div.u32 %r_kt, %r_kt, {tile_k};"),
+    ]);
+}
+
+/// Shared 2-pass quad-lane online softmax over register-resident `m16n8` / Table-139 accumulator
+/// columns (`n_groups` groups of 2 elems at `reg_base + g * 4 + sub`) used by both Hopper WGMMA
+/// and Ampere/Ada/SM120 `mma.sync` `LinearCe`.
+fn emit_lce_quadlane_row_online_softmax(
+    body: &mut Vec<String>,
+    spec: LinearCeSpec,
+    round_io: Option<ReductionIoDType>,
+    (row_reg, rok_pred, best_init): (&str, &str, &str),
+    (reg_base, n_groups): (u32, u32),
+    tag: &str,
+) {
+    let has_bias = spec.req.epilogue.has_bias();
+    body.extend([
+        "mov.u32 %r_tgt_col, 0xFFFFFFFF;".into(),
+        format!("@!{rok_pred} bra L_{tag}_TGT;"),
+        format!("mul.wide.u32 %rd_ep_off, {row_reg}, 4;"),
+        "add.u64 %rd_ep_ptr, %rd_tgt, %rd_ep_off;".into(),
+        "ld.global.u32 %r_tgt_col, [%rd_ep_ptr];".into(),
+        format!("L_{tag}_TGT:"),
+        "mov.f32 %f_m, 0fFF800000;".into(),
+        "mov.f32 %f_l, 0f00000000;".into(),
+        "mov.f32 %f_t, 0f00000000;".into(),
+        "mov.f32 %f_r, 0f00000000;".into(),
+        format!("mov.u32 %r_best, {best_init};"),
+    ]);
+    for g in 0..n_groups {
+        let fb = reg_base + g * 4;
+        for sub in 0..2u32 {
+            let reg = format!("%f{}", fb + sub);
+            let coff = g * 8 + sub;
+            let lbl = format!("L_{tag}_P1_{g}_{sub}");
+            body.extend([
+                format!("add.u32 %r_gcol, %r_gc0, {coff};"),
+                "setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into(),
+                format!("and.pred %p_valid, {rok_pred}, %p_col_ok;"),
+                format!("@!%p_valid bra {lbl};"),
+            ]);
+            emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
+            if spec.store_logits {
+                emit_store_logit(body, &reg, row_reg, "%r_gcol", spec.req.dtype);
+            }
+            emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
+            body.extend([
+                "setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into(),
+                format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"),
+                format!("{lbl}:"),
+            ]);
+        }
+    }
+    emit_quadlane_max_reduce(body, "%f_m", "%r_best", spec.emit_best);
+    for g in 0..n_groups {
+        let fb = reg_base + g * 4;
+        for sub in 0..2u32 {
+            let reg = format!("%f{}", fb + sub);
+            let coff = g * 8 + sub;
+            let lbl = format!("L_{tag}_P2_{g}_{sub}");
+            body.extend([
+                format!("add.u32 %r_gcol, %r_gc0, {coff};"),
+                "setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into(),
+                format!("and.pred %p_valid, {rok_pred}, %p_col_ok;"),
+                format!("@!%p_valid bra {lbl};"),
+            ]);
+            emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", spec.req.accurate);
+            body.extend([
+                "add.f32 %f_l, %f_l, %f_e;".into(),
+                "setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into(),
+                "selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into(),
+                "add.f32 %f_r, %f_r, %f_e;".into(),
+                format!("{lbl}:"),
+            ]);
+        }
+    }
+    emit_quadlane_sum_f32(body, "%f_l");
+    emit_quadlane_sum_f32(body, "%f_t");
+    emit_quadlane_sum_f32(body, "%f_r");
+}
+
 fn build_linear_ce_blackwell(
     spec: LinearCeSpec,
     plan: GemmLaunchPlan,
@@ -510,47 +611,9 @@ fn build_linear_ce_blackwell(
         |rows: u32, ks: u32| tma_atom_subtile_offset(rows, atom_bytes, k_sub_stride_bytes, ks);
     let tile_n = plan.tile_n;
 
-    let mut body = Vec::with_capacity(420);
-    body.push("// Stage 4 Blackwell tcgen05 + TMEM zero-shuffle vocab-tiled LinearCe".into());
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    staging.emit_operand(&mut body, 0, "a");
-    staging.emit_operand(&mut body, 1, "b");
-    body.push("ld.param.u64 %rd_tgt, [p_targets];".into());
-    body.push("cvta.to.global.u64 %rd_tgt, %rd_tgt;".into());
-    if has_bias {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
-    }
-    for (p, r) in [
-        ("p_out_m", "%rd_out_m"),
-        ("p_out_l", "%rd_out_l"),
-        ("p_out_t", "%rd_out_t"),
-        ("p_out_r", "%rd_out_r"),
-    ] {
-        body.push(format!("ld.param.u64 {r}, [{p}];"));
-        body.push(format!("cvta.to.global.u64 {r}, {r};"));
-    }
-    if spec.emit_best {
-        body.push("ld.param.u64 %rd_out_b, [p_out_b];".into());
-        body.push("cvta.to.global.u64 %rd_out_b, %rd_out_b;".into());
-    }
-    if spec.store_logits {
-        body.push("ld.param.u64 %rd_out_z, [p_out_z];".into());
-        body.push("cvta.to.global.u64 %rd_out_z, %rd_out_z;".into());
-    }
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_V, [p_v];".into());
-    body.push("ld.param.u32 %r_K, [p_k];".into());
-    staging.emit_setup(&mut body);
-    body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
+    let mut body = lce_tiled_prologue(&staging, spec, plan);
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
-    body.push("mov.u32 %r_nt, %ctaid.x;".into());
-    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    emit_lce_swizzled_tile_coords(&mut body);
     staging.emit_ring_start(&mut body, plan);
     body.push("bar.sync 0;".into());
     body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
@@ -662,118 +725,106 @@ fn build_linear_ce_blackwell(
     let drain_regs: Vec<String> = (0..drain).map(|i| format!("%f{i}")).collect();
     let drain_refs: Vec<&str> = drain_regs.iter().map(String::as_str).collect();
     let emit_chunk_body = |body: &mut Vec<String>, tag: &str, next_lbl: &str| {
-        // When `smem_ep` is active, keep the full-vs-edge column branch CTA-uniform so every warp
-        // stays convergent into coalesced SMEM logit staging while guarding softmax math on `%p_row_ok`
-        // (so inactive `tile_m == 64` lanes `16..31` never read unwritten TMEM lanes).
-        body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
-        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-        body.push("sub.u32 %r_zend, %r_V, %r_gcol;".into());
-        body.push(format!("setp.ge.u32 %p_valid, %r_zend, {drain};"));
-        body.push("and.pred %p_valid, %p_valid, %p_col_ok;".into());
+        let emit_chunk_half = |body: &mut Vec<String>, full: bool| {
+            let ptag = if full { format!("F_{tag}") } else { format!("E_{tag}") };
+            if full && smem_ep.is_some() {
+                body.push(format!("@!%p_row_ok bra L_P1_F_POST_SKIP_{tag};"));
+            }
+            body.push("mov.f32 %f_m0, %f_m;".into());
+            for c in 0..drain {
+                let reg = format!("%f{c}");
+                let lbl = format!("L_P1_{ptag}_{c}");
+                if c > 0 {
+                    body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+                }
+                if !full {
+                    body.extend([
+                        "setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into(),
+                        "and.pred %p_valid, %p_row_ok, %p_col_ok;".into(),
+                        format!("@!%p_valid bra {lbl};"),
+                    ]);
+                }
+                emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
+                emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
+                body.extend([
+                    "setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into(),
+                    format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"),
+                ]);
+                if !full {
+                    body.push(format!("{lbl}:"));
+                }
+            }
+            if full && smem_ep.is_some() {
+                body.push(format!("L_P1_F_POST_SKIP_{tag}:"));
+            }
+            if spec.store_logits {
+                if full && smem_ep.is_some() {
+                    body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
+                    emit_blackwell_smem_coalesced_stores(
+                        body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false, true,
+                        "%rd_out_z", None, "%r_grow", "%r_arow", "%r_zcol", "%r_V", "%r_M", false,
+                        &format!("LCE_{tag}"),
+                    );
+                } else {
+                    emit_store_logit_chunk(body, req.dtype, drain, full, &ptag);
+                }
+            }
+            if full && smem_ep.is_some() {
+                body.push(format!("@!%p_row_ok bra L_P1_F_SUM_SKIP_{tag};"));
+            }
+            body.extend([
+                "setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into(),
+                format!("@%p_col_ok bra L_P1_{ptag}_NORSC;"),
+            ]);
+            emit_safe_exp_diff_f32(body, "%f_e", "%f_m0", "%f_m", req.accurate);
+            body.extend([
+                "mul.f32 %f_l, %f_l, %f_e;".into(),
+                "mul.f32 %f_r, %f_r, %f_e;".into(),
+                format!("L_P1_{ptag}_NORSC:"),
+                "add.u32 %r_gcol, %r_bcol, %r_ch_off;".into(),
+            ]);
+            for c in 0..drain {
+                let reg = format!("%f{c}");
+                let lbl = format!("L_P2_{ptag}_{c}");
+                if c > 0 {
+                    body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+                }
+                if !full {
+                    body.extend([
+                        "setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into(),
+                        "and.pred %p_valid, %p_row_ok, %p_col_ok;".into(),
+                        format!("@!%p_valid bra {lbl};"),
+                    ]);
+                }
+                emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", req.accurate);
+                body.extend([
+                    "add.f32 %f_l, %f_l, %f_e;".into(),
+                    "setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into(),
+                    "selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into(),
+                    "add.f32 %f_r, %f_r, %f_e;".into(),
+                ]);
+                if !full {
+                    body.push(format!("{lbl}:"));
+                }
+            }
+            if full && smem_ep.is_some() {
+                body.push(format!("L_P1_F_SUM_SKIP_{tag}:"));
+            }
+        };
+        body.extend([
+            "add.u32 %r_gcol, %r_bcol, %r_ch_off;".into(),
+            "setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into(),
+            "sub.u32 %r_zend, %r_V, %r_gcol;".into(),
+            format!("setp.ge.u32 %p_valid, %r_zend, {drain};"),
+            "and.pred %p_valid, %p_valid, %p_col_ok;".into(),
+        ]);
         if smem_ep.is_none() {
             body.push("and.pred %p_valid, %p_valid, %p_row_ok;".into());
         }
         body.push(format!("@!%p_valid bra L_P1_EDGE_{tag};"));
-        // Full in-bounds column chunk fast path.
-        if smem_ep.is_some() {
-            body.push(format!("@!%p_row_ok bra L_P1_F_POST_SKIP_{tag};"));
-        }
-        body.push("mov.f32 %f_m0, %f_m;".into());
-        for c in 0..drain {
-            let reg = format!("%f{c}");
-            if c > 0 {
-                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
-            }
-            emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
-            emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
-            body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-            body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
-        }
-        if smem_ep.is_some() {
-            body.push(format!("L_P1_F_POST_SKIP_{tag}:"));
-        }
-        if spec.store_logits {
-            if smem_ep.is_some() {
-                body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
-                emit_blackwell_smem_coalesced_stores(
-                    body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false,
-                    "%rd_out_z", None, "%r_grow", "%r_arow", "%r_zcol", "%r_V", "%r_M", false,
-                    &format!("LCE_{tag}"),
-                );
-            } else {
-                emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
-            }
-        }
-        if smem_ep.is_some() {
-            body.push(format!("@!%p_row_ok bra L_P1_F_SUM_SKIP_{tag};"));
-        }
-        body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());
-        body.push(format!("@%p_col_ok bra L_P1_F_NORSC_{tag};"));
-        emit_safe_exp_diff_f32(body, "%f_e", "%f_m0", "%f_m", req.accurate);
-        body.push("mul.f32 %f_l, %f_l, %f_e;".into());
-        body.push("mul.f32 %f_r, %f_r, %f_e;".into());
-        body.push(format!("L_P1_F_NORSC_{tag}:"));
-        body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
-        for c in 0..drain {
-            let reg = format!("%f{c}");
-            if c > 0 {
-                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
-            }
-            emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", req.accurate);
-            body.push("add.f32 %f_l, %f_l, %f_e;".into());
-            body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-            body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
-            body.push("add.f32 %f_r, %f_r, %f_e;".into());
-        }
-        if smem_ep.is_some() {
-            body.push(format!("L_P1_F_SUM_SKIP_{tag}:"));
-        }
-        body.push(format!("bra {next_lbl};"));
-
-        // Partial / OOB edge chunk path.
-        body.push(format!("L_P1_EDGE_{tag}:"));
-        body.push("mov.f32 %f_m0, %f_m;".into());
-        for c in 0..drain {
-            let reg = format!("%f{c}");
-            let lbl = format!("L_P1_EC_{tag}_{c}");
-            if c > 0 {
-                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
-            }
-            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-            body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-            body.push(format!("@!%p_valid bra {lbl};"));
-            emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
-            emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
-            body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-            body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
-            body.push(format!("{lbl}:"));
-        }
-        if spec.store_logits {
-            emit_store_logit_chunk(body, req.dtype, drain, false, &format!("E_{tag}"));
-        }
-        body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());
-        body.push(format!("@%p_col_ok bra L_P1_E_NORSC_{tag};"));
-        emit_safe_exp_diff_f32(body, "%f_e", "%f_m0", "%f_m", req.accurate);
-        body.push("mul.f32 %f_l, %f_l, %f_e;".into());
-        body.push("mul.f32 %f_r, %f_r, %f_e;".into());
-        body.push(format!("L_P1_E_NORSC_{tag}:"));
-        body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
-        for c in 0..drain {
-            let reg = format!("%f{c}");
-            let lbl = format!("L_P2_EC_{tag}_{c}");
-            if c > 0 {
-                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
-            }
-            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-            body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-            body.push(format!("@!%p_valid bra {lbl};"));
-            emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", req.accurate);
-            body.push("add.f32 %f_l, %f_l, %f_e;".into());
-            body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-            body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
-            body.push("add.f32 %f_r, %f_r, %f_e;".into());
-            body.push(format!("{lbl}:"));
-        }
+        emit_chunk_half(body, true);
+        body.extend([format!("bra {next_lbl};"), format!("L_P1_EDGE_{tag}:")]);
+        emit_chunk_half(body, false);
         body.push(format!("{next_lbl}:"));
     };
 
@@ -814,11 +865,7 @@ fn build_linear_ce_blackwell(
 
     insert_tmem_free(&mut body, drained, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut preds = vec![
         "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
@@ -869,19 +916,11 @@ fn build_linear_ce_blackwell(
     ]);
 
     let min_cta = blackwell_min_cta_per_sm(plan, facts);
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(min_cta),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls: staging.with_registers(reg_decls),
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(min_cta), None), Some("smem_pool".into()),
+        staging.with_registers(reg_decls), body.into(),
+    )
 }
 
 /// Hopper (`sm_90a`) warp-specialized TMA + `wgmma.mma_async` + 4-lane butterfly `LinearCe`.
@@ -892,7 +931,6 @@ fn build_linear_ce_hopper(
     params: Vec<PtxParam>,
 ) -> PtxKernel {
     let req = spec.req;
-    let has_bias = req.epilogue.has_bias();
     let round_io = spec.round_logits.then(|| mma_to_round_io(req.dtype));
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
@@ -924,49 +962,11 @@ fn build_linear_ce_hopper(
     let n_acc_regs = plan.tile_n / 2;
     let n_groups = plan.tile_n / 8;
 
-    let mut body = Vec::with_capacity(420);
-    body.push("// Stage 4 Hopper warp-specialized WGMMA + 4-lane shuffle vocab-tiled LinearCe".into());
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    staging.emit_operand(&mut body, 0, "a");
-    staging.emit_operand(&mut body, 1, "b");
-    body.push("ld.param.u64 %rd_tgt, [p_targets];".into());
-    body.push("cvta.to.global.u64 %rd_tgt, %rd_tgt;".into());
-    if has_bias {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
-    }
-    for (p, r) in [
-        ("p_out_m", "%rd_out_m"),
-        ("p_out_l", "%rd_out_l"),
-        ("p_out_t", "%rd_out_t"),
-        ("p_out_r", "%rd_out_r"),
-    ] {
-        body.push(format!("ld.param.u64 {r}, [{p}];"));
-        body.push(format!("cvta.to.global.u64 {r}, {r};"));
-    }
-    if spec.emit_best {
-        body.push("ld.param.u64 %rd_out_b, [p_out_b];".into());
-        body.push("cvta.to.global.u64 %rd_out_b, %rd_out_b;".into());
-    }
-    if spec.store_logits {
-        body.push("ld.param.u64 %rd_out_z, [p_out_z];".into());
-        body.push("cvta.to.global.u64 %rd_out_z, %rd_out_z;".into());
-    }
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_V, [p_v];".into());
-    body.push("ld.param.u32 %r_K, [p_k];".into());
-    staging.emit_setup(&mut body);
-    body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
+    let mut body = lce_tiled_prologue(&staging, spec, plan);
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
-    body.push("mov.u32 %r_nt, %ctaid.x;".into());
-    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    emit_lce_swizzled_tile_coords(&mut body);
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {};", plan.tile_n));
     body.push("mov.u64 %rd_smem, smem_pool;".into());
@@ -1074,63 +1074,14 @@ fn build_linear_ce_hopper(
     body.push("setp.eq.u32 %p_q0, %r_lquad, 0;".into());
 
     for (r_idx, row_reg, rok) in [(0u32, "%r_gr0", "%p_r0_ok"), (1u32, "%r_gr1", "%p_r1_ok")] {
-        body.push("mov.u32 %r_tgt_col, 0xFFFFFFFF;".into());
-        body.push(format!("@!{rok} bra L_HTGT_{r_idx};"));
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, 4;"));
-        body.push("add.u64 %rd_ep_ptr, %rd_tgt, %rd_ep_off;".into());
-        body.push("ld.global.u32 %r_tgt_col, [%rd_ep_ptr];".into());
-        body.push(format!("L_HTGT_{r_idx}:"));
-        body.push("mov.f32 %f_m, 0fFF800000;".into());
-        body.push("mov.f32 %f_l, 0f00000000;".into());
-        body.push("mov.f32 %f_t, 0f00000000;".into());
-        body.push("mov.f32 %f_r, 0f00000000;".into());
-        body.push("mov.u32 %r_best, %r_bcol;".into());
-
-        // Pass 1: apply optional round+bias in place on `%f*` regs and compute local `(m, best, t)`.
-        for g in 0..n_groups {
-            let br = g * 4 + r_idx * 2;
-            for sub in 0..2u32 {
-                let reg = format!("%f{}", br + sub);
-                let coff = g * 8 + sub;
-                let lbl = format!("L_HP1_{r_idx}_{g}_{sub}");
-                body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-                body.push(format!("and.pred %p_valid, {rok}, %p_col_ok;"));
-                body.push(format!("@!%p_valid bra {lbl};"));
-                emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
-                if spec.store_logits {
-                    emit_store_logit(&mut body, &reg, row_reg, "%r_gcol", req.dtype);
-                }
-                emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
-                body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-                body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
-                body.push(format!("{lbl}:"));
-            }
-        }
-        emit_quadlane_max_reduce(&mut body, "%f_m", "%r_best", spec.emit_best);
-
-        // Pass 2: exp(z - m) over local regs, then 4-lane sum `(l, t, r)`.
-        for g in 0..n_groups {
-            let br = g * 4 + r_idx * 2;
-            for sub in 0..2u32 {
-                let reg = format!("%f{}", br + sub);
-                let coff = g * 8 + sub;
-                let lbl = format!("L_HP2_{r_idx}_{g}_{sub}");
-                body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-                body.push(format!("and.pred %p_valid, {rok}, %p_col_ok;"));
-                body.push(format!("@!%p_valid bra {lbl};"));
-                emit_safe_exp_diff_f32(&mut body, "%f_e", &reg, "%f_m", req.accurate);
-                body.push("add.f32 %f_l, %f_l, %f_e;".into());
-                body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-                body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
-                body.push("add.f32 %f_r, %f_r, %f_e;".into());
-                body.push(format!("{lbl}:"));
-            }
-        }
-        emit_quadlane_sum_f32(&mut body, "%f_l");
-        emit_quadlane_sum_f32(&mut body, "%f_t");
-        emit_quadlane_sum_f32(&mut body, "%f_r");
+        emit_lce_quadlane_row_online_softmax(
+            &mut body,
+            spec,
+            round_io,
+            (row_reg, rok, "%r_bcol"),
+            (r_idx * 2, n_groups),
+            &format!("H{r_idx}"),
+        );
         body.push(format!("and.pred %p_valid, {rok}, %p_q0;"));
         body.push(format!("@!%p_valid bra L_HST_{r_idx};"));
         emit_store_summary(
@@ -1189,19 +1140,11 @@ fn build_linear_ce_hopper(
         ),
     ];
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls: staging.with_registers(reg_decls),
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        staging.with_registers(reg_decls), crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` + 4-lane shuffle + SMEM two-half merge `LinearCe`.
@@ -1212,7 +1155,6 @@ fn build_linear_ce_mma_sync(
     params: Vec<PtxParam>,
 ) -> PtxKernel {
     let req = spec.req;
-    let has_bias = req.epilogue.has_bias();
     let round_io = spec.round_logits.then(|| mma_to_round_io(req.dtype));
     let uses_tma = plan.uses_tma;
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
@@ -1250,59 +1192,13 @@ fn build_linear_ce_mma_sync(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    if uses_tma {
-        body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-        body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-        body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-        body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
-    } else {
-        body.push("ld.param.u64 %rd_a, [p_a];".into());
-        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-        body.push("ld.param.u64 %rd_b, [p_b];".into());
-        body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
-    }
-    body.push("ld.param.u64 %rd_tgt, [p_targets];".into());
-    body.push("cvta.to.global.u64 %rd_tgt, %rd_tgt;".into());
-    if has_bias {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
-    }
-    for (p, r) in [
-        ("p_out_m", "%rd_out_m"),
-        ("p_out_l", "%rd_out_l"),
-        ("p_out_t", "%rd_out_t"),
-        ("p_out_r", "%rd_out_r"),
-    ] {
-        body.push(format!("ld.param.u64 {r}, [{p}];"));
-        body.push(format!("cvta.to.global.u64 {r}, {r};"));
-    }
-    if spec.emit_best {
-        body.push("ld.param.u64 %rd_out_b, [p_out_b];".into());
-        body.push("cvta.to.global.u64 %rd_out_b, %rd_out_b;".into());
-    }
-    if spec.store_logits {
-        body.push("ld.param.u64 %rd_out_z, [p_out_z];".into());
-        body.push("cvta.to.global.u64 %rd_out_z, %rd_out_z;".into());
-    }
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_V, [p_v];".into());
-    body.push("ld.param.u32 %r_K, [p_k];".into());
-    body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
-    let k_shift = match req.dtype {
-        MmaDType::Tf32 => 2u32,
-        MmaDType::Bf16 | MmaDType::F16 => 1u32,
-        _ => 0u32,
-    };
-    if k_shift > 0 {
-        body.push(format!("shl.b32 %r_kbytes, %r_K, {k_shift};"));
-    } else {
-        body.push("mov.u32 %r_kbytes, %r_K;".into());
-    }
+    emit_load_tma_or_ptr(&mut body, uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", "p_a"));
+    emit_load_tma_or_ptr(&mut body, uses_tma, ("%rd_tmap_b", "tmap_b"), ("%rd_b", "p_b"));
+    emit_lce_common_params(&mut body, spec, plan.tile_k);
+    emit_kbytes_from_k(&mut body, req.dtype, "%r_K", "%r_kbytes");
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_nt, %ctaid.x;".into());
-    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    emit_lce_swizzled_tile_coords(&mut body);
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {};", plan.tile_n));
     body.push("mov.u64 %rd_smem, smem_pool;".into());
@@ -1457,62 +1353,14 @@ fn build_linear_ce_mma_sync(
             body.push(format!("add.u32 %r_lrow, %r_lrow_base, {lrow_off};"));
             body.push("add.u32 %r_grow, %r_arow, %r_lrow;".into());
             body.push("setp.lt.u32 %p_row_ok, %r_grow, %r_M;".into());
-            body.push("mov.u32 %r_tgt_col, 0xFFFFFFFF;".into());
-            body.push(format!("@!%p_row_ok bra L_MTGT_{mi}_{r_sub};"));
-            body.push("mul.wide.u32 %rd_ep_off, %r_grow, 4;".into());
-            body.push("add.u64 %rd_ep_ptr, %rd_tgt, %rd_ep_off;".into());
-            body.push("ld.global.u32 %r_tgt_col, [%rd_ep_ptr];".into());
-            body.push(format!("L_MTGT_{mi}_{r_sub}:"));
-
-            body.push("mov.f32 %f_m, 0fFF800000;".into());
-            body.push("mov.f32 %f_l, 0f00000000;".into());
-            body.push("mov.f32 %f_t, 0f00000000;".into());
-            body.push("mov.f32 %f_r, 0f00000000;".into());
-            body.push("mov.u32 %r_best, %r_cbase;".into());
-
-            for ni in 0..n_atoms {
-                let fb = (mi * n_atoms + ni) * 4 + r_sub * 2;
-                for sub in 0..2u32 {
-                    let reg = format!("%f{}", fb + sub);
-                    let coff = ni * 8 + sub;
-                    let lbl = format!("L_MP1_{mi}_{r_sub}_{ni}_{sub}");
-                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-                    body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-                    body.push(format!("@!%p_valid bra {lbl};"));
-                    emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
-                    if spec.store_logits {
-                        emit_store_logit(&mut body, &reg, "%r_grow", "%r_gcol", req.dtype);
-                    }
-                    emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
-                    body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-                    body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
-                    body.push(format!("{lbl}:"));
-                }
-            }
-            emit_quadlane_max_reduce(&mut body, "%f_m", "%r_best", spec.emit_best);
-
-            for ni in 0..n_atoms {
-                let fb = (mi * n_atoms + ni) * 4 + r_sub * 2;
-                for sub in 0..2u32 {
-                    let reg = format!("%f{}", fb + sub);
-                    let coff = ni * 8 + sub;
-                    let lbl = format!("L_MP2_{mi}_{r_sub}_{ni}_{sub}");
-                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-                    body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-                    body.push(format!("@!%p_valid bra {lbl};"));
-                    emit_safe_exp_diff_f32(&mut body, "%f_e", &reg, "%f_m", req.accurate);
-                    body.push("add.f32 %f_l, %f_l, %f_e;".into());
-                    body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-                    body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
-                    body.push("add.f32 %f_r, %f_r, %f_e;".into());
-                    body.push(format!("{lbl}:"));
-                }
-            }
-            emit_quadlane_sum_f32(&mut body, "%f_l");
-            emit_quadlane_sum_f32(&mut body, "%f_t");
-            emit_quadlane_sum_f32(&mut body, "%f_r");
+            emit_lce_quadlane_row_online_softmax(
+                &mut body,
+                spec,
+                round_io,
+                ("%r_grow", "%p_row_ok", "%r_cbase"),
+                (mi * n_atoms * 4 + r_sub * 2, n_atoms),
+                &format!("M_{mi}_{r_sub}"),
+            );
 
             // Store half-tile summary at `smem + wni * half_stride_bytes + lrow * 20`.
             body.push("and.pred %p_valid, %p_row_ok, %p_q0;".into());
@@ -1583,11 +1431,7 @@ fn build_linear_ce_mma_sync(
     body.push("bra L_MERGE_ROWS;".into());
 
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let reg_decls = with_ring_registers(vec![
         PtxRegDecl::named(
@@ -1635,19 +1479,11 @@ fn build_linear_ce_mma_sync(
         ),
     ]);
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [plan.threads_per_block, 1, 1],
+        (Some(1), None), Some("smem_pool".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// Emits a Stage 4 vocab-tiled fused `linear_ce` forward kernel across ALL NVIDIA GPU families
@@ -1814,87 +1650,30 @@ pub fn plan_linear_ce_merge_with_facts(
     let d_any = DimConstraint::AnyPos;
     let eq_ct = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let in_f32_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_ct, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
-    let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-        in_f32_spec,
-        in_f32_spec,
-        in_f32_spec,
-    ];
-    let mut params = Vec::with_capacity(14);
-    let mut param_roles = Vec::with_capacity(14);
-    let mut scalar_rules = Vec::with_capacity(14);
-    for (idx, name) in ["p_in_m", "p_in_l", "p_in_t", "p_in_r"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+    let mut ab = GemmAbiBuilder::new(14);
+    ab.push_device_arg("p_in_m", gemm_buf_2d(f32_mask, d_any, d_any));
+    let in_f32_spec = gemm_buf_2d(f32_mask, eq_ct, eq_m);
+    for name in ["p_in_l", "p_in_t", "p_in_r"] {
+        ab.push_device_arg(name, in_f32_spec);
     }
     if spec.emit_best {
-        params.push(PtxParam { name: "p_in_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_ct, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_in_b", gemm_buf_2d(s32_mask, eq_ct, eq_m));
     }
-    params.push(PtxParam { name: "p_targets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-    arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    let out_f32_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
-    let mut ret_specs = vec![out_f32_spec, out_f32_spec, out_f32_spec, out_f32_spec];
-    for (idx, name) in ["p_loss", "p_peak", "p_l", "p_rest"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+    ab.push_device_arg("p_targets", gemm_buf_1d(s32_mask, eq_m));
+    let out_f32_spec = gemm_buf_1d(f32_mask, eq_m);
+    for name in ["p_loss", "p_peak", "p_l", "p_rest"] {
+        ab.push_ret(name, out_f32_spec);
     }
     if spec.emit_best {
-        ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        params.push(PtxParam { name: "p_best".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(4));
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_best", gemm_buf_1d(s32_mask, eq_m));
     }
-
-    params.push(PtxParam { name: "p_col_tiles".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
+    ab.push_scalar_u32s(&[
+        ("p_col_tiles", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_m", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
+        ("p_v", ScalarParamRule::Fixed(req.n)),
     ]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        ScalarParamRule::Fixed(req.n),
-    ]);
-
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
-        GridDimRule::Fixed(1),
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: 0,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
-
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family: plan.family,
-        b_kn_swz: None,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    let grid = [GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)];
+    Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
 /// Emits `linear_ce_merge` under explicit [`NvidiaTargetFacts`].
@@ -2033,11 +1812,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     }
 
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -2067,19 +1842,11 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         ),
     ];
 
-    let kernel = PtxKernel {
-        name: planned.kernel_name,
-        params: planned.params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name, planned.params, [threads, 1, 1],
+        (Some(1), None), None,
+        reg_decls, body.into(),
+    );
     certify_kernel(
         Emitter::LinearCeMerge,
         facts,

@@ -567,7 +567,7 @@ impl TmaSchedulePlan {
                 }
             } else {
                 products
-                    .matrix_swizzle_for_view(sched, smem_v.id)
+                    .matrices.get(&smem_v.id).map(|m| m.swizzle)
                     .or(view_swizzle)
                     .unwrap_or(SwizzleMode::None)
             };
@@ -819,12 +819,17 @@ impl TmaSchedulePlan {
                     ScheduleOp::RingAcquire { ring, slot, .. }
                     | ScheduleOp::RingRelease { ring, slot, .. }
                     | ScheduleOp::AsyncCopy { ring: Some(ring), slot, .. } => {
+                        let inherits_attn_copy = matches!(op, ScheduleOp::AsyncCopy { .. })
+                            && matches!(
+                                prog.op_attachment(op_idx),
+                                Some(TileOpAttachment::FragmentCopy { .. })
+                            );
                         endpoints.entry(*ring).or_default().push(RingEndpoint {
                             op_idx,
                             slot: *slot,
                             depth: op_ring_cycle_depth(prog, op_idx),
                             encl_depth: depth,
-                            inherits_tcgen_commit: false,
+                            inherits_tcgen_commit: inherits_attn_copy,
                         });
                     }
                     ScheduleOp::BarrierArrive { barrier, slot, .. }
@@ -1253,6 +1258,11 @@ pub(super) fn emit_tma_expect_tx_arrive(
     Ok(())
 }
 
+/// Both partners credit the same full barrier on the pair leader.
+pub(super) fn direct_completion_to_leader(body: &mut Vec<String>) {
+    body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+}
+
 /// Emits converged single-lane elected `cp.async.bulk.tensor.{2d,3d,4d}` load targeting a ring stage.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_ring_load(
@@ -1352,7 +1362,7 @@ pub(super) fn emit_tma_ring_load(
     }
     let do_load = |b: &mut Vec<String>| {
         if paired {
-            b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+            direct_completion_to_leader(b);
         }
         emit_tma_atoms(b, vp, TmaCopyMode::Load { bar: "%r_bar", cluster }, tma_reg);
     };

@@ -14,13 +14,17 @@
 //!   Deterministic LSE split reduction upgraded to `LDG.E.128` (`ld.global.v4.f32`) + vectorized
 //!   output stores (`st.global.v2.b32` / `st.global.v4.f32`) when `Dv % 4 == 0`.
 
+use crate::codegen::cute::schedule::builder::block_kernel;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalKernelAbi, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cute::schedule::builder::{
+    KernelAbiBuilder, buf_spec_1d, buf_spec_2d, buf_spec_3d, buf_spec_4d, buf_spec_slice,
+    emit_load_global_ptr, emit_load_global_ptrs, emit_load_u32_params,
+};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
@@ -31,7 +35,7 @@ use crate::codegen::attention::{
     emit_softcap_prologue_f32, emit_softcap_tanh_f32, surface,
 };
 use crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxParam, PtxRegDecl, PtxType};
 use crate::codegen::legalize::{IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts, legalize_nvidia_request_with_facts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
@@ -260,6 +264,18 @@ pub fn emit_flash_decode_direct_ptx_with_options(
 
 /// Shared emission-free planner for both `DecodeSplitKv` (`is_direct = false`) and
 /// `DecodeDirect` (`is_direct = true`).
+fn decode_request(
+    target_sm: TargetSm, io_dtype: ReductionIoDType, threads: u32,
+    stages: u32, smem_bytes: u32, tmem_columns: u32, uses_pdl: bool,
+) -> IsaRequest {
+    IsaRequest {
+        target_sm, mma_dtype: io_dtype.to_mma_dtype(), tile_m: 16, tile_n: 8, tile_k: 16,
+        stages, smem_bytes, tmem_columns, threads_per_block: threads, cluster_ctas: 1,
+        allow_nonportable_cluster: false, uses_tma: false, uses_mma: false, uses_cta_group_2: false,
+        uses_clc: false, uses_pdl,
+    }
+}
+
 fn plan_flash_decode_core(
     spec: FlashDecodeSpec,
     opts: FlashDecodeOptions,
@@ -346,306 +362,82 @@ fn plan_flash_decode_core(
     let eq_dqk = DimConstraint::EqArgDim { arg: 0, dim: 3 };
     let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 3 };
 
-    let mut params = vec![
-        PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ];
-    let mut arg_specs = vec![
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(4),
-            dims: [
-                d_any,
-                d_any,
-                DimConstraint::Fixed(req.num_q_heads.into()),
-                DimConstraint::Fixed(req.head_dim.into()),
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        },
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(4),
-            dims: if is_paged && spec.kv_head_major_pages {
-                [
-                    DimConstraint::Fixed(req.num_kv_heads.into()),
-                    d_any,
-                    DimConstraint::Fixed(plan.page_size.into()),
-                    eq_dqk,
-                    d_any,
-                ]
-            } else {
-                [
-                    if is_paged { d_any } else { eq_b },
-                    if is_paged { DimConstraint::Fixed(plan.page_size.into()) } else { d_any },
-                    DimConstraint::Fixed(req.num_kv_heads.into()),
-                    eq_dqk,
-                    d_any,
-                ]
-            },
-            same_dtype_as_arg: Some(0),
-        },
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(4),
-            dims: if is_paged && spec.kv_head_major_pages {
-                [
-                    DimConstraint::Fixed(req.num_kv_heads.into()),
-                    DimConstraint::EqArgDim { arg: 1, dim: 1 },
-                    DimConstraint::Fixed(plan.page_size.into()),
-                    DimConstraint::Fixed(req.value_dim.into()),
-                    d_any,
-                ]
-            } else {
-                [
-                    if is_paged { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { eq_b },
-                    DimConstraint::EqArgDim { arg: 1, dim: 1 },
-                    DimConstraint::Fixed(req.num_kv_heads.into()),
-                    DimConstraint::Fixed(req.value_dim.into()),
-                    d_any,
-                ]
-            },
-            same_dtype_as_arg: Some(0),
-        },
-    ];
-    let mut param_roles = vec![
-        FormalParamRole::DeviceArg(0),
-        FormalParamRole::DeviceArg(1),
-        FormalParamRole::DeviceArg(2),
-    ];
-    let mut scalar_rules = vec![ScalarParamRule::Any; 3];
+    let mut abi = KernelAbiBuilder::new(20);
+    abi.push_device_arg("p_q", buf_spec_4d(io_mask, d_any, d_any, DimConstraint::Fixed(req.num_q_heads.into()), DimConstraint::Fixed(req.head_dim.into())));
+    let mut k_spec = if is_paged && spec.kv_head_major_pages {
+        buf_spec_4d(io_mask, DimConstraint::Fixed(req.num_kv_heads.into()), d_any, DimConstraint::Fixed(plan.page_size.into()), eq_dqk)
+    } else {
+        buf_spec_4d(io_mask, if is_paged { d_any } else { eq_b }, if is_paged { DimConstraint::Fixed(plan.page_size.into()) } else { d_any }, DimConstraint::Fixed(req.num_kv_heads.into()), eq_dqk)
+    };
+    k_spec.same_dtype_as_arg = Some(0);
+    abi.push_device_arg("p_k", k_spec);
+    let mut v_spec = if is_paged && spec.kv_head_major_pages {
+        buf_spec_4d(io_mask, DimConstraint::Fixed(req.num_kv_heads.into()), DimConstraint::EqArgDim { arg: 1, dim: 1 }, DimConstraint::Fixed(plan.page_size.into()), DimConstraint::Fixed(req.value_dim.into()))
+    } else {
+        buf_spec_4d(io_mask, if is_paged { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { eq_b }, DimConstraint::EqArgDim { arg: 1, dim: 1 }, DimConstraint::Fixed(req.num_kv_heads.into()), DimConstraint::Fixed(req.value_dim.into()))
+    };
+    v_spec.same_dtype_as_arg = Some(0);
+    abi.push_device_arg("p_v", v_spec);
 
     if spec.has_spans {
         for name in ["p_span_start", "p_span_end"] {
-            params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: s32_mask,
-                rank: Some(2),
-                dims: [eq_b, eq_sq, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
-            scalar_rules.push(ScalarParamRule::Any);
+            abi.push_device_arg(name, buf_spec_2d(s32_mask, eq_b, eq_sq));
         }
     }
-    params.push(PtxParam { name: "p_kv_lens".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-    arg_specs.push(FormalBufferSpec {
-        dtype_mask: s32_mask,
-        rank: Some(1),
-        dims: [eq_b, d_any, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    let pt_arg = arg_specs.len() as u8;
-    if is_paged {
-        params.push(PtxParam {
-            name: "p_page_table".into(),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceArg(pt_arg));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
+    abi.push_device_arg("p_kv_lens", buf_spec_1d(s32_mask, eq_b));
+    let pt_arg = if is_paged {
+        abi.push_device_arg("p_page_table", buf_spec_2d(s32_mask, eq_b, d_any))
+    } else {
+        0
+    };
     if let Some(bb) = opts.band_bias {
         let own = |yes: bool, dim: DimConstraint| if yes { dim } else { DimConstraint::Fixed(1) };
         let b_mask = if bb.bf16 { dtype_bit(BufferDType::Bf16) } else { f32_mask };
-        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: b_mask,
-            rank: Some(4),
-            dims: [
-                own(bb.rows, eq_b),
-                own(bb.heads, eq_hq),
-                own(bb.queries, eq_sq),
-                DimConstraint::Fixed(bb.width.into()),
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        });
-        scalar_rules.push(ScalarParamRule::Any);
-
-        params.push(PtxParam {
-            name: "p_band_origins".into(),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [own(bb.origin_rows, eq_b), eq_sq, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
-        scalar_rules.push(ScalarParamRule::Any);
+        abi.push_device_arg("p_bias", buf_spec_4d(b_mask, own(bb.rows, eq_b), own(bb.heads, eq_hq), own(bb.queries, eq_sq), DimConstraint::Fixed(bb.width.into())));
+        abi.push_device_arg("p_band_origins", buf_spec_2d(s32_mask, own(bb.origin_rows, eq_b), eq_sq));
     }
     if req.has_sinks {
-        params.push(PtxParam {
-            name: "p_sinks".into(),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        let sink_spec = if opts.query_sinks {
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [eq_b, eq_sq, eq_hq, d_any, DimConstraint::AnyPos],
-                same_dtype_as_arg: None,
-            }
-        } else {
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(1),
-                dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos],
-                same_dtype_as_arg: None,
-            }
-        };
-        arg_specs.push(sink_spec);
-        scalar_rules.push(ScalarParamRule::Any);
+        abi.push_device_arg("p_sinks", if opts.query_sinks { buf_spec_3d(f32_mask, eq_b, eq_sq, eq_hq) } else { buf_spec_1d(f32_mask, eq_hq) });
     }
     if let Some(gate) = opts.gate {
         let gate_mask = dtype_bit(io_to_buffer_dtype(gate.dtype));
-        params.push(PtxParam { name: "p_gate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: gate_mask,
-            rank: Some(4),
-            dims: [
-                eq_b,
-                eq_sq,
-                eq_hq,
-                DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { req.value_dim })),
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        });
-        scalar_rules.push(ScalarParamRule::Any);
+        abi.push_device_arg("p_gate", buf_spec_4d(gate_mask, eq_b, eq_sq, eq_hq, DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { req.value_dim }))));
     }
-
-    let bh_dim = DimConstraint::MulDivArgDim {
-        arg: 0,
-        dim: 0,
-        mul: req.num_q_heads as u16,
-        div: 1,
-    };
-    let ret_specs = if is_direct {
-        vec![
-            FormalBufferSpec {
-                dtype_mask: io_mask,
-                rank: Some(4),
-                dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any],
-                same_dtype_as_arg: Some(0),
-            },
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [eq_b, eq_hq, eq_sq, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-        ]
+    let bh_dim = DimConstraint::MulDivArgDim { arg: 0, dim: 0, mul: req.num_q_heads as u16, div: 1 };
+    if is_direct {
+        let mut out_spec = buf_spec_4d(io_mask, eq_b, eq_sq, eq_hq, eq_dv);
+        out_spec.same_dtype_as_arg = Some(0);
+        abi.push_ret("p_po", out_spec);
+        abi.push_ret("p_plse", buf_spec_3d(f32_mask, eq_b, eq_hq, eq_sq));
     } else {
-        vec![
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(4),
-                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits.into()), eq_dv, d_any],
-                same_dtype_as_arg: None,
-            },
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits.into()), d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-        ]
-    };
-
-    params.extend([
-        PtxParam { name: "p_po".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_plse".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_kv_stride".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_max_pages".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_num_pages".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_scale_log2e".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-        PtxParam { name: "p_softcap".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
+        abi.push_ret("p_po", buf_spec_4d(f32_mask, bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits.into()), eq_dv));
+        abi.push_ret("p_plse", buf_spec_3d(f32_mask, bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits.into())));
+    }
+    abi.push_scalar_u32s(&[
+        ("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_seq_q", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
+        ("p_kv_stride", if is_paged && spec.kv_head_major_pages { ScalarParamRule::EqArgDim { arg: 1, dim: 2 } } else { ScalarParamRule::EqArgDim { arg: 1, dim: 1 } }),
+        ("p_max_pages", if is_paged { ScalarParamRule::EqArgDim { arg: pt_arg, dim: 1 } } else { ScalarParamRule::Fixed(0) }),
+        ("p_num_pages", if is_paged && spec.kv_head_major_pages { ScalarParamRule::EqArgDim { arg: 1, dim: 1 } } else { ScalarParamRule::EqArgDim { arg: 1, dim: 0 } }),
     ]);
-    param_roles.extend([
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::DeviceRet(1),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarF32,
-        FormalParamRole::ScalarF32,
-    ]);
-    scalar_rules.extend([
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        if is_paged && spec.kv_head_major_pages {
-            ScalarParamRule::EqArgDim { arg: 1, dim: 2 }
-        } else {
-            ScalarParamRule::EqArgDim { arg: 1, dim: 1 }
-        },
-        if is_paged {
-            ScalarParamRule::EqArgDim { arg: pt_arg, dim: 1 }
-        } else {
-            ScalarParamRule::Fixed(0)
-        },
-        if is_paged && spec.kv_head_major_pages {
-            ScalarParamRule::EqArgDim { arg: 1, dim: 1 }
-        } else {
-            ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
-        },
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-    ]);
+    abi.push_scalar_f32("p_scale_log2e", ScalarParamRule::Any);
+    abi.push_scalar_f32("p_softcap", ScalarParamRule::Any);
+    let (params, formal_abi) = abi.finish(
+        (
+            threads,
+            1,
+            [
+                GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 1, mul: req.num_kv_heads },
+                GridDimRule::Fixed(plan.kv_splits),
+                GridDimRule::EqArgDim { arg: 0, dim: 1 },
+            ],
+            plan.smem_bytes,
+        ),
+        false,
+        Vec::new(),
+    );
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::CeilDivArgDim {
-            arg: 0,
-            dim: 0,
-            div: 1,
-            mul: req.num_kv_heads,
-        },
-        GridDimRule::Fixed(plan.kv_splits),
-        GridDimRule::EqArgDim { arg: 0, dim: 1 },
-    ],
-    smem_bytes: plan.smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
-
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: plan.stages,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
+    let legalize_req = decode_request(spec.target_sm, spec.io_dtype, threads, plan.stages, plan.smem_bytes, plan.tmem_columns, req.uses_pdl);
     let isa_plan = legalize_attention_request(legalize_req, facts)?;
     Ok(PlannedAttentionKernel {
         target_sm: spec.target_sm,
@@ -686,7 +478,6 @@ fn emit_decode_common_prologue(
     plan: AttentionLaunchPlan,
     has_spans: bool,
     band_bias: Option<BandBias>,
-    exact_softcap: bool,
 ) {
     let is_paged = plan.page_size > 0;
     let h_kv = req.num_kv_heads;
@@ -694,45 +485,26 @@ fn emit_decode_common_prologue(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    body.push("ld.param.u64 %rd_q, [p_q];".into());
-    body.push("cvta.to.global.u64 %rd_q, %rd_q;".into());
-    body.push("ld.param.u64 %rd_k, [p_k];".into());
-    body.push("cvta.to.global.u64 %rd_k, %rd_k;".into());
-    body.push("ld.param.u64 %rd_v, [p_v];".into());
-    body.push("cvta.to.global.u64 %rd_v, %rd_v;".into());
+    emit_load_global_ptrs(body, &[("%rd_q", "p_q"), ("%rd_k", "p_k"), ("%rd_v", "p_v")]);
     if has_spans {
-        body.push("ld.param.u64 %rd_sstart, [p_span_start];".into());
-        body.push("cvta.to.global.u64 %rd_sstart, %rd_sstart;".into());
-        body.push("ld.param.u64 %rd_send, [p_span_end];".into());
-        body.push("cvta.to.global.u64 %rd_send, %rd_send;".into());
+        emit_load_global_ptrs(body, &[("%rd_sstart", "p_span_start"), ("%rd_send", "p_span_end")]);
     }
-    body.push("ld.param.u64 %rd_lens, [p_kv_lens];".into());
-    body.push("cvta.to.global.u64 %rd_lens, %rd_lens;".into());
+    emit_load_global_ptr(body, "%rd_lens", "p_kv_lens");
     if is_paged {
-        body.push("ld.param.u64 %rd_pt, [p_page_table];".into());
-        body.push("cvta.to.global.u64 %rd_pt, %rd_pt;".into());
+        emit_load_global_ptr(body, "%rd_pt", "p_page_table");
     }
     if band_bias.is_some() {
-        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
-        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
-        body.push("ld.param.u64 %rd_band_o, [p_band_origins];".into());
-        body.push("cvta.to.global.u64 %rd_band_o, %rd_band_o;".into());
+        emit_load_global_ptrs(body, &[("%rd_bias", "p_bias"), ("%rd_band_o", "p_band_origins")]);
     }
     if req.has_sinks {
-        body.push("ld.param.u64 %rd_sinks, [p_sinks];".into());
-        body.push("cvta.to.global.u64 %rd_sinks, %rd_sinks;".into());
+        emit_load_global_ptr(body, "%rd_sinks", "p_sinks");
     }
-    body.push("ld.param.u64 %rd_po, [p_po];".into());
-    body.push("cvta.to.global.u64 %rd_po, %rd_po;".into());
-    body.push("ld.param.u64 %rd_plse, [p_plse];".into());
-    body.push("cvta.to.global.u64 %rd_plse, %rd_plse;".into());
-    body.push("ld.param.u32 %r_B, [p_batch];".into());
-    body.push("ld.param.u32 %r_Sq, [p_seq_q];".into());
-    body.push("ld.param.u32 %r_kv_str, [p_kv_stride];".into());
-    body.push("ld.param.u32 %r_max_pg, [p_max_pages];".into());
-    body.push("ld.param.u32 %r_num_pg, [p_num_pages];".into());
-    body.push("ld.param.f32 %f_scale, [p_scale_log2e];".into());
-    body.push("ld.param.f32 %f_cap, [p_softcap];".into());
+    emit_load_global_ptrs(body, &[("%rd_po", "p_po"), ("%rd_plse", "p_plse")]);
+    emit_load_u32_params(
+        body,
+        &[("%r_B", "p_batch"), ("%r_Sq", "p_seq_q"), ("%r_kv_str", "p_kv_stride"), ("%r_max_pg", "p_max_pages"), ("%r_num_pg", "p_num_pages")],
+    );
+    body.extend(["ld.param.f32 %f_scale, [p_scale_log2e];".into(), "ld.param.f32 %f_cap, [p_softcap];".into()]);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
@@ -757,7 +529,7 @@ fn emit_decode_common_prologue(
         body.push("ld.global.u32 %r_band_o, [%rd_ptr];".into());
     }
     if req.softcap {
-        emit_softcap_prologue_f32(body, "%f_scale", "%f_cap", exact_softcap);
+        emit_softcap_prologue_f32(body, "%f_scale", "%f_cap", req.accurate);
     }
 
     // Clamp `kv_len = kv_lens[b]` to what the cache can hold: no negative S32, and at most `kv_stride`
@@ -1012,7 +784,6 @@ fn build_vec_gqa_decode_kernel(
     let gqa = plan.gqa_ratio;
     let g_blk = plan.gqa_group_tile; // 1..=16
     let splits = plan.kv_splits;
-    let exact_softcap = req.accurate || spec.io_dtype == ReductionIoDType::F32;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let vec_k = (dqk * elem_bytes).is_multiple_of(16);
     let vec_v = (dv * elem_bytes).is_multiple_of(16);
@@ -1045,7 +816,7 @@ fn build_vec_gqa_decode_kernel(
     body.push(
         "// Stage 4 KV-once LDG.E.128 GQA-packed FlashDecoding (contiguous & paged KV)".into(),
     );
-    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans, opts.band_bias, exact_softcap);
+    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans, opts.band_bias);
 
     body.push("mov.u64 %rd_smem, smem_dec;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -1480,7 +1251,7 @@ fn build_vec_gqa_decode_kernel(
                 stride /= 2;
             }
             if req.softcap {
-                emit_softcap_tanh_f32(&mut body, "%f_score", None, exact_softcap);
+                emit_softcap_tanh_f32(&mut body, "%f_score", None, req.accurate);
             } else {
                 body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
             }
@@ -1853,7 +1624,7 @@ fn build_vec_gqa_decode_kernel(
             &format!("dec_d{g}"),
         );
         if req.softcap {
-            emit_softcap_tanh_f32(&mut body, "%f_score", None, exact_softcap);
+            emit_softcap_tanh_f32(&mut body, "%f_score", None, req.accurate);
         } else {
             body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
         }
@@ -2092,19 +1863,11 @@ fn build_vec_gqa_decode_kernel(
         }
     }
 
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(MIN_CTAS),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_dec".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    block_kernel(
+        kernel_name, params, [threads, 1, 1],
+        (Some(MIN_CTAS), None), Some("smem_dec".into()),
+        reg_decls, body.into(),
+    )
 }
 
 /// A merge of a split decode's partials (`[BH, Sq, splits, Dv]` `f32`, each normalized with its LSE `[BH, Sq, splits]`,
@@ -2181,87 +1944,41 @@ pub fn plan_decode_merge_with_facts(
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
     let any = DimConstraint::AnyPos;
-    let buffer = |dtype_mask: u16, dims: &[DimConstraint]| {
-        let mut all = [any; 5];
-        all[..dims.len()].copy_from_slice(dims);
-        FormalBufferSpec { dtype_mask, rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
-    };
     let (bh, sq) = (DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::EqArgDim { arg: 0, dim: 1 });
     let batch = DimConstraint::DivArgDim { arg: 0, dim: 0, div: heads as u16 };
-    let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
-    let mut params = vec![pointer("p_po"), pointer("p_plse")];
-    let mut arg_specs = vec![
-        buffer(f32_mask, &[any, any, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(dv.into())]),
-        buffer(f32_mask, &[bh, sq, DimConstraint::Fixed(splits.into())]),
-    ];
+    let h_fix = DimConstraint::Fixed(heads.into());
+    let mut abi = KernelAbiBuilder::new(12);
+    abi.push_device_arg("p_po", buf_spec_4d(f32_mask, any, any, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(dv.into())));
+    abi.push_device_arg("p_plse", buf_spec_3d(f32_mask, bh, sq, DimConstraint::Fixed(splits.into())));
     match spec.sinks {
-        Some(Sinks::Head) => arg_specs.push(buffer(f32_mask, &[DimConstraint::Fixed(heads.into())])),
-        Some(Sinks::Query) => arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads.into())])),
+        Some(Sinks::Head) => { abi.push_device_arg("p_sinks", buf_spec_1d(f32_mask, h_fix)); }
+        Some(Sinks::Query) => { abi.push_device_arg("p_sinks", buf_spec_3d(f32_mask, batch, sq, h_fix)); }
         None => {}
     }
-    if spec.sinks.is_some() {
-        params.push(pointer("p_sinks"));
-    }
     if let Some(carried) = spec.carried {
-        let stats = buffer(f32_mask, &[batch, DimConstraint::Fixed(heads.into()), sq]);
-        arg_specs.extend([stats, stats]);
-        params.extend([pointer("p_cm"), pointer("p_cl")]);
+        let stats = buf_spec_3d(f32_mask, batch, h_fix, sq);
+        abi.push_device_arg("p_cm", stats);
+        abi.push_device_arg("p_cl", stats);
         if carried.values {
-            arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(dv.into())]));
-            params.push(pointer("p_cacc"));
+            abi.push_device_arg("p_cacc", buf_spec_4d(f32_mask, batch, sq, h_fix, DimConstraint::Fixed(dv.into())));
         }
     }
     if let Some(gate) = spec.gate {
         let gate_mask = dtype_bit(io_to_buffer_dtype(gate.dtype));
-        arg_specs.push(buffer(gate_mask, &[batch, sq, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { dv }))]));
-        params.push(pointer("p_gate"));
+        abi.push_device_arg("p_gate", buf_spec_4d(gate_mask, batch, sq, h_fix, DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { dv }))));
     }
-    let mut param_roles: Vec<FormalParamRole> = (0..arg_specs.len() as u8).map(FormalParamRole::DeviceArg).collect();
-    params.extend([pointer("p_out"), pointer("p_lse")]);
-    param_roles.extend([FormalParamRole::DeviceRet(0), FormalParamRole::DeviceRet(1)]);
-    params.extend([
-        PtxParam { name: "p_bh".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+    abi.push_ret("p_out", buf_spec_slice(io_mask, &[bh, sq, DimConstraint::EqArgDim { arg: 0, dim: 3 }]));
+    abi.push_ret("p_lse", buf_spec_2d(f32_mask, bh, sq));
+    abi.push_scalar_u32s(&[
+        ("p_bh", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_seq_q", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
     ]);
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    let mut scalar_rules = vec![ScalarParamRule::Any; param_roles.len() - 2];
-    scalar_rules.extend([ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDim { arg: 0, dim: 1 }]);
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        // The output's columns are the partials' (`partial_o`'s last).
-        ret_specs: vec![buffer(io_mask, &[bh, sq, DimConstraint::EqArgDim { arg: 0, dim: 3 }]), buffer(f32_mask, &[bh, sq])],
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::EqArgDim { arg: 0, dim: 1 }, GridDimRule::Fixed(1)],
-        smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: spec.uses_pdl,
-    };
+    let (params, formal_abi) = abi.finish(
+        (threads, 1, [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::EqArgDim { arg: 0, dim: 1 }, GridDimRule::Fixed(1)], smem_bytes),
+        false,
+        Vec::new(),
+    );
+    let legalize_req = decode_request(spec.target_sm, spec.io_dtype, threads, 1, smem_bytes, 0, spec.uses_pdl);
     let isa_plan = legalize_attention_request(legalize_req, facts)?;
     let launch_plan = AttentionLaunchPlan {
         family: facts.family,
@@ -2624,14 +2341,11 @@ pub fn emit_decode_merge_ptx_with_facts(
             PtxRegDecl::named(PtxType::Pred, &surface::GATE_ACT_PREDS),
         ]);
     }
-    let kernel = PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
-        extern_shared_sym: Some("smem_mrg".into()),
-        reg_decls,
-        body: body.into(),
-    };
+    let kernel = block_kernel(
+        planned.kernel_name.clone(), planned.params.clone(), [threads, 1, 1],
+        (None, None), Some("smem_mrg".into()),
+        reg_decls, body.into(),
+    );
     certify_kernel(Emitter::Decode, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
 
