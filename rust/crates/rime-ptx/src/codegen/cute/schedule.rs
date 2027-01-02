@@ -2624,8 +2624,8 @@ fn lower_tiled_schedule_impl(
         for (l_start, l_end, trips) in top_loops {
             let mut seen_dsts: BTreeSet<BufferId> = BTreeSet::new();
             let mut cands: Vec<(usize, BufferId, BufferId, u32)> = Vec::new();
-            for c_idx in (l_start + 1)..l_end {
-                let ScheduleOp::AsyncCopy { src, dst, ring: None, bytes, .. } = schedule.ops[c_idx] else {
+            for (c_idx, op) in schedule.ops.iter().enumerate().take(l_end).skip(l_start + 1) {
+                let ScheduleOp::AsyncCopy { src, dst, ring: None, bytes, .. } = *op else {
                     break;
                 };
                 if prog.op_attachments.contains_key(&c_idx)
