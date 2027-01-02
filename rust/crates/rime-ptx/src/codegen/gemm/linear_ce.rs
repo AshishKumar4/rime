@@ -376,24 +376,20 @@ fn emit_lce_swizzled_tile_coords(body: &mut Vec<String>) {
 }
 
 /// Emits 2D TMA loads for A `[rows_a, tile_k]` and W `[rows_b, tile_k]` in `LinearCe`.
-#[allow(clippy::too_many_arguments)]
 fn emit_lce_tma_2d(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    swizzle: crate::codegen::ir::SwizzleMode,
-    tile_k: u32,
-    rows_a: u32,
-    rows_b: u32,
-    a_base_reg: &str,
-    b_base_reg: &str,
-    k_reg: &str,
-    m_reg: &str,
-    n_reg: &str,
-    bar_reg: &str,
-    a_bytes: u32,
+    body: &mut Vec<String>, plan: GemmLaunchPlan, dtype: MmaDType, step: &str,
+    a_base_reg: &str, (bar_reg, expected): (&str, Option<u32>), a_bytes: u32,
 ) {
+    let (tile_k, rows_a, rows_b) = (plan.tile_k, plan.tile_m, plan.tile_n);
+    let (b_base_reg, k_reg, m_reg, n_reg) = ("%r_bbase", "%r_kcoord", "%r_arow", "%r_bcol");
+    if let Some(bytes) = expected {
+        body.emit(Line::instruction(Typed::MbarArrive {
+            scope: ins::Scope::Cta, relaxed: false, addr: bar_reg.into(), expect_tx: Some(imm(bytes.into())),
+        }));
+    }
+    body.emit(Line::scalar(Alu::MulLoU32, k_reg, [vreg_op(step), imm(tile_k.into())]));
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
-    let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
+    let atom_bytes = tma_atom_bytes(dtype, plan.swizzle, tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
     let atom_elems = tile_k / num_atoms.max(1);
     let a_atom_bytes = rows_a * atom_bytes;
@@ -616,25 +612,7 @@ fn build_linear_ce_blackwell(
     let bars =
         SplitBarriers { loaded: "%r_tma_bars", freed: "%r_mma_bars", done: "%r_done", pair: None };
     let load = |body: &mut Vec<String>, step: &str, _: &str| {
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_tma_bar], {tx_bytes};"
-        ));
-        body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(step), imm(plan.tile_k as u64)]));
-        emit_lce_tma_2d(
-            body,
-            req.dtype,
-            plan.swizzle,
-            plan.tile_k,
-            plan.tile_m,
-            plan.tile_n,
-            "%r_sbase",
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
-            "%r_tma_bar",
-            a_bytes,
-        );
+        emit_lce_tma_2d(body, plan, req.dtype, step, "%r_sbase", ("%r_tma_bar", Some(tx_bytes)), a_bytes);
     };
     let product = |body: &mut Vec<String>| {
         body.push(format!("mov.u32 %r_idesc, {idesc};"));
@@ -960,22 +938,7 @@ fn build_linear_ce_hopper(
     let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let mut rings: Vec<Ring> = Vec::new();
     rings.extend(emit_producer(&mut body, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
-        body.push(format!("mul.lo.u32 %r_kcoord, {step}, {};", plan.tile_k));
-        emit_lce_tma_2d(
-            body,
-            req.dtype,
-            plan.swizzle,
-            plan.tile_k,
-            plan.tile_m,
-            plan.tile_n,
-            sbase,
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
-            bar,
-            a_bytes,
-        );
+        emit_lce_tma_2d(body, plan, req.dtype, step, sbase, (bar, None), a_bytes);
     }));
     // Consumer warpgroup(s): WGMMA K-loop -> 4-lane butterfly online softmax -> store summaries.
     let a_cwg_reg = crate::codegen::ir::emit_hopper_consumer_entry(
@@ -1196,25 +1159,7 @@ fn build_linear_ce_mma_sync(
     };
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         if uses_tma {
-            body.push(format!(
-                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-            ));
-            body.emit(Line::scalar(Alu::MulLoU32, "%r_kcoord", [vreg_op(step), imm(plan.tile_k as u64)]));
-            emit_lce_tma_2d(
-                body,
-                req.dtype,
-                plan.swizzle,
-                plan.tile_k,
-                plan.tile_m,
-                plan.tile_n,
-                "%r_sbase",
-                "%r_bbase",
-                "%r_kcoord",
-                "%r_arow",
-                "%r_bcol",
-                "%r_fbar",
-                a_bytes,
-            );
+            emit_lce_tma_2d(body, plan, req.dtype, step, "%r_sbase", ("%r_fbar", Some(tx_bytes)), a_bytes);
         } else {
             body.emit(Line::scalar(Alu::MulLoU32, "%r_koff", [vreg_op(step), imm(row_bytes as u64)]));
             emit_stage_rowmajor_tile_to_smem(

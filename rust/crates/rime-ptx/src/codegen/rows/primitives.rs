@@ -643,6 +643,29 @@ pub fn emit_mxfp8_scale_from_peak(
     body.emit(Line::scalar(Alu::SelpF32, inv_f32, [vreg_op(inv_f32), ins::Operand::Imm(ins::Imm::F32(1.0_f32.to_bits())), vreg_op(p_fin)]));
 }
 
+fn emit_scale_denominator(
+    body: &mut impl ins::EmitPtx, stored_u32: &str, b_f16x2: &str,
+    (f_dec, f_den): (&str, &str), (p_inv, p_pos): (&str, &str),
+) {
+    body.emit(Line::scalar(Alu::SelpU32, stored_u32, [imm(127), vreg_op(stored_u32), vreg_op(p_inv)]));
+    body.emit(Line::scalar(Alu::CvtU16U32, "%uh0", [vreg_op(stored_u32)]));
+    body.emit(Line::scalar(Alu::MovB16, "%h0", [vreg_op("%uh0")]));
+    body.emit(Line::scalar(Alu::CvtF16x2E4m3x2, b_f16x2, [vreg_op("%h0")]));
+    body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: b_f16x2.into() }));
+    body.emit(Line::scalar(Alu::CvtF32F16, f_dec, [vreg_op("%h0")]));
+    body.emit(Line::scalar(Alu::SetpGtF32, p_pos, [vreg_op(f_dec), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+    body.emit(Line::scalar(Alu::SelpF32, f_den, [vreg_op(f_dec), ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(p_pos)]));
+}
+
+pub(crate) fn emit_row_coordinates(body: &mut impl ins::EmitPtx) {
+    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
+    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_oob", [vreg_op("%r_cols"), imm(0)]));
+    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
+    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
+}
+
 /// Single-source-of-truth Blackwell NVFP4 (`held * fp32(1/6)`) E4M3 block scale & positive-scale
 /// predicate from unsigned magnitude bit-peak `peak_u32` (shared by `rows::quantize` and
 /// `gemm::epilogue`).
@@ -700,14 +723,7 @@ pub fn emit_nvfp4_scale_from_peak(
     body.emit(Line::scalar(Alu::MovB16, "%uh0", [vreg_op("%h0")]));
     body.emit(Line::scalar(Alu::CvtU32U16, stored_u32, [vreg_op("%uh0")]));
     body.emit(Line::scalar(Alu::AndB32, stored_u32, [vreg_op(stored_u32), imm(255)]));
-    body.emit(Line::scalar(Alu::SelpU32, stored_u32, [imm(127), vreg_op(stored_u32), vreg_op(p_inv)]));
-    body.emit(Line::scalar(Alu::CvtU16U32, "%uh0", [vreg_op(stored_u32)]));
-    body.emit(Line::scalar(Alu::MovB16, "%h0", [vreg_op("%uh0")]));
-    body.emit(Line::scalar(Alu::CvtF16x2E4m3x2, b_f16x2, [vreg_op("%h0")]));
-    body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: b_f16x2.into() }));
-    body.emit(Line::scalar(Alu::CvtF32F16, f_dec, [vreg_op("%h0")]));
-    body.emit(Line::scalar(Alu::SetpGtF32, p_pos, [vreg_op(f_dec), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-    body.emit(Line::scalar(Alu::SelpF32, f_den, [vreg_op(f_dec), ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(p_pos)]));
+    emit_scale_denominator(body, stored_u32, b_f16x2, (f_dec, f_den), (p_inv, p_pos));
     if unit_tscale {
         if accurate {
             body.emit(Line::scalar(Alu::DivF32, inv_f32, [ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(f_den)]));
@@ -793,14 +809,7 @@ pub fn emit_nvfp4_accurate_scale_from_peak(
     body.emit(Line::scalar(Alu::SelpU32, stored_u32, [vreg_op(r_tmp), vreg_op(stored_u32), vreg_op(p_i0)]));
     body.emit(Line::scalar(Alu::SetpGtU32, p_i1, [vreg_op(peak_u32), ins::Operand::Imm(ins::Imm::Hex(0x7f800000))]));
     body.emit(Line::scalar(Alu::SelpU32, stored_u32, [imm(127), vreg_op(stored_u32), vreg_op(p_i1)]));
-    body.emit(Line::scalar(Alu::SelpU32, stored_u32, [imm(127), vreg_op(stored_u32), vreg_op(p_inv)]));
-    body.emit(Line::scalar(Alu::CvtU16U32, "%uh0", [vreg_op(stored_u32)]));
-    body.emit(Line::scalar(Alu::MovB16, "%h0", [vreg_op("%uh0")]));
-    body.emit(Line::scalar(Alu::CvtF16x2E4m3x2, b_f16x2, [vreg_op("%h0")]));
-    body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: b_f16x2.into() }));
-    body.emit(Line::scalar(Alu::CvtF32F16, dec_f32, [vreg_op("%h0")]));
-    body.emit(Line::scalar(Alu::SetpGtF32, p_pos, [vreg_op(dec_f32), ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-    body.emit(Line::scalar(Alu::SelpF32, den_f32, [vreg_op(dec_f32), ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(p_pos)]));
+    emit_scale_denominator(body, stored_u32, b_f16x2, (dec_f32, den_f32), (p_inv, p_pos));
 }
 
 /// Emits one lane's accurate NVFP4 scaled value (`div.rn.f32(where(pos, where(nan_q, +inf, quot), 0), den)`).

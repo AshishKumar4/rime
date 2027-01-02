@@ -4254,58 +4254,44 @@ pub fn emit_router_ptx_with_options(
         body.push(format!("L_gs: setp.ge.u32 %p_d, %r_g, {}; @%p_d bra L_gse;", opts.expert_groups));
         body.emit(Line::scalar(Alu::MulLoU32, "%r_e", [vreg_op("%r_g"), vreg_op("%r_P")]));
         body.emit(Line::scalar(Alu::AddU32, "%r_gend", [vreg_op("%r_e"), vreg_op("%r_P")]));
-        match opts.group_score {
-            RouterGroupScore::Max => {
-                body.emit(Line::scalar(Alu::MovU32, "%r_bk", [imm(0)]));
-                body.emit(Line::Label("L_gm".into()));
-                body.emit(Line::scalar(Alu::SetpGeU32, "%p_d", [vreg_op("%r_e"), vreg_op("%r_gend")]));
-                body.emit(Line::guarded("%p_d", false, Typed::Bra { target: "L_gme".into() }));
-                body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_e"), imm(4)]));
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_sc_row"), vreg_op("%rd_off")]));
-                body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_ptr") }));
-                if opts.has_bias {
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_bias"), vreg_op("%rd_off")]));
-                    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_b".into()], addr: ins::Addr::from("%rd_ptr") }));
-                    body.emit(Line::scalar(Alu::AddF32, "%f_v", [vreg_op("%f_v"), vreg_op("%f_b")]));
-                }
-                emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
-                body.emit(Line::scalar(Alu::MaxU32, "%r_bk", [vreg_op("%r_bk"), vreg_op("%r_key")]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_e", [vreg_op("%r_e"), imm(1)]));
-                body.emit(Line::instruction(Typed::Bra { target: "L_gm".into() }));
-                body.emit(Line::Label("L_gme".into()));
-            }
-            RouterGroupScore::Top2 => {
-                body.emit(Line::scalar(Alu::MovU32, "%r_bk", [imm(0)]));
-                body.emit(Line::scalar(Alu::MovF32, "%f_bv", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                body.emit(Line::scalar(Alu::MovU32, "%r_ok", [imm(0)]));
-                body.emit(Line::scalar(Alu::MovF32, "%f_ov", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-                body.emit(Line::Label("L_gm".into()));
-                body.emit(Line::scalar(Alu::SetpGeU32, "%p_d", [vreg_op("%r_e"), vreg_op("%r_gend")]));
-                body.emit(Line::guarded("%p_d", false, Typed::Bra { target: "L_gme".into() }));
-                body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_e"), imm(4)]));
-                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_sc_row"), vreg_op("%rd_off")]));
-                body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_ptr") }));
-                if opts.has_bias {
-                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_bias"), vreg_op("%rd_off")]));
-                    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_b".into()], addr: ins::Addr::from("%rd_ptr") }));
-                    body.emit(Line::scalar(Alu::AddF32, "%f_v", [vreg_op("%f_v"), vreg_op("%f_b")]));
-                }
-                emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
-                body.emit(Line::scalar(Alu::SetpGtU32, "%p_gt", [vreg_op("%r_key"), vreg_op("%r_bk")]));
-                body.emit(Line::scalar(Alu::SetpGtU32, "%p_lti", [vreg_op("%r_key"), vreg_op("%r_ok")]));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_oi", [vreg_op("%r_bk"), vreg_op("%r_key"), vreg_op("%p_gt")]));
-                body.emit(Line::scalar(Alu::SelpF32, "%f_shfl", [vreg_op("%f_bv"), vreg_op("%f_v"), vreg_op("%p_gt")]));
-                body.emit(Line::scalar(Alu::OrPred, "%p_eq", [vreg_op("%p_gt"), vreg_op("%p_lti")]));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_ok", [vreg_op("%r_oi"), vreg_op("%r_ok"), vreg_op("%p_eq")]));
-                body.emit(Line::scalar(Alu::SelpF32, "%f_ov", [vreg_op("%f_shfl"), vreg_op("%f_ov"), vreg_op("%p_eq")]));
-                body.emit(Line::scalar(Alu::SelpU32, "%r_bk", [vreg_op("%r_key"), vreg_op("%r_bk"), vreg_op("%p_gt")]));
-                body.emit(Line::scalar(Alu::SelpF32, "%f_bv", [vreg_op("%f_v"), vreg_op("%f_bv"), vreg_op("%p_gt")]));
-                body.emit(Line::scalar(Alu::AddU32, "%r_e", [vreg_op("%r_e"), imm(1)]));
-                body.emit(Line::instruction(Typed::Bra { target: "L_gm".into() }));
-                body.emit(Line::Label("L_gme".into()));
-                body.emit(Line::scalar(Alu::AddF32, "%f_v", [vreg_op("%f_bv"), vreg_op("%f_ov")]));
-                emit_f32_order_key_u32(&mut body, "%r_bk", "%f_v");
-            }
+        let top_two = matches!(opts.group_score, RouterGroupScore::Top2);
+        body.emit(Line::scalar(Alu::MovU32, "%r_bk", [imm(0)]));
+        if top_two {
+            body.emit(Line::scalar(Alu::MovF32, "%f_bv", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovU32, "%r_ok", [imm(0)]));
+            body.emit(Line::scalar(Alu::MovF32, "%f_ov", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        }
+        body.emit(Line::Label("L_gm".into()));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_d", [vreg_op("%r_e"), vreg_op("%r_gend")]));
+        body.emit(Line::guarded("%p_d", false, Typed::Bra { target: "L_gme".into() }));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_e"), imm(4)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_sc_row"), vreg_op("%rd_off")]));
+        body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_v".into()], addr: ins::Addr::from("%rd_ptr") }));
+        if opts.has_bias {
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_bias"), vreg_op("%rd_off")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_b".into()], addr: ins::Addr::from("%rd_ptr") }));
+            body.emit(Line::scalar(Alu::AddF32, "%f_v", [vreg_op("%f_v"), vreg_op("%f_b")]));
+        }
+        emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+        if top_two {
+            body.emit(Line::scalar(Alu::SetpGtU32, "%p_gt", [vreg_op("%r_key"), vreg_op("%r_bk")]));
+            body.emit(Line::scalar(Alu::SetpGtU32, "%p_lti", [vreg_op("%r_key"), vreg_op("%r_ok")]));
+            body.emit(Line::scalar(Alu::SelpU32, "%r_oi", [vreg_op("%r_bk"), vreg_op("%r_key"), vreg_op("%p_gt")]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_shfl", [vreg_op("%f_bv"), vreg_op("%f_v"), vreg_op("%p_gt")]));
+            body.emit(Line::scalar(Alu::OrPred, "%p_eq", [vreg_op("%p_gt"), vreg_op("%p_lti")]));
+            body.emit(Line::scalar(Alu::SelpU32, "%r_ok", [vreg_op("%r_oi"), vreg_op("%r_ok"), vreg_op("%p_eq")]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_ov", [vreg_op("%f_shfl"), vreg_op("%f_ov"), vreg_op("%p_eq")]));
+            body.emit(Line::scalar(Alu::SelpU32, "%r_bk", [vreg_op("%r_key"), vreg_op("%r_bk"), vreg_op("%p_gt")]));
+            body.emit(Line::scalar(Alu::SelpF32, "%f_bv", [vreg_op("%f_v"), vreg_op("%f_bv"), vreg_op("%p_gt")]));
+        } else {
+            body.emit(Line::scalar(Alu::MaxU32, "%r_bk", [vreg_op("%r_bk"), vreg_op("%r_key")]));
+        }
+        body.emit(Line::scalar(Alu::AddU32, "%r_e", [vreg_op("%r_e"), imm(1)]));
+        body.emit(Line::instruction(Typed::Bra { target: "L_gm".into() }));
+        body.emit(Line::Label("L_gme".into()));
+        if top_two {
+            body.emit(Line::scalar(Alu::AddF32, "%f_v", [vreg_op("%f_bv"), vreg_op("%f_ov")]));
+            emit_f32_order_key_u32(&mut body, "%r_bk", "%f_v");
         }
         body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_g"), imm(2)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_gs_base"), vreg_op("%r_soff")]));

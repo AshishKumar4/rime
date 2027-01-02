@@ -3429,12 +3429,7 @@ fn build_stage4_mma_sync(
                         let mi1 = (mi0 + m_blk).min(m_atoms);
                         for mi in mi0..mi1 {
                             let slot = mi - mi0;
-                            let fa_regs = [
-                                format!("%r_fa{}", slot * 4),
-                                format!("%r_fa{}", slot * 4 + 1),
-                                format!("%r_fa{}", slot * 4 + 2),
-                                format!("%r_fa{}", slot * 4 + 3),
-                            ];
+                        let fa_regs = crate::codegen::gemm::epilogue::reg_quad("%r_fa", slot * 4);
                             let sfa_reg = format!("%r_sfab{slot}");
                             if is_block_scaled_in {
                                 // PTX §9.7.16.3 Figure 46 (`threadA = 0`): quad `r % 8`, pos `r / 8` (`0` -> rows 0..7, `1` -> rows 8..15).

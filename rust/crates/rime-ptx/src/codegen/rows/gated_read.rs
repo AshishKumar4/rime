@@ -820,12 +820,7 @@ pub fn emit_gated_read_ptx_with_facts(
     if hooks.streams_prologue.is_some() {
         body.emit(Line::scalar(Alu::MulLoU32, "%r_wcols", [vreg_op("%r_cols"), imm(ways.into())]));
     }
-    body.emit(Line::scalar(Alu::MovU32, "%r_row", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]));
-    body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_row"), vreg_op("%r_rows")]));
-    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
-    body.emit(Line::scalar(Alu::SetpEqU32, "%p_oob", [vreg_op("%r_cols"), imm(0)]));
-    body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: "L_exit".into() }));
-    body.emit(Line::scalar(Alu::MovU32, "%r_tid", [ins::Operand::Special(ins::SpecialReg::Tid(ins::Axis::X))]));
+    super::primitives::emit_row_coordinates(&mut body);
 
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_cols64", [vreg_op("%r_cols")]));
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_d_io", [vreg_op("%rd_cols64"), imm(io_bytes as u64)]));

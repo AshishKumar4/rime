@@ -2000,12 +2000,7 @@ fn build_gmm_mma_sync(
                         let mi1 = (mi0 + m_blk).min(m_atoms);
                         for mi in mi0..mi1 {
                             let slot = mi - mi0;
-                            let fa_regs = [
-                                format!("%r_fa{}", slot * 4),
-                                format!("%r_fa{}", slot * 4 + 1),
-                                format!("%r_fa{}", slot * 4 + 2),
-                                format!("%r_fa{}", slot * 4 + 3),
-                            ];
+                            let fa_regs = reg_quad("%r_fa", slot * 4);
                             let sfa_reg = format!("%r_sfab{slot}");
                             if is_block_scaled_in {
                                 body.emit(Line::scalar(Alu::AddU32, "%r_gr0", [vreg_op("%r_rbase"), imm((mi * 16) as u64)]));
