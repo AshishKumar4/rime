@@ -82,7 +82,8 @@ impl Maker<'_> {
             4.926_739_426_086_359e4,
         ];
         let ax2 = self.binary(Binary::Multiply, ax, ax);
-        let num = self.binary(Binary::Multiply, ax, self.horner(ax2, &T));
+        let t = self.horner(ax2, &T);
+        let num = self.binary(Binary::Multiply, ax, t);
         let den = self.horner(ax2, &U);
         self.binary(Binary::Divide, num, den)
     }

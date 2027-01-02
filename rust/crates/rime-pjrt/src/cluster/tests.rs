@@ -117,29 +117,35 @@ fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
     use crate::number::Element;
     use crate::program::{Shape, Space};
 
-    let mlir = r#""builtin.module"() ({
-      "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> : () -> ()
-      "func.func"() <{
-        arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}],
+    let sharded_reduce_mlir = |mesh: &str, partitions: u32| -> String {
+        format!(
+            r#""builtin.module"() ({{
+      "sdy.mesh"() <{{mesh = #sdy.mesh<{mesh}>, sym_name = "mesh"}}> : () -> ()
+      "func.func"() <{{
+        arg_attrs = [{{sdy.sharding = #sdy.sharding<@mesh, [{{"x"}}]>}}],
         function_type = (tensor<?xf32, #stablehlo.bounds<8>>) -> (tensor<f32>, tensor<i32>),
         sym_name = "main"
-      }> ({
+      }}> ({{
       ^bb0(%x: tensor<?xf32, #stablehlo.bounds<8>>):
-        %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-        %sum = "stablehlo.reduce"(%x, %z) <{dimensions = array<i64: 0>}> ({
+        %z = "stablehlo.constant"() <{{value = dense<0.0> : tensor<f32>}}> : () -> tensor<f32>
+        %sum = "stablehlo.reduce"(%x, %z) <{{dimensions = array<i64: 0>}}> ({{
         ^add(%a: tensor<f32>, %b: tensor<f32>):
           %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
           "stablehlo.return"(%s) : (tensor<f32>) -> ()
-        }) : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<f32>) -> tensor<f32>
-        %sz = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<?xf32, #stablehlo.bounds<8>>) -> tensor<i32>
+        }}) : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<f32>) -> tensor<f32>
+        %sz = "stablehlo.get_dimension_size"(%x) <{{dimension = 0 : i64}}> : (tensor<?xf32, #stablehlo.bounds<8>>) -> tensor<i32>
         "func.return"(%sum, %sz) : (tensor<f32>, tensor<i32>) -> ()
-      }) : () -> ()
-    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+      }}) : () -> ()
+    }}) {{mhlo.num_partitions = {partitions} : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"#
+        )
+    };
+    let mlir = sharded_reduce_mlir(r#"["x"=2]"#, 2);
 
     let store = Bootstrap::default();
     let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let results = thread::scope(|scope| {
         let store_ref = &store;
+        let mlir_ref = mlir.as_str();
         let workers = [0i32, 1i32].map(|process| {
             scope.spawn(move || {
                 let client = Client::join(Box::new(Host::new(1)), process, 2, None, store_ref)
@@ -148,7 +154,7 @@ fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
                 let build_opts = [0x28u8, 2];
                 let compile_opts = [0x1au8, build_opts.len() as u8, build_opts[0], build_opts[1]];
                 let exec = client
-                    .compile(mlir.as_bytes(), &compile_opts)
+                    .compile(mlir_ref.as_bytes(), &compile_opts)
                     .expect("compile sharded bounded-dynamic");
                 let local_dev = exec.local_devices()[0];
                 // Global actual = 6 across 2 hosts (shard bound = 4 per host):
@@ -233,34 +239,18 @@ fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
 
     // 3. 2x2 mesh (`["x"=2, "y"=2]`) sharded only along `"x"` (replicated on `"y"`):
     //    duplicate replicas at each shard position must be compared before summing distinct positions.
-    let mlir_2x2 = r#""builtin.module"() ({
-      "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2, "y"=2]>, sym_name = "mesh"}> : () -> ()
-      "func.func"() <{
-        arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}],
-        function_type = (tensor<?xf32, #stablehlo.bounds<8>>) -> (tensor<f32>, tensor<i32>),
-        sym_name = "main"
-      }> ({
-      ^bb0(%x: tensor<?xf32, #stablehlo.bounds<8>>):
-        %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-        %sum = "stablehlo.reduce"(%x, %z) <{dimensions = array<i64: 0>}> ({
-        ^add(%a: tensor<f32>, %b: tensor<f32>):
-          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-          "stablehlo.return"(%s) : (tensor<f32>) -> ()
-        }) : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<f32>) -> tensor<f32>
-        %sz = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<?xf32, #stablehlo.bounds<8>>) -> tensor<i32>
-        "func.return"(%sum, %sz) : (tensor<f32>, tensor<i32>) -> ()
-      }) : () -> ()
-    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let mlir_2x2 = sharded_reduce_mlir(r#"["x"=2, "y"=2]"#, 4);
     let store_2x2 = Bootstrap::default();
     let res_2x2 = thread::scope(|scope| {
         let store_ref = &store_2x2;
+        let mlir_ref = mlir_2x2.as_str();
         let workers = [0i32, 1i32].map(|process| {
             scope.spawn(move || {
                 // 2 hosts × 2 devices each = 4 ranks: process 0 owns x=0 (y=0,1), process 1 owns x=1 (y=0,1).
                 let client = Client::join(Box::new(Host::new(2)), process, 2, None, store_ref).unwrap();
                 let build_opts = [0x28u8, 4];
                 let compile_opts = [0x1au8, build_opts.len() as u8, build_opts[0], build_opts[1]];
-                let exec = client.compile(mlir_2x2.as_bytes(), &compile_opts).unwrap();
+                let exec = client.compile(mlir_ref.as_bytes(), &compile_opts).unwrap();
                 let devs = exec.local_devices();
                 let (actual, vals) = if process == 0 {
                     (4u64, [1.0f32, 2.0, 3.0, 4.0])
@@ -316,6 +306,6 @@ fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
     });
     assert_eq!(res_2x2[0].0, vec![(21.0, 6), (21.0, 6)]);
     assert_eq!(res_2x2[1].0, vec![(21.0, 6), (21.0, 6)]);
-    assert_eq!(res_2x2[0].1, Some(crate::Code::Invalid));
-    assert_eq!(res_2x2[1].1, Some(crate::Code::Invalid));
+    assert_eq!(res_2x2[0].1, Some(crate::Code::InvalidArgument));
+    assert_eq!(res_2x2[1].1, Some(crate::Code::InvalidArgument));
 }

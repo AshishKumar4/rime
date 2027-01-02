@@ -5227,7 +5227,7 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         }
         struct TmaDesc {
             arg_index: usize,
-            global_dims: [u64; 4],
+            global_dims: [u64; 5],
         }
         #[derive(Debug)]
         struct GlobalLoadObs {
@@ -5426,17 +5426,14 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
                         }
                     }
                     PtxInst::Scalar { op, dst, srcs } => {
-                        let s = |i: usize| read_op(&srcs[i], &regs, &preds);
-                        let sp = |i: usize| read_pred(&srcs[i], &regs, &preds);
-                        let set_r = |regs: &mut HashMap<&str, u64>, v: u64| {
-                            regs.insert(dst.as_str(), v);
-                        };
-                        let set_p = |preds: &mut HashMap<&str, bool>, v: bool| {
-                            preds.insert(dst.as_str(), v);
-                        };
+                        let sv: Vec<u64> = srcs.iter().map(|o| read_op(o, &regs, &preds)).collect();
+                        let spv: Vec<bool> = srcs.iter().map(|o| read_pred(o, &regs, &preds)).collect();
+                        let s = |i: usize| sv[i];
+                        let sp = |i: usize| spv[i];
+                        let d = dst.as_str();
                         match op {
                             ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::CvtU32U16 | ScalarOp::CvtU16U32 => {
-                                set_r(&mut regs, u64::from(s(0) as u16))
+                                regs.insert(d, u64::from(s(0) as u16));
                             }
                             ScalarOp::MovB32
                             | ScalarOp::MovU32
@@ -5445,95 +5442,206 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
                             | ScalarOp::CvtU32U64
                             | ScalarOp::CvtU64U32
                             | ScalarOp::CvtS32U32
-                            | ScalarOp::CvtU32S32 => set_r(&mut regs, u64::from(s(0) as u32)),
-                            ScalarOp::CvtS64S32 => set_r(&mut regs, (s(0) as i32 as i64) as u64),
+                            | ScalarOp::CvtU32S32 => {
+                                regs.insert(d, u64::from(s(0) as u32));
+                            }
+                            ScalarOp::CvtS64S32 => {
+                                regs.insert(d, (s(0) as i32 as i64) as u64);
+                            }
                             ScalarOp::MovB64 | ScalarOp::MovU64 | ScalarOp::CvtaGlobalU64 | ScalarOp::CvtaParamU64 => {
-                                set_r(&mut regs, s(0))
+                                regs.insert(d, s(0));
                             }
-                            ScalarOp::MovPred => set_p(&mut preds, sp(0)),
-                            ScalarOp::AddU32 => set_r(&mut regs, u64::from((s(0) as u32).wrapping_add(s(1) as u32))),
-                            ScalarOp::SubU32 => set_r(&mut regs, u64::from((s(0) as u32).wrapping_sub(s(1) as u32))),
-                            ScalarOp::MulLoU32 => set_r(&mut regs, u64::from((s(0) as u32).wrapping_mul(s(1) as u32))),
-                            ScalarOp::MadLoU32 => set_r(
-                                &mut regs,
-                                u64::from((s(0) as u32).wrapping_mul(s(1) as u32).wrapping_add(s(2) as u32)),
-                            ),
-                            ScalarOp::MulWideU32 => set_r(&mut regs, u64::from(s(0) as u32) * u64::from(s(1) as u32)),
+                            ScalarOp::MovPred => {
+                                preds.insert(d, sp(0));
+                            }
+                            ScalarOp::AddU32 => {
+                                regs.insert(d, u64::from((s(0) as u32).wrapping_add(s(1) as u32)));
+                            }
+                            ScalarOp::SubU32 => {
+                                regs.insert(d, u64::from((s(0) as u32).wrapping_sub(s(1) as u32)));
+                            }
+                            ScalarOp::MulLoU32 => {
+                                regs.insert(d, u64::from((s(0) as u32).wrapping_mul(s(1) as u32)));
+                            }
+                            ScalarOp::MadLoU32 => {
+                                regs.insert(d, u64::from((s(0) as u32).wrapping_mul(s(1) as u32).wrapping_add(s(2) as u32)));
+                            }
+                            ScalarOp::MulWideU32 => {
+                                regs.insert(d, u64::from(s(0) as u32) * u64::from(s(1) as u32));
+                            }
                             ScalarOp::MadWideU32 => {
-                                set_r(&mut regs, (u64::from(s(0) as u32) * u64::from(s(1) as u32)).wrapping_add(s(2)))
+                                regs.insert(d, (u64::from(s(0) as u32) * u64::from(s(1) as u32)).wrapping_add(s(2)));
                             }
-                            ScalarOp::DivU32 => set_r(&mut regs, u64::from((s(0) as u32) / (s(1) as u32))),
-                            ScalarOp::RemU32 => set_r(&mut regs, u64::from((s(0) as u32) % (s(1) as u32))),
+                            ScalarOp::DivU32 => {
+                                regs.insert(d, u64::from((s(0) as u32) / (s(1) as u32)));
+                            }
+                            ScalarOp::RemU32 => {
+                                regs.insert(d, u64::from((s(0) as u32) % (s(1) as u32)));
+                            }
                             ScalarOp::DivS32 => {
-                                set_r(&mut regs, u64::from((s(0) as i32).wrapping_div(s(1) as i32) as u32))
+                                regs.insert(d, u64::from((s(0) as i32).wrapping_div(s(1) as i32) as u32));
                             }
                             ScalarOp::RemS32 => {
-                                set_r(&mut regs, u64::from((s(0) as i32).wrapping_rem(s(1) as i32) as u32))
+                                regs.insert(d, u64::from((s(0) as i32).wrapping_rem(s(1) as i32) as u32));
                             }
                             ScalarOp::ShrU32 => {
-                                set_r(&mut regs, u64::from((s(0) as u32).checked_shr(s(1) as u32).unwrap_or(0)))
+                                regs.insert(d, u64::from((s(0) as u32).checked_shr(s(1) as u32).unwrap_or(0)));
                             }
-                            ScalarOp::ShrS32 => set_r(
-                                &mut regs,
-                                u64::from(
-                                    (s(0) as i32)
-                                        .checked_shr(s(1) as u32)
-                                        .unwrap_or(if (s(0) as i32) < 0 { -1 } else { 0 })
-                                        as u32,
-                                ),
-                            ),
+                            ScalarOp::ShrS32 => {
+                                regs.insert(
+                                    d,
+                                    u64::from(
+                                        (s(0) as i32)
+                                            .checked_shr(s(1) as u32)
+                                            .unwrap_or(if (s(0) as i32) < 0 { -1 } else { 0 })
+                                            as u32,
+                                    ),
+                                );
+                            }
                             ScalarOp::ShlB32 => {
-                                set_r(&mut regs, u64::from((s(0) as u32).checked_shl(s(1) as u32).unwrap_or(0)))
+                                regs.insert(d, u64::from((s(0) as u32).checked_shl(s(1) as u32).unwrap_or(0)));
                             }
-                            ScalarOp::AndB32 => set_r(&mut regs, u64::from((s(0) as u32) & (s(1) as u32))),
-                            ScalarOp::OrB32 => set_r(&mut regs, u64::from((s(0) as u32) | (s(1) as u32))),
-                            ScalarOp::XorB32 => set_r(&mut regs, u64::from((s(0) as u32) ^ (s(1) as u32))),
-                            ScalarOp::NotB32 => set_r(&mut regs, u64::from(!(s(0) as u32))),
-                            ScalarOp::MinU32 => set_r(&mut regs, u64::from((s(0) as u32).min(s(1) as u32))),
-                            ScalarOp::MaxU32 => set_r(&mut regs, u64::from((s(0) as u32).max(s(1) as u32))),
-                            ScalarOp::MinS32 => set_r(&mut regs, u64::from((s(0) as i32).min(s(1) as i32) as u32)),
-                            ScalarOp::MaxS32 => set_r(&mut regs, u64::from((s(0) as i32).max(s(1) as i32) as u32)),
-                            ScalarOp::AddU64 => set_r(&mut regs, s(0).wrapping_add(s(1))),
-                            ScalarOp::SubU64 => set_r(&mut regs, s(0).wrapping_sub(s(1))),
-                            ScalarOp::MulLoU64 => set_r(&mut regs, s(0).wrapping_mul(s(1))),
-                            ScalarOp::MadLoU64 => set_r(&mut regs, s(0).wrapping_mul(s(1)).wrapping_add(s(2))),
-                            ScalarOp::DivU64 => set_r(&mut regs, s(0) / s(1)),
-                            ScalarOp::RemU64 => set_r(&mut regs, s(0) % s(1)),
-                            ScalarOp::ShlB64 => set_r(&mut regs, s(0).checked_shl(s(1) as u32).unwrap_or(0)),
-                            ScalarOp::ShrU64 => set_r(&mut regs, s(0).checked_shr(s(1) as u32).unwrap_or(0)),
-                            ScalarOp::AndB64 => set_r(&mut regs, s(0) & s(1)),
-                            ScalarOp::OrB64 => set_r(&mut regs, s(0) | s(1)),
-                            ScalarOp::XorB64 => set_r(&mut regs, s(0) ^ s(1)),
-                            ScalarOp::NotB64 => set_r(&mut regs, !s(0)),
-                            ScalarOp::MinU64 => set_r(&mut regs, s(0).min(s(1))),
-                            ScalarOp::MaxU64 => set_r(&mut regs, s(0).max(s(1))),
-                            ScalarOp::SetpEqU32 => set_p(&mut preds, (s(0) as u32) == (s(1) as u32)),
-                            ScalarOp::SetpNeU32 => set_p(&mut preds, (s(0) as u32) != (s(1) as u32)),
-                            ScalarOp::SetpLtU32 => set_p(&mut preds, (s(0) as u32) < (s(1) as u32)),
-                            ScalarOp::SetpLeU32 => set_p(&mut preds, (s(0) as u32) <= (s(1) as u32)),
-                            ScalarOp::SetpGtU32 => set_p(&mut preds, (s(0) as u32) > (s(1) as u32)),
-                            ScalarOp::SetpGeU32 => set_p(&mut preds, (s(0) as u32) >= (s(1) as u32)),
-                            ScalarOp::SetpEqS32 => set_p(&mut preds, (s(0) as i32) == (s(1) as i32)),
-                            ScalarOp::SetpLtS32 => set_p(&mut preds, (s(0) as i32) < (s(1) as i32)),
-                            ScalarOp::SetpLeS32 => set_p(&mut preds, (s(0) as i32) <= (s(1) as i32)),
-                            ScalarOp::SetpGtS32 => set_p(&mut preds, (s(0) as i32) > (s(1) as i32)),
-                            ScalarOp::SetpGeS32 => set_p(&mut preds, (s(0) as i32) >= (s(1) as i32)),
-                            ScalarOp::SetpEqU64 => set_p(&mut preds, s(0) == s(1)),
-                            ScalarOp::SetpNeU64 => set_p(&mut preds, s(0) != s(1)),
-                            ScalarOp::SetpLtU64 => set_p(&mut preds, s(0) < s(1)),
-                            ScalarOp::SetpLeU64 => set_p(&mut preds, s(0) <= s(1)),
-                            ScalarOp::SetpGtU64 => set_p(&mut preds, s(0) > s(1)),
-                            ScalarOp::SetpGeU64 => set_p(&mut preds, s(0) >= s(1)),
-                            ScalarOp::AndPred => set_p(&mut preds, sp(0) && sp(1)),
-                            ScalarOp::OrPred => set_p(&mut preds, sp(0) || sp(1)),
-                            ScalarOp::XorPred => set_p(&mut preds, sp(0) ^ sp(1)),
-                            ScalarOp::NotPred => set_p(&mut preds, !sp(0)),
-                            ScalarOp::SelpU16 => set_r(&mut regs, u64::from(if sp(2) { s(0) as u16 } else { s(1) as u16 })),
+                            ScalarOp::AndB32 => {
+                                regs.insert(d, u64::from((s(0) as u32) & (s(1) as u32)));
+                            }
+                            ScalarOp::OrB32 => {
+                                regs.insert(d, u64::from((s(0) as u32) | (s(1) as u32)));
+                            }
+                            ScalarOp::XorB32 => {
+                                regs.insert(d, u64::from((s(0) as u32) ^ (s(1) as u32)));
+                            }
+                            ScalarOp::NotB32 => {
+                                regs.insert(d, u64::from(!(s(0) as u32)));
+                            }
+                            ScalarOp::MinU32 => {
+                                regs.insert(d, u64::from((s(0) as u32).min(s(1) as u32)));
+                            }
+                            ScalarOp::MaxU32 => {
+                                regs.insert(d, u64::from((s(0) as u32).max(s(1) as u32)));
+                            }
+                            ScalarOp::MinS32 => {
+                                regs.insert(d, u64::from((s(0) as i32).min(s(1) as i32) as u32));
+                            }
+                            ScalarOp::MaxS32 => {
+                                regs.insert(d, u64::from((s(0) as i32).max(s(1) as i32) as u32));
+                            }
+                            ScalarOp::AddU64 => {
+                                regs.insert(d, s(0).wrapping_add(s(1)));
+                            }
+                            ScalarOp::SubU64 => {
+                                regs.insert(d, s(0).wrapping_sub(s(1)));
+                            }
+                            ScalarOp::MulLoU64 => {
+                                regs.insert(d, s(0).wrapping_mul(s(1)));
+                            }
+                            ScalarOp::MadLoU64 => {
+                                regs.insert(d, s(0).wrapping_mul(s(1)).wrapping_add(s(2)));
+                            }
+                            ScalarOp::DivU64 => {
+                                regs.insert(d, s(0) / s(1));
+                            }
+                            ScalarOp::RemU64 => {
+                                regs.insert(d, s(0) % s(1));
+                            }
+                            ScalarOp::ShlB64 => {
+                                regs.insert(d, s(0).checked_shl(s(1) as u32).unwrap_or(0));
+                            }
+                            ScalarOp::ShrU64 => {
+                                regs.insert(d, s(0).checked_shr(s(1) as u32).unwrap_or(0));
+                            }
+                            ScalarOp::AndB64 => {
+                                regs.insert(d, s(0) & s(1));
+                            }
+                            ScalarOp::OrB64 => {
+                                regs.insert(d, s(0) | s(1));
+                            }
+                            ScalarOp::XorB64 => {
+                                regs.insert(d, s(0) ^ s(1));
+                            }
+                            ScalarOp::NotB64 => {
+                                regs.insert(d, !s(0));
+                            }
+                            ScalarOp::MinU64 => {
+                                regs.insert(d, s(0).min(s(1)));
+                            }
+                            ScalarOp::MaxU64 => {
+                                regs.insert(d, s(0).max(s(1)));
+                            }
+                            ScalarOp::SetpEqU32 => {
+                                preds.insert(d, (s(0) as u32) == (s(1) as u32));
+                            }
+                            ScalarOp::SetpNeU32 => {
+                                preds.insert(d, (s(0) as u32) != (s(1) as u32));
+                            }
+                            ScalarOp::SetpLtU32 => {
+                                preds.insert(d, (s(0) as u32) < (s(1) as u32));
+                            }
+                            ScalarOp::SetpLeU32 => {
+                                preds.insert(d, (s(0) as u32) <= (s(1) as u32));
+                            }
+                            ScalarOp::SetpGtU32 => {
+                                preds.insert(d, (s(0) as u32) > (s(1) as u32));
+                            }
+                            ScalarOp::SetpGeU32 => {
+                                preds.insert(d, (s(0) as u32) >= (s(1) as u32));
+                            }
+                            ScalarOp::SetpEqS32 => {
+                                preds.insert(d, (s(0) as i32) == (s(1) as i32));
+                            }
+                            ScalarOp::SetpLtS32 => {
+                                preds.insert(d, (s(0) as i32) < (s(1) as i32));
+                            }
+                            ScalarOp::SetpLeS32 => {
+                                preds.insert(d, (s(0) as i32) <= (s(1) as i32));
+                            }
+                            ScalarOp::SetpGtS32 => {
+                                preds.insert(d, (s(0) as i32) > (s(1) as i32));
+                            }
+                            ScalarOp::SetpGeS32 => {
+                                preds.insert(d, (s(0) as i32) >= (s(1) as i32));
+                            }
+                            ScalarOp::SetpEqU64 => {
+                                preds.insert(d, s(0) == s(1));
+                            }
+                            ScalarOp::SetpNeU64 => {
+                                preds.insert(d, s(0) != s(1));
+                            }
+                            ScalarOp::SetpLtU64 => {
+                                preds.insert(d, s(0) < s(1));
+                            }
+                            ScalarOp::SetpLeU64 => {
+                                preds.insert(d, s(0) <= s(1));
+                            }
+                            ScalarOp::SetpGtU64 => {
+                                preds.insert(d, s(0) > s(1));
+                            }
+                            ScalarOp::SetpGeU64 => {
+                                preds.insert(d, s(0) >= s(1));
+                            }
+                            ScalarOp::AndPred => {
+                                preds.insert(d, sp(0) && sp(1));
+                            }
+                            ScalarOp::OrPred => {
+                                preds.insert(d, sp(0) || sp(1));
+                            }
+                            ScalarOp::XorPred => {
+                                preds.insert(d, sp(0) ^ sp(1));
+                            }
+                            ScalarOp::NotPred => {
+                                preds.insert(d, !sp(0));
+                            }
+                            ScalarOp::SelpU16 => {
+                                regs.insert(d, u64::from(if sp(2) { s(0) as u16 } else { s(1) as u16 }));
+                            }
                             ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpF32 => {
-                                set_r(&mut regs, u64::from(if sp(2) { s(0) as u32 } else { s(1) as u32 }))
+                                regs.insert(d, u64::from(if sp(2) { s(0) as u32 } else { s(1) as u32 }));
                             }
-                            ScalarOp::SelpB64 => set_r(&mut regs, if sp(2) { s(0) } else { s(1) }),
-                            _ => set_r(&mut regs, 0),
+                            ScalarOp::SelpB64 => {
+                                regs.insert(d, if sp(2) { s(0) } else { s(1) });
+                            }
+                            _ => {
+                                regs.insert(d, 0);
+                            }
                         }
                     }
                     PtxInst::Unpack { dst, .. } => {
@@ -5626,7 +5734,7 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
                     KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => bits,
                     KernelParamBinding::Scratch(nth) => {
                         let (scratch_idx, first) = launch.scratch[usize::from(nth)];
-                        let tensor = scratches[usize::from(scratch_idx)];
+                        let tensor = scratches[scratch_idx as usize];
                         let idx = bufs.len();
                         bufs.push(SparseBuf {
                             logical_bytes: compiled.tensors[tensor].shape.bytes() as u64,
@@ -18208,13 +18316,13 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
             .buffer_with_layout(0, Space::Device, Shape { element: Element::F32, dims: vec![2, 3] }, Some(vec![0, 2]), &[0; 24])
             .err()
             .map(|e| e.code),
-        Some(crate::Code::Invalid),
+        Some(crate::Code::InvalidArgument),
     );
     let mut bad_layout_maker = Maker::new(207399);
     let bl_x = bad_layout_maker.param(Element::F32, &[2, 3]);
     let bl_prog = bad_layout_maker.returns(&[bl_x]);
     let bad_opts = Options { argument_layouts: vec![Some(vec![0, 2])], ..Options::default() };
-    assert_eq!(compile(bl_prog, &bad_opts, &b200_target()).err().map(|e| e.code), Some(crate::Code::Invalid));
+    assert_eq!(compile(bl_prog, &bad_opts, &b200_target()).err().map(|e| e.code), Some(crate::Code::InvalidArgument));
 }
 
 #[test]
