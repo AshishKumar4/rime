@@ -18090,9 +18090,7 @@ mod tests {
             &buffer_params(["p_arg_0", "p_ret_0", "p_ret_1"]),
             vec![to_f32_bytes(&input), vec![0; 16384], vec![0; 16384]],
         ).unwrap();
-        for (part, expected) in input.chunks_exact(64 * 64).enumerate() {
-            assert_eq!(read_f32s(&run.buffers[part + 1]), expected);
-        }
+        assert_eq!(run.buffers[1..].concat(), to_f32_bytes(&input));
     }
 
     #[test]
