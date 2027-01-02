@@ -182,6 +182,18 @@ pub enum MmaDType {
 }
 
 impl MmaDType {
+    pub(crate) const fn scalar_type(self) -> rime_schedule::ir::ScalarDType {
+        use rime_schedule::ir::ScalarDType;
+        match self {
+            Self::Bf16 => ScalarDType::Bf16,
+            Self::F16 => ScalarDType::F16,
+            Self::Tf32 => ScalarDType::F32,
+            Self::F8E4M3 => ScalarDType::F8E4M3,
+            Self::F8E5M2 => ScalarDType::F8E5M2,
+            Self::NvFp4 | Self::MxFp4 => ScalarDType::F4E2M1,
+        }
+    }
+
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",

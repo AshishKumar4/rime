@@ -1865,24 +1865,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 check_readable(&initialized, &consumer_active, rv, "Product rhs")?;
                 hb.check_read(&consumer_active, rv, role, epoch)?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
-                let (tl, tr) = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
-                    Some(
-                        crate::tile_graph::TileOpAttachment::Product {
-                            transpose_lhs,
-                            transpose_rhs,
-                        }
-                        | crate::tile_graph::TileOpAttachment::ProductAccum {
-                            transpose_lhs,
-                            transpose_rhs,
-                            ..
-                        },
-                    ) => (*transpose_lhs, *transpose_rhs),
-                    Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec {
-                        product_flags: Some((tl, tr, _, _)),
-                        ..
-                    }) => (*tl, *tr),
-                    _ => (false, false),
-                };
+                let crate::tile_graph::ProductOptions { transpose_lhs: tl, transpose_rhs: tr, .. } =
+                    crate::tile_graph::ProductOptions::from_attachment(attachments.get(&op_idx));
                 let want_lhs = if tl { [k64, m64] } else { [m64, k64] };
                 let want_rhs = if tr { [n64, k64] } else { [k64, n64] };
                 let rhs_ok = rv.shape == want_rhs

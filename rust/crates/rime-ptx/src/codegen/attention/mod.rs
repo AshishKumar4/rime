@@ -263,6 +263,7 @@ pub(super) fn attention_mask_tag(mask: AttentionMask) -> String {
 
 pub(super) use crate::codegen::ir::emit_smem_desc_step;
 use crate::codegen::cute::mma::{MatrixPanel, WarpgroupLeft, WarpgroupProduct};
+use rime_schedule::tile_graph::ProductTile;
 
 /// Hoists softcap constants once per CTA before the KV loop:
 /// - `%f_cap_log2e = cap * log2(e)`
@@ -1040,7 +1041,7 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
-    tiled_exec: Option<programs::PlannedTiledSchedule>,
+    execution: programs::Execution,
 }
 
 impl PlannedAttentionKernel {
@@ -1449,7 +1450,7 @@ pub fn plan_attention_with_facts(
             uses_tma: false,
             normalized_spec,
             samples,
-            tiled_exec: None,
+            execution: programs::Execution::Delta,
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
@@ -1464,18 +1465,24 @@ pub fn plan_attention_with_facts(
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
-    let pv_k = if plan.family.uses_tmem()
-        && matches!(normalized_spec.direction, AttentionDirection::Forward)
-    {
-        align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
-    } else {
-        normalized_spec.block_kv
+    let execution = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts, threads_per_block, plan.cta_group_size)
+        .map_err(|error| {
+            use crate::codegen::cute::schedule::ScheduleLowerError;
+            match error {
+                ScheduleLowerError::SmemOverflow { .. } => AttentionPlanError::SmemBudgetExceeded,
+                ScheduleLowerError::TargetLookup(_) => AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable),
+                ScheduleLowerError::Verify(_) | ScheduleLowerError::OpContract(_) | ScheduleLowerError::Tiled(_)
+                    | ScheduleLowerError::UnsupportedFeature(_) | ScheduleLowerError::Emit(_) => AttentionPlanError::TileUnsupportedOnFamily,
+            }
+        })?;
+    let (tile_n, tile_k) = match &execution {
+        programs::Execution::Online([_, values]) => (
+            values.n,
+            if plan.family.uses_tmem() { align_up(values.k, normalized_spec.dtype.tcgen05_k()) } else { values.k },
+        ),
+        _ => (normalized_spec.pv_cols(plan.cta_group_size), normalized_spec.block_kv),
     };
-    let pv_req = IsaRequest {
-        tile_n: normalized_spec.pv_cols(plan.cta_group_size),
-        tile_k: pv_k,
-        ..req
-    };
+    let pv_req = IsaRequest { tile_n, tile_k, ..req };
     legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
     if normalized_spec.makes_key_grads() {
         for width in [normalized_spec.head_cols(), normalized_spec.value_cols()] {
@@ -1489,21 +1496,10 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts)
-        .map_err(|error| {
-            use crate::codegen::cute::schedule::ScheduleLowerError;
-            match error {
-                ScheduleLowerError::SmemOverflow { .. } => AttentionPlanError::SmemBudgetExceeded,
-                ScheduleLowerError::TargetLookup(_) => AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable),
-                ScheduleLowerError::Verify(_) | ScheduleLowerError::OpContract(_) | ScheduleLowerError::Tiled(_)
-                    | ScheduleLowerError::UnsupportedFeature(_) | ScheduleLowerError::Emit(_) => AttentionPlanError::TileUnsupportedOnFamily,
-            }
-        })?;
-    let smem_bytes = tiled_exec
-        .as_ref()
+    let smem_bytes = execution.placed()
         .map(|t| t.smem_bytes)
         .unwrap_or(smem_bytes);
-    let tma_boxes = tiled_exec.as_ref().map(|t| t.tma_boxes);
+    let tma_boxes = execution.placed().map(|t| t.tma_boxes);
     let (formal_abi, samples) = build_attention_formal_abi(
         &normalized_spec,
         &plan,
@@ -1522,7 +1518,7 @@ pub fn plan_attention_with_facts(
         uses_tma,
         normalized_spec,
         samples,
-        tiled_exec,
+        execution,
     })
 }
 
@@ -1532,66 +1528,45 @@ pub fn emit_attention_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let facts = products_facts(facts, spec.dtype);
     let planned = plan_attention_with_facts(spec, facts)?;
-    // A delta call of the output form makes `D` from `O`; of the products form, the backward's own walk does (`bwd`).
-    if planned.normalized_spec.surface.delta && !planned.normalized_spec.delta_walks() {
-        return emit_attention_delta_ptx(planned, facts);
-    }
+    use programs::Execution;
     let spec = &planned.normalized_spec;
     let plan = planned.isa_plan;
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
-    let mut kernel = if let Some(pt) = planned.tiled_exec.as_ref() {
-
-        let surface = projection::Surface::new(&planned.normalized_spec, pt);
-        let iface = surface.launch(&planned).map_err(|e| EmitError::Internal(e.to_string()))?;
-        crate::codegen::cute::schedule::lower_tiled_schedule(
-            &pt.program,
-            crate::codegen::cute::schedule::NvidiaLowerTarget {
-                sm: spec.target_sm,
-                device: None,
-                interface: Some(iface),
-            },
-        )
-        .map_err(|e| EmitError::Internal(format!("lower_tiled_schedule failed: {e}")))?
-        .kernel
-    } else {
-        match (spec.direction, plan.family) {
-            (AttentionDirection::Forward, ProductPath::Tcgen05) => {
-                build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)?
-            }
-            (AttentionDirection::Forward, ProductPath::Wgmma) => {
-                build_hopper_wgmma_attn_kernel(spec, threads_per_block)
-            }
-            (AttentionDirection::Forward, ProductPath::MmaSync(tma)) => {
-                build_mma_sync_attn_kernel(spec, threads_per_block, tma)
-            }
-            (AttentionDirection::BackwardDkvDq, ProductPath::Tcgen05) => {
-                bwd::build_blackwell_tcgen05_attn_bwd_kernel(
-                    spec,
-                    tmem_columns,
-                    threads_per_block,
-                    planned.isa_plan.max_smem_bytes,
-                )
-            }
-            (AttentionDirection::BackwardDq, ProductPath::Tcgen05) => {
-                bwd::build_blackwell_general_dq_kernel(
-                    spec,
-                    tmem_columns,
-                    threads_per_block,
-                )
-            }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::Wgmma) => {
-                bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)?
-            }
-            (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, ProductPath::MmaSync(tma)) => {
-                bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, tma)
-            }
+    let mut kernel = match (&planned.execution, plan.family) {
+        (Execution::Delta, _) => return emit_attention_delta_ptx(planned, facts),
+        (Execution::Placed(pt), _) => {
+            let surface = projection::Surface::new(spec, pt);
+            let iface = surface.launch(&planned).map_err(|e| EmitError::Internal(e.to_string()))?;
+            crate::codegen::cute::schedule::lower_tiled_schedule(
+                &pt.program,
+                crate::codegen::cute::schedule::NvidiaLowerTarget {
+                    sm: spec.target_sm, device: None, interface: Some(iface),
+                },
+            ).map_err(|e| EmitError::Internal(e.to_string()))?.kernel
+        }
+        (Execution::Online(pair), ProductPath::Tcgen05) => build_blackwell_tcgen05_attn_kernel(
+            spec, *pair, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block,
+        )?,
+        (Execution::Online(pair), ProductPath::Wgmma) => build_hopper_wgmma_attn_kernel(spec, *pair, threads_per_block),
+        (Execution::Online(pair), ProductPath::MmaSync(tma)) => build_mma_sync_attn_kernel(spec, *pair, threads_per_block, tma),
+        (Execution::Backward, ProductPath::Tcgen05) => bwd::build_blackwell_tcgen05_attn_bwd_kernel(
+            spec, tmem_columns, threads_per_block, plan.max_smem_bytes,
+        ),
+        (Execution::Query, ProductPath::Tcgen05) => bwd::build_blackwell_general_dq_kernel(
+            spec, tmem_columns, threads_per_block,
+        ),
+        (Execution::Backward | Execution::Query, ProductPath::Wgmma) => {
+            bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)?
+        }
+        (Execution::Backward | Execution::Query, ProductPath::MmaSync(tma)) => {
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, tma)
         }
     };
 
     let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
     kernel.body.samples = planned.samples;
-    let banded_backward = planned.tiled_exec.is_some()
+    let banded_backward = planned.execution.placed().is_some()
         || matches!(plan.family, ProductPath::Wgmma | ProductPath::Tcgen05);
     kernel.body.samples.tile_order = match spec.direction {
         AttentionDirection::Forward => Some(forward_order(spec)),
@@ -5701,6 +5676,7 @@ pub(crate) fn blackwell_fwd_setmaxnreg(
 /// (`cta_group::2`) splits the rows, keys and values of one tile, and the leader multiplies for both.
 fn build_blackwell_tcgen05_attn_kernel(
     spec: &AttentionCodegenSpec,
+    [scores, values]: [ProductTile; 2],
     plan: &LegalizedIsaPlan,
     facts: NvidiaTargetFacts,
     smem_bytes: u32,
@@ -5710,12 +5686,12 @@ fn build_blackwell_tcgen05_attn_kernel(
     let cta_group = plan.cta_group_size;
     let pair = cta_group == 2;
     let cta_mod = if pair { "cta_group::2" } else { "cta_group::1" };
-    let local_q = spec.block_q / cta_group;
-    let local_kv = spec.block_kv / cta_group;
+    let local_q = scores.m / cta_group;
+    let local_kv = scores.n / cta_group;
     // The CTA's part of the values (`value_parts`), which a pair splits the columns of between its CTAs, each its share's
     // whole swizzle atoms (`n_pv`, `pv_cols`), and which a CTA may read from its keys' tile (`values_share_keys`).
     let part = spec.value_part();
-    let n_pv = spec.pv_cols(cta_group);
+    let n_pv = values.n;
     let shares = spec.values_share_keys();
     let local_dv = n_pv / cta_group;
     let consumers = blackwell_prefill_consumers(local_q);
@@ -5736,10 +5712,10 @@ fn build_blackwell_tcgen05_attn_kernel(
     let tc_k = spec.dtype.tcgen05_k();
     let cta_group_u8 = if pair { 2u8 } else { 1u8 };
     let tc_op = crate::codegen::cute::mma_operand_type(spec.dtype);
-    let qk_atom = crate::codegen::cute::MmaAtom::tcgen05(tc_op, cta_group_u8, m_mma, spec.block_kv, tc_k, false);
+    let qk_atom = crate::codegen::cute::MmaAtom::tcgen05(tc_op, cta_group_u8, m_mma, scores.n, tc_k, false);
     let pv_atom = crate::codegen::cute::MmaAtom::tcgen05(tc_op, cta_group_u8, m_mma, n_pv, tc_k, false);
     let bits = spec.dtype.element_bits();
-    let pv_k = align_up(spec.block_kv, tc_k);
+    let pv_k = align_up(values.k, tc_k);
     let q_tx_bytes = spec
         .dtype
         .checked_tile_bytes(if spec.packed_heads > 1 { spec.valid_q_rows() } else { local_q } * spec.head_cols())
@@ -6133,7 +6109,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             mn_major: false, template: qk_desc_hi, registers: ("%rd_desc_k", "%r_step_b", "%rd_tmp"),
         };
         crate::codegen::cute::mma::emit_tmem_contraction(
-            body, (qk_atom, tc_kind, spec.head_cols()), [q, k],
+            body, (qk_atom, tc_kind, scores.k), [q, k],
             ("%r_mma_col", "%r_idesc_qk"), ["%p_acc_zero", "%p_acc_one"],
         );
         body.emit(Line::scalar(Alu::MadLoU32, "%r_bar", [vreg_op(slot_reg), literal(8), vreg_op("%r_smem32")]));
@@ -8719,7 +8695,9 @@ pub(crate) fn hopper_fwd_overlapped(
 /// (SS K-major) -> full-tile 2-row online softmax -> register-resident RS-mode `PV` WGMMA
 /// (MN-major `V` with `imm-trans-b = 1`, zero SMEM `P` staging). Every 64 rows of queries have a warpgroup, and all of
 /// them share the keys and values the first warpgroup loads: while one computes its softmax, another multiplies.
-fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block: u32) -> PtxKernel {
+fn build_hopper_wgmma_attn_kernel(
+    spec: &AttentionCodegenSpec, [scores, values]: [ProductTile; 2], threads_per_block: u32,
+) -> PtxKernel {
     let raw_q_bytes = spec
         .dtype
         .checked_tile_bytes(spec.block_q * spec.head_cols())
@@ -8734,7 +8712,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .checked_tile_bytes(spec.block_kv * spec.head_cols())
         .unwrap_or(0);
     // The CTA's part of the values (`value_parts`), a tile of its own unless it reads them from the keys' tile.
-    let part = spec.value_part();
+    let part = values.n;
     let shares = spec.values_share_keys();
     let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * part).unwrap_or(0) };
     let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
@@ -8747,11 +8725,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let values_ring = hopper_values_ring(ProductPath::Wgmma, local_dv, staged, spec.stages);
     let values_bars = spec.stages * 16;
     let slots_off = 8 + spec.stages * ring_barrier_bytes(ProductPath::Wgmma, local_dv, staged, spec.stages);
-    let consumers = spec.block_q / 64;
+    let consumers = scores.m / 64;
     let value_wgs = spec.value_warpgroups();
     let consumer_wgs = value_wgs.unwrap_or(consumers);
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
-    let wgmma_n = spec.block_kv;
+    let wgmma_n = scores.n;
     let o_n = part;
     let s_groups = (wgmma_n / 8).max(2);
     let s_regs = s_groups * 4;
@@ -8820,7 +8798,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(v_swz, spec.block_kv);
     let desc_v_base = encode_smem_matrix_desc(0, v_lbo, v_sbo, 0, v_swz);
     let wk = spec.dtype.wgmma_k();
-    let pv_steps = (spec.block_kv / wk).max(1);
+    let pv_steps = values.k / wk;
     let qk_atom = crate::codegen::cute::MmaAtom::wgmma(crate::codegen::cute::mma_operand_type(spec.dtype), wgmma_n, wk);
     let pv_atom = crate::codegen::cute::MmaAtom::wgmma(crate::codegen::cute::mma_operand_type(spec.dtype), o_n, wk);
     // Where the CTA takes every part of its values (`value_warpgroups`), the warpgroup that scores each 64 rows multiplies
@@ -9374,7 +9352,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     }
     crate::codegen::cute::emit_wgmma_fence(&mut body);
     WarpgroupProduct { dtype: spec.dtype, atom: qk_atom, output: ("%f_s", 0), accumulate: false }.staged(
-        &mut body, spec.head_cols(),
+        &mut body, scores.k,
         WarpgroupLeft::Shared(MatrixPanel {
             origin: ("%r_q_addr", 0), rows: spec.block_q, atom_bytes: d_atom_bytes,
             mn_major: false, template: desc_base, registers: ("%rd_dq", "%r_step_a", "%rd_tmp"),
@@ -9391,7 +9369,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // Register-resident RS-mode `PV` WGMMA with MN-major `V` (`imm-trans-b = 1`) of the values at `v`.
     let multiply_values = |body: &mut Vec<String>, v: &str| {
         WarpgroupProduct { dtype: spec.dtype, atom: pv_atom, output: ("%f_o", 0), accumulate: true }.staged(
-            body, spec.block_kv, WarpgroupLeft::Registers("%r_p"),
+            body, values.k, WarpgroupLeft::Registers("%r_p"),
             MatrixPanel {
                 origin: (v, 0), rows: spec.block_kv, atom_bytes: tma_atom_bytes(spec.dtype, v_swz, part),
                 mn_major: true, template: desc_v_base, registers: ("%rd_dk", "%r_step_b", "%rd_tmp"),
@@ -9671,6 +9649,7 @@ fn score_fragment(body: &mut impl ins::EmitPtx, group: u32) -> [String; 4] {
 /// `mma.sync` FlashAttention-2 (zero SMEM `P` staging, shared 2-row online softmax + `O`/`LSE` epilogue).
 fn build_mma_sync_attn_kernel(
     spec: &AttentionCodegenSpec,
+    [scores, values]: [ProductTile; 2],
     threads_per_block: u32,
     uses_tma: bool,
 ) -> PtxKernel {
@@ -9678,7 +9657,7 @@ fn build_mma_sync_attn_kernel(
         && let Some(m_frags) = spec.mma_sync_split_kv_frags(ProductPath::MmaSync(false))
         && threads_per_block == (spec.block_q / (16 * m_frags)) * 32
     {
-        return build_mma_sync_split_kv_fwd_kernel(spec, threads_per_block, m_frags);
+        return build_mma_sync_split_kv_fwd_kernel(spec, [scores, values], threads_per_block, m_frags);
     }
     let mk = spec.dtype.mma_sync_k();
     let split = splits_products(spec);
@@ -9696,7 +9675,7 @@ fn build_mma_sync_attn_kernel(
         .checked_tile_bytes(spec.block_kv * spec.head_cols())
         .unwrap_or(0);
     // The CTA's part of the values (`value_parts`), a tile of its own unless it reads them from the keys' tile.
-    let part = spec.value_part();
+    let part = values.n;
     let shares = spec.values_share_keys();
     let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * part).unwrap_or(0) };
     let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
@@ -9722,9 +9701,9 @@ fn build_mma_sync_attn_kernel(
     let key_layout = cute_spec_layout(spec, (spec.head_cols(), spec.swizzle, spec.block_kv, uses_tma));
     // A stage's values from its keys at `tiles`: the keys' tile itself where each load places its own column.
     let values_of = |tiles: &str| if places_part { format!("mov.u32 %r_v_addr, {tiles};") } else { values_at(spec, "%r_v_addr", tiles, kv_tile_bytes) };
-    let qk_steps = (spec.head_cols() / mk).max(1);
-    let pv_steps = (spec.block_kv / mk).max(1);
-    let s_groups = (spec.block_kv / 8).max(2);
+    let qk_steps = scores.k / mk;
+    let pv_steps = values.k / mk;
+    let s_groups = (scores.n / 8).max(2);
     let s_regs = s_groups * 4;
     let o_n_tiles = (part / 8).max(1);
     let o_regs = o_n_tiles * 4;
@@ -10755,16 +10734,18 @@ fn emit_fa2_dense_cp_async(
 /// supports both 2-fragment-per-warp (`m_frags=2`, 128t: `128x128 D64` 49 KiB, `128x64 D128` 65 KiB)
 /// and 1-fragment-per-warp (`m_frags=1`, `128x64 D256` 256t 129 KiB, `64x64 D256` 128t 97 KiB),
 /// overlapping `V[t]` behind `QK[t]` + softmax and `K[t+1]` behind softmax + `P @ V[t]`.
-fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_block: u32, m_frags: u32) -> PtxKernel {
+fn build_mma_sync_split_kv_fwd_kernel(
+    spec: &AttentionCodegenSpec, [scores, values]: [ProductTile; 2], threads_per_block: u32, m_frags: u32,
+) -> PtxKernel {
     let two_frag = m_frags == 2;
     let warp_q_rows = 16 * m_frags;
     let mk = 16u32;
     let mk_bytes = 32u32;
     let n8_bytes = 16u32;
-    let block_q = spec.block_q;
-    let block_kv = spec.block_kv;
-    let head_cols = spec.head_cols();
-    let value_cols = spec.value_cols();
+    let block_q = scores.m;
+    let block_kv = scores.n;
+    let head_cols = scores.k;
+    let value_cols = values.n;
     let q_row_bytes = head_cols * 2;
     let v_row_bytes = value_cols * 2;
     let q_bytes = align_up(block_q * q_row_bytes, 1024);
@@ -10774,7 +10755,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     let v_off = k_off + k_bytes;
 
     let qk_steps = head_cols / mk;
-    let pv_steps = block_kv / mk;
+    let pv_steps = values.k / mk;
     let s_groups = block_kv / 8;
     let s_pairs = s_groups / 2;
     let s_regs = s_groups * 4;
@@ -18589,7 +18570,7 @@ pub(crate) mod tests {
             if tag == "d256_causal" {
                 let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
-                let pt = planned.tiled_exec.as_ref().expect("pair bwd lowers through lower_tiled_schedule");
+                let pt = planned.execution.placed().expect("pair bwd lowers through lower_tiled_schedule");
                 let surface = projection::Surface::new(&planned.normalized_spec, pt);
                 let iface = surface.launch(&planned).unwrap();
                 let mut mutated = crate::codegen::cute::schedule::lower_tiled_schedule(
@@ -19007,8 +18988,8 @@ pub(crate) mod tests {
             let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
             let planned = plan_attention_with_facts(&spec, facts).unwrap_or_else(|e| panic!("{tag}: plan failed: {e}"));
             let pt = planned
-                .tiled_exec
-                .as_ref()
+                .execution
+                .placed()
                 .unwrap_or_else(|| panic!("{tag}: must lower through executable PlannedTiledSchedule"));
 
             let lower_prog = |prog: &rime_schedule::tile_graph::TiledProgram| {

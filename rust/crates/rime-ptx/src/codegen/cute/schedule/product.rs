@@ -27,6 +27,46 @@ use crate::codegen::tma::emit_swizzle;
 pub(super) type StoreWgmmaRowPairsFn<'a> =
     &'a dyn Fn(&mut Vec<Line>, u32, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
 
+/// A sum bound to already staged operands. The grid's N tiles are
+/// unrolled within one resident work item. The final tile may be shorter.
+pub(crate) struct StagedSum {
+    pub products: Vec<rime_schedule::tile_graph::ProductTile>,
+    extent: u32,
+    step: u32,
+    count: u32,
+}
+
+impl StagedSum {
+    pub(crate) fn plan(
+        name: &str, shape: [u32; 2], panel: u32, terms: &[(u32, [bool; 2])],
+        dtype: MmaDType, threads: u32,
+    ) -> Result<Self, ScheduleLowerError> {
+        let program = rime_schedule::tile_graph::build_tiled_product_sum(
+            name, shape, panel, terms, dtype.scalar_type(), MemorySpace::Smem, threads,
+        )?;
+        rime_schedule::ir::validate_schedule_op_contracts_with_attachments(&program.schedule, &program.op_attachments)
+            .map_err(ScheduleLowerError::OpContract)?;
+        let first = program.products().next().ok_or_else(|| ScheduleLowerError::Emit("missing product".into()))?;
+        let products: Vec<_> = program.product_sum(first.op).collect();
+        if products.len() != terms.len() {
+            return Err(ScheduleLowerError::Emit("product sum has an intervening write".into()));
+        }
+        let output = program.schedule.views.iter().find(|v| v.is_output)
+            .and_then(|v| program.tile_maps.iter().find(|t| t.view_id == v.id))
+            .ok_or_else(|| ScheduleLowerError::Emit("missing product output map".into()))?;
+        let extent = u32::try_from(output.global_shape[1])
+            .map_err(|_| ScheduleLowerError::Emit("product output exceeds u32".into()))?;
+        Ok(Self { products, extent, step: first.n, count: program.schedule.grid[0] })
+    }
+
+    pub(crate) fn panels(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (0..self.count).map(|tile| {
+            let start = tile * self.step;
+            (start, self.step.min(self.extent - start))
+        })
+    }
+}
+
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let t = a % b;
@@ -495,28 +535,6 @@ pub(super) fn attachment_touches(att: &TileOpAttachment, vid: BufferId) -> (bool
     }
 }
 
-pub(super) fn product_attachment_flags(
-    attachments: &BTreeMap<usize, TileOpAttachment>,
-    op_idx: usize,
-) -> (bool, bool, bool, bool) {
-    match attachments.get(&op_idx).and_then(TileOpAttachment::unwrap_wrappers) {
-        Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
-            (*transpose_lhs, *transpose_rhs, false, false)
-        }
-        Some(TileOpAttachment::ProductAccum {
-            transpose_lhs,
-            transpose_rhs,
-            accumulate_after_first,
-            defer_wait,
-        }) => (*transpose_lhs, *transpose_rhs, *accumulate_after_first, *defer_wait),
-        Some(TileOpAttachment::TmemSliceSpec {
-            product_flags: Some((tl, tr, acc, defer)),
-            ..
-        }) => (*tl, *tr, *acc, *defer),
-        _ => (false, false, false, false),
-    }
-}
-
 /// Max columns loaded per `tcgen05.ld` iteration for non-`ReleaseBeforeStore` TMEM drains:
 /// 16 columns (4 `v4.f32` quads / 2 16B BF16 octs) saturates 128-bit store width while keeping
 /// register usage spill-free on `ptxas 13.4` inside complex loops.
@@ -616,8 +634,7 @@ fn record_tmem_drain_budget(
 
 impl Products {
     pub(super) fn plan(
-        schedule: &KernelSchedule,
-        attachments: &BTreeMap<usize, TileOpAttachment>,
+        program: &rime_schedule::tile_graph::TiledProgram,
         target: TargetSm,
         role_of: impl Fn(u32) -> RoleCtx,
         views: &BTreeMap<BufferId, &TensorView>,
@@ -648,6 +665,7 @@ impl Products {
             b_needs_atom32b: bool,
         }
 
+        let (schedule, attachments) = (&program.schedule, &program.op_attachments);
         let mut op_loop_info: Vec<Option<(usize, usize)>> = vec![None; schedule.ops.len()];
         let mut loop_product_count: BTreeMap<(usize, u32), usize> = BTreeMap::new();
         let mut loop_end_of: BTreeMap<usize, usize> = BTreeMap::new();
@@ -726,10 +744,13 @@ impl Products {
                 // form of this same fragment, two elements per word.
                 result.reg_b32_banks.insert(dst, source_words / 2);
             }
-            let ScheduleOp::Product { lhs, rhs, acc, m, n, k, role, cta_group } = *op else {
-                continue;
-            };
-            let (tl, tr, acc_after_first, defer_wait) = product_attachment_flags(attachments, idx);
+            let Some(rime_schedule::tile_graph::ProductTile {
+                lhs, rhs, acc, m, n, k, role, cta_group, options, ..
+            }) = program.product(idx) else { continue };
+            let rime_schedule::tile_graph::ProductOptions {
+                transpose_lhs: tl, transpose_rhs: tr,
+                accumulate_after_first: acc_after_first, defer_wait,
+            } = options;
             let ctx = role_of(role);
             let (a, b, out) = (views[&lhs], views[&rhs], views[&acc]);
             let has_accum = matches!(

@@ -16,7 +16,7 @@
 pub(crate) mod builder;
 pub(crate) mod order;
 mod product;
-pub(crate) use product::{tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
+pub(crate) use product::{StagedSum, tcgen_n_atoms, tcgen_split_b_drain_segments, tmem_drain_chunk};
 pub(crate) mod rows;
 pub(crate) mod fragment;
 mod softmax;
@@ -2363,7 +2363,7 @@ fn lower_tiled_schedule_impl(
         schedule, &access_plan, report.peak_tmem_columns, caps.max_tmem_columns, total_threads,
     )?;
     let mut products = product::Products::plan(
-        schedule, &prog.op_attachments, target, role_of, &view_by_id, &tmem,
+        prog, target, role_of, &view_by_id, &tmem,
     );
     let mut tma_plan = tma_ring::TmaSchedulePlan::plan(prog, &access_plan, caps, &view_by_id, &products)?;
     products.max_tmem_drain_regs = products.max_tmem_drain_regs.max(tma_plan.tmem_tma_max_chunk_cols);
@@ -7746,8 +7746,9 @@ fn lower_tiled_schedule_impl(
                     Some(TileOpAttachment::Drain(m)) => *m,
                     _ => DrainMode::Store,
                 };
-                let (transpose_lhs, transpose_rhs, acc_after_first, _) =
-                    product::product_attachment_flags(&prog.op_attachments, op_idx);
+                let rime_schedule::tile_graph::ProductOptions {
+                    transpose_lhs, transpose_rhs, accumulate_after_first: acc_after_first, ..
+                } = prog.product_options(op_idx);
                 let fallback_accum_depth = if acc_after_first {
                     active_loops.last().map(|l| l.1 as usize)
                 } else {
@@ -11933,6 +11934,42 @@ mod tests {
                 assert_eq!(output, &b[offset..offset + n]);
             }
         }
+    }
+
+    #[test]
+    fn staged_sum_preserves_right_orientation_and_the_partial_panel() {
+        use rime_schedule::tile_graph::build_tiled_product_sum;
+
+        let terms = [(16, [false, false]), (32, [false, true])];
+        let program = build_tiled_product_sum(
+            "staged_sum", [64, 24], 16, &terms, ScalarDType::Bf16, MemorySpace::Smem, 128,
+        ).unwrap();
+        let target = TargetSm::Sm90a;
+        let lowered = NvidiaPtxLowerer.lower_tiled(&program, &target).unwrap();
+        audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+        let data = |count, modulus| (0..count).map(|i| (i % modulus) as f32 - 3.0).collect::<Vec<_>>();
+        let (a, b, c, d) = (data(64 * 16, 7), data(16 * 24, 5), data(64 * 32, 9), data(24 * 32, 11));
+        let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+            lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), program.schedule.grid,
+            program.schedule.cluster, 128, lowered.smem_bytes,
+            &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
+            vec![bf16_bytes(&a), bf16_bytes(&b), bf16_bytes(&c), bf16_bytes(&d), vec![0; 64 * 24 * 4]],
+        ).unwrap();
+        let sum = StagedSum::plan("staged_sum", [64, 24], 16, &terms, crate::codegen::ir::MmaDType::Bf16, 128).unwrap();
+        let results = read_f32s(&run.buffers[4]);
+        let mut seen = vec![false; results.len()];
+        for (offset, n) in sum.panels() {
+            for row in 0..64 {
+                for col in offset as usize..(offset + n) as usize {
+                    let left: f32 = (0..16).map(|k| a[row * 16 + k] * b[k * 24 + col]).sum();
+                    let right: f32 = (0..32).map(|k| c[row * 32 + k] * d[col * 32 + k]).sum();
+                    let i = row * 24 + col;
+                    assert_eq!(results[i], left + right);
+                    assert!(!std::mem::replace(&mut seen[i], true));
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 
     #[test]

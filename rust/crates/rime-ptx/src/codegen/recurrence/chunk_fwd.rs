@@ -924,6 +924,27 @@ impl Carry {
     }
 }
 
+/// Bind the two staged operands of a scheduled product to a panel in
+/// the current CTA. A transposed right operand slices rows, while a
+/// non-transposed one advances through the swizzled column atoms.
+fn emit_staged_term(
+    body: &mut Vec<String>, (family, core_matrix, dtype, accurate): (ProductPath, bool, MmaDType, bool),
+    term: rime_schedule::tile_graph::ProductTile, (offset, columns, full_n): (u32, u32, u32),
+    [lhs, rhs]: [&str; 2], (follows, continues): (bool, bool),
+) {
+    let eb = chunk_elem_bytes(dtype);
+    let a_mn = term.options.transpose_lhs;
+    let b_mn = !term.options.transpose_rhs;
+    let (a_rows, a_stride) = if a_mn { (term.k, term.m * eb) } else { (term.m, term.k * eb) };
+    let (b_rows, b_stride) = if b_mn { (term.k, full_n * eb) } else { (full_n, term.k * eb) };
+    let start = slice_byte_offset(offset, b_rows, b_stride, b_mn, core_matrix, eb);
+    emit_chunk_product(
+        body, (family, core_matrix), SLICE, dtype, accurate, columns, term.k,
+        lhs, 0, a_rows, a_stride, a_mn, rhs, start, b_rows, b_stride,
+        if b_mn { RightOperand::NMajor } else { RightOperand::KMajor }, follows, continues,
+    );
+}
+
 /// The projection or its negated pullback, rounded only as it leaves
 /// the tensor cores. The output projection may instead be read in fp32.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2871,6 +2892,19 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     let by_key = matches!(req.decay, DecayKind::PerKeyDim);
     let uses_tma = !streamed_dk && uses_chunk_tma(family, spec);
     let core_matrix = core_matrix && (!streamed_dk || family == ProductPath::Wgmma);
+    let products = (family, core_matrix, dtype, req.accurate);
+    // An entering state may have to stream in K stripes. In that case
+    // consume the token product first, before reusing its stage.
+    let readout = if spec.tapes_only {
+        None
+    } else {
+        let mut terms = vec![(dk_tile, [false, false]); dk_pad.div_ceil(dk_tile) as usize];
+        if streamed_dk { terms.insert(0, (c, [false, false])); }
+        else { terms.push((c, [false, false])); }
+        Some(crate::codegen::cute::schedule::StagedSum::plan(
+            "readout", [c, bv], product_columns(family, dtype, bv), &terms, dtype, THREADS,
+        ).map_err(|e| EmitError::Internal(e.to_string()))?)
+    };
 
     let mut body = Vec::with_capacity(1024);
     body.push("// Stage 4 chunked forward output: O = (Q 2^g) H_c + (Q K^T 2^(g_i - g_j), causal) V_new".into());
@@ -3151,7 +3185,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         });
     }
     let bytes = spec.tape_dtype().element_bytes();
-    if !spec.tapes_only && streamed_dk {
+    if let Some(sum) = &readout && streamed_dk {
         // Streamed keys (`Dk = 256` on 99 KiB GPUs): load `V_new`, compute `S @ V_new`, then stream
         // `(Q_tile * 2^g) @ H_tile` across `d0 = 0, dk_tile, ...` into `%f_c` before storing `O`.
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -3166,13 +3200,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dv) * u64::from(out_bytes)));
         body.emit(Line::scalar(Alu::AddU64, "%rd_dst", [vreg_op("%rd_dst"), vreg_op("%rd_out_v")]));
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-        let mut off = 0;
-        while off < bv {
-            let n = product_columns(family, dtype, bv - off);
-            let h_values = slice_byte_offset(off, dk_tile, bv * eb, true, core_matrix, eb);
-            let vn_values = slice_byte_offset(off, c, bv * eb, true, core_matrix, eb);
-            emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, RightOperand::NMajor, false, false);
-            for d0 in (0..dk_pad).step_by(dk_tile as usize) {
+        for (off, n) in sum.panels() {
+            let panel = (off, n, bv);
+            emit_staged_term(&mut body, products, sum.products[0], panel, ["%r_s_addr", "%r_vn_addr"], (false, false));
+            let mut d0 = 0;
+            for &term in &sum.products[1..] {
+                let dk_tile = term.k;
                 let cols = (dk - d0).min(dk_tile);
                 load_key_stripe(&mut body, "%rd_q", "%r_q_addr", d0, cols, &format!("QO_{off}_{d0}"));
                 body.push(format!("add.u64 %rd_src, %rd_hc, {};", u64::from(d0) * u64::from(dv) * u64::from(bytes)));
@@ -3186,12 +3219,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                     scale_q_o(&mut body, dk_tile, dk_tile * eb);
                     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
                 }
-                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_tile, "%r_q_addr", 0, c, dk_tile * eb, false, "%r_h16_addr", h_values, dk_tile, bv * eb, RightOperand::NMajor, true, false);
+                emit_staged_term(&mut body, products, term, panel, ["%r_q_addr", "%r_h16_addr"], (true, false));
+                d0 += dk_tile;
                 body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
             }
             emit_store_product(&mut body, family, (dtype, spec.io_dtype), n, off, dv, token_stride(hv, dv), if spec.wide || io_eb == 4 { ProductOutput::Wide } else { ProductOutput::Narrow }, None);
             body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
-            off += n;
         }
     } else if !spec.tapes_only || spec.query_tape {
         // 3. The queries in place to `Q[i] 2^g[i(, d)]` (the readout's exponent), which meet the entering state, once
@@ -3288,7 +3321,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
                 export_tile_v4(&mut body, "%rd_qg", "%r_q_addr", dk, dk_pad * eb, "QG");
             }
-        } else {
+        } else if let Some(sum) = &readout {
             if prefetch_vh || early_vn_tma {
                 if !async_h {
                     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -3328,13 +3361,11 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             // 4. `O = (Q 2^g) H_c + S V_new` a slice of values at a time, both products accumulating together.
             body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dv) * u64::from(out_bytes)));
             body.emit(Line::scalar(Alu::AddU64, "%rd_dst", [vreg_op("%rd_dst"), vreg_op("%rd_out_v")]));
-            let mut off = 0;
-            while off < bv {
-                let n = product_columns(family, dtype, bv - off);
-                let h_values = slice_byte_offset(off, dk_pad, bv * eb, true, core_matrix, eb);
-                let vn_values = slice_byte_offset(off, c, bv * eb, true, core_matrix, eb);
-                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", h_values, dk_pad, bv * eb, RightOperand::NMajor, false, true);
-                emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, RightOperand::NMajor, true, false);
+            for (off, n) in sum.panels() {
+                for (i, &term) in sum.products.iter().enumerate() {
+                    let bases = if i == 0 { ["%r_q_addr", "%r_h16_addr"] } else { ["%r_s_addr", "%r_vn_addr"] };
+                    emit_staged_term(&mut body, products, term, (off, n, bv), bases, (i > 0, i + 1 < sum.products.len()));
+                }
                 let tag = format!("O_V4_{off}");
                 let scratch = if !spec.wide && io_eb == 2 {
                     if disjoint_vh && n <= dk_pad {
@@ -3355,21 +3386,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 if off + n < bv && scratch.is_none() {
                     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
                 }
-                off += n;
             }
         }
     }
     emit_pdl_exit(&mut body, req.uses_pdl);
 
-    let mut o_slice_widths = Vec::new();
-    if !spec.tapes_only {
-        let mut o_off = 0;
-        while o_off < bv {
-            let n = product_columns(family, dtype, bv - o_off);
-            o_slice_widths.push(n);
-            o_off += n;
-        }
-    }
+    let o_slice_widths = readout.iter().flat_map(|sum| sum.panels().map(|(_, n)| n));
     let mut reg_decls = chunk_base_registers(
         &["%p_ddone"],
         &[
@@ -3976,7 +3998,11 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
 
     // 2. Only head decay needs dW (K 2^g)^T by itself. Otherwise
     // accumulate both outer products in the same tensor-core fragments.
-    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dk_pad, "%r_dw_addr", 0, c, dk_pad * 2, false, "%r_kg_addr", 0, c, dk_pad * 2, RightOperand::KMajor, false, !by_head);
+    let adjoint = crate::codegen::cute::schedule::StagedSum::plan(
+        "adjoint", [c, c], c, &[(dk_pad, [false, true]), (dv, [false, true])], dtype, THREADS,
+    ).map_err(|e| EmitError::Internal(e.to_string()))?;
+    let products = (family, core_matrix, dtype, false);
+    emit_staged_term(&mut body, products, adjoint.products[0], (0, c, c), ["%r_dw_addr", "%r_kg_addr"], (false, !by_head));
     let stage_inverse = |body: &mut Vec<String>| {
         // K 2^g has retired. Its tile holds T and dT side by side (except when `t_off` sits
         // past `kg_off` and `early_t` already overlapped `p_a` inside `INIT`).
@@ -4007,7 +4033,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if overlap_vdu {
         emit_mbar_wait(&mut body, "%r_fbar", crate::codegen::inst::immediate(0), "L_WUB_TMAW_VDU");
     }
-    emit_chunk_product(&mut body, (family, core_matrix), SLICE, dtype, false, c, dv, "%r_du_addr", 0, c, dv * 2, false, "%r_v_addr", 0, c, dv * 2, RightOperand::KMajor, !by_head, false);
+    emit_staged_term(&mut body, products, adjoint.products[1], (0, c, c), ["%r_du_addr", "%r_v_addr"], (!by_head, false));
     emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), false);
     if by_head {
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));

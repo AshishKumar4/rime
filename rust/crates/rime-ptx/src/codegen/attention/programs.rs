@@ -1,4 +1,4 @@
-//! Attention backward plans and physical tensor windows.
+//! Attention tile plans and physical tensor windows.
 
 use std::collections::BTreeMap;
 
@@ -92,13 +92,54 @@ fn wait_cycled_all(b: &mut TiledScheduleBuilder, entries: &[(BarrierId, RoleId, 
     }
 }
 
-/// Plans an executable [`PlannedTiledSchedule`] lowered directly through `cute::schedule::lower_tiled_schedule`.
+/// A projection covers one accepted tile. The host supplies the score
+/// transform, dynamic tile bounds and physical address bindings. The
+/// reduction dataflow supplies both contractions and the running output.
+#[derive(Debug, Clone)]
+pub(super) enum Execution {
+    Online([rime_schedule::tile_graph::ProductTile; 2]),
+    Placed(Box<PlannedTiledSchedule>),
+    Backward,
+    Query,
+    Delta,
+}
+
+impl Execution {
+    pub(super) fn placed(&self) -> Option<&PlannedTiledSchedule> {
+        match self {
+            Self::Placed(plan) => Some(plan),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn plan_tiled_exec_program(
     spec: &AttentionCodegenSpec,
     family: ProductPath,
     facts: NvidiaTargetFacts,
-) -> Result<Option<PlannedTiledSchedule>, ScheduleLowerError> {
-    match (spec.direction, family) {
+    threads: u32,
+    cta_group: u32,
+) -> Result<Execution, ScheduleLowerError> {
+    let placed = match (spec.direction, family) {
+        (AttentionDirection::Forward, _) => {
+            use rime_schedule::tile_graph::{GridRemap, build_tiled_online_product};
+            // Each accepted tile carries its own logical score rectangle.
+            // Projection fuses the runtime scale and pointwise transform
+            // at the reduction and materializes no global score matrix.
+            let mut program = build_tiled_online_product(
+                &spec.symbol,
+                [spec.block_q.into(), spec.block_kv.into(), spec.head_cols().into(), spec.pv_cols(cta_group).into()],
+                [spec.block_q, spec.block_kv], spec.dtype.scalar_type(), rime_schedule::ir::MemorySpace::Smem,
+                threads, GridRemap::Identity, 1.0,
+                [spec.mask != super::AttentionMask::Full || spec.surface.spans.is_some(), spec.surface.bias.is_some()],
+            )?;
+            if spec.surface.accurate { program.schedule.precision = rime_schedule::ir::PrecisionMode::Accurate; }
+            rime_schedule::ir::validate_schedule_op_contracts_with_attachments(&program.schedule, &program.op_attachments)
+                .map_err(ScheduleLowerError::OpContract)?;
+            let pair = program.online_products().next().ok_or_else(||
+                ScheduleLowerError::Emit("online reduction is disconnected from its accumulator".into()))?;
+            return Ok(Execution::Online(pair));
+        }
         (AttentionDirection::BackwardDq, ProductPath::Tcgen05) => {
             blackwell_ws_dq_for(spec, facts.max_smem_bytes).map(|size| build_blackwell_ws_dq_tiled(spec, size, facts))
         }
@@ -123,7 +164,12 @@ pub(super) fn plan_tiled_exec_program(
             }
         }
         _ => None,
-    }.transpose()
+    }.transpose()?;
+    Ok(match placed {
+        Some(plan) => Execution::Placed(Box::new(plan)),
+        None if spec.direction == AttentionDirection::BackwardDq => Execution::Query,
+        None => Execution::Backward,
+    })
 }
 
 /// Blackwell 1-CTA 4-WG `128Q × 128K` backward (`D ∈ {64, 128}`).

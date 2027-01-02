@@ -2093,19 +2093,9 @@ impl TpuEmitState {
                     let (rhs_ssa, rhs_ty) = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *rhs);
                     let (acc_ssa, acc_ty) = &ctx.view_ssa[acc];
                     self.consumer_ring_slice.remove(acc);
-                    let (transpose_lhs, transpose_rhs, accumulate_after_first) =
-                        match ctx.prog.op_attachments.get(&op_idx) {
-                            Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
-                                (*transpose_lhs, *transpose_rhs, false)
-                            }
-                            Some(TileOpAttachment::ProductAccum {
-                                transpose_lhs,
-                                transpose_rhs,
-                                accumulate_after_first,
-                                ..
-                            }) => (*transpose_lhs, *transpose_rhs, *accumulate_after_first),
-                            _ => (false, false, false),
-                        };
+                    let rime_schedule::tile_graph::ProductOptions {
+                        transpose_lhs, transpose_rhs, accumulate_after_first, ..
+                    } = ctx.prog.product_options(op_idx);
                     let lhs_load_vty = format_mlir_vector(&lhs_v.shape, lhs_v.dtype);
                     let rhs_load_vty = format_mlir_vector(&rhs_v.shape, rhs_v.dtype);
                     let acc_vty = format_mlir_vector(&[u64::from(*m), u64::from(*n)], acc_v.dtype);

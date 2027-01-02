@@ -1074,6 +1074,51 @@ pub enum TileOpAttachment {
     },
 }
 
+/// Operand orientation and the lifetime of the accumulator. This is the
+/// semantic part of a product, independent of its scratch placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProductOptions {
+    pub transpose_lhs: bool,
+    pub transpose_rhs: bool,
+    pub accumulate_after_first: bool,
+    pub defer_wait: bool,
+}
+
+impl ProductOptions {
+    pub fn from_attachment(attachment: Option<&TileOpAttachment>) -> Self {
+        match attachment.and_then(TileOpAttachment::unwrap_wrappers) {
+            Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => Self {
+                transpose_lhs: *transpose_lhs, transpose_rhs: *transpose_rhs, ..Self::default()
+            },
+            Some(TileOpAttachment::ProductAccum {
+                transpose_lhs, transpose_rhs, accumulate_after_first, defer_wait,
+            } | TileOpAttachment::TmemSliceSpec {
+                product_flags: Some((transpose_lhs, transpose_rhs, accumulate_after_first, defer_wait)), ..
+            }) => Self {
+                transpose_lhs: *transpose_lhs, transpose_rhs: *transpose_rhs,
+                accumulate_after_first: *accumulate_after_first, defer_wait: *defer_wait,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+/// A product and its exact position in the schedule. The consumer can
+/// resolve dependencies by view identity even when the shapes coincide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductTile {
+    pub op: usize,
+    pub lhs: BufferId,
+    pub rhs: BufferId,
+    pub acc: BufferId,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub role: crate::ir::RoleId,
+    pub cta_group: u8,
+    pub options: ProductOptions,
+}
+
 impl TileOpAttachment {
     /// A split transfer initializes two disjoint SMEM backing regions.
     pub fn second_panel(&self) -> Option<BufferId> {
@@ -1135,6 +1180,71 @@ pub struct TiledProgram {
 }
 
 impl TiledProgram {
+    pub fn product_options(&self, op: usize) -> ProductOptions {
+        ProductOptions::from_attachment(self.op_attachments.get(&op))
+    }
+
+    pub fn product(&self, op: usize) -> Option<ProductTile> {
+        let ScheduleOp::Product { lhs, rhs, acc, m, n, k, role, cta_group } = *self.schedule.ops.get(op)? else {
+            return None;
+        };
+        Some(ProductTile { op, lhs, rhs, acc, m, n, k, role, cta_group, options: self.product_options(op) })
+    }
+
+    pub fn products(&self) -> impl DoubleEndedIterator<Item = ProductTile> + '_ {
+        (0..self.schedule.ops.len()).filter_map(|op| self.product(op))
+    }
+
+    /// Match a score product, normalization and output product by data
+    /// dependencies, including the rescaled running accumulator. An
+    /// unrelated product can be interleaved anywhere in this sequence.
+    pub fn online_products(&self) -> impl Iterator<Item = [ProductTile; 2]> + '_ {
+        self.schedule.ops.iter().enumerate().filter_map(|(i, op)| {
+            let ScheduleOp::Reduce { src, axis: 1, .. } = op else { return None };
+            let TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
+                p_view, acc_view: Some(state), ..
+            }) = self.op_attachment(i)? else { return None };
+            let writes = |at, view| {
+                let mut written = false;
+                self.visit_writes(at, |v, _| written |= v == view);
+                written
+            };
+            let logits = self.product((0..i).rev().find(|&at| writes(at, *src))?)?;
+            let weighted = (i + 1..self.schedule.ops.len())
+                .take_while(|&at| !writes(at, *p_view) && !writes(at, *state))
+                .filter_map(|at| self.product(at)).find(|p| p.lhs == *p_view)?;
+            let consume = (weighted.op + 1..self.schedule.ops.len())
+                .find(|&at| writes(at, *state) || writes(at, weighted.acc))?;
+            let carries = matches!(self.schedule.ops[consume],
+                ScheduleOp::ScanStep { input, state: dst, .. } if input == weighted.acc && dst == *state);
+            (carries && logits.m == weighted.m && logits.n == weighted.k).then_some([logits, weighted])
+        })
+    }
+
+    /// Consecutive products folded into a single accumulator by scan
+    /// edges. The first term initializes the accumulator. A new producer
+    /// of the state or any other operation terminates the fused range.
+    pub fn product_sum(&self, first: usize) -> impl Iterator<Item = ProductTile> + '_ {
+        let mut state = None;
+        let mut index = first;
+        std::iter::from_fn(move || {
+            let term = self.product(index)?;
+            if let Some((acc, m, n, role)) = state {
+                let ScheduleOp::ScanStep { state, input, output, .. } = *self.schedule.ops.get(index + 1)? else {
+                    return None;
+                };
+                if acc != state || state != output || term.acc != input || (term.m, term.n, term.role) != (m, n, role) {
+                    return None;
+                }
+                index += 2;
+            } else {
+                state = Some((term.acc, term.m, term.n, term.role));
+                index += 1;
+            }
+            Some(term)
+        })
+    }
+
     /// Wraps a plain single-tile [`KernelSchedule`] with identity remap and no tile maps or
     /// attachments so single-tile and multi-tile lowering share ONE unified pipeline.
     pub fn single_tile(schedule: KernelSchedule) -> Self {
@@ -4846,6 +4956,64 @@ impl TileViews {
     }
 }
 
+/// A sum of matrix products over independent reduction dimensions.
+/// Inputs appear as alternating left/right pairs. All pairs are staged
+/// before the first product so independent transfers can overlap. Each
+/// output panel has a single owner, including a partial last panel.
+pub fn build_tiled_product_sum(
+    name: impl Into<String>, [m, n]: [u32; 2], panel: u32, terms: &[(u32, [bool; 2])],
+    dtype: ScalarDType, stage_space: MemorySpace, block_threads: u32,
+) -> Result<TiledProgram, TiledProgramError> {
+    if m == 0 || n == 0 || panel == 0 || terms.is_empty() || terms.iter().any(|(k, _)| *k == 0) {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0, detail: "a product sum needs positive matrix and panel dimensions".into(),
+        });
+    }
+    let (rows, cols, stride) = (u64::from(m), u64::from(n), u64::from(panel));
+    let mut views = TileViews::default();
+    let mut ops = Vec::new();
+    let mut maps = Vec::new();
+    let mut products = Vec::with_capacity(terms.len());
+    let column = |axis| TileDimMap { axis, source: TileIndexSource::Grid(GridAxis::X), step: stride };
+    for &(k, [tl, tr]) in terms {
+        let depth = u64::from(k);
+        let a = if tl { [depth, rows] } else { [rows, depth] };
+        let b = if tr { [stride, depth] } else { [depth, stride] };
+        let mut stage = |shape: [u64; 2], axes: [&str; 2], axis: Option<usize>| {
+            let src = views.add(dtype, shape.to_vec(), &axes, MemorySpace::Gmem, false);
+            let dst = views.add(dtype, shape.to_vec(), &axes, stage_space, false);
+            let mut global = shape.to_vec();
+            if let Some(i) = axis { global[i] = cols; }
+            maps.push(ViewTileMap { view_id: src, global_shape: global, mappings: axis.into_iter().map(column).collect() });
+            push_copy(&mut ops, &views, src, dst);
+            dst
+        };
+        let lhs = stage(a, if tl { ["k", "m"] } else { ["m", "k"] }, None);
+        let rhs = stage(b, if tr { ["n", "k"] } else { ["k", "n"] }, Some(usize::from(!tr)));
+        products.push((lhs, rhs, k, tl, tr));
+    }
+    let mut attachments = BTreeMap::new();
+    let make_acc = |views: &mut TileViews, space, output| {
+        views.add(ScalarDType::F32, vec![rows, stride], &["m", "n"], space, output)
+    };
+    let state = make_acc(&mut views, stage_space, false);
+    for (term, (lhs, rhs, k, transpose_lhs, transpose_rhs)) in products.into_iter().enumerate() {
+        let acc = if term == 0 { state } else { make_acc(&mut views, stage_space, false) };
+        attachments.insert(ops.len(), TileOpAttachment::Product { transpose_lhs, transpose_rhs });
+        ops.push(ScheduleOp::Product { lhs, rhs, acc, m, n: panel, k, cta_group: 1, role: 0 });
+        if term != 0 {
+            ops.push(ScheduleOp::ScanStep { state, input: acc, output: state, role: 0 });
+        }
+    }
+    let out = make_acc(&mut views, MemorySpace::Gmem, true);
+    maps.push(ViewTileMap { view_id: out, global_shape: vec![rows, cols], mappings: vec![column(1)] });
+    push_copy(&mut ops, &views, state, out);
+    tiled_program(
+        name, (KernelFamily::Gemm, LaunchVariant::Main), [n.div_ceil(panel), 1, 1],
+        block_threads, views.0, ops, GridRemap::Identity, maps, attachments,
+    )
+}
+
 fn row_grid(rows: u64, tile_rows: u64) -> Result<u32, TiledProgramError> {
     u32::try_from(rows.div_ceil(tile_rows)).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
@@ -5400,12 +5568,32 @@ pub fn build_tiled_flash_attention_masked_program(
     has_mask: bool,
     has_bias: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
+    build_tiled_online_product(
+        name, [seq_q, seq_kv, head_dim, head_dim], [tile_q, tile_kv], io_dtype,
+        stage_space, block_threads, grid_remap, scale, [has_mask, has_bias],
+    )
+}
+
+/// A tiled online reduction contracts a pair of matrices into scores
+/// and consumes the normalized weights with a third operand. The output
+/// width belongs to the latter and is independent of the first K axis.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tiled_online_product(
+    name: impl Into<String>,
+    [seq_q, seq_kv, head_dim, value_dim]: [u64; 4],
+    [tile_q, tile_kv]: [u32; 2],
+    io_dtype: ScalarDType, stage_space: MemorySpace, block_threads: u32,
+    grid_remap: GridRemap, scale: f32, [has_mask, has_bias]: [bool; 2],
+) -> Result<TiledProgram, TiledProgramError> {
+    let value_cols = u32::try_from(value_dim).map_err(|_| TiledProgramError::InvalidGlobalShape {
+        view: 2, detail: "the value width overflows u32".into(),
+    })?;
     let (tq64, tkv64) = (u64::from(tile_q), u64::from(tile_kv));
     let d32 = u32::try_from(head_dim).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
         detail: "head_dim overflows u32".into(),
     })?;
-    if seq_q == 0 || seq_kv == 0 || head_dim == 0 || tq64 == 0 || tkv64 == 0 {
+    if seq_q == 0 || seq_kv == 0 || head_dim == 0 || value_dim == 0 || tq64 == 0 || tkv64 == 0 {
         return Err(TiledProgramError::InvalidGlobalShape {
             view: 0,
             detail: "attention dimensions and tiles must be positive".into(),
@@ -5415,34 +5603,34 @@ pub fn build_tiled_flash_attention_masked_program(
     let kv_tiles = seq_kv.div_ceil(tkv64);
     let q_bytes = io_dtype.byte_size_of(tq64 * head_dim);
     let kt_bytes = io_dtype.byte_size_of(head_dim * tkv64);
-    let v_bytes = io_dtype.byte_size_of(tkv64 * head_dim);
+    let v_bytes = io_dtype.byte_size_of(tkv64 * value_dim);
     let qk_f32_bytes = ScalarDType::F32.byte_size_of(tq64 * tkv64);
-    let o_bytes = ScalarDType::F32.byte_size_of(tq64 * head_dim);
+    let o_bytes = ScalarDType::F32.byte_size_of(tq64 * value_dim);
     let stat_bytes = ScalarDType::F32.byte_size_of(tq64);
 
     let mut views = vec![
         TensorView::row_major(0, io_dtype, vec![tq64, head_dim], &["q", "d"], MemorySpace::Gmem, false),
         TensorView::row_major(1, io_dtype, vec![head_dim, tkv64], &["d", "k"], MemorySpace::Gmem, false),
-        TensorView::row_major(2, io_dtype, vec![tkv64, head_dim], &["k", "v"], MemorySpace::Gmem, false),
-        TensorView::row_major(3, ScalarDType::F32, vec![tq64, head_dim], &["q", "v"], MemorySpace::Gmem, true),
+        TensorView::row_major(2, io_dtype, vec![tkv64, value_dim], &["k", "v"], MemorySpace::Gmem, false),
+        TensorView::row_major(3, ScalarDType::F32, vec![tq64, value_dim], &["q", "v"], MemorySpace::Gmem, true),
         TensorView::row_major(4, ScalarDType::F32, vec![tq64], &["q"], MemorySpace::Gmem, true),
         TensorView::row_major(5, ScalarDType::F32, vec![tq64], &["q"], MemorySpace::Gmem, true),
         TensorView::row_major(6, io_dtype, vec![tq64, head_dim], &["q", "d"], stage_space, false),
         TensorView::row_major(7, io_dtype, vec![head_dim, tkv64], &["d", "k"], stage_space, false),
-        TensorView::row_major(8, io_dtype, vec![tkv64, head_dim], &["k", "v"], stage_space, false),
+        TensorView::row_major(8, io_dtype, vec![tkv64, value_dim], &["k", "v"], stage_space, false),
         TensorView::row_major(9, ScalarDType::F32, vec![tq64, tkv64], &["q", "k"], stage_space, false),
         TensorView::row_major(10, ScalarDType::F32, vec![tq64], &["q"], stage_space, false),
         TensorView::row_major(11, io_dtype, vec![tq64, tkv64], &["q", "k"], stage_space, false),
         TensorView::row_major(12, ScalarDType::F32, vec![tq64], &["q"], stage_space, false),
-        TensorView::row_major(13, ScalarDType::F32, vec![tq64, head_dim], &["q", "v"], stage_space, false),
-        TensorView::row_major(14, ScalarDType::F32, vec![tq64, head_dim], &["q", "v"], stage_space, false),
-        TensorView::row_major(15, ScalarDType::F32, vec![tq64, head_dim], &["q", "v"], stage_space, false),
+        TensorView::row_major(13, ScalarDType::F32, vec![tq64, value_dim], &["q", "v"], stage_space, false),
+        TensorView::row_major(14, ScalarDType::F32, vec![tq64, value_dim], &["q", "v"], stage_space, false),
+        TensorView::row_major(15, ScalarDType::F32, vec![tq64, value_dim], &["q", "v"], stage_space, false),
     ];
     let mut tile_maps = vec![
         ViewTileMap { view_id: 0, global_shape: vec![seq_q, head_dim], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 }] },
         ViewTileMap { view_id: 1, global_shape: vec![head_dim, seq_kv], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tkv64 }] },
-        ViewTileMap { view_id: 2, global_shape: vec![seq_kv, head_dim], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tkv64 }] },
-        ViewTileMap { view_id: 3, global_shape: vec![seq_q, head_dim], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 }] },
+        ViewTileMap { view_id: 2, global_shape: vec![seq_kv, value_dim], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tkv64 }] },
+        ViewTileMap { view_id: 3, global_shape: vec![seq_q, value_dim], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 }] },
         ViewTileMap { view_id: 4, global_shape: vec![seq_q], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 }] },
         ViewTileMap { view_id: 5, global_shape: vec![seq_q], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 }] },
     ];
@@ -5482,7 +5670,7 @@ pub fn build_tiled_flash_attention_masked_program(
     ops.push(ScheduleOp::Product { lhs: 6, rhs: 7, acc: 9, m: tile_q, n: tile_kv, k: d32, cta_group: 1, role: 0 });
     let sm_idx = ops.len();
     ops.push(ScheduleOp::Reduce { src: 9, dst: 10, axis: 1, role: 0 });
-    ops.push(ScheduleOp::Product { lhs: 11, rhs: 8, acc: 14, m: tile_q, n: d32, k: tile_kv, cta_group: 1, role: 0 });
+    ops.push(ScheduleOp::Product { lhs: 11, rhs: 8, acc: 14, m: tile_q, n: value_cols, k: tile_kv, cta_group: 1, role: 0 });
     ops.push(ScheduleOp::ScanStep { state: 13, input: 14, output: 15, role: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: 13, dst: 3, ring: None, slot: 0, bytes: o_bytes, role: 0, multicast_mask: 0 });
@@ -7710,6 +7898,21 @@ mod tests {
         BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
         Scope, TensorView,
     };
+
+    #[test]
+    fn online_products_follow_values_and_stop_at_overwrites() {
+        let mut p = build_tiled_online_product(
+            "rectangular", [32, 63, 16, 48], [32, 32], ScalarDType::Bf16,
+            MemorySpace::Smem, 128, GridRemap::Identity, 0.5, [true, false],
+        ).unwrap();
+        let [score, value] = p.online_products().next().unwrap();
+        assert_eq!([score.m, score.n, score.k], [32, 32, 16]);
+        assert_eq!([value.m, value.n, value.k], [32, 48, 32]);
+        p.schedule.ops.insert(value.op, ScheduleOp::GenericStore {
+            dst: value.lhs, space: MemorySpace::Smem, role: value.role,
+        });
+        assert!(p.online_products().next().is_none());
+    }
 
     #[test]
     fn fragments_cover_each_k_and_n_atom_once_without_clobbering_live_inputs() {
