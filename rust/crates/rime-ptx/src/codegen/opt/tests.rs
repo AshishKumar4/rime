@@ -58,6 +58,9 @@ fn scalar_count(body: &[PtxStmt], kind: ScalarOp) -> usize {
 
 #[test]
 fn relaxed_conversion_and_bit_identities_preserve_storage_width_and_class() {
+    use crate::codegen::ir::{MmaDType, PtxModule};
+    use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request_with_facts};
+
     let raw = kernel("
         cvt.u16.u32 %r2, 65537;
         setp.lt.u32 %p0, %r1, %r0;
@@ -75,14 +78,21 @@ fn relaxed_conversion_and_bit_identities_preserve_storage_width_and_class() {
         (path, version)
     });
     for sm in TARGETS {
-        let result = optimize_kernel(raw.clone(), NvidiaTargetFacts::for_sm(sm).unwrap(), &[]).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let result = optimize_kernel(raw.clone(), facts, &[]).unwrap();
         assert_eq!(execute(&result), expected);
         let body = result.body.stmts().unwrap();
         assert_eq!(scalar_count(body, ScalarOp::CvtU16U32), 2);
         assert_eq!(scalar_count(body, ScalarOp::OrB32), 0);
         if let Some((path, version)) = &ptxas && ptxas_supports_target(*version, sm) {
-            let module = crate::codegen::ir::PtxModule {
-                ptx_version: sm.min_ptx_isa().unwrap(),
+            let isa = legalize_nvidia_request_with_facts(IsaRequest {
+                target_sm: sm, mma_dtype: MmaDType::Bf16, tile_m: 1, tile_n: 1, tile_k: 1,
+                stages: 1, smem_bytes: 0, tmem_columns: 0, threads_per_block: 64,
+                cluster_ctas: 1, allow_nonportable_cluster: false, uses_tma: false, uses_mma: false,
+                uses_cta_group_2: false, uses_clc: false, uses_pdl: false,
+            }, facts).unwrap();
+            let module = PtxModule {
+                ptx_version: isa.ptx_version,
                 target_sm: sm, kernels: vec![result], mma_throughput: false,
             };
             let scratch = ptxas_scratch_dir(&std::env::current_dir().unwrap().join("target")).unwrap();
