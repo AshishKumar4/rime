@@ -1673,6 +1673,8 @@ fn run_single_round(
         let mut local_claimed = claimed.clone();
         let local_admit = |rep: &Replacement| -> bool {
             base_dag_snapshot.check_replacement(graph, index, rep).is_some() && admit_single(rep)
+                && (!options.use_cost_gate || rep.composite_name != tiled_fused::COMPOSITE_TILED_FUSED_NAME
+                    || quote_rep(rep).is_some())
         };
         for (rep, aux) in run(&local_admit, &mut local_claimed) {
             push_single(rep, aux, from_product);
@@ -4646,7 +4648,19 @@ mod tests {
             let (_, y) = g.push_node(Op::Binary(BinaryOp::Add), vec![a[0], c[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
             g.outputs = vec![y[0]];
             let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
-            let plan = rewrite_graph(&g, sm103_facts(), &opts);
+            // The connected region now contracts both products and the
+            // join. Also exercise the original rebound-ancestor case on
+            // a backend that can only admit separate product launches.
+            let joined = rewrite_graph(&g, sm103_facts(), &opts);
+            let index = GraphIndex::build(&g);
+            let producer = |v| index.producer_of(v).unwrap().0;
+            assert!(joined.replacements.iter().any(|r| {
+                r.replaced_nodes.contains(&producer(a[0])) && r.replaced_nodes.contains(&producer(b[0]))
+                    && r.results.iter().any(|s| s.value == Some(y[0]))
+            }), "both branches must reach the join in one launch: {joined:?}");
+            let plan = rewrite_graph_with_admission(&g, sm103_facts(), &opts, |r| {
+                r.composite_name != tiled_fused::COMPOSITE_TILED_FUSED_NAME
+            });
             assert!(
                 plan.replacements.iter().any(|r| {
                     r.results.iter().any(|s| s.value == Some(y[0]))
@@ -4654,21 +4668,23 @@ mod tests {
                 }),
                 "expected A's epilogue to bypass C=f32(B) and bind B directly"
             );
-            let mut erased: HashSet<ValueId> = HashSet::new();
-            for rep in &plan.replacements {
-                let bound_r: HashSet<ValueId> = rep.results.iter().filter_map(|s| s.value).collect();
-                for &nid in &rep.replaced_nodes {
-                    for &rv in &g.node(nid).results {
-                        if !bound_r.contains(&rv) {
-                            erased.insert(rv);
+            for plan in [&plan, &joined] {
+                let mut erased: HashSet<ValueId> = HashSet::new();
+                for rep in &plan.replacements {
+                    let bound_r: HashSet<ValueId> = rep.results.iter().filter_map(|s| s.value).collect();
+                    for &nid in &rep.replaced_nodes {
+                        for &rv in &g.node(nid).results {
+                            if !bound_r.contains(&rv) {
+                                erased.insert(rv);
+                            }
                         }
                     }
                 }
-            }
-            for rep in &plan.replacements {
-                for op in &rep.operands {
-                    if let Some(v) = op.value {
-                        assert!(!erased.contains(&v), "replacement reads erased value {v:?}");
+                for rep in &plan.replacements {
+                    for op in &rep.operands {
+                        if let Some(v) = op.value {
+                            assert!(!erased.contains(&v), "replacement reads erased value {v:?}");
+                        }
                     }
                 }
             }

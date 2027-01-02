@@ -999,6 +999,55 @@ mod tests {
     }
 
     #[test]
+    fn streamed_intermediate_values_and_rounded_replay_match_dense_contraction() {
+        use rime_ptx::codegen::numbers::{Argument, Shape, run};
+        let mut dag = fused_dag_2stage(
+            vec![slot(ScalarDType::Bf16,&[16,16]), slot(ScalarDType::Bf16,&[16,4096]),
+                slot(ScalarDType::Bf16,&[4096,16])],
+            vec![16,16],
+            vec![gemm_stage_2d(16,4096,16,FusedValueRef::ExternalInput(0),FusedValueRef::ExternalInput(1),ScalarDType::Bf16),
+                gemm_stage_2d(16,16,4096,FusedValueRef::StageOutput { stage: 0, output: 0 },
+                    FusedValueRef::ExternalInput(2),ScalarDType::F32)],
+            BridgeSpace::Auto);
+        dag.outputs.push(FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 0, output: 0 },
+            dtype: ScalarDType::Bf16, shape: vec![16,4096], escapes: true });
+        dag.bridges[0].placement = BridgePlacement::OnChipAndMaterialize;
+        let dev = DeviceTarget::B300;
+        let facts = device_facts(TargetSm::Sm103a, dev.smem_per_block_optin, dev.sm_count).unwrap();
+        let built = build_and_lower_tiled_fused(&dag, facts, false).unwrap();
+        let (sched, code) = (&built.0.schedule, &built.1);
+        let shape = Shape { grid: sched.grid, block: sched.block, cluster: sched.cluster,
+            shared_bytes: code.smem_bytes, turns: 0 };
+        let args: Vec<_> = ["p_arg_0","p_arg_1","p_arg_2","p_ret_0","p_ret_1"].iter().enumerate()
+            .map(|(buffer,&name)| (name, Argument::Buffer { buffer, first: 0 })).collect();
+        let encode = |values: Vec<f32>| values.into_iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<_>>();
+        let a: Vec<f32> = (0..16*16).map(|i| if i % 17 == 0 { 1.0 } else { 1.0/4096.0 }).collect();
+        let w: Vec<f32> = (0..16*4096).map(|i| 1.0 + ((i / 4096 + i % 4096) % 7) as f32).collect();
+        let v: Vec<f32> = (0..4096*16).map(|i| ((3*i / 16 + i%16) % 5) as f32 - 2.0).collect();
+        let mut expected = Vec::new();
+        let mut hidden = Vec::new();
+        for row in 0..16 {
+            let mut sums = [0.0f32;16];
+            for j in 0..4096 {
+                let dot = (0..16).map(|k| a[row*16+k]*w[k*4096+j]).sum::<f32>();
+                let bits = dot.to_bits();
+                let rounded = f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+                hidden.push(rounded);
+                for col in 0..16 { sums[col] += rounded * v[j*16+col]; }
+            }
+            expected.extend(sums);
+        }
+        let outcome = run(code.kernel.body.stmts().unwrap(),Some("smem_sched"),shape,&args,
+            vec![encode(a),encode(w),encode(v),vec![0;16*16*4],vec![0;16*4096*2]]).unwrap();
+        let got: Vec<_> = outcome.buffers[3].chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(got,expected);
+        let want = encode(hidden);
+        assert_eq!(outcome.buffers[4].iter().zip(want).position(|(&got,want)| got != want), None);
+    }
+
+    #[test]
     fn streamed_projection_prices_real_strips_and_owns_escaping_tiles_once() {
         let device = DeviceTarget::B300;
         let facts = device_facts(TargetSm::Sm103a, device.smem_per_block_optin, device.sm_count).unwrap();

@@ -345,14 +345,7 @@ fn finalize_tiled_fused_candidate(
     if operand_vals.len() != dag.inputs.len() || result_vals.len() != dag.outputs.len() {
         return None;
     }
-    let prog = build_tiled_fused_program("probe", &dag, ctx.caps).ok()?;
-    let backing = prog.shared_backing_map().ok()?;
-    let gmem_in = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && !v.is_output
-        && !backing.contains_key(&v.id)).count();
-    let gmem_out = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count();
-    if gmem_in != operand_vals.len() || gmem_out != result_vals.len() {
-        return None;
-    }
+    dag.validate().ok()?;
     replaced_nodes.sort_by_key(|n| ctx.index.topo_pos.get(n).copied().unwrap_or(usize::MAX));
     replaced_nodes.dedup();
     let replaced_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
@@ -400,7 +393,16 @@ fn finalize_tiled_fused_candidate(
         return None;
     }
     rep.estimated_saved_seconds = saved;
-    (ctx.admit)(&rep).then_some(rep)
+    if !(ctx.admit)(&rep) { return None; }
+    let prog = build_tiled_fused_program("probe", &dag, ctx.caps).ok()?;
+    let backing = prog.shared_backing_map().ok()?;
+    let gmem_in = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && !v.is_output
+        && !backing.contains_key(&v.id)).count();
+    let gmem_out = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count();
+    if gmem_in != operand_vals.len() || gmem_out != result_vals.len() {
+        return None;
+    }
+    Some(rep)
 }
 
 /// Bind graph values just once. A value shared by two consumers creates
