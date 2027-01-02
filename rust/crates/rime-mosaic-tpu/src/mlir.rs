@@ -852,37 +852,32 @@ fn emit_tpu_tail_tree(
     let Some((&ta, rest)) = tails.split_first() else {
         return leaf(out, indent, next_ssa, offs, cur_dims);
     };
-    if ta.always_tail {
-        let prev_d = cur_dims[ta.axis];
-        let prev_o = std::mem::replace(&mut offs[ta.axis], "%c0_i32".into());
-        cur_dims[ta.axis] = ta.tail_len;
-        let res = emit_tpu_tail_tree(out, indent, next_ssa, offs, rest, cur_dims, leaf);
-        cur_dims[ta.axis] = prev_d;
-        offs[ta.axis] = prev_o;
-        res
+    // Only the final origin can be partial. Comparing with that
+    // origin also works for an overhanging constant-offset tile.
+    let origin = i32::try_from(ta.max_origin)
+        .map_err(|_| TpuLowerError::Lower("DMA origin exceeds i32".into()))?;
+    let last = next_ssa("toff");
+    let _ = writeln!(out, "{indent}{last} = arith.constant {origin} : i32");
+    let sub = if ta.always_tail {
+        indent.to_owned()
     } else {
-        let full_lim = i32::try_from(ta.global_dim - ta.tile_dim)
-            .map_err(|_| TpuLowerError::Lower("tail limit exceeds i32".into()))?;
-        let c_lim = next_ssa("tlim");
         let is_full = next_ssa("tfull");
-        let _ = writeln!(out, "{indent}{c_lim} = arith.constant {full_lim} : i32");
-        let _ = writeln!(out, "{indent}{is_full} = arith.cmpi ule, {}, {c_lim} : i32", offs[ta.axis]);
+        let _ = writeln!(out, "{indent}{is_full} = arith.cmpi ult, {}, {last} : i32", offs[ta.axis]);
         let _ = writeln!(out, "{indent}scf.if {is_full} {{");
         let sub = format!("{indent}  ");
         emit_tpu_tail_tree(out, &sub, next_ssa, offs, rest, cur_dims, leaf)?;
         let _ = writeln!(out, "{indent}}} else {{");
-        let prev_d = cur_dims[ta.axis];
-        let c_tail = next_ssa("toff");
-        let _ = writeln!(out, "{sub}{c_tail} = arith.constant {} : i32", ta.max_origin);
-        let prev_o = std::mem::replace(&mut offs[ta.axis], c_tail);
-        cur_dims[ta.axis] = ta.tail_len;
-        let res = emit_tpu_tail_tree(out, &sub, next_ssa, offs, rest, cur_dims, leaf);
-        cur_dims[ta.axis] = prev_d;
-        offs[ta.axis] = prev_o;
-        res?;
+        sub
+    };
+    let prev_d = std::mem::replace(&mut cur_dims[ta.axis], ta.tail_len);
+    let prev_o = std::mem::replace(&mut offs[ta.axis], last);
+    let result = emit_tpu_tail_tree(out, &sub, next_ssa, offs, rest, cur_dims, leaf);
+    cur_dims[ta.axis] = prev_d;
+    offs[ta.axis] = prev_o;
+    if !ta.always_tail {
         let _ = writeln!(out, "{indent}}}");
-        Ok(())
     }
+    result
 }
 
 /// Resolved HBM-side and VMEM/SMEM-side memref slice operands `(h_ssa, h_ty, v_ssa, v_ty,
@@ -3634,6 +3629,23 @@ mod tests {
             .lower_tiled(&single_oh_gemm, &TargetSm::TpuV6e)
             .expect("single-tile 64x128 GEMM lowers with static tail DMA");
         assert!(soh_art.mlir_text.contains("memref<64x128xbf16"));
+
+        let mut offset = single_oh_gemm.clone();
+        let input = offset.tile_maps.iter_mut().find(|map| map.view_id == 0).unwrap();
+        input.global_shape[0] = 96;
+        input.mappings.push(rime_schedule::tile_graph::TileDimMap {
+            axis: 0, source: TileIndexSource::Const, step: 32,
+        });
+        let verified = verify_tiled_tpu_program(&offset, TargetSm::TpuV6e).unwrap();
+        let tail = verified.view_tails[&0][0];
+        assert_eq!((tail.max_origin, tail.tail_len, tail.always_tail), (32, 64, true));
+        let mut visits = Vec::new();
+        emit_tpu_tail_tree(
+            &mut String::new(), "", &mut |s| s.to_owned(), &mut ["base".into()], &[tail], &mut [128],
+            &mut |_, _, _, _, dims| { visits.push(dims[0]); Ok(()) },
+        ).unwrap();
+        assert_eq!(visits, [64]);
+        MosaicTpuLowerer.lower_tiled(&offset, &TargetSm::TpuV6e).unwrap();
 
         let rms_192 = rime_schedule::tile_graph::build_tiled_row_norm_program(
             "tpu_rmsnorm_192_in_128s",

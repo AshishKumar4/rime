@@ -49,7 +49,38 @@ pub enum GridRemap {
     CausalBandPartition { group_x: u32, longest_first: bool },
 }
 
+/// Transpose tiles and the flattened (head, split) coordinate
+/// independently in each batch. Peers stay adjacent within a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SupportPlane {
+    pub peers: u32,
+    pub longest_first: bool,
+}
+
+impl SupportPlane {
+    /// Decode a physical CTA into (batch, head, split, tile, peer).
+    pub fn project(self, grid: [u32; 3], raw: [u32; 3], splits: u32) -> Option<[u32; 5]> {
+        let [width, batches, copies] = grid;
+        let [x, batch, z] = raw;
+        if x >= width || batch >= batches || z >= copies || self.peers == 0 || splits == 0
+            || !width.is_multiple_of(self.peers) || !copies.is_multiple_of(splits)
+        {
+            return None;
+        }
+        let tiles = width / self.peers;
+        let linear = u64::from(z) * u64::from(tiles) + u64::from(x / self.peers);
+        let tile = (linear / u64::from(copies)) as u32;
+        let copy = (linear % u64::from(copies)) as u32;
+        let tile = if self.longest_first { tiles - 1 - tile } else { tile };
+        Some([batch, copy / splits, copy % splits, tile, x % self.peers])
+    }
+}
+
 impl GridRemap {
+    pub const fn support_plane(peers: u32, longest_first: bool) -> SupportPlane {
+        SupportPlane { peers, longest_first }
+    }
+
     /// Evaluates the exact bijection `(raw_x, raw_y, raw_z) -> (logical_x, logical_y, logical_z)`
     /// over `grid = [gx, gy, gz]`.
     pub fn eval(self, grid: [u32; 3], raw: [u32; 3]) -> [u32; 3] {
@@ -923,6 +954,8 @@ pub enum TileOpAttachment {
         row_width_hint: u32,
     },
     /// Unified persistent grid-stride 1- or 2-pass row-reduction + column-partial program
+    /// Pass 2 reads every sum (the first two lane slots are reserved for statistics), then
+    /// the column count and its reciprocal, then any carried values in the register pass.
     /// (`pass1_program` -> `num_row_reds` sum reductions -> `pass2_program` / optional
     /// `single_reg_pass2_program`) supporting arbitrary `RowOutputKind` outputs including
     /// persistent per-CTA `ColPartial { period }` accumulators in registers, SMEM, or GMEM.
@@ -1036,382 +1069,7 @@ impl TileOpAttachment {
     }
 }
 
-/// Scheduling partition strategy mapping logical `(group, tile)` K-reductions onto persistent
-/// physical workers (CTAs or 2-CTA pairs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkPartitionMode {
-    /// Ordinary data-parallel assignment: each `(group, tile)` runs its full `[0, k_steps)` on
-    /// one worker with zero reduction scratch.
-    DataParallel,
-    /// Uniform split-K: every `(group, tile)` splits `[0, k_steps)` across `splits` workers.
-    EqualSplitK { splits: u32 },
-    /// Balanced tail (Stream-K / last-full-wave-plus-remainder): the first `full_wave_tiles`
-    /// tiles run data-parallel with zero scratch, and the remaining `tail_tiles` divide their
-    /// combined `tail_tiles * k_steps` work into contiguous balanced ranges
-    /// `floor(i * T / P) .. floor((i + 1) * T / P)` across `split_workers` workers.
-    BalancedTail {
-        full_wave_tiles: u32,
-        tail_tiles: u32,
-        split_workers: u32,
-    },
-}
-
-/// One contiguous K-slice of one logical `(group, tile)` owned by a persistent worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TileWorkItem {
-    pub group: u32,
-    pub logical_tile: u32,
-    pub k_start: u32,
-    pub k_count: u32,
-    /// Index into the split-tile FP32 scratch pool (`u32::MAX` when unsplit).
-    pub split_tile_id: u32,
-    /// Distinct contributor slot `0..total_contributors` for deterministic fixed-K reduction.
-    pub contributor_slot: u32,
-    pub total_contributors: u32,
-    /// True for the single owner applying bias, activation, accumulation, quantization, and
-    /// output rounding (last-arriver reducer when `total_contributors > 1`).
-    pub owns_epilogue: bool,
-}
-
-impl TileWorkItem {
-    #[inline]
-    pub const fn is_split(self) -> bool {
-        self.total_contributors > 1
-    }
-}
-
-/// Derived persistent work assignment across `active_workers`, carrying exact longest-worker cost
-/// and split-tile scratch count so `cost.rs` and `TiledProgram` share ONE source of truth.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkPartition {
-    pub mode: WorkPartitionMode,
-    pub groups: u32,
-    pub tiles_per_group: u32,
-    pub k_steps: u32,
-    pub workers: Vec<Vec<TileWorkItem>>,
-    pub longest_worker_steps: u32,
-    pub split_tile_count: u32,
-    pub total_partial_writes: u32,
-}
-
-/// Derives a verified persistent [`WorkPartition`] for `groups * tiles_per_group` logical tiles
-/// of `k_steps` MMA/scale steps each across `active_workers` persistent workers.
-///
-/// Splits occur strictly at integer `k_steps` boundaries (complete MMA/scale steps). Returns
-/// `Err` if geometry or `mode` parameters are invalid.
-pub fn derive_work_partition(
-    groups: u32,
-    tiles_per_group: u32,
-    k_steps: u32,
-    active_workers: u32,
-    mode: WorkPartitionMode,
-) -> Result<WorkPartition, String> {
-    if groups == 0 || tiles_per_group == 0 || k_steps == 0 || active_workers == 0 {
-        return Err("work partition dimensions and active_workers must be positive".into());
-    }
-    let total_tiles = groups
-        .checked_mul(tiles_per_group)
-        .ok_or_else(|| "work partition total_tiles overflow".to_string())?;
-    let mut workers: Vec<Vec<TileWorkItem>> = vec![Vec::new(); active_workers as usize];
-    let mut split_tile_count = 0u32;
-    let mut total_partial_writes = 0u32;
-
-    let decode_tile = |linear: u32| -> (u32, u32) {
-        (linear / tiles_per_group, linear % tiles_per_group)
-    };
-    let push_dp_prefix = |workers: &mut [Vec<TileWorkItem>], count: u32| {
-        for linear in 0..count {
-            let (group, logical_tile) = decode_tile(linear);
-            let w = (linear % active_workers) as usize;
-            workers[w].push(TileWorkItem {
-                group,
-                logical_tile,
-                k_start: 0,
-                k_count: k_steps,
-                split_tile_id: u32::MAX,
-                contributor_slot: 0,
-                total_contributors: 1,
-                owns_epilogue: true,
-            });
-        }
-    };
-
-    match mode {
-        WorkPartitionMode::DataParallel => {
-            push_dp_prefix(&mut workers, total_tiles);
-        }
-        WorkPartitionMode::EqualSplitK { splits } => {
-            if splits == 0 || splits > k_steps {
-                return Err(format!("EqualSplitK splits={splits} outside 1..={k_steps}"));
-            }
-            let _ = total_tiles
-                .checked_mul(splits)
-                .ok_or_else(|| "EqualSplitK slice count overflow".to_string())?;
-            for linear in 0..total_tiles {
-                let (group, logical_tile) = decode_tile(linear);
-                let split_id = if splits > 1 {
-                    let id = split_tile_count;
-                    split_tile_count += 1;
-                    id
-                } else {
-                    u32::MAX
-                };
-                for s in 0..splits {
-                    let k_start = ((u64::from(s) * u64::from(k_steps)) / u64::from(splits)) as u32;
-                    let k_end = ((u64::from(s + 1) * u64::from(k_steps)) / u64::from(splits)) as u32;
-                    let k_count = k_end - k_start;
-                    let slice_idx = linear * splits + s;
-                    let w = (slice_idx % active_workers) as usize;
-                    workers[w].push(TileWorkItem {
-                        group,
-                        logical_tile,
-                        k_start,
-                        k_count,
-                        split_tile_id: split_id,
-                        contributor_slot: s,
-                        total_contributors: splits,
-                        owns_epilogue: s + 1 == splits,
-                    });
-                    if splits > 1 {
-                        total_partial_writes += 1;
-                    }
-                }
-            }
-        }
-        WorkPartitionMode::BalancedTail {
-            full_wave_tiles,
-            tail_tiles,
-            split_workers,
-        } => {
-            if full_wave_tiles.checked_add(tail_tiles) != Some(total_tiles) {
-                return Err(format!(
-                    "BalancedTail full_wave_tiles({full_wave_tiles}) + tail_tiles({tail_tiles}) != total_tiles({total_tiles})"
-                ));
-            }
-            if tail_tiles == 0 || split_workers == 0 || split_workers > active_workers {
-                return Err(format!(
-                    "BalancedTail invalid tail_tiles={tail_tiles}, split_workers={split_workers}, active_workers={active_workers}"
-                ));
-            }
-            push_dp_prefix(&mut workers, full_wave_tiles);
-            let tail_work = u64::from(tail_tiles)
-                .checked_mul(u64::from(k_steps))
-                .ok_or_else(|| "BalancedTail work overflow".to_string())?;
-            let p = u64::from(split_workers);
-            let k64 = u64::from(k_steps);
-            let mut contribs_per_tile = vec![0u32; tail_tiles as usize];
-            for wi in 0..split_workers {
-                let lo = (u64::from(wi) * tail_work) / p;
-                let hi = (u64::from(wi + 1) * tail_work) / p;
-                let mut cur = lo;
-                while cur < hi {
-                    let t_rel = (cur / k64) as usize;
-                    let tile_end = ((t_rel as u64) + 1) * k64;
-                    let seg_end = hi.min(tile_end);
-                    contribs_per_tile[t_rel] += 1;
-                    cur = seg_end;
-                }
-            }
-            let mut split_id_of = vec![u32::MAX; tail_tiles as usize];
-            for t_rel in 0..tail_tiles as usize {
-                if contribs_per_tile[t_rel] > 1 {
-                    split_id_of[t_rel] = split_tile_count;
-                    split_tile_count += 1;
-                }
-            }
-            let mut next_slot = vec![0u32; tail_tiles as usize];
-            for wi in 0..split_workers {
-                let lo = (u64::from(wi) * tail_work) / p;
-                let hi = (u64::from(wi + 1) * tail_work) / p;
-                let mut cur = lo;
-                while cur < hi {
-                    let t_rel = (cur / k64) as usize;
-                    let tile_start = (t_rel as u64) * k64;
-                    let tile_end = tile_start + k64;
-                    let seg_end = hi.min(tile_end);
-                    let k_start = (cur - tile_start) as u32;
-                    let k_count = (seg_end - cur) as u32;
-                    let linear = full_wave_tiles + t_rel as u32;
-                    let (group, logical_tile) = decode_tile(linear);
-                    let slot = next_slot[t_rel];
-                    next_slot[t_rel] += 1;
-                    let total_c = contribs_per_tile[t_rel];
-                    workers[wi as usize].push(TileWorkItem {
-                        group,
-                        logical_tile,
-                        k_start,
-                        k_count,
-                        split_tile_id: split_id_of[t_rel],
-                        contributor_slot: slot,
-                        total_contributors: total_c,
-                        owns_epilogue: slot + 1 == total_c,
-                    });
-                    if total_c > 1 {
-                        total_partial_writes += 1;
-                    }
-                    cur = seg_end;
-                }
-            }
-        }
-    }
-
-    let longest_worker_steps = workers
-        .iter()
-        .map(|items| items.iter().map(|it| it.k_count).sum::<u32>())
-        .max()
-        .unwrap_or(0);
-    let partition = WorkPartition {
-        mode,
-        groups,
-        tiles_per_group,
-        k_steps,
-        workers,
-        longest_worker_steps,
-        split_tile_count,
-        total_partial_writes,
-    };
-    verify_work_partition(&partition)?;
-    Ok(partition)
-}
-
-/// Mechanically verifies exact coverage, disjoint K-intervals, distinct contributor slots, and
-/// single epilogue ownership for every `(group, tile)` in `partition`.
-pub fn verify_work_partition(partition: &WorkPartition) -> Result<(), String> {
-    let total_tiles = (partition.groups as usize)
-        .checked_mul(partition.tiles_per_group as usize)
-        .ok_or_else(|| "total_tiles overflow".to_string())?;
-    let mut slices_by_tile: Vec<Vec<TileWorkItem>> = vec![Vec::new(); total_tiles];
-    for worker in &partition.workers {
-        for &item in worker {
-            if item.group >= partition.groups || item.logical_tile >= partition.tiles_per_group {
-                return Err(format!("work item out of tile bounds: {item:?}"));
-            }
-            if item.k_count == 0 || item.k_start.saturating_add(item.k_count) > partition.k_steps {
-                return Err(format!("work item invalid K range: {item:?}"));
-            }
-            let idx = (item.group as usize) * (partition.tiles_per_group as usize)
-                + (item.logical_tile as usize);
-            slices_by_tile[idx].push(item);
-        }
-    }
-    let mut seen_split_ids = BTreeSet::new();
-    for (idx, slices) in slices_by_tile.iter_mut().enumerate() {
-        slices.sort_by_key(|s| s.k_start);
-        let mut cursor = 0u32;
-        let mut epilogue_owners = 0u32;
-        let expected_c = slices.len() as u32;
-        let mut seen_slots = BTreeSet::new();
-        let mut tile_split_id: Option<u32> = None;
-        for &s in slices.iter() {
-            if s.k_start != cursor {
-                return Err(format!(
-                    "tile {idx} K-coverage gap/overlap: expected {cursor}, got {}",
-                    s.k_start
-                ));
-            }
-            cursor += s.k_count;
-            if s.total_contributors != expected_c {
-                return Err(format!(
-                    "tile {idx} total_contributors {} != actual {expected_c}",
-                    s.total_contributors
-                ));
-            }
-            if !seen_slots.insert(s.contributor_slot) || s.contributor_slot >= expected_c {
-                return Err(format!("tile {idx} invalid/duplicate contributor slot {}", s.contributor_slot));
-            }
-            if s.owns_epilogue {
-                epilogue_owners += 1;
-            }
-            if expected_c > 1 {
-                if s.split_tile_id == u32::MAX || s.split_tile_id >= partition.split_tile_count {
-                    return Err(format!(
-                        "split tile {idx} invalid split_tile_id {} (split_tile_count={})",
-                        s.split_tile_id, partition.split_tile_count
-                    ));
-                }
-                match tile_split_id {
-                    None => tile_split_id = Some(s.split_tile_id),
-                    Some(prev) if prev != s.split_tile_id => {
-                        return Err(format!(
-                            "split tile {idx} mismatched contributor split_tile_id {} != {prev}",
-                            s.split_tile_id
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            } else if s.split_tile_id != u32::MAX {
-                return Err(format!("unsplit tile {idx} allocated scratch split_tile_id"));
-            }
-        }
-        if let Some(id) = tile_split_id
-            && !seen_split_ids.insert(id)
-        {
-            return Err(format!("duplicate split_tile_id {id} assigned to multiple split tiles"));
-        }
-        if cursor != partition.k_steps {
-            return Err(format!("tile {idx} ended at {cursor} != k_steps {}", partition.k_steps));
-        }
-        if epilogue_owners != 1 {
-            return Err(format!("tile {idx} has {epilogue_owners} epilogue owners (must be 1)"));
-        }
-    }
-    if seen_split_ids.len() != partition.split_tile_count as usize {
-        return Err(format!(
-            "split_tile_count {} != distinct split_tile_ids {}",
-            partition.split_tile_count,
-            seen_split_ids.len()
-        ));
-    }
-    Ok(())
-}
-
-/// Enumerates the canonical non-dominated persistent work partition candidates for pricing
-/// (`DataParallel`, `BalancedTail` over the final partial wave, CUTLASS last-full-wave-plus-remainder
-/// `BalancedTail`, and bounded `EqualSplitK` when `total_tiles < resident_workers`).
-pub fn persistent_work_candidates(
-    groups: u32,
-    tiles_per_group: u32,
-    k_steps: u32,
-    resident_workers: u32,
-    min_k_steps_per_split: u32,
-) -> Vec<WorkPartitionMode> {
-    let mut out = vec![WorkPartitionMode::DataParallel];
-    let Some(total_tiles) = groups.checked_mul(tiles_per_group) else {
-        return out;
-    };
-    if total_tiles == 0 || k_steps == 0 || resident_workers <= 1 {
-        return out;
-    }
-    let min_k = min_k_steps_per_split.max(1);
-    let rem = total_tiles % resident_workers;
-    if rem > 0 && u64::from(rem) * u64::from(k_steps) >= u64::from(resident_workers) * u64::from(min_k) {
-        let full = total_tiles - rem;
-        out.push(WorkPartitionMode::BalancedTail {
-            full_wave_tiles: full,
-            tail_tiles: rem,
-            split_workers: resident_workers,
-        });
-        if full >= resident_workers {
-            let folded_tail = rem + resident_workers;
-            let folded_full = total_tiles - folded_tail;
-            out.push(WorkPartitionMode::BalancedTail {
-                full_wave_tiles: folded_full,
-                tail_tiles: folded_tail,
-                split_workers: resident_workers,
-            });
-        }
-    }
-    if total_tiles < resident_workers {
-        let max_splits = (resident_workers / total_tiles).min(k_steps / min_k);
-        let mut s = 2u32;
-        while s <= max_splits {
-            out.push(WorkPartitionMode::EqualSplitK { splits: s });
-            let Some(next) = s.checked_mul(2) else { break };
-            s = next;
-        }
-    }
-    out
-}
+pub use crate::work_domain::{PersistentGrid, TileWorkItem, WorkDomain, WorkPartitionMode, persistent_work_candidates};
 
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
 /// [`MosaicTpuLowerer`].
@@ -1855,11 +1513,33 @@ impl std::fmt::Display for TiledProgramError {
 
 impl std::error::Error for TiledProgramError {}
 
+/// Two largest distinct origin bounds across every normalized use
+/// of an axis. A single origin can be nonzero, e.g. a constant slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileOrigins {
+    pub last: u64,
+    pub previous: Option<u64>,
+}
+
+impl TileOrigins {
+    fn include(&mut self, mut value: u64) {
+        if value > self.last {
+            std::mem::swap(&mut value, &mut self.last);
+        }
+        if value < self.last && self.previous.is_none_or(|prior| value > prior) {
+            self.previous = Some(value);
+        }
+    }
+}
+
 /// Certified tile-window summary returned by [`validate_tiled_program`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TiledProgramReport {
+    /// Checked capacity and worker geometry of the outer tile loop.
+    pub persistent: Option<PersistentGrid>,
     /// Global backing shape for every GMEM view (from `tile_maps` or view tile shape if unmapped).
     pub global_shapes: BTreeMap<BufferId, Vec<u64>>,
+    pub origins: BTreeMap<(BufferId, usize), TileOrigins>,
     /// Views whose tiles can partially overhang `global_shape` on edge CTAs/iterations (need bounds).
     pub views_needing_tail_bounds: BTreeSet<BufferId>,
     /// Output views explicitly accumulated across CTAs/programs via [`DrainMode::ReduceAdd`].
@@ -2055,6 +1735,7 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     // Collect maximum loop depth and maximum trip count at each nesting depth.
+    let mut persistent = None;
     let mut loop_max_trips: Vec<u64> = Vec::new();
     let mut cur_depth = 0usize;
     let mut op_loop_depth = Vec::with_capacity(sched.ops.len());
@@ -3572,7 +3253,6 @@ pub fn validate_tiled_program_with_access_plan(
                 if pass2_program.trim().is_empty()
                     || (*num_row_reds > 0 && pass1_program.trim().is_empty())
                     || (*num_row_reds == 0 && !pass1_program.trim().is_empty())
-                    || *num_row_reds > 2
                     || outputs.is_empty()
                     || *min_cta_per_sm == 0
                 {
@@ -3749,33 +3429,14 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: "PersistentTileLoop requires ScheduleOp::LoopStart".into(),
                     });
                 };
-                let cx = sched.cluster[0].max(u32::from(sched.cta_group));
-                let cy = sched.cluster[1].max(1);
-                let x_stride = if cy > 1 { cx } else { *unit_ctas };
-                if *tiles_m == 0
-                    || *tiles_n == 0
-                    || *group_x == 0
-                    || *unit_ctas == 0
-                    || *k_tiles == 0
-                    || sched.grid[1] != cy
-                    || sched.grid[2] != 1
-                    || !sched.grid[0].is_multiple_of(x_stride)
-                    || *unit_ctas != cx.saturating_mul(cy)
-                {
+                let layout = PersistentGrid::new(
+                    *op_idx, [*tiles_m, *tiles_n], *group_x, *k_tiles, sched.grid, sched.cluster, *unit_ctas,
+                ).map_err(|message| TiledProgramError::InvalidAttachment {
+                    op_idx: *op_idx, detail: message.into(),
+                })?;
+                if trip_count_hint != layout.domain.prefix_waves(0) || persistent.replace(layout).is_some() {
                     return Err(TiledProgramError::InvalidAttachment {
-                        op_idx: *op_idx,
-                        detail: "PersistentTileLoop requires positive dims and persistent grid aligned to cluster[0]*cluster[1]".into(),
-                    });
-                }
-                let resident_workers = u64::from(sched.grid[0] / x_stride);
-                let total_tiles = u64::from(*tiles_m).saturating_mul(u64::from(*tiles_n));
-                let want_waves = total_tiles.div_ceil(resident_workers.max(1));
-                if resident_workers == 0 || trip_count_hint != want_waves {
-                    return Err(TiledProgramError::InvalidAttachment {
-                        op_idx: *op_idx,
-                        detail: format!(
-                            "PersistentTileLoop trip_count_hint ({trip_count_hint}) must equal ceil({total_tiles} / {resident_workers}) = {want_waves}"
-                        ),
+                        op_idx: *op_idx, detail: "one persistent loop must cover the logical domain exactly".into(),
                     });
                 }
             }
@@ -3864,29 +3525,7 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     let shared_backing = prog.shared_backing_map()?;
-    let persistent_loops: Vec<(usize, u32, u32, u32)> = prog
-        .op_attachments
-        .iter()
-        .filter_map(|(&idx, att)| match att.unwrap_wrappers() {
-            Some(&TileOpAttachment::PersistentTileLoop { tiles_m, tiles_n, unit_ctas, .. }) => {
-                Some((idx, tiles_m, tiles_n, unit_ctas))
-            }
-            _ => None,
-        })
-        .collect();
-    if persistent_loops.len() > 1 {
-        return Err(TiledProgramError::InvalidAttachment {
-            op_idx: persistent_loops[1].0,
-            detail: "at most one PersistentTileLoop is permitted per TiledProgram".into(),
-        });
-    }
-    let eff_grid = if let Some(&(_, tm, tn, uc)) = persistent_loops.first() {
-        let cy = sched.cluster[1].max(1);
-        let x_stride = if cy > 1 { sched.cluster[0].max(1) } else { uc };
-        [tm.saturating_mul(x_stride), tn.saturating_mul(cy), 1]
-    } else {
-        sched.grid
-    };
+    let eff_grid = persistent.map_or(sched.grid, PersistentGrid::logical_grid);
 
     for idx in 0..sched.ops.len() {
         prog.visit_writes(idx, |id, mode| {
@@ -4292,6 +3931,7 @@ pub fn validate_tiled_program_with_access_plan(
     predicated_oob_views.retain(|v| !unpredicated_gmem_views.contains(v));
 
     let mut global_shapes = BTreeMap::new();
+    let mut origins = BTreeMap::new();
     let mut views_needing_tail_bounds = BTreeSet::new();
     let mut norm_view_tuples: BTreeMap<BufferId, BTreeSet<Vec<NormAxisTerms>>> = BTreeMap::new();
     for v in &sched.views {
@@ -4325,6 +3965,13 @@ pub fn validate_tiled_program_with_access_plan(
                                 view: v.id,
                                 detail: "tile origin sum overflows u64".into(),
                             })?;
+                    }
+                    let bounds = origins.entry((v.id, axis)).or_insert(TileOrigins {
+                        last: max_origin, previous: None,
+                    });
+                    bounds.include(max_origin);
+                    if let Some(step) = terms.iter().map(|&(_, _, step)| step).min() {
+                        bounds.include(max_origin - step);
                     }
                     let gdim = tm.global_shape[axis];
                     if max_origin >= gdim {
@@ -5007,7 +4654,7 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     Ok(TiledProgramReport {
-        global_shapes,
+        global_shapes, origins, persistent,
         views_needing_tail_bounds,
         reduce_add_outputs,
         max_loop_depth,
@@ -9117,11 +8764,11 @@ mod tests {
             split_workers: 74,
         }));
 
-        let dp = derive_work_partition(1, 352, 64, 74, WorkPartitionMode::DataParallel).unwrap();
-        assert_eq!(dp.longest_worker_steps, 5 * 64);
-        assert_eq!(dp.split_tile_count, 0);
+        let dp = WorkDomain::new(1, 352, 64, 74, WorkPartitionMode::DataParallel).unwrap();
+        assert_eq!(dp.longest_worker_steps(), 5 * 64);
+        assert_eq!(dp.partial_slots(), 0);
 
-        let bt = derive_work_partition(
+        let bt = WorkDomain::new(
             1,
             352,
             64,
@@ -9133,14 +8780,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(bt.longest_worker_steps, 4 * 64 + 49);
-        assert!(bt.split_tile_count > 0 && bt.split_tile_count <= 56);
+        assert_eq!(bt.longest_worker_steps(), 4 * 64 + 49);
+        assert_eq!(bt.partial_slots(), 56 + 74 - 1);
 
         let skinny = persistent_work_candidates(1, 16, 96, 74, 8);
         assert!(skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 4 }));
-        let sk = derive_work_partition(1, 16, 96, 74, WorkPartitionMode::EqualSplitK { splits: 4 }).unwrap();
-        assert_eq!(sk.split_tile_count, 16);
-        assert_eq!(sk.longest_worker_steps, 24);
+        let sk = WorkDomain::new(1, 16, 96, 74, WorkPartitionMode::EqualSplitK { splits: 4 }).unwrap();
+        assert_eq!(sk.partial_slots(), 64);
+        assert_eq!(sk.longest_worker_steps(), 24);
 
         // Uncapped EqualSplitK: high-SM / deep-K skinny shapes are bounded purely by hardware
         // workers and k_steps/min_k, never by a static cap of 16.
@@ -9148,42 +8795,48 @@ mod tests {
         assert!(deep_skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 32 }));
         assert!(deep_skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 64 }));
 
-        // `verify_work_partition` must enforce a bijection from split tiles to `0..split_tile_count`
-        // with identical `split_tile_id` across every contributor of each tile.
-        let mut swapped = sk.clone();
-        let mut c0 = None;
-        let mut c1 = None;
-        for (wi, w) in swapped.workers.iter().enumerate() {
-            for (si, s) in w.iter().enumerate() {
-                if s.group == 0 && s.logical_tile == 0 && c0.is_none() {
-                    c0 = Some((wi, si));
-                } else if s.group == 0 && s.logical_tile == 1 && c1.is_none() {
-                    c1 = Some((wi, si));
+        let uneven = WorkDomain::new(3, 17, 39, 7, WorkPartitionMode::EqualSplitK { splits: 5 }).unwrap();
+        for domain in [dp, bt, sk, uneven] {
+            for active in [0, 1, 15, 73, 74, 75, 300, domain.tiles()] {
+                use crate::dynamic_work::{DynamicWorkHeader, WorkLaunch, WorkSource};
+                let mut header = DynamicWorkHeader::new();
+                header.stage_tiles_capacity = 2;
+                let replay = domain.replay(WorkLaunch::tiles(WorkSource::Stage(1)), &header, &[], &[0, active], &[]).unwrap();
+                let mut coverage = BTreeMap::new();
+                let mut slots = BTreeSet::new();
+                let mut longest = 0;
+                for worker in 0..replay.workers() {
+                    let mut count = 0u64;
+                    for item in (0..).map_while(|wave| replay.item(worker, wave)) {
+                        assert!(item.k_count > 0);
+                        count += u64::from(item.k_count);
+                        if let Some(address) = item.partial_slot {
+                            assert!(address < replay.partial_slots() && slots.insert(address));
+                        }
+                        coverage.entry((item.group, item.logical_tile)).or_insert_with(Vec::new).push(item);
+                    }
+                    longest = longest.max(count);
+                }
+                assert_eq!(longest, replay.longest_worker_steps());
+                assert_eq!(coverage.len(), replay.tiles() as usize);
+                for items in coverage.values_mut() {
+                    items.sort_by_key(|s| s.k_start);
+                    let sources: Vec<_> = items.iter().filter_map(|item| item.partial_slot).collect();
+                    let consumed: Vec<_> = items.iter().filter_map(|item| item.reduction_slots()).flatten().collect();
+                    assert_eq!(sources, consumed);
+                    let mut cursor = 0;
+                    for (i, item) in items.iter().enumerate() {
+                        assert_eq!(item.k_start, cursor);
+                        assert_eq!(item.contributor_slot, i as u32);
+                        assert_eq!(item.total_contributors as usize, items.len());
+                        assert_eq!(item.owns_epilogue(), i + 1 == items.len());
+                        assert_eq!(item.partial_slot.is_some(), items.len() > 1);
+                        cursor += item.k_count;
+                    }
+                    assert_eq!(cursor, replay.steps());
                 }
             }
         }
-        let ((w0, s0), (w1, s1)) = (c0.unwrap(), c1.unwrap());
-        let id0 = swapped.workers[w0][s0].split_tile_id;
-        let id1 = swapped.workers[w1][s1].split_tile_id;
-        swapped.workers[w0][s0].split_tile_id = id1;
-        swapped.workers[w1][s1].split_tile_id = id0;
-        assert!(
-            verify_work_partition(&swapped).is_err(),
-            "swapping split_tile_id on one contributor across two split tiles must be rejected"
-        );
-
-        let mut oob = sk.clone();
-        for w in &mut oob.workers {
-            for s in w {
-                if s.group == 0 && s.logical_tile == 0 {
-                    s.split_tile_id = oob.split_tile_count;
-                }
-            }
-        }
-        assert!(
-            verify_work_partition(&oob).is_err(),
-            "out-of-range split_tile_id >= split_tile_count must be rejected"
-        );
     }
 
     #[test]

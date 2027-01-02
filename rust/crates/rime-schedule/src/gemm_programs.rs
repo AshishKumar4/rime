@@ -66,7 +66,7 @@ fn push_persistent_tile_loop(
     let Some(workers) = pers_workers else {
         return;
     };
-    let waves = total_units.div_ceil(u64::from(workers));
+    let waves = crate::work_domain::worker_waves(total_units, u64::from(workers), 0);
     let group_x = match grid_remap {
         GridRemap::SwizzleGroup { group_x } | GridRemap::CausalBandPartition { group_x, .. } => {
             group_x

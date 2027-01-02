@@ -1318,7 +1318,7 @@ def guarantees : List Guarantee := [
     domain := "every RecurrencePlanRequest, NvidiaTargetFacts and striped mode: panic-free end-to-end RecurrencePlanOk in that mode, ChunkBwdDqDh (1024B-aligned) and ChunkBwdWyKey (128B/1024B-aligned) exact SMEM in their striped or whole-key layout (residentBytes) across BF16/F16/TF32, every other kind as derive_recurrence_plan certifies it" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
-    domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"
+    domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero dtype-aligned global address, interleaved rank, non-interleaved FP6, padded 128-element extent and box rules, canonical unused slots, active dim/box/stride bounds with dtype-aligned strides, and aligned swizzle-bounded inner box bytes"
     runs := [`rime_ptx.codegen.tma.target_supports_tma] },
   { entry := `rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire,
     proof := `Rime.Ptx.tma_encode_wire_spec
@@ -1344,6 +1344,15 @@ def guarantees : List Guarantee := [
     proof := `Rime.Ptx.decode_param_bindings_rejects_invalid_first_tag
     domain := "every non-empty binding frame whose first binding tag is >= 9: decode_param_bindings returns Err (UnknownBindingTag tag)" },
   -- Stage 3 schedule planning, static verifier, and unbounded Rule 4 GPU async protocol LTS (`rime-schedule`).
+  { entry := `rime_schedule.work_domain.worker_waves,
+    proof := `Rime.Schedule.worker_waves_spec
+    domain := "every logical extent, resident worker count and owner, including empty work and partial final waves" },
+  { entry := `rime_schedule.work_domain.contains_interval,
+    proof := `Rime.Schedule.contains_interval_spec
+    domain := "every bounded nonempty physical slice and work interval lies in its capacity" },
+  { entry := `rime_schedule.work_domain.disjoint,
+    proof := `Rime.Schedule.disjoint_spec
+    domain := "no byte lies in both disjoint overlay intervals" },
   { entry := `rime_schedule.plan.checked_tmem_alloc_ncols,
     proof := `Rime.Schedule.checked_tmem_alloc_ncols_spec
     domain := "every columns: u32: exact smallest power of two >= max(32, columns) or 0, Err iff > 2^31"

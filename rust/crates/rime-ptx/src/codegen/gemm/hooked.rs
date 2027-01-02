@@ -603,6 +603,16 @@ impl<'a> Hooked<'a> {
         Self { program, role }
     }
 
+    /// Residual tile eligible for coalesced read-add-store. Retain the
+    /// original side register and storage dtype independently of the result.
+    pub(super) fn residual_tile(&self) -> Option<(String, GemmOutputDType)> {
+        let dtype = row_stored(self.program.residual_side()?)?;
+        if self.role != Role::Epilogue || !matches!(dtype, GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16) {
+            return None;
+        }
+        Some((format!("{}0", self.role.sides().1), dtype))
+    }
+
     /// The program's sides as the kernel's next arguments (`p_hook_s{i}`, `p_hook_a{i}`, `p_hook_b{i}` by
     /// role) and an epilogue's outputs past the first as its next results (`p_hook_o{j}`), each over `extents`
     /// (`Program::side_specs`; an output the product's shape, of its own type, a summed one `[ceil(cols /

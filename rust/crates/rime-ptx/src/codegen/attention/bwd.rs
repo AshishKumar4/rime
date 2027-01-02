@@ -35,12 +35,12 @@ pub(crate) fn blackwell_ws_dq_cfg(
     cfg: BlackwellBwdCfg,
     softcap: bool,
     ws_dq_disallowed: bool,
-    most_tiles: u32,
+    most_tiles: impl FnOnce() -> u32,
     max_smem_bytes: u32,
 ) -> Option<(u32, u32)> {
     if !matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !cfg.walks_keys
-        || most_tiles < 3
+        || most_tiles() < 3
         || cfg.delta
         || !matches!(cfg.dtype, MmaDType::Bf16)
         || !matches!(cfg.swizzle, SwizzleMode::B128)
@@ -74,7 +74,7 @@ pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u
         BlackwellBwdCfg::from_spec(spec, family),
         spec.softcap,
         blackwell_ws_dq_surface_disallowed(&spec.surface),
-        spec.most_tiles(),
+        || spec.most_tiles(),
         max_smem_bytes,
     )
 }
@@ -137,11 +137,11 @@ pub(crate) const fn blackwell_pair_64q_smem(head_cols: u32, value_cols: u32, sta
     }
 }
 
-pub(crate) fn blackwell_pair_64q_smem_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<u32> {
+pub(crate) fn blackwell_pair_64q_sizes(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<Pair64qTileSizes> {
     if !blackwell_pair_bwd_ws_3wg(spec) || spec.supports_blackwell_paired_keys64() {
         return None;
     }
-    blackwell_pair_64q_smem(spec.head_cols(), spec.value_cols(), spec.stages, max_smem_bytes)
+    Pair64qTileSizes::try_of(spec.head_cols(), spec.value_cols(), spec.stages, max_smem_bytes)
 }
 
 pub(crate) const fn hopper_fa3_hdr_bytes(block_q: u32) -> u32 {
@@ -314,8 +314,31 @@ pub(crate) fn emit_tcgen05_dq_smem_issue(
 pub(crate) fn can_causal_bwd_grid_remap(spec: &AttentionCodegenSpec) -> bool {
     !takes_turns(spec)
         && !spec.surface.deterministic
-        && spec.walk_mask() == AttentionMask::Causal
-        && spec.surface.spans.is_none()
+        && causal_tile_view(spec)
+}
+
+/// A batch-indexed bitmap can change head or split within a plane,
+/// while the support pointer remains the one acquired for its batch.
+pub(crate) fn causal_tile_view(spec: &AttentionCodegenSpec) -> bool {
+    spec.walk_mask() == AttentionMask::Causal
+        && (spec.surface.spans.is_none()
+            || (spec.packed_heads > 1 && spec.surface.layout == AttentionLayout::Bshd
+                && spec.surface.spans.is_some_and(|s| s.bits)))
+}
+
+pub(crate) fn causal_order(spec: &AttentionCodegenSpec, peers: u32, query: bool) -> cute::schedule::order::TileOrder {
+    use cute::schedule::order::TileOrder;
+    if spec.surface.spans.is_some() {
+        TileOrder::Plane(rime_schedule::tile_graph::GridRemap::support_plane(peers, query))
+    } else {
+        let band = if query { dq_causal_l2_band(spec) } else { bwd_causal_l2_band(spec, peers) };
+        TileOrder::Banded { peers, copies: 1, reverse: query, band }
+    }
+}
+
+pub(crate) fn emit_causal_view(body: &mut Vec<String>, spec: &AttentionCodegenSpec, peers: u32, query: bool) {
+    let (dst, seq) = if query { ("%r_q", "%r_seq_kv") } else { ("%r_bid_kv_blk", "%r_seq_q") };
+    causal_order(spec, peers, query).emit(body, dst, Some(seq));
 }
 
 /// Shared L2-bounded copy-band parameters `(max_q_rows, min_band_ctas)` for KV-stationary causal
@@ -352,7 +375,7 @@ pub(crate) fn bwd_causal_l2_band_params(
     Some((max_rows, min_band_ctas))
 }
 
-/// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
+/// Exact balanced head-band partition emitted by [`crate::codegen::cute::schedule::order::emit_causal_tile_outer_remap_banded`]
 /// for KV-stationary causal backward grids with L2-bounded `Q + dO + dQ` banding.
 pub(crate) fn bwd_causal_l2_bands(
     params: Option<(u32, u32)>,
@@ -379,7 +402,7 @@ pub(crate) fn bwd_causal_l2_band(spec: &AttentionCodegenSpec, group_x: u32) -> O
         spec.bwd_gqa_group(),
         group_x,
     )?;
-    Some(("%r_seq_q", max_rows, 1, min_band))
+    Some(("seq_q", max_rows, 1, min_band))
 }
 
 pub(crate) fn dq_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
@@ -394,7 +417,7 @@ pub(crate) fn dq_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static
         1,
         1,
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
+    Some(("seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Shared scalar U64 register declarations for TMA backward kernels (common bases + caller-specific pointers).
@@ -1000,7 +1023,7 @@ pub(crate) fn emit_bwd_kv_grid_and_heads(
     block_kv: u32,
 ) {
     if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
+        emit_causal_view(body, spec, 1, false);
     } else {
         body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
     }
@@ -3882,7 +3905,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
             ]);
         }
         let gx = if split { 2 } else { 1 };
-        surface::emit_causal_tile_outer_remap_banded(&mut body, gx, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, gx));
+        emit_causal_view(&mut body, spec, gx, false);
     } else {
         body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
         if split {
@@ -5623,10 +5646,10 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
         "add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem_base;".into(),
         format!("add.u32 %r_tmem_s_row, %r_tmem_s_row, {s_tmem_off};"),
     ]);
-    let dq_causal_remap = spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none();
+    let dq_causal_remap = causal_tile_view(spec);
     if dq_causal_remap {
         body.push("ld.param.u32 %r_seq_kv, [seq_kv];".into());
-        surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, true, "%r_q", dq_causal_l2_band(spec));
+        emit_causal_view(&mut body, spec, 1, true);
         body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
     } else {
         emit_bwd_dq_q_origin(&mut body, spec);
@@ -6282,7 +6305,7 @@ pub(crate) fn emit_pair_heads(
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
     if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(body, 2, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 2));
+        emit_causal_view(body, spec, 2, false);
     } else {
         body.extend([
             format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
@@ -9238,7 +9261,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     ]);
     emit_ticket(&mut body, spec, ticket_off);
     let hopper_causal_remap = if keys_walk {
-        spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none()
+        causal_tile_view(spec)
     } else {
         can_causal_bwd_grid_remap(spec)
     };
@@ -9248,13 +9271,13 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     ]);
     if keys_walk {
         if hopper_causal_remap {
-            surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, true, "%r_q", dq_causal_l2_band(spec));
+            emit_causal_view(&mut body, spec, 1, true);
             body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
         } else {
             emit_bwd_dq_q_origin(&mut body, spec);
         }
     } else if hopper_causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
+        emit_causal_view(&mut body, spec, 1, false);
         body.push(format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv));
     } else {
         body.extend([

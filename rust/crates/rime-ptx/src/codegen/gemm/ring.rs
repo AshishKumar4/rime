@@ -424,6 +424,18 @@ pub(crate) enum Fetched<L> {
     BesideTma { bytes: u32, load: L },
 }
 
+/// Materialize SplitSteps once for every side of the persistent ring.
+pub(super) fn split_partition(body: &mut Vec<String>, tiles: &str, splits: u32) {
+    body.push(format!("div.u32 %r_kper, {tiles}, {splits};"));
+    body.push(format!("rem.u32 %r_krem, {tiles}, {splits};"));
+}
+
+pub(super) fn split_interval(body: &mut Vec<String>, count: &str) {
+    body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
+    body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
+    split_steps(body, "%r_sp", count);
+}
+
 /// Steps of one K split. The first K % splits partitions take one extra.
 pub(crate) fn split_steps(body: &mut Vec<String>, index: &str, dst: &str) {
     body.push(format!("setp.lt.u32 %p_kempty, {index}, %r_krem;"));
@@ -1455,14 +1467,21 @@ pub(super) struct BlackwellWarpSmem {
 pub(super) enum CoalescedAdd<'a> {
     /// F32/BF16/F16 `req.accumulate`: supports posted in-place `red.global.add.v4.f32` when `out == acc_in`.
     Accumulate(&'a str),
-    /// F32/BF16/F16 residual add (`GemmEpilogue::ResidualAdd`, matching `out_dtype`).
-    Residual(&'a str),
+    /// One tensor, independent of the output's element format.
+    Residual { ptr: &'a str, side_dtype: GemmOutputDType },
 }
 
 impl<'a> CoalescedAdd<'a> {
     const fn ptr(self) -> &'a str {
         match self {
-            Self::Accumulate(p) | Self::Residual(p) => p,
+            Self::Accumulate(p) | Self::Residual { ptr: p, .. } => p,
+        }
+    }
+
+    const fn side_dtype(self, output: GemmOutputDType) -> GemmOutputDType {
+        match self {
+            Self::Accumulate(_) => output,
+            Self::Residual { side_dtype, .. } => side_dtype,
         }
     }
 }
@@ -2824,7 +2843,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_BWA_NO_{tag}_{i};"));
                 crate::codegen::gemm::epilogue::emit_accumulated(
-                    body, reg, out_dtype, add.ptr(), row_reg, "%r_c1", ldo_reg,
+                    body, reg, add.side_dtype(out_dtype), add.ptr(), row_reg, "%r_c1", ldo_reg,
                 );
                 body.push(format!("L_BWA_NO_{tag}_{i}:"));
             }
@@ -2842,7 +2861,12 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     let warp_shift = warp_bytes.trailing_zeros();
     let sub_elems = sub_bytes / stage_elem_bytes;
     let n_subs = n / sub_elems;
-    let vec_bytes = blackwell_smem_coalesced_vec_bytes(out_dtype, add_in.is_some(), sub_bytes);
+    let mixed = add_in.filter(|side| side.side_dtype(out_dtype) != out_dtype);
+    // A mixed vector spans four accumulator columns. Its load and
+    // store independently choose 8 or 16 B for these same four indices.
+    let vec_bytes = if mixed.is_some() { elem_bytes * 4 } else {
+        blackwell_smem_coalesced_vec_bytes(out_dtype, add_in.is_some(), sub_bytes)
+    };
     let is_narrow_add_any =
         add_in.is_some() && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16);
     let is_narrow_add_v4 = is_narrow_add_any && vec_bytes == 16;
@@ -2904,8 +2928,9 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             body, "%r_dst", ldo_reg, sub_elems, elem_bytes, align_mask, out_ptr, al_reg, &fall_lbl,
         );
         if let Some(add) = add_in {
+            let side_mask = (vec_bytes / elem_bytes) * add.side_dtype(out_dtype).element_bytes() - 1;
             body.push(format!("cvt.u32.u64 %r_ep_al, {};", add.ptr()));
-            body.push(format!("and.b32 %r_ep_al, %r_ep_al, {align_mask};"));
+            body.push(format!("and.b32 %r_ep_al, %r_ep_al, {side_mask};"));
             body.push("setp.eq.u32 %p_col_ok, %r_ep_al, 0;".into());
             body.push(format!("@!%p_col_ok bra {fall_lbl};"));
         }
@@ -2930,7 +2955,69 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             body.push(format!("shr.u32 %r_ep_r, %r_lane, {v_shift};"));
         };
 
-        if is_narrow_add_v4 {
+        let emit_smem_addr = |body: &mut Vec<String>, lr: &str, dst: &str| {
+            emit_blackwell_epilogue_row_xor(body, swz, lr, "%r_tmp");
+            body.push("xor.b32 %r_tmp, %r_tmp, %r_off;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+            body.push(format!("shl.b32 {dst}, {lr}, {row_shift};"));
+            body.push(format!("add.u32 {dst}, {dst}, %r_tmp;"));
+            body.push(format!("add.u32 {dst}, {dst}, %r_sbase;"));
+        };
+
+        if let Some(add) = mixed {
+            // Keep the index in elements until each tensor's address
+            // calculation. Each shared row contains unpacked f32 values.
+            let side = add.side_dtype(out_dtype);
+            let side_bytes = side.element_bytes();
+            emit_ep_row_base(body);
+            for step in 0..passes {
+                let next = format!("L_RES_NEXT_{tag}_{sub}_{step}");
+                body.extend([
+                    format!("add.u32 %r_lr, %r_ep_r, {};", step * rows_per_pass),
+                    "add.u32 %r_c1, %r_ep_rb, %r_lr;".into(),
+                    format!("setp.ge.u32 %p_col_ok, %r_c1, {row_lim_reg};"),
+                    format!("@%p_col_ok bra {next};"),
+                    format!("mul.wide.u32 %rd_ep_off, %r_c1, {ldo_reg};"),
+                    "mad.lo.u32 %r_tmp, %r_off, 4, %r_dst;".into(),
+                    "cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into(),
+                    "add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into(),
+                    format!("shl.b64 %rd_acc_ptr0, %rd_ep_off, {};", side_bytes.trailing_zeros()),
+                    format!("add.u64 %rd_acc_ptr0, {}, %rd_acc_ptr0;", add.ptr()),
+                    format!("shl.b64 %rd_ep_ptr, %rd_ep_off, {eb_shift};"),
+                    format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_ptr;"),
+                ]);
+                let acc = ["%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc"];
+                let residual = ["%f_qodd", "%f_qdec", "%f_qden", "%f_qinv"];
+                if side == GemmOutputDType::F32 {
+                    body.push(format!("ld.global.v4.f32 {{{}}}, [%rd_acc_ptr0];", residual.join(",")));
+                } else {
+                    body.push("ld.global.v2.b32 {%r_pk0,%r_pk1}, [%rd_acc_ptr0];".into());
+                }
+                emit_smem_addr(body, "%r_lr", "%r_ep_s0");
+                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_ep_s0];", acc.join(",")));
+                if side == GemmOutputDType::F32 {
+                    for (x, y) in acc.iter().zip(residual) {
+                        body.push(format!("add.f32 {x}, {x}, {y};"));
+                    }
+                } else {
+                    for (i, pair) in acc.as_chunks::<2>().0.iter().enumerate() {
+                        super::epilogue::emit_unpack_add_f32_pair(
+                            body, side, "", &format!("%r_pk{i}"), pair[0], pair[1],
+                        );
+                    }
+                }
+                if out_dtype == GemmOutputDType::F32 {
+                    body.push(format!("st.global.v4.f32 [%rd_ep_ptr], {{{}}};", acc.join(",")));
+                } else {
+                    let pack = if out_dtype == GemmOutputDType::Bf16 { "bf16x2" } else { "f16x2" };
+                    for (i, pair) in acc.as_chunks::<2>().0.iter().enumerate() {
+                        body.push(format!("cvt.rn.{pack}.f32 %r_pk{i}, {}, {};", pair[1], pair[0]));
+                    }
+                    body.push("st.global.v2.b32 [%rd_ep_ptr], {%r_pk0,%r_pk1};".into());
+                }
+                body.push(format!("{next}:"));
+            }
+        } else if is_narrow_add_v4 {
             let add_ptr = add_in.unwrap().ptr();
             let cvt_pack = if matches!(out_dtype, GemmOutputDType::Bf16) {
                 "cvt.rn.bf16x2.f32"
@@ -3046,15 +3133,6 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             } else {
                 1
             };
-            let emit_smem_addr = |body: &mut Vec<String>, lr: &str, dst: &str| {
-                emit_blackwell_epilogue_row_xor(body, swz, lr, "%r_tmp");
-                body.push("xor.b32 %r_tmp, %r_tmp, %r_off;".into());
-                body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
-                body.push(format!("shl.b32 {dst}, {lr}, {row_shift};"));
-                body.push(format!("add.u32 {dst}, {dst}, %r_tmp;"));
-                body.push(format!("add.u32 {dst}, {dst}, %r_sbase;"));
-            };
-
             if batch > 1 {
                 emit_ep_row_base(body);
                 for grp in (0..passes).step_by(batch as usize) {
@@ -3378,7 +3456,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_BWA_F_{tag}_{sub}_{i};"));
                     crate::codegen::gemm::epilogue::emit_accumulated(
-                        body, reg, out_dtype, add.ptr(), row_reg, "%r_c1", ldo_reg,
+                        body, reg, add.side_dtype(out_dtype), add.ptr(), row_reg, "%r_c1", ldo_reg,
                     );
                     body.push(format!("L_BWA_F_{tag}_{sub}_{i}:"));
                 }
@@ -3759,11 +3837,18 @@ where
             }
         }
     } else if !from_step_acc {
-        // Fold unhooked `accumulate` or `ResidualAdd` into warp-local Phase B (`coalesced_add`) so
-        // TMEM drains at full 32-col `.x32` with coalesced 128-bit batched global loads and stores.
-        let has_elem_ops = epilogue_scales.has_b_column_scales || hooked.is_some();
+        // A single side add uses the same warp staging and legality
+        // calculation as an intrinsic residual. Retain the hook ABI.
+        let residual = hooked.and_then(Hooked::residual_tile).filter(|_| {
+            !req.accumulate && req.epilogue == GemmEpilogue::Plain
+                && !epilogue_scales.has_b_column_scales && !dense_split_k && !is_scattered
+                && tma_ep.is_none() && smem_ep.is_some()
+                && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32)
+        });
+        let has_elem_ops = epilogue_scales.has_b_column_scales || (hooked.is_some() && residual.is_none());
+        let drain_req = if residual.is_some() { GemmPlanRequest { epilogue: GemmEpilogue::ResidualAdd, ..req } } else { req };
         let (chunk, coalesced_add) = blackwell_tcgen05_lsu_drain_chunk(
-            req,
+            drain_req,
             has_elem_ops,
             plan,
             cta_group,
@@ -3774,14 +3859,34 @@ where
         let phase_b_add = coalesced_add.then_some(if req.accumulate {
             CoalescedAdd::Accumulate("%rd_acc_in")
         } else {
-            CoalescedAdd::Residual("%rd_res")
+            let (ptr, side_dtype) = residual.as_ref().map_or(("%rd_res", req.output_dtype), |(p, dt)| (p.as_str(), *dt));
+            CoalescedAdd::Residual { ptr, side_dtype }
         });
         // Scalar tensor scales (`has_a_tensor_scale`/`has_b_tensor_scale`) need no per-element
         // bounds checks or side loads: keep full 32-col TMEM drain and apply one combined multiply.
         let needs_elem_ops = has_elem_ops
-            || (!matches!(req.epilogue, GemmEpilogue::Plain) && phase_b_add.is_none())
+            || ((hooked.is_some() || !matches!(req.epilogue, GemmEpilogue::Plain)) && phase_b_add.is_none())
             || (req.accumulate && phase_b_add.is_none());
         let n_chunks = ep_tile_n / chunk;
+        if cta_group == 2 && !layout_b && ep_tile_n > 256 {
+            // A split-B atom's low/high halves come from different CTAs.
+            // TMEM follows instruction order, output follows the global
+            // B view. Keep K dynamic in the five-parameter entry.
+            let segments = cute::schedule::tcgen_split_b_drain_segments(ep_tile_n);
+            let mut used = 0;
+            for (tmem, global, width) in segments {
+                let span = cute::schedule::tmem_drain_chunk(width, chunk);
+                used = used.max(span);
+                for off in (0..width).step_by(span as usize) {
+                    emit_ld_span(body, tmem + off, 0, span);
+                    if tmem + off + span == ep_tile_n { on_tmem_released(body); }
+                    body.push(format!("add.u32 %r_gcol, %r_dcol, {};", global + off));
+                    let regs = (0..span).map(|i| format!("%f{i}")).collect::<Vec<_>>();
+                    emit_store_chunk(body, &regs, phase_b_add, true, false, &format!("EL_{}", tmem + off));
+                }
+            }
+            return used;
+        }
         // Unrolled 2-bank double-buffered TMEM drain requires at least one full epilogue tile
         // width (`!blackwell_epilogue_narrow`) so trailing chunks are not dead OOB blocks on narrow `N`.
         if !needs_elem_ops
@@ -4966,16 +5071,6 @@ fn build_ws_tcgen05_kernel(
     } else {
         (plan.tile_m, plan.tile_n)
     };
-    let tc_tiled = tcgen05_tiled_mma(
-        req.dtype, cta_group as u8, mma_m, mma_n, k_unit, is_block_scaled_tc,
-    );
-    let idesc = cute::tcgen05_idesc(
-        tc_tiled.atom,
-        req.dtype,
-        swapped_ab && cfg.b_kn_swz.is_some(),
-        !swapped_ab && !is_block_scaled_tc && cfg.b_kn_swz.is_some(),
-        None,
-    );
     let k_minor_desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
@@ -5101,8 +5196,7 @@ fn build_ws_tcgen05_kernel(
         }
         if cfg.dense_split_k {
             // Each split takes `kt / splits` steps, the first `kt % splits` of them one more: none waits on a longer one.
-            body.push(format!("div.u32 %r_kper, %r_kt, {splits};"));
-            body.push(format!("rem.u32 %r_krem, %r_kt, {splits};"));
+            split_partition(body, "%r_kt", splits);
             if plan.persistent {
                 body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
             }
@@ -5447,11 +5541,7 @@ fn build_ws_tcgen05_kernel(
                 body.push(format!("@%p_tdone bra {done_lbl};"));
             }
             if cfg.dense_split_k {
-                body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
-                body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
-                body.push("setp.lt.u32 %p_kempty, %r_sp, %r_krem;".into());
-                body.push("selp.u32 %r_kend, 1, 0, %p_kempty;".into());
-                body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
+                split_interval(body, "%r_kend");
                 body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
                 body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
                 if !(cfg.ordered_planes && role == "EP") {
@@ -6287,32 +6377,52 @@ fn build_ws_tcgen05_kernel(
         }
     }
 
-    emit_tcgen05_k_subtiles(
-        &mut body,
-        Tcgen05KSubtiles {
-            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
-            subtiles_per_slot, scale_vec, sf_tmem_base_reg: sf_base_reg, sf_tmem_off: sf_base_off,
-            sub_sf_cols, tiled: tc_tiled, tc_kind,
-            k_loop_cmp: ("%r_kidx", "%r_kstart"),
-            desc_a_template: if swapped_ab { desc_b_template } else { desc_a_template },
-            desc_b_template: if swapped_ab { desc_a_template } else { desc_b_template },
-            residual2_stage: residual2.then_some((half_stage, sf_slots * sub_sf_cols)),
-        },
-        |ks| {
-            let a_off = if a_copied && !a_copied_b128 {
-                ks * (k_sub_stride_bytes / 16) * 128
-            } else {
-                tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
-            };
-            let b_off = a_bytes
-                + if let Some(b_ab) = b_kn_atom_bytes {
-                    ks * k_unit * b_ab
+    // Use the CUTE product's instruction atoms. The two CTAs
+    // each own half the B columns and the same TMEM column range.
+    for (column, width) in cute::schedule::tcgen_n_atoms(mma_n) {
+        let tc_tiled = tcgen05_tiled_mma(
+            req.dtype, cta_group as u8, mma_m, width, k_unit, is_block_scaled_tc,
+        );
+        let idesc = cute::tcgen05_idesc(
+            tc_tiled.atom,
+            req.dtype,
+            swapped_ab && cfg.b_kn_swz.is_some(),
+            !swapped_ab && !is_block_scaled_tc && cfg.b_kn_swz.is_some(),
+            None,
+        );
+        let destination = if column == 0 {
+            "%r_tmem_cur"
+        } else {
+            body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {column};"));
+            "%r_tcol"
+        };
+        emit_tcgen05_k_subtiles(
+            &mut body,
+            Tcgen05KSubtiles {
+                destination, k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+                subtiles_per_slot, scale_vec, sf_tmem_base_reg: sf_base_reg, sf_tmem_off: sf_base_off,
+                sub_sf_cols, tiled: tc_tiled, tc_kind,
+                k_loop_cmp: ("%r_kidx", "%r_kstart"),
+                desc_a_template: if swapped_ab { desc_b_template } else { desc_a_template },
+                desc_b_template: if swapped_ab { desc_a_template } else { desc_b_template },
+                residual2_stage: residual2.then_some((half_stage, sf_slots * sub_sf_cols)),
+            },
+            |ks| {
+                let a_off = if a_copied && !a_copied_b128 {
+                    ks * (k_sub_stride_bytes / 16) * 128
                 } else {
-                    tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+                    tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
                 };
-            if swapped_ab { (b_off, a_off) } else { (a_off, b_off) }
-        },
-    );
+                let b_off = a_bytes + (column / cta_group) * atom_bytes
+                    + if let Some(b_ab) = b_kn_atom_bytes {
+                        ks * k_unit * b_ab
+                    } else {
+                        tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+                    };
+                if swapped_ab { (b_off, a_off) } else { (a_off, b_off) }
+            },
+        );
+    }
     emit_sf_tmem_step(&mut body, sf_tmem_slots);
 
     emit_tcgen05_commit_mask(
@@ -6963,6 +7073,7 @@ pub(crate) fn build_ws_tcgen05_dense_residual2_kernel(
 
 /// Parameters for the K-subtile `tcgen05.mma` issue sequence shared by Dense/GroupedGmm and GroupedTgmm.
 struct Tcgen05KSubtiles<'a> {
+    destination: &'a str,
     k_subtiles: u32,
     idesc: u32,
     is_block_scaled_tc: bool,
@@ -6987,7 +7098,7 @@ fn emit_tcgen05_k_subtiles(
     mut ab_offsets: impl FnMut(u32) -> (u32, u32),
 ) {
     let Tcgen05KSubtiles {
-        k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+        destination, k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
         subtiles_per_slot, scale_vec, sf_tmem_base_reg, sf_tmem_off, sub_sf_cols, tiled, tc_kind,
         k_loop_cmp, desc_a_template, desc_b_template, residual2_stage,
     } = cfg;
@@ -7001,7 +7112,7 @@ fn emit_tcgen05_k_subtiles(
             tiled,
             Tcgen05Operands {
                 pred: None,
-                d_tmem: "%r_tmem_cur",
+                d_tmem: destination,
                 a: Tcgen05A::SmemDesc(a),
                 b_desc: b,
                 idesc_reg: "%r_idesc",
@@ -7981,7 +8092,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     emit_tcgen05_k_subtiles(
         &mut body,
         Tcgen05KSubtiles {
-            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+            destination: "%r_tmem_cur", k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
             subtiles_per_slot, scale_vec, sf_tmem_base_reg: "%r_tmem_base",
             sf_tmem_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
             k_loop_cmp: ("%r_t", "%r_sstart"),

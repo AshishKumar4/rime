@@ -37,8 +37,12 @@ impl Loads {
         };
         match &s.inst {
             Inst::Load { space, ty, dst, addr } => {
+                let Some(coherent) = space.forwarding_space() else {
+                    self.0.clear();
+                    return None;
+                };
                 if s.guard.is_none() && let [r] = dst.as_slice() && !regs.fixed.contains(r) {
-                    let loc = location(*space, *ty, addr)?;
+                    let loc = location(coherent, *ty, addr)?;
                     let written = Value(*r, values.ops.len() + 1);
                     if let Some(old) = self.0.insert(loc, written)
                         && values.current(old) && regs.ty[old.0] == regs.ty[*r]
@@ -53,7 +57,7 @@ impl Loads {
                 if s.guard.is_none() && let [Arg::Reg(r)] = src.as_slice()
                     && ty.bytes() == regs.ty[*r].bytes() && !regs.fixed.contains(r)
                 {
-                    self.0.insert(location(*space, *ty, addr)?, values.get(*r));
+                    self.0.insert(location(space.forwarding_space()?, *ty, addr)?, values.get(*r));
                 }
             }
             _ if !s.pure() => self.0.clear(),

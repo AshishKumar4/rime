@@ -911,7 +911,7 @@ impl TiledScheduleBuilder {
         bindings: B,
         tma_views: [Option<BufferId>; N],
         members: Vec<SmemSlabMember>,
-    ) -> PlannedTiledSchedule<N, B> {
+    ) -> Result<PlannedTiledSchedule<N, B>, super::ScheduleLowerError> {
         let program = TiledProgram {
             schedule: KernelSchedule {
                 name: self.name,
@@ -937,15 +937,14 @@ impl TiledScheduleBuilder {
                 compact_tail_packing: true,
             }),
         };
-        let smem_bytes = plan_tiled_schedule_smem(&program, target_sm)
-            .expect("executable TiledProgram must verify and fit SMEM");
+        let smem_bytes = plan_tiled_schedule_smem(&program, target_sm)?;
         let view_rows = |vid: Option<BufferId>| -> Option<u32> {
             let id = vid?;
             let v = program.schedule.views.iter().find(|v| v.id == id)?;
             u32::try_from(*v.shape.first()?).ok()
         };
         let tma_boxes = tma_views.map(view_rows);
-        PlannedTiledSchedule {
+        Ok(PlannedTiledSchedule {
             program,
             view_bindings,
             aux_smem_view,
@@ -953,6 +952,6 @@ impl TiledScheduleBuilder {
             tma_boxes,
             bindings,
             smem_bytes,
-        }
+        })
     }
 }

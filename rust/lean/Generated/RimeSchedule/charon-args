@@ -16,4 +16,7 @@
 --start-from=rime_schedule::plan::wavefronts
 --start-from=rime_schedule::plan::peak_live_register_words
 --start-from=rime_schedule::plan::live_registers_tiles
+--start-from=rime_schedule::work_domain::worker_waves
+--start-from=rime_schedule::work_domain::contains_interval
+--start-from=rime_schedule::work_domain::disjoint
 --include=rime_cute::swizzle::_

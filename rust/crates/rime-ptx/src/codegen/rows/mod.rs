@@ -36,7 +36,7 @@ pub use gated_read::{
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
-    RowNormOperands, RowNormPriceOpts, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
+    RowNormBackward, RowNormOperands, RowNormPriceOpts, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
     emit_row_norm_bwd_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_operands,
     plan_row_norm_bwd_hooked, plan_row_norm_bwd_with_facts, plan_row_norm_bwd_with_operands,
@@ -615,6 +615,23 @@ mod tests {
                 vec![0u8; 32],
             ],
         );
+        // A routed gather's row parameter is the source address.
+        // Its strided work domain is bounded by the scalar token count.
+        let gs_work = gs.clone().with_work_launch(rime_schedule::dynamic_work::WorkLaunch::rows(
+            std::num::NonZeroU32::MIN,
+        ).active_only()).unwrap();
+        let mut header = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+        header.active_rows = 1;
+        let partial = run_ptx_grid(
+            &gs_work.ptx_text, [1, 1], gs_work.threads_per_block, gs_work.smem_bytes,
+            &[("p_rows", ParamVal::Buf(0)), ("p_table", ParamVal::Buf(1)), ("p_weights", ParamVal::Buf(2)),
+              ("p_init", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)), ("p_src_rows", ParamVal::U32(2)),
+              ("p_tokens", ParamVal::U32(3)), ("p_cols", ParamVal::U32(8)), ("p_dyn_hdr", ParamVal::Buf(5))],
+            vec![f32_bytes(&src_vals), s32_bytes(&tbl.repeat(3)), f32_bytes(&wgt.repeat(3)),
+                 f32_bytes(&init.repeat(3)), vec![0xad; 96], header.to_le_bytes().to_vec()],
+        );
+        assert_eq!(&partial.buffers[4][..32], gs_res.buffers[4].as_slice());
+        assert!(partial.buffers[4][32..].iter().all(|&b| b == 0xad));
         let gs_out = read_f32s(&gs_res.buffers[4]);
         for c in 0..8 {
             let expected = src_vals[8 + c].mul_add(0.25, src_vals[c].mul_add(0.5, 0.0)) + 100.0;
@@ -1204,6 +1221,19 @@ mod tests {
             ],
             vec![f32_bytes(&logits4), vec![0u8; 64]],
         );
+        // One logical matrix in an eight-matrix allocation. Other
+        // lanes of the same physical block cannot publish their rows.
+        let mut header = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+        header.active_rows = 1;
+        let bound = sk4_fwd.clone().with_work_launch(rime_schedule::dynamic_work::WorkLaunch::rows(
+            std::num::NonZeroU32::new(sk4_fwd.threads_per_block).unwrap(),
+        ).active_only()).unwrap();
+        let one = run_ptx_grid(&bound.ptx_text, [1, 1], bound.threads_per_block, bound.smem_bytes,
+            &[("p_logits", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)),
+              ("p_rows", ParamVal::U32(8)), ("p_eps", ParamVal::F32(eps)), ("p_dyn_hdr", ParamVal::Buf(2))],
+            vec![f32_bytes(&logits4.repeat(8)), vec![0xad; 64 * 8], header.to_le_bytes().to_vec()]);
+        assert_eq!(one.buffers[1][..64], sk4_fwd_res.buffers[1]);
+        assert!(one.buffers[1][64..].iter().all(|&x| x == 0xad));
         let got_fwd4 = read_f32s(&sk4_fwd_res.buffers[1]);
         let exp_fwd4 = sinkhorn_fwd_f64(&logits4.iter().map(|&v| v as f64).collect::<Vec<_>>(), 4, 20, eps as f64);
         for (idx, (&g, &e)) in got_fwd4.iter().zip(exp_fwd4.iter()).enumerate() {
@@ -7722,6 +7752,9 @@ mod tests {
             assert!(mix_plan.single_reg_at_cols(mix_spec, 132));
             assert!(!mix_plan.single_reg_at_cols(mix_spec, 130));
             let k_mix = emit_row_norm_bwd_ptx_with_operands(mix_spec, mix_ops, facts).unwrap();
+            let k_pair = emit_row_norm_bwd_ptx_with_operands(
+                mix_spec, RowNormBackward { operands: mix_ops, dy2: Some(ReductionIoDType::Bf16) }, facts,
+            ).unwrap();
             for (cols, hko_off) in [(132usize, 0usize), (132usize, 8usize), (132usize, 2usize), (130usize, 0usize)] {
                 let rows = 3usize;
                 let x: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.13).sin()).collect();
@@ -7753,6 +7786,21 @@ mod tests {
                         vec![0xFFu8; hko_off + rows * cols * 2],
                     ],
                 );
+                // The mixed-precision sum has the same value in both passes
+                // as a materialized upstream add, including scalar row tails.
+                let second = bf16_bytes(&x);
+                let total: Vec<_> = dy.iter().zip(read_bf16s(&second)).map(|(&a,b)| a+b).collect();
+                let run_sum = |pair: bool| {
+                    let mut args = vec![ParamVal::Buf(0), ParamVal::Buf(1)];
+                    if pair { args.push(ParamVal::Buf(7)); }
+                    args.extend([ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)]);
+                    run_row_abi(if pair { &k_pair } else { &k_mix }, [1, 1], &args,
+                        &[ParamVal::Buf(5), ParamVal::BufFrom(6, hko_off)], &[rows as u32, cols as u32], &[],
+                        vec![f32_bytes(&x), f32_bytes(if pair { &dy } else { &total }), f32_bytes(&msq),
+                             f32_bytes(&w), bf16_bytes(&dres_raw), vec![0xFF; cols * 4],
+                             vec![0xFF; hko_off + rows * cols * 2], second.clone()]).buffers
+                };
+                assert_eq!(&run_sum(true)[5..7], &run_sum(false)[5..7]);
                 let got_o0 = read_bf16s(&res.buffers[6][hko_off..]);
                 for r in 0..rows {
                     let m = msq[r] as f64;
@@ -11331,6 +11379,29 @@ mod tests {
             assert_eq!(iw, i1, "{label}: indices mismatch");
             assert_eq!(sw, s1, "{label}: scores mismatch");
             assert_eq!(cw, c1, "{label}: CTA-histogram counts mismatch");
+            // Compare the active prefix and histogram against a real
+            // single-token reference, including a partly occupied CTA.
+            let mut header = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+            header.active_rows = 1;
+            let bound = kw.clone().with_work_launch(rime_schedule::dynamic_work::WorkLaunch::rows(
+                std::num::NonZeroU32::new(warps).unwrap(),
+            ).active_only()).unwrap();
+            let grid = rt_grid(&kw, rows, experts, top_k);
+            let out = run_ptx_grid(&bound.ptx_text, [grid[0], grid[1]], bound.threads_per_block, bound.smem_bytes,
+                &[("p_logits", ParamVal::Buf(0)), ("p_bias", ParamVal::Buf(1)),
+                  ("p_weights", ParamVal::Buf(2)), ("p_indices", ParamVal::Buf(3)),
+                  ("p_scores", ParamVal::Buf(4)), ("p_counts", ParamVal::Buf(5)),
+                  ("p_rows", ParamVal::U32(rows as u32)), ("p_experts", ParamVal::U32(experts as u32)),
+                  ("p_dyn_hdr", ParamVal::Buf(6))],
+                vec![f32_bytes(&logits), f32_bytes(&bias), vec![0xad; rows * top_k * 4],
+                     vec![0xad; rows * top_k * 4], vec![0xad; rows * experts * 4], vec![0; experts * 4],
+                     header.to_le_bytes().to_vec()]);
+            let (one_w, one_i, one_s, one_c) = run_router(&k1, 1, experts, top_k, &logits[..experts], &bias);
+            for (got, want) in out.buffers[2..5].iter().zip([one_w, one_i, one_s]) {
+                assert_eq!(got[..want.len()], want);
+                assert!(got[want.len()..].iter().all(|&x| x == 0xad));
+            }
+            assert_eq!(read_u32s(&out.buffers[5]), one_c);
             assert_eq!(cw.iter().sum::<u32>(), (rows * top_k) as u32);
         }
 

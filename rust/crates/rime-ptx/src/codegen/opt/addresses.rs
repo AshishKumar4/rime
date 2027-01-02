@@ -46,7 +46,7 @@ impl Values {
         let (Inst::Load { space, addr, .. } | Inst::Store { space, addr, .. }) = &mut op.inst else { return };
         let Arg::Reg(ptr) = addr.base else { return };
         let wide = regs.ty[ptr].bytes() == 8;
-        if regs.fixed.contains(&ptr) || *space == Space::Param || (*space == Space::Global && !wide) {
+        if regs.fixed.contains(&ptr) || *space == Space::Param || (space.is_global() && !wide) {
             return;
         }
         let (base, amount) = self.term(if wide { S::AddU64 } else { S::AddU32 }, ptr);

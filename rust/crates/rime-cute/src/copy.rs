@@ -201,6 +201,7 @@ pub enum TmaSpecError {
     ElementStrideOutOfRange { dim_idx: u32, stride: u32 },
     NanOobRequiresFloatType,
     InterleaveB32RequiresSwizzleB32,
+    DataTypeLayoutInvalid,
     GlobalAddressMisaligned { required_align: u64 },
     NonCanonicalUnusedSlot { dim_idx: u32 },
     ArithmeticOverflow,
@@ -247,8 +248,32 @@ impl TmaDataType {
         }
     }
 
-    /// Computes the exact byte width of `elems` contiguous inner-dimension elements for both dense
-    /// scalar formats and Blackwell 16-element-packed sub-byte FP4/FP6 formats.
+    /// The line pitch in global storage, before tensor copy expands groups
+    /// into shared memory. PTX ISA §5.5.1.1 packs FP4 and FP6 without gaps.
+    pub fn global_extent_bytes(self, elems: u64) -> Result<u64, TmaSpecError> {
+        let bits = self.global_bits();
+        if bits.is_multiple_of(8) {
+            return self.inner_extent_bytes(elems);
+        }
+        let groups = if bits == 4 { 2 } else { 4 };
+        if !elems.is_multiple_of(groups) {
+            return Err(TmaSpecError::InnerBoxBytesInvalid { inner_bytes: 0 });
+        }
+        (elems / groups).checked_mul(bits * groups / 8).ok_or(TmaSpecError::ArithmeticOverflow)
+    }
+
+    pub const fn global_bits(self) -> u64 {
+        match self.element_bytes() {
+            Some(bytes) => bytes * 8,
+            None => match self {
+                Self::U6x16Align16B => 6,
+                _ => 4,
+            },
+        }
+    }
+
+    /// Physical width in shared memory, including padding within
+    /// Blackwell's 16-element sub-byte transfer groups.
     #[inline]
     pub const fn inner_extent_bytes(self, elems: u64) -> Result<u64, TmaSpecError> {
         match self.element_bytes() {
@@ -309,6 +334,27 @@ impl TmaDataType {
             return Err(TmaSpecError::ArithmeticOverflow);
         }
         Ok(elems as u32)
+    }
+
+    /// Addressable storage unit as (logical elements, bytes). Dense
+    /// FP4 traverses two nibbles per byte, while padded formats
+    /// reserve the whole 16-byte aligned group.
+    pub const fn shared_unit(self) -> (u32, u32) {
+        match self.element_bytes() {
+            Some(bytes) => (1, bytes as u32),
+            None if self.is_padded() => (16, 16),
+            None => (2, 1),
+        }
+    }
+
+    /// Packed groups that occupy a padded 16-byte storage unit.
+    pub const fn is_padded(self) -> bool {
+        matches!(self, Self::U4x16Align16B | Self::U6x16Align16B)
+    }
+
+    /// Required alignment of the global pointer and all byte strides.
+    pub const fn address_alignment(self, interleave: TmaInterleave) -> u64 {
+        if self.is_padded() { 32 } else { interleave.required_addr_alignment() }
     }
 
     #[inline]

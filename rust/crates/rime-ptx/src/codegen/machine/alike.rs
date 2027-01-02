@@ -271,13 +271,13 @@ fn of_loop(program: &Program<'_>, decides: &[bool], nth: usize, this: Loop) -> O
                 }
             }
             // What decides is made of nothing loaded.
-            PtxInst::Load { space: Space::Global, ty, dst, addr } if op.plain && op.repeats.is_none() => {
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } if op.plain && op.repeats.is_none() => {
                 if dst.iter().any(|reg| decides[*reg as usize]) {
                     return None;
                 }
                 Step::Load { dst: dst.clone(), base: reg_of(&addr.base), offset: addr.offset, bytes: ty.bytes(), at: row(2) }
             }
-            PtxInst::Store { space: Space::Global, ty, addr, src: values } if op.plain => Step::Store {
+            PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src: values } if op.plain => Step::Store {
                 srcs: values.iter().map(reg_of).collect(),
                 base: reg_of(&addr.base),
                 offset: addr.offset,

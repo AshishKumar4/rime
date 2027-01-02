@@ -63,6 +63,14 @@ pub(super) struct TmaViewPlan {
 }
 
 impl TmaViewPlan {
+    /// Loop counts of the issued copies. A sliced peer supplies
+    /// the complementary atoms or rows of the destination tile.
+    pub(super) fn issue_shape(&self) -> (u32, u32) {
+        let rows = if self.row_wise { self.outer_rows } else { 1 };
+        let atoms = if self.peer_slice == PeerSliceMcast::SplitAtoms { self.num_atoms / 2 } else { self.num_atoms };
+        (rows, atoms)
+    }
+
     /// Derives the exact `FormalTmaExpectation` matching this descriptor's PTX issue box & swizzle.
     pub(super) fn expectation(&self, param_index: u8) -> Result<FormalTmaExpectation, ScheduleLowerError> {
         let box_rows = if self.row_wise { 1 } else { self.outer_rows };
@@ -1160,7 +1168,7 @@ fn emit_tma_atoms(
     mode: TmaCopyMode<'_>,
     tma_reg: &str,
 ) {
-    let row_iters = if vp.row_wise { vp.outer_rows } else { 1 };
+    let (row_iters, emit_atoms) = vp.issue_shape();
     let row_bytes = vp.num_atoms * vp.atom_bytes;
     let plane_rows = if vp.paired_a_mcast || vp.peer_slice == PeerSliceMcast::SplitOuterRows {
         vp.outer_rows * 2
@@ -1168,11 +1176,6 @@ fn emit_tma_atoms(
         vp.outer_rows
     };
     let atom_stride = if vp.row_wise { vp.atom_bytes } else { plane_rows * vp.atom_bytes };
-    let emit_atoms = if vp.peer_slice == PeerSliceMcast::SplitAtoms {
-        vp.num_atoms / 2
-    } else {
-        vp.num_atoms
-    };
     let row_coord_idx = if vp.rank == 4 { 2usize } else { 1usize };
     let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
     for row in 0..row_iters {

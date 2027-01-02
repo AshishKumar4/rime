@@ -447,13 +447,23 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
             Some(dtype) => 8 * dtype.element_bytes(),
             None => continue,
         };
-        let copied = exp.data_type.inner_box_bytes(exp.box_dim[0]).unwrap_or(0);
-        // A tensor map strides rows in multiples of what its address has to be one of.
-        refine(inner, 8 * exp.interleave.required_addr_alignment() / bits, Some(copied * 8 / bits), false);
+        // Extent witnesses vary the backing shape at the last sampled
+        // coordinate. A malformed descriptor is diagnosed by eval_launch.
+        let Ok(geometry) = crate::codegen::tma::transfer(
+            exp.data_type, exp.interleave, usize::from(exp.rank), exp.box_dim, exp.element_stride,
+        ) else { continue };
+        let reach = |dim: usize| {
+            u64::from(geometry.counts[dim] - 1) * u64::from(geometry.steps[dim]) + 1
+        };
+        let align = exp.data_type.address_alignment(exp.interleave);
+        let packed_bits = exp.data_type.global_bits();
+        let inner_bits = if exp.data_type.is_padded() { 128 * packed_bits } else { 8 * align };
+        refine(inner, inner_bits / bits, Some((reach(0) * packed_bits).div_ceil(bits)), false);
         // Each outer dimension the box takes more than one of: rows, past any head of `[B, S, H, D]` it takes one of.
-        for (outer, &extent) in exp.box_dim.iter().enumerate().take(last + 1).skip(1) {
+        for outer in 1..=last {
+            let extent = reach(outer);
             if extent > 1 {
-                refine(DimRef { dim: last - outer, ..inner }, 1, Some(extent.into()), false);
+                refine(DimRef { dim: last - outer, ..inner }, 1, Some(extent), false);
             }
         }
     }
@@ -725,6 +735,15 @@ fn build_launch(
             async_rows: true,
         });
     }
+    // External work tables follow the actual arguments, results and
+    // scratch. Their addresses are launch witnesses, not new ABI slots.
+    let table = buffers.len();
+    if let Some((arg, source)) = kernel.body.samples.work
+        && let Some(words) = &mut buffers[usize::from(arg)].words
+        && let Some(external) = words.bind_work_page(source, table)
+    {
+        buffers.push(external);
+    }
     let mut params = Vec::with_capacity(abi.param_roles.len());
     for (param, binding) in kernel.params.iter().zip(certified.bindings()) {
         let value = match *binding {
@@ -741,80 +760,30 @@ fn build_launch(
             KernelParamBinding::ScalarU64(v) | KernelParamBinding::ScalarF64Bits(v) => {
                 ParamValue::Word(v)
             }
-            KernelParamBinding::TmaInput { spec, .. } => {
-                let row = spec
-                    .data_type
-                    .inner_box_bytes(spec.box_dim[0])
-                    .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
-                let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
+            KernelParamBinding::TmaInput { spec, .. } | KernelParamBinding::TmaOutput { spec, .. } => {
+                let transfer = crate::codegen::tma::transfer(
+                    spec.data_type, spec.interleave, spec.rank as usize, spec.box_dim, spec.element_stride,
+                ).map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
                 let swizzle = match spec.swizzle {
                     TmaSwizzle::None => Swizzle::None,
                     TmaSwizzle::B32 => Swizzle::B32,
                     TmaSwizzle::B64 => Swizzle::B64,
                     TmaSwizzle::B128 => Swizzle::B128,
-                    other => {
-                        return Err(format!(
-                            "tensor map of `{}`: {other:?} is not modelled",
-                            param.name
-                        ));
-                    }
+                    other => return Err(format!("tensor map of `{}`: {other:?} is not modelled", param.name)),
+                };
+                let (target, writable, initialized) = if let KernelParamBinding::TmaOutput { ret_index, .. } = *binding {
+                    let slot = storage_slot(abi, usize::from(ret_index));
+                    (TensorMapTarget::Output(MapGeometry::new(slot, &spec)?), buffers[slot].writable, buffers[slot].initialized)
+                } else {
+                    (TensorMapTarget::ReadOnlyInput, false, true)
                 };
                 ParamValue::TensorMap(
                     BoxShape {
-                        rows,
-                        row_bytes: row as u32,
-                        swizzle,
-                        rank: spec.rank as u8,
-                        data_type: spec.data_type,
-                        is_output: false,
-                        writable: false,
-                        initialized: true,
+                        rows: transfer.rows, row_bytes: transfer.row_bytes, swizzle,
+                        rank: spec.rank as u8, data_type: spec.data_type,
+                        is_output: matches!(target, TensorMapTarget::Output(_)), writable, initialized,
                     },
-                    TensorMapTarget::ReadOnlyInput,
-                )
-            }
-            KernelParamBinding::TmaOutput { ret_index, spec } => {
-                let row = spec
-                    .data_type
-                    .inner_box_bytes(spec.box_dim[0])
-                    .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
-                let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
-                let swizzle = match spec.swizzle {
-                    TmaSwizzle::None => Swizzle::None,
-                    TmaSwizzle::B32 => Swizzle::B32,
-                    TmaSwizzle::B64 => Swizzle::B64,
-                    TmaSwizzle::B128 => Swizzle::B128,
-                    other => {
-                        return Err(format!(
-                            "tensor map of `{}`: {other:?} is not modelled",
-                            param.name
-                        ));
-                    }
-                };
-                let slot = storage_slot(abi, usize::from(ret_index));
-                let element_bytes = spec
-                    .data_type
-                    .element_bytes()
-                    .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
-                ParamValue::TensorMap(
-                    BoxShape {
-                        rows,
-                        row_bytes: row as u32,
-                        swizzle,
-                        rank: spec.rank as u8,
-                        data_type: spec.data_type,
-                        is_output: true,
-                        writable: buffers[slot].writable,
-                        initialized: buffers[slot].initialized,
-                    },
-                    TensorMapTarget::Output(MapGeometry {
-                        buffer: slot,
-                        rank: spec.rank as usize,
-                        dims: spec.global_dim,
-                        strides: spec.global_stride_bytes,
-                        boxes: spec.box_dim,
-                        element_bytes,
-                    }),
+                    target,
                 )
             }
         };
@@ -1173,16 +1142,7 @@ pub fn emitted_work(
             KernelParamBinding::TmaOutput { ret_index, spec } => (storage_slot(abi, ret_index.into()), spec),
             _ => continue,
         };
-        let element_bytes = spec.data_type.element_bytes().ok_or_else(|| format!("tensor map {param} packs elements"))?;
-        let geometry = MapGeometry {
-            buffer,
-            rank: spec.rank as usize,
-            dims: spec.global_dim,
-            strides: spec.global_stride_bytes,
-            boxes: spec.box_dim,
-            element_bytes,
-        };
-        maps.insert(param, geometry);
+        maps.insert(param, MapGeometry::new(buffer, &spec)?);
     }
     let (grid, cluster) = (launch.grid, launch.cluster);
     let along = |axis: usize| (0..grid[axis]).step_by(cluster[axis] as usize);
@@ -2142,7 +2102,11 @@ impl Audit<'_> {
     /// For each buffer, whether the kernel does anything with its address but read and write there.
     fn looked_at(&self) -> Vec<bool> {
         let scratch_base = self.abi.arg_specs.len() + self.abi.ret_specs.len();
-        let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len()];
+        // An indirect work table follows the formal buffers in
+        // build_launch. Its u32 entries are read directly, never moved
+        // by the alignment sweep or returned as ABI parameters.
+        let table = self.kernel.body.samples.work.is_some_and(|(_, source)| source.table().is_some());
+        let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len() + usize::from(table)];
         let buffers: Vec<(&str, usize)> = (self.kernel.params.iter().zip(&self.abi.param_roles))
             .filter_map(|(param, role)| {
                 let buffer = match *role {
@@ -2173,6 +2137,9 @@ impl Audit<'_> {
                 .iter()
                 .map(|s| s.min_align.min(128)),
         );
+        let formal = elements.len();
+        let word_align = std::mem::align_of::<u32>() as u32;
+        elements.resize(self.looks.len(), word_align);
         let mut starts = elements.clone();
         for map in &self.abi.tma_expectations {
             let buffer = match self.abi.param_roles.get(usize::from(map.param_index)) {
@@ -2180,7 +2147,7 @@ impl Audit<'_> {
                 Some(FormalParamRole::TmaOutput(ret)) => self.storage(usize::from(*ret)),
                 _ => continue,
             };
-            starts[buffer] = starts[buffer].max(map.interleave.required_addr_alignment() as u32);
+            starts[buffer] = starts[buffer].max(map.data_type.address_alignment(map.interleave) as u32);
         }
         // Where the kernel does not look at the address, the buffer needs what it moves at once. Where it does: the
         // launches in which it first and last moves more than an element.
@@ -2199,9 +2166,9 @@ impl Audit<'_> {
         }
         // Each alone starts past a multiple of 16 bytes, everywhere it may.
         let mut moved = Vec::new();
-        for buffer in 0..starts.len() {
+        for buffer in 0..formal {
             for first in [8, 4, 2, 1].into_iter().filter(|first| *first >= starts[buffer]) {
-                let mut firsts = vec![0; starts.len()];
+                let mut firsts = vec![0; formal];
                 firsts[buffer] = first;
                 moved.extend(wide[buffer].iter().map(|launch| self.moved(*launch, &firsts)));
             }
@@ -2211,11 +2178,14 @@ impl Audit<'_> {
         let launches: BTreeSet<usize> = wide.into_iter().flatten().collect();
         let anywhere = |starts: &[u32]| (0..starts.len()).filter(|i| self.looks[*i] && starts[*i] < 16).count();
         while anywhere(&starts) > 1 {
-            let firsts: Vec<u32> = starts.iter().map(|start| start % 16).collect();
+            let firsts: Vec<u32> = starts[..formal].iter().map(|start| start % 16).collect();
             let moved: Vec<Planned> = launches.iter().map(|launch| self.moved(*launch, &firsts)).collect();
             if !self.raise(&mut starts, &moved)? {
                 break;
             }
+        }
+        if starts[formal..].iter().any(|&needed| needed > word_align) {
+            return Err("work table access exceeds its u32 alignment".into());
         }
         let start = |buffer: usize| starts[buffer] as u8;
         Ok(BufferStarts {

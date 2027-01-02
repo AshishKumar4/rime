@@ -371,7 +371,7 @@ impl Numbers {
                 })?;
                 results.registers.push((w, *dst, mask, vals));
             }
-            PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+            PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } => {
                 let bytes = ty.bytes() as usize;
                 if bytes > 8 {
                     return Err("loads more into a register than this keeps".into());
@@ -391,7 +391,7 @@ impl Numbers {
                     results.registers.push((w, *reg, mask, vals));
                 }
             }
-            PtxInst::Store { space: Space::Global, ty, addr, src } => {
+            PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src } => {
                 let bytes = ty.bytes() as usize;
                 if bytes > 8 {
                     return Err("stores more from a register than this keeps".into());

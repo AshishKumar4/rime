@@ -17,3 +17,4 @@ pub mod plan;
 pub mod protocol;
 pub mod tile_graph;
 pub mod verify;
+pub mod work_domain;

@@ -244,6 +244,87 @@ impl DynamicWorkBinding {
     }
 }
 
+/// An extent in the replay header or one of its external tables.
+/// Stage words count logical tiles. Auxiliary words carry element
+/// extents and are rounded up at the consuming tile's granularity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkSource {
+    Header(DynamicWorkBinding),
+    Stage(u32),
+    Auxiliary(u32),
+    RowReads(u32),
+}
+
+/// Which part of a replay's outputs is observable to its caller.
+/// A full-capacity result must have zeros in inactive, fresh storage.
+/// An active-prefix contract permits stores only to the current prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultExtent {
+    Full,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkLaunch {
+    pub source: WorkSource,
+    pub units_per_tile: std::num::NonZeroU32,
+    pub axis: crate::tile_graph::GridAxis,
+    pub results: ResultExtent,
+}
+
+impl WorkLaunch {
+    pub const fn tiles(source: WorkSource) -> Self {
+        Self {
+            source, units_per_tile: std::num::NonZeroU32::MIN,
+            axis: crate::tile_graph::GridAxis::X, results: ResultExtent::Full,
+        }
+    }
+
+    pub const fn rows(per_tile: std::num::NonZeroU32) -> Self {
+        Self {
+            units_per_tile: per_tile,
+            ..Self::tiles(WorkSource::Header(DynamicWorkBinding { tile_limit_offset: OFF_ACTIVE_ROWS }))
+        }
+    }
+
+    pub const fn active_only(self) -> Self {
+        Self { results: ResultExtent::Active, ..self }
+    }
+}
+
+impl WorkSource {
+    /// (pointer offset, capacity offset, slot, byte pitch). The row
+    /// descriptor's first word is the number of visible KV reads.
+    pub const fn table(self) -> Option<(u32, u32, u32, u32)> {
+        match self {
+            Self::Header(_) => None,
+            Self::Stage(slot) => Some((OFF_STAGE_TILES_TABLE, OFF_STAGE_TILES_CAPACITY, slot, 4)),
+            Self::Auxiliary(slot) => Some((OFF_AUX_TABLE, OFF_AUX_CAPACITY, slot, 4)),
+            Self::RowReads(slot) => Some((OFF_ROW_KV_TABLE, OFF_ROW_KV_CAPACITY, slot, core::mem::size_of::<RowKv>() as u32)),
+        }
+    }
+
+    pub fn read(self, header: &DynamicWorkHeader, rows: &[RowKv], stages: &[u32], aux: &[u32]) -> Option<u32> {
+        if header.flags & DYN_FLAG_ACTIVE == 0
+            || (header.flags & DYN_FLAG_EARLY_EXIT_ENABLED != 0 && header.early_exit_flag != 0)
+        {
+            return Some(0);
+        }
+        match self {
+            Self::Header(word) if word.is_valid() => {
+                let start = word.tile_limit_offset as usize;
+                let bytes = header.to_le_bytes();
+                Some(u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()))
+            }
+            Self::Stage(i) if i < header.stage_tiles_capacity => stages.get(i as usize).copied(),
+            Self::Auxiliary(i) if i < header.aux_capacity => aux.get(i as usize).copied(),
+            Self::RowReads(i) if i < header.kv_active_slots && i < header.row_kv_capacity =>
+                rows.get(i as usize).map(|row| row.reads),
+            _ => None,
+        }
+    }
+}
+
 // Compile-time ABI layout proof (matching PTX `ld.global.u32 [%rd_hdr + OFF_*]` exactly).
 #[cfg(not(charon))]
 const _: () = {

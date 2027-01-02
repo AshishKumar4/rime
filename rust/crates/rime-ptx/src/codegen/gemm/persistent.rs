@@ -1697,8 +1697,7 @@ fn build_stage4_hopper_wgmma(
     if dense_split_k {
         body.push("mov.u32 %r_kt_total, %r_kt;".into());
         body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
-        body.push(format!("div.u32 %r_kper, %r_kt_total, {splits};"));
-        body.push(format!("rem.u32 %r_krem, %r_kt_total, {splits};"));
+        super::ring::split_partition(&mut body, "%r_kt_total", splits);
     }
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
@@ -1805,9 +1804,7 @@ fn build_stage4_hopper_wgmma(
     // `L_{p}_NEXT_TILE`, after `start` set the walk's counters. `p` keeps the labels apart.
     let emit_split_k_range = |body: &mut Vec<String>| {
         if dense_split_k {
-            body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
-            body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
-            super::ring::split_steps(body, "%r_sp", "%r_kt");
+            super::ring::split_interval(body, "%r_kt");
         }
     };
     let init_tile_idx = |body: &mut Vec<String>| {
@@ -2619,8 +2616,7 @@ fn build_stage4_mma_sync(
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
     if dense_split_k {
-        body.push(format!("div.u32 %r_kper, %r_kt, {splits};"));
-        body.push(format!("rem.u32 %r_krem, %r_kt, {splits};"));
+        super::ring::split_partition(&mut body, "%r_kt", splits);
     }
     body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
     if dense_split_k && plan.persistent {
@@ -2870,9 +2866,7 @@ fn build_stage4_mma_sync(
             body.push("@%p_tdone bra L_EXIT;".into());
         }
         if dense_split_k {
-            body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
-            body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
-            super::ring::split_steps(body, "%r_sp", "%r_kt");
+            super::ring::split_interval(body, "%r_kt");
         }
         if plan.persistent {
             emit_planar_snake_coords(

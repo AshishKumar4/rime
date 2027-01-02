@@ -23,8 +23,8 @@ use rime_schedule::ir::{
     ScheduleOp, TpuCapabilities,
 };
 use rime_schedule::tile_graph::{
-    TileIndexSource, TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport,
-    ViewTileMap, validate_tiled_program_with_access_plan,
+    TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport,
+    validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure};
 
@@ -38,8 +38,8 @@ pub struct TpuAxisTail {
     pub global_dim: u64,
     pub max_origin: u64,
     pub tail_len: u64,
-    /// True when `max_origin == 0` (`global_dim < tile_dim`): every access is strictly the tail
-    /// slice of length `tail_len = global_dim` (no `scf.if` full branch required).
+    /// A sole normalized origin needs just one bounded DMA, even
+    /// when the backing slice begins after offset zero.
     pub always_tail: bool,
 }
 
@@ -58,111 +58,24 @@ fn hook_dtype_matches_scalar(hd: HookDtype, sd: ScalarDType) -> bool {
 }
 
 fn derive_view_tail_axes(
-    sched: &KernelSchedule,
-    tiled_report: &TiledProgramReport,
-    tm: Option<&ViewTileMap>,
-    vid: BufferId,
-    tile_shape: &[u64],
+    report: &TiledProgramReport, vid: BufferId, tile_shape: &[u64],
 ) -> Result<Vec<TpuAxisTail>, TpuVerifyError> {
-    let gshape = tiled_report
-        .global_shapes
-        .get(&vid)
-        .map_or(tile_shape, Vec::as_slice);
     let mut out = Vec::new();
-    for (axis, (&td, &gd)) in tile_shape.iter().zip(gshape).enumerate() {
-        let mut const_off = 0u64;
-        let mut max_origin = 0u64;
-        let mut min_step = u64::MAX;
-        if let Some(tm) = tm {
-            let mut grid_steps: BTreeMap<usize, u64> = BTreeMap::new();
-            let mut grid_div_steps: BTreeMap<(usize, u32), u64> = BTreeMap::new();
-            let mut grid_mod_steps: BTreeMap<(usize, u32), u64> = BTreeMap::new();
-            let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-            for m in tm.mappings.iter().filter(|m| m.axis == axis) {
-                match m.source {
-                    TileIndexSource::Grid(ga) | TileIndexSource::GridDiv { axis: ga, div: 1 } => {
-                        *grid_steps.entry(ga.index()).or_insert(0) += m.step;
-                    }
-                    TileIndexSource::GridDiv { axis: ga, div } => {
-                        *grid_div_steps.entry((ga.index(), div)).or_insert(0) += m.step;
-                    }
-                    TileIndexSource::GridMod { axis: ga, modulus } => {
-                        *grid_mod_steps.entry((ga.index(), modulus)).or_insert(0) += m.step;
-                    }
-                    TileIndexSource::Const => {
-                        const_off = const_off.saturating_add(m.step);
-                    }
-                    TileIndexSource::Loop(d) => {
-                        loop_steps.entry(d).or_insert((0, 0)).0 += m.step;
-                    }
-                    TileIndexSource::LoopReverse(d) => {
-                        loop_steps.entry(d).or_insert((0, 0)).1 += m.step;
-                    }
-                }
-            }
-            for (ga, step) in grid_steps {
-                let ext = u64::from(sched.grid[ga]);
-                if ext > 1 && step > 0 {
-                    max_origin = max_origin.saturating_add((ext - 1).saturating_mul(step));
-                    min_step = min_step.min(step);
-                }
-            }
-            for ((ga, div), step) in grid_div_steps {
-                let ext = u64::from(sched.grid[ga]);
-                let div_ext = ext.saturating_sub(1) / u64::from(div) + 1;
-                if div_ext > 1 && step > 0 {
-                    max_origin = max_origin.saturating_add((div_ext - 1).saturating_mul(step));
-                    min_step = min_step.min(step);
-                }
-            }
-            for ((ga, modulus), step) in grid_mod_steps {
-                let ext = u64::from(sched.grid[ga]).min(u64::from(modulus));
-                if ext > 1 && step > 0 {
-                    max_origin = max_origin.saturating_add((ext - 1).saturating_mul(step));
-                    min_step = min_step.min(step);
-                }
-            }
-            for (d, (fwd, rev)) in loop_steps {
-                let ext = tiled_report.loop_max_trips.get(d as usize).copied().unwrap_or(1);
-                let max_i = ext.saturating_sub(1);
-                const_off = const_off.saturating_add(max_i.saturating_mul(fwd.min(rev)));
-                let net = fwd.abs_diff(rev);
-                if ext > 1 && net > 0 {
-                    max_origin = max_origin.saturating_add(max_i.saturating_mul(net));
-                    min_step = min_step.min(net);
-                }
-            }
-            max_origin = max_origin.saturating_add(const_off);
-        }
-        if max_origin.saturating_add(td) <= gd {
+    for (axis, &tile_dim) in tile_shape.iter().enumerate() {
+        let Some(bounds) = report.origins.get(&(vid, axis)) else { continue };
+        let global_dim = report.global_shapes[&vid][axis];
+        let tail_len = global_dim.checked_sub(bounds.last).ok_or(TpuVerifyError::UnsupportedOp {
+            op: "DMA origin outside the global tensor",
+        })?;
+        if tail_len >= tile_dim {
             continue;
         }
-        let tail_len = gd.saturating_sub(max_origin);
-        if max_origin == 0 {
-            out.push(TpuAxisTail {
-                axis,
-                tile_dim: td,
-                global_dim: gd,
-                max_origin: 0,
-                tail_len: gd,
-                always_tail: true,
-            });
-        } else {
-            let overhang = max_origin.saturating_add(td).saturating_sub(gd);
-            if min_step < overhang {
-                return Err(TpuVerifyError::UnsupportedOp {
-                    op: "non-uniform multi-tail HBM slice (step < tail overhang) on TPU",
-                });
-            }
-            out.push(TpuAxisTail {
-                axis,
-                tile_dim: td,
-                global_dim: gd,
-                max_origin,
-                tail_len,
-                always_tail: false,
-            });
+        if bounds.previous.is_some_and(|start| tile_dim > global_dim - start) {
+            return Err(TpuVerifyError::UnsupportedOp { op: "multiple distinct clipped DMA tiles on one axis" });
         }
+        out.push(TpuAxisTail {
+            axis, tile_dim, global_dim, max_origin: bounds.last, tail_len, always_tail: bounds.previous.is_none(),
+        });
     }
     Ok(out)
 }
@@ -437,11 +350,9 @@ pub fn verify_tiled_tpu_program(
         }
         let _ = vid;
     }
-    let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
-        prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
     let mut view_tails: BTreeMap<BufferId, Vec<TpuAxisTail>> = BTreeMap::new();
     for v in sched.views.iter().filter(|v| v.space == MemorySpace::Gmem) {
-        let tails = derive_view_tail_axes(sched, &tiled_report, tile_map_by_id.get(&v.id).copied(), v.id, &v.shape)?;
+        let tails = derive_view_tail_axes(&tiled_report, v.id, &v.shape)?;
         if !tails.is_empty() {
             view_tails.insert(v.id, tails);
         }

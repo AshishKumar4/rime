@@ -13267,4 +13267,44 @@ def verify.verify_schedule
       verify.VerifiedReport (core.convert.FromSame verify.VerifyFailure)
       residual
 
+/-- [rime_schedule::work_domain::worker_waves]:
+    Source: 'crates/rime-schedule/src/work_domain.rs'
+    Visibility: public -/
+def work_domain.worker_waves
+  (tiles : Std.U64) (workers : Std.U64) (worker : Std.U64) :
+  Result Std.U64
+  := do
+  if worker >= workers
+  then ok 0#u64
+  else
+    if worker >= tiles
+    then ok 0#u64
+    else
+      let i ← tiles - 1#u64
+      let i1 ← i - worker
+      let i2 ← i1 / workers
+      1#u64 + i2
+
+/-- [rime_schedule::work_domain::contains_interval]:
+    Source: 'crates/rime-schedule/src/work_domain.rs'
+    Visibility: public -/
+def work_domain.contains_interval
+  (capacity : Std.U64) (start : Std.U64) («end» : Std.U64) :
+  Result Bool
+  := do
+  if start < «end»
+  then ok («end» <= capacity)
+  else ok false
+
+/-- [rime_schedule::work_domain::disjoint]:
+    Source: 'crates/rime-schedule/src/work_domain.rs'
+    Visibility: public -/
+def work_domain.disjoint
+  (a0 : Std.U64) (a1 : Std.U64) (b0 : Std.U64) (b1 : Std.U64) :
+  Result Bool
+  := do
+  if a1 <= b0
+  then ok true
+  else ok (b1 <= a0)
+
 end rime_schedule

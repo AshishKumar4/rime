@@ -630,8 +630,8 @@ fn region_reconverges(program: &Program<'_>, pc: usize, join: usize) -> bool {
 
 fn inst_global_base(inst: &PtxInst<u32>) -> Option<u32> {
     match inst {
-        PtxInst::Load { space: Space::Global, addr, .. }
-        | PtxInst::Store { space: Space::Global, addr, .. }
+        PtxInst::Load { space: Space::Global | Space::Cached(_), addr, .. }
+        | PtxInst::Store { space: Space::Global | Space::Cached(_), addr, .. }
         | PtxInst::RedGlobal { addr, .. }
         | PtxInst::AtomGlobalCas { addr, .. }
         | PtxInst::AtomGlobalAddU32 { addr, .. }
@@ -658,7 +658,7 @@ pub(crate) fn only_reduces_into(program: &Program<'_>, launch: &Launch, buffer: 
 pub(crate) fn only_reads_from(program: &Program<'_>, launch: &Launch, buffer: usize) -> bool {
     let may_scratch = compute_may_point_to_scratch(program, launch, &HashSet::from([buffer]));
     program.ops.iter().all(|op| match inst_global_base(&op.inst) {
-        Some(base) if may_scratch[base as usize] => matches!(op.inst, PtxInst::Load { space: Space::Global, .. }),
+        Some(base) if may_scratch[base as usize] => matches!(op.inst, PtxInst::Load { space: Space::Global | Space::Cached(_), .. }),
         _ => true,
     })
 }
@@ -740,9 +740,9 @@ pub(super) fn compute_may_point_to_scratch(
                 PtxInst::Load { space: Space::Param, addr, .. } => {
                     may_scratch[reg_of(&addr.base) as usize]
                 }
-                PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Global, .. }
+                PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Global | Space::Cached(_), .. }
                 | PtxInst::LoadAcquireU32 { .. } => mem_tainted,
-                PtxInst::Store { space: Space::Shared | Space::SharedCluster | Space::Global, src, .. } => {
+                PtxInst::Store { space: Space::Shared | Space::SharedCluster | Space::Global | Space::Cached(_), src, .. } => {
                     if !mem_tainted && src.iter().any(|s| may_scratch[reg_of(s) as usize]) {
                         mem_tainted = true;
                         grew = true;
@@ -772,7 +772,7 @@ pub(super) fn compute_may_point_to_scratch(
 
 fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAccess> {
     match inst {
-        PtxInst::Load { space: Space::Global, ty, addr, dst } => {
+        PtxInst::Load { space: Space::Global | Space::Cached(_), ty, addr, dst } => {
             let bytes = ty.bytes() * dst.len() as u32;
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
@@ -783,7 +783,7 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
                 reads_prior: true,
             })
         }
-        PtxInst::Store { space: Space::Global, ty, addr, src } => {
+        PtxInst::Store { space: Space::Global | Space::Cached(_), ty, addr, src } => {
             let bytes = ty.bytes() * src.len() as u32;
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
@@ -5351,7 +5351,7 @@ pub(crate) fn verify_reduction_bounds_sound(
                         PtxInst::RedGlobal { op: red_op, addr, src } => {
                             (addr, red_op.bytes() * src.len() as u32, true)
                         }
-                        PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+                        PtxInst::Load { space: Space::Global | Space::Cached(_), ty, dst, addr } => {
                             (addr, ty.bytes() * dst.len() as u32, false)
                         }
                         _ => {
