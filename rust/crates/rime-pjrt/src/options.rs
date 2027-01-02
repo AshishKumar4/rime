@@ -213,29 +213,25 @@ pub(crate) fn unpermute_dims(phys_dims: &[u64], minor_to_major: &[usize]) -> Vec
     inv.into_iter().map(|i| phys_dims[i]).collect()
 }
 
-/// Serializes an `xla::ShapeProto` (`xla/xla_data.proto`):
-/// `2: PrimitiveType element_type`, `3: repeated int64 dimensions`,
-/// `5: LayoutProto layout { 1: repeated int64 minor_to_major, 8: int64 memory_space }`.
-///
-/// Pass `memory_space = None` for layout-less token shapes; pass `Some(ms)` (`0` for device,
-/// `5` for pinned host) for dense array shapes (always emitting field `5`, even when empty for a
-/// scalar in memory space 0, so `Shape::FromProto` preserves `has_layout()`).
+/// An XLA ShapeProto, preserving the layout even for a zero-rank array.
+/// Tokens have no layout. LayoutProto and TileProto numbers follow xla_data.proto.
 pub(crate) fn write_shape_proto_with_layout(
-    element_type: i32,
-    dims: &[u64],
-    minor_to_major: Option<&[usize]>,
-    memory_space: Option<i64>,
+    element_type: i32, dims: &[u64], storage: Option<&BoundaryLayout>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(dims.len() * 4 + 24);
     write_varint_field(&mut out, 2, element_type as u64);
     write_packed_varint_field(&mut out, 3, dims.iter().copied());
-    if let Some(ms) = memory_space {
-        let mut layout = Vec::with_capacity(dims.len() * 2 + 12);
-        match minor_to_major {
-            Some(order) => write_packed_varint_field(&mut layout, 1, order.iter().map(|&d| d as u64)),
-            None => write_packed_varint_field(&mut layout, 1, (0..dims.len() as u64).rev()),
+    if let Some(storage) = storage {
+        let mut layout = Vec::new();
+        write_packed_varint_field(&mut layout, 1, storage.axes(dims.len()).map(|d| d as u64));
+        for sizes in &storage.tiles {
+            let mut tile = Vec::new();
+            write_packed_varint_field(&mut tile, 1, sizes.iter().map(|&d| d as u64));
+            write_bytes_field(&mut layout, 6, &tile);
         }
-        write_varint_field(&mut layout, 8, ms as u64);
+        write_varint_field(&mut layout, 7, u64::from(storage.element_bits));
+        write_varint_field(&mut layout, 8, storage.memory_space());
+        write_varint_field(&mut layout, 16, storage.tail_alignment);
         write_varint(&mut out, (5u64 << 3) | 2);
         write_varint(&mut out, layout.len() as u64);
         out.extend_from_slice(&layout);
@@ -243,17 +239,11 @@ pub(crate) fn write_shape_proto_with_layout(
     out
 }
 
-/// Canonical row-major convenience wrapper around [`write_shape_proto_with_layout`].
-#[cfg(test)]
-pub(crate) fn write_shape_proto(element_type: i32, dims: &[u64], memory_space: Option<i64>) -> Vec<u8> {
-    write_shape_proto_with_layout(element_type, dims, None, memory_space)
-}
-
 /// Decoded `xla::ShapeProto`: `(element_type, dimensions, optional (minor_to_major, memory_space))`.
 #[cfg(test)]
 pub(crate) type ShapeProtoFields = (i32, Vec<i64>, Option<(Vec<i64>, i64)>);
 
-/// Decodes an `xla::ShapeProto` produced by [`write_shape_proto`].
+/// Decodes the shape and memory space for metadata tests.
 #[cfg(test)]
 pub(crate) fn read_shape_proto(message: &[u8]) -> Result<ShapeProtoFields, Error> {
     let mut element_type = 0i32;
@@ -449,6 +439,38 @@ pub struct BoundaryLayout {
 }
 
 impl BoundaryLayout {
+    fn axes(&self, rank: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..rank).map(move |i| self.order.as_ref().map_or(rank - i - 1, |order| order[i]))
+    }
+
+    fn memory_space(&self) -> u64 {
+        match self.space {
+            Some(crate::program::Space::PinnedHost) => XLA_HOST_MEMORY_SPACE as u64,
+            Some(crate::program::Space::Device) | None => 0,
+        }
+    }
+
+    /// XLA Layout::Print orders suffixes as tiles, alignment, bit width, memory.
+    pub(crate) fn text(&self, rank: usize) -> String {
+        let order = self.axes(rank).map(|axis| axis.to_string()).collect::<Vec<_>>().join(",");
+        let mut suffix = String::new();
+        if !self.tiles.is_empty() {
+            suffix.push('T');
+            for tile in &self.tiles {
+                suffix.push('(');
+                suffix.push_str(&tile.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+                suffix.push(')');
+            }
+        }
+        for (tag, size) in [('L', self.tail_alignment), ('E', u64::from(self.element_bits)), ('S', self.memory_space())] {
+            if size > 0 {
+                suffix.push_str(&format!("{tag}({size})"));
+            }
+        }
+        let separator = if suffix.is_empty() { "" } else { ":" };
+        format!("{{{order}{separator}{suffix}}}")
+    }
+
     pub(crate) fn resolve(&self, shape: &crate::program::Shape) -> Result<crate::layout::Layout, Error> {
         let order = normalize_layout(self.order.as_deref(), shape.dims.len())?;
         let layout = if self.tiles.is_empty() {
@@ -636,6 +658,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_tiled_layout_preserves_alignment_and_bits_across_exports() {
+        use crate::program::{Shape, Space};
+        let shape = Shape { element: crate::Element::U4, dims: vec![2, 3] };
+        let spec = BoundaryLayout {
+            order: Some(vec![0, 1]), tiles: vec![vec![1, 2]], element_bits: 4,
+            tail_alignment: 16, space: Some(Space::PinnedHost),
+        };
+        let storage = spec.resolve(&shape).unwrap();
+        assert_eq!(storage.bytes(&shape), 8);
+        let external = storage.xla(Space::PinnedHost).unwrap();
+        assert_eq!(external.text(2), "{0,1:T(1,2)L(16)E(4)S(5)}");
+        let serialized = write_shape_proto_with_layout(shape.element.xla_ffi_dtype(), &shape.dims, Some(&external));
+        let mut compile_options = Vec::new();
+        write_bytes_field(&mut compile_options, 1, &serialized);
+        let restored = Options::read(&compile_options).unwrap();
+        assert_eq!(restored.argument_layouts, [spec]);
+        assert_eq!(restored.argument_layouts[0].resolve(&shape).unwrap(), storage);
+    }
+
+    #[test]
     fn the_options_jax_sends_are_read() {
         let message = crate::fixtures::read("compile_options.pb");
         let no = || Which(vec![false]);
@@ -732,11 +774,12 @@ mod tests {
 
     #[test]
     fn shape_proto_round_trips_arrays_scalars_and_tokens() {
-        let arr = write_shape_proto(11, &[2, 3, 4], Some(XLA_HOST_MEMORY_SPACE));
+        let host = BoundaryLayout { space: Some(crate::program::Space::PinnedHost), ..Default::default() };
+        let arr = write_shape_proto_with_layout(11, &[2, 3, 4], Some(&host));
         assert_eq!(read_shape_proto(&arr).expect("array shape"), (11, vec![2, 3, 4], Some((vec![2, 1, 0], 5))));
-        let scalar = write_shape_proto(11, &[], Some(0));
+        let scalar = write_shape_proto_with_layout(11, &[], Some(&BoundaryLayout::default()));
         assert_eq!(read_shape_proto(&scalar).expect("scalar shape"), (11, vec![], Some((vec![], 0))));
-        let token = write_shape_proto(17, &[], None);
+        let token = write_shape_proto_with_layout(17, &[], None);
         assert_eq!(read_shape_proto(&token).expect("token shape"), (17, vec![], None));
 
         // Memory placement survives even for canonical permutations.
@@ -747,7 +790,7 @@ mod tests {
         write_bytes_field(&mut opts_ok, 3, &build_ok);
         assert_eq!(Options::read(&opts_ok).unwrap().argument_layouts[0].space, Some(crate::program::Space::PinnedHost));
 
-        let col_major = write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
+        let col_major = write_shape_proto_with_layout(11, &[2, 3], Some(&BoundaryLayout { order: Some(vec![0, 1]), ..Default::default() }));
         let mut opts_col = Vec::new();
         write_bytes_field(&mut opts_col, 1, &col_major);
         let mut build_col = Vec::new();

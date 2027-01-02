@@ -18025,8 +18025,8 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         "func.return"(%out) : (tuple<tensor<2x3xf32>, tensor<2x3xf32>>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let col_sh = write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
-    let row_sh = write_shape_proto_with_layout(11, &[2, 3], None, Some(0));
+    let col_sh = write_shape_proto_with_layout(11, &[2, 3], Some(&crate::options::BoundaryLayout { order: Some(vec![0, 1]), ..Default::default() }));
+    let row_sh = write_shape_proto_with_layout(11, &[2, 3], Some(&crate::options::BoundaryLayout::default()));
     let mut arg_tuple_sh = Vec::new();
     write_varint_field(&mut arg_tuple_sh, 2, 13);
     write_bytes_field(&mut arg_tuple_sh, 4, &col_sh);
@@ -18460,7 +18460,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         "func.return"(%y) : (tensor<?x3xf32, #stablehlo.bounds<4, 3>>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let dyn_res_shape = write_shape_proto_with_layout(11, &[4, 3], Some(&[0, 1]), Some(0));
+    let dyn_res_shape = write_shape_proto_with_layout(11, &[4, 3], Some(&crate::options::BoundaryLayout { order: Some(vec![0, 1]), ..Default::default() }));
     let mut dyn_build = Vec::new();
     write_bytes_field(&mut dyn_build, 2, &dyn_res_shape);
     let mut dyn_opts = Vec::new();

@@ -14,7 +14,8 @@ pub(crate) struct Layout {
     pub tile_dims: Vec<i64>,
     pub tile_sizes: Vec<usize>,
     physical: Vec<u64>,
-    bits: u32,
+    element_bits: u32,
+    tail_alignment: u64,
     span: Option<usize>,
     pub origin: usize,
 }
@@ -185,6 +186,8 @@ impl Layout {
     pub fn dense_storage(&self) -> bool { self.span.is_none() }
 
     pub fn packed(mut self, shape: &Shape, bits: u32, align: u64) -> Result<Self, Error> {
+        self.element_bits = bits;
+        if align > 1 { self.tail_alignment = align; }
         let bytes = shape.element.bytes();
         let full = bytes as u32 * 8;
         let bits = if bits == 0 { full } else { bits };
@@ -197,32 +200,51 @@ impl Layout {
             .and_then(|n| n.checked_mul(u64::from(bits)))
             .ok_or_else(|| Error::invalid("packed storage span overflow"))?;
         self.span = Some(padded.div_ceil(8) as usize);
-        if bits < 8 { self.bits = bits; }
         Ok(self)
     }
 
-    pub fn is_packed(&self) -> bool { self.bits != 0 }
+    pub fn is_packed(&self) -> bool { (1..8).contains(&self.element_bits) }
+
+    /// XLA LayoutProto and Layout::Print describe compact minor-to-major
+    /// dimensions with optional tiles. PJRT's raw byte strides can encode
+    /// strictly more placements than either representation.
+    pub fn xla(&self, space: crate::program::Space) -> Result<options::BoundaryLayout, Error> {
+        if !self.strides.is_empty() {
+            return Err(Error::unimplemented(format!(
+                "XLA layout cannot encode byte strides {:?}. Use PJRT_Buffer_GetMemoryLayout", self.strides,
+            )));
+        }
+        let mut dims = self.tile_dims.iter().copied();
+        let tiles = self.tile_sizes.iter().map(|&size| dims.by_ref().take(size).collect()).collect();
+        Ok(options::BoundaryLayout {
+            order: self.order.clone(),
+            tiles,
+            element_bits: self.element_bits,
+            tail_alignment: self.tail_alignment,
+            space: (space == crate::program::Space::PinnedHost).then_some(space),
+        })
+    }
 
     /// Sub-byte elements are low-bit first. Computation uses one
     /// byte per element, preserving all payload bits.
     pub fn convert(&self, dst: &Self, shape: &Shape, data: &[u8], result: &mut [u8]) {
         self.runs(dst, shape, |from, to, n| {
-            if self.bits == 0 && dst.bits == 0 {
+            if !self.is_packed() && !dst.is_packed() {
                 result[to..to + n].copy_from_slice(&data[from..from + n]);
                 return;
             }
             for i in 0..n {
-                let value = if self.bits == 0 {
+                let value = if !self.is_packed() {
                     data[from + i]
                 } else {
-                    let bit = (from + i) * self.bits as usize;
-                    (data[bit / 8] >> (bit % 8)) & ((1 << self.bits) - 1)
+                    let bit = (from + i) * self.element_bits as usize;
+                    (data[bit / 8] >> (bit % 8)) & ((1 << self.element_bits) - 1)
                 };
-                if dst.bits == 0 {
+                if !dst.is_packed() {
                     result[to + i] = value;
                 } else {
-                    let bit = (to + i) * dst.bits as usize;
-                    let mask = ((1u8 << dst.bits) - 1) << (bit % 8);
+                    let bit = (to + i) * dst.element_bits as usize;
+                    let mask = ((1u8 << dst.element_bits) - 1) << (bit % 8);
                     let slot = &mut result[bit / 8];
                     *slot = (*slot & !mask) | ((value << (bit % 8)) & mask);
                 }

@@ -1068,66 +1068,44 @@ fn give_event(event: Event) -> *mut PJRT_Event {
     Box::into_raw(Box::new(event)).cast()
 }
 
-/// The layout of tensors of `rank` dimensions, as XLA writes it down.
-fn give_layout(rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
-    give_layout_order(None, rank)
-}
-
-fn give_layout_order(minor_to_major: Option<&[usize]>, rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
-    let dims: Vec<String> = match minor_to_major {
-        Some(order) => order.iter().map(|dim| dim.to_string()).collect(),
-        None => (0..rank).rev().map(|dim| dim.to_string()).collect(),
-    };
-    Box::into_raw(Box::new(format!("{{{}}}", dims.join(",")))).cast()
-}
-
-fn give_storage_layout(layout: Option<&Layout>, order: Option<&[usize]>, rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
-    let Some(layout) = layout.filter(|layout| !layout.tile_sizes.is_empty()) else {
-        return give_layout_order(order, rank);
-    };
-    let order = order.map_or_else(|| (0..rank).rev().collect(), <[usize]>::to_vec);
-    let mut text = format!("{{{}:T", order.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
-    let mut dims = layout.tile_dims.iter();
-    for &size in &layout.tile_sizes {
-        text.push('(');
-        text.push_str(&dims.by_ref().take(size).map(i64::to_string).collect::<Vec<_>>().join(","));
-        text.push(')');
-    }
-    text.push('}');
+fn give_layout(text: String) -> *mut PJRT_Layouts_MemoryLayout {
     Box::into_raw(Box::new(text)).cast()
 }
 
 impl ExecutableHandle {
-    fn new(executable: Arc<Executable>) -> Self {
+    fn new(executable: Arc<Executable>) -> Result<Self, Error> {
         let compiled = executable.compiled();
         let outputs = executable.outputs();
         let (inputs, outputs_in) = executable.spaces();
         let kinds = [&inputs[..], outputs_in].map(|spaces| spaces.iter().map(|space| space.name()).collect::<Vec<_>>());
-        Self {
+        let describe = |layout: Option<&Layout>, order: Option<&[usize]>, space: Space, rank| {
+            let spec = match layout {
+                Some(physical) => physical.xla(space),
+                None => Layout::dense(order.map(<[usize]>::to_vec)).xla(space),
+            };
+            spec.map(|layout| layout.text(rank))
+        };
+        // Complete all fallible conversions before handing out opaque handles.
+        let input_layouts = compiled.inputs.iter().enumerate().map(|(i, input)| {
+            describe(executable.storage.inputs.get(i), compiled.input_layout(i), inputs[i], compiled.tensors[*input].shape.dims.len())
+        }).collect::<Result<Vec<_>, _>>()?;
+        let output_layouts = outputs.iter().enumerate().map(|(i, shape)| {
+            describe(executable.storage.outputs.get(i), compiled.output_layout(i), outputs_in[i], shape.dims.len())
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             code_bytes: executable.code_bytes(),
             types: outputs.iter().map(|shape| shape.element.code()).collect(),
             dims: outputs.iter().flat_map(|shape| &shape.dims).map(|size| *size as i64).collect(),
             ranks: outputs.iter().map(|shape| shape.dims.len()).collect(),
             kinds: kinds.clone().map(|names| names.iter().map(|name| name.as_ptr().cast()).collect()),
             kind_sizes: kinds.map(|names| names.iter().map(|name| name.len()).collect()),
-            input_layouts: compiled
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(i, input)| give_storage_layout(
-                    executable.storage.inputs.get(i), compiled.input_layout(i), compiled.tensors[*input].shape.dims.len(),
-                ))
-                .collect(),
-            output_layouts: outputs
-                .iter()
-                .enumerate()
-                .map(|(j, shape)| give_storage_layout(executable.storage.outputs.get(j), compiled.output_layout(j), shape.dims.len()))
-                .collect(),
+            input_layouts: input_layouts.into_iter().map(give_layout).collect(),
+            output_layouts: output_layouts.into_iter().map(give_layout).collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
             output_shardings: Shardings::of_results(&compiled.splits.1[..compiled.user_outputs()]),
             cost_properties: OnceLock::new(),
             executable,
-        }
+        })
     }
 
     fn cost_analysis(&self) -> &[PJRT_NamedValue] {
@@ -1669,7 +1647,11 @@ unsafe fn validate_shape_dims(
 
 /// Decode the two PJRT layout representations into one checked storage map.
 /// The API leaves `struct_size` unset on layout descriptors.
-unsafe fn storage_layout(layout: *const PJRT_Buffer_MemoryLayout, shape: &Shape) -> Result<Layout, Error> {
+unsafe fn storage_layout(
+    layout: *const PJRT_Buffer_MemoryLayout,
+    shape: &Shape,
+    strides: fn(&Shape, &[i64]) -> Result<Layout, Error>,
+) -> Result<Layout, Error> {
     if layout.is_null() { return Ok(Layout::default()); }
     if shape.element == Element::Token { return Err(Error::invalid("a token has no layout")); }
     // SAFETY: the discriminant selects the initialized union member and
@@ -1678,7 +1660,7 @@ unsafe fn storage_layout(layout: *const PJRT_Buffer_MemoryLayout, shape: &Shape)
         match (*layout).type_ {
             PJRT_Buffer_MemoryLayout_Type_Strides => {
                 let s = (*layout).value.strides;
-                Layout::destination(shape, elements(s.byte_strides, s.num_byte_strides)?)
+                strides(shape, elements(s.byte_strides, s.num_byte_strides)?)
             }
             PJRT_Buffer_MemoryLayout_Type_Tiled => {
                 let t = (*layout).value.tiled;
@@ -1701,7 +1683,7 @@ unsafe fn validate_device_shape(
 ) -> Result<(Shape, Layout), Error> {
     // SAFETY: the caller supplies the shape and the corresponding layout.
     let (shape, _) = unsafe { validate_shape_dims(element_type, dims_ptr, num_dims)? };
-    let layout = unsafe { storage_layout(layout, &shape)? };
+    let layout = unsafe { storage_layout(layout, &shape, Layout::destination)? };
     Ok((shape, layout))
 }
 
@@ -2040,9 +2022,8 @@ functions! {
     fn async_h2d_transfer_literal(args: PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args) {
         let handle: &AsyncH2DHandle = behind((*args).transfer_manager)?;
         let idx = buffer_index((*args).buffer_index)?;
-        let (shape, source) = validate_device_shape(
-            (*args).shape_element_type, (*args).shape_dims, (*args).shape_num_dims, (*args).shape_layout,
-        )?;
+        let (shape, _) = validate_shape_dims((*args).shape_element_type, (*args).shape_dims, (*args).shape_num_dims)?;
+        let source = storage_layout((*args).shape_layout, &shape, Layout::strided)?;
         let (slot_shape, target) = handle.manager.storage(idx)?;
         if slot_shape != shape {
             return Err(Error::invalid(format!("literal shape {shape:?} does not match {slot_shape:?}")));
@@ -2188,34 +2169,22 @@ functions! {
 
     fn topology_make_canonical_shape(args: PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args) {
         let _: &TopologyHandle = behind((*args).topology)?;
-        let xla_memory_space = match (*args).memory_space_kind_id {
-            id if id == Space::Device as c_int => 0i64,
-            id if id == Space::PinnedHost as c_int => crate::options::XLA_HOST_MEMORY_SPACE,
+        let space = match (*args).memory_space_kind_id {
+            id if id == Space::Device as c_int => Space::Device,
+            id if id == Space::PinnedHost as c_int => Space::PinnedHost,
             other => {
                 return Err(Error::invalid(format!(
                     "MakeCanonicalShapeForMemorySpace: invalid memory space kind ID {other}"
                 )));
             }
         };
-        let bytes = if (*args).element_type == PJRT_Buffer_Type_TOKEN {
-            if !(*args).layout.is_null() || (*args).num_dims != 0 {
-                return Err(Error::invalid("token shapes do not carry dimensions or a layout"));
-            }
-            crate::options::write_shape_proto_with_layout(XLA_FFI_DataType_TOKEN, &[], None, None)
-        } else {
-            let (shape, storage) = validate_device_shape(
-                (*args).element_type,
-                (*args).dims,
-                (*args).num_dims,
-                (*args).layout,
-            )?;
-            crate::options::write_shape_proto_with_layout(
-                shape.element.xla_ffi_dtype(),
-                &shape.dims,
-                storage.order.as_deref(),
-                Some(xla_memory_space),
-            )
-        };
+        let (shape, layout) = validate_device_shape(
+            (*args).element_type, (*args).dims, (*args).num_dims, (*args).layout,
+        )?;
+        let storage = (shape.element != Element::Token).then(|| layout.xla(space)).transpose()?;
+        let bytes = crate::options::write_shape_proto_with_layout(
+            shape.element.xla_ffi_dtype(), &shape.dims, storage.as_ref(),
+        );
         if bytes.is_empty() {
             ((*args).serialized_shape, (*args).serialized_shape_size) =
                 (EMPTY_CANONICAL_SHAPE.as_ptr().cast(), 0);
@@ -2240,7 +2209,7 @@ functions! {
         let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
         let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
         let executable = Executable::compile_offline(&topology.target, code, options)?;
-        (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::new(executable)))).cast();
+        (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::new(executable))?)).cast();
     }
 
     // --- devices and memories -------------------------------------------------------------------
@@ -2453,7 +2422,7 @@ functions! {
 
     fn loaded_executable(args: PJRT_LoadedExecutable_GetExecutable_Args) {
         let loaded: &LoadedHandle = behind((*args).loaded_executable)?;
-        (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::clone(&loaded.executable)))).cast();
+        (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::clone(&loaded.executable))?)).cast();
     }
 
     fn loaded_devices(args: PJRT_LoadedExecutable_AddressableDevices_Args) {
@@ -2869,7 +2838,7 @@ functions! {
         let src = buffer.layout.clone();
         let shape = buffer.shape().clone();
         let raw = (*args).host_layout;
-        let dst = if raw.is_null() { src.clone() } else { storage_layout(raw, &shape)? };
+        let dst = if raw.is_null() { src.clone() } else { storage_layout(raw, &shape, Layout::destination)? };
         let size = dst.bytes(&shape);
         if (*args).dst.is_null() {
             ((*args).dst_size, (*args).event) = (size, null_mut());
@@ -3057,16 +3026,17 @@ functions! {
     }
 
     fn layout_of_client(args: PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args) {
-        (*args).layout = give_layout((*args).num_dims);
+        (*args).layout = give_layout(crate::options::BoundaryLayout::default().text((*args).num_dims));
     }
 
     fn layout_of_topology(args: PJRT_Layouts_PJRT_Topology_GetDefaultLayout_Args) {
-        (*args).layout = give_layout((*args).num_dims);
+        (*args).layout = give_layout(crate::options::BoundaryLayout::default().text((*args).num_dims));
     }
 
     fn layout_of_buffer(args: PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args) {
         let handle = behind::<_, BufferHandle>((*args).buffer)?;
-        (*args).layout = give_storage_layout(Some(&handle.buffer.layout), handle.buffer.minor_to_major(), handle.dims.len());
+        let layout = handle.buffer.layout.xla(handle.buffer.space())?;
+        (*args).layout = give_layout(layout.text(handle.dims.len()));
     }
 
     fn layouts_of_outputs(args: PJRT_Layouts_PJRT_Executable_GetOutputLayouts_Args) {
