@@ -141,6 +141,8 @@ fn unique_tmp_name(pid: u32, attempt: u64) -> String {
 #[derive(Debug)]
 pub struct PrivateTempDir {
     path: PathBuf,
+    parent: platform::PinnedDir,
+    child: platform::PinnedDir,
 }
 
 impl PrivateTempDir {
@@ -152,24 +154,11 @@ impl PrivateTempDir {
             ));
         }
         std::fs::create_dir_all(scratch_root).map_err(|err| FsError::Io(err.to_string()))?;
-        let pid = std::process::id();
-        for attempt in 0..64u64 {
-            let candidate = scratch_root.join(format!("{prefix}-{}", unique_token(pid, attempt)));
-            let builder = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut b = std::fs::DirBuilder::new();
-                b.mode(0o700);
-                b
-            };
-            match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(FsError::Io(err.to_string())),
-            }
-        }
-        Err(FsError::Io(
-            "failed to create unique private temporary directory after 64 attempts".into(),
-        ))
+        let parent = platform::pin_dir_root(scratch_root, false, true, scratch_root)?;
+        let name = format!("{prefix}-{}", unique_token(std::process::id(), 0));
+        let path = scratch_root.join(&name);
+        let child = parent.private(OsStr::new(&name), &path)?;
+        Ok(Self { path, parent, child })
     }
 
     pub fn path(&self) -> &Path {
@@ -179,7 +168,7 @@ impl PrivateTempDir {
 
 impl Drop for PrivateTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = self.parent.cleanup_child(self.path.file_name().unwrap(), &self.path, &self.child);
     }
 }
 

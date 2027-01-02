@@ -31,11 +31,12 @@ set_option linter.concreteInstances false
 
 /-- [rime_graph::aligned]:
     Source: 'crates/rime-graph/src/lib.rs' -/
-def aligned (bytes : Std.U64) : Result (Option Std.U64) := do
-  let over ← bytes % ALIGN
+def aligned
+  (bytes : Std.U64) (alignment : Std.U64) : Result (Option Std.U64) := do
+  let over ← bytes % alignment
   if over = 0#u64
   then ok (some bytes)
-  else let i ← ALIGN - over
+  else let i ← alignment - over
        ok (U64.checked_add bytes i)
 
 /-- [rime_graph::order::{rime_graph::order::Order}::has]:
@@ -220,8 +221,8 @@ def check.held_together
 @[rust_loop_body]
 def check.check_bound_loop.body
   (program : Program) (i : Std.U64) (i1 : Std.U64) (kept : order.Order)
-  (users : Slice (alloc.vec.Vec Std.Usize)) (tensors : alloc.vec.Vec Std.Usize)
-  (bytes : Std.U64) (i2 : Std.Usize) :
+  (users : Slice (alloc.vec.Vec Std.Usize)) (alignment : Std.U64)
+  (tensors : alloc.vec.Vec Std.Usize) (bytes : Std.U64) (i2 : Std.Usize) :
   Result (ControlFlow (Std.U64 × Std.Usize) (core.result.Result Unit
     check.Violation))
   := do
@@ -242,7 +243,7 @@ def check.check_bound_loop.body
         match m with
         | Memory.At _ _ => ok none
         | Memory.Elsewhere => ok none
-        | Memory.Workspace _ least1 => aligned least1
+        | Memory.Workspace _ least1 => aligned least1 alignment
       match least with
       | none => ok (done (core.result.Result.Err check.Violation.Bound))
       | some least1 =>
@@ -265,13 +266,13 @@ def check.check_bound_loop.body
 @[rust_loop]
 def check.check_bound_loop
   (program : Program) (i : Std.U64) (i1 : Std.U64) (kept : order.Order)
-  (users : Slice (alloc.vec.Vec Std.Usize)) (tensors : alloc.vec.Vec Std.Usize)
-  (bytes : Std.U64) (i2 : Std.Usize) :
+  (users : Slice (alloc.vec.Vec Std.Usize)) (alignment : Std.U64)
+  (tensors : alloc.vec.Vec Std.Usize) (bytes : Std.U64) (i2 : Std.Usize) :
   Result (core.result.Result Unit check.Violation)
   := do
   loop
     (fun (bytes1, i3) => check.check_bound_loop.body program i i1 kept users
-      tensors bytes1 i3)
+      alignment tensors bytes1 i3)
     (bytes, i2)
 
 /-- [rime_graph::check::check_bound]:
@@ -279,11 +280,11 @@ def check.check_bound_loop
 @[reducible]
 def check.check_bound
   (program : Program) (plan : Plan) (kept : order.Order)
-  (users : Slice (alloc.vec.Vec Std.Usize)) :
+  (users : Slice (alloc.vec.Vec Std.Usize)) (alignment : Std.U64) :
   Result (core.result.Result Unit check.Violation)
   := do
   check.check_bound_loop program plan.bytes plan.bound.bytes kept users
-    plan.bound.tensors 0#u64 0#usize
+    alignment plan.bound.tensors 0#u64 0#usize
 
 /-- [rime_graph::check::overlap]:
     Source: 'crates/rime-graph/src/check.rs'
@@ -468,7 +469,8 @@ def check.check_sharing
 @[rust_loop_body]
 def check.check_places_loop.body
   (program : Program) (v : alloc.vec.Vec Std.U64) (i : Std.U64)
-  (users : Slice (alloc.vec.Vec Std.Usize)) (tensor : Std.Usize) :
+  (users : Slice (alloc.vec.Vec Std.Usize)) (alignment : Std.U64)
+  (tensor : Std.Usize) :
   Result (ControlFlow Std.Usize (core.result.Result Unit check.Violation))
   := do
   let i1 := alloc.vec.Vec.len program.tensors
@@ -502,7 +504,7 @@ def check.check_places_loop.body
         else
           if inside
           then
-            let b1 ← core.num.U64.is_multiple_of offset ALIGN
+            let b1 ← core.num.U64.is_multiple_of offset alignment
             if b1
             then let tensor1 ← tensor + 1#usize
                  ok (cont tensor1)
@@ -519,22 +521,27 @@ def check.check_places_loop.body
 @[rust_loop]
 def check.check_places_loop
   (program : Program) (v : alloc.vec.Vec Std.U64) (i : Std.U64)
-  (users : Slice (alloc.vec.Vec Std.Usize)) (tensor : Std.Usize) :
+  (users : Slice (alloc.vec.Vec Std.Usize)) (alignment : Std.U64)
+  (tensor : Std.Usize) :
   Result (core.result.Result Unit check.Violation)
   := do
   loop
-    (fun tensor1 => check.check_places_loop.body program v i users tensor1)
+    (fun tensor1 => check.check_places_loop.body program v i users alignment
+      tensor1)
     tensor
 
 /-- [rime_graph::check::check_places]:
     Source: 'crates/rime-graph/src/check.rs' -/
 def check.check_places
-  (program : Program) (plan : Plan) (users : Slice (alloc.vec.Vec Std.Usize)) :
+  (program : Program) (plan : Plan) (users : Slice (alloc.vec.Vec Std.Usize))
+  (alignment : Std.U64) :
   Result (core.result.Result Unit check.Violation)
   := do
-  let b ← core.num.U64.is_multiple_of plan.bytes ALIGN
+  let b ← core.num.U64.is_multiple_of plan.bytes alignment
   if b
-  then check.check_places_loop program plan.offsets plan.bytes users 0#usize
+  then
+    check.check_places_loop program plan.offsets plan.bytes users alignment
+      0#usize
   else ok (core.result.Result.Err check.Violation.Size)
 
 /-- [rime_graph::{rime_graph::Access}::writes_all]:
@@ -1393,11 +1400,10 @@ def check.check_shape
     else check.check_shape_loop program.tensors program.ops 0#usize
   else ok (core.result.Result.Err check.Violation.Shape)
 
-/-- [rime_graph::check::check]:
-    Source: 'crates/rime-graph/src/check.rs'
-    Visibility: public -/
-def check.check
-  (program : Program) (plan : Plan) :
+/-- [rime_graph::check::check_aligned]:
+    Source: 'crates/rime-graph/src/check.rs' -/
+def check.check_aligned
+  (program : Program) (plan : Plan) (alignment : Std.U64) :
   Result (core.result.Result Unit check.Violation)
   := do
   let r ← check.check_shape program plan
@@ -1418,7 +1424,7 @@ def check.check
         | core.ops.control_flow.ControlFlow.Continue _ =>
           let users ← check.users program
           let s := alloc.vec.Vec.deref users
-          let r4 ← check.check_places program plan s
+          let r4 ← check.check_places program plan s alignment
           let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -1428,7 +1434,7 @@ def check.check
             match cf5 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               let s2 := alloc.vec.Vec.deref users
-              check.check_bound program plan val s2
+              check.check_bound program plan val s2 alignment
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 Unit (core.convert.FromSame check.Violation) residual
@@ -1447,6 +1453,15 @@ def check.check
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Unit (core.convert.FromSame check.Violation) residual
+
+/-- [rime_graph::check::check]:
+    Source: 'crates/rime-graph/src/check.rs'
+    Visibility: public -/
+def check.check
+  (program : Program) (plan : Plan) :
+  Result (core.result.Result Unit check.Violation)
+  := do
+  check.check_aligned program plan ALIGN
 
 /-- [rime_graph::ranks::{impl core::cmp::PartialEq<rime_graph::ranks::Reduction> for rime_graph::ranks::Reduction}::eq]:
     Source: 'crates/rime-graph/src/ranks.rs'

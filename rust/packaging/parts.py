@@ -23,6 +23,8 @@ import tomllib
 from functools import cache
 from pathlib import Path
 
+from sources import Inventory
+
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools"))
 
 from rust_inputs import READS_VERSION, versionless, workspace  # noqa: E402
@@ -62,28 +64,20 @@ def runtime_names(stub_text: str) -> list[str]:
     return sorted(name for name in names if not name.startswith("_"))
 
 
-class _Sources:
+class _Sources(Inventory):
     """The workspace as `table` reads it, each crate's and each closure's digest worked out once."""
 
     def __init__(self, repo: Path):
-        self.repo = repo
+        super().__init__(repo)
         rust = repo / "rust"
         self.version, self.members = workspace(repo)
-        self.crates: dict[str, Path] = {}
-        self.manifests: dict[str, dict] = {}
-        for path in sorted((rust / "crates").glob("*/Cargo.toml")):
-            crate = tomllib.loads(path.read_text(encoding="utf-8"))
-            if "package" in crate:
-                self.crates[crate["package"]["name"]] = path.parent
-                self.manifests[crate["package"]["name"]] = crate
         py_dir = self.crates["rime-py"] / "src"
         self.files = {path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8") for path in sorted(py_dir.rglob("*.rs"))}
         self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
         self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))
         self.shared = self._text(rust / "Cargo.toml") + self._text(repo / "rust-toolchain.toml")
-        build = self.crates["rime-py"] / "build.rs"
-        self.built = set(re.findall(r"cargo:rustc-env=(\w+)=", build.read_text(encoding="utf-8"))) if build.exists() else set()
+        self.built = self.inputs()
 
     def _text(self, path: Path) -> bytes:
         """A file's bytes, but where a release's bump writes the workspace's version, in a manifest's or a lock's
@@ -100,17 +94,10 @@ class _Sources:
             packages.setdefault(package["name"], []).append((entry, deps))
         return packages
 
-    def _depends(self, crate: str) -> set[str]:
-        manifest = self.manifests[crate]
-        tables = [manifest.get(key, {}) for key in ("dependencies", "build-dependencies")]
-        tables += [table.get(key, {}) for table in manifest.get("target", {}).values() for key in ("dependencies", "build-dependencies")]
-        return {name for table in tables for name in table} & (set(self.crates) - {"rime-py"})
-
     @cache
     def crate(self, crate: str) -> bytes:
         """A workspace crate's files, all but its build's output, and its version where it reads it."""
-        directory = self.crates[crate]
-        files = sorted(path for path in directory.rglob("*") if path.is_file() and "target" not in path.relative_to(directory).parts)
+        files = self.files_for_crate(crate)
         data = b"".join(self._text(path) for path in files)
         if any(READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
             data += f"{crate} reads its version {self.version}\0".encode()
@@ -147,12 +134,7 @@ class _Sources:
         """The digest of `reached` `rime-py` files (none for the library), the workspace crates they and `roots` use,
         with those crates' workspace dependencies, and the external crates behind them."""
         others = set(self.crates) - {"rime-py"}
-        used = set(roots).union(*map(self.taken_from, reached))
-        left = list(used)
-        while left:
-            for dep in self._depends(left.pop()) - used:
-                used.add(dep)
-                left.append(dep)
+        used = self.dependencies(set(roots).union(*map(self.taken_from, reached)))
         digest = hashlib.sha256(self.shared)
         for crate in sorted(used):
             digest.update(self.crate(crate))
@@ -195,15 +177,12 @@ class _Sources:
         return (found.pop() if len(found) == 1 else None), None
 
 
-    def everything(self) -> str:
-        """The digest of every file of the workspace's crates and its lock as they are, versions and all."""
-        rust = self.repo / "rust"
-        digest = hashlib.sha256((rust / "Cargo.toml").read_bytes() + (rust / "Cargo.lock").read_bytes())
-        digest.update((self.repo / "rust-toolchain.toml").read_bytes())
-        for crate in sorted(self.crates):
-            directory = self.crates[crate]
-            for path in sorted(p for p in directory.rglob("*") if p.is_file() and "target" not in p.relative_to(directory).parts):
-                digest.update(f"{path.relative_to(self.repo).as_posix()}\0".encode() + path.read_bytes() + b"\0")
+    def generated(self, name: str) -> str:
+        digest = hashlib.sha256()
+        for path in sorted(self.built[name]):
+            relative = self.relative(path)
+            data = path.read_bytes()
+            digest.update(relative.encode() + b"\0" + len(data).to_bytes(8, "little") + data + b"\0")
         return digest.hexdigest()
 
 
@@ -220,7 +199,7 @@ def table(repo: Path, *, library: bool = True, pjrt_cuda: bool = True) -> dict:
     names = {}
     for name in runtime_names((repo / "src" / "_rime.pyi").read_text(encoding="utf-8")):
         if name in sources.built:
-            names[name] = _named(repo, sources.everything())
+            names[name] = _named(repo, sources.generated(name))
             continue
         own, rust_type = sources.defining(name)
         starts = {own} if own else set(sources.files)

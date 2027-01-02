@@ -41,7 +41,7 @@ use rime_algebra::validate::choice::{Choice, ChoiceProblem, check_choice};
 let verified_price = check_choice(&problem, &proposed_choice)?;
 ```
 
-For branch-and-bound optimality proofs, `validate::optimal::check_optimal` and `validate::search::check_search_cover` (Level 1 Lean-proved on extracted Rust) verify that every rooted feasible choice in the search space prices at least as high in exact lexicographic arithmetic over the modeled objective. Any solver bug or corrupt cache entry fails closed with `ChoiceRejected`. Note that this certificate proves optimality relative to the exact modeled objective submitted to the validator, not against unmodeled hardware effects outside it.
+For branch-and-bound optimality proofs, `validate::optimal::check_optimal` and `validate::search::check_search_cover` (Level 1 Lean-proved on extracted Rust) verify that every rooted feasible choice in the search space prices at least as high in exact lexicographic arithmetic over the modeled objective. Any solver bug or corrupt cache entry fails closed with `ChoiceRejected`.
 
 ## 5. Run the tests and Lean proofs
 

@@ -593,11 +593,30 @@ enum Values {
     All,
 }
 
+/// Variable-size integer tensors can carry group offsets. The header
+/// never sizes a dimension and is deliberately outside this set.
 const fn is_integer(dtype: BufferDType) -> bool {
-    matches!(
-        dtype,
-        BufferDType::S32 | BufferDType::U32 | BufferDType::S64 | BufferDType::U64
-    )
+    matches!(dtype, BufferDType::S32 | BufferDType::U32 | BufferDType::S64 | BufferDType::U64)
+}
+
+/// Steering follows the ABI's logical word width. The dynamic work page
+/// is byte-addressed storage but its launch limits are aligned u32 words.
+/// An ordinary U8 tensor, including one of page size, stays opaque.
+fn steering_width(kernel: &PtxKernel, abi: &FormalKernelAbi, arg: usize, contract: &BufferContract) -> Option<u32> {
+    match contract.dtype {
+        dtype if is_integer(dtype) => Some(dtype.element_bytes() as u32),
+        BufferDType::U8 if contract.rank == 1
+            && abi.arg_specs[arg].dims[0] == DimConstraint::Fixed(rime_schedule::dynamic_work::DYNAMIC_WORK_HEADER_BYTES as u64)
+            && abi.param_roles.iter().zip(&kernel.params).any(|(role, param)| {
+                matches!(role, FormalParamRole::DeviceArg(i) if usize::from(*i) == arg)
+                    && param.name == "p_dyn_hdr"
+            }) => Some(4),
+        _ => None,
+    }
+}
+
+fn steering_count(kernel: &PtxKernel, abi: &FormalKernelAbi, args: &[BufferContract]) -> usize {
+    args.iter().enumerate().filter(|(i, contract)| steering_width(kernel, abi, *i, contract).is_some()).count()
 }
 
 /// Buffer whose every byte must be written by a launch (an uninitialized result or producer scratch).
@@ -675,7 +694,7 @@ fn build_launch(
 ) -> Result<Launch, String> {
     let grid = certified.grid();
     let scratch_base = args.len() + rets.len();
-    let steered = integers.is_some() && args.iter().any(|arg| is_integer(arg.dtype));
+    let steered = integers.is_some() && steering_count(kernel, abi, args) != 0;
     let mut buffers = Vec::with_capacity(scratch_base + abi.scratch_specs.len());
     let mut integers_before = 0;
     let free = free_dims(abi);
@@ -686,19 +705,18 @@ fn build_launch(
         // A row of a buffer of one dimension is all of it, and where it starts is the kernel's to ask.
         let row_bytes = multiple_of(abi, &free, at(rank - 1), 0) * contract.dtype.element_bytes();
         let async_rows = rank == 1 || row_bytes.is_multiple_of(CP_ASYNC_LEAST_BYTES);
-        let count = contract.checked_numel().unwrap_or(0);
-        let words = integers.and_then(|ints| {
-            (is_arg && is_integer(contract.dtype)).then(|| {
-                let pattern = ints.pattern(i, integers_before);
-                integers_before += 1;
-                Words { count, pattern }
-            })
+        let bytes = contract.checked_byte_len().ok_or("launch buffer size overflow")?;
+        let width = if is_arg { steering_width(kernel, abi, i, contract) } else { None };
+        let words = integers.zip(width).map(|(ints, stride)| {
+            let pattern = ints.pattern(i, integers_before);
+            integers_before += 1;
+            Words { count: bytes / u64::from(stride), pattern }
         });
         buffers.push(Buffer {
-            bytes: contract.checked_byte_len().unwrap_or(0),
+            bytes,
             first: 0,
             words,
-            word_bytes: contract.dtype.element_bytes() as u32,
+            word_bytes: width.unwrap_or(contract.dtype.element_bytes() as u32),
             writable: !is_arg || (0..rets.len()).any(|ret| storage_slot(abi, ret) == i),
             initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
             is_scratch: false,
@@ -2256,7 +2274,7 @@ impl Audit<'_> {
             .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
             .collect();
         let split = |end: u64| Integers::Each(Pattern::Split { end });
-        let integer_operands = args.iter().filter(|arg| is_integer(arg.dtype)).count();
+        let integer_operands = steering_count(self.kernel, self.abi, &args);
         let steered = integer_operands > 0;
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
@@ -2370,7 +2388,7 @@ impl Audit<'_> {
         let Ok(certified) = abi.eval_launch(self.facts.target_sm, args, rets, &free, None) else {
             return Ok(None);
         };
-        let steered = args.iter().any(|arg| is_integer(arg.dtype));
+        let steered = steering_count(self.kernel, abi, args) != 0;
         let scratch_base = args.len() + rets.len();
         let mut launch = build_launch(
             self.kernel,

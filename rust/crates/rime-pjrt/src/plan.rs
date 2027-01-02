@@ -376,7 +376,7 @@ fn accumulate_steps<'a>(
                 }
                 combine_choice_arms(&arm_accs, trips, acc);
             }
-            Action::Loop { until: Until::Zero(_), steps: inner, .. } => {
+            Action::Loop { until: Until::Zero(_) | Until::Extent(_), steps: inner, .. } => {
                 let mut inner_acc = CostAccum::new();
                 accumulate_steps(compiled, host_ctx, inner, 1.0, &mut inner_acc);
                 record_dynamic_loop(&inner_acc, trips, acc);
@@ -900,7 +900,7 @@ fn flatten(
                 let (stacked, complete) = stacks.iter().map(|s| (storage(s.tensor), s.complete)).unzip();
                 let trip_count = match until {
                     Until::Count(n) => Some(*n),
-                    Until::Zero(_) | Until::Choice | Until::Select(_) | Until::Arm => None,
+                    Until::Zero(_) | Until::Extent(_) | Until::Choice | Until::Select(_) | Until::Arm => None,
                 };
                 flat.loops.push(Looped {
                     start,

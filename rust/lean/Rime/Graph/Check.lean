@@ -453,7 +453,7 @@ def Placed (p : Program) (plan : Plan) (t : ℕ) : Prop :=
 theorem check_places_spec (p : Program) (plan : Plan)
     (hw : plan.offsets.val.length = p.tensors.val.length) (users : Slice (alloc.vec.Vec Std.Usize))
     (hu : UsersOf p users.val) :
-    check.check_places p plan users ⦃ r => Decides r (plan.bytes.val % 256 = 0 ∧
+    check.check_places p plan users ALIGN ⦃ r => Decides r (plan.bytes.val % 256 = 0 ∧
       ∀ t < p.tensors.val.length, Placed p plan t) ⦄ := by
   unfold check.check_places
   refine WP.spec_bind (multiple_spec plan.bytes) fun b hb => ?_
@@ -844,7 +844,7 @@ theorem check_sharing_spec (hops : p.ops.val.length = n)
 /-! ## The bound -/
 
 theorem aligned_spec (x : Std.U64) :
-    aligned x ⦃ r => match r with
+    aligned x ALIGN ⦃ r => match r with
       | some y => y.val = blocks x.val
       | none => U64.max < blocks x.val ⦄ := by
   have h : ALIGN.val = 256 := by
@@ -972,7 +972,7 @@ theorem sumTo_mono (s : Slice Std.Usize) (i : ℕ) : sumTo p s i ≤ sumTo p s s
 theorem check_bound_spec (hops : p.ops.val.length = n) (hk : HoldsTo kept n n (Waits plan))
     (users : Slice (alloc.vec.Vec Std.Usize)) (hu : UsersOf p users.val)
     (s : Slice Std.Usize) (hs : s = alloc.vec.Vec.deref plan.bound.tensors) :
-    check.check_bound p plan kept users ⦃ r => Decides r ((∀ i < s.val.length, Counts p plan s i) ∧
+    check.check_bound p plan kept users ALIGN ⦃ r => Decides r ((∀ i < s.val.length, Counts p plan s i) ∧
       plan.bound.bytes.val = sumTo p s s.val.length ∧ plan.bound.bytes.val ≤ plan.bytes.val) ⦄ := by
   have hsv : s.val = plan.bound.tensors.val := by rw [hs, deref_val]
   unfold check.check_bound check.check_bound_loop
@@ -1186,7 +1186,7 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
         Valid p plan) := by
     intro e C h1 h2
     exact ⟨fun h3 => (by cases h3), fun h3 => absurd (h2 h3) h1⟩
-  unfold check.check
+  unfold check.check check.check_aligned
   refine WP.spec_bind (check_shape_spec p plan) fun r hr => ?_
   rcases hr with ⟨rfl, hops, hoffsets, hp⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap

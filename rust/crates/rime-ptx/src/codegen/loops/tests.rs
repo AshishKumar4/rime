@@ -7820,6 +7820,30 @@ fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
     let out_ip = run(&single_stage_inplace, &[floats(&a40), floats(&b40)], 0);
     assert_eq!(read(&out_ip[1]), want40, "in-place 1-stage in-fold store parity");
 
+    // The reduction consumes x alone. The first store overwrites y and
+    // the second needs its old value even on a tail or unrolled turn.
+    for width in [10u64, 128, 2048] {
+        let mut loops = tail_loops.clone();
+        let at = Index::dim(0).times(width as i64).plus(&Index::dim(1));
+        loops.inputs = vec![buffer(Ty::F32, 4 * width); 2];
+        loops.outputs = vec![buffer(Ty::F32, 4), buffer(Ty::F32, 4 * width), buffer(Ty::F32, 4 * width)];
+        let part = &mut loops.parts[0];
+        part.nodes[2] = load(0, at.clone());
+        part.nodes[3] = load(1, at.clone());
+        part.nodes[5] = Node::Binary(Binary::Add, 1, 2);
+        part.fold = Some(Fold::alone(vec![width], vec![0], vec![5]));
+        part.stores[1] = Store::new(1, at.clone(), 2);
+        part.stores.push(Store::new(2, at, 4));
+        loops.in_place = vec![(1, 1)];
+        let n = (4 * width) as usize;
+        for shift in [0, 4] {
+            let results = run(&loops, &[floats(&vec![2.0; n]), floats(&vec![3.0; n])], shift);
+            assert_eq!(read(&results[0]), vec![2.0 * width as f32; 4]);
+            assert_eq!(read(&results[1]), vec![2.0; n]);
+            assert_eq!(read(&results[2]), vec![5.0; n]);
+        }
+    }
+
     let elem_at_ms = Index::dim(0).times(10).plus(&Index::dim(1));
     let multi_stage = Loops {
         inputs: vec![buffer(Ty::F32, 40)],

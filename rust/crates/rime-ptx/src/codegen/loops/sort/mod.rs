@@ -293,13 +293,13 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     } else {
         (sorter.merged()?, 0)
     };
-    sorter.put("ret;".into());
+    sorter.body.out.instruction(crate::codegen::inst::PtxInst::Ret);
     let threads = sorter.threads;
     let steps = blocks.checked_mul(threads).ok_or(LoopsError::TooLarge)?;
     let registers = sorter.body.out.registers();
     // Its loops walk the line in shared memory (or stream fixed chunks in `BitonicMode::TopK`).
     let written = Written {
-        body: sorter.body.out.text,
+        body: sorter.body.out.finish(),
         registers,
         params,
         steps,
@@ -357,7 +357,7 @@ impl Sorter<'_> {
     }
 
     fn barrier(&mut self) {
-        self.put("bar.sync 0;".into());
+        self.body.out.instruction(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true });
     }
 
     /// Where the halves of shared memory start.
@@ -439,7 +439,7 @@ impl Sorter<'_> {
         for Moved { inside: (at, count), buffer, shared } in elements {
             let next = self.body.out.label();
             let outside = self.p("setp.ge.u32", &[at, count]);
-            self.put(format!("@{outside} bra {next};"));
+            self.body.out.branch(next.as_ref(), Some((outside.as_ref(), false)));
             for tensor in 0..self.sort.of.len() {
                 let (ty, base) = (self.sort.of[tensor], self.body.outputs[tensor].clone());
                 let from = self.shared(half, &shared.0, tensor, shared.1);
@@ -448,7 +448,7 @@ impl Sorter<'_> {
                 let to = place(&to, (buffer.1 * ty.bytes()) as i64);
                 self.put(format!("st.global.{} {to}, {element};", moved_as(ty)));
             }
-            self.put(format!("{next}:"));
+            self.body.out.mark_label(next.as_ref());
         }
     }
 
@@ -515,14 +515,14 @@ impl Sorter<'_> {
         let first = self.v("mul.lo.u32", &[&self.thread.clone(), &OWN.to_string()]);
         let own_end = self.v("add.u32", &[&first, &OWN.to_string()]);
         let again = self.body.out.label();
-        self.put(format!("{again}:"));
+        self.body.out.mark_label(again.as_ref());
         let at = self.own(&first);
         let both = self.v("shl.b32", &[&width, "1"]);
         let below = self.v("sub.u32", &[&both, "1"]);
         let above = self.v("not.b32", &[&below]);
         // The first passes have several pairs of runs for a thread.
         let (next_pair, done) = (self.body.out.label(), self.body.out.label());
-        self.put(format!("{next_pair}:"));
+        self.body.out.mark_label(next_pair.as_ref());
         let start = self.v("and.b32", &[&at, &above]);
         let end = match &one {
             Some(run) => run.count.clone(),
@@ -536,15 +536,15 @@ impl Sorter<'_> {
         let bound = self.v("min.u32", &[&next, &own_end]);
         let stop = self.v("min.u32", &[&bound, &end]);
         let nothing = self.p("setp.ge.u32", &[&at, &stop]);
-        self.put(format!("@{nothing} bra {done};"));
+        self.body.out.branch(done.as_ref(), Some((nothing.as_ref(), false)));
         let middle = self.v("add.u32", &[&start, &width]);
         let [middle, end] = [&middle, &next].map(|at| self.v("min.u32", &[at, &end]));
         self.merge([&halves[0], &halves[1]], [&start, &middle, &end], (&at, &stop), &width)?;
-        self.put(format!("{done}:"));
+        self.body.out.mark_label(done.as_ref());
         if 2 * from < OWN {
             self.set(&at, &bound);
             let more = self.p("setp.lt.u32", &[&at, &own_end]);
-            self.put(format!("@{more} bra {next_pair};"));
+            self.body.out.branch(next_pair.as_ref(), Some((more.as_ref(), false)));
         }
         self.barrier();
         let old = self.own(&halves[0]);
@@ -553,7 +553,7 @@ impl Sorter<'_> {
         if 2 * from < to {
             self.set(&width, &both);
             let more = self.p("setp.lt.u32", &[&width, &to.to_string()]);
-            self.put(format!("@{more} bra {again};"));
+            self.body.out.branch(again.as_ref(), Some((more.as_ref(), false)));
         }
 
         let elements = match &one {
@@ -638,8 +638,8 @@ impl Sorter<'_> {
         let other = self.v("sub.u32", &[&top, "1"]);
         let (again, found) = (self.body.out.label(), self.body.out.label());
         let is_start = self.p("setp.eq.u32", &[&before, "0"]);
-        self.put(format!("@{is_start} bra {found};"));
-        self.put(format!("{again}:"));
+        self.body.out.branch(found.as_ref(), Some((is_start.as_ref(), false)));
+        self.body.out.mark_label(again.as_ref());
         {
             let both = self.v("add.u32", &[&low, &high]);
             let mid = self.v("shr.u32", &[&both, "1"]);
@@ -658,9 +658,9 @@ impl Sorter<'_> {
             self.set(&high, &lowered);
             self.put(format!("shr.u32 {left}, {left}, 1;"));
             let more = self.p("setp.ne.u32", &[&left, "0"]);
-            self.put(format!("@{more} bra {again};"));
+            self.body.out.branch(again.as_ref(), Some((more.as_ref(), false)));
         }
-        self.put(format!("{found}:"));
+        self.body.out.mark_label(found.as_ref());
 
         let one = self.v("add.u32", &[start, &low]);
         let two = self.v("sub.u32", &[&top, &low]);
@@ -669,7 +669,7 @@ impl Sorter<'_> {
             self.heads(from, &at)
         });
         let again = self.body.out.label();
-        self.put(format!("{again}:"));
+        self.body.out.mark_label(again.as_ref());
         let has_one = self.p("setp.lt.u32", &[&one, middle]);
         let has_two = self.p("setp.lt.u32", &[&two, end]);
         let is_after = self.before(&heads[1], &heads[0])?;
@@ -704,7 +704,7 @@ impl Sorter<'_> {
         }
         self.put(format!("add.u32 {at}, {at}, 1;"));
         let more = self.p("setp.lt.u32", &[at, stop]);
-        self.put(format!("@{more} bra {again};"));
+        self.body.out.branch(again.as_ref(), Some((more.as_ref(), false)));
         Ok(())
     }
 
@@ -745,7 +745,7 @@ impl Sorter<'_> {
         let cuts = [cuts, place(&first_half, (2 * tile * sort.bytes() + 8) as i64)];
         let found = self.body.out.label();
         let others = self.p("setp.ge.u32", &[&self.thread.clone(), "32"]);
-        self.put(format!("@{others} bra {found};"));
+        self.body.out.branch(found.as_ref(), Some((others.as_ref(), false)));
         let is_start = self.p("setp.lt.u32", &[&self.thread.clone(), &PLACES.to_string()]);
         let at = self.select_index(&start, &stop, &is_start);
         let low = self.cut([&first, &second], [&one, &two], &at, &is_start)?;
@@ -754,7 +754,7 @@ impl Sorter<'_> {
             let is = self.p("setp.eq.u32", &[&self.thread.clone(), &lane.to_string()]);
             self.put(format!("@{is} st.shared.{bits} {to}, {low};"));
         }
-        self.put(format!("{found}:"));
+        self.body.out.mark_label(found.as_ref());
         self.barrier();
         let cuts = cuts.map(|from| self.body.out.op(self.body.bank(), &format!("ld.shared.{bits}"), &[&from]));
 
@@ -785,12 +785,12 @@ impl Sorter<'_> {
         let stop = self.v("min.u32", &[&stop, &count]);
         let nothing = self.p("setp.ge.u32", &[&at, &stop]);
         let done = self.body.out.label();
-        self.put(format!("@{nothing} bra {done};"));
+        self.body.out.branch(done.as_ref(), Some((nothing.as_ref(), false)));
         let start = self.own("0");
         // The shorter run of a tile, by which it is found where an element goes, is half of it at most.
         let most = (tile / 2).to_string();
         self.merge([&first_half, &second_half], [&start, &own, &count], (&at, &stop), &most)?;
-        self.put(format!("{done}:"));
+        self.body.out.mark_label(done.as_ref());
         self.barrier();
         let elements = self.side_by_side(&out, &count, tile.min(keep));
         self.give(&second_half, &elements);

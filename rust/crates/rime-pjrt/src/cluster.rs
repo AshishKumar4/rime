@@ -75,6 +75,27 @@ impl Topology {
         }
     }
 
+    /// Translate slice-local device ordinals while preserving replica-major
+    /// assignment order. A flat origin counts devices. A two-coordinate
+    /// origin addresses a slice and an ordinal within it.
+    pub(crate) fn bind(&self, devices: &[i64], requested: &[i64], origin: &[i32]) -> Result<Vec<i64>, Error> {
+        let invalid = || Error::invalid(format!("computation origin {origin:?} is outside the topology"));
+        let offset = match origin {
+            [] => return Ok(requested.to_vec()),
+            [flat] => usize::try_from(*flat).map_err(|_| invalid())?,
+            [slice, local] => devices.iter().position(|&device| {
+                self.location(device).is_some_and(|at| (at.partition, at.ordinal) == (*slice, *local))
+            }).ok_or_else(invalid)?,
+            [slice, process, local] => devices.iter().position(|&device| {
+                self.location(device).is_some_and(|at| (at.partition, at.process, at.ordinal) == (*slice, *process, *local))
+            }).ok_or_else(invalid)?,
+            _ => return Err(invalid()),
+        };
+        requested.iter().map(|&id| {
+            usize::try_from(id).ok().and_then(|i| offset.checked_add(i)).and_then(|i| devices.get(i)).copied().ok_or_else(invalid)
+        }).collect()
+    }
+
     pub fn local(&self, device: i64) -> Result<usize, Error> {
         let at = self.location(device).ok_or_else(|| Error::not_found(format!("no device {device}")))?;
         if at.process != self.process {

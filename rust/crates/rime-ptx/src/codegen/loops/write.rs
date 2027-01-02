@@ -22,7 +22,7 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 pub(super) const VECTOR: u64 = 16;
 
 pub(super) struct Written {
-    pub(super) body: Vec<String>,
+    pub(super) body: Result<Vec<crate::codegen::inst::PtxStmt>, String>,
     pub(super) registers: Vec<PtxRegDecl>,
     /// The names of the parameters: a pointer to each input, then to each output.
     pub(super) params: Vec<String>,
@@ -1232,7 +1232,45 @@ fn part_turns(part: &Part, shares: &Shares, steps: u64) -> u64 {
 
 #[allow(dead_code)]
 pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
-    write_with_launch(loops, facts, device, LoopsLaunch::default())
+    write_with_launch(loops, facts, device, LoopsLaunch::default(), None)
+}
+
+/// Project each issuing group back to its source schedule tile. A fold
+/// shares one coordinate across its whole cooperative group. A vector
+/// must stay inside a tile even when the source maps x to columns.
+#[derive(Clone, Copy)]
+struct Coordinate {
+    threads: u64,
+    period: u64,
+    divisor: u64,
+}
+
+impl Coordinate {
+    fn emit(self, out: &mut Writer, cta: &str) -> String {
+        use crate::codegen::inst::{Axis, Imm, Operand, PtxInst, ScalarOp, SpecialReg};
+        if self.period <= self.divisor {
+            let zero = out.reg(Bank::B32);
+            out.instruction(PtxInst::Scalar {
+                op: ScalarOp::MovU32, dst: zero.as_str().into(), srcs: vec![Operand::Imm(Imm::Dec(0))],
+            });
+            return zero;
+        }
+        let mut emit = |bank, op, srcs| {
+            let dst = out.reg(bank);
+            out.instruction(PtxInst::Scalar { op, dst: dst.as_str().into(), srcs });
+            Operand::Reg(dst.as_str().into())
+        };
+        let number = |n| Operand::Imm(Imm::Dec(n));
+        let first = emit(Bank::B64, ScalarOp::MulWideU32, vec![Operand::Reg(cta.into()), number(self.threads)]);
+        let tid = emit(Bank::B32, ScalarOp::MovU32, vec![Operand::Special(SpecialReg::Tid(Axis::X))]);
+        let tid = emit(Bank::B64, ScalarOp::CvtU64U32, vec![tid]);
+        let step = emit(Bank::B64, ScalarOp::AddU64, vec![first, tid]);
+        let local = emit(Bank::B64, ScalarOp::RemU64, vec![step, number(self.period)]);
+        let x = emit(Bank::B64, ScalarOp::DivU64, vec![local, number(self.divisor)]);
+        let dst = out.reg(Bank::B32);
+        out.instruction(PtxInst::Scalar { op: ScalarOp::CvtU32U64, dst: dst.as_str().into(), srcs: vec![x] });
+        dst
+    }
 }
 
 pub(super) fn write_with_launch(
@@ -1240,8 +1278,29 @@ pub(super) fn write_with_launch(
     facts: &NvidiaTargetFacts,
     device: Parallelism,
     launch: LoopsLaunch,
+    tile: Option<super::tiled::TileX>,
 ) -> Result<Written, LoopsError> {
-    let shares = distribution(loops, device, true);
+    let mut scheduling = distribution(loops, device, true);
+    let mut coordinate = None;
+    if let Some(tile) = tile {
+        let part = &loops.parts[0];
+        let dim = part.dims.get(tile.axis).copied().unwrap_or(1);
+        let share = &mut scheduling[0];
+        if !share.folds && share.axis == Some(tile.axis)
+            && (!tile.step.is_multiple_of(share.lanes) || !dim.is_multiple_of(share.lanes))
+        {
+            *share = shares(part, loops, device, false, true);
+        }
+        let lanes = if !share.folds && share.axis == Some(tile.axis) { share.lanes } else { 1 };
+        let outer = part.dims[..tile.axis].iter().product::<u64>();
+        let period = share.threads / outer;
+        let divisor = (period / (dim / lanes)) * (tile.step.min(dim) / lanes);
+        let block = super::threads(share.threads);
+        if divisor != block || outer != 1 {
+            coordinate = Some(Coordinate { threads: block, period, divisor });
+        }
+    }
+    let shares = scheduling;
     let shared_bytes = shares
         .iter()
         .map(|s| {
@@ -1270,7 +1329,7 @@ pub(super) fn write_with_launch(
         wide,
         device.sums,
         facts,
-        launch,
+        (launch, coordinate),
     );
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -1294,7 +1353,7 @@ pub(super) fn write_with_launch(
         if first > done {
             // Those before the warp it starts at take no step.
             let before = body.below(&step, first);
-            body.out.put(format!("@{before} bra {end};"));
+            body.out.branch(end.as_ref(), Some((before.as_ref(), false)));
         }
         let last = first + shares.threads == steps;
         if !last {
@@ -1302,14 +1361,14 @@ pub(super) fn write_with_launch(
         }
         let own = if first == 0 { step.clone() } else { body.index_op("sub", &[&step, &first.to_string()]) };
         body.part(part, shares, &own, &end)?;
-        body.out.put(format!("{next}:"));
+        body.out.mark_label(next.as_ref());
         done = first + shares.threads;
     }
-    body.out.put(format!("{end}:"));
+    body.out.mark_label(end.as_ref());
     if launch.uses_pdl {
-        body.out.put("griddepcontrol.launch_dependents;".into());
+        body.out.instruction(crate::codegen::inst::PtxInst::LaunchDependents);
     }
-    body.out.put("ret;".into());
+    body.out.instruction(crate::codegen::inst::PtxInst::Ret);
     let registers = body.out.registers();
     // A thread takes one step of one part, or a vector of them, each element at a time where they are not aligned: for
     // each, it folds all the part's fold dimensions and goes over those after the fold, and tries again to combine each
@@ -1328,7 +1387,7 @@ pub(super) fn write_with_launch(
     if !fold_edges.is_empty() && !covers_results(loops) {
         fold_edges.clear();
     }
-    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges, shared_bytes })
+    Ok(Written { body: body.out.finish(), registers, params, steps, turns, fold_edges, shared_bytes })
 }
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
@@ -1382,18 +1441,18 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
             let next = body.out.label();
             if *first > 0 {
                 let before = body.below(&step, *first);
-                body.out.put(format!("@{before} bra {next};"));
+                body.out.branch(next.as_ref(), Some((before.as_ref(), false)));
             }
             body.leave_unless_below(&step, first + shares.threads, &next);
             let own = if *first == 0 { step.clone() } else { body.index_op("sub", &[&step, &first.to_string()]) };
             body.part(part, shares, &own, &next)?;
-            body.out.put(format!("{next}:"));
+            body.out.mark_label(next.as_ref());
         }
         if nth + 1 < phases.phases.len() {
-            body.out.put("bar.sync 0;".into());
+            body.out.instruction(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true });
         }
     }
-    body.out.put("ret;".into());
+    body.out.instruction(crate::codegen::inst::PtxInst::Ret);
     let registers = body.out.registers();
     // A thread takes a part of each phase, the most turns of any of them.
     let turns = phases
@@ -1405,7 +1464,7 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
         })
         .fold(0u64, u64::saturating_add);
     // All phases execute in one block.
-    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new(), shared_bytes: 0 })
+    Ok(Written { body: body.out.finish(), registers, params, steps, turns, fold_edges: Vec::new(), shared_bytes: 0 })
 }
 
 impl<'a> Body<'a> {
@@ -1426,22 +1485,22 @@ impl<'a> Body<'a> {
             wide,
             sums,
             facts,
-            LoopsLaunch::default(),
+            (LoopsLaunch::default(), None),
         )
     }
 
-    pub(super) fn new_with_launch(
+    fn new_with_launch(
         loops: &'a Loops,
         (inputs, outputs): (usize, usize),
         scalar_tys: &[Ty],
         wide: bool,
         sums: bool,
         facts: &NvidiaTargetFacts,
-        launch: LoopsLaunch,
+        (launch, coordinate): (LoopsLaunch, Option<Coordinate>),
     ) -> (Self, Vec<String>) {
         let mut out = Writer::new(facts.target_sm);
         if launch.uses_pdl {
-            out.put("griddepcontrol.wait;".into());
+            out.instruction(crate::codegen::inst::PtxInst::DependencyWait);
         }
         let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
@@ -1456,6 +1515,10 @@ impl<'a> Body<'a> {
             params.push(dyn_name.to_owned());
             let cta = out.reg(Bank::B32);
             out.put(format!("mov.u32 {cta}, %ctaid.x;"));
+            let cta = match coordinate {
+                Some(index) => index.emit(&mut out, &cta),
+                None => cta,
+            };
             let raw_hdr = out.reg(Bank::B64);
             out.put(format!("ld.param.u64 {raw_hdr}, [{dyn_name}];"));
             let mut hdr = out.op(Bank::B64, "cvta.to.global.u64", &[&raw_hdr]);
@@ -1521,12 +1584,12 @@ impl<'a> Body<'a> {
                 }
             };
             let active_lbl = out.label();
-            out.put(format!("@{active} bra {active_lbl};"));
+            out.branch(active_lbl.as_ref(), Some((active.as_ref(), false)));
             if launch.uses_pdl {
-                out.put("griddepcontrol.launch_dependents;".into());
+                out.instruction(crate::codegen::inst::PtxInst::LaunchDependents);
             }
-            out.put("ret;".into());
-            out.put(format!("{active_lbl}:"));
+            out.instruction(crate::codegen::inst::PtxInst::Ret);
+            out.mark_label(active_lbl.as_ref());
         }
         let mut pointer = |name: &String| {
             let at = out.reg(Bank::B64);
@@ -1630,7 +1693,7 @@ impl<'a> Body<'a> {
 
     pub(super) fn leave_unless_below(&mut self, at: &str, limit: u64, to: &str) {
         let inside = self.below(at, limit);
-        self.out.put(format!("@!{inside} bra {to};"));
+        self.out.branch(to.as_ref(), Some((inside.as_ref(), true)));
     }
 
     fn require_alignment(&mut self, base: &str, width: u64) {
@@ -1639,23 +1702,23 @@ impl<'a> Body<'a> {
     }
 
     fn branch_if_unaligned(&mut self, scalars: &str) {
-        self.unaligned_branches.push((self.out.text.len(), scalars.to_owned()));
+        self.unaligned_branches.push((self.out.position(), scalars.to_owned()));
     }
 
     /// Put the alignment predicate before the first use, once the actual
     /// vector instructions are known. A scalar operand cannot veto a
     /// naturally aligned load through a view of a different buffer.
     fn part(&mut self, part: &'a Part, shares: &Shares, step: &str, end: &str) -> Result<(), LoopsError> {
-        let first = self.out.text.len();
+        let first = self.out.position();
         self.part_code(part, shares, step, end)?;
         let branches = std::mem::take(&mut self.unaligned_branches);
         let alignment = std::mem::take(&mut self.alignment);
         if !branches.is_empty() && !alignment.is_empty() {
             let predicate = self.out.reg(Bank::Pred);
             for (idx, target) in branches.into_iter().rev() {
-                self.out.text.insert(idx, format!("@{predicate} bra {target};"));
+                self.out.branch_at(idx, &target, Some((&predicate, false)));
             }
-            let start = self.out.text.len();
+            let start = self.out.position();
             let mut by_width: BTreeMap<u64, String> = BTreeMap::new();
             for (base, width) in alignment {
                 by_width
@@ -1674,8 +1737,7 @@ impl<'a> Body<'a> {
             }
             let bits = bits.expect("non-empty alignment produces alignment bitmask");
             self.out.put(format!("setp.ne.u32 {predicate}, {bits}, 0;"));
-            let size = self.out.text.len() - start;
-            self.out.text[first..].rotate_right(size);
+            self.out.move_before(start, first);
         }
         Ok(())
     }
@@ -1775,7 +1837,7 @@ impl<'a> Body<'a> {
                 self.needs = needs_of(part, shares.axis, Some(0), lanes);
                 self.steps(1, lanes);
                 self.out.put(go_on.clone());
-                self.out.put(format!("{scalars}:"));
+                self.out.mark_label(scalars.as_ref());
                 self.known = vec![HashMap::new()];
             }
             self.vectors = false;
@@ -1791,7 +1853,7 @@ impl<'a> Body<'a> {
         let first = self.index_op("mul.lo", &[&own, &lanes.to_string()]);
         let is_whole = (rest > 0).then(|| self.below(&own, whole));
         if let Some(is_whole) = &is_whole {
-            self.out.put(format!("@!{is_whole} bra {scalars};"));
+            self.out.branch(scalars.as_ref(), Some((is_whole.as_ref(), true)));
         }
         self.branch_if_unaligned(&scalars);
         self.counters[kept - 1].clone_from(&first);
@@ -1802,7 +1864,7 @@ impl<'a> Body<'a> {
         self.steps(lanes, lanes);
         self.out.put(go_on.clone());
 
-        self.out.put(format!("{scalars}:"));
+        self.out.mark_label(scalars.as_ref());
         self.known = outside;
         self.vectors = false;
         self.lanes = 1;
@@ -1820,13 +1882,13 @@ impl<'a> Body<'a> {
         };
         let at = self.copy(self.bank(), &first);
         let again = self.out.label();
-        self.out.put(format!("{again}:"));
+        self.out.mark_label(again.as_ref());
         self.counters[kept - 1].clone_from(&at);
         self.steps(1, 1);
         let bits = if self.wide { 64 } else { 32 };
         self.out.put(format!("add.u{bits} {at}, {at}, 1;"));
         let more = self.out.op(Bank::Pred, &format!("setp.lt.u{bits}"), &[&at, &last]);
-        self.out.put(format!("@{more} bra {again};"));
+        self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
         self.out.put(go_on);
         Ok(())
     }
@@ -2255,8 +2317,8 @@ impl<'a> Body<'a> {
             self.fold_cache = cache;
             self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, fold_lanes);
             cache = self.fold_cache.take();
-            self.out.put(format!("bra {done};"));
-            self.out.put(format!("{scalars}:"));
+            self.out.branch(done.as_ref(), None);
+            self.out.mark_label(scalars.as_ref());
             self.known.clone_from(&before);
             self.vectors = false;
             self.lanes = 1;
@@ -2267,7 +2329,7 @@ impl<'a> Body<'a> {
             {
                 self.zero_init_fold_cache(c, None, s);
             }
-            self.out.put(format!("{done}:"));
+            self.out.mark_label(done.as_ref());
             self.known = before;
             self.fold_end(fold, stage.clone(), &banks, sums);
         }
@@ -2289,10 +2351,10 @@ impl<'a> Body<'a> {
         if let Some(Warp { lane, .. }) = &self.warp {
             let lane = lane.clone();
             let first = self.out.op(Bank::Pred, if self.wide { "setp.eq.u64" } else { "setp.eq.u32" }, &[&lane, "0"]);
-            self.out.put(format!("@!{first} bra {once};"));
+            self.out.branch(once.as_ref(), Some((first.as_ref(), true)));
         }
         self.stores_once(turns, count, live_cached_half_regs);
-        self.out.put(format!("{once}:"));
+        self.out.mark_label(once.as_ref());
         // What only the first thread of the warp worked out, the others have not.
         if self.warp.is_some() {
             self.known = before;
@@ -2374,9 +2436,7 @@ impl<'a> Body<'a> {
     fn emit_then_stores(&mut self, turns: &[bool], (then, first): (&[u64], usize), at: &str, count: u64) {
         self.then_counters((then, first), at);
         self.known.push(HashMap::new());
-        for (nth, store) in self.part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
-            self.store(nth, store, count);
-        }
+        self.turn_stores(turns, count);
         self.known.pop();
     }
 
@@ -2407,8 +2467,8 @@ impl<'a> Body<'a> {
             self.fold_cache = fold_cache;
             self.then_vectors(turns, &roots, (then, first), (&lane, lanes));
             self.fold_cache = None;
-            self.out.put(format!("bra {done};"));
-            self.out.put(format!("{scalars}:"));
+            self.out.branch(done.as_ref(), None);
+            self.out.mark_label(scalars.as_ref());
         }
         let at = self.copy(self.bank(), &start);
         if self.warp.is_some() && all > 0 && all <= by {
@@ -2419,7 +2479,7 @@ impl<'a> Body<'a> {
             });
             self.emit_then_stores(turns, (then, first), &at, count);
             if let Some(past) = past {
-                self.out.put(format!("{past}:"));
+                self.out.mark_label(past.as_ref());
             }
         } else {
             // What a turn loads may be what an earlier one stores only where an output is the memory of an input.
@@ -2432,16 +2492,16 @@ impl<'a> Body<'a> {
             if !covered {
                 let (again, past) = (self.out.label(), self.out.label());
                 self.leave_unless_below(&at, all, &past);
-                self.out.put(format!("{again}:"));
+                self.out.mark_label(again.as_ref());
                 self.emit_then_stores(turns, (then, first), &at, count);
                 let bits = if self.wide { 64 } else { 32 };
                 self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
                 let more = self.below(&at, all);
-                self.out.put(format!("@{more} bra {again};"));
-                self.out.put(format!("{past}:"));
+                self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
+                self.out.mark_label(past.as_ref());
             }
         }
-        self.out.put(format!("{done}:"));
+        self.out.mark_label(done.as_ref());
     }
 
     /// The steps of a vector along the last dimension after the fold, of those of extents `then` from `first` on: the
@@ -2552,7 +2612,7 @@ impl<'a> Body<'a> {
                     self.index_op("add", &[&at, &(full_turns * stride).to_string()])
                 };
                 self.emit_then_stores(turns, (then, first), &tail_at, lanes);
-                self.out.put(format!("{done_tail}:"));
+                self.out.mark_label(done_tail.as_ref());
             }
         } else if whole > 0 && whole <= group {
             let past = (whole < group).then(|| {
@@ -2562,7 +2622,7 @@ impl<'a> Body<'a> {
             });
             self.emit_then_stores(turns, (then, first), &at, lanes);
             if let Some(past) = past {
-                self.out.put(format!("{past}:"));
+                self.out.mark_label(past.as_ref());
             }
         } else {
             let stride = group * lanes;
@@ -2575,13 +2635,13 @@ impl<'a> Body<'a> {
             if !covered {
                 let (again, past) = (self.out.label(), self.out.label());
                 self.leave_unless_below(&at, whole * lanes, &past);
-                self.out.put(format!("{again}:"));
+                self.out.mark_label(again.as_ref());
                 self.emit_then_stores(turns, (then, first), &at, lanes);
                 let bits = if self.wide { 64 } else { 32 };
                 self.out.put(format!("add.u{bits} {at}, {at}, {stride};"));
                 let more = self.below(&at, whole * lanes);
-                self.out.put(format!("@{more} bra {again};"));
-                self.out.put(format!("{past}:"));
+                self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
+                self.out.mark_label(past.as_ref());
             }
         }
         if rest > 0 {
@@ -2592,7 +2652,7 @@ impl<'a> Body<'a> {
             self.lanes = 1;
             self.needs = needs_of(part, self.axis, None, 1);
             self.emit_then_stores(turns, (then, first), &at, 1);
-            self.out.put(format!("{past}:"));
+            self.out.mark_label(past.as_ref());
         }
         let (axis, saved_lanes, needs, folds, vectors, known) = around;
         (self.axis, self.lanes, self.needs, self.folds, self.vectors, self.known) =
@@ -2616,33 +2676,48 @@ impl<'a> Body<'a> {
         self.known.pop();
     }
 
+    /// Keep the old version of every aliased load used by this store group
+    /// in the current iteration scope, including index and predicate inputs.
+    fn preload_aliases(&mut self, active: impl Fn(&Self, usize) -> bool, count: u64) -> (Vec<bool>, u64) {
+        let part = self.part;
+        if self.loops.in_place.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let roots: Vec<_> = part.stores.iter().enumerate()
+            .filter(|(nth, _)| active(self, *nth))
+            .flat_map(|(_, store)| store.at.starts().into_iter().chain([store.of]).chain(store.when))
+            .collect();
+        let mut old = part.reached(&roots);
+        let mut cost = 0;
+        for (nth, (needed, node)) in old.iter_mut().zip(&part.nodes).enumerate() {
+            *needed &= matches!(node, Node::Load { input, .. }
+                if self.loops.in_place.iter().any(|(_, updated)| updated == input));
+            if *needed {
+                let steps = if self.needs[nth].axis { count } else { 1 };
+                cost += steps * live_half_regs(self.types[nth]);
+                for step in 0..steps {
+                    if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+                }
+            }
+        }
+        (old, cost)
+    }
+
+    fn turn_stores(&mut self, turns: &[bool], count: u64) {
+        self.preload_aliases(|_, nth| turns[nth], count);
+        for (nth, store) in self.part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
+            self.store(nth, store, count);
+        }
+    }
+
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
     /// `live_cached_half_regs` accounts for registers already held live across this block
     /// (`FoldCache` awaiting `after_fold` or tiled transpose SMEM-seeded loads).
     pub(super) fn stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         let part = self.part;
-        // 1. Mandatory preloads: every `in_place` input must be read before any store writes.
-        let in_place = |input: usize| self.loops.in_place.iter().any(|&(_, updated)| updated == input);
-        let mut preloaded = vec![false; part.nodes.len()];
-        let mut used_half_regs = live_cached_half_regs;
-        let old: Vec<usize> = part
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(nth, node)| {
-                let at_turns = self.needs[nth].fold || self.needs[nth].then;
-                (matches!(node, Node::Load { input, .. } if in_place(*input)) && !at_turns).then_some(nth)
-            })
-            .collect();
-        for nth in old {
-            preloaded[nth] = true;
-            let steps = if self.needs[nth].axis { count } else { 1 };
-            used_half_regs = used_half_regs.saturating_add(steps.saturating_mul(live_half_regs(self.types[nth])));
-            for step in 0..steps {
-                if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
-            }
-        }
-        // 2. Opportunistic latency-hiding preloads: overlap unconditional non-`Start` global loads
+        let (preloaded, cost) = self.preload_aliases(|_, nth| !turns[nth], count);
+        let mut used_half_regs = live_cached_half_regs.saturating_add(cost);
+        // Opportunistic latency-hiding preloads: overlap unconditional non-`Start` global loads
         //    across multi-input compute (e.g. `silu(gate) * up`) and multi-store parts (where PTX
         //    pointer aliasing otherwise prevents `ptxas` from hoisting later stores' loads above
         //    earlier stores), strictly bounded by `fold_reg_budget` to preserve occupancy.
@@ -2662,7 +2737,7 @@ impl<'a> Body<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(nth, node)| {
-                    if !reached[nth] || preloaded[nth] || self.needs[nth].fold || self.needs[nth].then {
+                    if !reached[nth] || preloaded.get(nth) == Some(&true) || self.needs[nth].fold || self.needs[nth].then {
                         return None;
                     }
                     let Node::Load { at, .. } = node else {
@@ -2842,11 +2917,7 @@ impl<'a> Body<'a> {
             unroll_stride,
             loads.as_deref().map(|l| (l, count)),
             |this, turn_at| this.then_counters((then, first), turn_at),
-            |this| {
-                for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
-                    this.store(nth, store, count);
-                }
-            },
+            |this| this.turn_stores(turns, count),
         );
     }
 
@@ -2857,7 +2928,7 @@ impl<'a> Body<'a> {
         };
         let (again, past) = (self.out.label(), self.out.label());
         self.leave_unless_below(at, limit, &past);
-        self.out.put(format!("{again}:"));
+        self.out.mark_label(again.as_ref());
         let ats: Vec<String> = (0..AHEAD)
             .map(|nth| if nth == 0 { at.to_owned() } else { self.index_op("add", &[at, &(nth * stride).to_string()]) })
             .collect();
@@ -2865,8 +2936,8 @@ impl<'a> Body<'a> {
         let bits = if self.wide { 64 } else { 32 };
         self.out.put(format!("add.u{bits} {at}, {at}, {};", AHEAD * stride));
         let more = self.below(at, limit);
-        self.out.put(format!("@{more} bra {again};"));
-        self.out.put(format!("{past}:"));
+        self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
+        self.out.mark_label(past.as_ref());
     }
 
     /// Turns after the fold [`AHEAD`] at a time, while that many are left before `all`, from the counter `at` on by
@@ -2955,14 +3026,14 @@ impl<'a> Body<'a> {
                     self.fold_once(fold, stage.clone(), banks, sums, lanes);
                     self.known.pop();
                     if let Some(else_tail) = else_tail {
-                        self.out.put(format!("bra {done_tail};"));
-                        self.out.put(format!("{else_tail}:"));
+                        self.out.branch(done_tail.as_ref(), None);
+                        self.out.mark_label(else_tail.as_ref());
                         if let Some(cache) = self.fold_cache.take() {
                             self.zero_init_fold_cache(&cache, Some(full_turns), stage_idx);
                             self.fold_cache = Some(cache);
                         }
                     }
-                    self.out.put(format!("{done_tail}:"));
+                    self.out.mark_label(done_tail.as_ref());
                 }
                 return;
             }
@@ -2986,7 +3057,7 @@ impl<'a> Body<'a> {
                 _ => (self.copy(self.bank(), "0"), 1, None),
             };
             let again = self.out.label();
-            self.out.put(format!("{again}:"));
+            self.out.mark_label(again.as_ref());
             self.counters[own + nth].clone_from(&at);
             open.push((at, again, *extent, by, past));
         }
@@ -3011,7 +3082,7 @@ impl<'a> Body<'a> {
                             });
                             self.fold_once(fold, stage.clone(), banks, sums, steps);
                             if let Some(past) = past {
-                                self.out.put(format!("{past}:"));
+                                self.out.mark_label(past.as_ref());
                             }
                         } else {
                             let stride = group * by;
@@ -3021,12 +3092,12 @@ impl<'a> Body<'a> {
                             if !ahead_loop_covers_all(stride, end) {
                                 let (again, past) = (self.out.label(), self.out.label());
                                 self.leave_unless_below(&at, end, &past);
-                                self.out.put(format!("{again}:"));
+                                self.out.mark_label(again.as_ref());
                                 self.fold_once(fold, stage.clone(), banks, sums, steps);
                                 self.out.put(format!("add.u{bits} {at}, {at}, {stride};"));
                                 let more = self.below(&at, end);
-                                self.out.put(format!("@{more} bra {again};"));
-                                self.out.put(format!("{past}:"));
+                                self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
+                                self.out.mark_label(past.as_ref());
                             }
                         }
                         if rest > 0 {
@@ -3043,7 +3114,7 @@ impl<'a> Body<'a> {
                                 std::mem::replace(&mut self.needs, needs_of(self.part, self.axis, held_from, 1));
                             self.fold_once(fold, stage.clone(), banks, sums, 1);
                             (self.vectors, self.lanes, self.needs) = (vectors, saved_lanes, saved_needs);
-                            self.out.put(format!("{past}:"));
+                            self.out.mark_label(past.as_ref());
                         }
                     }
                     _ => {
@@ -3057,12 +3128,12 @@ impl<'a> Body<'a> {
                         if !ahead_loop_covers_all(by, end) {
                             let (again, past) = (self.out.label(), self.out.label());
                             self.leave_unless_below(&at, end, &past);
-                            self.out.put(format!("{again}:"));
+                            self.out.mark_label(again.as_ref());
                             self.fold_once(fold, stage.clone(), banks, sums, steps);
                             self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
                             let more = self.below(&at, end);
-                            self.out.put(format!("@{more} bra {again};"));
-                            self.out.put(format!("{past}:"));
+                            self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
+                            self.out.mark_label(past.as_ref());
                         }
                         if rest > 0 {
                             // The counter is where the last vector ended.
@@ -3077,9 +3148,9 @@ impl<'a> Body<'a> {
         for (at, again, extent, by, past) in open.into_iter().rev() {
             self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
             let more = self.below(&at, extent);
-            self.out.put(format!("@{more} bra {again};"));
+            self.out.branch(again.as_ref(), Some((more.as_ref(), false)));
             if let Some(past) = past {
-                self.out.put(format!("{past}:"));
+                self.out.mark_label(past.as_ref());
             }
         }
     }
@@ -3228,16 +3299,16 @@ impl<'a> Body<'a> {
         let w_slot = self.out.op(Bank::B32, "mad.lo.u32", &[&wid, "8", &smem_base]);
         let is_wlane0 = self.out.op(Bank::Pred, "setp.eq.u32", &[&wlane, "0"]);
         let skip_st = self.out.label();
-        self.out.put(format!("@!{is_wlane0} bra {skip_st};"));
+        self.out.branch(skip_st.as_ref(), Some((is_wlane0.as_ref(), true)));
         for (k, (sum, bank)) in sums.iter().zip(banks).enumerate() {
             self.store_smem(*bank, &w_slot, (k as i64) * 64, &sum[0]);
         }
-        self.out.put(format!("{skip_st}:"));
-        self.out.put("bar.sync 0;".into());
+        self.out.mark_label(skip_st.as_ref());
+        self.out.instruction(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true });
 
         let is_warp0 = self.out.op(Bank::Pred, "setp.eq.u32", &[&wid, "0"]);
         let skip_w0 = self.out.label();
-        self.out.put(format!("@!{is_warp0} bra {skip_w0};"));
+        self.out.branch(skip_w0.as_ref(), Some((is_warp0.as_ref(), true)));
         let clamped = self.out.op(Bank::B32, "and.b32", &[&wlane, "7"]);
         let r_slot = self.out.op(Bank::B32, "mad.lo.u32", &[&clamped, "8", &smem_base]);
         let mut w0_sums: Vec<Vec<String>> = Vec::with_capacity(sums.len());
@@ -3246,13 +3317,13 @@ impl<'a> Body<'a> {
         }
         self.join_butterfly(fold, stage.clone(), banks, &w0_sums, &[4, 2, 1]);
         let skip_bcast = self.out.label();
-        self.out.put(format!("@!{is_wlane0} bra {skip_bcast};"));
+        self.out.branch(skip_bcast.as_ref(), Some((is_wlane0.as_ref(), true)));
         for (k, (sum, bank)) in w0_sums.iter().zip(banks).enumerate() {
             self.store_smem(*bank, &smem_base, (bcast_base + (k as u64) * 8) as i64, &sum[0]);
         }
-        self.out.put(format!("{skip_bcast}:"));
-        self.out.put(format!("{skip_w0}:"));
-        self.out.put("bar.sync 0;".into());
+        self.out.mark_label(skip_bcast.as_ref());
+        self.out.mark_label(skip_w0.as_ref());
+        self.out.instruction(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true });
 
         for (k, (sum, bank)) in sums.iter().zip(banks).enumerate() {
             let val = self.load_smem(*bank, &smem_base, (bcast_base + (k as u64) * 8) as i64);
@@ -3316,6 +3387,7 @@ impl<'a> Body<'a> {
             }
         }
         if stage.start == 0 {
+            self.preload_aliases(|this, nth| this.fold_stores[nth], count);
             for (nth, store) in self.part.stores.iter().enumerate() {
                 if self.fold_stores[nth] {
                     self.store(nth, store, count);
@@ -3727,7 +3799,7 @@ impl<'a> Body<'a> {
             if let Some(by) = exclusive {
                 if let Some(predicate) = guard.take() {
                     let skip = self.out.label();
-                    self.out.put(format!("@!{predicate} bra {skip};"));
+                    self.out.branch(skip.as_ref(), Some((predicate.as_ref(), true)));
                     done = Some(skip);
                 }
                 let old = if vectors { self.load_vector(ty, &to, per) } else { vec![self.load_element(ty, &to)] };
@@ -3789,7 +3861,7 @@ impl<'a> Body<'a> {
             };
             self.out.put(guard.map_or(statement.clone(), |guard| format!("@{guard} {statement}")));
             if let Some(skip) = done {
-                self.out.put(format!("{skip}:"));
+                self.out.mark_label(skip.as_ref());
             }
             step += elements;
         }
@@ -3801,16 +3873,16 @@ impl<'a> Body<'a> {
         let (bank, bits) = if ty.bytes() == 8 { (Bank::B64, 64) } else { (Bank::B32, 32) };
         let (again, done) = (self.out.label(), self.out.label());
         if let Some(guard) = guard {
-            self.out.put(format!("@!{guard} bra {done};"));
+            self.out.branch(done.as_ref(), Some((guard, true)));
         }
         let old = self.out.op(bank, &format!("ld.global.b{bits}"), &[to]);
-        self.out.put(format!("{again}:"));
+        self.out.mark_label(again.as_ref());
         let new = self.out.binary(by, ty, &old, val);
         let found = self.out.op(bank, &format!("atom.global.cas.b{bits}"), &[to, &old, &new]);
         let other = self.out.op(Bank::Pred, &format!("setp.ne.u{bits}"), &[&found, &old]);
         self.set(bank, &old, &found);
-        self.out.put(format!("@{other} bra {again};"));
-        self.out.put(format!("{done}:"));
+        self.out.branch(again.as_ref(), Some((other.as_ref(), false)));
+        self.out.mark_label(done.as_ref());
     }
 
     /// The words that hold `values` side by side.

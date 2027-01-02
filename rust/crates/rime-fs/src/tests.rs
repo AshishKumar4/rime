@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::{
-    FsError, PrivateTempDir, TMP_SEQ, file_matches_bytes, normalize_root_anchor, read_regular_file,
+    FsError, TMP_SEQ, file_matches_bytes, normalize_root_anchor, read_regular_file,
     split_relative_entry_path,
 };
 #[cfg(not(miri))]
 use crate::{
-    ensure_regular_durable_under, exists_regular_under, matches_regular_under,
+    PrivateTempDir, ensure_regular_durable_under, exists_regular_under, matches_regular_under,
     read_regular_nofollow, read_regular_under, write_atomic_nofollow, write_atomic_under,
 };
 
@@ -60,13 +60,52 @@ fn path_validation_and_root_normalization_rejects_traversal_and_separators() {
 }
 
 #[test]
-fn read_regular_file_enforces_size_bounds_and_private_temp_dir_drops_cleanly() {
+fn read_regular_file_enforces_size_bounds() {
+    let p = test_root("read_regular");
+    std::fs::create_dir_all(&p).unwrap();
+    let sample = p.join("sample.bin");
+    let payload = b"bounded-reader-payload-0123456789";
+    std::fs::write(&sample, payload).unwrap();
+    let f1 = std::fs::File::open(&sample).unwrap();
+    assert_eq!(read_regular_file(f1, Some(payload.len())).unwrap(), payload);
+    let f2 = std::fs::File::open(&sample).unwrap();
+    assert!(matches!(
+        read_regular_file(f2, Some(payload.len() - 1)),
+        Err(FsError::Refused(_))
+    ));
+    // Streaming byte-match checks exact equality, interior mismatch, shorter, and longer
+    // payloads across multiple stack-buffer chunks without allocating a full-file copy.
+    let large: Vec<u8> = (0..(40 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+    let large_path = p.join("large.bin");
+    std::fs::write(&large_path, &large).unwrap();
+    assert!(file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &large).unwrap());
+    let mut flipped = large.clone();
+    flipped[20_000] ^= 0x01;
+    assert!(!file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &flipped).unwrap());
+    assert!(
+        !file_matches_bytes(
+            std::fs::File::open(&large_path).unwrap(),
+            &large[..large.len() - 1]
+        )
+        .unwrap()
+    );
+    let mut longer = large.clone();
+    longer.push(0x55);
+    assert!(!file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &longer).unwrap());
+    std::fs::remove_dir_all(&p).unwrap();
+}
+
+// Miri has no descriptor-relative directory syscalls. Native CI exercises
+// those against the OS, including replacement of a pinned directory.
+#[cfg(not(miri))]
+#[test]
+fn private_directory_drops_only_its_own_contents() {
     let scratch = test_root("priv_tmp");
     let created_path = {
         let tmp_dir = PrivateTempDir::new_in(&scratch, "dew-tool").unwrap();
         let p = tmp_dir.path().to_path_buf();
         assert!(p.is_dir());
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
@@ -74,35 +113,7 @@ fn read_regular_file_enforces_size_bounds_and_private_temp_dir_drops_cleanly() {
                 0o700
             );
         }
-        let sample = p.join("sample.bin");
-        let payload = b"bounded-reader-payload-0123456789";
-        std::fs::write(&sample, payload).unwrap();
-        let f1 = std::fs::File::open(&sample).unwrap();
-        assert_eq!(read_regular_file(f1, Some(payload.len())).unwrap(), payload);
-        let f2 = std::fs::File::open(&sample).unwrap();
-        assert!(matches!(
-            read_regular_file(f2, Some(payload.len() - 1)),
-            Err(FsError::Refused(_))
-        ));
-        // Streaming byte-match checks exact equality, interior mismatch, shorter, and longer
-        // payloads across multiple stack-buffer chunks without allocating a full-file copy.
-        let large: Vec<u8> = (0..(40 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
-        let large_path = p.join("large.bin");
-        std::fs::write(&large_path, &large).unwrap();
-        assert!(file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &large).unwrap());
-        let mut flipped = large.clone();
-        flipped[20_000] ^= 0x01;
-        assert!(!file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &flipped).unwrap());
-        assert!(
-            !file_matches_bytes(
-                std::fs::File::open(&large_path).unwrap(),
-                &large[..large.len() - 1]
-            )
-            .unwrap()
-        );
-        let mut longer = large.clone();
-        longer.push(0x55);
-        assert!(!file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &longer).unwrap());
+        std::fs::write(p.join("inside"), b"private").unwrap();
         p
     };
     assert!(
@@ -113,6 +124,13 @@ fn read_regular_file_enforces_size_bounds_and_private_temp_dir_drops_cleanly() {
         PrivateTempDir::new_in(&scratch, "../bad"),
         Err(FsError::Refused(_))
     ));
+    let owned = PrivateTempDir::new_in(&scratch, "tool").unwrap();
+    let path = owned.path().to_owned();
+    std::fs::rename(&path, scratch.join("moved")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("unrelated"), b"keep").unwrap();
+    drop(owned);
+    assert_eq!(std::fs::read(path.join("unrelated")).unwrap(), b"keep");
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

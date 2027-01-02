@@ -270,7 +270,10 @@ pub fn certify_kernel_turning<P>(
     };
     #[cfg(miri)]
     let known_defects = Vec::new();
+    let emission = crate::codegen::ir::Emission::bind(&symbol, module.target_sm, &formal_abi)
+        .map_err(EmitError::<P>::Internal)?;
     Ok(GeneratedKernel {
+        emission,
         symbol,
         emitter,
         plan,

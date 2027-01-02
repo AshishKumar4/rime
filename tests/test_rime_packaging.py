@@ -174,3 +174,55 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
     assert after["names"]["derive_config_key"] != before["names"]["derive_config_key"]
     assert after["files"] == before["files"]
 
+    # Exercise the inventory used by the build script and wheel under a
+    # source-only dependency change, including modules with no public name.
+    compiler, algebra = "RIME_SOURCE_DIGEST", "RIME_ALGEBRA_SOURCE_DIGEST"
+    inventory = parts._Sources(copied)
+    for crate, module in [
+        ("rime-cute", "lib"), ("rime-fusion", "lib"), ("rime-pjrt", "lib"), ("rime-graph", "lib"),
+        ("rime-py", "stated_py"), ("rime-py", "hooks_py"), ("rime-py", "plan_py"),
+    ]:
+        previous = inventory.generated(compiler), inventory.generated(algebra)
+        path = copied / "rust" / "crates" / crate / "src" / f"{module}.rs"
+        path.write_bytes(path.read_bytes() + b"\n")
+        assert inventory.generated(compiler) != previous[0]
+        assert (inventory.generated(algebra) != previous[1]) == (module == "stated_py")
+
+
+def test_optional_cuda_registration_preserves_import_and_abi_errors(monkeypatch) -> None:
+    import importlib.util
+    from types import SimpleNamespace
+
+    import pytest
+
+    path = ROOT / "rust/packaging/rime/_pjrt_cuda.py"
+    spec = importlib.util.spec_from_file_location("_plugin", path)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    calls = []
+    xla = SimpleNamespace(
+        register_custom_type_handler=lambda *args: calls.append(args),
+        register_custom_call_handler=lambda *args: calls.append(args),
+    )
+    support = SimpleNamespace(import_from_plugin=lambda *_: None)
+    monkeypatch.setitem(sys.modules, "jax._src.lib", SimpleNamespace(xla_client=xla))
+    monkeypatch.setitem(sys.modules, "jaxlib", SimpleNamespace(plugin_support=support))
+    monkeypatch.setattr(plugin, "find_spec", lambda _: None)
+    plugin._wire_ffi_extensions(object())
+    assert len(calls) == 2
+    calls.clear()
+    monkeypatch.setattr(plugin, "find_spec", lambda _: object())
+    with pytest.raises(ImportError):
+        plugin._wire_ffi_extensions(object())
+    assert not calls
+
+    failure = RuntimeError("extension initialization")
+
+    def broken(*args):
+        raise failure
+
+    support.import_from_plugin = broken
+    with pytest.raises(RuntimeError) as caught:
+        plugin._wire_ffi_extensions(object())
+    assert caught.value is failure
+    assert not calls

@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
 use crate::abi::types::*;
 use crate::compile::{Action, Compiled, Step};
 use crate::program::{Composite, CustomCall, CustomConfig, FfiAttr, Op, Shape};
-use crate::{Code, Error};
+use crate::{Code, Element, Error};
 
 /// Device scratch allocator hook supplied by GPU backends (`cuMemAllocFromPoolAsync` /
 /// `cuMemFreeAsync` on the active execution stream).
@@ -173,7 +173,6 @@ const fn typed_handler_command_buffer_compatible(
     (traits & COMMAND_BUFFER_COMPATIBLE) != 0
         && bundle.prepare.is_none()
         && bundle.initialize.is_none()
-        && bundle.record.is_none()
 }
 
 /// Whether `target` is registered in this process for the selected backend (`is_gpu`) as typed FFI
@@ -189,7 +188,7 @@ pub fn is_registered(target: &str, typed: bool, is_gpu: bool) -> bool {
 }
 
 /// Whether `target` is registered on the GPU FFI platform with `COMMAND_BUFFER_COMPATIBLE` and an
-/// execute-only handler bundle (no `prepare`/`initialize`/`record` host stages).
+/// a traceable handler bundle (no per-execution prepare or initialize stages).
 pub fn is_gpu_command_buffer_compatible(target: &str) -> bool {
     let reg = HANDLER_REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
     reg.typed
@@ -241,11 +240,61 @@ unsafe impl Send for SendPtr {}
 // SAFETY: same as `Send`.
 unsafe impl Sync for SendPtr {}
 
+/// Named PJRT execution options carrying live bounded work. The shape
+/// extents and per-stage launch geometry remain owned by the executable.
+#[derive(Default)]
+pub struct Workload {
+    pub rows: Option<Vec<[u32; 3]>>,
+    pub decode_steps: Option<u32>,
+    pub loop_passes: Option<u32>,
+    pub early_exit: Option<u32>,
+    pub branch_selector: Option<u32>,
+    pub moe_counts: Option<[u32; 2]>,
+}
+
+impl Workload {
+    fn read(attrs: &[(String, FfiAttr)]) -> Result<Option<Self>, Error> {
+        use crate::program::WorkField;
+        let mut workload = None;
+        for (name, value) in attrs {
+            let Some(field) = WorkField::parse(name)? else { continue };
+            let work = workload.get_or_insert_with(Self::default);
+            let bad = || Error::invalid(format!("invalid {name}"));
+            let word = |bytes: [u8; 8]| u32::try_from(i64::from_le_bytes(bytes)).map_err(|_| bad());
+            let scalar = || match value {
+                FfiAttr::Scalar { element: Element::S64, bytes } => word(bytes.as_slice().try_into().map_err(|_| bad())?),
+                _ => Err(bad()),
+            };
+            let list = || {
+                let FfiAttr::Array { element: Element::S64, count, bytes } = value else { return Err(bad()) };
+                let (words, tail) = bytes.as_chunks::<8>();
+                if !tail.is_empty() || words.len() != *count { return Err(bad()); }
+                words.iter().copied().map(word).collect::<Result<Vec<_>, _>>()
+            };
+            match field {
+                WorkField::DecodeSteps => work.decode_steps = Some(scalar()?),
+                WorkField::LoopPasses => work.loop_passes = Some(scalar()?),
+                WorkField::EarlyExit => work.early_exit = Some(scalar()?),
+                WorkField::BranchSelector => work.branch_selector = Some(scalar()?),
+                WorkField::MoeCounts => work.moe_counts = Some(list()?.try_into().map_err(|_| bad())?),
+                WorkField::Rows => {
+                    let values = list()?;
+                    let (rows, tail) = values.as_chunks::<3>();
+                    if !tail.is_empty() { return Err(bad()); }
+                    work.rows = Some(rows.to_vec());
+                }
+            }
+        }
+        Ok(workload)
+    }
+}
+
 /// Per-execution opaque FFI context holding `PJRT_FFI_UserData` entries and optional
 /// per-execution custom options (`XLA_FFI_CustomOptions_Get`).
 pub struct ExecutionContext {
     user_data: Mutex<HashMap<i64, SendPtr>>,
     custom_options: Option<Arc<EncodedAttrs>>,
+    pub workload: Option<Workload>,
 }
 
 impl Default for ExecutionContext {
@@ -256,7 +305,7 @@ impl Default for ExecutionContext {
 
 impl ExecutionContext {
     pub fn new() -> Self {
-        Self { user_data: Mutex::default(), custom_options: None }
+        Self { user_data: Mutex::default(), custom_options: None, workload: None }
     }
 
     pub(crate) fn insert_user_data(&self, type_id: i64, data: *mut c_void) -> Result<(), Error> {
@@ -279,23 +328,22 @@ impl ExecutionContext {
     }
 
     pub(crate) fn with_custom_options(&self, options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
-        let mut sorted = options;
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let encoded = EncodedAttrs::try_new(&sorted)?;
-        let map = self.user_data.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Ok(Arc::new(Self {
-            user_data: Mutex::new(map),
-            custom_options: Some(Arc::new(encoded)),
-        }))
+        Self::with_data(options, self.user_data.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
-    pub(crate) fn from_custom_options(options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
-        let mut sorted = options;
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let encoded = EncodedAttrs::try_new(&sorted)?;
+    pub fn from_custom_options(options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
+        Self::with_data(options, HashMap::new())
+    }
+
+    fn with_data(mut options: Vec<(String, FfiAttr)>, data: HashMap<i64, SendPtr>) -> Result<Arc<Self>, Error> {
+        options.sort_by(|a, b| a.0.cmp(&b.0));
+        if options.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::invalid("duplicate execution option"));
+        }
         Ok(Arc::new(Self {
-            user_data: Mutex::default(),
-            custom_options: Some(Arc::new(encoded)),
+            user_data: Mutex::new(data),
+            workload: Workload::read(&options)?,
+            custom_options: Some(Arc::new(EncodedAttrs::try_new(&options)?)),
         }))
     }
 }
@@ -1257,10 +1305,7 @@ struct BufferMeta {
 }
 
 impl BufferMeta {
-    fn from_shape(shape: &Shape, is_token: bool, logical_dims: Option<&[u64]>) -> Self {
-        if is_token {
-            return Self { dtype: XLA_FFI_DataType_TOKEN, dims: Box::new([]), bytes: 0 };
-        }
+    fn from_shape(shape: &Shape, logical_dims: Option<&[u64]>) -> Self {
         let dims: Vec<i64> = logical_dims.unwrap_or(&shape.dims).iter().map(|&d| d as i64).collect();
         Self { dtype: shape.element.xla_ffi_dtype(), dims: dims.into_boxed_slice(), bytes: shape.bytes() }
     }
@@ -1282,6 +1327,7 @@ enum ResolvedHandler {
 }
 
 struct CallEnv<'a> {
+    recording: bool,
     device_ordinal: i32,
     run_id: i64,
     stream: Option<*mut c_void>,
@@ -1291,6 +1337,8 @@ struct CallEnv<'a> {
 
 /// Runtime environment for a GPU-stream FFI custom call invocation.
 pub struct GpuCall<'a> {
+    /// The stream is capturing a command buffer or updating a captured child.
+    pub recording: bool,
     pub device_ordinal: i32,
     pub run_id: i64,
     pub stream: *mut c_void,
@@ -1396,28 +1444,14 @@ pub(crate) fn instantiate(
     result_shapes: &[Shape],
     is_gpu: bool,
 ) -> Result<Arc<FfiInstance>, Error> {
-    if operand_shapes.len() != call.operand_tokens.len() || result_shapes.len() != call.result_tokens.len() {
-        return Err(Error::internal(format!("custom call `{}` operand/result shape mismatch", call.target)));
-    }
     let platform = FfiPlatform::from_is_gpu(is_gpu);
-    let operands: Vec<BufferMeta> = operand_shapes
-        .iter()
-        .zip(&call.operand_tokens)
-        .enumerate()
-        .map(|(i, (s, &tok))| {
-            let logical = call.operand_logical_dims.get(i).and_then(Option::as_deref);
-            BufferMeta::from_shape(s, tok, logical)
-        })
-        .collect();
-    let results: Vec<BufferMeta> = result_shapes
-        .iter()
-        .zip(&call.result_tokens)
-        .enumerate()
-        .map(|(i, (s, &tok))| {
-            let logical = call.result_logical_dims.get(i).and_then(Option::as_deref);
-            BufferMeta::from_shape(s, tok, logical)
-        })
-        .collect();
+    let describe = |shapes: &[Shape], dims: &[Option<Vec<u64>>]| -> Vec<BufferMeta> {
+        shapes.iter().enumerate().map(|(i, shape)| {
+            BufferMeta::from_shape(shape, dims.get(i).and_then(Option::as_deref))
+        }).collect()
+    };
+    let operands = describe(operand_shapes, &call.operand_logical_dims);
+    let results = describe(result_shapes, &call.result_logical_dims);
 
     if call.api_version == 4 {
         let registered = {
@@ -1542,8 +1576,7 @@ fn invoke_stage(
 
 impl FfiInstance {
     /// Whether this instantiated handler declared `COMMAND_BUFFER_COMPATIBLE` and runs purely via
-    /// its stream-ordered `execute` stage (no per-execution host `prepare`, `initialize`, or
-    /// custom `record` stages), so GPU backends may capture it directly into a CUDA child graph.
+    /// a stream-ordered record or execute stage, so GPU backends can capture a CUDA child graph.
     pub fn command_buffer_compatible(&self) -> bool {
         matches!(
             &self.handler,
@@ -1620,12 +1653,13 @@ impl FfiInstance {
                         &mut ret_bufs,
                     )?;
                 }
-                let execute = bundle
-                    .execute
-                    .ok_or_else(|| Error::internal(format!("FFI handler `{}` has no execute function", self.target)))?;
+                let (handler, stage) = match (env.recording, bundle.record) {
+                    (true, Some(record)) => (record, XLA_FFI_ExecutionStage_RECORD),
+                    _ => (bundle.execute.expect("required at registration"), XLA_FFI_ExecutionStage_EXECUTE),
+                };
                 invoke_stage(
-                    execute,
-                    XLA_FFI_ExecutionStage_EXECUTE,
+                    handler,
+                    stage,
                     &mut invoke_ctx,
                     attrs,
                     &mut arg_bufs,
@@ -1757,7 +1791,7 @@ impl FfiInstance {
                 }
             })
             .collect();
-        let env = CallEnv { device_ordinal, run_id, stream: None, scratch: None, exec_ctx };
+        let env = CallEnv { recording: false, device_ordinal, run_id, stream: None, scratch: None, exec_ctx };
         self.execute_raw(env, &input_ptrs, &output_ptrs)?;
         let mut outputs = Vec::with_capacity(self.results.len());
         for (staged, meta) in aligned_outputs.iter().zip(&self.results) {
@@ -1816,6 +1850,7 @@ impl FfiInstance {
         let input_ptrs: Vec<*mut c_void> = inputs.iter().copied().map(to_ptr).collect();
         let output_ptrs: Vec<*mut c_void> = outputs.iter().copied().map(to_ptr).collect();
         let env = CallEnv {
+            recording: call.recording,
             device_ordinal: call.device_ordinal,
             run_id: call.run_id,
             stream: Some(call.stream),
