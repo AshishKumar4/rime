@@ -979,10 +979,10 @@ fn build_vec_gqa_decode_kernel(
         body.emit(Line::scalar(Alu::SelpF32, &format!("%f_al{g}"), [vreg_op(&format!("%f_al{g}")), ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op("%p_pos")]));
         body.emit(Line::scalar(Alu::SelpF32, &format!("%f_p{g}"), [vreg_op(&format!("%f_p{g}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_pos")]));
         if let Some(p_kval) = kval_pred {
-            body.emit(Line::scalar(Alu::SelpF32, &format!("%f_al{g}"), [vreg_op(&format!("%f_al{g}")), ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(&p_kval)]));
-            body.emit(Line::scalar(Alu::SelpF32, &format!("%f_p{g}"), [vreg_op(&format!("%f_p{g}")), ins::Operand::Imm(ins::Imm::F32(0)), vreg_op(&p_kval)]));
+            body.emit(Line::scalar(Alu::SelpF32, &format!("%f_al{g}"), [vreg_op(&format!("%f_al{g}")), ins::Operand::Imm(ins::Imm::F32(0x3f800000)), vreg_op(p_kval)]));
+            body.emit(Line::scalar(Alu::SelpF32, &format!("%f_p{g}"), [vreg_op(&format!("%f_p{g}")), ins::Operand::Imm(ins::Imm::F32(0)), vreg_op(p_kval)]));
             body.emit(Line::scalar(Alu::FmaF32, &format!("%f_l{g}"), [vreg_op(&format!("%f_l{g}")), vreg_op(&format!("%f_al{g}")), vreg_op(&format!("%f_p{g}"))]));
-            body.emit(Line::scalar(Alu::SelpF32, &format!("%f_m{g}"), [vreg_op("%f_mnew"), vreg_op(&format!("%f_m{g}")), vreg_op(&p_kval)]));
+            body.emit(Line::scalar(Alu::SelpF32, &format!("%f_m{g}"), [vreg_op("%f_mnew"), vreg_op(&format!("%f_m{g}")), vreg_op(p_kval)]));
         } else {
             body.emit(Line::scalar(Alu::FmaF32, &format!("%f_l{g}"), [vreg_op(&format!("%f_l{g}")), vreg_op(&format!("%f_al{g}")), vreg_op(&format!("%f_p{g}"))]));
             body.emit(Line::scalar(Alu::MovF32, &format!("%f_m{g}"), [vreg_op("%f_mnew")]));

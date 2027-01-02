@@ -1060,7 +1060,7 @@ fn summed(
         }
         _ => (None, None),
     };
-    body.push(format!("setp.lt.u32 %hkq0, {col}, {cols};"));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%hkq0", [vreg_op(&col), imm(cols as u64)]));
     match starts {
         Some(true) => body.emit(Line::scalar(Alu::MovF32, &sum, [ins::Operand::Imm(ins::Imm::F32(0x00000000))])),
         Some(false) => {}
@@ -1076,13 +1076,13 @@ fn summed(
     let stores = match ends {
         Some(true) => "%hkq0",
         Some(false) => {
-            body.push(format!("add.u32 %hkr1, {col}, 1;"));
+            body.emit(Line::scalar(Alu::AddU32, "%hkr1", [vreg_op(&col), imm(1)]));
             body.emit(Line::scalar(Alu::SetpEqU32, "%hkq1", [vreg_op("%hkr1"), vreg_op(cols)]));
             body.emit(Line::scalar(Alu::AndPred, "%hkq1", [vreg_op("%hkq1"), vreg_op("%hkq0")]));
             "%hkq1"
         }
         None => {
-            body.push(format!("add.u32 %hkr1, {col}, 1;"));
+            body.emit(Line::scalar(Alu::AddU32, "%hkr1", [vreg_op(&col), imm(1)]));
             emit_run_place(body, "%hkr0", "%hkr1", span);
             body.emit(Line::scalar(Alu::SetpEqU32, "%hkq1", [vreg_op("%hkr0"), imm(0)]));
             body.emit(Line::scalar(Alu::SetpEqU32, "%hkq2", [vreg_op("%hkr1"), vreg_op(cols)]));
@@ -1092,12 +1092,12 @@ fn summed(
         }
     };
     if span.is_power_of_two() {
-        body.push(format!("@{stores} shr.u32 %hkr0, {col}, {};", span.trailing_zeros()));
+        body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::ShrU32, dst: ins::Reg::from("%hkr0"), srcs: vec![vreg_op(&col), imm((span.trailing_zeros()) as u64)] }));
     } else {
-        body.push(format!("@{stores} div.u32 %hkr0, {col}, {span};"));
+        body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::DivU32, dst: ins::Reg::from("%hkr0"), srcs: vec![vreg_op(&col), imm(span as u64)] }));
     }
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::MulWideU32, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkr0"), vreg_op(element.rows)] }));
-    body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
+    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::CvtU64U32, dst: ins::Reg::from("%hkd2"), srcs: vec![imm((element.stored) as u64)] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op(base)] }));

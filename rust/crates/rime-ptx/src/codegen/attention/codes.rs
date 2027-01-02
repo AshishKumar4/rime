@@ -103,10 +103,10 @@ pub(super) fn emit_code_gather(
     tag: &str,
 ) {
     let (hd, dv) = (spec.head_dim, spec.value_dim);
-    body.emit(Line::scalar(Alu::AddU32, "%r_cc_stage", [vreg_op(&base), imm(stage.keys.into())]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_cc_stage", [vreg_op(base), imm(stage.keys.into())]));
     super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k".into(), hd), &cute_row_layout(hd, rows), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
     if let Some(values) = stage.values {
-        body.emit(Line::scalar(Alu::AddU32, "%r_cc_stage", [vreg_op(&base), imm(values.into())]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_cc_stage", [vreg_op(base), imm(values.into())]));
         super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v".into(), dv), &cute_row_layout(dv, rows), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
     }
     // Fused K+V scale gather: shares `emit_key_place` (halving paged table loads) and the 64-bit token index
@@ -150,11 +150,11 @@ pub(super) fn emit_code_gather(
             }
         }
     }
-    body.emit(Line::scalar(Alu::MovU32, "%r_cc", [vreg_op(&lane)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_cc", [vreg_op(lane)]));
     body.emit(Line::Label(format!("L_CS_{tag}")));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_cc", [vreg_op("%r_cc"), imm(rows as u64)]));
     body.emit(Line::guarded("%p_cc", false, Typed::Bra { target: format!("L_CS_DONE_{tag}") }));
-    body.emit(Line::scalar(Alu::AddU32, "%r_cc_row", [vreg_op(&kv), vreg_op("%r_cc")]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_cc_row", [vreg_op(kv), vreg_op("%r_cc")]));
     body.emit(Line::scalar(Alu::SetpLtU32, "%p_cc_in", [vreg_op("%r_cc_row"), vreg_op("%r_seq_kv")]));
     body.emit(Line::scalar(Alu::SelpU32, "%r_cc_row", [vreg_op("%r_cc_row"), imm(0), vreg_op("%p_cc_in")]));
     surface::emit_key_place(body, spec, "%r_cc_row");
@@ -253,7 +253,7 @@ fn emit_scale_token_index(body: &mut Vec<String>, spec: &AttentionCodegenSpec, d
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf", [vreg_op("%r_kv_in")]));
                 body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_sf")]));
             } else {
-                body.emit(Line::scalar(Alu::MulLoU64, &dst, [vreg_op(&dst), imm(pages.size.into())]));
+                body.emit(Line::scalar(Alu::MulLoU64, dst, [vreg_op(dst), imm(pages.size.into())]));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf", [vreg_op("%r_kv_in")]));
                 body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_sf")]));
             }
@@ -269,7 +269,7 @@ fn emit_scale_token_index(body: &mut Vec<String>, spec: &AttentionCodegenSpec, d
                     "%r_cc_x"
                 }
             };
-            body.emit(Line::scalar(Alu::MulWideU32, &dst, [vreg_op(&row), vreg_op(&super::surface::key_extent(spec))]));
+            body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op(row), vreg_op(super::surface::key_extent(spec))]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sf", [vreg_op(kv)]));
             body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_sf")]));
         }
@@ -430,7 +430,7 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
                 body.emit(Line::scalar(Alu::ShlB32, "%r_cc_x", [vreg_op("%r_cc_x"), imm(20)]));
                 body.emit(Line::scalar(Alu::AddU32, "%r_cc_x", [vreg_op("%r_cc_x"), ins::Operand::Imm(ins::Imm::Hex(0x3C000000))]));
                 body.emit(Line::scalar(Alu::OrB32, "%r_cc_x", [vreg_op("%r_cc_x"), vreg_op("%r_cc_tmp")]));
-                body.emit(Line::scalar(Alu::MovB32, &dst, [vreg_op("%r_cc_x")]));
+                body.emit(Line::scalar(Alu::MovB32, dst, [vreg_op("%r_cc_x")]));
                 // A subnormal (no exponent) is its mantissa times 2^-9, signed; 0x7F and 0xFF are NaN.
                 body.emit(Line::scalar(Alu::AndB32, "%r_cc_x", [vreg_op("%r_cc_b"), imm(120)]));
                 body.emit(Line::scalar(Alu::SetpEqU32, "%p_cc_lo", [vreg_op("%r_cc_x"), imm(0)]));

@@ -145,7 +145,7 @@ pub(super) fn emit_scale_v4_packed(
     dtype: MmaDType,
     scale_reg: impl Fn(usize) -> &'static str,
 ) {
-    let pack = gram::pack_instruction(dtype);
+    let pack = Alu::pack_16x2(dtype != MmaDType::F16);
     for p in 0..4usize {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: format!("%r_pk{p}").into() }));
         emit_unpack_16_to_f32(body, "%f_tmp", dtype);
@@ -782,7 +782,7 @@ impl Carry {
         let packed = spec.tape_dtype() != ReductionIoDType::F32;
         let tape_bytes = spec.tape_dtype().element_bytes();
         let stage = req.delta_rule || reverse;
-        let pack = gram::pack_instruction(dtype);
+        let pack = Alu::pack_16x2(dtype != MmaDType::F16);
         let decays = req.decay != DecayKind::None;
         let documents = documents_within(spec);
         let padding = documents && !reverse;
@@ -972,7 +972,7 @@ pub(super) fn emit_store_product(
     let acc = slice_acc_prefix(family, dtype, n);
     let wide = output == ProductOutput::Wide || io_dtype == ReductionIoDType::F32;
     let pair = |body: &mut Vec<Line>, word: u32, first: u32| {
-        let pack = gram::pack_instruction(io_dtype.to_mma_dtype());
+        let pack = Alu::pack_16x2(io_dtype.to_mma_dtype() != MmaDType::F16);
         body.emit(Line::scalar(pack, &format!("%r_pk{word}"), [vreg_op(&format!("{acc}{}", first + 1)), vreg_op(&format!("{acc}{first}"))]));
         if output == ProductOutput::Negated {
             body.emit(Line::scalar(Alu::XorB32, &format!("%r_pk{word}"), [vreg_op(&format!("%r_pk{word}")), ins::Operand::Imm(ins::Imm::Hex(0x80008000))]));
@@ -1298,7 +1298,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     body.emit(Line::scalar(Alu::MulLoU64, "%rd_dst", [vreg_op("%rd_row"), imm(token_stride(hv, c) * 2)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_dst", [vreg_op("%rd_dst"), vreg_op("%rd_a")]));
     emit_each_element(&mut body, c, c / 8, THREADS, "TP", |body| {
-        let pack = gram::pack_instruction(dtype);
+        let pack = Alu::pack_16x2(dtype != MmaDType::F16);
         body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(5)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_a_addr"), vreg_op("%r_soff")]));
         body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::F32, "%r_saddr", &STAGE_F32[0..4])));
@@ -1314,7 +1314,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         body.emit(Line::guarded("%p_rowok", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op("%r_pk0"), vreg_op("%r_pk1"), vreg_op("%r_pk2"), vreg_op("%r_pk3")], addr: ins::Addr::from("%rd_ptr") }));
     });
     let fused_kg_ks = spec.key_tape && !spec.reads && by_key && dk.is_multiple_of(8);
-    let pack = gram::pack_instruction(dtype);
+    let pack = Alu::pack_16x2(dtype != MmaDType::F16);
     let emit_ks_v4_pair = |body: &mut Vec<Line>, p: usize, dst_reg: &str, docs: bool, doc_pred: &str| {
         body.emit(Line::scalar(ex2, "%f_dg", [vreg_op(STAGE_F32[8 + 2 * p])]));
         body.emit(Line::scalar(Alu::MulF32, "%f_qv", [vreg_op("%f_tmp"), vreg_op("%f_gi")]));
@@ -1872,7 +1872,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     let dk_pad = align_up(dk, 64);
     let carry = Carry { family, core_matrix, padded: dk_pad, values: bv, registers: layout.h32_off == layout.h16_off };
     let decays = !matches!(req.decay, DecayKind::None);
-    let pack = gram::pack_instruction(dtype);
+    let pack = Alu::pack_16x2(dtype != MmaDType::F16);
     let slots = [
         ("%r_g_addr", layout.g_off),
         ("%r_b_addr", layout.b_off),
@@ -2285,7 +2285,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_rowok", [vreg_op(row), vreg_op("%r_valid")]));
                                 body.emit(Line::guarded("%p_rowok", false, Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(&format!("{acc}{f}")), vreg_op(&format!("{acc}{}", f + 1))], addr: ins::Addr::from("%rd_ptr") }));
                             } else {
-                                let io_pack = gram::pack_instruction(spec.io_dtype.to_mma_dtype());
+                                let io_pack = Alu::pack_16x2(spec.io_dtype.to_mma_dtype() != MmaDType::F16);
                                 body.emit(Line::scalar(io_pack, "%r_pk0", [vreg_op(&format!("{acc}{}", f + 1)), vreg_op(&format!("{acc}{f}"))]));
                                 emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 2);
                                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_rowok", [vreg_op(row), vreg_op("%r_valid")]));
@@ -3241,7 +3241,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
         }
         if fused_q_v4 {
-            let pack = gram::pack_instruction(dtype);
+            let pack = Alu::pack_16x2(dtype != MmaDType::F16);
             if spec.query_tape {
                 chunk_start(&mut body, "%rd_qg", token_stride(hv, dk) * u64::from(eb));
                 if bv != dv {

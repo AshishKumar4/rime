@@ -15,7 +15,7 @@ use rime_schedule::tile_graph::{
 use crate::codegen::attention::bwd::{
     self, GAPPED_HALF_K_128, KF_STATS_STAGE_BYTES, Pair64qTileSizes,
     blackwell_bwd_keys_first_for, blackwell_bwd_paired_keys64_for, blackwell_pair_64q_sizes,
-    blackwell_ws_dq_for, hopper_fa3_bwd_for, hopper_fa3_d256_smem_for, kf_loop_mode,
+    blackwell_ws_dq_for, hopper_fa3_bwd_for, hopper_fa3_d256_smem_for, tile_walk_order,
 };
 use crate::codegen::attention::{AttentionCodegenSpec, AttentionDirection};
 use crate::codegen::cute::schedule::builder::{Slot::{Cycling, Fixed}, TiledScheduleBuilder};
@@ -265,7 +265,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec, fac
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(r_q, Cycling(0), &[(q_g, q_s, None)]);
     b.fill(r_do, Cycling(0), &[(do_g, do_s, None)]);
     let mut lse_copies = vec![(lse_g, lse_s, Some(FragmentMap::Negate { normalize_infinity: true }))];
@@ -619,7 +619,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, sz
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (k_dq_g, k_dq_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     for (r_qr, q_rg, q_rs, do_rg, do_rs) in [
         (r_qr0, q_row0_g, q_row0_s, do_row0_g, do_row0_s),
         (r_qr1, q_row1_g, q_row1_s, do_row1_g, do_row1_s),
@@ -868,7 +868,7 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec, facts:
     b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
     b.consume(r_kv_held, Fixed(0));
 
-    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: tile_tokens, runtime_bounded: true, sparse: pk_sparse_bits.then_some(SparseTraversal { ring: r_qr, completion: None }), ping_pong_wgs: true });
+    b.loop_start_domain(r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: tile_tokens, runtime_bounded: true, sparse: pk_sparse_bits.then_some(SparseTraversal { ring: r_qr, completion: None }), ping_pong_wgs: true });
     b.fill(r_qr, Cycling(0), &[(q_row_g, q_row_s, None), (do_row_g, do_row_s, None)]);
     b.fill(r_qc, Cycling(0), &[(q_col_g, q_col_s, None), (do_col_g, do_col_s, None)]);
     b.fill(r_stats, Cycling(0), &[(stats_g, st_s, Some(FragmentMap::InterleaveRows { offset: 0 }))]);
@@ -1004,7 +1004,7 @@ fn emit_hopper_fa3_loop_prologue(
     b.init_all_bars(c.r_comp);
     b.fill(c.r_kv_held, Fixed(0), &[(c.k_g, c.k_s, None), (c.v_g, c.v_s, None)]);
     b.consume(c.r_kv_held, Fixed(0));
-    b.loop_start_domain(c.r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: kf_loop_mode(spec).0, tile_step: block_q, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
+    b.loop_start_domain(c.r_comp, 2, LoopDomain { projection: super::projection::tile(spec), walk_order: tile_walk_order(spec), tile_step: block_q, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(c.r_q, Cycling(0), &[(c.q_g, c.q_s, None), (c.do_g, c.do_s, None)]);
     let mut st_copies = vec![
         (c.lse_g, c.lse_s, Some(FragmentMap::Negate { normalize_infinity: true })),

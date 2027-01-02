@@ -22,7 +22,7 @@ use super::bwd::{
     emit_key_rope_pullback_rows, emit_kf_stats_stage_store, emit_normalize_lse,
     emit_pair_64q_comp_setup, emit_pair_heads, emit_pair_tmem_grad_out, emit_softcap_constants,
     emit_staged_grads_bar, emit_tile_count, emit_two_row_matrix_write_regs,
-    kf_compute_f32_regs, kf_loop_mode, staged_grad_registers, writes_dq,
+    kf_compute_f32_regs, can_causal_bwd_grid_remap, staged_grad_registers, writes_dq,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -357,7 +357,7 @@ fn emit_attention_prologue<B: crate::codegen::inst::EmitPtx>(
             emit_tile_count(body, spec, threads, aux.slots_off);
         }
         attn::AttentionDirection::BackwardDkvDq => {
-            let (_, causal_remap, _) = kf_loop_mode(spec);
+            let causal_remap = can_causal_bwd_grid_remap(spec);
             if cta_group == 2 {
                 emit_pair_heads(body, spec, causal_remap, mma_tid, writes_dq(spec), !writes_dq(spec));
                 // The CTA narrows its query range before splitting into roles.
@@ -572,7 +572,7 @@ fn append_attention_registers(
     uses_pk_sparse: bool,
 ) {
     let causal_remap = if uses_128_bwd || uses_hopper_bwd || uses_pair_bwd {
-        kf_loop_mode(spec).1
+        can_causal_bwd_grid_remap(spec)
     } else {
         spec.direction == attn::AttentionDirection::BackwardDq
             && causal_tile_view(spec)

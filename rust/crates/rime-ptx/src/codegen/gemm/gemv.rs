@@ -612,7 +612,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.emit(Line::scalar(Alu::AndB32, "%r_kl", [vreg_op("%r_tid"), imm(15)]));
         body.emit(Line::scalar(Alu::ShrU32, "%r_nl", [vreg_op("%r_tid"), imm(4)]));
     }
-    body.push(format!("mul.lo.u32 %r_cbase, %r_nt, {block_n};"));
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_cbase", [vreg_op("%r_nt"), imm(block_n as u64)]));
     body.emit(Line::scalar(Alu::MadLoU32, "%r_cbase", [vreg_op("%r_nl"), imm(cols_per_thread as u64), vreg_op("%r_cbase")]));
 
     // Resolve source token row and active expert bank (dropped routes `expert >= G` skip K-loop).
@@ -731,10 +731,10 @@ pub fn emit_splitk_gemv_ptx_hooked(
         }
         body.emit(Line::scalar(Alu::MulLoU32, "%r_k", [vreg_op("%r_kb"), imm(blk_elems as u64)]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_koff", [vreg_op("%r_k"), imm(elem_bytes as u64)]));
-        body.push(format!("mul.wide.u32 %rd_woff, %r_kb, {w_bytes_per_blk};"));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_woff", [vreg_op("%r_kb"), imm(w_bytes_per_blk as u64)]));
         if is_nvfp4_w {
             for (at, (row, _)) in rows_of_w.iter().enumerate() {
-                body.push(format!("add.u64 %rd_ptr, {row}, %rd_woff;"));
+                body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&row), vreg_op("%rd_woff")]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![format!("%b_wv{}", at * 2).into(), format!("%b_wv{}", at * 2 + 1).into()], addr: ins::Addr::from("%rd_ptr") }));
             }
             for half in 0..2usize {
@@ -750,7 +750,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         } else {
             for half in 0..2usize {
                 for (at, (row, _)) in rows_of_w.iter().enumerate() {
-                    body.push(format!("add.u64 %rd_ptr, {row}, %rd_woff;"));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(&row), vreg_op("%rd_woff")]));
                     let off = if half == 0 { "" } else { " + 16" };
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![format!("%b_wv{}", at * 4).into(), format!("%b_wv{}", at * 4 + 1).into(), format!("%b_wv{}", at * 4 + 2).into(), format!("%b_wv{}", at * 4 + 3).into()], addr: ins::Addr::from(format!("%rd_ptr{off}").as_str()) }));
                 }
@@ -1189,7 +1189,7 @@ fn emit_tensor_gemv(
     body.emit(Line::scalar(Alu::MovU32, "%r_mt", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::Y))]));
     body.emit(Line::scalar(Alu::MovU32, "%r_sp", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::Z))]));
     body.emit(Line::scalar(Alu::MulLoU32, "%r_cbase", [vreg_op("%r_nt"), imm(plan.tile_n as u64)]));
-    body.push(format!("mad.lo.u32 %r_cbase, %r_warp, {warp_n}, %r_cbase;"));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_cbase", [vreg_op("%r_warp"), imm(warp_n as u64), vreg_op("%r_cbase")]));
     body.emit(Line::scalar(Alu::MulLoU32, "%r_mbase", [vreg_op("%r_mt"), imm(rows as u64)]));
     body.emit(Line::scalar(Alu::MulLoU32, "%r_kbytes", [vreg_op("%r_K"), imm(eb as u64)]));
     emit_part_bounds(&mut body, plan.tile_k, splits);
@@ -1208,7 +1208,7 @@ fn emit_tensor_gemv(
     }
     for a in 0..atoms {
         let (column, up) = if paired && a >= 2 { ((a - 2) * 8, true) } else { (a * 8, false) };
-        body.push(format!("add.u32 %r_col, %r_cbase, {column};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_cbase"), vreg_op(&column)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_col"), vreg_op("%r_g")]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_st", [vreg_op("%r_col"), vreg_op("%r_ldo")]));
         body.emit(Line::scalar(Alu::SelpU32, "%r_col", [vreg_op("%r_col"), imm(0), vreg_op("%p_st")]));
@@ -1221,7 +1221,7 @@ fn emit_tensor_gemv(
     for i in 0..fragments {
         for a in 0..atoms {
             for r in 0..4 {
-                body.push(format!("mov.f32 {}, 0f00000000;", sum(i, a, r)));
+                body.emit(Line::scalar(Alu::MovF32, &sum(i, a, r), [ins::Operand::Imm(ins::Imm::F32(0))]));
             }
         }
     }
@@ -1249,7 +1249,7 @@ fn emit_tensor_gemv(
             for (half, k_ok) in [(0u32, "%p_k0"), (1, "%p_k1")] {
                 let ok = match &row_ok {
                     Some(row_ok) => {
-                        body.push(format!("and.pred %p_ld, {row_ok}, {k_ok};"));
+                        body.emit(Line::scalar(Alu::AndPred, "%p_ld", [vreg_op(&row_ok), vreg_op(&k_ok)]));
                         "%p_ld"
                     }
                     None => k_ok,

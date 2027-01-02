@@ -141,10 +141,6 @@ fn multiply_fragments(body: &mut Vec<Line>, ty: MmaDType) {
     multiply_fragments_into(body, ty, 0);
 }
 
-pub(super) fn pack_instruction(dtype: MmaDType) -> Alu {
-    if dtype == MmaDType::F16 { Alu::CvtF16x2F32 } else { Alu::CvtBf16x2F32 }
-}
-
 /// Zeroes all 120 strictly-upper 4×4 blocks (`(col >> 2) > (row >> 2)`) of the 64×64 Gram tile in
 /// one coalesced pass across all threads, disjoint from the four lower-triangular block levels.
 fn zero_upper_blocks(body: &mut Vec<Line>, core: bool, threads: u32, product: Product) {
@@ -191,7 +187,7 @@ fn off_diagonal(
     product: Product, (rows, readout, exponent): (&str, ChunkReadout, ChunkReadout),
 ) {
     let req = spec.req;
-    let pack = pack_instruction(req.dtype);
+    let pack = Alu::pack_16x2(req.dtype != MmaDType::F16);
     let pow = Alu::ex2(req.accurate);
     let docs = documents_within(spec);
     let logs = |body: &mut Vec<Line>, row: &str, pair: &str| {
@@ -632,7 +628,7 @@ fn store_pair(
     // gate once and keep both values in the same matrix word.
     let scores = ["%f_left0", "%f_left1"];
     let weighted = ["%f_right0", "%f_right1"];
-    let pack = pack_instruction(spec.req.dtype);
+    let pack = Alu::pack_16x2(spec.req.dtype != MmaDType::F16);
     let wide = |body: &mut Vec<Line>, base: &str| {
         body.emit(Line::scalar(Alu::MadLoU32, "%r_i", [vreg_op("%r_lr"), imm(CHUNK as u64), vreg_op(col)]));
         body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_i"), imm(4), vreg_op(base)]));

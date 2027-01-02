@@ -19,7 +19,7 @@ use super::super::heads::{
     token_stride,
 };
 use super::super::lanes::emit_exchange;
-use super::{multiply_fragments, pack_instruction};
+use super::multiply_fragments;
 
 /// Shared-memory offsets enabling tensor-core (`wgmma.m64n16k16` on Hopper, `ldmatrix.x4` +
 /// `mma.sync.m16n8k16` on Blackwell/Ampere/Ada) off-diagonal contractions for a full 64-key BF16
@@ -251,7 +251,7 @@ impl GradientTile<'_> {
 
     fn product(&self, body: &mut Vec<Line>, column: bool, side: &str) {
         let req = self.spec.req;
-        let pack = pack_instruction(req.dtype);
+        let pack = Alu::pack_16x2(req.dtype != MmaDType::F16);
         let pow = Alu::ex2(req.accurate);
         let docs = documents_within(self.spec);
         let tag = format!("{}_{}", self.tag, if column { "LATER" } else { "EARLIER" });

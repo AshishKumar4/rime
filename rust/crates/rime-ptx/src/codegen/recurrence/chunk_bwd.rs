@@ -1202,7 +1202,7 @@ pub(super) fn decay_columns(
 /// Packs four FP32 registers `src`, four consecutive columns, into two words of BF16 or F16 pairs, `%r_pk0` (`src[0]`
 /// its low half) and `%r_pk1`: one 8-byte store of a 16-bit tile.
 pub(super) fn emit_pack_quad(body: &mut Vec<Line>, src: [&str; 4], dtype: MmaDType) {
-    let pack = gram::pack_instruction(dtype);
+    let pack = Alu::pack_16x2(dtype != MmaDType::F16);
     body.emit(Line::scalar(pack, "%r_pk0", [vreg_op(src[1]), vreg_op(src[0])]));
     body.emit(Line::scalar(pack, "%r_pk1", [vreg_op(src[3]), vreg_op(src[2])]));
 }
@@ -1298,7 +1298,7 @@ pub(super) fn emit_row_scale_v4_16b(
         }
         return;
     }
-    let pack = gram::pack_instruction(dtype);
+    let pack = Alu::pack_16x2(dtype != MmaDType::F16);
     let vecs_per_thr = (width / 2) / 8;
     for v in 0..vecs_per_thr {
         if v == 0 {
@@ -2563,7 +2563,7 @@ impl MatrixResult {
         let held = matches!(self, Self::Carry(_));
         let score = !matches!(self, Self::Inverse);
         let decays = score && spec.req.decay == DecayKind::PerHead;
-        let pack = gram::pack_instruction(spec.req.dtype);
+        let pack = Alu::pack_16x2(spec.req.dtype != MmaDType::F16);
         let pitch = CHUNK * eb;
 
         let src = if held { GRAM } else { SLICE }.registers();
@@ -3273,7 +3273,7 @@ pub fn emit_scaled_query_adjoint(
     let dh_f32_off = layout.dh_f32_off;
     let dh_16_off = layout.dh_16_off;
 
-    let pack_op = gram::pack_instruction(req.dtype);
+    let pack_op = Alu::pack_16x2(req.dtype != MmaDType::F16);
     let has_delayed = late_do || (req.delta_rule && !staged_w) || (spec.score_tape && !staged_s);
     let mut body = Vec::<Line>::with_capacity(960);
     if req.uses_pdl {
@@ -3718,7 +3718,7 @@ pub fn emit_scaled_query_adjoint(
                     }
                     if eb == 4 {
                         if !wide_dvn {
-                            let io_pack = gram::pack_instruction(spec.io_dtype.to_mma_dtype());
+                            let io_pack = Alu::pack_16x2(spec.io_dtype.to_mma_dtype() != MmaDType::F16);
                             body.emit(Line::scalar(io_pack, "%r_pk0", [vreg_op(&format!("{acc}{}", f + 1)), vreg_op(&format!("{acc}{f}"))]));
                             emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, "%r_dc", 2);
                             body.emit(Line::scalar(Alu::SetpLtU32, "%p_rowok", [vreg_op(row_r), vreg_op("%r_valid")]));
@@ -4504,7 +4504,7 @@ impl StatePairs {
     /// go to shared memory and to the adjoint as they are, and the decay gradient widens them, as fla's does.
     fn stage(&self, body: &mut Vec<Line>, req: RecurrencePlanRequest, tape: ReductionIoDType) -> RightOperand {
         let round = req.dtype == MmaDType::Tf32 && !req.accurate;
-        let pack = gram::pack_instruction(req.dtype);
+        let pack = Alu::pack_16x2(req.dtype != MmaDType::F16);
         let narrow = tape != ReductionIoDType::F32;
         self.packets(body, 0, self.keys, |body, group, word, pred| {
             emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, "%r_lc", tape.element_bytes());

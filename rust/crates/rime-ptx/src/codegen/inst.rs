@@ -1157,6 +1157,10 @@ impl EmitPtx for Vec<String> {
 }
 
 impl ScalarOp {
+    pub(crate) const fn pack_16x2(bf16: bool) -> Self {
+        if bf16 { Self::CvtBf16x2F32 } else { Self::CvtF16x2F32 }
+    }
+
     pub(crate) const fn ex2(accurate: bool) -> Self {
         if accurate { Self::Ex2F32 } else { Self::Ex2FtzF32 }
     }
