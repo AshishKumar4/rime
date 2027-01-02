@@ -6133,7 +6133,7 @@ fn emit_gradient_rows(
         if per_head {
             body.emit(Line::scalar(Alu::MovF32, "%f_sum", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
-        body.emit(Line::scalar(Alu::MadLoU32, "%r_lc", [vreg_op("%r_lane"), imm(4), vreg_op(base)]));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_lc", [vreg_op("%r_lane"), imm(4), imm(base as u64)]));
         if dk - base < KEYS_PER_WARP {
             body.emit(Line::scalar(Alu::SetpGeU32, "%p_oob", [vreg_op("%r_lc"), imm(dk as u64)]));
             body.emit(Line::guarded("%p_oob", false, Typed::Bra { target: format!("L_GRAD_JOIN_{base}") }));

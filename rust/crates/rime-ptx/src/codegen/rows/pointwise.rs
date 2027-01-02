@@ -5100,7 +5100,7 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.emit(Line::Label(format!("L_{tag}_rte")));
             body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op(k0_reg), vreg_op("%r_j")]));
             if spec.has_known {
-                emit_load_global_ptr(&mut body, "%rd_base", "p_known");
+                emit_load_global_ptr(body, "%rd_base", "p_known");
                 body.emit(Line::scalar(Alu::MovU32, "%r_s", [imm(0)]));
                 body.push(format!("L_{tag}_rkn: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_{tag}_rkne;"));
                 body.emit(Line::scalar(Alu::ShlB32, "%r_off", [vreg_op("%r_s"), imm(2)]));

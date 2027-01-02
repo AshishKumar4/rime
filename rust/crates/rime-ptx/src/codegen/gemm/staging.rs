@@ -332,13 +332,13 @@ impl StagedRows<'_> {
     /// Computes aligned global pointer `%rd_sg_at`, lead offset `%r_sg_start`, valid byte count
     /// `%r_sg_left`, and raw stage slot address `%r_sg_slot` for `%r_sg_src` / `%r_sg_row`.
     fn emit_aligned_row_window(&self, body: &mut Vec<String>, stride: &str, stage: &str, raw_stride: u32) {
-        body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_ok", [imm(self.from.first as u64), vreg_op(stride)]));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_sg_ok", [vreg_op(self.from.first), vreg_op(stride)]));
         body.emit(Line::scalar(Alu::AndPred, "%p_sg_in", [vreg_op("%p_sg_in"), vreg_op("%p_sg_ok")]));
-        body.emit(Line::scalar(Alu::SubU32, "%r_sg_left", [vreg_op(stride), imm(self.from.first as u64)]));
+        body.emit(Line::scalar(Alu::SubU32, "%r_sg_left", [vreg_op(stride), vreg_op(self.from.first)]));
         body.emit(Line::scalar(Alu::MinU32, "%r_sg_left", [vreg_op("%r_sg_left"), imm(self.row_bytes as u64)]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_sg_off", [vreg_op("%r_sg_src"), vreg_op(stride)]));
         body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
-        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sg_off", [imm(self.from.first as u64)]));
+        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_sg_off", [vreg_op(self.from.first)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_sg_at", [vreg_op("%rd_sg_at"), vreg_op("%rd_sg_off")]));
         body.emit(Line::scalar(Alu::CvtU32U64, "%r_sg_start", [vreg_op("%rd_sg_at")]));
         body.emit(Line::scalar(Alu::AndB32, "%r_sg_start", [vreg_op("%r_sg_start"), imm(15)]));
@@ -876,7 +876,7 @@ impl StagedRows<'_> {
                 body.emit(Line::scalar(Alu::AddU32, "%r_sg_kc", [vreg_op(base_k_reg), imm((base_k_off + e) as u64)]));
                 body.emit(Line::scalar(Alu::MinU32, "%r_sg_kc", [vreg_op("%r_sg_kc"), vreg_op("%r_sg_klast")]));
                 for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
-                    body.emit(Line::scalar(Alu::ShrU32, &lane, [imm(word as u64), imm(shift as u64)]));
+                    body.emit(Line::scalar(Alu::ShrU32, &lane, [vreg_op(word), imm(*shift as u64)]));
                     if plane.bits < 32 {
                         body.emit(Line::scalar(Alu::AndB32, &lane, [vreg_op(&lane), imm(((1_u32 << plane.bits) - 1) as u64)]));
                     }

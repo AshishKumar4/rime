@@ -4096,7 +4096,7 @@ fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: 
     let pred = if spec.value_parts_overlap() {
         body.push(format!("add.u32 %r_vkeep_at, %r_vpart_col, {};", col_reg.unwrap_or("0")));
         if col > 0 {
-            body.emit(Line::scalar(Alu::AddU32, "%r_vkeep_at", [vreg_op("%r_vkeep_at"), vreg_op(&col)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_vkeep_at", [vreg_op("%r_vkeep_at"), imm(col as u64)]));
         }
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_vkeep", [vreg_op("%r_vkeep_at"), vreg_op("%r_vpart_keep")]));
         if let Some(guard) = pred.trim().strip_prefix('@') {

@@ -3594,7 +3594,7 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
             );
         }
     }
-    body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), imm(tile as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, dst, [vreg_op(dst), vreg_op(tile)]));
 }
 
 /// Emits `f32` `dst` of the element in the queries' type at shared address `at`.

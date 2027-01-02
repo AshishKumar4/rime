@@ -1812,7 +1812,7 @@ pub fn emit_block_quantize_ptx_with_options(
                 if let Some(rt) = spec.rounded_to {
                     emit_round_to_io_f32(&mut body, &val_reg, rt);
                 }
-                body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(val_reg)], addr: ins::Addr { base: vreg_op("%r_saddr_r"), offset: (s * warps * 132) as i64 } }));
+                body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&val_reg)], addr: ins::Addr { base: vreg_op("%r_saddr_r"), offset: (s * warps * 132) as i64 } }));
             }
         } else {
             body.emit(Line::scalar(Alu::MovU32, "%r_loc", [vreg_op("%r_warp")]));
@@ -3187,7 +3187,7 @@ fn emit_block_quantize_dual_ptx(
         if let Some(rt) = spec.rounded_to {
             emit_round_to_io_f32(&mut body, &val_reg, rt);
         }
-        body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(val_reg)], addr: ins::Addr { base: vreg_op("%r_saddr_r"), offset: (i * 132) as i64 } }));
+        body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&val_reg)], addr: ins::Addr { base: vreg_op("%r_saddr_r"), offset: (i * 132) as i64 } }));
         if spec.tiled_scales {
             body.emit(Line::scalar(Alu::AddU32, "%r_r", [vreg_op("%r_r_base"), imm(i as u64)]));
         }

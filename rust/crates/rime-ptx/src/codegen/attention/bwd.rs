@@ -3955,7 +3955,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 let col = col_base + i;
                 let p = p_off + i;
                 if needs_kv_tok {
-                    body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), vreg_op(&col)]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), imm(col as u64)]));
                 }
                 let stands = emit_bwd_col_vis(body, spec, col, &format!("%f_s{}", s_off + i));
                 body.push(format!("selp.f32 %f_p{p}, %f_p{p}, 0f00000000, {stands};"));
@@ -4116,7 +4116,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 let c = reg_off + i;
                 let col = col8 + i;
                 if needs_kv_tok {
-                    body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), vreg_op(&col)]));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), imm(col as u64)]));
                 }
                 emit_blackwell_bwd_score_to_prob(body, spec, col, &format!("%f_s{c}"), "%f_p0", fast_logit, masked, ex2);
                 if dropout {
@@ -4319,7 +4319,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     let col = col_base + c;
                     let sv = format!("%f_s{}", cur_off + c);
                     if needs_kv_tok {
-                        body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), vreg_op(&col)]));
+                        body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), imm(col as u64)]));
                     }
                     emit_blackwell_bwd_score_to_prob(body, spec, col, &sv, &format!("%f_p{c}"), fast_logit, masked, ex2);
                     if dropout {
@@ -4594,7 +4594,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
         for c in 0..8u32 {
             let col = col_base + c;
             if needs_kv_tok {
-                body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), vreg_op(&col)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), imm(col as u64)]));
             }
             emit_blackwell_bwd_score_to_prob(&mut body, spec, col, &format!("%f_s{c}"), &format!("%f_p{c}"), false, true, ex2);
             if spec.softcap {
@@ -5516,7 +5516,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
             let col = col_base + c;
             let (sv, dp) = (format!("%f_s{}", reg_off + c), format!("%f_dp{}", reg_off + c));
             if needs_kv_tok {
-                body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), vreg_op(&col)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_kv_tok", [vreg_op("%r_kv_base"), imm(col as u64)]));
             }
             emit_blackwell_bwd_score_to_prob(body, spec, col, &sv, "%f_p0", fast_logit, true, ex2);
             if spec.surface.dropout.is_some() {

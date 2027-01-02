@@ -4428,7 +4428,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 for w in 0..4u32 {
                     let word = format!("%r_mc_w{w}");
                     if stored == Some(Dtype::Bf16) {
-                        body.emit(Line::scalar(Alu::ShlB32, "%r_mc_e", [imm(word as u64), imm(16)]));
+                        body.emit(Line::scalar(Alu::ShlB32, "%r_mc_e", [vreg_op(&word), imm(16)]));
                         body.emit(Line::scalar(Alu::MovB32, "%f_tg_e", [vreg_op("%r_mc_e")]));
                     } else {
                         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h_mc0".into(), "%h_mc1".into()], src: word.to_string().into() }));
@@ -4440,7 +4440,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     let made0 = emit_el_pre(body, 2 * w);
                     body.push(format!("mov.f32 %f_mc_lo, {made0};"));
                     if stored == Some(Dtype::Bf16) {
-                        body.emit(Line::scalar(Alu::AndB32, "%r_mc_e", [imm(word as u64), ins::Operand::Imm(ins::Imm::Hex(0xFFFF0000))]));
+                        body.emit(Line::scalar(Alu::AndB32, "%r_mc_e", [vreg_op(&word), ins::Operand::Imm(ins::Imm::Hex(0xFFFF0000))]));
                         body.emit(Line::scalar(Alu::MovB32, "%f_tg_e", [vreg_op("%r_mc_e")]));
                     } else {
                         body.emit(Line::scalar(Alu::CvtF32F16, "%f_tg_e", [vreg_op("%h_mc1")]));
