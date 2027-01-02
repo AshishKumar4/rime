@@ -199,6 +199,24 @@ pub fn emit_swizzled_smem_v4(
     });
 }
 
+/// Store a contiguous FP32 fragment, optionally using a global reduction.
+pub(crate) fn store_fragment(
+    body: &mut impl EmitPtx, (base, offset): (&str, u32), (bank, first): (&str, u32),
+    predicate: Option<&str>, add: bool,
+) {
+    let addr = (base, offset).into();
+    let src = (first..first + 4).map(|lane| crate::codegen::inst::Operand::Reg(format!("{bank}{lane}").into())).collect();
+    let inst = if add {
+        Inst::RedGlobal { op: crate::codegen::inst::RedOp::AddF32, addr, src }
+    } else {
+        Inst::Store { space: crate::codegen::inst::Space::Global, ty: crate::codegen::ir::PtxType::F32, addr, src }
+    };
+    body.emit(Stmt::Op {
+        guard: predicate.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }),
+        inst,
+    });
+}
+
 /// Emits one Blackwell `tcgen05.ld.sync.aligned.{32x32b,16x256b}.x{rep}.b32` WITHOUT waiting so
 /// double-buffered TMEM drains can overlap; pair with [`emit_tcgen05_wait_ld`].
 pub fn emit_tcgen05_ld(

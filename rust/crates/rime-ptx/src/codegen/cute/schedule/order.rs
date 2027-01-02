@@ -2,9 +2,46 @@
 //! replay gate issue the same projection before touching tile storage.
 use crate::codegen::inst::{Addr, Axis, Operand, PtxInst, PtxStmt, ScalarOp as S, Space, SpecialReg, EmitPtx, immediate as n, register as r};
 use crate::codegen::ir::{PtxRegDecl, PtxType};
-use rime_schedule::tile_graph::GridAxis;
+use rime_schedule::tile_graph::{GridAxis, LoopWalkOrder};
 
 pub(crate) use crate::codegen::inst::TileOrder;
+
+/// Translate a loop ordinal to the physical row origin. Only the
+/// origin is permuted. Slot selection stays on the logical ordinal.
+pub(crate) fn emit_row_origin(
+    body: &mut impl EmitPtx, order: LoopWalkOrder, step: u32, ordinal: &str, dst: &str,
+) {
+    let tile = match order {
+        LoopWalkOrder::Forward => ordinal,
+        LoopWalkOrder::CyclicFull => {
+            body.emit_all([
+                PtxStmt::scalar(S::AddU32, dst, [r(ordinal), r("%r_cyc_off")]),
+                PtxStmt::scalar(S::SetpGeU32, "%p_cyc", [r(dst), r("%r_q_tiles")]),
+                PtxStmt::scalar(S::SubU32, "%r_cyc_tmp", [r(dst), r("%r_q_tiles")]),
+                PtxStmt::scalar(S::SelpU32, dst, [r("%r_cyc_tmp"), r(dst), r("%p_cyc")]),
+            ]);
+            dst
+        }
+        LoopWalkOrder::ReverseCausal => {
+            body.emit_all([
+                PtxStmt::scalar(S::SubU32, dst, [r("%r_q_tiles"), r(ordinal)]),
+                PtxStmt::scalar(S::SubU32, dst, [r(dst), n(1)]),
+            ]);
+            dst
+        }
+    };
+    body.emit(PtxStmt::scalar(S::MadLoU32, dst, [r(tile), n(step.into()), r("%r_q0")]));
+}
+
+pub(crate) fn emit_grouped_ordinal(
+    body: &mut impl EmitPtx, tile: &str, group: &str, within: &str,
+) {
+    body.emit_all([
+        PtxStmt::scalar(S::DivU32, group, [r(tile), r("%r_q_tiles")]),
+        PtxStmt::scalar(S::MulLoU32, within, [r(group), r("%r_q_tiles")]),
+        PtxStmt::scalar(S::SubU32, within, [r(tile), r(within)]),
+    ]);
+}
 
 impl TileOrder {
     pub(crate) fn emit(self, body: &mut impl EmitPtx, dst: &str, loaded: Option<&str>) {

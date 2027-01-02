@@ -2416,15 +2416,15 @@ pub fn row_support_scratch(
 /// `(batch=%r_batch, head=head_reg, q=query_reg)` (`((batch * h_eff + head) * seq_q + q) * 4`).
 /// Shared by `emit_attention_row_support_ptx` (producer) and `bwd::emit_gradient_row` (consumer)
 /// so both index the exact same scratch layout and prove ABI-wide bounds identically.
-pub(super) fn emit_row_support_ptr(body: &mut Vec<String>, h_eff: u32, head_reg: &str, query_reg: &str) {
+pub(super) fn emit_row_support_ptr<B: crate::codegen::inst::EmitPtx>(body: &mut B, h_eff: u32, head_reg: &str, query_reg: &str) {
     if h_eff == 1 {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_sup_off", [vreg_op("%r_batch"), vreg_op("%r_seq_q")]));
     } else {
-        body.extend([
-            "mul.wide.u32 %rd_sup_off, %r_batch, %r_seq_q;".into(),
-            format!("mul.lo.u64 %rd_sup_off, %rd_sup_off, {h_eff};"),
-            format!("mul.wide.u32 %rd_sup_q, {head_reg}, %r_seq_q;"),
-            "add.u64 %rd_sup_off, %rd_sup_off, %rd_sup_q;".into(),
+        body.emit_all([
+            Line::scalar(Alu::MulWideU32, "%rd_sup_off", [vreg_op("%r_batch"), vreg_op("%r_seq_q")]),
+            Line::scalar(Alu::MulLoU64, "%rd_sup_off", [vreg_op("%rd_sup_off"), literal(h_eff as u64)]),
+            Line::scalar(Alu::MulWideU32, "%rd_sup_q", [vreg_op(head_reg), vreg_op("%r_seq_q")]),
+            Line::scalar(Alu::AddU64, "%rd_sup_off", [vreg_op("%rd_sup_off"), vreg_op("%rd_sup_q")]),
         ]);
     }
     body.emit_all([
@@ -3148,23 +3148,23 @@ fn emit_forward_softcap(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr:
 pub(crate) use crate::codegen::cute::schedule::fragment::lanes_of_four;
 
 /// Emits exact `(q_tok, kv_tok)` validity predicate `%p_mask` covering `seq_q`, `seq_kv`, Causal, and SlidingWindow.
-pub(super) fn emit_score_mask_pred(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (q_tok, q_pos): (&str, &str), kv_tok: &str) {
-    body.push(format!("setp.lt.u32 %p_mask, {kv_tok}, %r_seq_kv;"));
-    body.push(format!("setp.lt.u32 %p_m2, {q_tok}, %r_seq_q;"));
+pub(super) fn emit_score_mask_pred<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, (q_tok, q_pos): (&str, &str), kv_tok: &str) {
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op(kv_tok), vreg_op("%r_seq_kv")]));
+    body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op(&q_tok), vreg_op("%r_seq_q")]));
     body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
     match spec.mask {
         AttentionMask::Full => {}
         AttentionMask::Causal => {
-            body.push(format!("setp.le.s32 %p_m2, {kv_tok}, {q_pos};"));
+            body.emit(Line::scalar(Alu::SetpLeS32, "%p_m2", [vreg_op(kv_tok), vreg_op(&q_pos)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
         }
         AttentionMask::SlidingWindow { window_size } => {
-            body.push(format!("setp.le.s32 %p_m2, {kv_tok}, {q_pos};"));
+            body.emit(Line::scalar(Alu::SetpLeS32, "%p_m2", [vreg_op(kv_tok), vreg_op(&q_pos)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
             // Since `kv_tok <= q_pos` is already gated into `%p_mask`, `q_pos - kv_tok` is non-negative
             // and wrap-free for every `window_size: u32` (including near `u32::MAX`).
-            body.push(format!("sub.u32 %r_win_hi, {q_pos}, {kv_tok};"));
-            body.push(format!("setp.lt.u32 %p_m2, %r_win_hi, {window_size};"));
+            body.emit(Line::scalar(Alu::SubU32, "%r_win_hi", [vreg_op(&q_pos), vreg_op(kv_tok)]));
+            body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_win_hi"), literal(window_size as u64)]));
             body.emit(Line::scalar(Alu::AndPred, "%p_mask", [vreg_op("%p_mask"), vreg_op("%p_m2")]));
         }
     }
@@ -3237,7 +3237,7 @@ fn emit_tile_cut_check_cached(
 
 /// Emits KV loop start & end token bounds `%r_kv` / `%r_kv_end` (early-skipping fully masked tiles), narrowed to the keys
 /// the block's spans reach: every one of the CTA's `threads` runs it, with 8 bytes a warp of shared memory at `slots_off`.
-pub(crate) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+pub(crate) fn emit_kv_loop_bounds<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     body.emit(Line::scalar(Alu::MovU32, "%r_kv", [literal(0)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_kv_end", [vreg_op("%r_seq_kv")]));
     let tokens = spec.tile_tokens();
@@ -3246,15 +3246,15 @@ pub(crate) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodege
     match spec.walk_mask() {
         AttentionMask::Full => {}
         AttentionMask::Causal | AttentionMask::SlidingWindow { .. } if cached => {
-            body.extend([
-                "add.u32 %r_win_hi, %r_q_row_base, %r_q_shift;".into(),
-                format!("add.u32 %r_q_last, %r_win_hi, {tokens};"),
-                "min.s32 %r_kv_end, %r_kv_end, %r_q_last;".into(),
-                "max.s32 %r_kv_end, %r_kv_end, 0;".into(),
+            body.emit_all([
+                Line::scalar(Alu::AddU32, "%r_win_hi", [vreg_op("%r_q_row_base"), vreg_op("%r_q_shift")]),
+                Line::scalar(Alu::AddU32, "%r_q_last", [vreg_op("%r_win_hi"), literal(tokens as u64)]),
+                Line::scalar(Alu::MinS32, "%r_kv_end", [vreg_op("%r_kv_end"), vreg_op("%r_q_last")]),
+                Line::scalar(Alu::MaxS32, "%r_kv_end", [vreg_op("%r_kv_end"), literal(0)]),
             ]);
         }
         AttentionMask::Causal | AttentionMask::SlidingWindow { .. } => {
-            body.push(format!("add.u32 %r_q_last, %r_q_row_base, {tokens};"));
+            body.emit(Line::scalar(Alu::AddU32, "%r_q_last", [vreg_op("%r_q_row_base"), literal(tokens as u64)]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_q_last"), vreg_op("%r_q_row_base")]));
             body.emit(Line::guarded("%p_m2", true, Typed::Scalar { op: Alu::MinU32, dst: "%r_kv_end".into(), srcs: vec![vreg_op("%r_kv_end"), vreg_op("%r_q_last")] }));
             if matches!(spec.walk_mask(), AttentionMask::SlidingWindow { .. }) {
@@ -3269,14 +3269,14 @@ pub(crate) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodege
         if cached {
             body.emit(Line::scalar(Alu::MaxS32, "%r_win_hi", [vreg_op("%r_win_hi"), literal(0)]));
         }
-        body.push(format!("max.u32 %r_win_hi, %r_win_hi, {reach};"));
-        body.push(format!("sub.u32 %r_kv, %r_win_hi, {reach};"));
+        body.emit(Line::scalar(Alu::MaxU32, "%r_win_hi", [vreg_op("%r_win_hi"), literal(reach as u64)]));
+        body.emit(Line::scalar(Alu::SubU32, "%r_kv", [vreg_op("%r_win_hi"), literal(reach as u64)]));
         let mask_align = !(spec.block_kv - 1);
         if spec.block_kv.is_power_of_two() {
-            body.push(format!("and.b32 %r_kv, %r_kv, {mask_align};"));
+            body.emit(Line::scalar(Alu::AndB32, "%r_kv", [vreg_op("%r_kv"), literal(mask_align as u64)]));
         } else {
-            body.push(format!("div.u32 %r_kv, %r_kv, {};", spec.block_kv));
-            body.push(format!("mul.lo.u32 %r_kv, %r_kv, {};", spec.block_kv));
+            body.emit(Line::scalar(Alu::DivU32, "%r_kv", [vreg_op("%r_kv"), literal(spec.block_kv as u64)]));
+            body.emit(Line::scalar(Alu::MulLoU32, "%r_kv", [vreg_op("%r_kv"), literal(spec.block_kv as u64)]));
         }
     }
     surface::emit_key_range(body, spec, threads, slots_off);
@@ -3284,16 +3284,16 @@ pub(crate) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodege
     let splits = spec.kv_splits;
     if splits > 1 {
         let tile = spec.block_kv;
-        body.extend([
-            "max.u32 %r_kv_end, %r_kv_end, %r_kv;".into(),
-            "sub.u32 %r_split_tiles, %r_kv_end, %r_kv;".into(),
-            format!("add.u32 %r_split_tiles, %r_split_tiles, {};", tile * splits - 1),
-            format!("div.u32 %r_split_tiles, %r_split_tiles, {};", tile * splits),
-            format!("mul.lo.u32 %r_split_tiles, %r_split_tiles, {tile};"),
-            "mad.lo.u32 %r_kv, %r_split, %r_split_tiles, %r_kv;".into(),
-            "min.u32 %r_kv, %r_kv, %r_kv_end;".into(),
-            "add.u32 %r_split_tiles, %r_kv, %r_split_tiles;".into(),
-            "min.u32 %r_kv_end, %r_kv_end, %r_split_tiles;".into(),
+        body.emit_all([
+            Line::scalar(Alu::MaxU32, "%r_kv_end", [vreg_op("%r_kv_end"), vreg_op("%r_kv")]),
+            Line::scalar(Alu::SubU32, "%r_split_tiles", [vreg_op("%r_kv_end"), vreg_op("%r_kv")]),
+            Line::scalar(Alu::AddU32, "%r_split_tiles", [vreg_op("%r_split_tiles"), literal((tile * splits - 1) as u64)]),
+            Line::scalar(Alu::DivU32, "%r_split_tiles", [vreg_op("%r_split_tiles"), literal((tile * splits) as u64)]),
+            Line::scalar(Alu::MulLoU32, "%r_split_tiles", [vreg_op("%r_split_tiles"), literal(tile as u64)]),
+            Line::scalar(Alu::MadLoU32, "%r_kv", [vreg_op("%r_split"), vreg_op("%r_split_tiles"), vreg_op("%r_kv")]),
+            Line::scalar(Alu::MinU32, "%r_kv", [vreg_op("%r_kv"), vreg_op("%r_kv_end")]),
+            Line::scalar(Alu::AddU32, "%r_split_tiles", [vreg_op("%r_kv"), vreg_op("%r_split_tiles")]),
+            Line::scalar(Alu::MinU32, "%r_kv_end", [vreg_op("%r_kv_end"), vreg_op("%r_split_tiles")]),
         ]);
     }
 }

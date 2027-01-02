@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(dec_bw.swizzle, SwizzleMode::B128);
         assert_eq!((dec_bw.lbo, dec_bw.sbo), swizzle_mn_major_lbo_sbo(SwizzleMode::B128, 64));
 
-        let mut body = Vec::new();
+        let mut body = Vec::<crate::codegen::inst::PtxStmt>::new();
         // 1. Blackwell tcgen05.mma: SS, TS, 1-CTA/2-CTA legal `.collector::a::*`, block-scaled.
         let tc1 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false), [1, 1, 1], [1, 1, 4]).unwrap();
         let tc2 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false), [1, 1, 1], [1, 1, 4]).unwrap();
@@ -262,7 +262,11 @@ mod tests {
         emit_vec_global_load(&mut body, CopyAtom::LdgVec { bytes: 16 }, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%rd_g", Some("%p_in"));
         emit_vec_global_store(&mut body, CopyAtom::StgVec { bytes: 8 }, "%rd_g", &["%r_b0", "%r_b1"], None);
 
-        parse_ptx_body(&body).expect("every codegen::cute instruction must parse cleanly in inst.rs");
+        emit_mbar_init(&mut body, "%r_bar", 1, Some(("%p_in", true)));
+        emit_mbar_inval(&mut body, "%r_bar", Some("%p_in"));
+        emit_proxy_fence(&mut body, MemorySpace::Gmem, Scope::Device).unwrap();
+        let printed: Vec<_> = body.iter().map(ToString::to_string).collect();
+        assert_eq!(parse_ptx_body(&printed).unwrap(), body);
 
         // Negative parser gates: reject illegal `.collector::b0` on ordinary `tcgen05.mma`,
         // `.collector::a` on TS-form, mismatched `xN` vs register count, and illegal `16x256b.x64`.

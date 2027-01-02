@@ -1353,18 +1353,11 @@ mod tests {
         };
         emit(&mut acc_body, &nc_prog, &mk_site(true)).unwrap();
         emit(&mut fast_body, &nc_prog, &mk_site(false)).unwrap();
-        let parse_ops = |lines: &[String]| -> Vec<crate::codegen::inst::ScalarOp> {
-            crate::codegen::inst::parse_ptx_body(lines)
-                .expect("lowered scalar hook")
-                .into_iter()
-                .filter_map(|stmt| match stmt {
-                    crate::codegen::inst::PtxStmt::Op {
-                        inst: crate::codegen::inst::PtxInst::Scalar { op, .. },
-                        ..
-                    } => Some(op),
-                    _ => None,
-                })
-                .collect()
+        let parse_ops = |lines: &[PtxStmt]| -> Vec<Alu> {
+            lines.iter().filter_map(|stmt| match stmt {
+                PtxStmt::Op { inst: Typed::Scalar { op, .. }, .. } => Some(*op),
+                _ => None,
+            }).collect()
         };
         let acc_ops = parse_ops(&acc_body);
         assert!(acc_ops.contains(&crate::codegen::inst::ScalarOp::MulRnF32));

@@ -40,7 +40,7 @@ pub(crate) enum LaneLayout {
 pub(crate) enum Site {
     Grid,
     Lanes { role: u32, layout: LaneLayout },
-    Origin,
+    Group,
     BatchOrigin,
     MaskAddress,
     RowMask(usize),
@@ -57,14 +57,11 @@ pub(crate) struct Effects {
 
 impl Effects {
     pub(crate) fn bind(
-        &mut self, site: Site, lines: Vec<String>, release: Option<usize>,
+        &mut self, site: Site, ops: Vec<Line>, release: Option<usize>,
     ) -> Result<(), ScheduleLowerError> {
-        use crate::codegen::inst::parse_ptx_body;
-        let (before, after) = lines.split_at_checked(release.unwrap_or(lines.len()))
-            .ok_or_else(|| ScheduleLowerError::Emit(format!("release outside {site:?}")))?;
-        let mut ops = parse_ptx_body(before).map_err(ScheduleLowerError::Emit)?;
-        let release = release.map(|_| ops.len());
-        ops.extend(parse_ptx_body(after).map_err(ScheduleLowerError::Emit)?);
+        if release.is_some_and(|point| point > ops.len()) {
+            return Err(ScheduleLowerError::Emit(format!("release outside {site:?}")));
+        }
         if self.blocks.insert(site, (ops, release)).is_some() {
             return Err(ScheduleLowerError::Emit(format!("repeated binding for {site:?}")));
         }
@@ -75,7 +72,7 @@ impl Effects {
         let (ops, release) = self.blocks.get(&site)
             .ok_or_else(|| ScheduleLowerError::Emit(format!("missing binding for {site:?}")))?;
         let start = body.len();
-        for op in ops { body.emit(op.clone()); }
+        body.extend_from_slice(ops);
         Ok(release.map(|i| start + i))
     }
 }
@@ -486,8 +483,23 @@ fn scan_batch(spec: &Projected<'_>) -> u32 {
     }
 }
 
+fn row_origin(
+    body: &mut Vec<Line>, spec: &Projected<'_>, dom: LoopDomain,
+) -> Result<(), ScheduleLowerError> {
+    let index = if spec.group > 1 {
+        super::order::emit_grouped_ordinal(body, "%r_kidx", "%r_bid_bh", "%r_q");
+        "%r_q"
+    } else {
+        "%r_kidx"
+    };
+    super::order::emit_row_origin(body, dom.walk_order, spec.tile_rows / spec.packed, index, "%r_q");
+    spec.effects.apply(body, Site::Group)?;
+    Ok(())
+}
+
 fn emit_sparse_scan_start(
     body: &mut Vec<Line>,
+    dom: LoopDomain,
     spec: &Projected<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
@@ -595,7 +607,7 @@ fn emit_sparse_scan_start(
         emit_scan_bits_lane(body, 0);
         body.emit(Line::Label(format!("L_SPARSE_SCSK_{loop_id}_0")));
     } else {
-        spec.effects.apply(body, Site::Origin)?;
+        row_origin(body, spec, dom)?;
         body.emit(Line::scalar(Alu::MovU32, "%r_bt_any", [imm(0)]));
         for qi in 0..q_iters {
             let off_q = qi * 32;
@@ -769,7 +781,7 @@ pub(super) fn emit_loop_start(
     if dom.ping_pong_wgs && dom.sparse.is_some() {
         let aux = sparse_aux.ok_or_else(|| ScheduleLowerError::Emit("missing sparse index ring".into()))?;
         if is_sparse_scanner {
-            return emit_sparse_scan_start(body, spec, aux, loop_id, depth);
+            return emit_sparse_scan_start(body, dom, spec, aux, loop_id, depth);
         }
         let is_comp = role_kind == RoleKind::Consumer && role_threads == 256;
         emit_walk_origin(body, depth, is_comp);
@@ -825,7 +837,7 @@ pub(super) fn emit_loop_start(
             emit_rslot_bar_arrive(body, aux.act_empty_off, &format!("L_SPARSE_CAE_{loop_id}"));
         } else {
             emit_rslot_bar_arrive(body, aux.act_empty_off, &format!("L_SPARSE_PAE_{loop_id}"));
-            spec.effects.apply(body, Site::Origin)?;
+            row_origin(body, spec, dom)?;
         }
         return Ok(());
     }
@@ -855,7 +867,7 @@ pub(super) fn emit_loop_start(
     if spec.walk_columns {
         body.emit(Line::scalar(Alu::MadLoU32, "%r_kv_base", [vreg_op("%r_kidx"), imm(dom.tile_step as u64), vreg_op("%r_q0")]));
     } else {
-        spec.effects.apply(body, Site::Origin)?;
+        row_origin(body, spec, dom)?;
     }
     Ok(())
 }

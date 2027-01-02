@@ -257,14 +257,14 @@ pub(crate) use crate::codegen::cute::schedule::builder::emit_load_tma_map as emi
 /// Loads common sequence lengths, scale, and LSE base pointer for Blackwell TMA backward kernels.
 /// (Each TMA tensor-map pointer is materialized inside its elected loader branch via [`emit_tma_desc`]
 /// so all 4 descriptors stay dead across softmax/MMA mainloops, saving 8 uniform registers on SM100.)
-pub(crate) fn emit_bwd_tma_params(body: &mut Vec<String>) {
-    body.extend([
-        "ld.param.u32 %r_seq_q, [seq_q];".into(),
-        "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
-        "ld.param.f32 %f_scale, [scale_log2e];".into(),
-        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
-        "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
-        "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
+pub(crate) fn emit_bwd_tma_params<B: crate::codegen::inst::EmitPtx>(body: &mut B) {
+    body.emit_all([
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_seq_q".into()], addr: ins::Addr { base: ins::Operand::Symbol("seq_q".into()), offset: 0 } }),
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_seq_kv".into()], addr: ins::Addr { base: ins::Operand::Symbol("seq_kv".into()), offset: 0 } }),
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::F32, dst: vec!["%f_scale".into()], addr: ins::Addr { base: ins::Operand::Symbol("scale_log2e".into()), offset: 0 } }),
+        Line::scalar(Alu::MulF32, "%f_scale_ln", [vreg_op("%f_scale"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LN_2.to_bits()))]),
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_lse_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_lse".into()), offset: 0 } }),
+        Line::scalar(Alu::CvtaGlobalU64, "%rd_lse_base", [vreg_op("%rd_lse_base")]),
     ]);
 }
 
@@ -276,7 +276,7 @@ fn emit_bwd_common_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec, he
     emit_dq_base(body, spec);
     emit_d_rows_base(body, spec);
     if let Some((y, z)) = heads_yz {
-        surface::emit_backward_heads_on(body, spec, y, z);
+        surface::emit_backward_heads_on(body, spec, vreg_op(y), vreg_op(z));
     } else {
         surface::emit_backward_heads(body, spec);
     }
@@ -338,7 +338,7 @@ pub(crate) fn causal_order(spec: &AttentionCodegenSpec, peers: u32, query: bool)
     }
 }
 
-pub(crate) fn emit_causal_view(body: &mut Vec<String>, spec: &AttentionCodegenSpec, peers: u32, query: bool) {
+pub(crate) fn emit_causal_view<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, peers: u32, query: bool) {
     let (dst, seq) = if query { ("%r_q", "%r_seq_kv") } else { ("%r_bid_kv_blk", "%r_seq_q") };
     causal_order(spec, peers, query).emit(body, dst, Some(seq));
 }
@@ -789,6 +789,14 @@ pub(crate) fn takes_turns(spec: &AttentionCodegenSpec) -> bool {
 
 /// Grid coordinate `axis` of a backward CTA: its own, or where it takes turns, that of the ticket it drew (`emit_ticket`),
 /// so that a CTA waits only on tiles drawn before it, whose CTAs are already running.
+pub(crate) fn axis_operand(spec: &AttentionCodegenSpec, axis: ins::Axis) -> ins::Operand {
+    if takes_turns(spec) {
+        vreg_op(["%r_tk_x", "%r_tk_y", "%r_tk_z"][axis.index()])
+    } else {
+        ins::Operand::Special(ins::SpecialReg::Ctaid(axis))
+    }
+}
+
 pub(crate) fn grid_axis(spec: &AttentionCodegenSpec, axis: char) -> String {
     if takes_turns(spec) { format!("%r_tk_{axis}") } else { format!("%ctaid.{axis}") }
 }
@@ -828,20 +836,20 @@ fn emit_bwd_tile_qrow(
 
 /// Emits the query-tile origin `%r_q` for key-walking `BackwardDq` passes (`walks_keys == true`),
 /// reversing causal Q-tile launch order so the heaviest causal query tiles launch first and hide wave tails.
-pub(crate) fn emit_bwd_dq_q_origin(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_bwd_dq_q_origin<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
     let tokens = spec.tile_tokens();
     if spec.walk_mask() == AttentionMask::Causal {
-        body.extend([
-            "mov.u32 %r_q, %nctaid.x;".into(),
-            "sub.u32 %r_q, %r_q, 1;".into(),
-            "mov.u32 %r_q_end, %ctaid.x;".into(),
-            "sub.u32 %r_q, %r_q, %r_q_end;".into(),
-            format!("mul.lo.u32 %r_q, %r_q, {tokens};"),
+        body.emit_all([
+            Line::scalar(Alu::MovU32, "%r_q", [ins::Operand::Special(ins::SpecialReg::Nctaid(ins::Axis::X))]),
+            Line::scalar(Alu::SubU32, "%r_q", [vreg_op("%r_q"), imm(1)]),
+            Line::scalar(Alu::MovU32, "%r_q_end", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]),
+            Line::scalar(Alu::SubU32, "%r_q", [vreg_op("%r_q"), vreg_op("%r_q_end")]),
+            Line::scalar(Alu::MulLoU32, "%r_q", [vreg_op("%r_q"), imm(tokens as u64)]),
         ]);
     } else {
-        body.extend([
-            "mov.u32 %r_q, %ctaid.x;".into(),
-            format!("mul.lo.u32 %r_q, %r_q, {tokens};"),
+        body.emit_all([
+            Line::scalar(Alu::MovU32, "%r_q", [ins::Operand::Special(ins::SpecialReg::Ctaid(ins::Axis::X))]),
+            Line::scalar(Alu::MulLoU32, "%r_q", [vreg_op("%r_q"), imm(tokens as u64)]),
         ]);
     }
 }
@@ -880,7 +888,7 @@ pub(crate) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 /// Emits `%rd_dq_base` (`ptr_dq`), where the backward writes it (`writes_dq`): `dQ`, or a delta call's `D`.
 /// When TMA reduces `dQ` (`reduces_dq`), the elected lane materializes `%rd_tmap_dq` inside the reduce block so
 /// the 64-bit descriptor pointer is not held live across the main loop.
-pub(crate) fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_dq_base<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
     if !hopper_reduces_dq_spec(spec) && writes_dq(spec) {
         body.emit_all([
             Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_dq_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_dq".into()), offset: 0 } }),
@@ -1026,8 +1034,8 @@ impl BlackwellBwdCfg {
 }
 
 /// Shared KV-block grid remap + backward head coordinate setup (`%r_bid_kv_blk`, `%r_kv_base`, heads).
-pub(crate) fn emit_bwd_kv_grid_and_heads(
-    body: &mut Vec<String>,
+pub(crate) fn emit_bwd_kv_grid_and_heads<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     causal_remap: bool,
     block_kv: u32,
@@ -1035,21 +1043,21 @@ pub(crate) fn emit_bwd_kv_grid_and_heads(
     if causal_remap {
         emit_causal_view(body, spec, 1, false);
     } else {
-        body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
+        body.emit(Line::scalar(Alu::MovU32, "%r_bid_kv_blk", [axis_operand(spec, ins::Axis::X)]));
     }
-    body.push(format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {block_kv};"));
+    body.emit(Line::scalar(Alu::MulLoU32, "%r_kv_base", [vreg_op("%r_bid_kv_blk"), imm(block_kv as u64)]));
     if causal_remap {
-        surface::emit_backward_heads_on(body, spec, "%r_cg_y", "%r_cg_z");
+        surface::emit_backward_heads_on(body, spec, vreg_op("%r_cg_y"), vreg_op("%r_cg_z"));
     } else {
         surface::emit_backward_heads(body, spec);
     }
 }
 
 /// Shared Layout B (`cta_group::2`) 64Q-turn compute scale/swizzle setup (`%f_scale`, `%rd_scale2`, `%r_row_swz`).
-pub(crate) fn emit_pair_64q_comp_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    body.extend([
-        "ld.param.f32 %f_scale, [scale_log2e];".into(),
-        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
+pub(crate) fn emit_pair_64q_comp_setup<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
+    body.emit_all([
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::F32, dst: vec!["%f_scale".into()], addr: ins::Addr { base: ins::Operand::Symbol("scale_log2e".into()), offset: 0 } }),
+        Line::scalar(Alu::MulF32, "%f_scale_ln", [vreg_op("%f_scale"), ins::Operand::Imm(ins::Imm::F32(std::f32::consts::LN_2.to_bits()))]),
     ]);
     if !spec.softcap {
         body.emit_all([
@@ -1215,7 +1223,7 @@ pub(crate) fn dq_tile(spec: &AttentionCodegenSpec) -> (SwizzleMode, u32) {
 /// but one key even in a wide run. Visit distinct keys only until the
 /// second, across the entire sequence rather than just this CTA. For
 /// a packed mask, skip zero words and jump straight to the next bit.
-fn emit_sparse_support(body: &mut Vec<String>, spec: &AttentionCodegenSpec, spans: super::KeySpans, slot: &str, tag: &str) {
+fn emit_sparse_support<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, spans: super::KeySpans, slot: &str, tag: &str) {
     let done = format!("L_SUPPORT_DONE_{tag}");
     body.emit(Line::scalar(Alu::SetpEqU32, &format!("%p_single{slot}"), [vreg_op("%r_tid"), vreg_op("%r_tid")]));
     // Keep the first visible key plus one, zero while there is none.
@@ -1231,27 +1239,27 @@ fn emit_sparse_support(body: &mut Vec<String>, spec: &AttentionCodegenSpec, span
             Line::guarded("%p_sf", false, Typed::Bra { target: next.to_string() }),
         ]);
         if spans.bits {
-            body.extend([
-                "shr.u32 %r_sf_t, %r_support_at, 5;".into(),
-                "setp.ge.u32 %p_sf, %r_sf_t, %r_sf_words;".into(),
-                format!("@%p_sf bra {next};"),
-                "mul.wide.u32 %rd_sf, %r_sf_t, %r_seq_q;".into(),
-                "shl.b64 %rd_sf, %rd_sf, 2;".into(),
-                format!("add.u64 %rd_sf_ptr, %rd_sf_bits{slot}, %rd_sf;"),
-                "ld.global.u32 %r_sf_w, [%rd_sf_ptr];".into(),
-                "and.b32 %r_sf_t, %r_support_at, 31;".into(),
-                "shr.u32 %r_sf_w, %r_sf_w, %r_sf_t;".into(),
-                "setp.eq.u32 %p_sf, %r_sf_w, 0;".into(),
-                // popc((x-1) XOR x) = 1 + ctz(x) for nonzero x.
-                "sub.u32 %r_sf_a, %r_sf_w, 1;".into(),
-                "xor.b32 %r_sf_a, %r_sf_a, %r_sf_w;".into(),
-                "popc.b32 %r_sf_a, %r_sf_a;".into(),
-                "@%p_sf sub.u32 %r_sf_a, 32, %r_sf_t;".into(),
-                "add.u32 %r_support_at, %r_support_at, %r_sf_a;".into(),
-                format!("@%p_sf bra {find};"),
-                "setp.gt.u32 %p_sf, %r_support_at, %r_support_limit;".into(),
-                format!("@%p_sf bra {next};"),
-            ]);
+            // popc((x-1) XOR x) = 1 + ctz(x) for nonzero x.
+    body.emit_all([
+        Line::scalar(Alu::ShrU32, "%r_sf_t", [vreg_op("%r_support_at"), imm(5)]),
+        Line::scalar(Alu::SetpGeU32, "%p_sf", [vreg_op("%r_sf_t"), vreg_op("%r_sf_words")]),
+        Line::guarded("%p_sf", false, Typed::Bra { target: next.to_string() }),
+        Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_sf_t"), vreg_op("%r_seq_q")]),
+        Line::scalar(Alu::ShlB64, "%rd_sf", [vreg_op("%rd_sf"), imm(2)]),
+        Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op(&format!("%rd_sf_bits{slot}")), vreg_op("%rd_sf")]),
+        Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_sf_w".into()], addr: ins::Addr::from("%rd_sf_ptr") }),
+        Line::scalar(Alu::AndB32, "%r_sf_t", [vreg_op("%r_support_at"), imm(31)]),
+        Line::scalar(Alu::ShrU32, "%r_sf_w", [vreg_op("%r_sf_w"), vreg_op("%r_sf_t")]),
+        Line::scalar(Alu::SetpEqU32, "%p_sf", [vreg_op("%r_sf_w"), imm(0)]),
+        Line::scalar(Alu::SubU32, "%r_sf_a", [vreg_op("%r_sf_w"), imm(1)]),
+        Line::scalar(Alu::XorB32, "%r_sf_a", [vreg_op("%r_sf_a"), vreg_op("%r_sf_w")]),
+        Line::scalar(Alu::PopcB32, "%r_sf_a", [vreg_op("%r_sf_a")]),
+        Line::guarded("%p_sf", false, Typed::Scalar { op: Alu::SubU32, dst: "%r_sf_a".into(), srcs: vec![imm(32), vreg_op("%r_sf_t")] }),
+        Line::scalar(Alu::AddU32, "%r_support_at", [vreg_op("%r_support_at"), vreg_op("%r_sf_a")]),
+        Line::guarded("%p_sf", false, Typed::Bra { target: find.to_string() }),
+        Line::scalar(Alu::SetpGtU32, "%p_sf", [vreg_op("%r_support_at"), vreg_op("%r_support_limit")]),
+        Line::guarded("%p_sf", false, Typed::Bra { target: next.to_string() }),
+    ]);
         } else {
             body.emit(Line::scalar(Alu::AddU32, "%r_support_at", [vreg_op("%r_support_at"), imm(1)]));
         }
@@ -1282,16 +1290,16 @@ fn emit_sparse_support(body: &mut Vec<String>, spec: &AttentionCodegenSpec, span
 /// from the intervals. The backward can also accept a caller-supplied
 /// delta with earlier mass or a log-normalizer cotangent, in which
 /// case the producer must leave output_only unset.
-pub(crate) fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, query: &str, tag: &str) {
+pub(crate) fn emit_gradient_row<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, slot: &str, query: &str, tag: &str) {
     surface::emit_span_row(body, spec, slot, query, tag);
     if !spec.surface.output_only { return; }
     if spec.mask == (AttentionMask::SlidingWindow { window_size: 1 }) { return; }
     if spec.surface.precomputed_support {
         let h_eff = spec.surface.support_heads();
-        body.extend([
-            format!("setp.lt.u32 %p_sf, {query}, %r_seq_q;"),
-            format!("setp.eq.u32 %p_single{slot}, %r_tid, %r_tid;"),
-            format!("@!%p_sf bra L_SUPPORT_DONE_{tag};"),
+        body.emit_all([
+            Line::scalar(Alu::SetpLtU32, "%p_sf", [vreg_op(query), vreg_op("%r_seq_q")]),
+            Line::scalar(Alu::SetpEqU32, &format!("%p_single{slot}"), [vreg_op("%r_tid"), vreg_op("%r_tid")]),
+            Line::guarded("%p_sf", true, Typed::Bra { target: format!("L_SUPPORT_DONE_{tag}") }),
         ]);
         let qrow_head = surface::query_row(spec, slot).head;
         let head_reg = if h_eff == 1 {
@@ -1300,15 +1308,15 @@ pub(crate) fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenS
             let hr = if spec.surface.layout == super::AttentionLayout::Bshd {
                 qrow_head.as_str()
             } else {
-                body.extend([
-                    format!("mul.lo.u32 %r_sf_t, %r_batch, {h_eff};"),
-                    "sub.u32 %r_sf_t, %r_bid_bh, %r_sf_t;".into(),
+                body.emit_all([
+                    Line::scalar(Alu::MulLoU32, "%r_sf_t", [vreg_op("%r_batch"), imm(h_eff as u64)]),
+                    Line::scalar(Alu::SubU32, "%r_sf_t", [vreg_op("%r_bid_bh"), vreg_op("%r_sf_t")]),
                 ]);
                 "%r_sf_t"
             };
-            body.extend([
-                format!("setp.lt.u32 %p_sf, {hr}, {h_eff};"),
-                format!("@!%p_sf bra L_SUPPORT_DONE_{tag};"),
+            body.emit_all([
+                Line::scalar(Alu::SetpLtU32, "%p_sf", [vreg_op(&hr), imm(h_eff as u64)]),
+                Line::guarded("%p_sf", true, Typed::Bra { target: format!("L_SUPPORT_DONE_{tag}") }),
             ]);
             hr
         };
@@ -1324,7 +1332,7 @@ pub(crate) fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenS
         match spec.mask {
             AttentionMask::Full => body.emit(Line::scalar(Alu::SetpLeU32, &format!("%p_single{slot}"), [vreg_op("%r_seq_kv"), imm(1)])),
             AttentionMask::Causal => {
-                body.push(format!("setp.eq.u32 %p_single{slot}, {query}, 0;"));
+                body.emit(Line::scalar(Alu::SetpEqU32, &format!("%p_single{slot}"), [vreg_op(query), imm(0)]));
                 body.emit(Line::scalar(Alu::SetpLeU32, "%p_m2", [vreg_op("%r_seq_kv"), imm(1)]));
                 body.emit(Line::scalar(Alu::OrPred, &format!("%p_single{slot}"), [vreg_op(&format!("%p_single{slot}")), vreg_op("%p_m2")]));
             }
@@ -1335,11 +1343,11 @@ pub(crate) fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenS
     body.emit(Line::scalar(Alu::MovU32, "%r_support_begin", [imm(0)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_support_end", [vreg_op("%r_seq_kv")]));
     if spec.mask != AttentionMask::Full {
-        body.push(format!("add.u32 %r_support_q, {query}, 1;"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_support_q", [vreg_op(query), imm(1)]));
         body.emit(Line::scalar(Alu::MinU32, "%r_support_end", [vreg_op("%r_support_end"), vreg_op("%r_support_q")]));
         if let AttentionMask::SlidingWindow { window_size } = spec.mask {
-            body.push(format!("max.u32 %r_support_q, %r_support_q, {window_size};"));
-            body.push(format!("sub.u32 %r_support_q, %r_support_q, {window_size};"));
+            body.emit(Line::scalar(Alu::MaxU32, "%r_support_q", [vreg_op("%r_support_q"), imm(window_size as u64)]));
+            body.emit(Line::scalar(Alu::SubU32, "%r_support_q", [vreg_op("%r_support_q"), imm(window_size as u64)]));
             body.emit(Line::scalar(Alu::MaxU32, "%r_support_begin", [vreg_op("%r_support_begin"), vreg_op("%r_support_q")]));
         }
     }
@@ -1377,7 +1385,7 @@ pub(crate) fn emit_centered(
 }
 
 /// Emits `%rd_drow_base`, the rows of `D` the backward reads (`ptr_d_row`); a delta over the walk reads none.
-pub(crate) fn emit_d_rows_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_d_rows_base<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
     if !spec.delta_walks() {
         body.emit_all([
             Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_drow_base".into()], addr: ins::Addr { base: ins::Operand::Symbol("ptr_d_row".into()), offset: 0 } }),
@@ -1387,7 +1395,7 @@ pub(crate) fn emit_d_rows_base(body: &mut Vec<String>, spec: &AttentionCodegenSp
 }
 
 /// Emits `dst`, the row's `D` at byte offset `%rd_off` (its LSE's); a delta over the walk forms it instead.
-pub(crate) fn emit_d_row_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str) {
+pub(crate) fn emit_d_row_load<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, dst: &str) {
     if !spec.delta_walks() {
         body.emit_all([
             Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_drow_base"), vreg_op("%rd_off")]),
@@ -1533,7 +1541,7 @@ fn emit_turn_end_bar(body: &mut Vec<String>, spec: &AttentionCodegenSpec, tag: &
 }
 
 /// Emits `%rd_rt_cos` and `%rd_rt_cs` (sin) pointing to token `tok` of head `bh` on `side` in the RoPE tables.
-fn emit_rope_row_ptrs(body: &mut Vec<String>, spec: &AttentionCodegenSpec, rope: surface::Rope, side: Side, (tok, bh): (&str, &str)) {
+fn emit_rope_row_ptrs<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, rope: surface::Rope, side: Side, (tok, bh): (&str, &str)) {
     let (cos, sin) = match side {
         Side::Query => ("ptr_query_cos", "ptr_query_sin"),
         Side::Key => ("ptr_key_cos", "ptr_key_sin"),
@@ -1550,21 +1558,21 @@ fn emit_rope_row_ptrs(body: &mut Vec<String>, spec: &AttentionCodegenSpec, rope:
 }
 
 /// Emits inverse RoPE `(c a + s b, c b - s a)` in place on register pair `(a, b)` with angle `(c, s)`.
-fn emit_rope_inv_pair(body: &mut Vec<String>, (a, b): (&str, &str), (c, s): (&str, &str)) {
-    body.extend([
-        format!("mul.f32 %f_rt_x, {b}, {s};"),
-        format!("fma.rn.f32 %f_rt_x, {a}, {c}, %f_rt_x;"),
-        format!("mul.f32 %f_rt_y, {a}, {s};"),
-        "neg.f32 %f_rt_y, %f_rt_y;".into(),
-        format!("fma.rn.f32 {b}, {b}, {c}, %f_rt_y;"),
-        format!("mov.f32 {a}, %f_rt_x;"),
+fn emit_rope_inv_pair<B: crate::codegen::inst::EmitPtx>(body: &mut B, (a, b): (&str, &str), (c, s): (&str, &str)) {
+    body.emit_all([
+        Line::scalar(Alu::MulF32, "%f_rt_x", [vreg_op(&b), vreg_op(&s)]),
+        Line::scalar(Alu::FmaF32, "%f_rt_x", [vreg_op(&a), vreg_op(&c), vreg_op("%f_rt_x")]),
+        Line::scalar(Alu::MulF32, "%f_rt_y", [vreg_op(&a), vreg_op(&s)]),
+        Line::scalar(Alu::NegF32, "%f_rt_y", [vreg_op("%f_rt_y")]),
+        Line::scalar(Alu::FmaF32, &b, [vreg_op(&b), vreg_op(&c), vreg_op("%f_rt_y")]),
+        Line::scalar(Alu::MovF32, &a, [vreg_op("%f_rt_x")]),
     ]);
 }
 
 /// Emits the pullback of rotation `rope` over a row of `f32` gradients (`dQ` or `dK`, `head_dim` wide) in place: token
 /// `tok` of head `bh` (flattened; `head` of batch row `%r_batch` for `[B, S, H, D]`) of `side` at `base`, pair `p`
 /// turned back by its angle, `(c a + s b, c b - s a)`, from its token's row of the side's tables.
-pub(crate) fn emit_rope_pullback_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, rope: surface::Rope, side: Side, (base, tok, bh, head): (&str, &str, &str, &str), tag: &str) {
+pub(crate) fn emit_rope_pullback_rows<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, rope: surface::Rope, side: Side, (base, tok, bh, head): (&str, &str, &str, &str), tag: &str) {
     let (d, half) = (spec.head_dim, rope.rotary_dim / 2);
     let seq = match side {
         Side::Query => "%r_seq_q",
@@ -1573,66 +1581,62 @@ pub(crate) fn emit_rope_pullback_rows(body: &mut Vec<String>, spec: &AttentionCo
     surface::emit_row_address(body, spec, side, "%rd_rt_row", base, (tok, seq), (bh, head), 4 * d);
     emit_rope_row_ptrs(body, spec, rope, side, (tok, bh));
     let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
-    body.extend([
-        "mov.u32 %r_rt_p, 0;".into(),
-        format!("L_RT_PAIR_{tag}:"),
-        // Four pairs a step, 16 bytes at a time: their angles, and their elements, side by side where pairs interleave
+    // Four pairs a step, 16 bytes at a time: their angles, and their elements, side by side where pairs interleave
         // and four apart in each half where they do not.
-        "mul.wide.u32 %rd_rt_ptr, %r_rt_p, 4;".into(),
-        "add.u64 %rd_rt_a, %rd_rt_ptr, %rd_rt_cos;".into(),
-        "ld.global.v4.f32 {%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}, [%rd_rt_a];".into(),
-        "add.u64 %rd_rt_a, %rd_rt_ptr, %rd_rt_cs;".into(),
-        "ld.global.v4.f32 {%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}, [%rd_rt_a];".into(),
+    body.emit_all([
+        Line::scalar(Alu::MovU32, "%r_rt_p", [imm(0)]),
+        Line::Label(format!("L_RT_PAIR_{tag}")),
+        Line::scalar(Alu::MulWideU32, "%rd_rt_ptr", [vreg_op("%r_rt_p"), imm(4)]),
+        Line::scalar(Alu::AddU64, "%rd_rt_a", [vreg_op("%rd_rt_ptr"), vreg_op("%rd_rt_cos")]),
+        Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_c0".into(), "%f_rt_c1".into(), "%f_rt_c2".into(), "%f_rt_c3".into()], addr: ins::Addr::from("%rd_rt_a") }),
+        Line::scalar(Alu::AddU64, "%rd_rt_a", [vreg_op("%rd_rt_ptr"), vreg_op("%rd_rt_cs")]),
+        Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_s0".into(), "%f_rt_s1".into(), "%f_rt_s2".into(), "%f_rt_s3".into()], addr: ins::Addr::from("%rd_rt_a") }),
     ]);
     // `(a_k, b_k)`: the elements of pair `k`, at `%rd_rt_a` and `%rd_rt_b`.
     let (firsts, seconds): ([String; 4], [String; 4]) = if rope.interleaved {
-        body.extend([
-            format!("mad.lo.u32 %r_rt_a, %r_rt_p, 2, {start};"),
-            "mul.wide.u32 %rd_rt_a, %r_rt_a, 4;".into(),
-            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_row;".into(),
-            "add.u64 %rd_rt_b, %rd_rt_a, 16;".into(),
-            "ld.global.v4.f32 {%f_rt_a0, %f_rt_b0, %f_rt_a1, %f_rt_b1}, [%rd_rt_a];".into(),
-            "ld.global.v4.f32 {%f_rt_a2, %f_rt_b2, %f_rt_a3, %f_rt_b3}, [%rd_rt_b];".into(),
+        body.emit_all([
+            Line::scalar(Alu::MadLoU32, "%r_rt_a", [vreg_op("%r_rt_p"), imm(2), imm(start as u64)]),
+            Line::scalar(Alu::MulWideU32, "%rd_rt_a", [vreg_op("%r_rt_a"), imm(4)]),
+            Line::scalar(Alu::AddU64, "%rd_rt_a", [vreg_op("%rd_rt_a"), vreg_op("%rd_rt_row")]),
+            Line::scalar(Alu::AddU64, "%rd_rt_b", [vreg_op("%rd_rt_a"), imm(16)]),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_a0".into(), "%f_rt_b0".into(), "%f_rt_a1".into(), "%f_rt_b1".into()], addr: ins::Addr::from("%rd_rt_a") }),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_a2".into(), "%f_rt_b2".into(), "%f_rt_a3".into(), "%f_rt_b3".into()], addr: ins::Addr::from("%rd_rt_b") }),
         ]);
         (std::array::from_fn(|k| format!("%f_rt_a{k}")), std::array::from_fn(|k| format!("%f_rt_b{k}")))
     } else {
-        body.extend([
-            format!("add.u32 %r_rt_a, %r_rt_p, {start};"),
-            "mul.wide.u32 %rd_rt_a, %r_rt_a, 4;".into(),
-            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_row;".into(),
-            format!("add.u64 %rd_rt_b, %rd_rt_a, {};", 4 * half),
-            "ld.global.v4.f32 {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3}, [%rd_rt_a];".into(),
-            "ld.global.v4.f32 {%f_rt_b0, %f_rt_b1, %f_rt_b2, %f_rt_b3}, [%rd_rt_b];".into(),
+        body.emit_all([
+            Line::scalar(Alu::AddU32, "%r_rt_a", [vreg_op("%r_rt_p"), imm(start as u64)]),
+            Line::scalar(Alu::MulWideU32, "%rd_rt_a", [vreg_op("%r_rt_a"), imm(4)]),
+            Line::scalar(Alu::AddU64, "%rd_rt_a", [vreg_op("%rd_rt_a"), vreg_op("%rd_rt_row")]),
+            Line::scalar(Alu::AddU64, "%rd_rt_b", [vreg_op("%rd_rt_a"), imm((4 * half) as u64)]),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_a0".into(), "%f_rt_a1".into(), "%f_rt_a2".into(), "%f_rt_a3".into()], addr: ins::Addr::from("%rd_rt_a") }),
+            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_b0".into(), "%f_rt_b1".into(), "%f_rt_b2".into(), "%f_rt_b3".into()], addr: ins::Addr::from("%rd_rt_b") }),
         ]);
         (std::array::from_fn(|k| format!("%f_rt_a{k}")), std::array::from_fn(|k| format!("%f_rt_b{k}")))
     };
     // `(c a + s b, c b - s a)`, back into the places of `a` and `b`.
     for k in 0..4 {
         let (a, b) = (&firsts[k], &seconds[k]);
-        body.extend([
-            format!("mul.f32 %f_rt_x, {b}, %f_rt_s{k};"),
-            format!("fma.rn.f32 %f_rt_x, {a}, %f_rt_c{k}, %f_rt_x;"),
-            format!("mul.f32 %f_rt_y, {a}, %f_rt_s{k};"),
-            "neg.f32 %f_rt_y, %f_rt_y;".into(),
-            format!("fma.rn.f32 {b}, {b}, %f_rt_c{k}, %f_rt_y;"),
-            format!("mov.f32 {a}, %f_rt_x;"),
+        body.emit_all([
+            Line::scalar(Alu::MulF32, "%f_rt_x", [vreg_op(&b), vreg_op(&format!("%f_rt_s{k}"))]),
+            Line::scalar(Alu::FmaF32, "%f_rt_x", [vreg_op(&a), vreg_op(&format!("%f_rt_c{k}")), vreg_op("%f_rt_x")]),
+            Line::scalar(Alu::MulF32, "%f_rt_y", [vreg_op(&a), vreg_op(&format!("%f_rt_s{k}"))]),
+            Line::scalar(Alu::NegF32, "%f_rt_y", [vreg_op("%f_rt_y")]),
+            Line::scalar(Alu::FmaF32, &b, [vreg_op(&b), vreg_op(&format!("%f_rt_c{k}")), vreg_op("%f_rt_y")]),
+            Line::scalar(Alu::MovF32, &a, [vreg_op("%f_rt_x")]),
         ]);
     }
-    body.extend(if rope.interleaved {
-        [
-            "st.global.v4.f32 [%rd_rt_a], {%f_rt_a0, %f_rt_b0, %f_rt_a1, %f_rt_b1};".to_string(),
-            "st.global.v4.f32 [%rd_rt_b], {%f_rt_a2, %f_rt_b2, %f_rt_a3, %f_rt_b3};".to_string(),
-        ]
-    } else {
-        [
-            "st.global.v4.f32 [%rd_rt_a], {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3};".to_string(),
-            "st.global.v4.f32 [%rd_rt_b], {%f_rt_b0, %f_rt_b1, %f_rt_b2, %f_rt_b3};".to_string(),
-        ]
-    });
-    body.extend([
-        "add.u32 %r_rt_p, %r_rt_p, 4;".into(),
-        format!("setp.lt.u32 %p_rt, %r_rt_p, {half};"),
-        format!("@%p_rt bra L_RT_PAIR_{tag};"),
+    for (half, addr) in ["%rd_rt_a", "%rd_rt_b"].into_iter().enumerate() {
+        let src = (0..4).map(|lane| {
+            let (bank, index) = if rope.interleaved { (lane % 2, 2 * half + lane / 2) } else { (half, lane) };
+            ins::Operand::Reg(format!("{}{}", ["%f_rt_a", "%f_rt_b"][bank], index).into())
+        }).collect();
+        body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, addr: addr.into(), src }));
+    }
+    body.emit_all([
+        Line::scalar(Alu::AddU32, "%r_rt_p", [vreg_op("%r_rt_p"), imm(4)]),
+        Line::scalar(Alu::SetpLtU32, "%p_rt", [vreg_op("%r_rt_p"), imm(half as u64)]),
+        Line::guarded("%p_rt", false, Typed::Bra { target: format!("L_RT_PAIR_{tag}") }),
     ]);
 }
 
@@ -1675,7 +1679,7 @@ pub(crate) fn turn_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
 
 /// Emits Q-block loop bounds `%r_q` and `%r_q_end` (exact dual of `emit_kv_loop_bounds`, skipping
 /// Q tiles that cannot attend to `[%r_kv_base, %r_kv_base + block_kv)`).
-fn emit_q_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+fn emit_q_loop_bounds<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
     let tokens = spec.tile_tokens();
     body.emit(Line::scalar(Alu::MovU32, "%r_q", [imm(0)]));
     body.emit(Line::scalar(Alu::MovU32, "%r_q_end", [vreg_op("%r_seq_q")]));
@@ -1685,19 +1689,19 @@ fn emit_q_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
             // Only q_tok >= kv_base can attend to this KV block; round down to `tile_tokens`.
             let mask_align = !(tokens - 1);
             if tokens.is_power_of_two() {
-                body.push(format!("and.b32 %r_q, %r_kv_base, {mask_align};"));
+                body.emit(Line::scalar(Alu::AndB32, "%r_q", [vreg_op("%r_kv_base"), imm(mask_align as u64)]));
             } else {
-                body.push(format!("div.u32 %r_q, %r_kv_base, {tokens};"));
-                body.push(format!("mul.lo.u32 %r_q, %r_q, {tokens};"));
+                body.emit(Line::scalar(Alu::DivU32, "%r_q", [vreg_op("%r_kv_base"), imm(tokens as u64)]));
+                body.emit(Line::scalar(Alu::MulLoU32, "%r_q", [vreg_op("%r_q"), imm(tokens as u64)]));
             }
         }
         AttentionMask::SlidingWindow { window_size } => {
             let mask_align = !(tokens - 1);
             if tokens.is_power_of_two() {
-                body.push(format!("and.b32 %r_q, %r_kv_base, {mask_align};"));
+                body.emit(Line::scalar(Alu::AndB32, "%r_q", [vreg_op("%r_kv_base"), imm(mask_align as u64)]));
             } else {
-                body.push(format!("div.u32 %r_q, %r_kv_base, {tokens};"));
-                body.push(format!("mul.lo.u32 %r_q, %r_q, {tokens};"));
+                body.emit(Line::scalar(Alu::DivU32, "%r_q", [vreg_op("%r_kv_base"), imm(tokens as u64)]));
+                body.emit(Line::scalar(Alu::MulLoU32, "%r_q", [vreg_op("%r_q"), imm(tokens as u64)]));
             }
             // Max q_tok that can attend to kv_base + block_kv - 1 is kv_base + block_kv + window_size - 2.
             if let Some(span) = spec
@@ -1705,7 +1709,7 @@ fn emit_q_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
                 .checked_add(window_size)
                 .and_then(|v| v.checked_sub(1))
             {
-                body.push(format!("add.u32 %r_q_lim, %r_kv_base, {span};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_q_lim", [vreg_op("%r_kv_base"), imm(span as u64)]));
                 body.emit(Line::scalar(Alu::SetpLtU32, "%p_m2", [vreg_op("%r_q_lim"), vreg_op("%r_kv_base")]));
                 body.emit(Line::guarded("%p_m2", true, Typed::Scalar { op: Alu::MinU32, dst: "%r_q_end".into(), srcs: vec![vreg_op("%r_q_end"), vreg_op("%r_q_lim")] }));
             }
@@ -1717,17 +1721,17 @@ fn emit_q_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
 /// tile, in each of the heads that share it, from query token `%r_q0` on; of keys (`walks_keys`), those this tile of
 /// queries reaches, from key token `%r_q0` on, as a forward bounds them. Every one of the CTA's `threads` runs it, with 8
 /// bytes a warp of shared memory at `slots_off` for the spans' reach.
-pub(crate) fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+pub(crate) fn emit_tile_count<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     if spec.walks_keys() {
         body.emit(Line::scalar(Alu::MovU32, "%r_q_row_base", [vreg_op("%r_q")]));
         super::emit_kv_loop_bounds(body, spec, threads, slots_off);
-        body.extend([
-            "mov.u32 %r_q0, %r_kv;".into(),
-            "max.u32 %r_kv_end, %r_kv_end, %r_q0;".into(),
-            "sub.u32 %r_q_tiles, %r_kv_end, %r_q0;".into(),
-            format!("add.u32 %r_q_tiles, %r_q_tiles, {};", spec.block_kv - 1),
-            format!("div.u32 %r_q_tiles, %r_q_tiles, {};", spec.block_kv),
-            "mov.u32 %r_tiles, %r_q_tiles;".into(),
+        body.emit_all([
+            Line::scalar(Alu::MovU32, "%r_q0", [vreg_op("%r_kv")]),
+            Line::scalar(Alu::MaxU32, "%r_kv_end", [vreg_op("%r_kv_end"), vreg_op("%r_q0")]),
+            Line::scalar(Alu::SubU32, "%r_q_tiles", [vreg_op("%r_kv_end"), vreg_op("%r_q0")]),
+            Line::scalar(Alu::AddU32, "%r_q_tiles", [vreg_op("%r_q_tiles"), imm((spec.block_kv - 1) as u64)]),
+            Line::scalar(Alu::DivU32, "%r_q_tiles", [vreg_op("%r_q_tiles"), imm(spec.block_kv as u64)]),
+            Line::scalar(Alu::MovU32, "%r_tiles", [vreg_op("%r_q_tiles")]),
         ]);
         return;
     }
@@ -1737,13 +1741,13 @@ pub(crate) fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpe
     if !takes_turns(spec) {
         surface::emit_query_range(body, spec, threads, slots_off);
     }
-    body.extend([
-        "mov.u32 %r_q0, %r_q;".into(),
-        "max.u32 %r_q_end, %r_q_end, %r_q0;".into(),
-        "sub.u32 %r_q_tiles, %r_q_end, %r_q0;".into(),
-        format!("add.u32 %r_q_tiles, %r_q_tiles, {};", tokens - 1),
-        format!("div.u32 %r_q_tiles, %r_q_tiles, {tokens};"),
-        format!("mul.lo.u32 %r_tiles, %r_q_tiles, {};", spec.bwd_gqa_group()),
+    body.emit_all([
+        Line::scalar(Alu::MovU32, "%r_q0", [vreg_op("%r_q")]),
+        Line::scalar(Alu::MaxU32, "%r_q_end", [vreg_op("%r_q_end"), vreg_op("%r_q0")]),
+        Line::scalar(Alu::SubU32, "%r_q_tiles", [vreg_op("%r_q_end"), vreg_op("%r_q0")]),
+        Line::scalar(Alu::AddU32, "%r_q_tiles", [vreg_op("%r_q_tiles"), imm((tokens - 1) as u64)]),
+        Line::scalar(Alu::DivU32, "%r_q_tiles", [vreg_op("%r_q_tiles"), imm(tokens as u64)]),
+        Line::scalar(Alu::MulLoU32, "%r_tiles", [vreg_op("%r_q_tiles"), imm(spec.bwd_gqa_group() as u64)]),
     ]);
     // A packed tile already owns all query heads. Split only complete
     // physical query tiles, after clipping to this key's visible range.
@@ -2093,43 +2097,7 @@ fn tile_walk_order(spec: &AttentionCodegenSpec) -> TileWalkOrder {
     }
 }
 
-/// Computes `dst = src % limit` without `rem.u32` when `0 <= src < 2 * limit`.
-fn emit_mod_once(body: &mut Vec<String>, dst: &str, src: &str, limit: &str, pred: &str, tmp: &str) {
-    body.extend([
-        format!("setp.ge.u32 {pred}, {src}, {limit};"),
-        format!("sub.u32 {tmp}, {src}, {limit};"),
-        format!("selp.u32 {dst}, {tmp}, {src}, {pred};"),
-    ]);
-}
-
-/// Maps logical query-tile index `qt` (`0..%r_q_tiles`) to its walked query token offset in `dst`
-/// (`%r_q0 + walked_qt * tile_tokens`). `dst` may alias `qt`.
-fn emit_walk_q_origin(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    qt: &str,
-    dst: &str,
-    order: TileWalkOrder,
-) {
-    let tokens = spec.tile_tokens();
-    match order {
-        TileWalkOrder::Forward => {
-            body.push(format!("mad.lo.u32 {dst}, {qt}, {tokens}, %r_q0;"));
-        }
-        TileWalkOrder::CyclicFull => {
-            body.push(format!("add.u32 {dst}, {qt}, %r_cyc_off;"));
-            emit_mod_once(body, dst, dst, "%r_q_tiles", "%p_cyc", "%r_cyc_tmp");
-            body.push(format!("mad.lo.u32 {dst}, {dst}, {tokens}, %r_q0;"));
-        }
-        TileWalkOrder::ReverseCausal => {
-            body.extend([
-                format!("sub.u32 {dst}, %r_q_tiles, {qt};"),
-                format!("sub.u32 {dst}, {dst}, 1;"),
-                format!("mad.lo.u32 {dst}, {dst}, {tokens}, %r_q0;"),
-            ]);
-        }
-    }
-}
+use crate::codegen::cute::schedule::order::{emit_grouped_ordinal, emit_row_origin};
 
 pub(crate) fn emit_tile_origin_order(
     body: &mut Vec<String>,
@@ -2140,11 +2108,7 @@ pub(crate) fn emit_tile_origin_order(
     order: TileWalkOrder,
 ) {
     let index = if !spec.walks_keys() && spec.bwd_gqa_group() > 1 {
-        body.extend([
-            format!("div.u32 {bh}, {tile}, %r_q_tiles;"),
-            format!("mul.lo.u32 {q}, {bh}, %r_q_tiles;"),
-            format!("sub.u32 {q}, {tile}, {q};"),
-        ]);
+        emit_grouped_ordinal(body, tile, bh, q);
         q
     } else { tile };
     let index = if let Some(off) = active_q_off {
@@ -2161,9 +2125,9 @@ pub(crate) fn emit_tile_origin_order(
         if active_q_off.is_some() {
             body.push(format!("mad.lo.u32 {q}, {index}, {}, %r_q0;", spec.tile_tokens()));
         } else {
-            emit_walk_q_origin(body, spec, index, q, order);
+            emit_row_origin(body, order, spec.tile_tokens(), index, q);
         }
-        emit_query_group(body, spec, bh, (bh, head));
+        emit_query_group(body, spec, vreg_op(bh), (bh, head));
     }
 }
 
@@ -2178,26 +2142,26 @@ fn emit_key_origin(
 }
 
 pub(crate) fn emit_query_group(
-    body: &mut Vec<String>, spec: &AttentionCodegenSpec, g: &str, (bh, head): (&str, &str),
+    body: &mut impl crate::codegen::inst::EmitPtx, spec: &AttentionCodegenSpec, g: ins::Operand, (bh, head): (&str, &str),
 ) {
     let group = spec.bwd_gqa_group();
     let kv_base = if spec.bwd_gqa_splits() > 1 { "%r_bid_dkv" } else { "%r_bid_kv" };
     if group == 1 {
         if spec.packed_heads > 1 {
-            body.extend([
-                format!("mul.lo.u32 {head}, %r_kv_head, {};", spec.gqa_ratio),
-                format!("mad.lo.u32 {bh}, %r_batch, {}, {head};", spec.surface.heads),
+            body.emit_all([
+                Line::scalar(Alu::MulLoU32, head, [vreg_op("%r_kv_head"), imm(spec.gqa_ratio.into())]),
+                Line::scalar(Alu::MadLoU32, bh, [vreg_op("%r_batch"), imm(spec.surface.heads.into()), vreg_op(head)]),
             ]);
             return;
         }
-        body.push(format!("mov.u32 {bh}, {kv_base};"));
+        body.emit(Line::scalar(Alu::MovU32, bh, [vreg_op(kv_base)]));
     } else {
-        body.push(format!("mad.lo.u32 {bh}, {kv_base}, {group}, {g};"));
+        body.emit(Line::scalar(Alu::MadLoU32, bh, [vreg_op(kv_base), imm(group.into()), g]));
     }
     if spec.reads_rows() {
-        body.extend([
-            format!("mul.lo.u32 {head}, %r_batch, {};", spec.surface.heads),
-            format!("sub.u32 {head}, {bh}, {head};"),
+        body.emit_all([
+            Line::scalar(Alu::MulLoU32, head, [vreg_op("%r_batch"), imm(spec.surface.heads.into())]),
+            Line::scalar(Alu::SubU32, head, [vreg_op(bh), vreg_op(head)]),
         ]);
     }
 }
@@ -2253,8 +2217,8 @@ fn emit_tile_origin_stepped(
     if spec.walks_keys() {
         emit_key_origin(body, spec, qt, (q, bh, head));
     } else {
-        emit_walk_q_origin(body, spec, qt, q, order);
-        emit_query_group(body, spec, g, (bh, head));
+        emit_row_origin(body, order, spec.tile_tokens(), qt, q);
+        emit_query_group(body, spec, vreg_op(g), (bh, head));
     }
 }
 
@@ -2906,8 +2870,8 @@ fn emit_load_8_elems_swizzled_at(
 /// one store descriptor across the row instead of keeping a separate
 /// address tuple live for every vector.
 pub(crate) fn emit_empty_gradient(
-    body: &mut Vec<String>,
-    (ptr, op): (&str, &str),
+    body: &mut impl crate::codegen::inst::EmitPtx,
+    (ptr, add): (&str, bool),
     (in_row, done): (&str, &str),
     bank: (&str, u32),
     from: u32,
@@ -2918,18 +2882,22 @@ pub(crate) fn emit_empty_gradient(
         return;
     }
     body.emit(Line::guarded(&in_row, true, Typed::Bra { target: done.to_string() }));
-    body.extend((0..4).map(|c| format!("mov.f32 {}{}, 0f00000000;", bank.0, bank.1 + c)));
-    let zeros = lanes_of_four(bank.0, bank.1);
-    body.extend([
-        format!("add.u64 %rd_zero_dst, {ptr}, {};", from * 4),
-        format!("mov.u32 %r_zero_left, {count};"),
-        format!("{done}_STORE:"),
-        ".pragma \"nounroll\";".into(),
-        format!("{op} [%rd_zero_dst], {zeros};"),
-        "add.u64 %rd_zero_dst, %rd_zero_dst, 16;".into(),
-        "sub.u32 %r_zero_left, %r_zero_left, 1;".into(),
-        "setp.ne.u32 %p_zero_more, %r_zero_left, 0;".into(),
-        format!("@%p_zero_more bra {done}_STORE;"),
+    for c in 0..4 {
+        body.emit(Line::scalar(Alu::MovF32, &format!("{}{}", bank.0, bank.1 + c), [ins::Operand::Imm(ins::Imm::F32(0))]));
+    }
+    let store = format!("{done}_STORE");
+    body.emit_all([
+        Line::scalar(Alu::AddU64, "%rd_zero_dst", [vreg_op(ptr), imm((from * 4).into())]),
+        Line::scalar(Alu::MovU32, "%r_zero_left", [imm(count.into())]),
+        Line::Label(store.clone()),
+        Line::instruction(Typed::NoUnroll),
+    ]);
+    cute::copy::store_fragment(body, ("%rd_zero_dst", 0), bank, None, add);
+    body.emit_all([
+        Line::scalar(Alu::AddU64, "%rd_zero_dst", [vreg_op("%rd_zero_dst"), imm(16)]),
+        Line::scalar(Alu::SubU32, "%r_zero_left", [vreg_op("%r_zero_left"), imm(1)]),
+        Line::scalar(Alu::SetpNeU32, "%p_zero_more", [vreg_op("%r_zero_left"), imm(0)]),
+        Line::guarded("%p_zero_more", false, Typed::Bra { target: store }),
     ]);
 }
 
@@ -2938,8 +2906,8 @@ pub(crate) fn emit_empty_gradient(
 /// index immediately after the final `tcgen05.wait::ld.sync.aligned` so callers can insert `tcgen05.dealloc`
 /// (for `dK`/`dV`) or `emit_tmem_barrier` (for `dQ`) before the final global transaction.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_blackwell_tmem_grad_out(
-    body: &mut Vec<String>,
+pub(crate) fn emit_blackwell_tmem_grad_out<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     side: Side,
     (tmem_row, ptr, base): (&str, &str, &str),
@@ -2951,11 +2919,11 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
     drain_banks: [(&str, u32); 2],
     acc_pred: Option<&str>,
     in_pred: &str,
-    store_op: &str,
+    add: bool,
     scale_f16_ds: bool,
     rope: Option<surface::Rope>,
 ) -> usize {
-    let mut drained = body.len();
+    let mut drained = body.position();
     surface::emit_row_address(
         body,
         spec,
@@ -2970,10 +2938,10 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
     if let Some(rope) = rope {
         emit_rope_row_ptrs(body, spec, rope, side, (tok_reg, bh_reg));
     }
-    let emit_zero_range = |body: &mut Vec<String>, done: &str, from: u32, limit: u32| {
-        emit_empty_gradient(body, (ptr, store_op), (in_pred, done), drain_banks[0], from, limit);
+    let emit_zero_range = |body: &mut B, done: &str, from: u32, limit: u32| {
+        emit_empty_gradient(body, (ptr, add), (in_pred, done), drain_banks[0], from, limit);
     };
-    let emit_plain_range = |body: &mut Vec<String>, from: u32, to: u32, chunk: &mut u32, drained: &mut usize| {
+    let emit_plain_range = |body: &mut B, from: u32, to: u32, chunk: &mut u32, drained: &mut usize| {
         let range_tag = format!("BW_{what}_{from}");
         let limit = to.min(width);
         if let Some(d) = emit_tmem_double_buf_drain(
@@ -2997,9 +2965,9 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
                             let col = col_base + c;
                             if col >= first && col < last {
                                 let p_off = 2 * (col - first);
-                                body.extend([
-                                    format!("ld.global.v4.f32 {{%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}}, [%rd_rt_cos + {p_off}];"),
-                                    format!("ld.global.v4.f32 {{%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}}, [%rd_rt_cs + {p_off}];"),
+                                body.emit_all([
+                                    Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_c0".into(), "%f_rt_c1".into(), "%f_rt_c2".into(), "%f_rt_c3".into()], addr: ins::Addr { base: vreg_op("%rd_rt_cos"), offset: (p_off) as i64 } }),
+                                    Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_s0".into(), "%f_rt_s1".into(), "%f_rt_s2".into(), "%f_rt_s3".into()], addr: ins::Addr { base: vreg_op("%rd_rt_cs"), offset: (p_off) as i64 } }),
                                 ]);
                                 for k in 0..4u32 {
                                     emit_rope_inv_pair(
@@ -3014,11 +2982,7 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
                             if col_base + c >= limit {
                                 break;
                             }
-                            body.push(format!(
-                                "{store_op} [{ptr} + {}], {};",
-                                (col_base + c) * 4,
-                                lanes_of_four(bank, off + c)
-                            ));
+                            cute::copy::store_fragment(body, (ptr, (col_base + c) * 4), (bank, off + c), None, add);
                         }
                         body.emit(Line::Label(format!("L_STORE_END_{what}_{cid}")));
                         return;
@@ -3028,11 +2992,7 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
                     if col_base + c >= limit {
                         break;
                     }
-                    body.push(format!(
-                        "@{in_pred} {store_op} [{ptr} + {}], {};",
-                        (col_base + c) * 4,
-                        lanes_of_four(bank, off + c)
-                    ));
+                    cute::copy::store_fragment(body, (ptr, (col_base + c) * 4), (bank, off + c), Some(in_pred), add);
                 }
             },
             |body, done_lbl| emit_zero_range(body, done_lbl, from, limit),
@@ -3082,9 +3042,9 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
                     body.emit(Line::guarded(in_pred, true, Typed::Bra { target: format!("L_STORE_END_{what}_{cid}") }));
                     for c in (0..w).step_by(4) {
                         let p_off = 4 * (off + c);
-                        body.extend([
-                            format!("ld.global.v4.f32 {{%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}}, [%rd_rt_cos + {p_off}];"),
-                            format!("ld.global.v4.f32 {{%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}}, [%rd_rt_cs + {p_off}];"),
+                        body.emit_all([
+                            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_c0".into(), "%f_rt_c1".into(), "%f_rt_c2".into(), "%f_rt_c3".into()], addr: ins::Addr { base: vreg_op("%rd_rt_cos"), offset: (p_off) as i64 } }),
+                            Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rt_s0".into(), "%f_rt_s1".into(), "%f_rt_s2".into(), "%f_rt_s3".into()], addr: ins::Addr { base: vreg_op("%rd_rt_cs"), offset: (p_off) as i64 } }),
                         ]);
                         for k in 0..4u32 {
                             emit_rope_inv_pair(
@@ -3093,16 +3053,8 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
                                 (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
                             );
                         }
-                        body.push(format!(
-                            "{store_op} [{ptr} + {}], {};",
-                            (first + off + c) * 4,
-                            lanes_of_four(bank, bank_off + c)
-                        ));
-                        body.push(format!(
-                            "{store_op} [{ptr} + {}], {};",
-                            (first + half + off + c) * 4,
-                            lanes_of_four(bank, bank_off + w + c)
-                        ));
+                        cute::copy::store_fragment(body, (ptr, (first + off + c) * 4), (bank, bank_off + c), None, add);
+                        cute::copy::store_fragment(body, (ptr, (first + half + off + c) * 4), (bank, bank_off + w + c), None, add);
                     }
                     body.emit(Line::Label(format!("L_STORE_END_{what}_{cid}")));
                 },
@@ -3538,53 +3490,53 @@ pub(crate) fn bwd_uses_fast_vis(spec: &AttentionCodegenSpec) -> bool {
 /// Cooperatively loads the 64 `key_ids` of KV tile `%r_kv_base` into `smem.key_ids_off` (threads `0..63`)
 /// and computes CTA-wide uniform-document predicate `%p_kv_uni_doc` and doc ID `%r_kv_uni_doc` via
 /// `smem.key_ids_reduce_off`. Zero global `key_ids` loads remain inside softmax.
-pub(crate) fn emit_cache_tile_key_ids(body: &mut Vec<String>, spec: &AttentionCodegenSpec, smem: BwdSkipSmem, tag: &str) {
+pub(crate) fn emit_cache_tile_key_ids<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, smem: BwdSkipSmem, tag: &str) {
     if !(bwd_uses_fast_vis(spec) && spec.surface.spans.is_some_and(|s| s.ids)) {
         return;
     }
     let kids_off = smem.key_ids_off;
     let red_off = smem.key_ids_reduce_off;
-    body.extend([
-        "setp.lt.u32 %p_vm, %r_tid, 64;".into(),
-        format!("@!%p_vm bra L_CKID_SYNC_{tag};"),
-        "add.u32 %r_vm_t, %r_kv_base, %r_tid;".into(),
-        "min.u32 %r_vm_t, %r_vm_t, %r_sf_kv_last;".into(),
-        "mul.wide.u32 %rd_sf, %r_vm_t, 4;".into(),
-        "add.u64 %rd_sf_ptr, %rd_sf_kids, %rd_sf;".into(),
-        "ld.global.u32 %r_sf_kid, [%rd_sf_ptr];".into(),
-        "shl.b32 %r_vm_t, %r_tid, 2;".into(),
-        "add.u32 %r_vm_t, %r_smem32, %r_vm_t;".into(),
-        format!("st.shared.u32 [%r_vm_t + {kids_off}], %r_sf_kid;"),
-        "mov.u32 %r_vm_lo, %r_sf_kid;".into(),
-        "mov.u32 %r_vm_hi, %r_sf_kid;".into(),
+    body.emit_all([
+        Line::scalar(Alu::SetpLtU32, "%p_vm", [vreg_op("%r_tid"), imm(64)]),
+        Line::guarded("%p_vm", true, Typed::Bra { target: format!("L_CKID_SYNC_{tag}") }),
+        Line::scalar(Alu::AddU32, "%r_vm_t", [vreg_op("%r_kv_base"), vreg_op("%r_tid")]),
+        Line::scalar(Alu::MinU32, "%r_vm_t", [vreg_op("%r_vm_t"), vreg_op("%r_sf_kv_last")]),
+        Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_vm_t"), imm(4)]),
+        Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_sf_kids"), vreg_op("%rd_sf")]),
+        Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_sf_kid".into()], addr: ins::Addr::from("%rd_sf_ptr") }),
+        Line::scalar(Alu::ShlB32, "%r_vm_t", [vreg_op("%r_tid"), imm(2)]),
+        Line::scalar(Alu::AddU32, "%r_vm_t", [vreg_op("%r_smem32"), vreg_op("%r_vm_t")]),
+        Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::U32, src: vec![vreg_op("%r_sf_kid")], addr: ins::Addr { base: vreg_op("%r_vm_t"), offset: (kids_off) as i64 } }),
+        Line::scalar(Alu::MovU32, "%r_vm_lo", [vreg_op("%r_sf_kid")]),
+        Line::scalar(Alu::MovU32, "%r_vm_hi", [vreg_op("%r_sf_kid")]),
     ]);
     for lanes in [16u32, 8, 4, 2, 1] {
-        body.extend([
-            format!("shfl.sync.bfly.b32 %r_sf_a, %r_vm_lo, {lanes}, 31, 0xffffffff;"),
-            "min.s32 %r_vm_lo, %r_vm_lo, %r_sf_a;".into(),
-            format!("shfl.sync.bfly.b32 %r_sf_a, %r_vm_hi, {lanes}, 31, 0xffffffff;"),
-            "max.s32 %r_vm_hi, %r_vm_hi, %r_sf_a;".into(),
+        body.emit_all([
+            Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_sf_a".into(), src: "%r_vm_lo".into(), lane: imm(lanes as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }),
+            Line::scalar(Alu::MinS32, "%r_vm_lo", [vreg_op("%r_vm_lo"), vreg_op("%r_sf_a")]),
+            Line::instruction(Typed::Shfl { mode: ins::ShflMode::Bfly, dst: "%r_sf_a".into(), src: "%r_vm_hi".into(), lane: imm(lanes as u64), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }),
+            Line::scalar(Alu::MaxS32, "%r_vm_hi", [vreg_op("%r_vm_hi"), vreg_op("%r_sf_a")]),
         ]);
     }
-    body.extend([
-        "and.b32 %r_vm_t, %r_tid, 31;".into(),
-        "setp.eq.u32 %p_vm, %r_vm_t, 0;".into(),
-        "mad.lo.u32 %r_vm_t, %r_warp, 8, %r_smem32;".into(),
-        format!("@%p_vm st.shared.v2.u32 [%r_vm_t + {red_off}], {{%r_vm_lo, %r_vm_hi}};"),
-        format!("L_CKID_SYNC_{tag}:"),
-        "bar.sync 0;".into(),
-        format!("ld.shared.v2.u32 {{%r_kv_uni_doc, %r_vm_hi}}, [%r_smem32 + {red_off}];"),
-        format!("ld.shared.v2.u32 {{%r_sf_a, %r_sf_b}}, [%r_smem32 + {}];", red_off + 8),
-        "min.s32 %r_kv_uni_doc, %r_kv_uni_doc, %r_sf_a;".into(),
-        "max.s32 %r_vm_hi, %r_vm_hi, %r_sf_b;".into(),
-        "setp.eq.u32 %p_kv_uni_doc, %r_kv_uni_doc, %r_vm_hi;".into(),
+    body.emit_all([
+        Line::scalar(Alu::AndB32, "%r_vm_t", [vreg_op("%r_tid"), imm(31)]),
+        Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op("%r_vm_t"), imm(0)]),
+        Line::scalar(Alu::MadLoU32, "%r_vm_t", [vreg_op("%r_warp"), imm(8), vreg_op("%r_smem32")]),
+        Line::guarded("%p_vm", false, Typed::Store { space: ins::Space::Shared, ty: PtxTy::U32, src: vec![vreg_op("%r_vm_lo"), vreg_op("%r_vm_hi")], addr: ins::Addr { base: vreg_op("%r_vm_t"), offset: (red_off) as i64 } }),
+        Line::Label(format!("L_CKID_SYNC_{tag}")),
+        Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }),
+        Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_kv_uni_doc".into(), "%r_vm_hi".into()], addr: ins::Addr { base: vreg_op("%r_smem32"), offset: (red_off) as i64 } }),
+        Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_sf_a".into(), "%r_sf_b".into()], addr: ins::Addr { base: vreg_op("%r_smem32"), offset: (red_off + 8) as i64 } }),
+        Line::scalar(Alu::MinS32, "%r_kv_uni_doc", [vreg_op("%r_kv_uni_doc"), vreg_op("%r_sf_a")]),
+        Line::scalar(Alu::MaxS32, "%r_vm_hi", [vreg_op("%r_vm_hi"), vreg_op("%r_sf_b")]),
+        Line::scalar(Alu::SetpEqU32, "%p_kv_uni_doc", [vreg_op("%r_kv_uni_doc"), vreg_op("%r_vm_hi")]),
     ]);
 }
 
 /// Builds the exact 64-bit per-row tile visibility mask `(%r_vm0, %r_vm1)` ONCE per tile before softmax,
 /// combining `seq_q`, `seq_kv`, `Causal`/`SlidingWindow`, `spans.runs` (`== 1`), `spans.bits`, and cached
 /// `spans.ids` (3-instruction uniform-doc fast path on uniform tiles, zero-global-load SMEM loop on doc edges).
-pub(crate) fn emit_build_tile_vis_mask(body: &mut Vec<String>, spec: &AttentionCodegenSpec, smem: BwdSkipSmem, tag: &str) {
+pub(crate) fn emit_build_tile_vis_mask<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, smem: BwdSkipSmem, tag: &str) {
     if !bwd_uses_fast_vis(spec) {
         return;
     }
@@ -3604,12 +3556,12 @@ pub(crate) fn emit_build_tile_vis_mask(body: &mut Vec<String>, spec: &AttentionC
             ]);
         }
         AttentionMask::SlidingWindow { window_size } => {
-            body.extend([
-                "add.u32 %r_vm_t, %r_q_tok, 1;".into(),
-                "min.u32 %r_vm_hi, %r_vm_hi, %r_vm_t;".into(),
-                format!("sub.u32 %r_vm_lo, %r_vm_t, {window_size};"),
-                format!("setp.lt.u32 %p_vm, %r_vm_t, {window_size};"),
-                "selp.u32 %r_vm_lo, 0, %r_vm_lo, %p_vm;".into(),
+            body.emit_all([
+                Line::scalar(Alu::AddU32, "%r_vm_t", [vreg_op("%r_q_tok"), imm(1)]),
+                Line::scalar(Alu::MinU32, "%r_vm_hi", [vreg_op("%r_vm_hi"), vreg_op("%r_vm_t")]),
+                Line::scalar(Alu::SubU32, "%r_vm_lo", [vreg_op("%r_vm_t"), imm(window_size as u64)]),
+                Line::scalar(Alu::SetpLtU32, "%p_vm", [vreg_op("%r_vm_t"), imm(window_size as u64)]),
+                Line::scalar(Alu::SelpU32, "%r_vm_lo", [imm(0), vreg_op("%r_vm_lo"), vreg_op("%p_vm")]),
             ]);
         }
     }
@@ -3659,32 +3611,32 @@ pub(crate) fn emit_build_tile_vis_mask(body: &mut Vec<String>, spec: &AttentionC
                 (0u32, "%r_vm0", "%r_vm_lo", smem.key_ids_off),
                 (1u32, "%r_vm1", "%r_vm_hi", smem.key_ids_off + 128),
             ] {
-                body.extend([
-                    format!("setp.eq.u32 %p_vm, {vm_word}, 0;"),
-                    format!("@%p_vm bra L_VM_DH{half_idx}_SKIP_{tag};"),
-                    format!("mov.u32 {acc_reg}, 0;"),
-                    "mov.u32 %r_vm_t, 0;".into(),
-                    format!("add.u32 %r_sf_a, %r_smem32, {byte_off};"),
-                    format!("L_VM_DH{half_idx}_{tag}:"),
-                    "setp.ge.u32 %p_vm, %r_vm_t, 32;".into(),
-                    format!("@%p_vm bra L_VM_DH{half_idx}_END_{tag};"),
-                    "ld.shared.v4.b32 {%r_sf_kid, %r_sf_t, %r_sf_w, %r_sf_l}, [%r_sf_a];".into(),
-                    "setp.eq.u32 %p_vm, %r_sf_id0, %r_sf_kid;".into(),
-                    "selp.u32 %r_sf_b, 1, 0, %p_vm;".into(),
-                    "setp.eq.u32 %p_vm, %r_sf_id0, %r_sf_t;".into(),
-                    "@%p_vm or.b32 %r_sf_b, %r_sf_b, 2;".into(),
-                    "setp.eq.u32 %p_vm, %r_sf_id0, %r_sf_w;".into(),
-                    "@%p_vm or.b32 %r_sf_b, %r_sf_b, 4;".into(),
-                    "setp.eq.u32 %p_vm, %r_sf_id0, %r_sf_l;".into(),
-                    "@%p_vm or.b32 %r_sf_b, %r_sf_b, 8;".into(),
-                    "shl.b32 %r_sf_b, %r_sf_b, %r_vm_t;".into(),
-                    format!("or.b32 {acc_reg}, {acc_reg}, %r_sf_b;"),
-                    "add.u32 %r_sf_a, %r_sf_a, 16;".into(),
-                    "add.u32 %r_vm_t, %r_vm_t, 4;".into(),
-                    format!("bra L_VM_DH{half_idx}_{tag};"),
-                    format!("L_VM_DH{half_idx}_END_{tag}:"),
-                    format!("and.b32 {vm_word}, {vm_word}, {acc_reg};"),
-                    format!("L_VM_DH{half_idx}_SKIP_{tag}:"),
+                body.emit_all([
+                    Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op(&vm_word), imm(0)]),
+                    Line::guarded("%p_vm", false, Typed::Bra { target: format!("L_VM_DH{half_idx}_SKIP_{tag}") }),
+                    Line::scalar(Alu::MovU32, &acc_reg, [imm(0)]),
+                    Line::scalar(Alu::MovU32, "%r_vm_t", [imm(0)]),
+                    Line::scalar(Alu::AddU32, "%r_sf_a", [vreg_op("%r_smem32"), imm(byte_off as u64)]),
+                    Line::Label(format!("L_VM_DH{half_idx}_{tag}")),
+                    Line::scalar(Alu::SetpGeU32, "%p_vm", [vreg_op("%r_vm_t"), imm(32)]),
+                    Line::guarded("%p_vm", false, Typed::Bra { target: format!("L_VM_DH{half_idx}_END_{tag}") }),
+                    Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B32, dst: vec!["%r_sf_kid".into(), "%r_sf_t".into(), "%r_sf_w".into(), "%r_sf_l".into()], addr: ins::Addr::from("%r_sf_a") }),
+                    Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op("%r_sf_id0"), vreg_op("%r_sf_kid")]),
+                    Line::scalar(Alu::SelpU32, "%r_sf_b", [imm(1), imm(0), vreg_op("%p_vm")]),
+                    Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op("%r_sf_id0"), vreg_op("%r_sf_t")]),
+                    Line::guarded("%p_vm", false, Typed::Scalar { op: Alu::OrB32, dst: "%r_sf_b".into(), srcs: vec![vreg_op("%r_sf_b"), imm(2)] }),
+                    Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op("%r_sf_id0"), vreg_op("%r_sf_w")]),
+                    Line::guarded("%p_vm", false, Typed::Scalar { op: Alu::OrB32, dst: "%r_sf_b".into(), srcs: vec![vreg_op("%r_sf_b"), imm(4)] }),
+                    Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op("%r_sf_id0"), vreg_op("%r_sf_l")]),
+                    Line::guarded("%p_vm", false, Typed::Scalar { op: Alu::OrB32, dst: "%r_sf_b".into(), srcs: vec![vreg_op("%r_sf_b"), imm(8)] }),
+                    Line::scalar(Alu::ShlB32, "%r_sf_b", [vreg_op("%r_sf_b"), vreg_op("%r_vm_t")]),
+                    Line::scalar(Alu::OrB32, &acc_reg, [vreg_op(&acc_reg), vreg_op("%r_sf_b")]),
+                    Line::scalar(Alu::AddU32, "%r_sf_a", [vreg_op("%r_sf_a"), imm(16)]),
+                    Line::scalar(Alu::AddU32, "%r_vm_t", [vreg_op("%r_vm_t"), imm(4)]),
+                    Line::instruction(Typed::Bra { target: format!("L_VM_DH{half_idx}_{tag}") }),
+                    Line::Label(format!("L_VM_DH{half_idx}_END_{tag}")),
+                    Line::scalar(Alu::AndB32, &vm_word, [vreg_op(&vm_word), vreg_op(&acc_reg)]),
+                    Line::Label(format!("L_VM_DH{half_idx}_SKIP_{tag}")),
                 ]);
             }
             body.emit(Line::Label(format!("L_VM_DONE_{tag}")));
@@ -3728,13 +3680,13 @@ pub(crate) fn emit_blackwell_bwd_score_to_prob(
 
 /// Emits per-column visibility predicate `%p_mask` (and returns the `stands` predicate for `P`):
 /// 2 instructions from precomputed `(%r_vm0, %r_vm1)` when `fast_vis`, else full fallback.
-pub(crate) fn emit_bwd_col_vis(body: &mut Vec<String>, spec: &AttentionCodegenSpec, col: u32, score_reg: &str) -> &'static str {
+pub(crate) fn emit_bwd_col_vis<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec, col: u32, score_reg: &str) -> &'static str {
     if bwd_uses_fast_vis(spec) {
         let word = if col < 32 { "%r_vm0" } else { "%r_vm1" };
         let bit = 1u32 << (col & 31);
-        body.extend([
-            format!("and.b32 %r_vm_t, {word}, {bit};"),
-            "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
+        body.emit_all([
+            Line::scalar(Alu::AndB32, "%r_vm_t", [vreg_op(&word), imm(bit as u64)]),
+            Line::scalar(Alu::SetpNeU32, "%p_mask", [vreg_op("%r_vm_t"), imm(0)]),
         ]);
         "%p_mask"
     } else {
@@ -5360,7 +5312,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 drain_banks,
                 None,
                 "%p_load_q",
-                "red.global.add.v4.f32",
+                true,
                 f16_ds,
                 query_rope,
             );
@@ -5438,7 +5390,6 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
             body.emit(Line::scalar(Alu::AndPred, "%p_in_kv", [vreg_op("%p_in_kv"), vreg_op("%p_acc_kv")]));
         }
         let key_rope = spec.surface.rope_pullback.filter(|back| back.key).map(|back| back.rope);
-        let store_op = if atomic_dkv { "red.global.add.v4.f32" } else { "st.global.v4.f32" };
         // Stores one gradient of the keys; where its last read of tensor memory ends.
         // For `dK` with key RoPE pullback, rotates pairs in registers before the single global store (zero HBM reload).
         let store = |body: &mut Vec<String>, (tmem_row, ptr, base, width, what): (&str, &str, &str, u32, &str)| {
@@ -5455,7 +5406,7 @@ pub(crate) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 drain_banks,
                 Some("%p_acc_kv"),
                 "%p_in_kv",
-                store_op,
+                atomic_dkv,
                 f16_ds && what == "DK",
                 (what == "DK").then_some(key_rope).flatten(),
             )
@@ -5708,7 +5659,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     emit_bwd_tma_params(&mut body);
     emit_d_rows_base(&mut body, spec);
     if dq_causal_remap {
-        surface::emit_query_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
+        surface::emit_query_heads_on(&mut body, spec, vreg_op("%r_cg_y"), vreg_op("%r_cg_z"));
     } else {
         surface::emit_query_heads(&mut body, spec);
     }
@@ -6101,10 +6052,11 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     let drained = drained.unwrap_or(body.len());
     insert_tmem_free(&mut body, drained, ("%r_tmem_base", tmem_columns), 1, "%p_alloc");
     emit_dq_base(&mut body, spec);
+    cute::emit_bar_sync(&mut body, 0);
     emit_staged_grads_bar(
         &mut body, spec, Side::Query,
         ("%rd_dq_base", "%r_q", "%r_bid_bh", "%r_q_head"),
-        spec.block_q, threads, "bar.sync 0;", false,
+        spec.block_q, threads, false,
     );
     super::emit_pdl_exit(&mut body, spec.uses_pdl, Some(crate::codegen::inst::PtxInst::BarSync { id: 0, threads: None, aligned: true }));
 
@@ -6150,22 +6102,22 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
 /// `%f_dp`: warps 0..1 write columns `[0..width/2)` and warps 2..3 write columns `[width/2..width)`
 /// of local rows `0..63`, returning the body index right after the final `tcgen05.wait::ld.sync.aligned`
 /// (before the final 1–2 chunks' global stores, satisfying `OverlapRule::ReleaseBeforeStore`).
-pub(crate) fn emit_pair_tmem_grad_out(
-    body: &mut Vec<String>,
+pub(crate) fn emit_pair_tmem_grad_out<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     side: Side,
     addrs: (&str, &str, &str),
     coords: ((&str, &str), (&str, &str)),
     (width, max_step): (u32, u32),
-    (what, preds, store_op): (&str, (Option<&str>, &str), &str),
+    (what, preds, add): (&str, (Option<&str>, &str), bool),
 ) -> usize {
     let ((tmem_row, ptr, base), ((tok_reg, seq_reg), (bh_reg, head_reg)), (acc_pred, in_pred)) =
         (addrs, coords, preds);
     let half_w = width / 2;
     surface::emit_row_address(body, spec, side, ptr, base, (tok_reg, seq_reg), (bh_reg, head_reg), 4 * width);
-    body.extend([
-        format!("mul.wide.u32 %rd_tmp, %r_half, {};", 4 * half_w),
-        format!("add.u64 {ptr}, {ptr}, %rd_tmp;"),
+    body.emit_all([
+        Line::scalar(Alu::MulWideU32, "%rd_tmp", [vreg_op("%r_half"), imm((4 * half_w) as u64)]),
+        Line::scalar(Alu::AddU64, &ptr, [vreg_op(&ptr), vreg_op("%rd_tmp")]),
     ]);
     let drained = emit_tmem_double_buf_drain(
         body,
@@ -6175,23 +6127,19 @@ pub(crate) fn emit_pair_tmem_grad_out(
         (acc_pred, &format!("P2_{what}")),
         |body, col_base, step, (bank, off), _| {
             for c in (0..step).step_by(4) {
-                body.push(format!(
-                    "@{in_pred} {store_op} [{ptr} + {}], {};",
-                    (col_base + c) * 4,
-                    lanes_of_four(bank, off + c),
-                ));
+                cute::copy::store_fragment(body, (ptr, (col_base + c) * 4), (bank, off + c), Some(in_pred), add);
             }
         },
-        |body, done| emit_empty_gradient(body, (ptr, store_op), (in_pred, done), ("%f_s", 0), 0, half_w),
+        |body, done| emit_empty_gradient(body, (ptr, add), (in_pred, done), ("%f_s", 0), 0, half_w),
     );
-    drained.unwrap_or(body.len())
+    drained.unwrap_or(body.position())
 }
 
 /// Stages 64 query rows of negated normalized `LSE`, negated `D`, and (when `spec.keeps_tail()`)
 /// negated `lse_tail` into SMEM starting at `%r_st_addr` (`KF_STATS_STAGE_BYTES` = 768 B:
 /// `LSE@+0`, `D@+256`, `lse_tail@+512`) cooperatively across a 32-lane loader warp.
-pub(crate) fn emit_kf_stats_stage_store(
-    body: &mut Vec<String>,
+pub(crate) fn emit_kf_stats_stage_store<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     (q_reg, bh_reg): (&str, &str),
     tag: &str,
@@ -6208,11 +6156,11 @@ pub(crate) fn emit_kf_stats_stage_store(
         (0, 0, 0, 128)
     };
     if packed_coalesced {
-        body.extend([
-            format!("and.b32 %r_step_a, %r_lane, {};", co_toks - 1),
-            format!("shr.u32 %r_step_b, %r_lane, {co_shift};"),
-            format!("mad.lo.u32 %r_step_a, %r_step_a, {}, %r_step_b;", spec.packed_heads),
-            "shl.b32 %r_step_a, %r_step_a, 2;".into(),
+        body.emit_all([
+            Line::scalar(Alu::AndB32, "%r_step_a", [vreg_op("%r_lane"), imm((co_toks - 1) as u64)]),
+            Line::scalar(Alu::ShrU32, "%r_step_b", [vreg_op("%r_lane"), imm(co_shift as u64)]),
+            Line::scalar(Alu::MadLoU32, "%r_step_a", [vreg_op("%r_step_a"), imm(spec.packed_heads as u64), vreg_op("%r_step_b")]),
+            Line::scalar(Alu::ShlB32, "%r_step_a", [vreg_op("%r_step_a"), imm(2)]),
         ]);
     } else {
         body.emit(Line::scalar(Alu::ShlB32, "%r_step_a", [vreg_op("%r_lane"), imm(2)]));
@@ -6224,13 +6172,13 @@ pub(crate) fn emit_kf_stats_stage_store(
     ];
     for &(h, f_lse, f_d, tail_slot) in &halves {
         let stats_bh = if packed_coalesced {
-            body.extend([
-                format!("and.b32 %r_q_tok, %r_lane, {};", co_toks - 1),
-                format!("add.u32 %r_q_tok, {q_reg}, %r_q_tok;"),
-                format!("shr.u32 %r_step_b, %r_lane, {co_shift};"),
+            body.emit_all([
+                Line::scalar(Alu::AndB32, "%r_q_tok", [vreg_op("%r_lane"), imm((co_toks - 1) as u64)]),
+                Line::scalar(Alu::AddU32, "%r_q_tok", [vreg_op(&q_reg), vreg_op("%r_q_tok")]),
+                Line::scalar(Alu::ShrU32, "%r_step_b", [vreg_op("%r_lane"), imm(co_shift as u64)]),
             ]);
             if h == 1 {
-                body.push(format!("add.u32 %r_step_b, %r_step_b, {co_heads_half};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_step_b", [vreg_op("%r_step_b"), imm(co_heads_half as u64)]));
             }
             body.emit(Line::scalar(Alu::AddU32, "%r_step_b", [vreg_op(&bh_reg), vreg_op("%r_step_b")]));
             "%r_step_b"
@@ -6278,16 +6226,16 @@ pub(crate) fn emit_kf_stats_stage_store(
     for &(h, f_lse, f_d, tail_slot) in &halves {
         emit_normalize_lse(body, f_lse, "%p_m2");
         let off = h * half_st_off;
-        body.extend([
-            format!("neg.f32 {f_lse}, {f_lse};"),
-            format!("neg.f32 {f_d}, {f_d};"),
-            format!("st.shared.f32 [%r_st_addr + {off}], {f_lse};"),
-            format!("st.shared.f32 [%r_st_addr + {}], {f_d};", 256 + off),
+        body.emit_all([
+            Line::scalar(Alu::NegF32, &f_lse, [vreg_op(&f_lse)]),
+            Line::scalar(Alu::NegF32, &f_d, [vreg_op(&f_d)]),
+            Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&f_lse)], addr: ins::Addr { base: vreg_op("%r_st_addr"), offset: (off) as i64 } }),
+            Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&f_d)], addr: ins::Addr { base: vreg_op("%r_st_addr"), offset: (256 + off) as i64 } }),
         ]);
         if spec.keeps_tail() {
-            body.extend([
-                format!("neg.f32 %f_lse_tail{tail_slot}, %f_lse_tail{tail_slot};"),
-                format!("st.shared.f32 [%r_st_addr + {}], %f_lse_tail{tail_slot};", 512 + off),
+            body.emit_all([
+                Line::scalar(Alu::NegF32, &format!("%f_lse_tail{tail_slot}"), [vreg_op(&format!("%f_lse_tail{tail_slot}"))]),
+                Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(&format!("%f_lse_tail{tail_slot}"))], addr: ins::Addr { base: vreg_op("%r_st_addr"), offset: (512 + off) as i64 } }),
             ]);
         }
     }
@@ -6338,8 +6286,8 @@ pub(crate) fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool) -> Vec<PtxReg
     decls
 }
 
-pub(crate) fn emit_pair_heads(
-    body: &mut Vec<String>, spec: &AttentionCodegenSpec, causal_remap: bool,
+pub(crate) fn emit_pair_heads<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B, spec: &AttentionCodegenSpec, causal_remap: bool,
     mma_tid: u32, with_peer: bool, with_turn: bool,
 ) {
     body.emit_all([
@@ -6359,25 +6307,25 @@ pub(crate) fn emit_pair_heads(
     if with_peer {
         body.emit(Line::scalar(Alu::XorB32, "%r_peer", [vreg_op("%r_rank"), imm(1)]));
     }
-    body.extend([
-        "setp.eq.u32 %p_leader, %r_rank, 0;".into(),
-        format!("setp.eq.u32 %p_mma, %r_tid, {mma_tid};"),
-        "and.pred %p_mma, %p_mma, %p_leader;".into(),
-        "mov.u16 %rh_mcast, 3;".into(),
-        "ld.param.u32 %r_seq_q, [seq_q];".into(),
-        "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
+    body.emit_all([
+        Line::scalar(Alu::SetpEqU32, "%p_leader", [vreg_op("%r_rank"), imm(0)]),
+        Line::scalar(Alu::SetpEqU32, "%p_mma", [vreg_op("%r_tid"), imm(mma_tid as u64)]),
+        Line::scalar(Alu::AndPred, "%p_mma", [vreg_op("%p_mma"), vreg_op("%p_leader")]),
+        Line::scalar(Alu::MovU16, "%rh_mcast", [imm(3)]),
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_seq_q".into()], addr: ins::Addr { base: ins::Operand::Symbol("seq_q".into()), offset: 0 } }),
+        Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U32, dst: vec!["%r_seq_kv".into()], addr: ins::Addr { base: ins::Operand::Symbol("seq_kv".into()), offset: 0 } }),
     ]);
     if causal_remap {
         emit_causal_view(body, spec, 2, false);
     } else {
-        body.extend([
-            format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
-            "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
+        body.emit_all([
+            Line::scalar(Alu::MovU32, "%r_bid_kv_blk", [axis_operand(spec, ins::Axis::X)]),
+            Line::scalar(Alu::ShrU32, "%r_bid_kv_blk", [vreg_op("%r_bid_kv_blk"), imm(1)]),
         ]);
     }
     body.emit(Line::scalar(Alu::MulLoU32, "%r_kv_base", [vreg_op("%r_bid_kv_blk"), imm(128)]));
     if causal_remap {
-        surface::emit_backward_heads_on(body, spec, "%r_cg_y", "%r_cg_z");
+        surface::emit_backward_heads_on(body, spec, vreg_op("%r_cg_y"), vreg_op("%r_cg_z"));
     } else {
         surface::emit_backward_heads(body, spec);
     }
@@ -7412,40 +7360,44 @@ fn emit_two_row_matrix_write(
 
 /// Emits one Table-139 2-column FP32 store or atomic add at hoisted row+lane pointer `%rd_out`
 /// plus `base_col * 4`, guarding lanes past `width` when `base_col + 8 > width`.
-fn emit_two_row_pair_store(
-    body: &mut Vec<String>,
+fn emit_two_row_pair_store<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     base_col: u32,
     width: u32,
     (r0, r1): (&str, &str),
     is_atomic: bool,
     vec_atomic: bool,
 ) {
-    let guard = if base_col + 8 > width {
-        body.extend([
-            format!("add.u32 %r_col_cur, %r_col_base, {base_col};"),
-            format!("setp.lt.u32 %p_mask, %r_col_cur, {width};"),
+    let guard = (base_col + 8 > width).then(|| {
+        body.emit_all([
+            Line::scalar(Alu::AddU32, "%r_col_cur", [vreg_op("%r_col_base"), imm(base_col.into())]),
+            Line::scalar(Alu::SetpLtU32, "%p_mask", [vreg_op("%r_col_cur"), imm(width.into())]),
         ]);
-        "@%p_mask "
+        ins::Guard { pred: "%p_mask".into(), negated: false }
+    });
+    let address = |lane: u32| ("%rd_out", (base_col + lane) * 4).into();
+    if is_atomic && !vec_atomic {
+        for (lane, value) in [r0, r1].into_iter().enumerate() {
+            body.emit(Line::Op {
+                guard: guard.clone(),
+                inst: Typed::RedGlobal { op: ins::RedOp::AddF32, addr: address(lane as u32), src: vec![vreg_op(value)] },
+            });
+        }
     } else {
-        ""
-    };
-    let byte_off = base_col * 4;
-    let addr = if byte_off == 0 { "[%rd_out]".to_string() } else { format!("[%rd_out + {byte_off}]") };
-    if !is_atomic {
-        body.push(format!("{guard}st.global.v2.f32 {addr}, {{{r0}, {r1}}};"));
-    } else if vec_atomic {
-        body.push(format!("{guard}red.global.add.v2.f32 {addr}, {{{r0}, {r1}}};"));
-    } else {
-        body.extend([
-            format!("{guard}red.global.add.f32 {addr}, {r0};"),
-            format!("{guard}red.global.add.f32 [%rd_out + {}], {r1};", byte_off + 4),
-        ]);
+        let src = vec![vreg_op(r0), vreg_op(r1)];
+        let addr = address(0);
+        let inst = if is_atomic {
+            Typed::RedGlobal { op: ins::RedOp::AddF32, addr, src }
+        } else {
+            Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, addr, src }
+        };
+        body.emit(Line::Op { guard, inst });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_two_row_matrix_write_regs(
-    body: &mut Vec<String>,
+pub(crate) fn emit_two_row_matrix_write_regs<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     side: Side,
     (width, col0, d_groups): (u32, u32, u32),
@@ -7462,10 +7414,10 @@ pub(crate) fn emit_two_row_matrix_write_regs(
     body.emit(Line::scalar(Alu::ShlB32, "%r_col_base", [vreg_op("%r_col_lane"), imm(1)]));
     for (dr, first) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{lbl_prefix}_{dr}");
-        body.extend([
-            format!("add.u32 %r_row_cur, {row0_tok_reg}, {dr};"),
-            format!("setp.lt.u32 %p_in_row, %r_row_cur, {seq_reg};"),
-            format!("@!%p_in_row bra {lbl};"),
+        body.emit_all([
+            Line::scalar(Alu::AddU32, "%r_row_cur", [vreg_op(&row0_tok_reg), vreg_op(&dr)]),
+            Line::scalar(Alu::SetpLtU32, "%p_in_row", [vreg_op("%r_row_cur"), vreg_op(&seq_reg)]),
+            Line::guarded("%p_in_row", true, Typed::Bra { target: lbl.to_string() }),
         ]);
         surface::emit_row_address(body, spec, side, "%rd_out", base_ptr_reg, ("%r_row_cur", seq_reg), heads, 4 * width);
         body.emit_all([
@@ -7512,8 +7464,8 @@ pub(crate) fn emit_f16_ds_init(body: &mut Vec<String>, spec: &AttentionCodegenSp
 }
 
 /// Scales a contiguous register slice `prefix{start..start + count}` by `scale_reg` when `scale_reg != 1.0`.
-pub(crate) fn emit_f16_ds_scale_slice(
-    body: &mut Vec<String>,
+pub(crate) fn emit_f16_ds_scale_slice<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     prefix: &str,
     start: u32,
     count: u32,
@@ -7535,8 +7487,8 @@ fn emit_f16_ds_scale_bank(
 }
 
 /// Scales registers indexed by `reg_at(0..count)` by `scale_reg` when `scale_reg != 1.0`.
-fn emit_f16_ds_scale_regs(
-    body: &mut Vec<String>,
+fn emit_f16_ds_scale_regs<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     count: u32,
     reg_at: impl Fn(u32) -> String,
     scale_reg: &str,
@@ -7545,13 +7497,13 @@ fn emit_f16_ds_scale_regs(
     if count == 0 {
         return;
     }
-    body.extend([
-        format!("setp.ne.f32 %p_ds_s, {scale_reg}, 0f3f800000;"),
-        format!("@!%p_ds_s bra L_DS_SC_{tag};"),
+    body.emit_all([
+        Line::scalar(Alu::SetpNeF32, "%p_ds_s", [vreg_op(scale_reg), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]),
+        Line::guarded("%p_ds_s", true, Typed::Bra { target: format!("L_DS_SC_{tag}") }),
     ]);
     for i in 0..count {
         let r = reg_at(i);
-        body.push(format!("mul.f32 {r}, {r}, {scale_reg};"));
+        body.emit(Line::scalar(Alu::MulF32, &r, [vreg_op(&r), vreg_op(scale_reg)]));
     }
     body.emit(Line::Label(format!("L_DS_SC_{tag}")));
 }
@@ -7633,7 +7585,7 @@ pub(crate) fn emit_tmem_rescale_f16_ds(body: &mut Vec<String>, tmem_row_reg: &st
 }
 
 /// Loads the pointers of the keys' and values' gradients, which a kernel of the queries' gradient alone has none of.
-pub(crate) fn emit_gradient_bases(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_gradient_bases<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
     if !spec.makes_key_grads() {
         return;
     }
@@ -7646,7 +7598,7 @@ pub(crate) fn emit_gradient_bases(body: &mut Vec<String>, spec: &AttentionCodege
 }
 
 /// The cap times `log2(e)` in `%f_cap`, which each score divides by as its forward's did (`emit_softcap_z`).
-pub(crate) fn emit_softcap_constants(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(crate) fn emit_softcap_constants<B: crate::codegen::inst::EmitPtx>(body: &mut B, spec: &AttentionCodegenSpec) {
     if !spec.softcap {
         return;
     }
@@ -7818,22 +7770,21 @@ fn emit_gradient_tile(
     if matches!(side, Side::Key) {
         crate::codegen::cute::schedule::builder::emit_load_global_ptr(body, "%rd_dk_base", "ptr_dk");
     }
-    emit_staged_grads_bar(body, spec, side, dest, rows, threads, bar, false);
+    body.push(bar.into());
+    emit_staged_grads_bar(body, spec, side, dest, rows, threads, false);
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_staged_grads_bar(
-    body: &mut Vec<String>,
+pub(crate) fn emit_staged_grads_bar<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     side: Side,
     (base_ptr, tok_base, bh, head): (&str, &str, &str, &str),
     rows: u32,
     threads: u32,
-    bar: &str,
     swizzled: bool,
 ) {
     let pitch = if swizzled { 4 * spec.head_cols() } else { query_grads_pitch(spec.head_cols()) };
-    body.push(bar.into());
     // A row's chunks of four columns: those before the rotated columns, the rotated ones (each chunk of the first half
     // with its partner in the second where pairs lie half the rotation apart, else two whole pairs), and those after.
     let d = spec.head_dim;
@@ -7853,11 +7804,7 @@ pub(crate) fn emit_staged_grads_bar(
     };
     let (start, rotary, interleaved) = rope.map_or((0, 0, false), |rope| (if rope.trailing { d - rope.rotary_dim } else { 0 }, rope.rotary_dim, rope.interleaved));
     let lead_n = if interleaved { rotary / 4 } else { rotary / 8 };
-    let store_v4 = if side == Side::Key && spec.bwd_gqa_splits() > 1 {
-        "red.global.add.v4.f32"
-    } else {
-        "st.global.v4.f32"
-    };
+    let add = side == Side::Key && spec.bwd_gqa_splits() > 1;
     if rope.is_some() {
         body.emit_all([
             Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_go_cos".into()], addr: ins::Addr { base: ins::Operand::Symbol(cos_param.to_string()), offset: 0 } }),
@@ -7873,54 +7820,52 @@ pub(crate) fn emit_staged_grads_bar(
     let n_warps = threads / 32;
     let group_rows = if side == Side::Query { spec.packed_heads } else { 1 };
     let n_tokens = rows / group_rows;
-    let (a, b, c, sn) = (
-        "{%f_go_a0, %f_go_a1, %f_go_a2, %f_go_a3}",
-        "{%f_go_b0, %f_go_b1, %f_go_b2, %f_go_b3}",
-        "{%f_go_c0, %f_go_c1, %f_go_c2, %f_go_c3}",
-        "{%f_go_s0, %f_go_s1, %f_go_s2, %f_go_s3}",
-    );
-    let emit_load_cs_wave = |body: &mut Vec<String>, rope: surface::Rope, rw: u32| {
+    let load = |space, bank: &str, base: &str, offset: u32, n: u32| Line::instruction(Typed::Load {
+        space, ty: PtxTy::F32, addr: (base, offset).into(),
+        dst: (0..n).map(|i| format!("{bank}{i}").into()).collect(),
+    });
+    let store = |body: &mut B| {
+        body.emit_all([
+            Line::scalar(Alu::CvtU64U32, "%rd_go_ptr", [vreg_op("%r_go_c")]),
+            Line::scalar(Alu::AddU64, "%rd_go_ptr", [vreg_op("%rd_go_ptr"), vreg_op("%rd_go_row")]),
+        ]);
+        cute::copy::store_fragment(body, ("%rd_go_ptr", 0), ("%f_go_a", 0), None, add);
+    };
+    let emit_load_cs_wave = |body: &mut B, rope: surface::Rope, rw: u32| {
         surface::emit_rope_row_byte_offset(body, spec, rope, side, ("%r_go_tok", bh), ("%rd_go_cs", "%rd_go_ptr", "%r_go_t"));
         let cs_elem_bytes = if interleaved { 8u32 } else { 16u32 };
         let wave_off = rw * 32 * cs_elem_bytes;
         if wave_off == 0 {
             body.emit(Line::scalar(Alu::ShlB32, "%r_go_c", [vreg_op("%r_go_j"), imm(cs_elem_bytes.trailing_zeros() as u64)]));
         } else {
-            body.push(format!("mad.lo.u32 %r_go_c, %r_go_j, {cs_elem_bytes}, {wave_off};"));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_go_c", [vreg_op("%r_go_j"), imm(cs_elem_bytes as u64), imm(wave_off as u64)]));
         }
-        body.extend([
-            "cvt.u64.u32 %rd_go_ptr, %r_go_c;".into(),
-            "add.u64 %rd_go_cs, %rd_go_cs, %rd_go_ptr;".into(),
-            "add.u64 %rd_go_ptr, %rd_go_cs, %rd_go_cos;".into(),
-            if interleaved {
-                "ld.global.v2.f32 {%f_go_c0, %f_go_c1}, [%rd_go_ptr];".into()
-            } else {
-                format!("ld.global.v4.f32 {c}, [%rd_go_ptr];")
-            },
-            "add.u64 %rd_go_ptr, %rd_go_cs, %rd_go_sin;".into(),
-            if interleaved {
-                "ld.global.v2.f32 {%f_go_s0, %f_go_s1}, [%rd_go_ptr];".into()
-            } else {
-                format!("ld.global.v4.f32 {sn}, [%rd_go_ptr];")
-            },
+        let values = if interleaved { 2 } else { 4 };
+        body.emit_all([
+            Line::scalar(Alu::CvtU64U32, "%rd_go_ptr", [vreg_op("%r_go_c")]),
+            Line::scalar(Alu::AddU64, "%rd_go_cs", [vreg_op("%rd_go_cs"), vreg_op("%rd_go_ptr")]),
         ]);
+        for (base, bank) in [("%rd_go_cos", "%f_go_c"), ("%rd_go_sin", "%f_go_s")] {
+            body.emit(Line::scalar(Alu::AddU64, "%rd_go_ptr", [vreg_op("%rd_go_cs"), vreg_op(base)]));
+            body.emit(load(ins::Space::Global, bank, "%rd_go_ptr", 0, values));
+        }
     };
     let hoist_cs = rope.is_some() && lead_n <= 32;
-    body.extend([
-        "and.b32 %r_go_j, %r_tid, 31;".into(),
-        "shr.u32 %r_go_i, %r_tid, 5;".into(),
-        "L_QG_TOK:".into(),
-        format!("setp.ge.u32 %p_go, %r_go_i, {n_tokens};"),
-        "@%p_go bra L_QG_DONE;".into(),
-        format!("add.u32 %r_go_tok, {tok_base}, %r_go_i;"),
-        format!("setp.ge.u32 %p_go, %r_go_tok, {seq};"),
-        "@%p_go bra L_QG_TOK_NEXT;".into(),
+    body.emit_all([
+        Line::scalar(Alu::AndB32, "%r_go_j", [vreg_op("%r_tid"), imm(31)]),
+        Line::scalar(Alu::ShrU32, "%r_go_i", [vreg_op("%r_tid"), imm(5)]),
+        Line::Label("L_QG_TOK".into()),
+        Line::scalar(Alu::SetpGeU32, "%p_go", [vreg_op("%r_go_i"), imm(n_tokens as u64)]),
+        Line::guarded("%p_go", false, Typed::Bra { target: "L_QG_DONE".into() }),
+        Line::scalar(Alu::AddU32, "%r_go_tok", [vreg_op(&tok_base), vreg_op("%r_go_i")]),
+        Line::scalar(Alu::SetpGeU32, "%p_go", [vreg_op("%r_go_tok"), vreg_op(&seq)]),
+        Line::guarded("%p_go", false, Typed::Bra { target: "L_QG_TOK_NEXT".into() }),
     ]);
     if hoist_cs && let Some(rope) = rope {
         if lead_n < 32 {
-            body.extend([
-                format!("setp.lt.u32 %p_go, %r_go_j, {lead_n};"),
-                "@!%p_go bra L_QG_CS_DONE;".into(),
+            body.emit_all([
+                Line::scalar(Alu::SetpLtU32, "%p_go", [vreg_op("%r_go_j"), imm(lead_n as u64)]),
+                Line::guarded("%p_go", true, Typed::Bra { target: "L_QG_CS_DONE".into() }),
             ]);
         }
         emit_load_cs_wave(body, rope, 0);
@@ -7929,29 +7874,29 @@ pub(crate) fn emit_staged_grads_bar(
         }
     }
     if group_rows > 1 {
-        body.extend([
-            "mov.u32 %r_go_row0, 0;".into(),
-            "L_QG_HEAD:".into(),
-            format!("mad.lo.u32 %r_go_row, %r_go_i, {group_rows}, %r_go_row0;"),
-            format!("add.u32 %r_go_t, {head}, %r_go_row0;"),
+        body.emit_all([
+            Line::scalar(Alu::MovU32, "%r_go_row0", [imm(0)]),
+            Line::Label("L_QG_HEAD".into()),
+            Line::scalar(Alu::MadLoU32, "%r_go_row", [vreg_op("%r_go_i"), imm(group_rows as u64), vreg_op("%r_go_row0")]),
+            Line::scalar(Alu::AddU32, "%r_go_t", [vreg_op(&head), vreg_op("%r_go_row0")]),
         ]);
     } else {
         body.emit(Line::scalar(Alu::MovU32, "%r_go_row", [vreg_op("%r_go_i")]));
     }
     let eff_head = if group_rows > 1 { "%r_go_t" } else { head };
     surface::emit_row_address(body, spec, side, "%rd_go_row", base_ptr, ("%r_go_tok", seq), (bh, eff_head), 4 * d);
-    body.push(format!("mad.lo.u32 %r_go_srow, %r_go_row, {pitch}, %r_go_stage;"));
+    body.emit(Line::scalar(Alu::MadLoU32, "%r_go_srow", [vreg_op("%r_go_row"), imm(pitch as u64), vreg_op("%r_go_stage")]));
     if swizzled {
         body.emit_all([
             Line::scalar(Alu::AndB32, "%r_go_row1", [vreg_op("%r_go_row"), imm(7)]),
             Line::scalar(Alu::ShlB32, "%r_go_row1", [vreg_op("%r_go_row1"), imm(4)]),
         ]);
     }
-    let emit_staged_smem_load = |body: &mut Vec<String>, base_bytes: u32, dst: &str| {
+    let emit_staged_smem_load = |body: &mut B, base_bytes: u32, dst: &str| {
         if base_bytes == 0 {
             body.emit(Line::scalar(Alu::ShlB32, "%r_go_c", [vreg_op("%r_go_j"), imm(4)]));
         } else {
-            body.push(format!("mad.lo.u32 %r_go_c, %r_go_j, 16, {base_bytes};"));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_go_c", [vreg_op("%r_go_j"), imm(16), imm(base_bytes as u64)]));
         }
         if swizzled {
             body.emit_all([
@@ -7961,7 +7906,7 @@ pub(crate) fn emit_staged_grads_bar(
         } else {
             body.emit(Line::scalar(Alu::AddU32, "%r_go_t", [vreg_op("%r_go_srow"), vreg_op("%r_go_c")]));
         }
-        body.push(format!("ld.shared.v4.f32 {dst}, [%r_go_t];"));
+        body.emit(load(ins::Space::Shared, dst, "%r_go_t", 0, 4));
     };
     if let Some(rope) = rope {
         let half = rotary / 2;
@@ -7978,44 +7923,40 @@ pub(crate) fn emit_staged_grads_bar(
             let partial = rem < 32;
             let skip_lbl = format!("L_QG_ROT_{rw}");
             if partial {
-                body.extend([
-                    format!("setp.lt.u32 %p_go, %r_go_j, {rem};"),
-                    format!("@!%p_go bra {skip_lbl};"),
+                body.emit_all([
+                    Line::scalar(Alu::SetpLtU32, "%p_go", [vreg_op("%r_go_j"), imm(rem as u64)]),
+                    Line::guarded("%p_go", true, Typed::Bra { target: skip_lbl.to_string() }),
                 ]);
             }
             if !hoist_cs {
                 emit_load_cs_wave(body, rope, rw);
             }
-            emit_staged_smem_load(body, 4 * start + rw * 32 * 16, a);
+            emit_staged_smem_load(body, 4 * start + rw * 32 * 16, "%f_go_a");
             if !interleaved {
                 if swizzled {
-                    body.extend([
-                        format!("add.u32 %r_go_t, %r_go_c, {};", 4 * half),
-                        "xor.b32 %r_go_t, %r_go_t, %r_go_row1;".into(),
-                        "add.u32 %r_go_t, %r_go_srow, %r_go_t;".into(),
-                        format!("ld.shared.v4.f32 {b}, [%r_go_t];"),
+                    body.emit_all([
+                        Line::scalar(Alu::AddU32, "%r_go_t", [vreg_op("%r_go_c"), imm((4 * half) as u64)]),
+                        Line::scalar(Alu::XorB32, "%r_go_t", [vreg_op("%r_go_t"), vreg_op("%r_go_row1")]),
+                        Line::scalar(Alu::AddU32, "%r_go_t", [vreg_op("%r_go_srow"), vreg_op("%r_go_t")]),
                     ]);
+                    body.emit(load(ins::Space::Shared, "%f_go_b", "%r_go_t", 0, 4));
                 } else {
-                    body.push(format!("ld.shared.v4.f32 {b}, [%r_go_t + {}];", 4 * half));
+                    body.emit(load(ins::Space::Shared, "%f_go_b", "%r_go_t", 4 * half, 4));
                 }
             }
             for (pa, pb, pc, ps) in &pairs {
-                body.extend([
-                    format!("mul.f32 %f_go_x, {pb}, {ps};"),
-                    format!("fma.rn.f32 %f_go_x, {pa}, {pc}, %f_go_x;"),
-                    format!("mul.f32 %f_go_y, {pa}, {ps};"),
-                    "neg.f32 %f_go_y, %f_go_y;".into(),
-                    format!("fma.rn.f32 {pb}, {pb}, {pc}, %f_go_y;"),
-                    format!("mov.f32 {pa}, %f_go_x;"),
+                body.emit_all([
+                    Line::scalar(Alu::MulF32, "%f_go_x", [vreg_op(&pb), vreg_op(&ps)]),
+                    Line::scalar(Alu::FmaF32, "%f_go_x", [vreg_op(&pa), vreg_op(&pc), vreg_op("%f_go_x")]),
+                    Line::scalar(Alu::MulF32, "%f_go_y", [vreg_op(&pa), vreg_op(&ps)]),
+                    Line::scalar(Alu::NegF32, "%f_go_y", [vreg_op("%f_go_y")]),
+                    Line::scalar(Alu::FmaF32, &pb, [vreg_op(&pb), vreg_op(&pc), vreg_op("%f_go_y")]),
+                    Line::scalar(Alu::MovF32, &pa, [vreg_op("%f_go_x")]),
                 ]);
             }
-            body.extend([
-                "cvt.u64.u32 %rd_go_ptr, %r_go_c;".into(),
-                "add.u64 %rd_go_ptr, %rd_go_ptr, %rd_go_row;".into(),
-                format!("{store_v4} [%rd_go_ptr], {a};"),
-            ]);
+            store(body);
             if !interleaved {
-                body.push(format!("{store_v4} [%rd_go_ptr + {}], {b};", 4 * half));
+                cute::copy::store_fragment(body, ("%rd_go_ptr", 4 * half), ("%f_go_b", 0), None, add);
             }
             if partial {
                 body.emit(Line::Label(skip_lbl.to_string()));
@@ -8033,34 +7974,30 @@ pub(crate) fn emit_staged_grads_bar(
             let partial = rem < 32;
             let skip_lbl = format!("L_QG_PW_{ri}_{w}");
             if partial {
-                body.extend([
-                    format!("setp.lt.u32 %p_go, %r_go_j, {rem};"),
-                    format!("@!%p_go bra {skip_lbl};"),
+                body.emit_all([
+                    Line::scalar(Alu::SetpLtU32, "%p_go", [vreg_op("%r_go_j"), imm(rem as u64)]),
+                    Line::guarded("%p_go", true, Typed::Bra { target: skip_lbl.to_string() }),
                 ]);
             }
-            emit_staged_smem_load(body, 4 * col_start + w * 32 * 16, a);
-            body.extend([
-                "cvt.u64.u32 %rd_go_ptr, %r_go_c;".into(),
-                "add.u64 %rd_go_ptr, %rd_go_ptr, %rd_go_row;".into(),
-                format!("{store_v4} [%rd_go_ptr], {a};"),
-            ]);
+            emit_staged_smem_load(body, 4 * col_start + w * 32 * 16, "%f_go_a");
+            store(body);
             if partial {
                 body.emit(Line::Label(skip_lbl.to_string()));
             }
         }
     }
     if group_rows > 1 {
-        body.extend([
-            "add.u32 %r_go_row0, %r_go_row0, 1;".into(),
-            format!("setp.lt.u32 %p_go, %r_go_row0, {group_rows};"),
-            "@%p_go bra L_QG_HEAD;".into(),
+        body.emit_all([
+            Line::scalar(Alu::AddU32, "%r_go_row0", [vreg_op("%r_go_row0"), imm(1)]),
+            Line::scalar(Alu::SetpLtU32, "%p_go", [vreg_op("%r_go_row0"), imm(group_rows as u64)]),
+            Line::guarded("%p_go", false, Typed::Bra { target: "L_QG_HEAD".into() }),
         ]);
     }
-    body.extend([
-        "L_QG_TOK_NEXT:".into(),
-        format!("add.u32 %r_go_i, %r_go_i, {n_warps};"),
-        "bra L_QG_TOK;".into(),
-        "L_QG_DONE:".into(),
+    body.emit_all([
+        Line::Label("L_QG_TOK_NEXT".into()),
+        Line::scalar(Alu::AddU32, "%r_go_i", [vreg_op("%r_go_i"), imm(n_warps as u64)]),
+        Line::instruction(Typed::Bra { target: "L_QG_TOK".into() }),
+        Line::Label("L_QG_DONE".into()),
     ]);
 }
 
@@ -8555,25 +8492,21 @@ fn emit_two_row_gradient_writes_bar_on(
 }
 
 /// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..rows`).
-pub(crate) fn emit_key_rope_pullback_rows(
-    body: &mut Vec<String>,
+pub(crate) fn emit_key_rope_pullback_rows<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     spec: &AttentionCodegenSpec,
     has_dk: bool,
     rows: u32,
     kv_base_reg: &str,
-    bar: Option<&str>,
     tag: &str,
 ) {
     if let Some(back) = spec.surface.rope_pullback.filter(|back| back.key && has_dk) {
-        if let Some(bar) = bar {
-            body.push(bar.into());
-        }
-        body.extend([
-            format!("setp.lt.u32 %p_tk_row, %r_tid, {rows};"),
-            format!("add.u32 %r_rt_tok, {kv_base_reg}, %r_tid;"),
-            "setp.lt.u32 %p_rt, %r_rt_tok, %r_seq_kv;".into(),
-            "and.pred %p_tk_row, %p_tk_row, %p_rt;".into(),
-            format!("@!%p_tk_row bra L_{tag}_DK_ROTATED;"),
+        body.emit_all([
+            Line::scalar(Alu::SetpLtU32, "%p_tk_row", [vreg_op("%r_tid"), imm(rows as u64)]),
+            Line::scalar(Alu::AddU32, "%r_rt_tok", [vreg_op(kv_base_reg), vreg_op("%r_tid")]),
+            Line::scalar(Alu::SetpLtU32, "%p_rt", [vreg_op("%r_rt_tok"), vreg_op("%r_seq_kv")]),
+            Line::scalar(Alu::AndPred, "%p_tk_row", [vreg_op("%p_tk_row"), vreg_op("%p_rt")]),
+            Line::guarded("%p_tk_row", true, Typed::Bra { target: format!("L_{tag}_DK_ROTATED") }),
         ]);
         emit_rope_pullback_rows(
             body,
@@ -8595,7 +8528,10 @@ fn emit_two_row_key_rope_pullback_bar(
     tag: &str,
     bar: &str,
 ) {
-    emit_key_rope_pullback_rows(body, spec, has_dk, spec.block_kv, "%r_kv_base", Some(bar), tag);
+    if has_dk && spec.surface.rope_pullback.is_some_and(|back| back.key) {
+        body.push(bar.into());
+        emit_key_rope_pullback_rows(body, spec, has_dk, spec.block_kv, "%r_kv_base", tag);
+    }
 }
 
 /// When a 2-WG Hopper column partition is non-uniform (`[(0, len0), (len0, len1)]` with `len0 > len1 > 0`,
@@ -9371,12 +9307,12 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     }
     if keys_walk {
         if hopper_causal_remap {
-            surface::emit_query_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
+            surface::emit_query_heads_on(&mut body, spec, vreg_op("%r_cg_y"), vreg_op("%r_cg_z"));
         } else {
             surface::emit_query_heads(&mut body, spec);
         }
     } else if hopper_causal_remap {
-        surface::emit_backward_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
+        surface::emit_backward_heads_on(&mut body, spec, vreg_op("%r_cg_y"), vreg_op("%r_cg_z"));
     } else {
         surface::emit_backward_heads(&mut body, spec);
     }
@@ -12377,7 +12313,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
     if keys_walk {
         surface::emit_query_heads(&mut body, spec);
     } else if causal_outer_kv {
-        surface::emit_backward_heads_on(&mut body, spec, "%r_lr", "%r_lc");
+        surface::emit_backward_heads_on(&mut body, spec, vreg_op("%r_lr"), vreg_op("%r_lc"));
     } else {
         surface::emit_backward_heads(&mut body, spec);
     }
