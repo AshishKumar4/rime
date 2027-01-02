@@ -2221,9 +2221,9 @@ pub(super) fn emit_window_load(
     emit_elected_tma_issue(body, "%p_tma", &format!("L_WINDOW_{op}"), role.span.threads == 32, |b| {
         let copy = if window.partition.is_some() {
             direct_completion_to_leader(b);
-            TmaCopy::PairedLoad("%r_bar")
+            TmaCopy::PairedLoad(("%r_bar", 0))
         } else {
-            TmaCopy::Load("%r_bar")
+            TmaCopy::Load(("%r_bar", 0))
         };
         emit_window(b, binding, copy, dtype, layout);
     });

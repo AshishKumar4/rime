@@ -951,7 +951,7 @@ pub(super) fn emit_tma_4d_load(
         (smem_dst, "%rd_tmap"),
         col_base.map(|base| (base, "%r_tma_col")),
         TileRows::Tokens { head: head_reg, row: row_reg, batch: batch_reg },
-        TmaCopy::Load(bar_reg),
+        TmaCopy::Load((bar_reg, 0)),
     );
 }
 

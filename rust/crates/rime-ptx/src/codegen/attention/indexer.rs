@@ -1516,7 +1516,7 @@ fn emit_ws_producer(
             d_base,
             "%r_tma_col",
             TileRows::Tokens { head: "%r_h", row: "%r_s0", batch: "%r_batch" },
-            TmaCopy::Load(bar),
+            TmaCopy::Load((bar, 0)),
         );
     };
 

@@ -1224,8 +1224,8 @@ pub enum TileRows<'a> {
 /// memory into the tensor (`cp.reduce.async.bulk.tensor`, in the thread's open bulk group).
 #[derive(Debug, Clone, Copy)]
 pub enum TmaCopy<'a> {
-    Load(&'a str),
-    PairedLoad(&'a str),
+    Load((&'a str, u32)),
+    PairedLoad((&'a str, u32)),
     ReduceAdd,
 }
 
@@ -1462,7 +1462,7 @@ pub(crate) fn emit_tma_tile_atoms(
     dst_reg: &str,
     tmap_reg: &str,
     at: TileRows<'_>,
-    bar_expr: &str,
+    bar_expr: (&str, u32),
 ) {
     emit_tma_tile_atoms_copy(body, (dtype, swizzle), (inner_elems, rows), (dst_reg, tmap_reg), at, TmaCopy::Load(bar_expr));
 }

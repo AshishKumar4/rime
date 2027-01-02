@@ -3574,8 +3574,8 @@ fn emit_two_row_tf32_p_shuffle(body: &mut Vec<Line>, src_regs: [&str; 4]) {
     .into_iter()
     .enumerate()
     {
-        body.emit(Line::scalar(Alu::MovB32, "%r_pk_x0", [vreg_op(&lo)]));
-        body.emit(Line::scalar(Alu::MovB32, "%r_pk_x1", [vreg_op(&hi)]));
+        body.emit(Line::scalar(Alu::MovB32, "%r_pk_x0", [vreg_op(lo)]));
+        body.emit(Line::scalar(Alu::MovB32, "%r_pk_x1", [vreg_op(hi)]));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%r_pk_x0".into(), src: "%r_pk_x0".into(), lane: vreg_op(src), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::instruction(Typed::Shfl { mode: ins::ShflMode::Idx, dst: "%r_pk_x1".into(), src: "%r_pk_x1".into(), lane: vreg_op(src), limit: imm(31), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::scalar(Alu::SelpB32, &format!("%r_p{k}"), [vreg_op("%r_pk_x1"), vreg_op("%r_pk_x0"), vreg_op("%p_pk_odd")]));
@@ -3966,7 +3966,7 @@ pub(crate) fn emit_lse_store_regs(
 /// first column of the CTA's part of the value head (`value_parts`).
 pub(crate) fn emit_output_row_address(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, row: &surface::QueryRow, dst: &str, base: &str) {
     if spec.writes_partials() {
-        body.emit(Line::scalar(Alu::MulWideU32, &dst, [vreg_op(&row.bh), vreg_op("%r_seq_q")]));
+        body.emit(Line::scalar(Alu::MulWideU32, dst, [vreg_op(&row.bh), vreg_op("%r_seq_q")]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(&row.tok)]));
         body.emit(Line::scalar(Alu::AddU64, dst, [vreg_op(dst), vreg_op("%rd_tmp")]));
         if spec.kv_splits > 1 {
@@ -4387,7 +4387,7 @@ fn emit_query_tile_copy(
     rows: u32,
     paired: bool,
 ) {
-    let copy = if paired { TmaCopy::PairedLoad(bar) } else { TmaCopy::Load(bar) };
+    let copy = if paired { TmaCopy::PairedLoad((bar, 0)) } else { TmaCopy::Load((bar, 0)) };
     if spec.packed_heads > 1 {
         let tokens = spec.tile_tokens();
         emit_tma_tile_atoms_rolled(
@@ -4436,7 +4436,7 @@ fn emit_key_tile_with_mode(
     let per = surface::keys_a_load(spec, rows);
     let n_pages = rows / per;
     let atom_bytes = tma_atom_bytes(spec.dtype, swizzle, inner);
-    let copy = if paired { TmaCopy::PairedLoad(bar) } else { TmaCopy::Load(bar) };
+    let copy = if paired { TmaCopy::PairedLoad((bar, 0)) } else { TmaCopy::Load((bar, 0)) };
     let outer = if per == rows { crate::codegen::recurrence::plan::tma_outer_box_dim(rows) } else { per };
     let emit_page = |body: &mut Vec<Line>, to: &str, at_row: &str, page_reg: &str| {
         emit_tma_tile_atoms_rolled(
@@ -5118,7 +5118,7 @@ fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32,
 /// Emits forward head coordinates from remapped `(%r_bid_q, %r_cg_y, %r_cg_z)` or raw `%ctaid.{x,y,z}`.
 fn emit_forward_heads_remapped(body: &mut Vec<Line>, spec: &AttentionCodegenSpec, causal_remap: bool) {
     if causal_remap {
-        surface::emit_forward_heads_on(body, spec, "%r_bid_q", "%r_cg_y", "%r_cg_z");
+        surface::emit_forward_heads_on(body, spec, ["%r_bid_q", "%r_cg_y", "%r_cg_z"].map(vreg_op));
     } else {
         surface::emit_forward_heads(body, spec);
     }
@@ -6681,7 +6681,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 (v_addr, "%rd_tmap_v"),
                 v_cols,
                 surface::tile_rows(spec, "%r_load_kv", "%r_bid_kv", "%r_kv_head"),
-                if pair { TmaCopy::PairedLoad(v_bar) } else { TmaCopy::Load(v_bar) },
+                if pair { TmaCopy::PairedLoad((v_bar, 0)) } else { TmaCopy::Load((v_bar, 0)) },
             );
         }
     };
@@ -7294,7 +7294,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 emit_forward_softcap(body, spec, &sr);
                 if masked {
                     let vm = if col < 32 { "%r_vm0" } else { "%r_vm1" };
-                    body.emit(Line::scalar(Alu::AndB32, "%r_vm_t", [vreg_op(&vm), imm(1 << (col & 31))]));
+                    body.emit(Line::scalar(Alu::AndB32, "%r_vm_t", [vreg_op(vm), imm(1 << (col & 31))]));
                     body.emit(Line::scalar(Alu::SetpNeU32, "%p_mask", [vreg_op("%r_vm_t"), imm(0)]));
                     body.emit(Line::scalar(Alu::SelpF32, &sr, [vreg_op(&sr), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_mask")]));
                 }
@@ -8623,13 +8623,13 @@ fn build_hopper_wgmma_attn_kernel(
     if gathers || skip_bits || cache_fwd_key_ids {
         emit_elected_tma_issue(&mut body, "%p_prod", "L_H_Q_DONE", true, |body| {
             body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr::from("%r_smem32"), expect_tx: Some(imm(q_tx_bytes as u64)) }));
-            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32", spec.block_q);
         });
     } else {
         body.emit(Line::instruction(Typed::ElectSync { dst: None, pred: "%p_prod".into(), mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }));
         body.emit(Line::guarded("%p_prod", true, Typed::Bra { target: "L_H_PROD_EXIT".into() }));
         body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr::from("%r_smem32"), expect_tx: Some(imm(q_tx_bytes as u64)) }));
-        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32", spec.block_q);
     }
     let hopper_page_prefetch = if !gathers && !cache_fwd_key_ids && codes.is_none() {
         key_tile_page_prefetch(
@@ -9416,7 +9416,7 @@ fn build_mma_sync_attn_kernel(
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
         emit_elected_tma_issue(&mut body, "%p_done", "L_Q_ISSUED", false, |body| {
             body.emit(Line::instruction(Typed::MbarArrive { scope: ins::Scope::Cta, relaxed: false, addr: ins::Addr::from("%r_smem32"), expect_tx: Some(imm(q_tx_bytes as u64)) }));
-            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32", spec.block_q);
         });
     } else {
         // Ampere/Ada full-tile 16B-chunk `cp.async.cg` load of Q tile into SMEM[q_off].
@@ -10239,10 +10239,10 @@ fn emit_dense_cp_async_waves(
     body.emit(Line::scalar(Alu::AndB32, col, [vreg_op("%r_tid"), imm(c_mask as u64)]));
     body.emit(Line::scalar(Alu::ShlB32, col, [vreg_op(col), imm(4)]));
     body.emit(Line::scalar(Alu::ShrU32, row, [vreg_op("%r_tid"), imm(r_shift as u64)]));
-    body.emit(Line::scalar(Alu::AddU32, &g_row, [vreg_op(&row_start), vreg_op(&row)]));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ptr", [vreg_op(&g_row), imm(global_row_stride as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, g_row, [vreg_op(row_start), vreg_op(row)]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ptr", [vreg_op(g_row), imm(global_row_stride)]));
     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_tmp", [vreg_op(col)]));
-    body.emit(Line::scalar(Alu::AddU64, "%rd_safe", [vreg_op(&src_base0), vreg_op("%rd_tmp")]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_safe", [vreg_op(src_base0), vreg_op("%rd_tmp")]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_safe")]));
     body.emit(Line::scalar(Alu::MadLoU32, bytes, [vreg_op(row), imm(row_bytes as u64), vreg_op(col)]));
     if rows_per_wave.is_multiple_of(8) {
@@ -10253,10 +10253,10 @@ fn emit_dense_cp_async_waves(
     let wave_s_bytes = rows_per_wave * row_bytes;
     for w in 0..waves {
         if w > 0 {
-            body.emit(Line::scalar(Alu::AddU32, &g_row, [vreg_op(&g_row), imm(rows_per_wave as u64)]));
+            body.emit(Line::scalar(Alu::AddU32, g_row, [vreg_op(g_row), imm(rows_per_wave as u64)]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(wave_g_bytes)]));
         }
-        body.emit(Line::scalar(Alu::SetpLtU32, &pred_in, [vreg_op(&g_row), vreg_op(&seq_reg)]));
+        body.emit(Line::scalar(Alu::SetpLtU32, pred_in, [vreg_op(g_row), vreg_op(seq_reg)]));
         body.emit(Line::scalar(Alu::SelpB64, "%rd_use", [vreg_op("%rd_ptr"), vreg_op("%rd_safe"), vreg_op(pred_in)]));
         body.emit(Line::scalar(Alu::SelpU32, src_size, [imm(16), imm(0), vreg_op(pred_in)]));
         let cp_atom = crate::codegen::cute::CopyAtom::CpAsync { bytes: 16, cache_global: true };
