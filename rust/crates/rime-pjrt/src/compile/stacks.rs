@@ -9,7 +9,7 @@ use super::{Action, Step, Tensor};
 use crate::flat::{constants, counted, induction};
 use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Stacks {
     /// Stack results for the memory report.
     pub(super) results: HashMap<Value, Value>,
@@ -90,20 +90,15 @@ fn consumers(body: &Body) -> HashMap<Value, Use<'_>> {
     uses
 }
 
-/// Shared single-write check for direct `within` slice assembly of a `Kernel` output slot
-/// (allows multi-launch kernels such as split-K/merge or attention/merge when exactly one launch
-/// writes `out_pos` and no launch clears it).
-pub(super) fn kernel_single_write_slot(kernel: &crate::kernel::Kernel, out_pos: usize) -> bool {
-    let out_writers = kernel
-        .launches
-        .iter()
-        .filter(|launch| launch.results.contains(&(out_pos as u32)))
-        .count();
-    out_writers == 1
-        && !kernel
-            .launches
-            .iter()
-            .any(|launch| launch.cleared_results().any(|cleared| cleared == out_pos))
+/// A direct slice has one producer. Its initializer, when present,
+/// contributes its own ordered write to the assembly before that
+/// producer consumes the slice. The next slice must not observe a
+/// fully assembled tensor until both writes finish.
+pub(super) fn kernel_slice_writes(kernel: &crate::kernel::Kernel, out_pos: usize) -> Option<usize> {
+    let mut producers = kernel.launches.iter().filter(|launch| launch.results.contains(&(out_pos as u32)));
+    let producer = producers.next()?;
+    let fills = producer.cleared_results().filter(|&slot| slot == out_pos).count();
+    producers.next().is_none().then_some(1 + fills)
 }
 
 /// If `next` is an `Op::Barrier` carrying `value` in a unique operand slot, returns its paired
@@ -460,10 +455,9 @@ fn is_assembly_write(
             if out_hits.next().is_some() { return false; }
             let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
             if allow_views && out_id != tensor {
-                if !kernel_single_write_slot(k, out_pos) || in_hits.next().is_some() {
-                    return false;
-                }
-                *writes += 1;
+                let Some(count) = kernel_slice_writes(k, out_pos) else { return false };
+                if in_hits.next().is_some() { return false; }
+                *writes += count;
                 true
             } else {
                 if k.launches.len() != 1

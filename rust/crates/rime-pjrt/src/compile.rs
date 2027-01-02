@@ -1391,6 +1391,7 @@ impl DirectIndex {
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
+#[derive(Clone)]
 struct Placer<'p> {
     program: &'p Program,
     device: Option<&'p LoopTarget>,
@@ -1945,7 +1946,8 @@ impl Placer<'_> {
                                 .writes
                                 .iter()
                                 .position(|&v| self.value_interval(v).is_some_and(|(r, _, _)| r == tmp))
-                                .is_some_and(|out_pos| stacks::kernel_single_write_slot(k, out_pos)),
+                                .and_then(|out_pos| stacks::kernel_slice_writes(k, out_pos))
+                                .is_some(),
                             _ => false,
                         };
                     if !eligible_writer {
@@ -2891,7 +2893,7 @@ impl Placer<'_> {
             Some(limit) => ahead::OverlapBudget::Limit(limit.saturating_sub(footprint(&self.tensors, &self.memory, 0))),
             None => ahead::OverlapBudget::Unbounded,
         };
-        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, speeds, budget);
+        ahead::share(&mut steps, &mut self.tensors, &mut self.memory, speeds, budget);
         let schedule = self.plan(&steps)?;
         let workspace = schedule.workspace()?;
         let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
@@ -2910,14 +2912,7 @@ impl Placer<'_> {
             if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
                 return Ok(None);
             }
-            ahead::share(
-                &mut again,
-                None,
-                &mut placer.tensors,
-                &mut placer.memory,
-                speeds,
-                budget,
-            );
+            ahead::share(&mut again, &mut placer.tensors, &mut placer.memory, speeds, budget);
             placer.repacked(known, again).map(Some)
         };
         let mut found = remade(self, cuts[0], ahead::OverlapBudget::PrefetchOnly)?;
@@ -3145,13 +3140,27 @@ fn place(
             }
         })
         .collect();
+    // The same logical results and donation decisions admit different
+    // initialization schedules. Compare after packing: an early fill
+    // can occupy a hole or extend registration across another exchange.
+    let alternative = device.and_then(|_| main.initialized(&placer.views)).map(|frame| (placer.clone(), frame));
     let steps = placer.steps(main, &goals, index)?;
-    let (steps, schedule) = if target.device.is_some() {
+    let (mut steps, mut schedule) = if device.is_some() {
         placer.held(steps, target.memory, &speeds)?
     } else {
         let schedule = placer.plan(&steps)?;
         (steps, schedule)
     };
+    if let Some((mut candidate, frame)) = alternative {
+        let uses = FrameUseIndex::build(&frame, &candidate.views, candidate.program);
+        let next = candidate.steps(frame, &goals, uses)?;
+        let (next, packed) = candidate.held(next, target.memory, &speeds)?;
+        if packed.workspace()? <= schedule.workspace()?
+            && ahead::elapsed(&next, &candidate.tensors, &speeds) <= ahead::elapsed(&steps, &placer.tensors, &speeds)
+        {
+            (placer, steps, schedule) = (candidate, next, packed);
+        }
+    }
     let workspace = schedule.workspace()?;
     let external = footprint(&placer.tensors, &placer.memory, 0);
     let tensors = placer.tensors;

@@ -1906,7 +1906,8 @@ fn expert_order_replays_the_priced_scratch_pipeline_in_stable_order() {
     };
     let bytes = |indices: &[usize]| indices.iter().flat_map(|&n| (n as i32).to_le_bytes()).collect::<Vec<_>>();
     let mut keys = std::collections::HashSet::new();
-    for (experts, slots) in [(7, 17), (7, 237), (35, 237), (35, 301), (128, 1543)] {
+    let mut forms = std::collections::BTreeSet::new();
+    for (experts, slots) in [(7, 17), (7, 237), (35, 237), (35, 301), (128, 1543), (512, 8), (512, 4097)] {
         let request = RegionPlanRequest {
             composite_name: rime_xla::schema::COMPOSITE_EXPERT_ORDER.into(), composite_version: COMPOSITE_VERSION,
             target, operands: vec![vector(slots)],
@@ -1922,8 +1923,8 @@ fn expert_order_replays_the_priced_scratch_pipeline_in_stable_order() {
             panic!("missing permutation kernel")
         };
         assert!(kernel.estimated_seconds.is_some_and(|s| s > 0.0));
-        let split = slots > 17;
-        assert_eq!(kernel.launches.len(), 1 + usize::from(split));
+        let split = kernel.launches.len() == 2;
+        forms.insert(kernel.launches.len());
         assert_eq!(kernel.scratch.len(), usize::from(split));
         if split {
             let [a, b] = &kernel.launches[..] else { unreachable!() };
@@ -1951,4 +1952,5 @@ fn expert_order_replays_the_priced_scratch_pipeline_in_stable_order() {
             assert_eq!(buffers[1..5], expected, "{experts} experts, {slots} slots");
         }
     }
+    assert_eq!(forms, std::collections::BTreeSet::from([1, 2]));
 }

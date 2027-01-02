@@ -6070,6 +6070,39 @@ fn narrowed_composite_epilogue_and_split_guard() {
     }
 }
 
+#[test]
+fn initialized_scatter_and_product_assemble_a_workspace_consumed_by_a_product() {
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    for first in [false, true] {
+        let mut maker = Maker::new(56);
+        let dims: &[u64] = &[128, 128];
+        let values = maker.param(Element::Bf16, dims);
+        let indices = maker.param(Element::S32, &[128]);
+        let a = maker.param(Element::Bf16, dims);
+        let b = maker.param(Element::Bf16, dims);
+        let w = maker.param(Element::Bf16, &[128, 64]);
+        let seed = maker.splat(0, Element::Bf16, dims, 0);
+        let add = Op::Scatter(Scatter {
+            unique: false, by: Some(Binary::Add), starts: vec![Some(0)],
+            to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 128 }],
+        });
+        let sum = maker.op(0, add, &[seed, indices, values], (Element::Bf16, dims));
+        let product = maker.op(0, Op::Dot(dot.clone()), &[a, b], (Element::Bf16, dims));
+        let pieces = if first { [sum, product] } else { [product, sum] };
+        let cat = maker.op(0, Op::Concatenate { dim: 0 }, &pieces, (Element::Bf16, &[256, 128]));
+        let out = maker.op(0, Op::Dot(dot.clone()), &[cat, w], (Element::Bf16, &[256, 64]));
+        let program = maker.returns(&[out]);
+        let (plan, found, expected) = compare_runs(&program, B200, false, |_| {
+            let ones = |n| 0x3f80u16.to_le_bytes().repeat(n);
+            let ids = (0..128i32).flat_map(|i| (i / 2).to_le_bytes()).collect();
+            vec![vec![ones(128 * 128), ids, ones(128 * 128), ones(128 * 128), ones(128 * 64)]]
+        });
+        assert_eq!(found, expected);
+        assert_eq!(initialized_bytes(&plan), [128 * 128 * 2]);
+        assert_eq!(plan.steps.iter().flat_map(|s| &s.assembling).count(), 1);
+    }
+}
+
 /// Direct static `within` write views eliminate DUS and `Concatenate` copies across:
 /// (1) mixed direct `rime.gemm` + retained DUS in reverse physical order across an `Op::Barrier`
 /// (zero seed elided, barrier ordering preserved, exact under `0xa5` poison memory),
@@ -7491,35 +7524,51 @@ fn ordered_overlapping_windows_apply_nonassociative_updates_in_input_order() {
     }
 }
 
-#[test]
-fn routed_slots_accumulate_into_the_smaller_token_allocation() {
-    let mut make = Maker::new(87);
-    let slots = make.param(Element::F32, &[9, 4]);
-    let ids = make.param(Element::S32, &[9]);
-    let zero = make.splat(0, Element::F32, &[3, 4], 0);
-    let op = Op::Scatter(Scatter {
-        unique: false, starts: vec![Some(0)], by: Some(Binary::Add),
-        to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 4 }],
-    });
-    let tokens = make.op(0, op, &[zero, ids, slots], (Element::F32, &[3, 4]));
-    let program = make.returns(&[tokens]);
-    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let plan = compile(program, &Options::default(), &target).unwrap();
-    let inputs = vec![vec![
-        (0..36).flat_map(|i| (i as f32).to_le_bytes()).collect(),
-        [0i32, 1, 1, 0, 3, 0, 3, 1, 1].into_iter().flat_map(i32::to_le_bytes).collect(),
-    ]];
-    let expected = [32., 35., 38., 41., 72., 76., 80., 84., 0., 0., 0., 0.];
-    let bytes: Vec<_> = expected.into_iter().flat_map(f32::to_le_bytes).collect();
-    assert_eq!(run(&plan, &inputs), vec![vec![bytes]]);
-    let mut clears = Vec::new();
+fn initialized_bytes(plan: &Compiled) -> Vec<usize> {
+    let mut fills = Vec::new();
     for s in &plan.steps {
-        if let Action::Launch(k) = &s.action {
-            let slots = k.launches.iter().flat_map(Launch::cleared_results);
-            clears.extend(slots.map(|out| plan.tensors[s.writes[out]].shape.bytes()));
+        let mut fill = |id: usize| fills.push(plan.tensors[id].shape.bytes());
+        match &s.action {
+            Action::Zero => s.writes.iter().copied().for_each(fill),
+            Action::Launch(k) => for i in k.launches.iter().flat_map(Launch::cleared_results) {
+                fill(s.writes[i]);
+            },
+            _ => {}
         }
     }
-    assert_eq!(clears, [3 * 4 * 4]);
+    fills
+}
+
+#[test]
+fn routed_slots_accumulate_into_the_smaller_token_allocation() {
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    for width in [4_u64, 4096] {
+        let mut make = Maker::new(87);
+        let slots = make.param(Element::F32, &[9, width]);
+        let ids = make.param(Element::S32, &[9]);
+        let zero = make.splat(0, Element::F32, &[3, width], 0);
+        let op = Op::Scatter(Scatter {
+            unique: false, starts: vec![Some(0)], by: Some(Binary::Add),
+            to: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: width }],
+        });
+        let tokens = make.op(0, op, &[zero, ids, slots], (Element::F32, &[3, width]));
+        let program = make.returns(&[tokens]);
+        let plan = compile(program, &Options::default(), &target).unwrap();
+        let inputs = vec![vec![
+            (0..9 * width).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+            [0i32, 1, 1, 0, 3, 0, 3, 1, 1].into_iter().flat_map(i32::to_le_bytes).collect(),
+        ]];
+        let expected: Vec<_> = [(8u64, 3u64), (18, 4), (0, 0)].into_iter().flat_map(|(sum, count)| {
+            (0..width).flat_map(move |i| ((sum * width + count * i) as f32).to_le_bytes())
+        }).collect();
+        assert_eq!(run(&plan, &inputs), vec![vec![expected]]);
+        if width == 4 {
+            assert!(initialized_bytes(&plan).is_empty());
+        } else {
+            assert_eq!(initialized_bytes(&plan), [3 * width as usize * 4]);
+            assert_eq!(plan.steps.iter().filter(|s| matches!(s.action, Action::Launch(_))).count(), 1);
+        }
+    }
 }
 
 #[test]
@@ -13606,11 +13655,7 @@ fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
         let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
         let prog = m.returns(&[out_a, out_b]);
         let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
-        assert_eq!(
-            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
-            0,
-            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
-        );
+        assert!(initialized_bytes(&compiled).is_empty(), "small scatter fills belong in their block");
         assert!(
             compiled.steps.len() <= 2,
             "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",

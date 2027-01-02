@@ -7903,3 +7903,30 @@ fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
     };
     assert!(emit(&bad_store, TargetSm::Sm100a).is_err(), "fold-only value stored to non-fold index must fail");
 }
+
+#[test]
+fn expert_order_accounts_for_padded_counter_sweeps_and_full_histogram_reads() {
+    let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+    facts.multiprocessors = 148;
+    for slots in [8, 65_536] {
+        let order = StableOrder::new(slots, 513, false, facts).unwrap();
+        let scatter = order.passes().last().unwrap();
+        let (abi, _) = scatter.plan(facts).unwrap();
+        let threads = u64::from(abi.required_block[0]);
+        let blocks = u64::from(order.blocks());
+        let turns = u64::from(slots).div_ceil(blocks * threads);
+        let lanes = blocks * turns * threads;
+        let price = scatter.work();
+        let shared_sweeps = lanes * (12 * (threads / 32) + 4);
+        assert!(price.shared_bytes >= shared_sweeps as f64);
+        assert!(price.l2_bytes >= (blocks * order.scratch_bytes() + lanes * 4) as f64);
+        if slots == 8 {
+            assert_eq!(order.scratch_bytes(), 0);
+            assert!(price.shared_bytes >= (shared_sweeps + 16 * threads) as f64);
+        } else {
+            let previous = u64::from(slots).div_ceil(threads * (threads / 32));
+            assert!(blocks > previous, "previous {previous}, selected {blocks}");
+            assert_eq!(order.passes().count(), 2);
+        }
+    }
+}

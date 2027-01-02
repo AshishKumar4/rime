@@ -3,7 +3,7 @@
 //! Each disjoint arena's placement travels with the executable. The runtime
 //! checks it again with the real launches, addresses and aliases.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_graph::placement::{self, Placement, ScratchView, read, update, write};
 use rime_graph::{Access, AccessKind, Memory, Plan, PlanError};
@@ -45,7 +45,39 @@ pub(super) fn unplanned(why: PlanError) -> Error {
     }
 }
 
+/// Ranks on which a tensor's backing must live in registered workspace.
+/// Count uses through views and inside loops. Peer copies and the row
+/// distribution kernel do not bind either endpoint to an NCCL address.
+pub(super) fn registrations(steps: &[Step], tensors: &[Tensor]) -> HashMap<usize, BTreeSet<u32>> {
+    let mut result = HashMap::<usize, BTreeSet<u32>>::new();
+    let mut frames = vec![steps];
+    while let Some(frame) = frames.pop() {
+        for step in frame {
+            match &step.action {
+                Action::Loop { steps, .. } => frames.push(steps),
+                Action::Exchange(what, _) if what.kind != Kind::RaggedAllToAll => {
+                    for (a, b) in exchange_pairs(step, tensors) {
+                        for group in what.groups.iter().filter(|g| g.len() > 1) {
+                            for id in [a, b] {
+                                result.entry(root_of(tensors, id)).or_default().extend(group);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+fn exchange_pairs<'a>(step: &'a Step, tensors: &'a [Tensor]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    step.reads.iter().copied().zip(step.writes.iter().copied())
+        .filter(|&(a, b)| tensors[a].shape.bytes() != 0 && tensors[b].shape.bytes() != 0)
+}
+
 pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], ranks: u32) -> Result<Schedule, Error> {
+    let registered = registrations(steps, tensors);
     // Only a permutation's source/destination roles and a group's size (singleton vs multi-rank,
     // and uneven multi-rank `Action::Peer` word buffers) change a rank's recorded accesses.
     let mut roles = vec![Vec::new(); ranks as usize];
@@ -83,7 +115,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
             mode: Mode::Plan(Box::new(PlanState {
                 memory: memory.to_vec(),
                 owners: vec![0; tensors.len()],
-                exchanged: HashSet::new(),
+                exchanged: registered.iter().filter_map(|(&id, on)| on.contains(&(rank as u32)).then_some(id)).collect(),
                 network: None,
                 compute: None,
                 plans: Vec::new(),
@@ -595,10 +627,7 @@ impl Recording<'_> {
         let gets = from.is_empty() || from[own].is_some();
         let mut pairs = Vec::new();
         let mut zero = Vec::new();
-        for (&a, &b) in step.reads.iter().zip(&step.writes) {
-            if self.bytes(a) == 0 || self.bytes(b) == 0 {
-                continue;
-            }
+        for (a, b) in exchange_pairs(step, self.tensors) {
             if !gets {
                 zero.push(b);
             }
@@ -611,11 +640,9 @@ impl Recording<'_> {
             pairs.push((a, b));
         }
         if !pairs.is_empty() {
-            self.push(frame, OpRole::Network { step_id, host_capturable: true }, |tensors, state, _| {
+            self.push(frame, OpRole::Network { step_id, host_capturable: true }, |_, state, _| {
                 let mut accesses = Vec::with_capacity(pairs.len() * 2 + 1);
                 for &(a, b) in &pairs {
-                    state.exchanged.insert(root_of(tensors, a));
-                    state.exchanged.insert(root_of(tensors, b));
                     if a == b {
                         accesses.push(update(a));
                     } else {

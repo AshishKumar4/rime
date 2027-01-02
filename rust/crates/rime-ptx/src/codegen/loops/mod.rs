@@ -1198,10 +1198,35 @@ impl Loops {
     /// A fresh destination of additive stores has no input backing.
     /// Its own shape determines the fill, even if the update domain is
     /// larger (e.g. several routed slots for each token).
-    fn accumulates(&self, output: usize) -> bool {
-        if self.in_place.iter().any(|&(to, _)| to == output) { return false; }
+    pub fn accumulates(&self, output: usize) -> bool {
+        !self.in_place.iter().any(|&(to, _)| to == output) && self.only_adds(output)
+    }
+
+    fn only_adds(&self, output: usize) -> bool {
         let mut writes = self.parts.iter().flat_map(|p| &p.stores).filter(|s| s.output == output).peekable();
         writes.peek().is_some() && writes.all(|s| s.by == Some(Binary::Add))
+    }
+
+    /// Converts an in-place sum over a proven zero input into a fresh
+    /// destination with a launch initializer. A seed that is also loaded
+    /// as data must keep its own parameter.
+    pub fn consume_zero_seed(&mut self, seed: usize) -> bool {
+        let Some(&(output, _)) = self.in_place.iter().find(|&&(_, input)| input == seed) else {
+            return false;
+        };
+        if !self.only_adds(output) || self.parts.iter().flat_map(|p| &p.nodes)
+            .any(|n| matches!(n, Node::Load { input, .. } if *input == seed))
+        {
+            return false;
+        }
+        self.inputs.remove(seed);
+        self.in_place.retain(|&(_, input)| input != seed);
+        let adjust = |input: &mut usize| *input -= usize::from(*input > seed);
+        for (_, input) in &mut self.in_place { adjust(input); }
+        for node in self.parts.iter_mut().flat_map(|p| &mut p.nodes) {
+            if let Node::Load { input, .. } = node { adjust(input); }
+        }
+        true
     }
 
     /// Try to give one more result its input's storage. If several parts read the same

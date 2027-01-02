@@ -2838,7 +2838,6 @@ fn plan_order(
     config: Vec<u8>, results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
     use crate::stage4_bridge::{Stage4LaunchPlan, finalize_stage4_plan_launches_with_prices};
-    use rime_ptx::codegen::cost::{attention_cta_resident, calibrated_launch_seconds};
     use rime_ptx::codegen::legalize::IsaLegalityError;
     let stages = order.passes().map(|pass| pass.plan(facts)).collect::<Result<Vec<_>, _>>();
     let stages = match stages {
@@ -2853,9 +2852,7 @@ fn plan_order(
             formal_abi: abi, ptx_version: isa.ptx_version, operand_indices: &[0], result_indices,
             scratch_bindings, free_scalars: &[], zeroed_scratch_regions: &[],
         });
-        let resident = attention_cta_resident(abi.required_block[0], abi.smem_bytes, 0, &facts).min(facts.resident_blocks);
-        let geometry = (i64::from(order.blocks()), i64::from(resident), abi.required_block[0], abi.smem_bytes);
-        prices.push(match calibrated_launch_seconds(&facts, "rows", pass.work(), geometry, &[]) {
+        prices.push(match pass.seconds(&facts) {
             Ok(seconds) => Some(seconds),
             Err(IsaLegalityError::CatalogFactUnavailable) => None,
             Err(reason) => return Err(XlaError::Verification(format!("expert order pricing: {reason:?}"))),

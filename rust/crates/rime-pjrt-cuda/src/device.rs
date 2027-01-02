@@ -1121,7 +1121,9 @@ enum Given {
     Output(usize),
 }
 
-type RowTables = BTreeMap<rime_runtime::rime_graph::placement::CacheRows, (u32, u32)>;
+// A replay patches one vector per (cache layout, batch capacity).
+// Equal layouts with unequal capacities need different sentinel tails.
+type RowTables = BTreeMap<(rime_runtime::rime_graph::placement::CacheRows, usize), u32>;
 
 /// Every graph edge initially carries bytes, including copies of live
 /// counters into results. The consuming kernel or control op types them.
@@ -1129,8 +1131,9 @@ fn live_input(step: &mut Step, tensor: &Shaped, cache: &RowTables) -> Result<Opt
     let value = match tensor.constant {
         Some(Constant::Work(WorkField::Rows)) => step.dynamic_work_rows_view()?,
         Some(Constant::Work(WorkField::Destinations(rows))) => {
-            let (index, count) = cache[&rows];
-            step.dynamic_work_aux_view(index, count, BufferDType::U32)?
+            let count = tensor.shape.count();
+            let index = cache[&(rows, count)];
+            step.dynamic_work_aux_view(index, count as u32, BufferDType::U32)?
         }
         Some(Constant::Work(field)) => {
             let header = step.dynamic_work_header()?;
@@ -1180,32 +1183,29 @@ impl Part {
             .flatten_counted_loops()
             .with_placement(placements.to_vec());
         let mut work_inputs = HashMap::new();
+        let mut cache_rows = RowTables::new();
         for tensor in &compiled.tensors {
             if let Some(Constant::Work(field)) = tensor.constant {
                 if !field.accepts(&tensor.shape) {
                     return Err(Error::invalid(format!("invalid work field {field:?} shape")));
                 }
                 let size = tensor.shape.count();
-                if work_inputs.insert(field, size).is_some_and(|old| old != size) {
+                if let WorkField::Destinations(rows) = field {
+                    cache_rows.insert((rows, size), 0);
+                } else if work_inputs.insert(field, size).is_some_and(|old| old != size) {
                     return Err(Error::invalid(format!("inconsistent work field {field:?} shape")));
                 }
             }
         }
-        let mut cache_rows = RowTables::new();
         let mut aux = u32::try_from(compiled.program.dynamic_inputs.len())
             .map_err(|_| Error::invalid("too many extent words"))?;
-        for (&field, &size) in &work_inputs {
-            if let WorkField::Destinations(rows) = field {
-                let length = u32::try_from(size).map_err(|_| Error::invalid("cache update count exceeds u32"))?;
-                cache_rows.insert(rows, (0, length));
-            }
-        }
-        for (index, length) in cache_rows.values_mut() {
+        for (&(_, size), index) in &mut cache_rows {
+            let length = u32::try_from(size).map_err(|_| Error::invalid("cache update count exceeds u32"))?;
             *index = aux;
-            aux = aux.checked_add(*length).ok_or_else(|| Error::invalid("cache row table exceeds device index range"))?;
+            aux = aux.checked_add(length).ok_or_else(|| Error::invalid("cache row table exceeds device index range"))?;
         }
         let decode_rows = work_inputs.get(&WorkField::Rows).copied().unwrap_or(0) / 3;
-        if !compiled.program.dynamic_inputs.is_empty() || !compiled.stage_tiles.is_empty() || !work_inputs.is_empty() {
+        if !compiled.program.dynamic_inputs.is_empty() || !compiled.stage_tiles.is_empty() || !work_inputs.is_empty() || !cache_rows.is_empty() {
             step.dynamic_work_header_with(DynamicWorkTables {
                 rows: u32::try_from(decode_rows).map_err(|_| Error::invalid("row table exceeds device index range"))?,
                 stages: u32::try_from(compiled.stage_tiles.len()).map_err(|_| Error::invalid("too many stage words"))?,
@@ -1908,7 +1908,7 @@ impl Part {
         let Run { inputs, outputs, after, .. } = run;
         let work = run.context.as_ref().and_then(|ctx| ctx.workload.as_ref());
         let mut destinations = Vec::new();
-        if work.is_some() || !self.work_inputs.is_empty() {
+        if work.is_some() || !self.work_inputs.is_empty() || !self.cache_rows.is_empty() {
             for (field, supplied) in [
                 (WorkField::Rows, work.is_some_and(|w| w.rows.is_some())),
                 (WorkField::MoeCounts, work.is_some_and(|w| w.moe_counts.is_some())),
@@ -1931,9 +1931,9 @@ impl Part {
                 if self.work_inputs.get(&WorkField::Rows).is_some_and(|&size| rows.len() > size / 3) {
                     return Err(Error::invalid("KV rows exceed the compiled row bound"));
                 }
-                for (&map, &(_, count)) in &self.cache_rows {
+                for &(map, count) in self.cache_rows.keys() {
                     let start = destinations.len();
-                    destinations.resize(start + count as usize, 0);
+                    destinations.resize(start + count, 0);
                     map.destinations(rows, &mut destinations[start..]).map_err(Error::invalid)?;
                 }
             }
@@ -4423,17 +4423,20 @@ mod tests {
         use rime_pjrt::program::{FfiAttr, Program};
         let cuda = Cuda::open().unwrap();
         let code = br#""builtin.module"() ({
-          "func.func"() <{sym_name = "main", arg_attrs = [{tf.aliasing_output = 0 : i32}, {}],
-            function_type = (tensor<4x5x8xf32>, tensor<3x8xf32>) -> tensor<4x5x8xf32>}> ({
-          ^bb0(%cache: tensor<4x5x8xf32>, %x: tensor<3x8xf32>):
+          "func.func"() <{sym_name = "main", arg_attrs = [{tf.aliasing_output = 0 : i32}, {}, {tf.aliasing_output = 1 : i32}, {}],
+            function_type = (tensor<4x5x8xf32>, tensor<3x8xf32>, tensor<4x5x8xf32>, tensor<2x8xf32>) -> (tensor<4x5x8xf32>, tensor<4x5x8xf32>)}> ({
+          ^bb0(%cache: tensor<4x5x8xf32>, %x: tensor<3x8xf32>, %other: tensor<4x5x8xf32>, %y: tensor<2x8xf32>):
             %out = "stablehlo.custom_call"(%cache, %x) <{api_version = 4 : i32,
               call_target_name = "rime.paged_kv_write", backend_config = {}}> :
                 (tensor<4x5x8xf32>, tensor<3x8xf32>) -> tensor<4x5x8xf32>
-            "func.return"(%out) : (tensor<4x5x8xf32>) -> ()
+            %second = "stablehlo.custom_call"(%other, %y) <{api_version = 4 : i32,
+              call_target_name = "rime.paged_kv_write", backend_config = {}}> :
+                (tensor<4x5x8xf32>, tensor<2x8xf32>) -> tensor<4x5x8xf32>
+            "func.return"(%out, %second) : (tensor<4x5x8xf32>, tensor<4x5x8xf32>) -> ()
           }) : () -> ()
         }) : () -> ()"#;
         let compiled = rime_pjrt::compile::compile(Program::read(code).unwrap(), &Default::default(), cuda.target()).unwrap();
-        assert_eq!(compiled.aliases[0], Some(0));
+        assert_eq!(compiled.aliases, [Some(0), None, Some(1), None]);
         let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true).unwrap();
         let parts = rime_pjrt::exchange::Room::run(vec![Arc::clone(&cuda.devices[0])], |peer, device| {
             Part::load(&compiled, device, &peer, None, 1, &ffi)
@@ -4441,12 +4444,15 @@ mod tests {
         let prog = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
         let cache = cuda.allocate(0, Space::Device, 4 * 5 * 8 * 4).unwrap();
         let update = cuda.allocate(0, Space::Device, 3 * 8 * 4).unwrap();
+        let other = cuda.allocate(0, Space::Device, 4 * 5 * 8 * 4).unwrap();
+        let pair = cuda.allocate(0, Space::Device, 2 * 8 * 4).unwrap();
         let replay = |rows: &[i64]| {
             let bytes = rows.iter().flat_map(|&n| n.to_le_bytes()).collect();
             let attr = FfiAttr::Array { element: Element::S64, count: rows.len(), bytes };
             let context = ExecutionContext::from_custom_options(vec![("rime.dynamic_work.rows".into(), attr)]).unwrap();
             let run = Run {
-                inputs: vec![Arc::clone(&cache), Arc::clone(&update)], outputs: vec![Arc::clone(&cache)],
+                inputs: vec![Arc::clone(&cache), Arc::clone(&update), Arc::clone(&other), Arc::clone(&pair)],
+                outputs: vec![Arc::clone(&cache), Arc::clone(&other)],
                 after: vec![], transfers: None, context: Some(context), run_id: 0, dynamic_extents: vec![],
             };
             let events = prog.run(vec![run], Invocation::default())?;
@@ -4454,10 +4460,11 @@ mod tests {
             let graph = lock(prog.parts[0].graph.as_ref().unwrap());
             Ok::<_, Error>(graph.dynamic_work_tables_snapshot().unwrap().2.to_vec())
         };
-        assert_eq!(replay(&[8, 3, 2, 1, 1, 0]).unwrap(), [11, 2, 20]);
+        assert_eq!(replay(&[8, 3, 2, 1, 1, 0]).unwrap(), [11, 2, 11, 2, 20]);
+        assert!(replay(&[8, 3, 2, 1, 1, 0, 1, 0, 3]).is_err());
         assert!(replay(&[5, 3, 2, 0, 3, 2]).is_err());
         assert!(replay(&[0, 0, 4]).is_err());
-        assert_eq!(replay(&[]).unwrap(), [20, 20, 20]);
+        assert_eq!(replay(&[]).unwrap(), [20; 5]);
     }
 
     /// Compiles a bounded-dynamic StableHLO module ONCE on the stand-in CUDA driver and verifies:

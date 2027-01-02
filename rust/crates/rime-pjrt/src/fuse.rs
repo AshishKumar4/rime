@@ -68,7 +68,7 @@ pub(crate) fn warp_fold_unsplit_limit(
 
 /// Byte identity is shared by fusion, placement and liveness. A view has a different shape
 /// and starts at a possibly different address, but waits for the same producer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Views {
     /// Values that have the same bytes as others, and are not computed.
     pub(crate) same: HashMap<Value, Value>,
@@ -1498,7 +1498,6 @@ impl Fuser<'_> {
         for mut next in frame.work.drain(..) {
             let mut update_inputs: Vec<usize> = next.updates().into_iter().map(|(_, input)| input).collect();
             if matches!(&next.doing, Doing::Node(Node { op: Op::DynamicUpdateSlice | Op::Scatter(_), .. }))
-                && !matches!(&next.doing, Doing::Node(Node { op: Op::Scatter(Scatter { by: Some(Binary::Add), .. }), .. }))
                 && !next.reads.is_empty()
             {
                 update_inputs.push(0);
@@ -1585,7 +1584,7 @@ impl Fuser<'_> {
             work
         });
         let work: Vec<Work> = work.collect();
-        let (items, mut groups) = self.fuse_work_to_groups(&args, work, &results, aliases, splats, splat_consts);
+        let (items, mut groups) = self.fuse_work_to_groups(&args, work, &results, aliases, splats);
         let mut frame_defined: HashSet<Value> = HashSet::new();
         let mut mutated_in_frame: HashSet<Value> = HashSet::new();
         let mut reads_by_value: HashMap<Value, Vec<usize>> = HashMap::new();
@@ -1692,7 +1691,6 @@ impl Fuser<'_> {
         results: &[Value],
         aliases: &[(Value, Value)],
         splats: &mut HashMap<Value, Vec<u8>>,
-        splat_consts: &HashMap<Value, u64>,
     ) -> (Vec<Result<Work, usize>>, Vec<Option<Group>>) {
         let frame_args: HashSet<Value> = args.iter().map(|&v| self.views.viewed(v).0).collect();
         let frame_results: HashSet<Value> = results.iter().copied().collect();
@@ -1727,7 +1725,6 @@ impl Fuser<'_> {
             use_counts: HashMap::new(),
             view_parent: HashMap::new(),
             splats,
-            splat_consts,
             fuser: self,
         };
         let mut makes: Vec<(Value, Making)> = Vec::new();
@@ -3909,6 +3906,91 @@ impl Fuser<'_> {
     }
 }
 
+/// Fold exclusive zero seeds into additive launch destinations only
+/// after fusion. A fill already local to a phase has no outside traffic
+/// left to save, and a seed shared by distinct users must stay available.
+impl Frame {
+    pub(crate) fn initialized(&self, views: &Views) -> Option<Frame> {
+        let mut changed = None;
+        let mut seeds = HashMap::new();
+        for (index, work) in self.work.iter().enumerate() {
+            let [output] = work.writes[..] else { continue };
+            if !work.reads.is_empty() { continue; }
+            let zero = match &work.doing {
+                Doing::Zero => true,
+                Doing::Loops(loops) => loops.parts.iter().all(|p| p.stores.iter().all(|s| {
+                    s.when.is_none() && s.by.is_none() && matches!(p.nodes[s.of], loops::Node::Const(_, 0))
+                })),
+                _ => false,
+            };
+            if zero { seeds.insert(output, index); }
+        }
+        let mut remove = HashSet::new();
+        let mut uses = HashMap::new();
+        if !seeds.is_empty() {
+            for value in self.work.iter().flat_map(|w| &w.reads).chain(&self.results) {
+                *uses.entry(views.viewed(*value).0).or_insert(0usize) += 1;
+            }
+        }
+        for (index, work) in self.work.iter().enumerate() {
+            let mut replace = |doing| {
+                changed.get_or_insert_with(|| self.clone()).work[index].doing = doing;
+            };
+            match &work.doing {
+                Doing::Loops(loops) if !loops.in_place.is_empty() && !seeds.is_empty() => {
+                    let mut fresh = None;
+                    for (input, &value) in work.reads.iter().enumerate().rev() {
+                        let Some(&producer) = seeds.get(&value) else { continue };
+                        if uses.get(&value) != Some(&1) || !loops.in_place.iter().any(|&(_, i)| i == input) {
+                            continue;
+                        }
+                        if fresh.get_or_insert_with(|| loops.clone()).consume_zero_seed(input) {
+                            remove.insert(producer);
+                            let candidate = changed.get_or_insert_with(|| self.clone());
+                            candidate.work[index].reads.remove(input);
+                        }
+                    }
+                    if let Some(loops) = fresh && let Some(candidate) = &mut changed {
+                        candidate.work[index].doing = Doing::Loops(loops);
+                    }
+                }
+                Doing::Loop { turns, body } => {
+                    let test = match turns {
+                        Turns::While(condition) => condition.initialized(views).map(Turns::While),
+                        _ => None,
+                    };
+                    let turn = body.initialized(views);
+                    if test.is_some() || turn.is_some() {
+                        replace(Doing::Loop {
+                            turns: test.unwrap_or_else(|| turns.clone()),
+                            body: turn.unwrap_or_else(|| body.clone()),
+                        });
+                    }
+                }
+                Doing::Choose { kind, frames } => {
+                    let mut other = None;
+                    for (i, frame) in frames.iter().enumerate() {
+                        if let Some(arm) = frame.initialized(views) {
+                            other.get_or_insert_with(|| frames.clone())[i] = arm;
+                        }
+                    }
+                    if let Some(frames) = other { replace(Doing::Choose { kind: kind.clone(), frames }); }
+                }
+                _ => {}
+            }
+        }
+        if let Some(candidate) = &mut changed {
+            let mut index = 0;
+            candidate.work.retain(|_| {
+                let keep = !remove.contains(&index);
+                index += 1;
+                keep
+            });
+        }
+        changed
+    }
+}
+
 impl Views {
     /// The name of the same value before any reshapes and bitcasts.
     pub(crate) fn is(&self, mut value: Value) -> Value {
@@ -4124,7 +4206,6 @@ struct Pass<'f, 'p> {
     view_parent: HashMap<Value, Value>,
     /// 0-D scalar splat constant bytes for O(1) neutral-initializer checks on parallel reductions.
     splats: &'f mut HashMap<Value, Vec<u8>>,
-    splat_consts: &'f HashMap<Value, u64>,
 }
 
 /// How a node of a frame makes its results, for what computing one again at several places costs.
@@ -5563,13 +5644,7 @@ impl Pass<'_, '_> {
         }
         let by = scatter.by.and_then(binary);
         part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by, unique: scatter.unique });
-        if scatter.by == Some(Binary::Add) && self.splat_consts.get(&into) == Some(&0) {
-            // The fresh result carries the fill through the launch ABI.
-            let group = self.group(vec![part], &node.results);
-            for ask in asks { self.ask((group, 0), ask); }
-        } else {
-            self.updated(part, asks, into, node);
-        }
+        self.updated(part, asks, into, node);
     }
 
     /// Has `part`, which asks for `asks`, update `into` where it is to `node`'s result.

@@ -9,7 +9,8 @@ use super::{BufferDType, EmitError, Emitter, FormalKernelAbi, FormalParamRole, G
     LoopsError, NvidiaTargetFacts, PtxType, ScalarParamRule, emit_checked, loop_isa, vector_spec};
 use crate::codegen::abi::FormalScratchSpec;
 use crate::codegen::inst::{Addr, Axis, Imm, Operand, PtxInst, Reg, ScalarOp, ShflMode, Space, SpecialReg};
-use crate::codegen::legalize::LegalizedIsaPlan;
+use crate::codegen::cost::{attention_cta_resident, calibrated_launch_seconds, priced_target};
+use crate::codegen::legalize::{IsaLegalityError, LegalizedIsaPlan};
 
 const WARP: u32 = super::write::WARP as u32;
 
@@ -48,13 +49,30 @@ impl StableOrder {
             .ok_or(LoopsError::TooLarge)?;
         let threads = warps * WARP;
         let tiles = buckets.div_ceil(threads);
-        // Each round touches one bin per thread per warp in the shared
-        // histogram. Amortize that traffic over as many slots.
-        let chunks = slots.div_ceil(threads * warps).min(facts.multiprocessors.max(1));
-        let turns = slots.div_ceil(chunks * threads);
-        let cells = u64::from(chunks) * u64::from(threads) * u64::from(tiles);
-        if cells > u64::from(u32::MAX) { return Err(LoopsError::TooLarge); }
-        Ok(Self { slots, buckets, threads, chunks, tiles, turns, uses_pdl })
+        // Splitting saves a serial turn, but every additional placement
+        // CTA also reads the complete histogram. Compare both passes on
+        // the busiest SM, including their different residency and fills.
+        // For a fixed number of turns extra chunks only add padded work.
+        let target = priced_target(&facts).map_err(LoopsError::Target)?;
+        let mut best = None;
+        let rounds = slots.div_ceil(threads);
+        let mut chunks = 1;
+        while chunks <= rounds {
+            let cells = u64::from(chunks) * u64::from(threads) * u64::from(tiles);
+            if cells > u64::from(u32::MAX) { break; }
+            let turns = rounds.div_ceil(chunks);
+            let order = Self { slots, buckets, threads, chunks, tiles, turns, uses_pdl };
+            let seconds = order.passes().map(|pass| {
+                let (blocks, resident, ..) = pass.geometry(&facts);
+                rime_facts::work::launch_seconds(&pass.work(), blocks, &target, resident, f64::from(warps), None)
+            }).sum::<f64>();
+            if best.is_none_or(|(time, _)| seconds < time) {
+                best = Some((seconds, order));
+            }
+            if turns == 1 { break; }
+            chunks = rounds.div_ceil(turns - 1);
+        }
+        best.map(|(_, order)| order).ok_or(LoopsError::TooLarge)
     }
 
     pub fn blocks(self) -> u32 { self.tiles * self.chunks }
@@ -89,46 +107,85 @@ impl StableOrder {
             scratch_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(),
             required_block: [self.threads, 1, 1], required_cluster: [1; 3],
             grid_rules: [GridDimRule::Fixed(self.blocks()), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-            smem_bytes: self.threads * 4 * if scatter { self.threads / WARP } else { 1 },
+            smem_bytes: self.shared_storage(scatter),
             subbyte_fp4: false, starts: Default::default(), ptx_blake3: [0; 32],
         };
         let isa = loop_isa(facts, &abi, self.uses_pdl)?;
         Ok((abi, isa))
     }
 
-    /// Every tile streams its slots once. Each placement CTA also
-    /// scans the shared histogram plane in increasing CTA order.
-    fn work(self, scan: bool) -> rime_facts::work::Work {
-        let items = f64::from(self.slots);
-        let buckets = f64::from(self.buckets);
-        let tiles = f64::from(self.tiles);
-        let histogram = !scan || self.scratch_bytes() == 0;
-        let counter_reads = if scan { self.scratch_bytes() as f64 * f64::from(self.blocks()) } else { 0.0 };
-        let counter_writes = if scan { 0.0 } else { self.scratch_bytes() as f64 };
-        let writes = if scan { 4.0 * (3.0 * items + buckets) } else { 0.0 };
-        let rounds = f64::from(u32::from(scan) + u32::from(histogram));
-        let reads = 4.0 * items * tiles * rounds;
-        let counters = f64::from(self.threads / WARP) * items * tiles;
-        let digits = f64::from((self.threads - 1).ilog2() + 1);
-        let scans = f64::from(1 + u32::from(self.tiles > 1));
-        let scan_threads = f64::from(self.blocks() * self.threads) * scans;
-        let levels = WARP.ilog2() * (1 + u32::from(self.threads > WARP));
-        rime_facts::work::Work {
-            device_bytes: reads + writes + counter_writes + self.scratch_bytes() as f64 * f64::from(u32::from(scan)),
-            l2_bytes: reads + writes + counter_writes + counter_reads,
-            shared_bytes: if scan { counters * 12.0 + items * 8.0 } else { items * 8.0 },
-            shuffles: if scan { scan_threads * f64::from(levels) } else { 0.0 },
-            integer_operations: if scan { (5.0 * digits + 12.0) * items * tiles + counter_reads / 4.0 } else { items * 4.0 },
-            kernels: 1.0,
-            ..Default::default()
-        }
+    fn shared_storage(self, scatter: bool) -> u32 {
+        self.threads * 4 * if scatter { self.threads / WARP } else { 1 }
     }
 
+    /// Inactive lanes load a safe key and issue the same ballots, scans
+    /// and shared counter sweeps as live lanes. Only publication of the
+    /// global results and per-class leaders is predicated.
+    fn work(self, scatter: bool) -> rime_facts::work::Work {
+        let mut work = rime_facts::work::Work { kernels: 1.0, ..Default::default() };
+        let blocks = f64::from(self.blocks());
+        let warps = f64::from(self.threads / WARP);
+        let threads = blocks * f64::from(self.threads);
+        let visits = threads * f64::from(self.turns);
+        let slots = f64::from(self.slots);
+        let histogram = !scatter || self.scratch_bytes() == 0;
+        let walks = f64::from(u32::from(scatter) + u32::from(histogram));
+        work.device_bytes = 4.0 * slots + self.scratch_bytes() as f64;
+        work.l2_bytes = 4.0 * visits * walks;
+        work.integer_operations = 8.0 * visits * walks;
+        if histogram {
+            // Initialize and read the counters once, then one shared
+            // read-modify-write per padded key (inactive lanes add zero).
+            work.shared_bytes += 8.0 * (threads + visits);
+            work.integer_operations += 2.0 * visits;
+            if !scatter { work.l2_bytes += 4.0 * threads; }
+        } else {
+            // Each placement CTA traverses every histogram column.
+            let reads = threads * blocks;
+            work.l2_bytes += 4.0 * reads;
+            work.integer_operations += reads * if self.tiles > 1 { 12.0 } else { 5.0 };
+        }
+        if scatter {
+            let outputs = 4.0 * (3.0 * slots + f64::from(self.buckets));
+            work.device_bytes += outputs;
+            work.l2_bytes += outputs;
+            let digits = f64::from((self.threads - 1).ilog2() + 1);
+            let scans = threads * (1.0 + f64::from(u32::from(self.tiles > 1)));
+            let levels = f64::from(WARP.ilog2());
+            // Inclusive warp scan followed by an exclusive prefix over
+            // the published last lanes. A second scan joins prior tiles.
+            work.shuffles = levels * scans + visits * (1.0 + digits);
+            work.integer_operations += scans * (3.0 * levels + 2.0);
+            if self.threads > WARP {
+                work.shuffles += levels * scans;
+                work.shared_bytes += 4.0 * (scans + scans / f64::from(WARP));
+                work.integer_operations += scans * (levels + 5.0);
+            }
+            if self.tiles > 1 { work.shared_bytes += 8.0 * threads; }
+            // Zero, read and replace every per-warp counter, plus a
+            // base read per lane and at most one leader per active slot.
+            work.shared_bytes += visits * (12.0 * warps + 4.0) + 4.0 * slots;
+            work.integer_operations += visits * (5.0 * digits + warps + 10.0);
+        }
+        work.compulsory_l2_bytes = work.device_bytes;
+        work
+    }
 }
 impl OrderPass {
     pub fn publishes_results(self) -> bool { self.scatter }
 
     pub fn work(self) -> rime_facts::work::Work { self.order.work(self.scatter) }
+
+    fn geometry(self, facts: &NvidiaTargetFacts) -> (i64, i64, u32, u32) {
+        let threads = self.order.threads;
+        let shared = self.order.shared_storage(self.scatter);
+        let resident = attention_cta_resident(threads, shared, 0, facts).min(facts.resident_blocks);
+        (i64::from(self.order.blocks()), i64::from(resident), threads, shared)
+    }
+
+    pub fn seconds(self, facts: &NvidiaTargetFacts) -> Result<f64, IsaLegalityError> {
+        calibrated_launch_seconds(facts, "rows", self.work(), self.geometry(facts), &[])
+    }
 
     pub fn plan(self, facts: NvidiaTargetFacts) -> Result<(FormalKernelAbi, LegalizedIsaPlan), LoopsError> {
         self.order.plan(self.scatter, facts)
