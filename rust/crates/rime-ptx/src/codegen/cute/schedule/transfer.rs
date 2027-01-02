@@ -281,7 +281,7 @@ pub(super) fn emit_tensor_panel(
             body.emit(PtxStmt::instruction(if stage {
                 PtxInst::Load { space, ty, addr, dst: data.iter().copied().map(Into::into).collect() }
             } else {
-                PtxInst::Store { space, ty, addr, src: data.iter().copied().map(vreg_op).collect() }
+                PtxInst::Store { space, ty, addr, src: data.iter().copied().map(r).collect() }
             }));
         }
         if stage {
