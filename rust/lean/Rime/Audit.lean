@@ -1344,6 +1344,15 @@ def guarantees : List Guarantee := [
     proof := `Rime.Ptx.decode_param_bindings_rejects_invalid_first_tag
     domain := "every non-empty binding frame whose first binding tag is >= 9: decode_param_bindings returns Err (UnknownBindingTag tag)" },
   -- Stage 3 schedule planning, static verifier, and unbounded Rule 4 GPU async protocol LTS (`rime-schedule`).
+  { entry := `rime_schedule.work_domain.worker_waves,
+    proof := `Rime.Schedule.worker_waves_spec
+    domain := "every logical extent, resident worker count and owner, including empty work and partial final waves" },
+  { entry := `rime_schedule.work_domain.contains_interval,
+    proof := `Rime.Schedule.contains_interval_spec
+    domain := "every bounded nonempty physical slice and work interval lies in its capacity" },
+  { entry := `rime_schedule.work_domain.disjoint,
+    proof := `Rime.Schedule.disjoint_spec
+    domain := "no byte lies in both disjoint overlay intervals" },
   { entry := `rime_schedule.plan.checked_tmem_alloc_ncols,
     proof := `Rime.Schedule.checked_tmem_alloc_ncols_spec
     domain := "every columns: u32: exact smallest power of two >= max(32, columns) or 0, Err iff > 2^31"

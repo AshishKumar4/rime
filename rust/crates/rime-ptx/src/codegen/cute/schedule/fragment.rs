@@ -117,7 +117,7 @@ fn emit_window(
     }
 }
 
-fn box_layout(window: TensorWindow, view: &TmaViewPlan) -> Result<rime_cute::BoxLayout, ScheduleLowerError> {
+pub(super) fn box_layout(window: TensorWindow, view: &TmaViewPlan) -> Result<rime_cute::BoxLayout, ScheduleLowerError> {
     let height = window.box_rows.unwrap_or(view.outer_rows);
     // A packed descriptor advances in physical tokens. Its destination
     // advances in logical rows within the same swizzle atom.

@@ -35,12 +35,12 @@ pub(crate) fn blackwell_ws_dq_cfg(
     cfg: BlackwellBwdCfg,
     softcap: bool,
     ws_dq_disallowed: bool,
-    most_tiles: u32,
+    most_tiles: impl FnOnce() -> u32,
     max_smem_bytes: u32,
 ) -> Option<(u32, u32)> {
     if !matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !cfg.walks_keys
-        || most_tiles < 3
+        || most_tiles() < 3
         || cfg.delta
         || !matches!(cfg.dtype, MmaDType::Bf16)
         || !matches!(cfg.swizzle, SwizzleMode::B128)
@@ -74,7 +74,7 @@ pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u
         BlackwellBwdCfg::from_spec(spec, family),
         spec.softcap,
         blackwell_ws_dq_surface_disallowed(&spec.surface),
-        spec.most_tiles(),
+        || spec.most_tiles(),
         max_smem_bytes,
     )
 }
@@ -137,11 +137,11 @@ pub(crate) const fn blackwell_pair_64q_smem(head_cols: u32, value_cols: u32, sta
     }
 }
 
-pub(crate) fn blackwell_pair_64q_smem_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<u32> {
+pub(crate) fn blackwell_pair_64q_sizes(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<Pair64qTileSizes> {
     if !blackwell_pair_bwd_ws_3wg(spec) || spec.supports_blackwell_paired_keys64() {
         return None;
     }
-    blackwell_pair_64q_smem(spec.head_cols(), spec.value_cols(), spec.stages, max_smem_bytes)
+    Pair64qTileSizes::try_of(spec.head_cols(), spec.value_cols(), spec.stages, max_smem_bytes)
 }
 
 pub(crate) const fn hopper_fa3_hdr_bytes(block_q: u32) -> u32 {

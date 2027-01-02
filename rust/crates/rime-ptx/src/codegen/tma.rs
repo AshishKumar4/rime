@@ -66,17 +66,8 @@ fn validate_tma_header(
         Err(TmaSpecError::NanOobRequiresFloatType)
     } else if spec.interleave == TmaInterleave::B32 && spec.swizzle != TmaSwizzle::B32 {
         Err(TmaSpecError::InterleaveB32RequiresSwizzleB32)
-    } else if spec.data_type.requires_blackwell() && spec.interleave != TmaInterleave::None {
-        Err(TmaSpecError::InnerBoxBytesInvalid { inner_bytes: 0 })
-    } else if spec.data_type.requires_blackwell()
-        && (spec.global_dim[0] == 0 || !spec.global_dim[0].is_multiple_of(16))
-    {
-        Err(TmaSpecError::GlobalDimOutOfRange {
-            dim_idx: 0,
-            extent: spec.global_dim[0],
-        })
     } else {
-        let req_align = spec.interleave.required_addr_alignment();
+        let req_align = spec.data_type.address_alignment(spec.interleave);
         match global_addr {
             Some(addr) if addr == 0 || !addr.is_multiple_of(req_align) => {
                 Err(TmaSpecError::GlobalAddressMisaligned {
@@ -86,6 +77,26 @@ fn validate_tma_header(
             _ => Ok(req_align),
         }
     }
+}
+
+/// CUDA tensor-map packing constraints concern the full box, before
+/// element traversal strides select a subset of its coordinates.
+fn validate_tma_packing(spec: &TmaTiledSpec) -> Result<(), TmaSpecError> {
+    if spec.interleave != TmaInterleave::None && spec.rank < 3 {
+        return Err(TmaSpecError::InvalidRank { rank: spec.rank });
+    }
+    let extent = spec.global_dim[0];
+    if spec.data_type.is_padded() {
+        if !extent.is_multiple_of(128) {
+            return Err(TmaSpecError::GlobalDimOutOfRange { dim_idx: 0, extent });
+        }
+        if spec.box_dim[0] != 128 {
+            return Err(TmaSpecError::BoxDimOutOfRange { dim_idx: 0, extent: spec.box_dim[0] });
+        }
+    } else if spec.data_type.requires_blackwell() && !extent.is_multiple_of(2) {
+        return Err(TmaSpecError::GlobalDimOutOfRange { dim_idx: 0, extent });
+    }
+    Ok(())
 }
 
 fn validate_tma_dims(spec: &TmaTiledSpec, rank: usize) -> Result<(), TmaSpecError> {
@@ -195,10 +206,49 @@ pub fn validate_tma_tiled_spec(
     global_addr: Option<u64>,
 ) -> Result<(), TmaSpecError> {
     let req_align = validate_tma_header(spec, target, global_addr)?;
+    validate_tma_packing(spec)?;
     let rank = spec.rank as usize;
     validate_tma_dims(spec, rank)?;
     validate_tma_strides(spec, rank, req_align)?;
     validate_tma_inner_box(spec, req_align)
+}
+
+/// Traversal geometry in logical elements, innermost first. The wire
+/// descriptor retains the enclosing box and the global byte pitches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transfer {
+    pub counts: [u32; TMA_MAX_RANK],
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub bytes: u32,
+}
+
+pub(crate) fn transfer(
+    dtype: TmaDataType, rank: usize, box_dim: [u32; TMA_MAX_RANK], steps: [u32; TMA_MAX_RANK],
+) -> Result<Transfer, TmaSpecError> {
+    if !(1..=TMA_MAX_RANK).contains(&rank) {
+        return Err(TmaSpecError::InvalidRank { rank: rank as u32 });
+    }
+    let mut counts = [1; TMA_MAX_RANK];
+    for (i, count) in counts.iter_mut().enumerate().take(rank) {
+        let (extent, stride) = (box_dim[i], steps[i]);
+        if !(1..=TMA_MAX_BOX_DIM).contains(&extent) {
+            return Err(TmaSpecError::BoxDimOutOfRange { dim_idx: i as u32, extent });
+        }
+        if !(1..=TMA_MAX_ELEMENT_STRIDE).contains(&stride) {
+            return Err(TmaSpecError::ElementStrideOutOfRange { dim_idx: i as u32, stride });
+        }
+        *count = extent.div_ceil(stride);
+    }
+    let rows = counts[1..rank].iter().copied().try_fold(1u32, u32::checked_mul)
+        .ok_or(TmaSpecError::ArithmeticOverflow)?;
+    let row_bytes = match dtype {
+        TmaDataType::U4x16Align8B => counts[0].div_ceil(2),
+        TmaDataType::U4x16Align16B | TmaDataType::U6x16Align16B => counts[0].div_ceil(16) * 16,
+        _ => dtype.inner_box_bytes(counts[0])? as u32,
+    };
+    let bytes = rows.checked_mul(row_bytes).ok_or(TmaSpecError::ArithmeticOverflow)?;
+    Ok(Transfer { counts, row_bytes, rows, bytes })
 }
 
 // The ABI uses u64 extents and the matrix planner uses u32. Keep the
@@ -250,6 +300,16 @@ pub(crate) fn select_inner_box_swizzle_with_override(
         return Err(TmaSpecError::InnerBoxBytesInvalid {
             inner_bytes: inner_box_bytes,
         });
+    }
+    if data_type.is_padded() {
+        if !inner_box.is_multiple_of(128) {
+            return Err(TmaSpecError::BoxDimOutOfRange { dim_idx: 0, extent: inner_box });
+        }
+        let swizzle = swizzle_override.unwrap_or(TmaSwizzle::B128);
+        if let Some(limit) = swizzle.max_inner_box_bytes() && limit < 128 {
+            return Err(TmaSpecError::InnerBoxExceedsSwizzle { inner_bytes: 128, swizzle_max: limit });
+        }
+        return Ok((128, inner_box / 128, swizzle));
     }
     if let Some(swz) = swizzle_override {
         let max_box_bytes = data_type.inner_box_bytes(TMA_MAX_BOX_DIM)?;
@@ -1606,6 +1666,43 @@ mod tests {
             validate_tma_tiled_spec(&spec, TargetSm::Sm100a, Some(0x1008)),
             Err(TmaSpecError::GlobalAddressMisaligned { required_align: 16 })
         );
+    }
+
+    #[test]
+    fn padded_tensor_maps_enforce_storage_alignment_and_full_inner_blocks() {
+        let target = TargetSm::Sm100a;
+        for dtype in [TmaDataType::U4x16Align16B, TmaDataType::U6x16Align16B] {
+            let plan = derive_tma_2d_plan(64, 256, true, 32, 256, dtype, target).unwrap();
+            let s = plan.spec;
+            assert_eq!((s.box_dim[0], plan.inner_subtiles), (128, 2));
+            validate_tma_tiled_spec(&s, target, Some(0x1020)).unwrap();
+            assert_eq!(validate_tma_tiled_spec(&s, target, Some(0x1010)),
+                Err(TmaSpecError::GlobalAddressMisaligned { required_align: 32 }));
+            for (extent, inner, pitch) in [(192, 128, 256), (256, 64, 256), (256, 128, 272)] {
+                let mut invalid = s;
+                invalid.global_dim[0] = extent;
+                invalid.box_dim[0] = inner;
+                invalid.global_stride_bytes[0] = pitch;
+                assert!(validate_tma_tiled_spec(&invalid, target, None).is_err());
+            }
+        }
+        let mut interleaved = derive_tma_2d_plan(64, 128, true, 32, 16, TmaDataType::BFloat16, target).unwrap().spec;
+        interleaved.interleave = TmaInterleave::B32;
+        assert_eq!(validate_tma_tiled_spec(&interleaved, target, None), Err(TmaSpecError::InvalidRank { rank: 2 }));
+        interleaved.rank = 3;
+        interleaved.global_stride_bytes[1] = 64 * 256;
+        validate_tma_tiled_spec(&interleaved, target, None).unwrap();
+    }
+
+    #[test]
+    fn traversal_counts_only_sampled_elements_in_each_dimension() {
+        for step in 1..=8 {
+            let shape = transfer(TmaDataType::Float32, 3, [32, 17, 7, 1, 1], [step, 3, 2, 1, 1]).unwrap();
+            let cols = (0..32).step_by(step as usize).count() as u32;
+            assert_eq!(shape.counts, [cols, 6, 4, 1, 1]);
+            assert_eq!(shape.bytes, cols * 6 * 4 * 4);
+        }
+        assert!(transfer(TmaDataType::Float32, 5, [256; 5], [1; 5]).is_err());
     }
 
     #[test]

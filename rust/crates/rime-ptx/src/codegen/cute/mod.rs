@@ -32,7 +32,7 @@ pub use mma::{
 };
 pub use schedule::{
     CopyExecKind, LoweredSchedule, NvidiaPtxLowerer, ProductExecKind, ScheduleLowerError,
-    TiledLaunch, lower_tiled_schedule, lower_tiled_schedule_with, lower_verified_schedule,
+    TiledLaunch, lower_tiled_schedule, lower_tiled_schedule_for_work, lower_tiled_schedule_with, lower_verified_schedule,
     plan_tiled_schedule_smem,
 };
 pub use sync::{

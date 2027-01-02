@@ -11,7 +11,7 @@ use rime_facts::bounds::BoundsError;
 use rime_facts::gbdt::LaunchFeatureInput;
 use rime_facts::neural_ranker::ScheduleGraph;
 use rime_facts::quote::sku_of_spec;
-use rime_facts::work::{PricedTarget, Serial, Work, launch_seconds, wave};
+use rime_facts::work::{PerProgramWork, PricedTarget, Serial, Work, wave};
 
 use crate::ir::{KernelFamily, KernelSchedule, MemorySpace, PrecisionMode, ScheduleOp, TargetCapabilities};
 
@@ -1209,7 +1209,7 @@ pub fn price_schedule_launch(
     serial: Option<Serial>,
 ) -> f64 {
     let (programs, resident, warps) = schedule_launch_geometry(schedule, budget);
-    launch_seconds(per_program_work, programs, priced, resident, warps, serial)
+    PerProgramWork(per_program_work).across(programs).seconds(priced, resident, warps, serial)
 }
 
 /// What a verified schedule's launch of a kernel `family` reads at by `reading`: `rime_facts::quote::quote` for its
@@ -1226,10 +1226,11 @@ pub fn read_schedule_launch(
     reading: fn(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, BoundsError>,
 ) -> Option<Result<f64, BoundsError>> {
     let sku = sku_of_spec(priced.spec())?;
-    let analytic = price_schedule_launch(per_program_work, schedule, budget, priced, serial);
     let (programs, resident, warps) = schedule_launch_geometry(schedule, budget);
+    let launch_work = PerProgramWork(per_program_work).across(programs);
+    let analytic = launch_work.seconds(priced, resident, warps, serial);
     let launch = LaunchFeatureInput {
-        work: per_program_work.clone(),
+        work: launch_work.total,
         programs: programs.unsigned_abs(),
         resident: resident.unsigned_abs(),
         warps,
@@ -1747,6 +1748,36 @@ pub fn fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> Result<u32, &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_prices_parallel_programs_once_for_both_readings() {
+        let priced = PricedTarget::new(rime_facts::catalog::target_by_sku("b300", "sm_103a").unwrap()).unwrap();
+        let budget = ResourceBudget {
+            estimated_regs_per_thread: 32, smem_bytes: 0, peak_tmem_columns: 0,
+            threads_per_block: 128, resident_blocks_per_sm: 2, wave_size: 296,
+        };
+        let single = Work { flops: 1e9, device_bytes: 2e6, l2_bytes: 4e6, ..Work::default() };
+        for grid in [[1, 1, 1], [13, 7, 5], [148, 4, 2]] {
+            let schedule = KernelSchedule::uniform_single_role(
+                "price_programs", KernelFamily::Gemm, crate::ir::LaunchVariant::Main, grid, 128, vec![], vec![],
+            );
+            let n = grid.into_iter().map(i64::from).product::<i64>();
+            let expected = rime_facts::work::launch_seconds(
+                &single.repeated(n as f64), n, &priced, 2, 4.0, None,
+            );
+            let analytic = price_schedule_launch(&single, &schedule, &budget, &priced, None);
+            assert_eq!(analytic, expected);
+            let calibrated = read_schedule_launch(
+                &single, &schedule, &budget, &priced, None, "gemm", |_, _, input, seconds| {
+                    let n = input[0].programs as f64;
+                    assert_eq!(input[0].work.flops, n * 1e9);
+                    assert_eq!(input[0].work.device_bytes, n * 2e6);
+                    Ok(seconds)
+                },
+            ).unwrap().unwrap();
+            assert_eq!(calibrated, expected);
+        }
+    }
 
     #[test]
     fn role_registers_stay_within_the_launch_pool_and_the_raise_ceiling() {

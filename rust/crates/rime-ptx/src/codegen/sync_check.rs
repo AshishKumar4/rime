@@ -119,6 +119,25 @@ pub(crate) enum OwnedArrival {
 pub(crate) enum Ring {
     Pipelined(RingSkeleton),
     WarpSpecialized(Box<WsSide>),
+    Scheduled(Transaction),
+}
+
+/// A scheduled barrier generation's byte promise or a transfer that
+/// discharges it. A rolled atom has one instruction site and several
+/// boxes. Peer-sliced producers supply complementary parts of a tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Transaction {
+    pub ring: u32,
+    pub slot: u32,
+    pub stages: u32,
+    pub paired: bool,
+    pub effect: TransferEffect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TransferEffect {
+    Expect(u64),
+    Load { parameter: String, sites: u32, boxes: u32, multicast: bool, byte_extent: u64 },
 }
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
@@ -149,8 +168,8 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
 }
 
 /// Whether each transaction producer's expected bytes are the bytes its loads move, each the box its tensor map's
-/// parameter has in the kernel's ABI (`FormalKernelAbi::tma_expectations`: the inner box's bytes, packed FP4 counted
-/// as stored, times the box's other extents), or the first producer whose are not. A load's map is the parameter it
+/// parameter has in the kernel's ABI after all element strides, or the first producer whose are not.
+/// A load's map is the parameter it
 /// was read from (`mov.u64 r, <param>; cvta.param.u64 r, r;`).
 pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> Result<(), String> {
     let Ok(stmts) = kernel.body.stmts() else { return Ok(()) };
@@ -170,13 +189,82 @@ pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> R
         if rank != dims {
             return Err(format!("{param}'s map has rank {rank}, its load {dims} coordinates"));
         }
-        let inner = tma.data_type.inner_box_bytes(tma.box_dim[0]).map_err(|e| format!("{param}'s inner box: {e:?}"))?;
-        tma.box_dim[1..rank]
-            .iter()
-            .try_fold(inner, |bytes, &extent| bytes.checked_mul(u64::from(extent)))
-            .ok_or_else(|| format!("{param}'s box overflows"))
+        crate::codegen::tma::transfer(tma.data_type, rank, tma.box_dim, tma.element_stride)
+            .map(|t| u64::from(t.bytes))
+            .map_err(|e| format!("{param}'s traversal: {e:?}"))
     };
-    expected_bytes(stmts, kernel.body.rings(), &box_bytes)
+    let rings = kernel.body.rings();
+    if rings.iter().any(|r| matches!(r, Ring::Scheduled(_))) {
+        check_scheduled(stmts, rings, &box_bytes)?;
+    }
+    expected_bytes(stmts, rings, &box_bytes)
+}
+
+/// Reconcile the final instruction stream with the schedule and the
+/// actual bound descriptors. No label names or fixed PTX registers
+/// participate in matching a scheduled transaction.
+fn check_scheduled(
+    stmts: &[PtxStmt], rings: &[Ring], box_bytes: &dyn Fn(&str, usize) -> Result<u64, String>,
+) -> Result<(), String> {
+    let mut events = rings.iter().filter_map(|r| match r {
+        Ring::Scheduled(event) => Some(event), _ => None,
+    });
+    let mut maps = HashMap::<&str, &str>::new();
+    let mut credits = HashMap::<(u32, u32), i128>::new();
+    let mut site = 0;
+    let mut event = events.next();
+    for stmt in stmts {
+        let PtxStmt::Op { inst, .. } = stmt else { continue };
+        match inst {
+            PtxInst::Scalar { op: ScalarOp::MovU64 | ScalarOp::CvtaParamU64, dst, srcs } => {
+                let param = match srcs.as_slice() {
+                    [Operand::Symbol(name)] => Some(name.as_str()),
+                    [Operand::Reg(src)] => maps.get(src.as_str()).copied(),
+                    _ => None,
+                };
+                if let Some(name) = param {
+                    maps.insert(dst.as_str(), name);
+                } else {
+                    maps.remove(dst.as_str());
+                }
+                continue;
+            }
+            PtxInst::MbarArrive { expect_tx: Some(_), .. } | PtxInst::TmaLoad { .. } => {}
+            _ => continue,
+        }
+        let tx = event.ok_or("transaction absent from the schedule")?;
+        if tx.slot >= tx.stages {
+            return Err(format!("ring {} has no slot {}", tx.ring, tx.slot));
+        }
+        let balance = credits.entry((tx.ring, tx.slot)).or_default();
+        match (&tx.effect, inst) {
+            (TransferEffect::Expect(bytes), PtxInst::MbarArrive {
+                expect_tx: Some(Operand::Imm(observed)), ..
+            }) if observed.bits() == *bytes * if tx.paired { 2 } else { 1 } => {
+                *balance += i128::from(*bytes);
+            }
+            (TransferEffect::Load { parameter, sites, boxes, multicast, byte_extent },
+                PtxInst::TmaLoad { map, coords, cta_group_2, peers, gather4: false, .. })
+                if *cta_group_2 == tx.paired && peers.is_some() == *multicast
+                    && maps.get(map.as_str()).copied() == Some(parameter.as_str()) =>
+            {
+                let moved = box_bytes(parameter, coords.len())?.checked_mul(u64::from(*boxes));
+                if moved != Some(*byte_extent) {
+                    return Err(format!("ring {} needs {byte_extent} bytes from {parameter}, got {moved:?}", tx.ring));
+                }
+                site += 1;
+                if site < *sites { continue; }
+                *balance -= i128::from(*byte_extent);
+                site = 0;
+            }
+            _ => return Err(format!("operation disagrees with scheduled transaction {tx:?}")),
+        }
+        event = events.next();
+    }
+    if event.is_some() || credits.values().any(|&bytes| bytes != 0) {
+        return Err("scheduled tensor transfers do not retire their byte counts".into());
+    }
+    Ok(())
 }
 
 /// Whether each transaction producer among `rings` (a TMA producer's, or a staged ring's fetching lanes' where TMA loads
@@ -854,9 +942,10 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
     }
     let templates: Vec<Template> = rings
         .iter()
-        .map(|ring| match ring {
-            Ring::Pipelined(ring) => pipelined(ring),
-            Ring::WarpSpecialized(side) => ws_side(side),
+        .filter_map(|ring| match ring {
+            Ring::Pipelined(ring) => Some(pipelined(ring)),
+            Ring::WarpSpecialized(side) => Some(ws_side(side)),
+            Ring::Scheduled(_) => None,
         })
         .collect();
     let spans = templates.iter().map(|t| matched(stmts, t)).collect::<Result<Vec<_>, _>>()?;

@@ -120,7 +120,7 @@ pub fn mask_may_walk_multiple_tiles(
     if block == 0 || tile == 0 || window_size == 0 {
         return true;
     }
-    heads > 1 || window_size > 1 || block > tile || !tile.is_multiple_of(block)
+    heads != 1 || window_size > 1 || !tile.is_multiple_of(block)
 }
 
 /// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
@@ -141,15 +141,11 @@ pub fn max_walked_tiles_for_mask(
     if block == 0 || tile == 0 || window == 0 {
         return u32::MAX;
     }
-    // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
-    let first = window.next_multiple_of(block * tile);
-    let tiles_of = |place: u64| {
-        let start = first + place * block;
-        let (from, to) =
-            if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
-        to.div_ceil(tile) - from / tile
-    };
-    let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
+    // The block boundary visits precisely the residues spaced by
+    // gcd(block, tile). Measuring from the trailing boundary for a
+    // forward walk gives the same worst offset as a backward walk.
+    let spacing = rime_facts::bounds::gcd_u128(block.into(), tile.into()) as u64;
+    let tiles = (block + window - 1 + tile - spacing).div_ceil(tile).saturating_mul(u64::from(heads));
     tiles.min(u32::MAX.into()) as u32
 }
 
@@ -359,7 +355,7 @@ impl AttentionCodegenSpec {
         if !self.backward() || self.uses_cta_group_2 || self.surface.delta || bwd::walk_adds_dq(self) {
             return None;
         }
-        SingleVisit::of(self.walks_keys(), self.makes_key_grads(), self.most_tiles(), self.dtype,
+        SingleVisit::of(self.walks_keys(), self.makes_key_grads(), self.walks_at_most_one_tile(), self.dtype,
             self.block_kv, self.head_cols(), self.value_cols())
     }
 
@@ -799,8 +795,8 @@ impl AttentionCodegenSpec {
                 res.smem_bytes = pk64_smem;
                 res.threads_per_block = 384;
                 is_pk64 = true;
-            } else if let Some(pair_smem) = bwd::blackwell_pair_64q_smem_for(self, facts.max_smem_bytes) {
-                res.smem_bytes = pair_smem;
+            } else if let Some(pair) = bwd::blackwell_pair_64q_sizes(self, facts.max_smem_bytes) {
+                res.smem_bytes = pair.total_bytes;
                 res.tmem_columns = 512;
                 res.threads_per_block = 384;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
@@ -1088,9 +1084,9 @@ pub(crate) struct SingleVisit {
 
 impl SingleVisit {
     pub(crate) fn of(
-        walks_keys: bool, key_grads: bool, visits: u32, dtype: MmaDType, kv: u32, d: u32, v: u32,
+        walks_keys: bool, key_grads: bool, single: bool, dtype: MmaDType, kv: u32, d: u32, v: u32,
     ) -> Option<Self> {
-        if visits != 1 { return None; }
+        if !single { return None; }
         let (dq, live) = if walks_keys {
             let packed = plan::dq_packs_ds_in_tmem(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, kv, d);
             let start = if packed { kv * dtype.element_bits() / 32 } else { 0 };
@@ -1491,7 +1487,16 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts);
+    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts)
+        .map_err(|error| {
+            use crate::codegen::cute::schedule::ScheduleLowerError;
+            match error {
+                ScheduleLowerError::SmemOverflow { .. } => AttentionPlanError::SmemBudgetExceeded,
+                ScheduleLowerError::TargetLookup(_) => AttentionPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable),
+                ScheduleLowerError::Verify(_) | ScheduleLowerError::OpContract(_) | ScheduleLowerError::Tiled(_)
+                    | ScheduleLowerError::UnsupportedFeature(_) | ScheduleLowerError::Emit(_) => AttentionPlanError::TileUnsupportedOnFamily,
+            }
+        })?;
     let smem_bytes = tiled_exec
         .as_ref()
         .map(|t| t.smem_bytes)
@@ -17571,6 +17576,26 @@ pub(crate) mod tests {
                         entry.min_stack_bytes,
                         entry.registers
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_tile_count_matches_all_boundary_residues() {
+        for block in 1u32..=17 {
+            for tile in 1u32..=17 {
+                for window_size in [1, 2, block, tile, tile + 1, 39] {
+                    let mask = AttentionMask::SlidingWindow { window_size };
+                    for (forward, q, kv) in [(true, block, tile), (false, tile, block)] {
+                        let expected = (0..tile).map(|phase| {
+                            let start = (phase + 40 * tile) * block;
+                            let from = if forward { start + 1 - window_size } else { start };
+                            (from + block + window_size - 1).div_ceil(tile) - from / tile
+                        }).max().unwrap();
+                        assert_eq!(max_walked_tiles_for_mask(forward, mask, q, kv, 1), expected);
+                        assert_eq!(mask_may_walk_multiple_tiles(forward, mask, q, kv, 1), expected > 1);
+                    }
                 }
             }
         }

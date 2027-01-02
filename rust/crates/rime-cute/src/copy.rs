@@ -311,6 +311,16 @@ impl TmaDataType {
         Ok(elems as u32)
     }
 
+    /// Packed groups that occupy a padded 16-byte storage unit.
+    pub const fn is_padded(self) -> bool {
+        matches!(self, Self::U4x16Align16B | Self::U6x16Align16B)
+    }
+
+    /// Required alignment of the global pointer and all byte strides.
+    pub const fn address_alignment(self, interleave: TmaInterleave) -> u64 {
+        if self.is_padded() { 32 } else { interleave.required_addr_alignment() }
+    }
+
     #[inline]
     pub const fn requires_blackwell(self) -> bool {
         matches!(

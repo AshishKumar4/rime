@@ -2583,7 +2583,7 @@ fn decode_row_persistent_reduce_program(
         return Err(RowSpecError::InvalidChainConfig);
     };
     check_row_pdl(*uses_pdl, facts)?;
-    if *num_row_reds > 2 || op_inputs.is_empty() || kind_bindings.is_empty() || kind_bindings[0].0 != op_output {
+    if op_inputs.is_empty() || kind_bindings.is_empty() || kind_bindings[0].0 != op_output {
         return Err(RowSpecError::InvalidChainConfig);
     }
     let pass1_prog = if *num_row_reds > 0 {
@@ -2599,11 +2599,12 @@ fn decode_row_persistent_reduce_program(
         }
         None
     };
-    let pass2_prog = parse_and_validate_row_hook(pass2_program, 4, facts)?;
+    let pass2_lanes = (*num_row_reds).max(2).checked_add(2).ok_or(RowSpecError::InvalidChainConfig)?;
+    let pass2_prog = parse_and_validate_row_hook(pass2_program, pass2_lanes, facts)?;
     let sr_pass2_prog = if single_reg_pass2_program.trim().is_empty() {
         None
     } else {
-        let lanes = 4u8
+        let lanes = pass2_lanes
             .checked_add(*carried_count)
             .ok_or(RowSpecError::InvalidChainConfig)?;
         Some(parse_and_validate_row_hook(single_reg_pass2_program, lanes, facts)?)
@@ -2985,7 +2986,13 @@ fn emit_verified_row_persistent_reduce_kernel(
         .pass1_prog
         .as_ref()
         .map_or_else(Vec::new, |p| nodes_needed_for_outputs(p, usize::from(dec.num_row_reds)));
-    let p2_held = row_held_over(&dec.pass2_prog, 0b1111, available, &p2_vec_plan_gen);
+    let sums = usize::from(dec.num_row_reds);
+    let p2_slot_count = usize::from(dec.pass2_prog.lanes()) - 2;
+    let mut common_lanes: Vec<_> = (0..p2_slot_count).map(|i| format!("%f_sum{i}")).collect();
+    common_lanes.extend(["%f_cols".into(), "%f_inv_cols".into()]);
+    let p2_lanes: Vec<_> = common_lanes.iter().map(String::as_str).collect();
+    let p2_invariants = 1u64.checked_shl(u32::from(dec.pass2_prog.lanes())).unwrap_or(0).wrapping_sub(1);
+    let p2_held = row_held_over(&dec.pass2_prog, p2_invariants, available, &p2_vec_plan_gen);
     // Passes project different sets of side inputs, so identify a held
     // scalar by its bound argument, never its local side or node number.
     let shared_scalar = |program: &Program, args: &[usize], i: usize| {
@@ -3002,7 +3009,7 @@ fn emit_verified_row_persistent_reduce_kernel(
     let sr_p2_held = dec
         .sr_pass2_prog
         .as_ref()
-        .map_or_else(Vec::new, |p| row_held_over(p, 0b1111, available, &sr_p2_plan));
+        .map_or_else(Vec::new, |p| row_held_over(p, p2_invariants, available, &sr_p2_plan));
 
     #[derive(Clone, Copy)]
     struct PackSlotInfo {
@@ -3439,8 +3446,32 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push(format!("mov.f32 %f_rs{slot}, 0f00000000;"));
     }
 
+    let reduce_batch = |body: &mut Vec<String>, tag: &str, registers: &[(String, String)]| {
+        if warp_reduce_only {
+            for (value, result) in registers {
+                emit_warp_reduce_f32(body, value, result, ReduceOp::Sum);
+            }
+        } else {
+            let batch = (dec.reduce_scratch_bytes / (warps * 4)) as usize;
+            for (turn, chunk) in registers.chunks(batch).enumerate() {
+                let pairs: Vec<_> = chunk.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                emit_block_reduce_f32_batch(body, &pairs, ReduceOp::Sum, warps, 0, &format!("{tag}_{turn}"), true);
+            }
+        }
+    };
+    for i in sums..p2_slot_count {
+        body.push(format!("mov.f32 %f_sum{i}, 0f00000000;"));
+    }
     if let Some(p1_prog) = &dec.pass1_prog {
-        body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
+        let accumulators: Vec<_> = (0..sums).map(|i| (format!("%f_acc{i}"), format!("%f_sum{i}"))).collect();
+        for (acc, _) in &accumulators {
+            body.push(format!("mov.f32 {acc}, 0f00000000;"));
+        }
+        let accumulate = |body: &mut Vec<String>, outputs: &[String]| {
+            for ((acc, _), value) in accumulators.iter().zip(outputs) {
+                body.push(format!("add.f32 {acc}, {acc}, {value};"));
+            }
+        };
         if p1_held.iter().any(|&h| h) {
             run_prog(
                 &mut body,
@@ -3482,10 +3513,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                     &p1_sr_all_pre,
                     e,
                 );
-                body.push(format!("add.f32 %f_acc0, %f_acc0, {};", outs[0]));
-                if dec.num_row_reds == 2 {
-                    body.push(format!("add.f32 %f_acc1, %f_acc1, {};", outs[1]));
-                }
+                accumulate(&mut body, &outs);
                 for k in 0..usize::from(dec.carried_count) {
                     body.push(format!("mov.f32 %f_car{k}_{e}, {};", outs[usize::from(dec.num_row_reds) + k]));
                 }
@@ -3497,9 +3525,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         let scalar_reduce = |body: &mut Vec<String>| {
             let outs = run_prog(body, p1_prog, &p1_side_refs, &["%f_cols", "%f_inv_cols"], "%r_row",
                 "%r_col", &|i| !p1_held[i] && p1_red_needed[i], &[], 0);
-            for (i, value) in outs.iter().take(usize::from(dec.num_row_reds)).enumerate() {
-                body.push(format!("add.f32 %f_acc{i}, %f_acc{i}, {value};"));
-            }
+            accumulate(body, &outs);
         };
         if can_vec_p1 && !wpr_multi {
             let mut dummy_c2 = false;
@@ -3541,10 +3567,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                             &p1_vec_entries_gen,
                             e,
                         );
-                        body.push(format!("add.f32 %f_acc0, %f_acc0, {};", outs[0]));
-                        if dec.num_row_reds == 2 {
-                            body.push(format!("add.f32 %f_acc1, %f_acc1, {};", outs[1]));
-                        }
+                        accumulate(body, &outs);
                     }
                 }
             });
@@ -3556,26 +3579,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.push(format!("add.u64 %rd_col, %rd_col, {row_stride}; bra L_P1_SC;"));
         }
         body.push("L_P1_RED:".into());
-        if warp_reduce_only {
-            emit_warp_reduce_f32(&mut body, "%f_acc0", "%f_sum0", ReduceOp::Sum);
-            if dec.num_row_reds == 2 {
-                emit_warp_reduce_f32(&mut body, "%f_acc1", "%f_sum1", ReduceOp::Sum);
-            }
-        } else if dec.num_row_reds == 2 {
-            emit_block_reduce_f32_batch(
-                &mut body,
-                &[("%f_acc0", "%f_sum0"), ("%f_acc1", "%f_sum1")],
-                ReduceOp::Sum,
-                warps,
-                0,
-                "pr_p1",
-                true,
-            );
-        } else {
-            emit_block_reduce_f32(&mut body, "%f_acc0", "%f_sum0", ReduceOp::Sum, warps, 0, "pr_p1");
-        }
-    } else {
-        body.push("mov.f32 %f_sum0, 0f00000000; mov.f32 %f_sum1, 0f00000000;".into());
+        reduce_batch(&mut body, "pr_p1", &accumulators);
     }
 
     let reuse_scalars = |body: &mut Vec<String>, program: &Program, args: &[usize], held: &[bool]| {
@@ -3594,9 +3598,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         let sr_p2 = dec.sr_pass2_prog.as_ref().expect("sr_pass2");
         body.push("@!%p_single bra L_P2_GEN;".into());
         if sr_p2_held.iter().any(|&h| h) {
-            let mut lanes: Vec<String> = vec![
-                "%f_sum0".into(), "%f_sum1".into(), "%f_cols".into(), "%f_inv_cols".into(),
-            ];
+            let mut lanes = common_lanes.clone();
             for k in 0..usize::from(dec.carried_count) {
                 lanes.push(format!("%f_car{k}_0"));
             }
@@ -3626,9 +3628,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             if vlen > 1 {
                 emit_preload_vec_chunk_at_elem(&mut body, &sr_p2_plan, "%rd_p2sr_vr", e);
             }
-            let mut lanes: Vec<String> = vec![
-                "%f_sum0".into(), "%f_sum1".into(), "%f_cols".into(), "%f_inv_cols".into(),
-            ];
+            let mut lanes = common_lanes.clone();
             for k in 0..usize::from(dec.carried_count) {
                 lanes.push(format!("%f_car{k}_{e}"));
             }
@@ -3671,7 +3671,6 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push("L_P2_GEN:".into());
     }
 
-    let p2_lanes = ["%f_sum0", "%f_sum1", "%f_cols", "%f_inv_cols"];
     if p2_held.iter().any(|&h| h) {
         let evaluate = reuse_scalars(&mut body, &dec.pass2_prog, &dec.pass2_side_args, &p2_held);
         run_prog(
@@ -3820,26 +3819,11 @@ fn emit_verified_row_persistent_reduce_kernel(
     }
 
     if dec.total_rowsums > 0 {
-        let rs_names: Vec<String> = (0..dec.total_rowsums).map(|s| format!("%f_rs{s}")).collect();
-        if warp_reduce_only {
-            for r in &rs_names {
-                emit_warp_reduce_f32(&mut body, r, r, ReduceOp::Sum);
-            }
-        } else {
-            let max_batch = (dec.reduce_scratch_bytes / (warps * 4).max(1)).max(1) as usize;
-            for (ci, chunk) in rs_names.chunks(max_batch).enumerate() {
-                let pairs: Vec<(&str, &str)> = chunk.iter().map(|r| (r.as_str(), r.as_str())).collect();
-                emit_block_reduce_f32_batch(
-                    &mut body,
-                    &pairs,
-                    ReduceOp::Sum,
-                    warps,
-                    0,
-                    &format!("pr_rs_{ci}"),
-                    true,
-                );
-            }
-        }
+        let pairs: Vec<_> = (0..dec.total_rowsums).map(|s| {
+            let name = format!("%f_rs{s}");
+            (name.clone(), name)
+        }).collect();
+        reduce_batch(&mut body, "pr_rs", &pairs);
         let store_lane = if wpr_multi || warps == 1 { "%r_lane" } else { "%r_tid" };
         if !warp_reduce_only {
             body.push("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_row_next;".into());
@@ -3989,12 +3973,14 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     }
     let mut f32s: Vec<String> = vec![
-        "%f_cols", "%f_inv_cols", "%f_acc0", "%f_acc1", "%f_sum0", "%f_sum1", "%f_sum",
+        "%f_cols", "%f_inv_cols", "%f_sum",
         "%f_shfl", "%f_wacc", "%f_tmp", "%f_zero",
     ]
     .into_iter()
     .map(String::from)
     .collect();
+    f32s.extend((0..sums).map(|i| format!("%f_acc{i}")));
+    f32s.extend((0..p2_slot_count).map(|i| format!("%f_sum{i}")));
     f32s.extend((0..saved.len()).map(|i| format!("%f_saved{i}")));
     if dec.num_partials > 0 && (wpr_multi || can_vec_p2) {
         for e in 0..vlen {
@@ -4084,6 +4070,59 @@ mod tests {
     use crate::codegen::cute::schedule::NvidiaPtxLowerer;
     use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
     use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, run_ptx_grid};
+
+    #[test]
+    fn dynamic_rows_carry_each_statistic_across_a_partial_replay() {
+        use rime_schedule::dynamic_work::{DynamicWorkHeader, WorkLaunch};
+        use rime_schedule::tile_graph::{
+            RowInputAxis, RowPersistentReduceConfig, build_tiled_row_persistent_reduce_program,
+        };
+        use crate::codegen::machine::launch::{f32_bytes, read_f32s};
+        let mut first = Builder::new(2);
+        let x = first.side(Dtype::F32, Index::ELEMENT).unwrap();
+        let x2 = first.binary(Binary::Mul, x, x).unwrap();
+        let x3 = first.binary(Binary::Mul, x2, x).unwrap();
+        for v in [x, x2, x3] {
+            first.output(v, Dtype::F32).unwrap();
+        }
+        let mut second = Builder::new(5);
+        let sums = [0, 1, 2].map(|i| second.lane(i).unwrap());
+        let sum = second.binary(Binary::Add, sums[0], sums[1]).unwrap();
+        let total = second.binary(Binary::Add, sum, sums[2]).unwrap();
+        second.output(total, Dtype::F32).unwrap();
+        let tiled = build_tiled_row_persistent_reduce_program(RowPersistentReduceConfig {
+            name: "row_moments".into(), variant: LaunchVariant::Main,
+            block_threads: 64, min_cta_per_sm: 1, row_width_hint: 67, accurate: false, uses_pdl: false,
+            num_row_reds: 3, carried_count: 0,
+            pass1_program: first.finish().unwrap().canonical(), pass1_side_indices: vec![0],
+            pass2_program: second.finish().unwrap().canonical(), pass2_side_indices: vec![],
+            single_reg_pass2_program: String::new(), single_reg_pass2_side_indices: vec![],
+            inputs: vec![(ScalarDType::F32, RowInputAxis::Elem2D)],
+            outputs: vec![(ScalarDType::F32, RowOutputKind::Row)],
+            stage_smem_bytes: 0, smem_bytes: 128, warp_per_row: false,
+            single_reg_eligible: false, single_reg_col_align: 1, wpr_multi_elems: 0,
+        }).unwrap();
+        let launch = WorkLaunch::rows(std::num::NonZeroU32::MIN).active_only();
+        let kernel = super::super::lower_tiled_schedule_for_work(&tiled, TargetSm::Sm103a, Some(launch), false).unwrap();
+        assert!(kernel.abi.zeroed_ret_indices.is_empty());
+        let p = &kernel.kernel.params;
+        let mut out = vec![-1.0f32; 5 * 67];
+        for (seq, n) in [5u32, 0, 1, 4, 2].into_iter().enumerate() {
+            let mut header = DynamicWorkHeader::new();
+            header.active_rows = n;
+            let input: Vec<_> = (0..5*67).map(|i| ((i + seq) % 5) as f32).collect();
+            let run = run_ptx_grid(&kernel.ptx_text, [2, 1], 64, kernel.smem_bytes,
+                &[(p[0].name.as_str(), ParamVal::Buf(0)), (p[1].name.as_str(), ParamVal::Buf(1)),
+                  (p[2].name.as_str(), ParamVal::U32(5)), (p[3].name.as_str(), ParamVal::U32(67)),
+                  ("p_dyn_hdr", ParamVal::Buf(2))],
+                vec![f32_bytes(&input), f32_bytes(&out), header.to_le_bytes().to_vec()]);
+            for (row, src) in input.as_chunks::<67>().0.iter().take(n as usize).enumerate() {
+                let sum = src.iter().map(|&x| x + x*x + x*x*x).sum::<f32>();
+                out[row * 67..(row + 1) * 67].fill(sum);
+            }
+            assert_eq!(read_f32s(&run.buffers[1]), out);
+        }
+    }
 
     #[test]
     fn persistent_partials_check_warp_storage_and_walk_irregular_packs() {

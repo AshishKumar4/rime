@@ -23750,7 +23750,13 @@ mod kani_proofs {
             assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
-                assert!(spec.tile_n <= 256);
+                // One instruction covers at most 256 columns. A paired
+                // product can also compose a second half or full atom.
+                if spec.tile_n > 256 {
+                    assert!(spec.uses_cta_group_2 && spec.tile_m == 256);
+                    assert!(matches!(spec.tile_n - 256, 128 | 256));
+                    assert!(matches!(dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2));
+                }
                 if spec.dtype.is_block_scaled_fp4() {
                     assert!(tmem >= spec.tile_n + 8);
                 } else {

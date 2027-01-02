@@ -8707,7 +8707,13 @@ fn attention_launch_entries_with_grid_and_balance(
                     return Ok(None);
                 };
                 let heads = if walks_keys { 1 } else { group / gqa_splits_u32 };
-                let visits = max_walked_tiles_for_mask(walks_keys, req.mask, tile_tokens, plan.block_kv, heads);
+                let multi_tile = crate::codegen::attention::mask_may_walk_multiple_tiles(
+                    walks_keys,
+                    req.mask,
+                    tile_tokens,
+                    plan.block_kv,
+                    heads,
+                );
                 let single_visit = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
                     && !req.makes.adds_query_grads
                     && req.makes.query_grads
@@ -8715,7 +8721,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     crate::codegen::attention::SingleVisit::of(
                         walks_keys,
                         req.makes.key_grads,
-                        visits,
+                        !multi_tile,
                         req.dtype,
                         plan.block_kv,
                         plan.head_dim,
@@ -8724,13 +8730,6 @@ fn attention_launch_entries_with_grid_and_balance(
                 } else {
                     None
                 };
-                let multi_tile = crate::codegen::attention::mask_may_walk_multiple_tiles(
-                    walks_keys,
-                    req.mask,
-                    tile_tokens,
-                    plan.block_kv,
-                    heads,
-                );
                 let base_tmem = single_visit.as_ref().map_or(plan.tmem_columns, |s| s.columns);
                 let bw_cfg = crate::codegen::attention::bwd::BlackwellBwdCfg {
                     family: plan.family,
@@ -8793,7 +8792,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     bw_cfg,
                     req.softcap,
                     surface.has_ws_dq_disallowed || req.has_sinks,
-                    crate::codegen::attention::max_walked_tiles_for_mask(
+                    || crate::codegen::attention::max_walked_tiles_for_mask(
                         walks_keys,
                         req.mask,
                         tile_tokens,

@@ -19,12 +19,13 @@ pub(crate) mod rows;
 pub(crate) mod fragment;
 mod softmax;
 mod tma_ring;
+mod work;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
-use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkBinding};
+use rime_schedule::dynamic_work::{DynamicWorkBinding, WorkLaunch, WorkSource};
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
     ScheduleAccessPlan, ScheduleLowerer, ScheduleOp, Scope, TargetCapabilities, TensorView,
@@ -39,11 +40,10 @@ use rime_schedule::verify::{VerifiedReport, VerifyFailure};
 
 use crate::codegen::abi::{
     AliasRule, BufferStarts, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
-    GridDimRule, ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::ir::{
     PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
-    audit_kernel_ir,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -2271,7 +2271,7 @@ pub fn plan_tiled_schedule_smem(
     program: &TiledProgram,
     target: TargetSm,
 ) -> Result<u32, ScheduleLowerError> {
-    match lower_tiled_schedule_impl(program, NvidiaLowerTarget::from(target), TiledLaunch::default(), true)? {
+    match lower_tiled_schedule_impl(program, NvidiaLowerTarget::from(target), None, false, true)? {
         LowerModeResult::SmemBytes(b) => Ok(b),
         LowerModeResult::Full(f) => Ok(f.smem_bytes),
     }
@@ -2287,7 +2287,7 @@ pub fn lower_tiled_schedule<'a>(
     program: &TiledProgram,
     target: impl Into<NvidiaLowerTarget<'a>>,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
-    match lower_tiled_schedule_impl(program, target.into(), TiledLaunch::default(), false)? {
+    match lower_tiled_schedule_impl(program, target.into(), None, false, false)? {
         LowerModeResult::Full(f) => Ok(*f),
         LowerModeResult::SmemBytes(_) => unreachable!("Full lowering returns LoweredSchedule"),
     }
@@ -2299,7 +2299,17 @@ pub fn lower_tiled_schedule_with(
     target: TargetSm,
     launch: TiledLaunch,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
-    match lower_tiled_schedule_impl(program, NvidiaLowerTarget::from(target), launch, false)? {
+    let work = launch.dynamic_work.map(|binding| WorkLaunch::tiles(WorkSource::Header(binding)));
+    lower_tiled_schedule_for_work(program, target, work, launch.uses_pdl)
+}
+
+/// Lower with a replay-selected work extent, preserving the launch
+/// interface when coordinate bindings come from a kernel family.
+pub fn lower_tiled_schedule_for_work<'a>(
+    program: &TiledProgram, target: impl Into<NvidiaLowerTarget<'a>>,
+    work: Option<WorkLaunch>, uses_pdl: bool,
+) -> Result<LoweredSchedule, ScheduleLowerError> {
+    match lower_tiled_schedule_impl(program, target.into(), work, uses_pdl, false)? {
         LowerModeResult::Full(f) => Ok(*f),
         LowerModeResult::SmemBytes(_) => unreachable!("Full lowering returns LoweredSchedule"),
     }
@@ -2308,20 +2318,12 @@ pub fn lower_tiled_schedule_with(
 fn lower_tiled_schedule_impl(
     program: &TiledProgram,
     lower_target: NvidiaLowerTarget<'_>,
-    launch: TiledLaunch,
+    dynamic_work: Option<WorkLaunch>,
+    uses_pdl: bool,
     smem_only: bool,
 ) -> Result<LowerModeResult, ScheduleLowerError> {
     let target = lower_target.sm;
     let ext_iface = lower_target.interface;
-    let TiledLaunch { dynamic_work, uses_pdl } = launch;
-    if let Some(binding) = dynamic_work
-        && !binding.is_valid()
-    {
-        return Err(ScheduleLowerError::UnsupportedFeature(format!(
-            "invalid DynamicWorkBinding tile_limit_offset {} (must be 4B-aligned within {} bytes)",
-            binding.tile_limit_offset, DYNAMIC_WORK_HEADER_BYTES
-        )));
-    }
     let ptx_version = ptx_version_for_target(target)?;
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
@@ -2352,15 +2354,9 @@ fn lower_tiled_schedule_impl(
             )
         })
     {
-        if dynamic_work.is_some() {
-            return Err(ScheduleLowerError::UnsupportedFeature(
-                "DynamicWorkBinding is not supported on RowProgram/RowReduceProgram/RowPersistentReduce lowering".into(),
-            ));
-        }
-        // A row program carries its own `uses_pdl`; the launch's asks for it too.
+        let mut rows = std::borrow::Cow::Borrowed(prog);
         if uses_pdl {
-            let mut pdl = prog.clone();
-            for att in pdl.op_attachments.values_mut() {
+            for att in rows.to_mut().op_attachments.values_mut() {
                 if let TileOpAttachment::RowProgram { uses_pdl, .. }
                 | TileOpAttachment::RowReduceProgram { uses_pdl, .. }
                 | TileOpAttachment::RowPersistentReduce { uses_pdl, .. } = att
@@ -2368,9 +2364,12 @@ fn lower_tiled_schedule_impl(
                     *uses_pdl = true;
                 }
             }
-            return Ok(LowerModeResult::Full(Box::new(rows::lower_tiled_row_program(&pdl, target, report)?)));
         }
-        return Ok(LowerModeResult::Full(Box::new(rows::lower_tiled_row_program(prog, target, report)?)));
+        let mut lowered = rows::lower_tiled_row_program(&rows, target, report)?;
+        if let Some(launch) = dynamic_work {
+            lowered = work::bind_rows(lowered, launch)?;
+        }
+        return Ok(LowerModeResult::Full(Box::new(lowered)));
     }
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
@@ -2995,37 +2994,6 @@ fn lower_tiled_schedule_impl(
         view_storage.insert(alias_id, st);
     }
 
-    if dynamic_work.is_some() {
-        let arg_idx = u8::try_from(arg_specs.len()).map_err(|_| {
-            ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into())
-        })?;
-        u8::try_from(params.len())
-            .map_err(|_| ScheduleLowerError::UnsupportedFeature("parameter count exceeds 255".into()))?;
-        params.push(PtxParam {
-            name: "p_dyn_hdr".into(),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceArg(arg_idx));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::U8),
-            rank: Some(1),
-            dims: [
-                DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64),
-                DimConstraint::AnyPos,
-                DimConstraint::AnyPos,
-                DimConstraint::AnyPos,
-                DimConstraint::AnyPos,
-            ],
-            same_dtype_as_arg: None,
-        });
-        arg_starts.push(64);
-    }
-
-    // A CTA the dynamic-work gate sends away writes none of its tiles, so no result is written whole: each starts at
-    // zeros, but one that is an operand's buffer, which keeps that operand's bytes where the gate left them (and so
-    // must be it).
-    let gated = dynamic_work.is_some();
     let mut allowed_aliases = Vec::with_capacity(ret_alias_pairs.len());
     for (in_id, ret_idx) in ret_alias_pairs {
         let Some(&arg_idx) = arg_id_to_slot.get(&in_id) else {
@@ -3036,14 +3004,8 @@ fn lower_tiled_schedule_impl(
         allowed_aliases.push(AliasRule {
             arg_index: arg_idx,
             ret_index: ret_idx,
-            required: gated,
+            required: dynamic_work.is_some(),
         });
-    }
-    if gated {
-        let rets = u8::try_from(ret_specs.len())
-            .map_err(|_| ScheduleLowerError::UnsupportedFeature("output count exceeds 255".into()))?;
-        zeroed_ret_indices =
-            (0..rets).filter(|ret| !allowed_aliases.iter().any(|rule| rule.ret_index == *ret)).collect();
     }
 
     // Pack each producer fill's sorted view set (`BTreeSet<BufferId>`) at 16B alignment and size
@@ -3516,18 +3478,8 @@ fn lower_tiled_schedule_impl(
         }
     }
 
-    let persistent_loop: Option<(usize, u32, u32, u32, u32, u64)> =
-        prog.op_attachments.iter().find_map(|(&idx, att)| match att.unwrap_wrappers() {
-            Some(TileOpAttachment::PersistentTileLoop {
-                tiles_m,
-                tiles_n,
-                group_x,
-                unit_ctas,
-                k_tiles,
-            }) => Some((idx, *tiles_m, *tiles_n, *group_x, *unit_ctas, *k_tiles)),
-            _ => None,
-        });
-    let persistent_k_tiles = persistent_loop.map_or(0u64, |p| p.5);
+    let persistent_loop = tiled_report.persistent;
+    let persistent_k_tiles = persistent_loop.map_or(0, |p| u64::from(p.domain.steps()));
 
     let tmem_cell_bytes = if tmem.columns == 0 {
         0u32
@@ -3684,34 +3636,12 @@ fn lower_tiled_schedule_impl(
 
     // 3. Emit PTX body.
     let mut body: Vec<String> = Vec::new();
+    use crate::codegen::sync_check::{Ring, Transaction, TransferEffect};
+    let mut transactions = Vec::new();
     // Before any memory access of this kernel's, the header's too (a word of it a grid before this one may have
     // written): what the grids it depends on wrote is visible from here.
     if uses_pdl || domain.is_some_and(|s| s.uses_pdl) {
         body.push("griddepcontrol.wait;".into());
-    }
-    if let Some(binding) = dynamic_work {
-        // Cluster-uniform idle-CTA early exit before any TMEM allocation, cluster barrier, or
-        // `setmaxnreg` directive so paired 2-CTA clusters never deadlock on partial exits.
-        body.push("mov.u32 %r_tmp, %ctaid.x;".into());
-        let cx = schedule.cluster[0];
-        if cx > 1 {
-            if cx.is_power_of_two() {
-                body.push(format!("and.b32 %r_tmp, %r_tmp, {};", !(cx - 1)));
-            } else {
-                body.push(format!("div.u32 %r_tmp, %r_tmp, {cx};"));
-                body.push(format!("mul.lo.u32 %r_tmp, %r_tmp, {cx};"));
-            }
-        }
-        body.push("ld.param.u64 %rd_a, [p_dyn_hdr];".into());
-        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-        if binding.tile_limit_offset > 0 {
-            body.push(format!("add.u64 %rd_a, %rd_a, {};", binding.tile_limit_offset));
-        }
-        body.push("ld.global.u32 %r_off, [%rd_a];".into());
-        body.push("setp.lt.u32 %p_done, %r_tmp, %r_off;".into());
-        body.push("@%p_done bra L_DYN_ACTIVE;".into());
-        body.push("ret;".into());
-        body.push("L_DYN_ACTIVE:".into());
     }
     if schedule.block[1] == 1 && schedule.block[2] == 1 {
         body.push("mov.u32 %r_tid, %tid.x;".into());
@@ -4059,9 +3989,9 @@ fn lower_tiled_schedule_impl(
                     )));
                 }
                 ScheduleOp::LoopStart { role, .. } => {
-                    let is_pers = persistent_loop.is_some_and(|p| p.0 == op_idx);
+                    let is_pers = persistent_loop.is_some_and(|p| p.op == op_idx);
                     let in_pers = loop_stack.len() == 1
-                        && persistent_loop.is_some_and(|p| p.0 == loop_stack[0].0);
+                        && persistent_loop.is_some_and(|p| p.op == loop_stack[0].0);
                     if let Some(&(_, lr, cross)) = loop_stack.last()
                         && !in_pers
                         && (cross || lr != *role)
@@ -4090,7 +4020,7 @@ fn lower_tiled_schedule_impl(
                 _ => {
                     let stack_len = loop_stack.len();
                     let in_pers_inner = stack_len == 2
-                        && persistent_loop.is_some_and(|p| p.0 == loop_stack[0].0);
+                        && persistent_loop.is_some_and(|p| p.op == loop_stack[0].0);
                     if let Some(&mut (ls, lr, ref mut cross)) = loop_stack.last_mut()
                         && lr != op.role()
                     {
@@ -4105,7 +4035,7 @@ fn lower_tiled_schedule_impl(
                                         ScheduleOp::BarrierArrive { .. } | ScheduleOp::BarrierWait { .. }
                                     )
                             }))
-                            || (stack_len == 1 && persistent_loop.is_some_and(|p| p.0 == ls))
+                            || (stack_len == 1 && persistent_loop.is_some_and(|p| p.op == ls))
                         {
                             *cross = true;
                         } else {
@@ -5903,6 +5833,10 @@ fn lower_tiled_schedule_impl(
                         && active_loops
                             .iter()
                             .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer));
+                    transactions.push(Ring::Scheduled(Transaction {
+                        ring: rid, slot: *slot, stages, paired: schedule.cta_group == 2,
+                        effect: TransferEffect::Expect(*tx_bytes),
+                    }));
                     tma_ring::emit_tma_expect_tx_arrive(
                         &mut body,
                         role_ctx,
@@ -6827,9 +6761,40 @@ fn lower_tiled_schedule_impl(
                             let (ring_base, bps, full_bar, _) = ring_smem[&rid];
                             let d_base = ring_copy_phys_view_base[&op_idx];
                             let vp = &tma_plan.views[src];
-                            if let Some(binding) = ext_iface.as_ref().and_then(|i| i.view_bindings.get(src))
-                                && let Some(window) = binding.window
-                            {
+                            let binding = ext_iface.as_ref().and_then(|i| i.view_bindings.get(src));
+                            let effect = if let Some(binding) = binding && let Some(window) = binding.window {
+                                let layout = fragment::box_layout(window, vp)?;
+                                let boxes = layout.panels * (layout.rows / layout.box_rows) * vp.num_atoms;
+                                let sites = if vp.num_atoms > crate::codegen::tma::tma_atom_registers(vp.num_atoms) {
+                                    boxes / vp.num_atoms
+                                } else {
+                                    boxes
+                                };
+                                TransferEffect::Load {
+                                    parameter: binding.param_name.into(), sites, boxes,
+                                    multicast: false, byte_extent: *bytes,
+                                }
+                            } else {
+                                let ViewStorage::Tma { slot_idx, .. } = view_storage[src] else { unreachable!() };
+                                let sites = if vp.peer_slice == tma_ring::PeerSliceMcast::SplitAtoms {
+                                    vp.num_atoms / 2
+                                } else if vp.row_wise {
+                                    vp.num_atoms * vp.outer_rows
+                                } else {
+                                    vp.num_atoms
+                                };
+                                let sliced = vp.paired_a_mcast || vp.peer_slice != tma_ring::PeerSliceMcast::None;
+                                TransferEffect::Load {
+                                    parameter: format!("tma_arg_{slot_idx}"), sites,
+                                    boxes: sites * if sliced { 2 } else { 1 },
+                                    multicast: *multicast_mask != 0, byte_extent: *bytes,
+                                }
+                            };
+                            transactions.push(Ring::Scheduled(Transaction {
+                                ring: rid, slot: *slot, stages: ring_specs[&rid].stages,
+                                paired: schedule.cta_group == 2, effect,
+                            }));
+                            if let Some(binding) = binding && let Some(window) = binding.window {
                                 fragment::emit_window_load(
                                     &mut body, role_ctx, op_idx, (binding.param_name, window, vp),
                                     (
@@ -10305,22 +10270,18 @@ fn lower_tiled_schedule_impl(
                         }
                     }
                 };
-                if let Some((_, tiles_m, tiles_n, group_x, unit_ctas, k_tiles)) =
-                    persistent_loop.filter(|p| p.0 == op_idx)
-                {
+                if let Some(layout) = persistent_loop.filter(|p| p.op == op_idx) {
+                    let [tiles_m, tiles_n] = layout.tiles;
+                    let group_x = layout.group_x;
+                    let k_tiles = layout.domain.steps();
                     let depth = active_loops.len();
                     let id = loop_counter;
                     loop_counter += 1;
                     max_loop_depth = max_loop_depth.max(depth + 1);
                     emit_async_entry(&mut body, id, true);
-                    let cx_unit = schedule.cluster[0].max(1);
-                    let cy_unit = schedule.cluster[1].max(1);
-                    let x_stride = if cy_unit > 1 { cx_unit } else { unit_ctas };
-                    let resident_workers = schedule.grid[0] / x_stride;
-                    let total_tiles = u64::from(tiles_m).saturating_mul(u64::from(tiles_n));
-                    let total_tiles_u32 = u32::try_from(total_tiles).map_err(|_| {
-                        ScheduleLowerError::UnsupportedFeature("PersistentTileLoop total_tiles exceeds u32".into())
-                    })?;
+                    let [x_stride, cy_unit] = layout.cluster;
+                    let resident_workers = layout.domain.workers();
+                    let limit = if dynamic_work.is_some() { "%r_work_limit".into() } else { layout.domain.tiles().to_string() };
                     // Compute worker ID, cluster peer rank, and this worker's exact total K-steps.
                     body.push("mov.u32 %r_tmp, %ctaid.x;".into());
                     if x_stride == 1 {
@@ -10336,9 +10297,10 @@ fn lower_tiled_schedule_impl(
                     let l_pzero = format!("L_PZ_{id}");
                     body.push("mov.u32 %r_psteps, 0;".into());
                     body.push("mov.u32 %r_pwaves, 0;".into());
-                    body.push(format!("setp.ge.u32 %p_done, %r_pwid, {total_tiles_u32};"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_pwid, {limit};"));
                     body.push(format!("@%p_done bra {l_pzero};"));
-                    body.push(format!("sub.u32 %r_tmp, {}, %r_pwid;", total_tiles_u32 - 1));
+                    body.push(format!("sub.u32 %r_tmp, {limit}, %r_pwid;"));
+                    body.push("sub.u32 %r_tmp, %r_tmp, 1;".into());
                     body.push(format!("div.u32 %r_tmp, %r_tmp, {resident_workers};"));
                     body.push("add.u32 %r_tmp, %r_tmp, 1;".into());
                     body.push("mov.u32 %r_pwaves, %r_tmp;".into());
@@ -10348,7 +10310,7 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("L_LP_{id}:"));
                     body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
                     body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {resident_workers}, %r_pwid;"));
-                    body.push(format!("setp.ge.u32 %p_done, %r_tmp, {total_tiles_u32};"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_tmp, {limit};"));
                     body.push(format!("@%p_done bra L_LPE_{id};"));
                     // Exact 2D L2-swizzled panel bijection `linear -> (tile_m, tile_n)`.
                     // Pure `TcgenConsumer` MMA loops never touch GMEM/TMA coordinates (`%r_bx/%r_by`).
@@ -11016,7 +10978,7 @@ fn lower_tiled_schedule_impl(
         Some(iface) => (iface.params, Some((iface.formal_abi, iface.samples))),
         None => (params, None),
     };
-    let mut raw_body: crate::codegen::inst::PtxBody = body.into();
+    let mut raw_body = crate::codegen::inst::PtxBody::from(body).with_rings(&transactions);
     let ext_abi = if let Some((fabi, samples)) = ext_abi_samples {
         raw_body.samples = samples;
         Some(fabi)
@@ -11028,24 +10990,8 @@ fn lower_tiled_schedule_impl(
         (min_ctas_per_sm, (cluster_ctas > 1).then_some(schedule.cluster)), (smem_bytes > 0).then(|| smem_sym_name.into()),
         reg_decls, raw_body,
     );
-    let kernel = if used_hook
-        || schedule.views.iter().any(|v| matches!(v.dtype, ScalarDType::F8E4M3 | ScalarDType::F8E5M2))
-    {
-        crate::codegen::hooks::emit::declared(raw_kernel).map_err(ScheduleLowerError::Emit)?
-    } else {
-        raw_kernel
-    };
-    audit_kernel_ir(&kernel).map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
-
-    let module = PtxModule {
-        ptx_version,
-        target_sm: target,
-        kernels: vec![kernel.clone()],
-        mma_throughput: false,
-    };
-    let ptx_text = module.emit_text().map_err(ScheduleLowerError::Emit)?;
-
-    let abi = if let Some(mut fabi) = ext_abi {
+    let mut kernel = raw_kernel;
+    let mut abi = if let Some(mut fabi) = ext_abi {
         if fabi.smem_bytes != smem_bytes {
             return Err(ScheduleLowerError::Emit(format!(
                 "external ABI smem_bytes ({}) != lowered schedule smem_bytes ({smem_bytes})",
@@ -11068,7 +11014,6 @@ fn lower_tiled_schedule_impl(
                 scratches: vec![1; fabi.scratch_specs.len()],
             };
         }
-        fabi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
         fabi
     } else {
         FormalKernelAbi {
@@ -11094,12 +11039,17 @@ fn lower_tiled_schedule_impl(
                 rets: ret_starts,
                 scratches: Vec::new(),
             },
-            ptx_blake3: compute_ptx_blake3(&ptx_text),
+            ptx_blake3: [0; 32],
         }
     };
-    abi.validate_self().map_err(ScheduleLowerError::Emit)?;
-    verify_ptx_header_matches_abi(&ptx_text, &schedule.name, &abi)
+    if let Some(launch) = dynamic_work {
+        work::bind(&mut kernel, &mut abi, launch, persistent_loop, false)?;
+    }
+    let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(target)
+        .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
+    let (module, ptx_text) = crate::codegen::certify::certify_static_kernel(kernel, facts, ptx_version, &mut abi)
         .map_err(ScheduleLowerError::Emit)?;
+    let kernel = module.kernels[0].clone();
 
     Ok(LowerModeResult::Full(Box::new(LoweredSchedule {
         kernel,
@@ -15364,6 +15314,9 @@ mod tests {
             }
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             assert_eq!(lowered.abi.tma_expectations.len(), 2);
+            let mut strided = lowered.abi.clone();
+            strided.tma_expectations[0].element_stride[1] = 3;
+            assert!(crate::codegen::sync_check::check_transactions(&lowered.kernel, &strided).is_err());
             let audited = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
             assert!(audited.defects.is_empty(), "{target} WS TMA GEMM ({m}x{n}) overlap defects: {:?}", audited.defects);
             let stmts = lowered.kernel.body.stmts().unwrap();
@@ -16582,10 +16535,30 @@ mod tests {
                 [2, 1, 1],
                 256,
                 lowered.smem_bytes,
-                &[("tma_arg_0", tma_a), ("tma_arg_1", tma_b), ("tma_ret_0", tma_c)],
+                &[("tma_arg_0", tma_a.clone()), ("tma_arg_1", tma_b.clone()), ("tma_ret_0", tma_c.clone())],
                 vec![bf16_bytes(&a), bf16_bytes(&b), vec![0xADu8; m * n * 2]],
             )
             .expect("run Blackwell 2-CTA persistent");
+            let gate = WorkLaunch::tiles(WorkSource::Stage(1)).active_only();
+            let replay = lower_tiled_schedule_for_work(&prog, TargetSm::Sm103a, Some(gate), false).unwrap();
+            assert!(replay.abi.zeroed_ret_indices.is_empty());
+            let bytes = m * n * 2;
+            for waves in [2u32, 0, 1, 2] {
+                let mut header = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+                header.stage_tiles_table = crate::codegen::machine::buffer_address(4);
+                header.stage_tiles_capacity = 2;
+                let out = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    replay.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1],
+                    256, replay.smem_bytes,
+                    &[("tma_arg_0", tma_a.clone()), ("tma_arg_1", tma_b.clone()), ("tma_ret_0", tma_c.clone()),
+                      ("p_dyn_hdr", ParamVal::Buf(3))],
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0xad; bytes], header.to_le_bytes().to_vec(),
+                         [0u32, waves].into_iter().flat_map(u32::to_le_bytes).collect()],
+                ).unwrap();
+                let end = waves as usize * bytes / 2;
+                assert!(out.buffers[2][..end] == run.buffers[2][..end]);
+                assert!(out.buffers[2][end..].iter().all(|&v| v == 0xad));
+            }
             for r in [0usize, 63, 127, 128, 255, 256, 383, 384, 511] {
                 for c in [0usize, 63, 127, 128, 191, 255] {
                     let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();

@@ -67,7 +67,7 @@ static AUDITED: LazyLock<Cache<KernelOnDevice, Audited, String>> = LazyLock::new
 /// simulating launches.
 ///
 /// Each buffer begins at its element size (or `min_align.min(128)` for scratch), raised by any
-/// TMA map's `interleave.required_addr_alignment()`. For buffers whose address the kernel does not
+/// TMA map's dtype and interleave alignment. For buffers whose address the kernel does not
 /// inspect (`!looked_at`), the requirement is raised to the widest global transfer (`ld`/`st`/
 /// `cp.async`/`red`/`atom`) reachable from that buffer's parameter. Required in-place aliases
 /// share one storage slot (`storage_slot`).
@@ -92,7 +92,7 @@ pub(crate) fn static_buffer_starts(
             _ => continue,
         };
         if let Some(slot) = starts.get_mut(buffer) {
-            *slot = (*slot).max(map.interleave.required_addr_alignment() as u32);
+            *slot = (*slot).max(map.data_type.address_alignment(map.interleave) as u32);
         }
     }
     let buffers: Vec<(&str, usize)> = kernel
@@ -172,6 +172,37 @@ fn audit_once(
     })
 }
 
+/// The shared static certification path. A schedule may be inspected
+/// before its enclosing family binds the final launch and runs the
+/// dynamic protocol audit.
+pub(crate) fn certify_static_kernel(
+    kernel: PtxKernel, facts: NvidiaTargetFacts, ptx_version: (u32, u32), formal_abi: &mut FormalKernelAbi,
+) -> Result<(PtxModule, String), String> {
+    // The registers its element programs write (`hooks::emit`), declared beside its own.
+    let kernel = crate::codegen::hooks::emit::declared(kernel)?;
+    let kernel = crate::codegen::opt::optimize_kernel(kernel, facts, &formal_abi.scratch_specs)?;
+    audit_kernel_ir(&kernel)?;
+    let mut starts = static_buffer_starts(&kernel, formal_abi)?;
+    for (slot, &required) in starts.args.iter_mut().zip(&formal_abi.starts.args) {
+        *slot = (*slot).max(required);
+    }
+    formal_abi.starts = starts;
+    formal_abi.validate_self()?;
+    let symbol = kernel.name.clone();
+    let module = PtxModule {
+        ptx_version,
+        target_sm: facts.target_sm,
+        kernels: vec![kernel],
+        mma_throughput: false,
+    };
+    let ptx_text = module.emit_text()?;
+    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    // Each transaction producer expects the bytes its loads move, as the ABI (now bound to its text) boxes its maps.
+    crate::codegen::sync_check::check_transactions(&module.kernels[0], formal_abi)?;
+    verify_ptx_header_matches_abi(&ptx_text, &symbol, formal_abi)?;
+    Ok((module, ptx_text))
+}
+
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
 /// `formal_abi`. Any kernel that fails static checks (or, under test/`RIME_AUDIT=1`, protocol overlap
 /// auditing) is refused.
@@ -202,24 +233,9 @@ pub fn certify_kernel_turning<P>(
     mut formal_abi: FormalKernelAbi,
     turns: u64,
 ) -> Result<GeneratedKernel, EmitError<P>> {
-    // The registers its element programs write (`hooks::emit`), declared beside its own.
-    let kernel = crate::codegen::hooks::emit::declared(kernel).map_err(EmitError::<P>::Internal)?;
-    let kernel = crate::codegen::opt::optimize_kernel(kernel, facts, &formal_abi.scratch_specs)
+    let (module, ptx_text) = certify_static_kernel(kernel, facts, plan.ptx_version, &mut formal_abi)
         .map_err(EmitError::<P>::Internal)?;
-    audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
-    formal_abi.starts = static_buffer_starts(&kernel, &formal_abi).map_err(EmitError::<P>::Internal)?;
-    let symbol = kernel.name.clone();
-    let module = PtxModule {
-        ptx_version: plan.ptx_version,
-        target_sm: facts.target_sm,
-        kernels: vec![kernel],
-        mma_throughput: false,
-    };
-    let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    // Each transaction producer expects the bytes its loads move, as the ABI (now bound to its text) boxes its maps.
-    crate::codegen::sync_check::check_transactions(&module.kernels[0], &formal_abi).map_err(EmitError::<P>::Internal)?;
-    verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
+    let symbol = module.kernels[0].name.clone();
     #[cfg(not(miri))]
     let known_defects = if audit_protocol_enabled() {
         let dump = crate::codegen::audit_dump::begin(&symbol, &formal_abi.ptx_blake3, &ptx_text, facts.max_smem_bytes)

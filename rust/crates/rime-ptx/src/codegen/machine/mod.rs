@@ -7670,28 +7670,9 @@ impl<'a> Machine<'a> {
             if self.followers.on != 0 {
                 self.followers.keep(0);
             }
-            let c0 = at_coords[0].max(0).min(geom.dims[0] as i64) as u64;
-            let c1 = (at_coords[0] + i64::from(geom.boxes[0])).max(0).min(geom.dims[0] as i64) as u64;
-            let r0 = at_coords[1].max(0).min(geom.dims[1] as i64) as u64;
-            let r1 = (at_coords[1] + i64::from(geom.boxes[1])).max(0).min(geom.dims[1] as i64) as u64;
-            let (b0, b1) = if geom.rank == 3 {
-                (
-                    at_coords[2].max(0).min(geom.dims[2] as i64) as u64,
-                    (at_coords[2] + i64::from(geom.boxes[2])).max(0).min(geom.dims[2] as i64) as u64,
-                )
-            } else {
-                (0u64, 1u64)
-            };
-            if c0 < c1 && r0 < r1 && b0 < b1 {
-                let span_bytes = ((c1 - c0) * geom.element_bytes) as usize;
-                for b in b0..b1 {
-                    let batch_off = if geom.rank == 3 { b * geom.strides[1] } else { 0 };
-                    for r in r0..r1 {
-                        let start = (batch_off + r * geom.strides[0] + c0 * geom.element_bytes) as usize;
-                        self.mark_span(geom.buffer, start..start + span_bytes);
-                    }
-                }
-            }
+            geom.visit_spans(&at_coords, |span| {
+                self.mark_span(geom.buffer, span.start as usize..span.end as usize);
+            })?;
         }
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), 1, Global::Store)?;

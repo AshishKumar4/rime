@@ -1384,8 +1384,12 @@ fn a_tensor_map_that_interleaves_32_bytes_needs_a_multiple_of_them() {
         audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a), 0).expect("a synchronized kernel").starts.args
     };
     assert_eq!(starts(&formal_abi), [16, 16]);
+    // Rank-two descriptors cannot interleave. The static contract
+    // still computes the pointer requirement before launch validation.
     formal_abi.tma_expectations.iter_mut().for_each(|map| map.interleave = TmaInterleave::B32);
-    assert_eq!(starts(&formal_abi), [32, 32]);
+    let static_starts = crate::codegen::certify::static_buffer_starts(&module.kernels[0], &formal_abi).unwrap();
+    assert_eq!(static_starts.args, [32, 32]);
+    assert!(audit_protocol(&module.kernels[0], &formal_abi, facts(TargetSm::Sm100a), 0).is_err());
 }
 
 /// A kernel may look at an address and still not heed it, for small operands or for large ones.
