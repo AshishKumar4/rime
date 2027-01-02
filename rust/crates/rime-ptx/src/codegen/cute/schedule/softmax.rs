@@ -1,7 +1,7 @@
 //! Masked softmax reconstruction and pullback over register and tensor-memory fragments.
 
 use super::fragment::{
-    Domain, IndexSlots, emit_64bit_range_mask, emit_ring_cursor,
+    Domain, IndexSlots, emit_ring_cursor,
     emit_ring_or_static_smem_addr, emit_rslot_bar_wait, emit_softcap_from_z_f32,
     emit_tmem_ld_issue_at, emit_tmem_row_at, emit_tmem_st_at, emit_tmem_st_p32, emit_warp_all_visible,
 };
@@ -120,36 +120,39 @@ fn emit_paired_chunks(
     }
 }
 
-fn emit_column_64col_vis_mask(body: &mut Vec<String>, spec: &Domain<'_>, q_reg: &str, sg_q_reg: &str, single_word: bool) {
-    match spec.mask {
-        TileMask::Full => body.extend([
-            format!("mov.u32 %r_vm_lo, {q_reg};"),
-            format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
-        ]),
-        TileMask::LowerTriangle => body.extend([
-            format!("max.u32 %r_vm_lo, {q_reg}, %r_kv_tok;"),
-            format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
-        ]),
-        TileMask::LowerBand { width: window_size } => body.extend([
-            format!("max.u32 %r_vm_lo, {q_reg}, %r_kv_tok;"),
-            format!("add.u32 %r_vm_t, %r_kv_tok, {window_size};"),
-            format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_vm_t;".into(),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
-        ]),
+fn emit_column_mask(body: &mut Vec<String>, spec: &Domain<'_>, base: &str, width: u32) {
+    let low = if spec.mask == TileMask::Full { "mov" } else { "max" };
+    let key = if spec.mask == TileMask::Full { "" } else { ", %r_kv_tok" };
+    body.extend([
+        format!("{low}.u32 %r_vm_lo, {base}{key};"),
+        format!("add.u32 %r_vm_hi, {base}, {width};"),
+        "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
+    ]);
+    if let TileMask::LowerBand { width } = spec.mask {
+        body.push(format!("add.u32 %r_vm_t, %r_kv_tok, {width};"));
+        body.push("min.u32 %r_vm_hi, %r_vm_hi, %r_vm_t;".into());
     }
-    emit_64bit_range_mask(body, "%p_in_kv", q_reg);
-    if single_word {
+    body.extend([
+        "setp.lt.u32 %p_vm, %r_vm_lo, %r_vm_hi;".into(),
+        "and.pred %p_vm, %p_vm, %p_in_kv;".into(),
+        "sub.u32 %r_vm_t, %r_vm_hi, %r_vm_lo;".into(),
+        format!("sub.u32 %r_vm_lo, %r_vm_lo, {base};"),
+        format!("sub.u32 %r_vm_hi, {width}, %r_vm_t;"),
+    ]);
+    let (mask, ones) = if width == 32 { ("%r_vm0", "0xFFFFFFFF") } else { ("%rd_vm", "0xFFFFFFFFFFFFFFFF") };
+    body.extend([
+        format!("shr.u{width} {mask}, {ones}, %r_vm_hi;"),
+        format!("shl.b{width} {mask}, {mask}, %r_vm_lo;"),
+        format!("selp.b{width} {mask}, {mask}, 0, %p_vm;"),
+    ]);
+    if width == 32 {
         body.extend([
-            "setp.ne.u32 %p_m2, %r_half, 0;".into(),
-            "selp.b32 %r_vm0, %r_vm1, %r_vm0, %p_m2;".into(),
             "setp.eq.u32 %p_vm, %r_vm0, 0xFFFFFFFF;".into(),
             "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
             "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
         ]);
     } else {
+        body.push("mov.b64 {%r_vm0, %r_vm1}, %rd_vm;".into());
         emit_warp_all_visible(body);
     }
     if spec.output_only {
@@ -161,7 +164,7 @@ fn emit_column_64col_vis_mask(body: &mut Vec<String>, spec: &Domain<'_>, q_reg: 
                 "and.pred %p_vm, %p_vm, %p_m2;".into(),
             ]),
             TileMask::LowerTriangle => body.extend([
-                format!("setp.eq.u32 %p_any_sg, {sg_q_reg}, 0;"),
+                format!("setp.eq.u32 %p_any_sg, {base}, 0;"),
                 "or.pred %p_any_sg, %p_any_sg, %p_kv_le1;".into(),
                 "not.pred %p_m2, %p_any_sg;".into(),
                 "and.pred %p_vm, %p_vm, %p_m2;".into(),
@@ -170,9 +173,9 @@ fn emit_column_64col_vis_mask(body: &mut Vec<String>, spec: &Domain<'_>, q_reg: 
                 body.push("setp.lt.u32 %p_vm, %r_tid, 0;".into());
             }
             TileMask::LowerBand { .. } => body.extend([
-                format!("setp.eq.u32 %p_any_sg, {sg_q_reg}, 0;"),
+                format!("setp.eq.u32 %p_any_sg, {base}, 0;"),
                 "or.pred %p_any_sg, %p_any_sg, %p_kv_le1;".into(),
-                format!("add.u32 %r_vm_t, {sg_q_reg}, {};", if single_word { 31 } else { 63 }),
+                format!("add.u32 %r_vm_t, {base}, {};", width - 1),
                 "setp.ge.u32 %p_m2, %r_vm_t, %r_sg_cut;".into(),
                 "or.pred %p_any_sg, %p_any_sg, %p_m2;".into(),
                 "not.pred %p_m2, %p_any_sg;".into(),
@@ -637,7 +640,7 @@ pub(super) fn emit_softmax_gradient(
             );
             body.push("add.u32 %r_q_tok, %r_q, %r_wg_q_off;".into());
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
-            emit_column_64col_vis_mask(body, spec, "%r_q_tok", "%r_q_tok", false);
+            emit_column_mask(body, spec, "%r_q_tok", 64);
             emit_stats_wg_addr(body, "%r_lse_addr", lse_ring);
             if spec.residual {
                 emit_stats_wg_addr(body, "%r_lt_addr", lse_tail_ring);
@@ -686,10 +689,13 @@ pub(super) fn emit_softmax_gradient(
             for half in 0..2u32 {
                 let col_base = half * 32;
                 cute::emit_tcgen05_wait_ld(body);
-                if half == 0 {
-                    emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 32, 32, ("%f_s", 32));
-                }
                 for g8 in 0..4u32 {
+                    // Wait until half of the old dP fragment and its
+                    // matching probabilities have retired before loading
+                    // the next 32 values beside the packed output.
+                    if half == 0 && g8 == 2 {
+                        emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 32, 32, ("%f_s", 32));
+                    }
                     let c8 = col_base + g8 * 8;
                     emit_load_stats_v2_b64(body, "%rd_l", "%r_d_addr", c8);
                     for p in 0..4u32 {
@@ -768,7 +774,7 @@ pub(super) fn emit_softmax_gradient(
             }
             if !(turn == FragmentTurn::Alternating && sparse_bits) {
                 body.push(format!("mad.lo.u32 %r_q_half, %r_half, 32, {q_turn};"));
-                emit_column_64col_vis_mask(body, spec, q_turn, "%r_q_half", true);
+                emit_column_mask(body, spec, "%r_q_half", 32);
             }
             emit_paired_chunks(
                 body, spec, ex2, &format!("P2J_{op_idx}"),
@@ -811,7 +817,7 @@ pub(super) fn emit_softmax_gradient(
             body.push("add.u32 %r_q_tok, %r_q, %r_wg_q_off;".into());
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
-            emit_column_64col_vis_mask(body, spec, "%r_q_tok", "%r_q_tok", false);
+            emit_column_mask(body, spec, "%r_q_tok", 64);
             emit_stats_wg_addr(body, "%r_lse_addr", lse_ring);
             if spec.residual {
                 emit_stats_wg_addr(body, "%r_lt_addr", lse_tail_ring);

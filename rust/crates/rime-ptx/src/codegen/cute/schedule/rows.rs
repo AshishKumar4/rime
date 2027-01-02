@@ -38,7 +38,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     OUTPUT_REG, RowHookRole, RowHookSite, check_param_budget, emit_load_output_ptrs,
-    emit_load_side_ptrs, emit_pack_hook_out_elem, emit_scalar_store_packed_b32,
+    emit_load_side_ptrs, emit_pack_hook_out_elem,
     emit_store_parted_output, emit_store_row_output, emit_store_rowsum_lane,
     emit_store_rowsum_output, emit_vec_store_b32, hook_out_io_dtype, validate_row_program,
 };
@@ -3387,7 +3387,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     };
 
-    let emit_drain_packed_at_elem = |body: &mut Vec<String>, e: u32, always_vec: bool, tag: &str| {
+    let emit_drain_packed_at_elem = |body: &mut Vec<String>, e: u32| {
         let mut cursor = 0usize;
         for (out_idx, &out) in dec.outputs.iter().enumerate() {
             match out {
@@ -3405,29 +3405,12 @@ fn emit_verified_row_persistent_reduce_kernel(
                         if parts > 1 {
                             body.push(format!("mul.lo.u64 %rd_pstep, %rd_cols, {eb};"));
                         }
-                        let emit_parts = |body: &mut Vec<String>, vec_store: bool| {
-                            for p in 0..usize::from(parts) {
-                                if p > 0 {
-                                    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
-                                }
-                                let pfx = format!("%r_ho{}_", cursor + p);
-                                if vec_store {
-                                    emit_vec_store_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
-                                } else {
-                                    emit_scalar_store_packed_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
-                                }
+                        for p in 0..usize::from(parts) {
+                            if p > 0 {
+                                body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
                             }
-                        };
-                        if always_vec {
-                            emit_parts(body, true);
-                        } else {
-                            let lsc = format!("L_{tag}_osc_{out_idx}_{e}");
-                            let ldn = format!("L_{tag}_odn_{out_idx}_{e}");
-                            body.push(format!("@!%p_ovec bra {lsc};"));
-                            emit_parts(body, true);
-                            body.push(format!("bra {ldn}; {lsc}:"));
-                            emit_parts(body, false);
-                            body.push(format!("{ldn}:"));
+                            let pfx = format!("%r_ho{}_", cursor + p);
+                            emit_vec_store_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
                         }
                     }
                     cursor += usize::from(parts);
@@ -3701,7 +3684,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 }
             }
             if vlen > 1 {
-                emit_drain_packed_at_elem(&mut body, e, true, "sr");
+                emit_drain_packed_at_elem(&mut body, e);
             }
         }
         body.push("bra L_P2_END;".into());
@@ -3751,8 +3734,9 @@ fn emit_verified_row_persistent_reduce_kernel(
         if dec.num_partials > 1 && stage_cap > 0 {
             body.push("and.b32 %r_vchk, %r_cols, 3; or.b32 %r_tmp, %r_tmp, %r_vchk;".into());
         }
-        body.push("setp.eq.u32 %p_vec, %r_tmp, 0;".into());
-        body.push("mov.u64 %rd_al, 0;".into());
+        // All input, partial and output alignment is invariant for this
+        // row. Choose the vector or scalar walk once before its first load.
+        body.push("cvt.u64.u32 %rd_al, %r_tmp;".into());
         for &(out_idx, row_mult, eb) in &row_out_indices {
             let drain_e = (16 / eb).min(vlen);
             body.push(format!(
@@ -3767,7 +3751,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 vlen - 1
             ));
         }
-        body.push("setp.eq.u32 %p_ovec, %r_tmp, 0;".into());
+        body.push("setp.eq.u32 %p_vec, %r_tmp, 0;".into());
         let vec_shift = vlen.trailing_zeros();
         body.push(format!("shr.u64 %rd_vlim, %rd_cols, {vec_shift}; shl.b64 %rd_vlim, %rd_vlim, {vec_shift};"));
         body.push("@!%p_vec mov.u64 %rd_vlim, 0;".into());
@@ -3809,7 +3793,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                             }
                         }
                     }
-                    emit_drain_packed_at_elem(body, e, false, "p2");
+                    emit_drain_packed_at_elem(body, e);
                 }
                 if dec.num_partials > 0 {
                     let tmp_regs: Vec<String> = (0..vlen).map(|e| format!("%f_cpt{e}")).collect();
@@ -4055,7 +4039,7 @@ fn emit_verified_row_persistent_reduce_kernel(
     for slot in 0..dec.total_rowsums {
         f32s.push(format!("%f_rs{slot}"));
     }
-    let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_ovec", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"];
+    let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"];
     if dec.num_partials > 0 {
         preds.push("%p_smem");
     }

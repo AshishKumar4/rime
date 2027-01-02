@@ -5083,9 +5083,8 @@ fn lower_tiled_schedule_impl(
                 if is_detached_2cta_mma {
                     has_role_exit_label = true;
                     body.push(format!("@!%p_leader bra L_ROLE_EXIT_{rid};"));
-                    if !ping_pong_turn_bars.is_empty() {
-                        body.push(format!("@!%p_mma bra L_ROLE_EXIT_{rid};"));
-                    }
+                    // Keep the entire leader warp for ring-release rendezvous.
+                    // The individual MMA and commit sites elect their issuer.
                 }
                 let mut local_layouts = BTreeSet::new();
                 let mut inside_loop = false;
@@ -7458,11 +7457,25 @@ fn lower_tiled_schedule_impl(
                                 n_cols,
                                 target,
                             );
+                        // A complete square needs one vector for the row and
+                        // the same four lanes at a column stride in its peer.
+                        let mirror = if drain_mode == (DrainMode::SymmetricMirror { acc_in: None })
+                            && dst_v.rank() == 2 && dst_v.dtype == ScalarDType::F32
+                            && !tiled_ctx.tail_views.contains(dst)
+                            && let ViewStorage::Gmem { param_reg_idx, .. } = dst_st
+                            && let Some(map) = tile_map_by_id.get(dst)
+                            && dst_v.shape[1] == u64::from(n_cols)
+                            && map.mappings.iter().all(|m| m.step.is_multiple_of(n_cols.into()))
+                        {
+                            Some((param_reg_idx, *map))
+                        } else {
+                            None
+                        };
                         let v4_ok = (slice.gaps.is_empty() || is_rbs)
                             && can_v4_f32_store(
                                 dst_v,
                                 dst_st,
-                                drain_mode,
+                                if mirror.is_some() { DrainMode::Store } else { drain_mode },
                                 tile_map_by_id.get(dst).copied(),
                                 n_cols,
                                 target,
@@ -7508,7 +7521,34 @@ fn lower_tiled_schedule_impl(
                             n_cols,
                         };
                         let store_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
-                            emit_store_quad_f32(b, quad_dst, &tiled_ctx, regs)
+                            if let Some((idx, map)) = mirror {
+                                let side = map.global_shape[1];
+                                b.push("mov.u64 %rd_lcoord, 0;".into());
+                                b.push("mov.u64 %rd_gidx, 0;".into());
+                                emit_tile_axis_terms(b, map, 0, "%rd_lcoord", &active_loop_trips)?;
+                                emit_tile_axis_terms(b, map, 1, "%rd_gidx", &active_loop_trips)?;
+                                b.push("setp.le.u64 %p_inb, %rd_lcoord, %rd_gidx;".into());
+                                b.push("setp.lt.u64 %p_tchk, %rd_lcoord, %rd_gidx;".into());
+                                b.push("cvt.u64.u32 %rd_tmp, %r_row;".into());
+                                b.push("add.u64 %rd_lcoord, %rd_lcoord, %rd_tmp;".into());
+                                b.push("cvt.u64.u32 %rd_tmp, %r_col;".into());
+                                b.push("add.u64 %rd_gidx, %rd_gidx, %rd_tmp;".into());
+                                b.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {side}, %rd_gidx;"));
+                                b.push(format!("mad.lo.u64 %rd_a, %rd_off, 4, %rd_buf{idx};"));
+                                b.push(format!("@%p_inb st.global.v4.f32 [%rd_a], {{{}}};", regs.join(", ")));
+                                // Keep exactly one writer per cell on the diagonal tile.
+                                b.push(format!("mad.lo.u64 %rd_off, %rd_gidx, {side}, %rd_lcoord;"));
+                                b.push(format!("mad.lo.u64 %rd_a, %rd_off, 4, %rd_buf{idx};"));
+                                for (lane, value) in regs.iter().enumerate() {
+                                    if lane != 0 {
+                                        b.push(format!("add.u64 %rd_a, %rd_a, {};", 4 * side));
+                                    }
+                                    b.push(format!("@%p_tchk st.global.f32 [%rd_a], {value};"));
+                                }
+                                Ok(())
+                            } else {
+                                emit_store_quad_f32(b, quad_dst, &tiled_ctx, regs)
+                            }
                         };
                         let store_oct_closure = |b: &mut Vec<String>, regs: [&str; 8], _: u32| {
                             emit_store_vec_f32(b, quad_dst, &tiled_ctx, &regs)

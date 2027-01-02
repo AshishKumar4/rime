@@ -5787,8 +5787,8 @@ mod tests {
             assert_eq!(compiled.launches.len(), 1);
             assert_eq!(compiled.launches[0].cluster_dims, [2, 1, 1]);
 
-            // Unpinned Blackwell training backward automatically selects `cta_group::2` 128x128 via CM02,
-            // while an explicit `cluster_ctas=1` or `uses_cta_group_2=false` pin stays on 1-CTA.
+            // Compare the unpinned training choice with the one-pass pair
+            // above. Wide heads can run a stationary dQ and a paired dKV.
             let (auto_ops0, auto_rets0) = make_bwd_io(2, 2048, 32, 8, hd_u, false);
             let auto_req = RegionPlanRequest {
                 composite_name: COMPOSITE_ATTENTION.into(),
@@ -5814,12 +5814,17 @@ mod tests {
                 stages: ast,
                 cluster_ctas: actas,
                 uses_cta_group_2: acg2,
+                surface: auto_surface,
+                dq_tile: auto_dq,
                 ..
             } = Stage4FamilyPlan::decode(&auto_plan.backend_config).unwrap()
             else {
                 panic!("expected Attention plan");
             };
-            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (128, 128, 1, 1, false) };
+            let paired_dkv = hd == 256;
+            let want_auto = if paired_dkv { (64, 128, 2, 2, true) } else { (128, 128, 1, 1, false) };
+            assert_eq!(auto_surface.separate_dq, paired_dkv);
+            assert_eq!(auto_dq.is_some(), paired_dkv);
             assert_eq!(
                 (abq, abkv, ast, actas, acg2),
                 want_auto,
@@ -5827,11 +5832,11 @@ mod tests {
             );
             let (auto_ops1, auto_rets1) = make_bwd_io(2, 2048, 32, 8, hd_u, true);
             let auto_compiled = compile_b200(auto_plan, auto_ops1, auto_rets1);
-            assert_eq!(auto_compiled.launches.len(), 1);
-            assert_eq!(
-                auto_compiled.launches[0].cluster_dims,
-                if want_auto.3 > 1 { [want_auto.3, 1, 1] } else { [0, 0, 0] }
-            );
+            assert_eq!(auto_compiled.launches.len(), 1 + usize::from(paired_dkv));
+            assert_eq!(auto_compiled.launches[0].cluster_dims, [0, 0, 0]);
+            if paired_dkv {
+                assert_eq!(auto_compiled.launches[1].cluster_dims, [2, 1, 1]);
+            }
 
             for pin in [("cluster_ctas", AttrValue::I64(1)), ("uses_cta_group_2", AttrValue::Bool(false))] {
                 let mut pinned_req = auto_req.clone();

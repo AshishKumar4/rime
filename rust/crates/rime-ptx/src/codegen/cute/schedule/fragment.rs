@@ -1026,22 +1026,6 @@ pub(crate) fn emit_warp_all_visible(body: &mut Vec<String>) {
     ]);
 }
 
-pub(crate) fn emit_64bit_range_mask(body: &mut Vec<String>, in_pred: &str, base_reg: &str) {
-    body.extend([
-        "setp.lt.u32 %p_vm, %r_vm_lo, %r_vm_hi;".into(),
-        format!("and.pred %p_vm, %p_vm, {in_pred};"),
-        "sub.u32 %r_vm_t, %r_vm_hi, %r_vm_lo;".into(),
-        format!("sub.u32 %r_vm_lo, %r_vm_lo, {base_reg};"),
-        "sub.u32 %r_vm_hi, 64, %r_vm_t;".into(),
-        "shr.u64 %rd_vm, 0xFFFFFFFFFFFFFFFF, %r_vm_hi;".into(),
-        "shl.b64 %rd_vm, %rd_vm, %r_vm_lo;".into(),
-        "selp.b64 %rd_vm, %rd_vm, 0, %p_vm;".into(),
-        "cvt.u32.u64 %r_vm0, %rd_vm;".into(),
-        "shr.u64 %rd_vm, %rd_vm, 32;".into(),
-        "cvt.u32.u64 %r_vm1, %rd_vm;".into(),
-    ]);
-}
-
 /// Normalizes absent LSE (`-inf`, from a fully masked row or all-`-inf` additive bias) once at load to `+inf` so
 /// `s - lse` yields `-inf` (`ex2 = 0`) rather than `(-inf) - (-inf) = NaN` (P0-1).
 pub(crate) fn emit_normalize_lse(body: &mut Vec<String>, lse_reg: &str, pred: &str) {
@@ -1329,7 +1313,8 @@ pub(super) fn emit_copy(
             if groups > 1 {
                 body.push(format!("mad.lo.u32 %r_dq_addr, %r_wg_idx, {}, %r_dq_addr;", width * dst_rows * 4));
             }
-            tb::emit_b128_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, width, 0), (false, false));
+            tb::emit_panel_slice(body, (&src_bank, "%r_dq_addr"), (dst_rows, 0, width, 0),
+                (128, crate::codegen::ir::SwizzleMode::B128), (false, false));
         }
         (Reg, Gmem, _) => return Ok(spec.coordinates.store(body, dst_v.id, FragmentSource::Registers(src_v.id), op_idx)),
         _ => return Err(ScheduleLowerError::Emit(format!("invalid fragment transfer {map:?}"))),

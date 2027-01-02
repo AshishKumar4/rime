@@ -136,7 +136,7 @@ pub(super) fn plan_tiled_exec_program(
     }
 }
 
-/// Blackwell 1-CTA 4-WG (`512t`, `144/144/128/96`) `128Q × 128K` backward (`D ∈ {64, 128}`).
+/// Blackwell 1-CTA 4-WG (`512t`, `152/152/128/80`) `128Q × 128K` backward (`D ∈ {64, 128}`).
 pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
     let head_cols = spec.head_cols();
     let d = u64::from(head_cols);
@@ -163,9 +163,9 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     let (t_s, t_dp) = (b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]), b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]));
 
     let [r_comp, r_wg2, r_ld, r_mma, r_tdq, r_st] = b.roles([
-        (RoleKind::Consumer, 256, Some(144)), (RoleKind::Consumer, 128, Some(128)),
-        (RoleKind::Producer, 32, Some(96)), (RoleKind::Consumer, 32, Some(96)),
-        (RoleKind::Producer, 32, Some(96)), (RoleKind::Producer, 32, Some(96)),
+        (RoleKind::Consumer, 256, Some(152)), (RoleKind::Consumer, 128, Some(128)),
+        (RoleKind::Producer, 32, Some(80)), (RoleKind::Consumer, 32, Some(80)),
+        (RoleKind::Producer, 32, Some(80)), (RoleKind::Producer, 32, Some(80)),
     ]);
     let [
         b_kv_full, b_kv_empty, b_q_full, b_q_empty, b_do_full, b_do_empty,

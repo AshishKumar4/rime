@@ -1343,7 +1343,8 @@ fn build_row_norm_bwd_tiled_program(
             let t2 = b.binary(Binary::Mul, nt1, inv)?;
             b.binary(Binary::Add, t0, t2)
         } else {
-            let neg_half = b.constant(-0.5)?;
+            let separate_scale = spec.accurate || spec.inverse_rounded;
+            let derivative = b.constant(if separate_scale { -0.5 } else { -1.0 })?;
             let s0 = if spec.inverse_rounded { round_if(b, out_dt, sum0)? } else { sum0 };
             let slope = if ops.stat_is_inv {
                 let i2 = b.binary(Binary::Mul, inv, inv)?;
@@ -1352,7 +1353,7 @@ fn build_row_norm_bwd_tiled_program(
                 } else {
                     i2
                 };
-                b.binary(Binary::Mul, base, neg_half)?
+                b.binary(Binary::Mul, base, derivative)?
             } else {
                 let msq_v = msq.expect("msq");
                 if spec.inverse_rounded {
@@ -1362,26 +1363,26 @@ fn build_row_norm_bwd_tiled_program(
                         let r = b.unary(Unary::Recip, msq_v)?;
                         b.binary(Binary::Mul, inv, r)?
                     };
-                    b.binary(Binary::Mul, q, neg_half)?
+                    b.binary(Binary::Mul, q, derivative)?
                 } else if spec.accurate {
-                    b.binary(Binary::Div, neg_half, msq_v)?
+                    b.binary(Binary::Div, derivative, msq_v)?
                 } else {
                     let r = b.unary(Unary::Recip, msq_v)?;
-                    b.binary(Binary::Mul, r, neg_half)?
+                    b.binary(Binary::Mul, r, derivative)?
                 }
             };
             let prod = b.binary(Binary::Mul, s0, slope)?;
             let corr = scale_by_cols(b, prod)?;
-            let two_val = b.binary(Binary::Add, val, val)?;
+            let numerator = if separate_scale { b.binary(Binary::Add, val, val)? } else { val };
             if spec.inverse_rounded {
                 let dx0 = b.binary(Binary::Mul, m, mult)?;
                 let dx0 = round_if(b, out_dt, dx0)?;
-                let c0 = b.binary(Binary::Mul, two_val, corr)?;
+                let c0 = b.binary(Binary::Mul, numerator, corr)?;
                 let c0 = round_if(b, out_dt, c0)?;
                 b.binary(Binary::Add, dx0, c0)
             } else {
                 let dx0 = b.binary(Binary::Mul, m, mult)?;
-                let c0 = b.binary(Binary::Mul, two_val, corr)?;
+                let c0 = b.binary(Binary::Mul, numerator, corr)?;
                 b.binary(Binary::Add, dx0, c0)
             }
         }

@@ -9908,63 +9908,10 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
         }
     };
     let emit_stage_dq_slice = |body: &mut Vec<String>, col0: u32, len: u32, reg_g0: u32, accumulate: bool, bank_width: u32| {
-        let bank = dq_bank(bank_width);
-        if dq_swizzle == SwizzleMode::B128 && col0.is_multiple_of(32) && len.is_multiple_of(32) {
-            crate::codegen::cute::schedule::builder::emit_b128_panel_slice(
-                body, (&bank, dq_stage_base), (spec.block_q, col0, len, reg_g0), (accumulate, f16_ds),
-            );
-            return;
-        }
-        body.extend([
-            format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
-            "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
-            format!("and.b32 %r_dq_y, %r_dq_y, {};", dq_swizzle.tma_xor_mask()),
-            "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
-            "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
-            format!("add.u32 %r_dq_l0, %r_dq_line0, {dq_stage_base};"),
-        ]);
-        for g in 0..len / 8 {
-            let at = 4 * (col0 + 8 * g);
-            let (boxed, in_line) = (at / span * spec.block_q * span, at % span);
-            if in_line == 0 {
-                body.push("add.u32 %r_dq_at, %r_dq_y, %r_dq_l0;".into());
-            } else {
-                body.extend([
-                    format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
-                    "add.u32 %r_dq_at, %r_dq_at, %r_dq_l0;".into(),
-                ]);
-            }
-            for (row_off, row) in [(0u32, 0u32), (8 * span, 2u32)] {
-                let off = boxed + row_off;
-                let (even, odd) = (
-                    format!("{bank}{}", 4 * (reg_g0 + g) + row),
-                    format!("{bank}{}", 4 * (reg_g0 + g) + row + 1),
-                );
-                if accumulate {
-                    body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {off}];"));
-                    if f16_ds {
-                        body.extend([
-                            format!("fma.rn.f32 %f_dq_add0, {even}, %f_ds_scale, %f_dq_add0;"),
-                            format!("fma.rn.f32 %f_dq_add1, {odd}, %f_ds_scale, %f_dq_add1;"),
-                        ]);
-                    } else {
-                        body.extend([
-                            format!("add.f32 %f_dq_add0, {even}, %f_dq_add0;"),
-                            format!("add.f32 %f_dq_add1, {odd}, %f_dq_add1;"),
-                        ]);
-                    }
-                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"));
-                } else if f16_ds {
-                    body.extend([
-                        format!("mul.f32 %f_dq_add0, {even}, %f_ds_scale;"),
-                        format!("mul.f32 %f_dq_add1, {odd}, %f_ds_scale;"),
-                        format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"),
-                    ]);
-                } else {
-                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{{even}, {odd}}};"));
-                }
-            }
-        }
+        crate::codegen::cute::schedule::builder::emit_panel_slice(
+            body, (&dq_bank(bank_width), dq_stage_base), (spec.block_q, col0, len, reg_g0),
+            (span, dq_swizzle), (accumulate, f16_ds),
+        );
     };
     let emit_tma_dq_commit = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
         body.extend([
@@ -10713,7 +10660,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
             vec![
                 PtxRegDecl::named(
                     PtxType::Pred,
-                    &["%p_w0", "%p_prod", "%p_done", "%p_in_row", "%p_mask", "%p_m2", "%p_dq_odd"],
+                    &["%p_w0", "%p_prod", "%p_done", "%p_in_row", "%p_mask", "%p_m2"],
                 ),
                 PtxRegDecl::named(
                     PtxType::U32,
@@ -10774,7 +10721,6 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%r_dq_line0",
                         "%r_dq_l0",
                         "%r_dq_y",
-                        "%r_dq_y1",
                         "%r_dq_at",
                         "%r_dq_buf",
                     ],
@@ -10801,8 +10747,6 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%f_ds_val",
                         "%f_dq_add0",
                         "%f_dq_add1",
-                        "%f_dq_s0",
-                        "%f_dq_s1",
                     ],
                 ),
             ],

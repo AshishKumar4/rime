@@ -2103,10 +2103,22 @@ pub(super) fn emit_chunk_product(
         // Warp tensor cores, which every Blackwell part runs as well (`chunk_facts`).
         _ => {
             let n_groups = n / 8;
+            // Each complete K-major swizzle atom repeats the same lane
+            // addresses. Reuse its load pipeline while keeping the output
+            // live, including alongside a held state adjoint.
+            let pitch = tile_atom_bytes(a_row_bytes).min(tile_atom_bytes(b_row_bytes));
+            let depth = pitch / 32;
+            let rolls = if !core_matrix && !a_mn && !b_mn && n_groups.is_multiple_of(2)
+                && depth > 0 && k_steps.is_multiple_of(depth)
+            {
+                k_steps / depth
+            } else {
+                1
+            };
             let tiled = TiledMma::new(
                 MmaAtom::mma_sync(mma_operand_type(dtype)),
                 [4, 1, 1],
-                [1, n_groups, k_steps],
+                [1, n_groups, k_steps / rolls],
             )
             .expect("valid warp mma.sync recurrence TiledMma");
             if !accumulate {
@@ -2198,6 +2210,12 @@ pub(super) fn emit_chunk_product(
                     b_addr,
                 );
             };
+            let tag = body.len();
+            if rolls > 1 {
+                body.push(format!("mov.u32 %r_i, {rolls};"));
+                body.push(format!("L_K_ATOM_{tag}:"));
+                body.push(".pragma \"nounroll\";".into());
+            }
             crate::codegen::cute::mma::emit_fragment_pipeline(
                 body, tiled, const { std::num::NonZeroU32::new(2).unwrap() },
                 |body, step| {
@@ -2251,6 +2269,15 @@ pub(super) fn emit_chunk_product(
                     }
                 },
             );
+            if rolls > 1 {
+                body.extend([
+                    format!("add.u32 %r_da, %r_da, {pitch};"),
+                    format!("add.u32 %r_db, %r_db, {pitch};"),
+                    "sub.u32 %r_i, %r_i, 1;".into(),
+                    "setp.ne.u32 %p_in, %r_i, 0;".into(),
+                    format!("@%p_in bra L_K_ATOM_{tag};"),
+                ]);
+            }
         }
     }
 }

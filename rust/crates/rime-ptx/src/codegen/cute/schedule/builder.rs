@@ -502,76 +502,61 @@ pub(crate) fn emit_two_row_stmatrix(
     }
 }
 
-/// Bank-conflict-free B128-swizzled Hopper WGMMA FP32 `dQ` staging into SMEM (`col0` & `len`
-/// multiples of 32 floats = one 128-byte TMA box).
-pub(crate) fn emit_b128_panel_slice(
+/// Stage paired accumulator lanes directly in the swizzled TMA boxes.
+pub(crate) fn emit_panel_slice(
     body: &mut Vec<String>,
     (bank, dq_stage_base): (&str, &str),
     (block_q, col0, len, reg_g0): (u32, u32, u32, u32),
+    (span, swizzle): (u32, SwizzleMode),
     (accumulate, f16_ds): (bool, bool),
 ) {
-    debug_assert!(col0.is_multiple_of(32) && len.is_multiple_of(32));
-    let span = 128u32;
     body.extend([
         format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
         "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
-        "and.b32 %r_dq_y, %r_dq_y, 0x70;".into(),
+        format!("and.b32 %r_dq_y, %r_dq_y, {};", swizzle.tma_xor_mask()),
         "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
         "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
-        "and.b32 %r_dq_at, %r_local_q, 1;".into(),
-        "setp.ne.u32 %p_dq_odd, %r_dq_at, 0;".into(),
-        "shl.b32 %r_dq_at, %r_dq_at, 6;".into(),
-        "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
-        "xor.b32 %r_dq_y1, %r_dq_y, 64;".into(),
         format!("add.u32 %r_dq_l0, %r_dq_line0, {dq_stage_base};"),
     ]);
-    for box_i in 0..(len / 32) {
-        let boxed = (col0 / 32 + box_i) * block_q * span;
-        let g_box = reg_g0 + box_i * 4;
-        for (pair_i, (ga, gb)) in [(0u32, 2u32), (1u32, 3u32)].into_iter().enumerate() {
-            let in_xor = pair_i as u32 * 32;
-            for (step, y_reg) in [("%r_dq_y", 0u32), ("%r_dq_y1", 1u32)] {
-                if in_xor == 0 {
-                    body.push(format!("add.u32 %r_dq_at, {step}, %r_dq_l0;"));
+    for g in 0..len / 8 {
+        let at = 4 * (col0 + 8 * g);
+        let (boxed, in_line) = (at / span * block_q * span, at % span);
+        if in_line == 0 {
+            body.push("add.u32 %r_dq_at, %r_dq_y, %r_dq_l0;".into());
+        } else {
+            body.extend([
+                format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
+                "add.u32 %r_dq_at, %r_dq_at, %r_dq_l0;".into(),
+            ]);
+        }
+        for (row_off, row) in [(0u32, 0u32), (8 * span, 2u32)] {
+            let off = boxed + row_off;
+            let (even, odd) = (
+                format!("{bank}{}", 4 * (reg_g0 + g) + row),
+                format!("{bank}{}", 4 * (reg_g0 + g) + row + 1),
+            );
+            if accumulate {
+                body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {off}];"));
+                if f16_ds {
+                    body.extend([
+                        format!("fma.rn.f32 %f_dq_add0, {even}, %f_ds_scale, %f_dq_add0;"),
+                        format!("fma.rn.f32 %f_dq_add1, {odd}, %f_ds_scale, %f_dq_add1;"),
+                    ]);
                 } else {
                     body.extend([
-                        format!("xor.b32 %r_dq_at, {step}, {in_xor};"),
-                        "add.u32 %r_dq_at, %r_dq_at, %r_dq_l0;".into(),
+                        format!("add.f32 %f_dq_add0, {even}, %f_dq_add0;"),
+                        format!("add.f32 %f_dq_add1, {odd}, %f_dq_add1;"),
                     ]);
                 }
-                let (g_ev, g_od) = if y_reg == 0 { (g_box + ga, g_box + gb) } else { (g_box + gb, g_box + ga) };
-                for (row_off, row) in [(0u32, 0u32), (8 * span, 2u32)] {
-                    let off = boxed + row_off;
-                    let (ea, oa) = (format!("{bank}{}", 4 * g_ev + row), format!("{bank}{}", 4 * g_ev + row + 1));
-                    let (eb, ob) = (format!("{bank}{}", 4 * g_od + row), format!("{bank}{}", 4 * g_od + row + 1));
-                    body.extend([
-                        format!("selp.f32 %f_dq_s0, {eb}, {ea}, %p_dq_odd;"),
-                        format!("selp.f32 %f_dq_s1, {ob}, {oa}, %p_dq_odd;"),
-                    ]);
-                    if accumulate {
-                        body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {off}];"));
-                        if f16_ds {
-                            body.extend([
-                                "fma.rn.f32 %f_dq_add0, %f_dq_s0, %f_ds_scale, %f_dq_add0;".into(),
-                                "fma.rn.f32 %f_dq_add1, %f_dq_s1, %f_ds_scale, %f_dq_add1;".into(),
-                            ]);
-                        } else {
-                            body.extend([
-                                "add.f32 %f_dq_add0, %f_dq_s0, %f_dq_add0;".into(),
-                                "add.f32 %f_dq_add1, %f_dq_s1, %f_dq_add1;".into(),
-                            ]);
-                        }
-                        body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"));
-                    } else if f16_ds {
-                        body.extend([
-                            "mul.f32 %f_dq_add0, %f_dq_s0, %f_ds_scale;".into(),
-                            "mul.f32 %f_dq_add1, %f_dq_s1, %f_ds_scale;".into(),
-                            format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"),
-                        ]);
-                    } else {
-                        body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_s0, %f_dq_s1}};"));
-                    }
-                }
+                body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"));
+            } else if f16_ds {
+                body.extend([
+                    format!("mul.f32 %f_dq_add0, {even}, %f_ds_scale;"),
+                    format!("mul.f32 %f_dq_add1, {odd}, %f_ds_scale;"),
+                    format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"),
+                ]);
+            } else {
+                body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{{even}, {odd}}};"));
             }
         }
     }

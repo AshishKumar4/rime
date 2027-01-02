@@ -5809,11 +5809,12 @@ fn rank_dense_gemm_tiles_pass(
     let wo_prefer_n64 = req.scale_mode.is_weight_only()
         && req.requested_tile_n == 0
         && (req.n >= 64 || req.epilogue.is_gated_packed());
-    // On clean unhooked/unscaled/ungated Blackwell dense and grouped-GMM products with wide
-    // 64-aligned N, search 64-col tiles in pass 1 (preserving 128 B coalesced epilogue staging,
-    // exact N divisibility, and compact SASS) while keeping skipped 8-col tiles in pass 2.
+    // Only dense products can assume one continuous grid. A grouped
+    // product rounds up its M tile count per group and needs the full
+    // range of N widths to fill a wave. The grouped test below accounts
+    // for both its group boundaries and the number of SMs.
     let clean_dense_n64 = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && matches!(req.kind, GemmKernelKind::Dense)
         && req.requested_tile_n == 0
         && reads.a.is_none()
         && reads.b.is_none()

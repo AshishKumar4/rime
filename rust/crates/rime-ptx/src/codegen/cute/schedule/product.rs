@@ -13,7 +13,7 @@ use super::{
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
     Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
-    emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
+    emit_smem_desc_monotonic_step, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
     emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
     swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
@@ -527,22 +527,10 @@ pub(super) const fn tmem_drain_chunk(n_cols: u32, max_chunk: u32) -> u32 {
     1
 }
 
-/// Explicit N-atom decomposition `(col_offset, atom_width)` for Blackwell `tcgen05` products.
-/// Uses unequal `256 + 128` (2 atoms instead of 3×128) for paired `N = 384`, and `256 + 256`
-/// for paired `N = 512`.
-pub(super) fn tcgen_n_atoms(n: u32, paired: bool) -> Option<Vec<(u32, u32)>> {
-    if paired && n == 384 {
-        return Some(vec![(0, 256), (256, 128)]);
-    }
-    if paired && n == 512 {
-        return Some(vec![(0, 256), (256, 256)]);
-    }
-    let step_n = if paired { 16 } else { 8 };
-    let width = (1..=(n / step_n).min(256 / step_n))
-        .rev()
-        .map(|v| v * step_n)
-        .find(|&w| n.is_multiple_of(w))?;
-    Some((0..n).step_by(width as usize).map(|c| (c, width)).collect())
+/// A tcgen05 instruction owns at most 256 columns, in eight-column
+/// increments per CTA. Each final instruction owns exactly its tail.
+fn tcgen_n_atoms(n: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..n).step_by(256).map(move |col| (col, (n - col).min(256)))
 }
 
 /// Contiguous split-B TMEM drain segments `(tmem_col_offset, out_col_base, seg_width)` for
@@ -550,11 +538,8 @@ pub(super) fn tcgen_n_atoms(n: u32, paired: bool) -> Option<Vec<(u32, u32)>> {
 /// each atom `(col_off, atom_w)` stores CTA-0 half `col_off/2..` in TMEM `col_off..col_off+atom_w/2`
 /// and CTA-1 half `n/2 + col_off/2..` in TMEM `col_off+atom_w/2..col_off+atom_w`.
 fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
-    let Some(atoms) = tcgen_n_atoms(n, true) else {
-        return vec![(0, 0, n)];
-    };
-    let mut segs = Vec::with_capacity(atoms.len() * 2);
-    for (col_off, atom_w) in atoms {
+    let mut segs = Vec::new();
+    for (col_off, atom_w) in tcgen_n_atoms(n) {
         let half_w = atom_w / 2;
         segs.push((col_off, col_off / 2, half_w));
         segs.push((col_off + half_w, n / 2 + col_off / 2, half_w));
@@ -875,10 +860,10 @@ impl Products {
                     a_needs_atom32b = a_mn;
                     b_needs_atom32b = b_mn;
                 }
-                let Some(n_atoms) = tcgen_n_atoms(n, paired) else {
+                if !n.is_multiple_of(8 * u32::from(cta_group)) {
                     continue;
-                };
-                let width = n_atoms[0].1;
+                }
+                let width = n.min(256);
                 let atom_k = dtype.tcgen05_k();
                 if a_is_tmem {
                     if a_mn || layout_b || m == 64 {
@@ -903,12 +888,8 @@ impl Products {
                     a_tmem_cols = Some(cols);
                 }
                 if let Some(slice) = tmem.slices.get(&idx) {
-                    // Explicit TMEM accumulators support 1-CTA (Layout D M=128 & Layout F M=64),
-                    // single-atom M=128 & Layout B M=64 2-CTA, and wide-N 2-atom M=128 2-CTA (`N ∈ {384, 512}`).
-                    if !slice.gaps.is_empty()
-                        || (layout_b && width != n)
-                        || (paired && width != n && !matches!(n, 384 | 512))
-                    {
+                    // Layout B keeps both column halves within one atom.
+                    if !slice.gaps.is_empty() || (layout_b && width != n) {
                         continue;
                     }
                     tmem_dst = Some(slice.start);
@@ -967,12 +948,8 @@ impl Products {
             };
             let is_ms = matches!(atom.kind, MmaAtomKind::MmaSync);
             let a_align_cap = if !is_ms && a_mn && m > atom.m { atom.m * elem_b } else { 128 };
-            let min_atom_n = if matches!(atom.kind, MmaAtomKind::Tcgen05 { .. }) && cta_group == 2 && n == 384 {
-                128u32
-            } else {
-                atom.n
-            };
-            let b_step_n = if cta_group == 2 { min_atom_n / 2 } else { min_atom_n };
+            let last_atom = (n - 1) % atom.n + 1;
+            let b_step_n = last_atom / u32::from(cta_group);
             let b_align_cap = if !is_ms && b_mn && n > atom.n { b_step_n * elem_b } else { 128 };
 
             cands.push(Cand {
@@ -2198,6 +2175,7 @@ pub(super) fn emit_tmem_drain_vec(
         if loop_end > chunk {
             body.push("mov.u32 %r_tcidx, 0;".into());
             body.push(format!("L_TD_{tag}:"));
+            body.push(".pragma \"nounroll\";".into());
             body.push("add.u32 %r_idx, %r_off, %r_tcidx;".into());
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &refs, "%r_idx");
             emit_tcgen05_wait_ld(body);
@@ -2439,6 +2417,36 @@ pub(super) fn emit_tcgen_wait_flush(
     body.push(format!("L_MMA_WAIT_{tag}:"));
     emit_tmem_role_sync(body, cta_group, ctx)?;
     Ok(())
+}
+
+/// Both operand descriptors of a shared-memory product advance over
+/// the same K steps. Keep the encoded bases live for monotone walks.
+/// Sixteen-byte offsets occupy only the low 14 bits across an entire CTA.
+fn emit_descriptor_walk(
+    body: &mut Vec<String>,
+    base: &str,
+    a_extra: Option<&str>,
+    templates: (u64, u64),
+    offsets: &[(u32, u32)],
+    mut issue: impl FnMut(&mut Vec<String>, u32, &str, &str),
+) {
+    if !offsets.windows(2).all(|p| p[0].0 <= p[1].0 && p[0].1 <= p[1].1) {
+        return emit_smem_desc_u32_step(body, base, a_extra, templates, offsets, issue);
+    }
+    let a_base = if let Some(extra) = a_extra {
+        body.push(format!("add.u32 %r_da_base, {base}, {extra};"));
+        "%r_da_base"
+    } else {
+        base
+    };
+    let (ta, tb) = (templates.0.to_string(), templates.1.to_string());
+    let (mut pa, mut pb) = (None, None);
+    for (step, &(a, b)) in offsets.iter().enumerate() {
+        emit_smem_desc_monotonic_step(body, ("%rd_da", &ta), (a_base, a, pa), ("%r_da", "%rd_tmp"));
+        emit_smem_desc_monotonic_step(body, ("%rd_db", &tb), (base, b, pb), ("%r_db", "%rd_tmp"));
+        issue(body, step as u32, "%rd_da", "%rd_db");
+        (pa, pb) = (Some(a), Some(b));
+    }
 }
 
 /// Flushes deferred Hopper WGMMA group(s) down to `pending` remaining in flight (`0` = drain all).
@@ -2875,8 +2883,7 @@ impl Product {
                 MmaDType::Tf32 => Tcgen05Kind::Tf32,
                 _ => Tcgen05Kind::F16,
             };
-            let n_atoms = tcgen_n_atoms(self.n, self.cta_group == 2)
-                .unwrap_or_else(|| vec![(0, self.atom.n)]);
+            let n_atoms: Vec<_> = tcgen_n_atoms(self.n).collect();
             let defer_here = self.defer_wait && (self.tmem_dst.is_some() || in_fused_loop);
             let mcast = (self.cta_group == 2).then_some("%rh_mcast");
             let tcgen_sub_spec = |column: u32, atom_n: u32| -> (TiledMma, u32, u32) {
@@ -2972,7 +2979,7 @@ impl Product {
                         .step_by(self.atom.k as usize)
                         .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
                         .collect();
-                    emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
+                    emit_descriptor_walk(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
                         }
@@ -3180,7 +3187,7 @@ impl Product {
                     .step_by(self.atom.k as usize)
                     .map(|k| (a_base + a_mat.offset(am, row, k), b_base + self.b.offset(bm, b_col, k)))
                     .collect();
-                emit_smem_desc_u32_step(body, smem_base_reg, a_ex, (a_desc, b_desc), &offs, |body, i, a, b| {
+                emit_descriptor_walk(body, smem_base_reg, a_ex, (a_desc, b_desc), &offs, |body, i, a, b| {
                     let scale_d = i != 0 || self.wgmma_in_place_accum;
                     emit_wgmma_atom(
                         body,
@@ -3296,5 +3303,35 @@ impl Product {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paired_columns_round_trip_through_each_instruction_tail() {
+        let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for n in (16..=facts.max_tmem_columns).step_by(16) {
+            let mut physical = Vec::new();
+            for (offset, width) in tcgen_n_atoms(n) {
+                assert!(width.is_multiple_of(16) && width <= 256);
+                for peer in [0, 1] {
+                    let base = (peer * n + offset) / 2;
+                    physical.extend(base..base + width / 2);
+                }
+            }
+            assert_eq!(physical.len(), n as usize);
+            let (_, _, segments) = tmem_drain_layout_segments(2, 128, n, false);
+            let mut result = vec![None; n as usize];
+            for (src, dst, len) in segments {
+                for col in 0..len {
+                    let slot = &mut result[(dst + col) as usize];
+                    assert!(slot.replace(physical[(src + col) as usize]).is_none());
+                }
+            }
+            assert!(result.into_iter().eq((0..n).map(Some)));
+        }
     }
 }

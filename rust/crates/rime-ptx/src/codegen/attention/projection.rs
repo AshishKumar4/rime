@@ -588,20 +588,20 @@ fn append_attention_registers(
         reg_decls.extend(kf_compute_f32_regs(spec.softcap, spec.keeps_tail()));
     }
     if uses_hopper_bwd {
-        preds.extend(["%p_in_row", "%p_whole", "%p_dq_odd"]);
+        preds.extend(["%p_in_row", "%p_whole"]);
         u32s.extend([
             "%r_wg_idx", "%r_h_wrow", "%r_group", "%r_col_lane", "%r_kv_wg_base", "%r_local_k",
             "%r_local_q", "%r_kv_tok0", "%r_kv_tok1", "%r_ds_addr", "%r_dq_addr", "%r_lse_addr",
             "%r_lt_addr", "%r_d_addr", "%r_dq_col_off", "%r_tma_col", "%r_stm_q",
             "%r_stm_k", "%r_stm_base", "%r_q_col_off", "%r_dq_line0", "%r_dq_l0", "%r_dq_y",
-            "%r_dq_y1", "%r_dq_at", "%r_col_base", "%r_row_cur", "%r_col_cur",
+            "%r_dq_at", "%r_col_base", "%r_row_cur", "%r_col_cur",
         ]);
         reg_decls.extend([
             bwd_tma_u64_regs(&["%rd_tma_tmp", "%rd_out"]),
             PtxRegDecl::bank(PtxType::F32, "%f_st_v", spec.block_q / 32),
             PtxRegDecl::named(PtxType::F32, &[
                 "%f_scale", "%f_scale_ln", "%f_l0", "%f_l1", "%f_lt0", "%f_lt1",
-                "%f_dq_s0", "%f_dq_s1", "%f_dq_add0", "%f_dq_add1", "%f_ds_scale",
+                "%f_dq_add0", "%f_dq_add1", "%f_ds_scale",
             ]),
         ]);
     }
