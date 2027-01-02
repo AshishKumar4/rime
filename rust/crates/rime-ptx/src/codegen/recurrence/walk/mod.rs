@@ -571,12 +571,9 @@ impl Part {
         }
     }
 
-    /// Its index among the composite's operands (`operand_parts`), an operand's; or among its results
-    /// (`result_parts`), a result's.
-    fn binding(self, spec: &ChannelWalkSpec, backward: bool) -> u32 {
-        let (operands, results) = (operand_parts(spec, backward), result_parts(spec, backward));
-        let at = operands.iter().position(|part| *part == self).or_else(|| results.iter().position(|part| *part == self));
-        at.expect("a launch's part is the composite's") as u32
+    fn binding(self, parts: &[Part]) -> Result<u32, RecurrencePlanError> {
+        parts.iter().position(|&part| part == self)
+            .and_then(|idx| u32::try_from(idx).ok()).ok_or(RecurrencePlanError::InvalidDimensions)
     }
 
     fn buffer(self, spec: &ChannelWalkSpec, layout: &WalkLayout) -> FormalBufferSpec {
@@ -936,13 +933,15 @@ fn plan_stage(
     let mut abi = crate::codegen::recurrence::KernelAbiBuilder::default();
     let mut operands = Vec::new();
     let mut results = Vec::new();
+    let args = operand_parts(spec, backward);
+    let rets = result_parts(spec, backward);
     for part in &buffers.args {
         abi.push_device_arg(part.param(), part.buffer(spec, layout));
-        operands.push(part.binding(spec, backward));
+        operands.push(part.binding(&args)?);
     }
     for part in &buffers.rets {
         abi.push_ret(part.param(), part.buffer(spec, layout));
-        results.push(part.binding(spec, backward));
+        results.push(part.binding(&rets)?);
     }
     let mut scratch_bindings = Vec::new();
     for (buffer, writes) in &buffers.scratch {

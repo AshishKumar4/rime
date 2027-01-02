@@ -2400,10 +2400,10 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     let vec_bytes = if mixed.is_some() { elem_bytes * 4 } else {
         blackwell_smem_coalesced_vec_bytes(out_dtype, add_in.is_some(), sub_bytes)
     };
-    let is_narrow_add_any =
-        add_in.is_some() && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16);
-    let is_narrow_add_v4 = is_narrow_add_any && vec_bytes == 16;
-    let is_narrow_add = is_narrow_add_any && vec_bytes == 8;
+    let narrow = add_in.filter(|_| matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16))
+        .map(|side| (side.ptr(), out_dtype == GemmOutputDType::Bf16));
+    let narrow_pair = narrow.filter(|_| vec_bytes == 8);
+    let is_narrow_add = narrow_pair.is_some();
     let vecs = (sub_elems * elem_bytes) / vec_bytes; // 2, 4, or 8
     let v_shift = vecs.trailing_zeros(); // 1, 2, or 3
     let rows_per_pass = 32 / vecs; // 16, 8, or 4
@@ -2535,7 +2535,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 } else {
                     for (i, pair) in acc.as_chunks::<2>().0.iter().enumerate() {
                         super::epilogue::emit_unpack_add_f32_pair(
-                            body, side, "", &format!("%r_pk{i}"), pair[0], pair[1],
+                            body, side == GemmOutputDType::Bf16, None, &format!("%r_pk{i}"), *pair, false,
                         );
                     }
                 }
@@ -2550,13 +2550,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 }
                 body.emit(Line::Label(next.to_string()));
             }
-        } else if is_narrow_add_v4 {
-            let add_ptr = add_in.unwrap().ptr();
-            let cvt_pack = if matches!(out_dtype, GemmOutputDType::Bf16) {
-                "cvt.rn.bf16x2.f32"
-            } else {
-                "cvt.rn.f16x2.f32"
-            };
+        } else if let Some((add_ptr, bf16)) = narrow.filter(|_| vec_bytes == 16) {
             let batch = blackwell_narrow_add_v4_batch(n_subs, passes);
             emit_ep_row_base(body);
             body.emit(Line::scalar(Alu::ShlB32, "%r_ep_gv", [vreg_op("%r_off"), imm(3)]));
@@ -2609,30 +2603,21 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                         body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_ep_r"), imm(r_add as u64)]));
                     }
                     emit_smem_pair(body, "%r_lr", "%r_ep_s0", "%r_ep_s1");
-                    body.push(format!(
-                        "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s0];",
-                        scratch8[0], scratch8[1], scratch8[2], scratch8[3]
-                    ));
-                    body.push(format!(
-                        "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s1];",
-                        scratch8[4], scratch8[5], scratch8[6], scratch8[7]
-                    ));
-                    let p0 = (k as usize) * 4;
-                    let pred = format!("@%p_ep_ok{k} ");
-                    for p in 0..4usize {
-                        let w = format!("%r_pk{}", p0 + p);
-                        crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
-                            body, out_dtype, &pred, &w, scratch8[2 * p], scratch8[2 * p + 1],
-                        );
-                        body.push(format!(
-                            "{pred}{cvt_pack} {w}, {}, {};",
-                            scratch8[2 * p + 1], scratch8[2 * p]
-                        ));
+                    let pred = format!("%p_ep_ok{k}");
+                    for (block, address) in scratch8.as_chunks::<4>().0.iter().zip(["%r_ep_s0", "%r_ep_s1"]) {
+                        body.emit(Line::guarded(&pred, false, Typed::Load {
+                            space: ins::Space::Shared, ty: PtxTy::F32,
+                            dst: block.map(Into::into).to_vec(), addr: address.into(),
+                        }));
                     }
-                    body.push(format!(
-                        "{pred}st.global.v4.b32 [%rd_ep_ptr{k}], {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}};",
-                        p0 + 1, p0 + 2, p0 + 3
-                    ));
+                    let words = super::epilogue::reg_quad("%r_pk", k * 4);
+                    for (word, &pair) in words.iter().zip(scratch8.as_chunks::<2>().0) {
+                        super::epilogue::emit_unpack_add_f32_pair(body, bf16, Some(&pred), word, pair, true);
+                    }
+                    body.emit(Line::guarded(&pred, false, Typed::Store {
+                        space: ins::Space::Global, ty: PtxTy::B32,
+                        src: words.iter().map(|w| vreg_op(w)).collect(), addr: format!("%rd_ep_ptr{k}").as_str().into(),
+                    }));
                 }
             }
         } else {
@@ -2690,12 +2675,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                             body.push(format!("add.u64 %rd_acc_ptr{k}, {}, %rd_ep_off;", add.ptr()));
                         }
                     }
-                    if is_narrow_add {
-                        let pack_op = match out_dtype {
-                            GemmOutputDType::Bf16 => "cvt.rn.bf16x2.f32",
-                            GemmOutputDType::F16 => "cvt.rn.f16x2.f32",
-                            _ => unreachable!(),
-                        };
+                    if let Some((_, bf16)) = narrow_pair {
                         let f_groups: [[String; 4]; 4] = if batch == 4 {
                             std::array::from_fn(|k| {
                                 std::array::from_fn(|i| slice[k * 4 + i].clone())
@@ -2719,16 +2699,13 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                             body.emit(Line::guarded(&format!("%p_ep_ok{k}"), false, Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![format!("%r_pk{p}").into(), format!("%r_pk{}", p + 1).into()], addr: ins::Addr::from(format!("%rd_acc_ptr{k}").as_str()) }));
                         }
                         for (k, fg) in f_groups.iter().enumerate().take(batch as usize) {
-                            let pred = format!("@%p_ep_ok{k} ");
-                            let (w0, w1) = (format!("%r_pk{}", k * 2), format!("%r_pk{}", k * 2 + 1));
-                            crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
-                                body, out_dtype, &pred, &w0, &fg[0], &fg[1],
-                            );
-                            body.push(format!("{pred}{pack_op} {w0}, {}, {};", fg[1], fg[0]));
-                            crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
-                                body, out_dtype, &pred, &w1, &fg[2], &fg[3],
-                            );
-                            body.push(format!("{pred}{pack_op} {w1}, {}, {};", fg[3], fg[2]));
+                            let pred = format!("%p_ep_ok{k}");
+                            for (p, pair) in fg.as_chunks::<2>().0.iter().enumerate() {
+                                let word = format!("%r_pk{}", k * 2 + p);
+                                super::epilogue::emit_unpack_add_f32_pair(
+                                    body, bf16, Some(&pred), &word, pair.each_ref().map(String::as_str), true,
+                                );
+                            }
                         }
                         for k in 0..batch as usize {
                             let p = k * 2;
@@ -2836,26 +2813,18 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                     body.emit(Line::scalar(Alu::ShlB32, "%r_tmp", [vreg_op("%r_off"), imm(vec_shift as u64)]));
                     body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_off", [vreg_op("%r_tmp")]));
                     body.emit(Line::scalar(Alu::AddU64, ptr_reg, [vreg_op(ptr_reg), vreg_op("%rd_ep_off")]));
-                    if is_narrow_add {
-                        let add_ptr = add_in.expect("narrow_add requires add_in").ptr();
-                        let pack_op = match out_dtype {
-                            GemmOutputDType::Bf16 => "cvt.rn.bf16x2.f32",
-                            GemmOutputDType::F16 => "cvt.rn.f16x2.f32",
-                            _ => unreachable!(),
-                        };
+                    if let Some((add_ptr, bf16)) = narrow_pair {
                         body.emit(Line::scalar(Alu::SubU64, "%rd_acc_ptr0", [vreg_op(ptr_reg), vreg_op(out_ptr)]));
                         body.emit(Line::scalar(Alu::AddU64, "%rd_acc_ptr0", [vreg_op(add_ptr), vreg_op("%rd_acc_ptr0")]));
                         body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_qenc".into(), "%f_qheld".into(), "%f_qheld6".into(), "%f_qsc".into()], addr: ins::Addr::from("%r_tcol") }));
                         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_pk0".into(), "%r_pk1".into()], addr: ins::Addr::from("%rd_acc_ptr0") }));
-                        crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
-                            body, out_dtype, "", "%r_pk0", "%f_qenc", "%f_qheld",
-                        );
-                        body.push(format!("{pack_op} %r_pk0, %f_qheld, %f_qenc;"));
-                        crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
-                            body, out_dtype, "", "%r_pk1", "%f_qheld6", "%f_qsc",
-                        );
-                        body.push(format!("{pack_op} %r_pk1, %f_qsc, %f_qheld6;"));
-                        body.push(format!("st.global.v2.b32 [{ptr_reg}], {{%r_pk0, %r_pk1}};"));
+                        for (word, pair) in [("%r_pk0", ["%f_qenc", "%f_qheld"]), ("%r_pk1", ["%f_qheld6", "%f_qsc"])] {
+                            super::epilogue::emit_unpack_add_f32_pair(body, bf16, None, word, pair, true);
+                        }
+                        body.emit(Line::instruction(Typed::Store {
+                            space: ins::Space::Global, ty: PtxTy::B32, addr: ptr_reg.into(),
+                            src: vec![vreg_op("%r_pk0"), vreg_op("%r_pk1")],
+                        }));
                     } else if let Some(add) = add_in {
                         body.emit(Line::scalar(Alu::SubU64, "%rd_acc_ptr0", [vreg_op(ptr_reg), vreg_op(out_ptr)]));
                         body.push(format!("add.u64 %rd_acc_ptr0, {}, %rd_acc_ptr0;", add.ptr()));
@@ -3685,31 +3654,28 @@ where
 /// barrier, including when a separate peer relay is also necessary.
 #[derive(Clone, Copy)]
 struct StageArrivals {
-    full_scope: cute::Scope,
+    cluster_wait: bool,
     relay: bool,
     copies_land_async: bool,
 }
 
 impl StageArrivals {
     fn new(plan: GemmLaunchPlan, direct: bool, copies_land_async: bool) -> Self {
-        let full_scope = if direct || plan.blackwell_a_mcast_peers() > 1 {
-            cute::Scope::Cluster
-        } else {
-            cute::Scope::Cta
-        };
-        Self { full_scope, relay: plan.uses_cta_group_2 && !direct, copies_land_async }
+        Self {
+            cluster_wait: direct || plan.blackwell_a_mcast_peers() > 1,
+            relay: plan.uses_cta_group_2 && !direct, copies_land_async,
+        }
     }
 
     fn wait(self, body: &mut Vec<String>, tag: &str, peer: bool) {
         body.emit(Line::scalar(Alu::ShlB32, "%r_boff", [vreg_op("%r_stage"), imm(3)]));
         let mut poll = |bar: &str, label: &str, scope| {
             body.emit(Line::scalar(Alu::AddU32, "%r_bar", [vreg_op(bar), vreg_op("%r_boff")]));
-            cute::emit_mbar_try_wait_spin(body, label, "%p_wait", "%r_bar", "%r_par", scope)
-                .expect("shared stages use CTA or cluster barriers");
+            cute::schedule::builder::emit_mbar_wait(body, label, "%p_wait", "%r_bar", vreg_op("%r_par"), scope);
         };
-        poll("%r_full_bars", &format!("L_MMA_SPIN_F{tag}"), self.full_scope);
+        poll("%r_full_bars", &format!("L_MMA_SPIN_F{tag}"), self.cluster_wait);
         if self.relay && !peer {
-            poll("%r_pfull_bars", &format!("L_MMA_SPIN_PF{tag}"), cute::Scope::Cluster);
+            poll("%r_pfull_bars", &format!("L_MMA_SPIN_PF{tag}"), true);
         }
         if self.copies_land_async {
             // Bridge completed cp.async writes from the generic proxy.
@@ -7132,8 +7098,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 }
             }
         };
-        if mn_paired_tail {
-            let (a, b) = mn_major.expect("mn_paired_tail requires mn_major");
+        if let Some((a, b)) = mn_major.filter(|_| mn_paired_tail) {
             body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op("%r_t"), imm(tile_k as u64)]));
             body.emit(Line::scalar(Alu::SetpGtU32, "%p_k_in", [vreg_op("%r_tmp"), vreg_op("%r_send")]));
             body.emit(Line::guarded("%p_k_in", false, Typed::Bra { target: "L_TMA_PAIR_TAIL".into() }));

@@ -1869,7 +1869,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     let tmem_chunk: u32 = ep_rows.min(16);
     let ep_passes = tile_m / ep_rows;
     let ep_ptrs = (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr);
-    let sums_rows = hooked.as_ref().is_some_and(|h| h.program.sums_rows());
+    let row_hook = hooked.as_ref().filter(|h| h.program.sums_rows());
     let can_vec16 = was_a_epilogue_supports_vec16(
         req,
         spec.epilogue_scales.has_b_column_scales,
@@ -1877,7 +1877,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     );
     // Plain unhooked BF16/F16 outputs convert F32 -> BF16/F16 in registers before the 2 B/elem
     // SMEM transpose, halving epilogue SMEM bytes & bandwidth when `ep_elem_bytes == 2`.
-    let can_b16_transpose = cfg.ep_elem_bytes == 2 && can_vec16 && !is_gated && !sums_rows;
+    let can_b16_transpose = cfg.ep_elem_bytes == 2 && can_vec16 && !is_gated && row_hook.is_none();
     let b16_cvt = if matches!(req.output_dtype, GemmOutputDType::Bf16) {
         "cvt.rn.bf16.f32"
     } else {
@@ -1950,8 +1950,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
             body.emit(Line::scalar(Alu::AddU32, "%r_arow_cur", [vreg_op("%r_arow"), imm(m_base as u64)]));
         }
 
-        if sums_rows {
-            let h = hooked.as_ref().expect("sums_rows implies hooked");
+        if let Some(h) = row_hook {
             body.push(format!("setp.lt.u32 %p_v, %r_tid, {ep_rows};"));
             body.emit(Line::guarded("%p_v", true, Typed::Bra { target: format!("L_EP_SUM_DONE_{ptag}") }));
             body.emit(Line::scalar(Alu::AddU32, "%r_grow", [vreg_op("%r_arow_cur"), vreg_op("%r_tid")]));
@@ -2230,7 +2229,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
 pub(crate) fn build_tcgen05_block_scaled_was_a(
     spec: GroupedGemmSpec, plan: GemmLaunchPlan, facts: NvidiaTargetFacts,
     kernel_name: String, params: Vec<PtxParam>, call: GroupedCall<'_>,
-) -> PtxKernel {
+) -> Result<PtxKernel, GemmPlanError> {
     let (bg, req) = (call.bank_group(), spec.req);
     let parted = spec.b_parts == 2;
     let is_fp4 = req.dtype.is_block_scaled_fp4();
@@ -2266,14 +2265,12 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         spec.epilogue_scales.has_b_column_scales || call.hooks.epilogue.is_some(),
     );
     let (w_off, x_off, sfa_off, sfb_off, stage_stride, sf_slots) =
-        super::plan::block_scaled_was_a_stage_layout(req.dtype, local_m, tile_k)
-            .expect("planned block-scaled W-as-A stage fits SMEM");
+        super::plan::block_scaled_was_a_stage_layout(req.dtype, local_m, tile_k)?;
     debug_assert_eq!(stage_stride, plan.stage_stride_bytes);
     let (ep_rows, ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes) =
         super::plan::block_scaled_was_a_resolved_layout(
             tile_m, stages, stage_stride, req.groups, plan.tmem_columns, cta_group, ep_elem, facts,
-        )
-        .expect("planned block-scaled W-as-A trailer fits SMEM");
+        )?;
     let ring_bytes = stages * stage_stride;
     debug_assert_eq!(ring_bytes + trailer_bytes, plan.smem_bytes);
     let ep_off = ring_bytes + ep_rel;
@@ -2994,5 +2991,5 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_bcol_loc"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_tmap_w1", "%rd_sfb1_all"]));
     }
-    finish_was_a_kernel(kernel_name, params, plan, ctas_per_sm, call, reg_decls, body)
+    Ok(finish_was_a_kernel(kernel_name, params, plan, ctas_per_sm, call, reg_decls, body))
 }

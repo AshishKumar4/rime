@@ -1212,14 +1212,14 @@ fn build_row_norm_bwd_tiled_program(
 
     // Helper: read saved stats (`mean`, `msq`, `inv`, `mult`) — column-invariant, hoisted per row.
     let read_stats = |b: &mut Builder, sides: &mut Vec<usize>, need_mean: bool| -> Result<(Option<Value>, Option<Value>, Value, Value), HookError> {
-        let (mean, msq, inv) = if is_ln {
+        let (mean, msq, inv) = if let Some(stat1) = stat1_arg {
             let mean_v = if need_mean {
                 sides.push(stat0_arg);
                 Some(b.side(HookDtype::F32, Index::ROW)?)
             } else {
                 None
             };
-            sides.push(stat1_arg.expect("LN stat1"));
+            sides.push(stat1);
             let msq_v = b.side(HookDtype::F32, Index::ROW)?;
             let inv_v = b.unary(Unary::Rsqrt, msq_v)?;
             (mean_v, Some(msq_v), inv_v)
@@ -1244,10 +1244,7 @@ fn build_row_norm_bwd_tiled_program(
         xhat: Value,
         xhat_raw: Value,
         m: Value,
-        x_raw: Option<Value>,
-        gate_val: Option<Value>,
-        gact: Option<Value>,
-        gslope: Option<Value>,
+        before: Option<[Value; 4]>,
         dg_after: Option<Value>,
     }
     let build_col_terms = |b: &mut Builder,
@@ -1260,22 +1257,20 @@ fn build_row_norm_bwd_tiled_program(
         let mut val = b.side(io_dt, Index::ELEMENT)?;
         let mut dy = read_cotangent(b, sides)?;
         let w_opt = read_weight(b, sides)?;
-        let mut x_raw = None;
-        let mut gate_val = None;
-        let mut gact = None;
-        let mut gslope = None;
-        if let Some(gi) = gate_arg {
+        let (before, after) = if let Some(gi) = gate_arg {
             sides.push(gi);
             let g = b.side(g_dt, Index::ELEMENT)?;
             let (ga, gs) = build_gate_act_and_slope(b, g, spec.gate_activation, spec.accurate)?;
-            gate_val = Some(g);
-            gact = Some(ga);
-            gslope = Some(gs);
             if spec.gate_form.is_gate_first() {
-                x_raw = Some(val);
-                val = b.binary(Binary::Mul, val, ga)?;
+                let raw = val;
+                val = b.binary(Binary::Mul, raw, ga)?;
+                (Some([raw, g, ga, gs]), None)
+            } else {
+                (None, Some((ga, gs)))
             }
-        }
+        } else {
+            (None, None)
+        };
         if let Some(mn) = mean {
             val = b.binary(Binary::Sub, val, mn)?;
         }
@@ -1308,11 +1303,11 @@ fn build_row_norm_bwd_tiled_program(
                 let bv = b.side(w_dt, wb_index)?;
                 ypre = b.binary(Binary::Add, ypre, bv)?;
             }
-            if is_gated && !spec.gate_form.is_gate_first() {
+            if let Some((act, _)) = after {
                 if spec.gate_form.is_rounded() {
                     ypre = round_if(b, out_dt, ypre)?;
                 }
-                ypre = b.binary(Binary::Mul, ypre, gact.expect("gate act"))?;
+                ypre = b.binary(Binary::Mul, ypre, act)?;
             }
             let mut ep_sides = Vec::with_capacity(ep.sides().len());
             for (side, &arg_idx) in ep.sides().iter().zip(&ep_side_arg_indices) {
@@ -1324,7 +1319,7 @@ fn build_row_norm_bwd_tiled_program(
             dy = b.binary(Binary::Mul, dy, slope)?;
         }
         let mut dg_after = None;
-        if is_gated && !spec.gate_form.is_gate_first() {
+        if let Some((act, slope)) = after {
             let mut ym = if let Some(w) = w_opt {
                 b.binary(Binary::Mul, xhat, w)?
             } else {
@@ -1334,15 +1329,15 @@ fn build_row_norm_bwd_tiled_program(
                 ym = round_if(b, out_dt, ym)?;
             }
             let dg0 = b.binary(Binary::Mul, dy, ym)?;
-            dg_after = Some(b.binary(Binary::Mul, dg0, gslope.expect("gate slope"))?);
-            dy = b.binary(Binary::Mul, dy, gact.expect("gate act"))?;
+            dg_after = Some(b.binary(Binary::Mul, dg0, slope)?);
+            dy = b.binary(Binary::Mul, dy, act)?;
         }
         let m = if let Some(w) = w_opt {
             b.binary(Binary::Mul, dy, w)?
         } else {
             dy
         };
-        Ok(ColTerms { val, dy, xhat, xhat_raw, m, x_raw, gate_val, gact, gslope, dg_after })
+        Ok(ColTerms { val, dy, xhat, xhat_raw, m, before, dg_after })
     };
 
     // Helper: compute `dx` from `(val, m, xhat_raw)` + row reduction stats (`sum0, sum1, cols, inv_cols`).
@@ -1387,7 +1382,7 @@ fn build_row_norm_bwd_tiled_program(
                 };
                 b.binary(Binary::Mul, base, derivative)?
             } else {
-                let msq_v = msq.expect("msq");
+                let msq_v = msq.ok_or(HookError::NoOutput)?;
                 if spec.inverse_rounded {
                     let q = if spec.accurate {
                         b.binary(Binary::Div, inv, msq_v)?
@@ -1450,11 +1445,11 @@ fn build_row_norm_bwd_tiled_program(
             b.output(di_v, HookDtype::F32)?;
         }
         if spec.has_weight {
-            let dw = b.binary(Binary::Mul, dy.expect("dy"), xhat.expect("xhat"))?;
+            let dw = b.binary(Binary::Mul, dy.ok_or(HookError::NoOutput)?, xhat.ok_or(HookError::NoOutput)?)?;
             b.output(dw, HookDtype::F32)?;
         }
         if spec.has_bias {
-            b.output(dy.expect("dy"), HookDtype::F32)?;
+            b.output(dy.ok_or(HookError::NoOutput)?, HookDtype::F32)?;
         }
         if let Some(cot) = ops.cotangent_hook {
             let dx_r = round_if(b, io_dt, dx)?;
@@ -1513,11 +1508,11 @@ fn build_row_norm_bwd_tiled_program(
             if can_single_reg {
                 b.output(t.val, HookDtype::F32)?;
                 b.output(t.dy, HookDtype::F32)?;
-                if is_gated && spec.gate_form.is_gate_first() {
-                    b.output(t.x_raw.expect("gate_first x_raw"), HookDtype::F32)?;
-                    b.output(t.gate_val.expect("gate_first gate"), HookDtype::F32)?;
-                } else if is_gated {
-                    b.output(t.dg_after.expect("gate_after dg"), HookDtype::F32)?;
+                if let Some([raw, gate, _, _]) = t.before {
+                    b.output(raw, HookDtype::F32)?;
+                    b.output(gate, HookDtype::F32)?;
+                } else if let Some(dg) = t.dg_after {
+                    b.output(dg, HookDtype::F32)?;
                 }
             }
             b.finish_projected(&mut pass1_side_indices)
@@ -1556,10 +1551,10 @@ fn build_row_norm_bwd_tiled_program(
         let (mean, msq, inv, mult) = read_stats(&mut b, &mut pass2_side_indices, is_ln)?;
         let t = build_col_terms(&mut b, &mut pass2_side_indices, mean, inv, mult)?;
         let mut dx = build_dx(&mut b, t.val, t.m, t.xhat_raw, msq, inv, mult, sum0, sum1, cols, inv_cols)?;
-        let dg = if is_gated && spec.gate_form.is_gate_first() {
-            let dg0 = b.binary(Binary::Mul, dx, t.x_raw.expect("x_raw"))?;
-            let dg_v = b.binary(Binary::Mul, dg0, t.gslope.expect("gslope"))?;
-            dx = b.binary(Binary::Mul, dx, t.gact.expect("gact"))?;
+        let dg = if let Some([raw, _, act, slope]) = t.before {
+            let dg0 = b.binary(Binary::Mul, dx, raw)?;
+            let dg_v = b.binary(Binary::Mul, dg0, slope)?;
+            dx = b.binary(Binary::Mul, dx, act)?;
             Some(dg_v)
         } else {
             t.dg_after

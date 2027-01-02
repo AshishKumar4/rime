@@ -41,10 +41,6 @@ pub(crate) const fn settle_threads_for(family: ProductPath) -> u32 {
         _ => SETTLE_THREADS,
     }
 }
-/// Size of the `%r_sg_pw` unpacked-word register bank in `StagedRows::emit_settle_read`.
-const PACKING_WORD_REGS: u32 = 32;
-/// Planned Belady slot loads `(slot, word)` and per-element `(slot, shift)` across streams.
-type FixedWordPlan = (Vec<(usize, u32)>, Vec<Vec<(usize, u32)>>);
 /// Arrivals that say a raw slot's rows have come: one for each lane's copies, and one for its notes, which
 /// `cp.async.mbarrier.arrive` does not order (PTX ISA 8.9.1.1).
 const FETCH_ARRIVALS: u32 = 2 * FETCH_LANES;
@@ -197,9 +193,8 @@ fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDe
         // A packed operand's codes, a stream each (`hooked::Packing`), and where each lies in its row's words.
         PtxRegDecl::bank(PtxType::U32, "%r_sg_code", 2),
         PtxRegDecl::named(PtxType::U32, &["%r_sg_g0", "%r_sg_kw", "%r_sg_gw", "%r_sg_in", "%r_sg_wi", "%r_sg_sh"]),
-        // The words a column's codes lie in where a step fixes them (`emit_fixed_words`): one a stream an element
-        // at most, sixteen elements of two streams; and an E2M1 column's pairs (`emit_scaled_e2m1`).
-        PtxRegDecl::bank(PtxType::B32, "%r_sg_pw", PACKING_WORD_REGS),
+        // One packed input word per plane of a lane-wise fragment.
+        PtxRegDecl::bank(PtxType::B32, "%r_sg_pw", 2),
         PtxRegDecl::named(PtxType::B32, &["%r_sg_pa", "%r_sg_pb", "%r_sg_ps", "%r_sg_pk", "%r_sg_pz"]),
         PtxRegDecl::named(PtxType::B8, &["%b8_sg0", "%b8_sg1", "%b8_sg2", "%b8_sg3"]),
         PtxRegDecl::bank(PtxType::B16, "%rs_sg_h", 2),
@@ -960,14 +955,6 @@ impl StagedRows<'_> {
             let atom_groups = place.atom_bytes / group_bytes;
             let group_raw_bytes = packing.words * 4;
             let total_items = self.rows * groups_per_row;
-            let group_places: Vec<Vec<Vec<(u32, u32)>>> = (0..pieces_per_group as usize)
-                .map(|ci| {
-                    let base = (ci as u32) * elements;
-                    (base..base + elements)
-                        .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
-                        .collect()
-                })
-                .collect();
             body.emit(Line::scalar(Alu::MovU32, "%r_sg_p", [vreg_op(thread)]));
             body.emit(Line::Label(format!("L_SETTLE_{tag}")));
             body.push(format!("setp.ge.u32 %p_sg_end, %r_sg_p, {total_items};"));
@@ -1013,9 +1000,9 @@ impl StagedRows<'_> {
             if let Some(scaled) = scaled {
                 emit_scaled_e2m1_scale(body, &read.hooked.register(scaled.scale), scaled);
             }
-            let mut word_slots: [Option<u32>; PACKING_WORD_REGS as usize] = [None; PACKING_WORD_REGS as usize];
+            let mut words = std::collections::BTreeSet::new();
             for pc in 0..pieces_per_group {
-                let col_codes = self.emit_cached_fixed_words(body, &group_places, pc as usize, &mut word_slots);
+                let col_codes = Self::emit_fixed_words(body, packing, self.raw, pc * elements, elements, &mut words);
                 Self::emit_fixed_packed_piece(
                     body, &col_codes, read, packing, placed, elements, scaled, &lanes, element_row,
                     &held, "%r_sg_kw", pc * elements,
@@ -1036,22 +1023,7 @@ impl StagedRows<'_> {
         }
         self.emit_each_row(body, stage, thread);
         self.emit_row_place(body, coords.step, k);
-        // Precompute `(word, shift)` per column across the step for optimal Belady register reuse
-        // over `%r_sg_pw0..PACKING_WORD_REGS`, keeping peak live registers bounded with no `packing.words` cap.
-        let total_cols = (depths / elements) as usize;
-        let step_places: Vec<Vec<Vec<(u32, u32)>>> = if fixed {
-            (0..total_cols)
-                .map(|ci| {
-                    let base = (ci as u32) * elements;
-                    (base..base + elements)
-                        .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
-                        .collect()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut word_slots: [Option<u32>; PACKING_WORD_REGS as usize] = [None; PACKING_WORD_REGS as usize];
+        let mut words = std::collections::BTreeSet::new();
         for atom in 0..self.placed_bytes / place.atom_bytes {
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
             let offset = self.at + atom * place.rows * place.atom_bytes;
@@ -1061,7 +1033,6 @@ impl StagedRows<'_> {
             emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
             for column in (0..place.atom_bytes).step_by(16) {
                 let first = (atom * place.atom_bytes + column) / placed_bytes;
-                let col_idx = (first / elements) as usize;
                 let at_group_start = !reuse_group || first.is_multiple_of(group);
                 if at_group_start {
                     body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {first};"));
@@ -1080,7 +1051,7 @@ impl StagedRows<'_> {
                     }
                 }
                 if fixed {
-                    let col_codes = self.emit_cached_fixed_words(body, &step_places, col_idx, &mut word_slots);
+                    let col_codes = Self::emit_fixed_words(body, packing, self.raw, first, elements, &mut words);
                     Self::emit_fixed_packed_piece(
                         body, &col_codes, read, packing, placed, elements, scaled, &lanes,
                         element_row, &held, "%r_sg_k0", first,
@@ -1122,68 +1093,26 @@ impl StagedRows<'_> {
         self.emit_row_done(body, settle_threads);
     }
 
-    /// Plans Belady farthest-next-use `%r_sg_pw*` slot fills for column `col_idx`, returning the
-    /// `(slot, word)` loads to emit and each element's `(slot, shift)` across streams.
-    fn plan_fixed_word_loads(
-        step_places: &[Vec<Vec<(u32, u32)>>],
-        col_idx: usize,
-        slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
-    ) -> FixedWordPlan {
-        let mut needed: Vec<u32> = step_places[col_idx].iter().flatten().map(|&(w, _)| w).collect();
-        needed.sort_unstable();
-        needed.dedup();
-        let next_use = |word: u32| -> usize {
-            (col_idx..step_places.len())
-                .find(|&ci| step_places[ci].iter().flatten().any(|&(w, _)| w == word))
-                .unwrap_or(usize::MAX)
-        };
-        let mut loads = Vec::new();
-        for word in needed {
-            if slots.contains(&Some(word)) {
-                continue;
-            }
-            let slot = slots.iter().position(Option::is_none).unwrap_or_else(|| {
-                slots
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|&(_, w)| w.map_or(usize::MAX, next_use))
-                    .map_or(0, |(idx, _)| idx)
-            });
-            slots[slot] = Some(word);
-            loads.push((slot, word));
-        }
-        let mapped = step_places[col_idx]
-            .iter()
-            .map(|streams| {
-                streams
-                    .iter()
-                    .map(|&(word, shift)| {
-                        let slot = slots.iter().position(|&w| w == Some(word)).expect("word loaded into cache");
-                        (slot, shift)
-                    })
-                    .collect()
-            })
-            .collect();
-        (loads, mapped)
-    }
-
-    /// Ensures every packed word referenced by column `col_idx` is loaded in `%r_sg_pw*`, reusing
-    /// live words across columns and evicting the dead or farthest-next-use word when all slots fill.
-    fn emit_cached_fixed_words(
-        &self,
-        body: &mut Vec<String>,
-        step_places: &[Vec<Vec<(u32, u32)>>],
-        col_idx: usize,
-        slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
+    /// Give each referenced word one virtual register. Its first use
+    /// issues the load and the allocator can recycle the register at
+    /// its last use. No column can evict a word it is about to consume.
+    fn emit_fixed_words(
+        body: &mut impl ins::EmitPtx, packing: Packing, raw: u32,
+        first: u32, elements: u32, loaded: &mut std::collections::BTreeSet<u32>,
     ) -> Vec<Vec<(String, u32)>> {
-        let (loads, mapped) = Self::plan_fixed_word_loads(step_places, col_idx, slots);
-        for (slot, word) in loads {
-            body.push(format!("ld.shared.b32 %r_sg_pw{slot}, {};", at("%r_sg_slot", self.raw + 4 * word)));
-        }
-        mapped
-            .into_iter()
-            .map(|streams| streams.into_iter().map(|(slot, shift)| (format!("%r_sg_pw{slot}"), shift)).collect())
-            .collect()
+        (first..first + elements).map(|depth| {
+            packing.planes().map(|plane| {
+                let (word, shift) = fixed_code(packing, plane, depth);
+                let name = format!("%r_sg_word{word}");
+                if loaded.insert(word) {
+                    body.emit(Line::instruction(Typed::Load {
+                        space: ins::Space::Shared, ty: PtxTy::B32, dst: vec![name.clone().into()],
+                        addr: ("%r_sg_slot", raw + 4 * word).into(),
+                    }));
+                }
+                (name, shift)
+            }).collect()
+        }).collect()
     }
 
     /// The place of row `%r_sg_row` in the operand, clamped within it, in `%r_sg_rrow`, and whether the operand
@@ -2332,6 +2261,13 @@ impl<'a> Staging<'a> {
             .filter_map(|(rows, _)| rows.read)
             .map(|read| read_words(read.stored, self.dtype).max(1))
             .max();
+        let mut kernels = kernels;
+        if let Some(count) = self.operands.iter()
+            .filter(|(rows, _)| rows.read.is_some_and(|r| matches!(r.stored, Stored::Packed(_))))
+            .map(|(rows, _)| rows.row_bytes.div_ceil(4)).max()
+        {
+            kernels.push(PtxRegDecl::bank(PtxType::B32, "%r_sg_word", count));
+        }
         match words {
             Some(words) => with_read_registers(with_staging_registers(kernels), words),
             None => with_staging_registers(kernels),
@@ -3086,19 +3022,21 @@ mod tests {
                 };
                 staging.add_k_minor("%rd_op", direct, rows, at, swizzle, "B", Some(read));
                 if packing == window && tile_k == 128 && rows == 64 && step == 0 {
-                    let step_places: Vec<Vec<Vec<(u32, u32)>>> = (0..16usize)
-                        .map(|ci| {
-                            let base = (ci as u32) * 8;
-                            (base..base + 8)
-                                .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
-                                .collect()
-                        })
-                        .collect();
-                    let mut slots = [None; PACKING_WORD_REGS as usize];
-                    let pw_loads: usize = (0..16usize)
-                        .map(|ci| StagedRows::plan_fixed_word_loads(&step_places, ci, &mut slots).0.len())
-                        .sum();
-                    assert_eq!(pw_loads, 48, "48-word window must load each unique word once, got {pw_loads}");
+                    let mut ops: Vec<Line> = Vec::new();
+                    let mut loaded = std::collections::BTreeSet::new();
+                    for start in (0..tile_k).step_by(8) {
+                        let codes = StagedRows::emit_fixed_words(&mut ops, packing, 0, start, 8, &mut loaded);
+                        for (i, row) in codes.iter().enumerate() {
+                            assert_eq!(row.len(), streams);
+                            for ((_, shift), plane) in row.iter().zip(packing.planes()) {
+                                let (word, bit) = fixed_code(packing, plane, start + i as u32);
+                                assert!(loaded.contains(&word));
+                                assert_eq!(*shift, bit);
+                            }
+                        }
+                    }
+                    assert_eq!(ops.len(), 48);
+                    assert_eq!(loaded, (0..48).collect());
                 }
                 let got = stage_at(&staging, (step, 0), size, &bytes, &[0; M as usize], (DEPTH, 16));
                 let atom_bytes = stage_atom_bytes(MmaDType::Bf16, swizzle, tile_k);

@@ -3871,15 +3871,23 @@ fn emit_prologue_row_loop(
     ]);
 }
 
-/// Derived fast-path geometry `(chunks_64, rot_groups_64, interleaved, first_col)` for single-pass
-/// hoisted-weight `emit_query_prologue`: 16-bit `D ∈ {64, 128, 192, 256}` with `query_norm` and
-/// optional 64-col-aligned `half` or `interleaved` RoPE (`<= 8` floats/lane).
-fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<(u32, u32, bool, u32)> {
+/// One warp holds two 16-bit values per lane for each complete 64-column
+/// group. The activation and its register declarations share the same split.
+struct QueryGroups {
+    prologue: QueryPrologue,
+    eps: u32,
+    chunks: u32,
+    rot_groups: u32,
+    interleaved: bool,
+    first: u32,
+}
+
+fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<QueryGroups> {
     let prologue = spec.surface.query_prologue?;
-    prologue.norm_eps?;
+    let eps = prologue.norm_eps?;
     let elem = spec.dtype.checked_tile_bytes(1)?;
     let d = spec.head_dim;
-    if elem != 2 || d == 0 || d > 256 || !d.is_multiple_of(64) {
+    if elem != 2 || d == 0 || !d.is_multiple_of(64) {
         return None;
     }
     let (rot_groups, interleaved, first) = match prologue.rope {
@@ -3892,7 +3900,7 @@ fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<(u32, u32, boo
             (rope.rotary_dim / 64, rope.interleaved, start)
         }
     };
-    Some((d / 64, rot_groups, interleaved, first))
+    Some(QueryGroups { prologue, eps, chunks: d / 64, rot_groups, interleaved, first })
 }
 
 fn emit_query_prologue_fast(
@@ -3901,10 +3909,8 @@ fn emit_query_prologue_fast(
     (tile, layout): (&str, QueryTile),
     loop_cfg: (u32, Option<&str>, &str, u32),
     tag: &str,
-    (chunks, rot_groups, interleaved, first): (u32, u32, bool, u32),
+    QueryGroups { prologue, eps, chunks, rot_groups, interleaved, first }: QueryGroups,
 ) {
-    let prologue = spec.surface.query_prologue.expect("fast prologue requires query_prologue");
-    let eps = prologue.norm_eps.expect("fast prologue requires norm_eps");
     let d = spec.head_dim;
     let rot_start_blk = first / 64;
     let rot_end_blk = rot_start_blk + rot_groups;
@@ -4252,7 +4258,7 @@ pub(crate) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl>
         PtxRegDecl::named(PtxType::U64, &["%rd_pl_row", "%rd_pl_ptr", "%rd_pl_w", "%rd_pl_cs", "%rd_pl_cos", "%rd_pl_qout", "%rd_pl_cos_base", "%rd_pl_sin_base"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_pl_in", "%p_pl_loop", "%p_pl_skip"]),
     ];
-    if let Some((chunks, rot_groups, _, _)) = fast_query_prologue_cfg(spec) {
+    if let Some(QueryGroups { chunks, rot_groups, .. }) = fast_query_prologue_cfg(spec) {
         decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pl_w", 2 * chunks));
         decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pl_x", 2 * chunks));
         decls.push(PtxRegDecl::bank(PtxType::U32, "%r_pl_a", 2 * chunks));

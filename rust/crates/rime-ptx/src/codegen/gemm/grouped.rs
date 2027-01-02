@@ -1399,40 +1399,39 @@ fn build_gmm_hopper(
                     && req.accumulate
                     && matches!(req.output_dtype, GemmOutputDType::F32);
                 let phase_a_acc = if gmm_coalesced_acc { None } else { acc_in_ptr };
-                let pure_single_only = hooked.as_ref().is_some_and(Hooked::is_pure_single_output)
-                    && !spec.epilogue_scales.has_input_scales()
-                    && (is_gated || phase_a_acc.is_none());
+                let single = hooked.as_ref().filter(|hook| hook.is_pure_single_output()
+                    && !spec.epilogue_scales.has_input_scales() && (is_gated || phase_a_acc.is_none()));
                 let needs_elem_ep = hooked.is_some()
                     || phase_a_acc.is_some()
                     || (!is_gated
                         && (!matches!(req.epilogue, GemmEpilogue::Plain)
                             || spec.epilogue_scales.has_input_scales()));
-                let plain_acc_pair = phase_a_acc.is_some()
-                    && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                let plain_acc_pair = phase_a_acc.filter(|_|
+                    crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
                         req,
                         is_gated,
                         hooked.is_some(),
                         spec.epilogue_scales,
-                    );
+                    ));
                 let ep_groups = ep.cols / 8;
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_ep_row", [vreg_op("%r_cwg"), imm(64), vreg_op("%r_arow")]));
                 for s in 0..ep.subtiles {
                     let g_start = s * ep_groups;
-                    if plain_acc_pair {
+                    if let Some(acc) = plain_acc_pair {
                         crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
                             body,
                             g_start,
                             ep_groups,
                             req.output_dtype,
                             spec.epilogue_scales.has_tensor_scale(),
-                            phase_a_acc.expect("accumulate requires acc_in_ptr"),
+                            acc,
                             (s0, s1),
                             "HGPA",
                         );
-                    } else if pure_single_only {
+                    } else if let Some(hook) = single {
                         emit_hopper_pure_single_subtile(
                             body,
-                            hooked.as_ref().unwrap(),
+                            hook,
                             g_start,
                             ep_groups,
                             is_gated.then_some(eff_groups * 4),
@@ -3534,7 +3533,7 @@ pub fn emit_grouped_gmm_ptx_called(
             build_gmm_weight_only(spec, plan, facts, kernel_name, params, call)
         }
     } else if super::plan::is_block_scaled_tcgen05_was_a(spec.req, plan) {
-        super::weight_only::build_tcgen05_block_scaled_was_a(spec, plan, facts, kernel_name, params, call)
+        super::weight_only::build_tcgen05_block_scaled_was_a(spec, plan, facts, kernel_name, params, call)?
     } else {
         match planned.exec_family {
             ProductPath::Tcgen05 => {
@@ -4985,7 +4984,7 @@ fn build_tgmm_hopper(
             .collect::<Vec<_>>();
         let raw = RawSlots { rows: "%r_tmad_bars", moved: None };
         walk(&mut body, "Z", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
-            let zero = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+            let zero = |body: &mut Vec<String>, kidx: &str, _sbase: &str| {
                 body.emit(Line::scalar(Alu::MadLoU32, "%r_t", [vreg_op(kidx), imm(tile_k as u64), vreg_op("%r_sstart")]));
                 emit_tgmm_rows_past_part(body, tile_k, &loaded, 32);
             };
@@ -5124,19 +5123,18 @@ fn build_tgmm_hopper(
                 && splits == 1
                 && matches!(req.output_dtype, GemmOutputDType::F32);
             let scalar_acc = req.accumulate && splits == 1 && !coalesced_acc;
-            let pure_single_only = hooked.as_ref().is_some_and(Hooked::is_pure_single_output)
-                && !spec.epilogue_scales.has_input_scales()
-                && !scalar_acc;
+            let single = hooked.as_ref().filter(|hook| hook.is_pure_single_output()
+                && !spec.epilogue_scales.has_input_scales() && !scalar_acc);
             let needs_elem_ep = hooked.is_some()
                 || spec.epilogue_scales.has_input_scales()
                 || scalar_acc;
             body.emit(Line::scalar(Alu::MadLoU32, "%r_ep_row", [vreg_op("%r_cwg"), imm(64), vreg_op("%r_nbase")]));
             for s in 0..ep.subtiles {
                 let g_start = s * ep_groups;
-                if pure_single_only {
+                if let Some(hook) = single {
                     emit_hopper_pure_single_subtile(
                         body,
-                        hooked.as_ref().unwrap(),
+                        hook,
                         g_start,
                         ep_groups,
                         None,

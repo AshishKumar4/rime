@@ -3103,29 +3103,30 @@ pub fn emit_epilogue_elem_f32(
 ///
 /// Scratch registers used: `%r_cvt`, `%f_ep_tmp`, `%f_ep_tmp2` (plus `%h0`, `%h1` for `F16`).
 pub(crate) fn emit_unpack_add_f32_pair(
-    body: &mut Vec<String>,
-    out_dtype: GemmOutputDType,
-    pred: &str,
-    word_reg: &str,
-    acc0: &str,
-    acc1: &str,
+    body: &mut impl ins::EmitPtx, bf16: bool, pred: Option<&str>,
+    word: &str, [lo, hi]: [&str; 2], repack: bool,
 ) {
-    match out_dtype {
-        GemmOutputDType::Bf16 => {
-            body.push(format!("{pred}shl.b32 %r_cvt, {word_reg}, 16;"));
-            body.push(format!("{pred}mov.b32 %f_ep_tmp, %r_cvt;"));
-            body.push(format!("{pred}and.b32 %r_cvt, {word_reg}, 0xFFFF0000;"));
-            body.push(format!("{pred}mov.b32 %f_ep_tmp2, %r_cvt;"));
-        }
-        GemmOutputDType::F16 => {
-            body.push(format!("{pred}mov.b32 {{%h0, %h1}}, {word_reg};"));
-            body.push(format!("{pred}cvt.f32.f16 %f_ep_tmp, %h0;"));
-            body.push(format!("{pred}cvt.f32.f16 %f_ep_tmp2, %h1;"));
-        }
-        _ => unreachable!("emit_unpack_add_f32_pair requires Bf16 or F16"),
+    let mut emit = |inst| body.emit(Line::Op {
+        guard: pred.map(|name| ins::Guard { pred: name.into(), negated: false }), inst,
+    });
+    let scalar = |op, dst: &str, srcs| Typed::Scalar { op, dst: dst.into(), srcs };
+    if bf16 {
+        emit(scalar(Alu::ShlB32, "%r_cvt", vec![vreg_op(word), imm(16)]));
+        emit(scalar(Alu::MovB32, "%f_ep_tmp", vec![vreg_op("%r_cvt")]));
+        emit(scalar(Alu::AndB32, "%r_cvt", vec![vreg_op(word), ins::Operand::Imm(ins::Imm::Hex(0xffff0000))]));
+        emit(scalar(Alu::MovB32, "%f_ep_tmp2", vec![vreg_op("%r_cvt")]));
+    } else {
+        emit(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: word.into() });
+        emit(scalar(Alu::CvtF32F16, "%f_ep_tmp", vec![vreg_op("%h0")]));
+        emit(scalar(Alu::CvtF32F16, "%f_ep_tmp2", vec![vreg_op("%h1")]));
     }
-    body.push(format!("{pred}add.f32 {acc0}, {acc0}, %f_ep_tmp;"));
-    body.push(format!("{pred}add.f32 {acc1}, {acc1}, %f_ep_tmp2;"));
+    for (lane, value) in [(lo, "%f_ep_tmp"), (hi, "%f_ep_tmp2")] {
+        emit(scalar(Alu::AddF32, lane, vec![vreg_op(lane), vreg_op(value)]));
+    }
+    if repack {
+        let cast = if bf16 { Alu::CvtBf16x2F32 } else { Alu::CvtF16x2F32 };
+        emit(scalar(cast, word, vec![vreg_op(hi), vreg_op(lo)]));
+    }
 }
 
 /// Register scratch slots for [`emit_aligned_pair_op`] so Hopper (`%r_st0`/`%p_col_ok`/`%b_stm0`)
@@ -3215,7 +3216,7 @@ fn emit_load_add_pair_at(
     match out_dtype {
         GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec![packed_b32.into()], addr: ins::Addr { base: vreg_op(ptr_reg), offset: 0 } }));
-            emit_unpack_add_f32_pair(body, out_dtype, "", packed_b32, val0, val1);
+            emit_unpack_add_f32_pair(body, out_dtype == GemmOutputDType::Bf16, None, packed_b32, [val0, val1], false);
         }
         GemmOutputDType::F32 => {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_ep_tmp".into(), "%f_ep_tmp2".into()], addr: ins::Addr { base: vreg_op(ptr_reg), offset: 0 } }));
@@ -4817,7 +4818,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
         scales,
         ordered_splits,
         vec4,
-        quantized,
+        quantization,
         gated,
         minnctapersm,
         rows_reg,
@@ -4831,7 +4832,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
             scales,
             ordered_splits,
             vec4,
-            req.output_dtype.is_block_quant(),
+            req.output_dtype.is_block_quant().then_some(req),
             req.epilogue.is_gated_packed(),
             None,
             "%r_M",
@@ -4845,7 +4846,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
             GemmEpilogueScales::default(),
             splits,
             vec4,
-            false,
+            None,
             false,
             None,
             "%r_M",
@@ -4859,7 +4860,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
             scales,
             1,
             false,
-            false,
+            None,
             false,
             Some(1),
             "%r_N",
@@ -4868,6 +4869,7 @@ pub(crate) fn build_gemm_split_finish_kernel(
             Some("%r_g"),
         ),
     };
+    let quantized = quantization.is_some();
     let is_tgmm = matches!(mode, SplitFinishMode::Tgmm { .. });
     let is_batched = matches!(mode, SplitFinishMode::Batched { .. });
     let accumulate = req_opt.is_some_and(|r| r.accumulate);
@@ -5212,9 +5214,8 @@ pub(crate) fn build_gemm_split_finish_kernel(
         } else {
             "%f_g".to_string()
         };
-        if quantized {
-            let req = req_opt.expect("quantized finish requires GemmPlanRequest");
-            body.push(format!("mov.f32 %f_qv, {out};"));
+        if let Some(req) = quantization {
+            body.emit(Line::scalar(Alu::MovF32, "%f_qv", [vreg_op(&out)]));
             if exact_iters.is_none() {
                 body.emit(Line::instruction(Typed::Bra { target: "L_FIN_VAL".into() }));
                 body.emit(Line::Label("L_FIN_NO_VAL".into()));
