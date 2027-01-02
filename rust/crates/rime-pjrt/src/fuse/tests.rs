@@ -5740,7 +5740,7 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
                             logical_bytes: compiled.tensors[tensor].shape.bytes() as u64,
                             concrete: Vec::new(),
                         });
-                        (((idx as u64) + 1) << BUF_SHIFT) + u64::from(first)
+                        (((idx as u64) + 1) << BUF_SHIFT) + first
                     }
                 };
                 param_vals.insert(*param, val);

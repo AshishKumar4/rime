@@ -2597,7 +2597,7 @@ mod tests {
             let pool = held.pool.expect("its pool's");
             assert!(held.in_use >= before.in_use + BYTES as u64, "{before:?} then {held:?}");
             assert!(held.peak >= Some(held.in_use) && pool.0 >= held.in_use && pool.1 >= pool.0, "{held:?}");
-            assert!(held.limit >= held.in_use, "{held:?}");
+            assert!(held.limit >= Some(held.in_use), "{held:?}");
         }
 
         /// Elements side by side of an argument, from a byte any tensor may start at, are read where the argument is:

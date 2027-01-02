@@ -89,6 +89,25 @@ fn string(first: *const c_char, count: usize) -> String {
     String::from_utf8(list(first.cast(), count).to_vec()).expect("text")
 }
 
+fn tiled_memory_layout(m2m: &[i64]) -> PJRT_Buffer_MemoryLayout {
+    PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: m2m.as_ptr(),
+                minor_to_major_size: m2m.len(),
+                tile_dims: null(),
+                tile_dim_sizes: null(),
+                num_tiles: 0,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+    }
+}
+
 fn open() -> *mut PJRT_Client {
     let option = |name: &'static str, type_, value, value_size| PJRT_NamedValue {
         struct_size: size_of::<PJRT_NamedValue>(),
@@ -1007,19 +1026,15 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
         destroy.struct_size = size_of::<PJRT_Client_Destroy_Args>();
         destroy.client = create.client;
         assert_eq!(outcome(STATS_API.0.Client_Destroy.unwrap()(&raw mut destroy)), Ok(()));
-
-        // Default Host backend has no configured memory cap: `bytes_limit_is_set` must stay false.
-        let host_client = get!(Client_Create(PJRT_Client_Create_Args {})).client;
-        let host_devs = get!(Client_Devices(PJRT_Client_Devices_Args { client: host_client }));
-        let host_dev = list(host_devs.devices, host_devs.num_devices)[0];
-        let mut host_stats: PJRT_Device_MemoryStats_Args = std::mem::zeroed();
-        host_stats.struct_size = size_of::<PJRT_Device_MemoryStats_Args>();
-        host_stats.device = host_dev;
-        assert_eq!(outcome(API.0.Device_MemoryStats.unwrap()(&raw mut host_stats)), Ok(()));
-        assert!(!host_stats.bytes_limit_is_set);
-        assert_eq!(host_stats.bytes_limit, 0);
-        get!(Client_Destroy(PJRT_Client_Destroy_Args { client: host_client }));
     }
+    // Default Host backend has no configured memory cap: `bytes_limit_is_set` must stay false.
+    let host_client = client();
+    let host_devs = get!(Client_Devices(PJRT_Client_Devices_Args { client: host_client }));
+    let host_dev = list(host_devs.devices, host_devs.num_devices)[0];
+    let host_stats = get!(Device_MemoryStats(PJRT_Device_MemoryStats_Args { device: host_dev }));
+    assert!(!host_stats.bytes_limit_is_set);
+    assert_eq!(host_stats.bytes_limit, 0);
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client: host_client }));
 }
 
 #[test]
@@ -3633,22 +3648,7 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     // Buffer 2: TransferLiteral with column-major [2, 3] layout (`minor_to_major = [0, 1]`).
     let col_major = [1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0];
     let m2m = [0i64, 1];
-    let mut col_layout = PJRT_Buffer_MemoryLayout {
-        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
-        extension_start: null_mut(),
-        value: PJRT_Buffer_MemoryLayout_Value {
-            tiled: PJRT_Buffer_MemoryLayout_Tiled {
-                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
-                extension_start: null_mut(),
-                minor_to_major: m2m.as_ptr(),
-                minor_to_major_size: m2m.len(),
-                tile_dims: null(),
-                tile_dim_sizes: null(),
-                num_tiles: 0,
-            },
-        },
-        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
-    };
+    let mut col_layout = tiled_memory_layout(&m2m);
     let tl2 = get!(AsyncHostToDeviceTransferManager_TransferLiteral(
         PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
             transfer_manager: mgr,
@@ -4407,27 +4407,11 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     }))
     .loaded_executable;
 
-    let tiled_layout = |m2m: &[i64]| PJRT_Buffer_MemoryLayout {
-        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
-        extension_start: null_mut(),
-        value: PJRT_Buffer_MemoryLayout_Value {
-            tiled: PJRT_Buffer_MemoryLayout_Tiled {
-                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
-                extension_start: null_mut(),
-                minor_to_major: m2m.as_ptr(),
-                minor_to_major_size: m2m.len(),
-                tile_dims: null_mut(),
-                tile_dim_sizes: null_mut(),
-                num_tiles: 0,
-            },
-        },
-        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
-    };
     // Upload row-major host `[1, 2, 3; 4, 5, 6]` into a column-major `{0,1}` device buffer.
     let host_in = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     let dims_2x3 = [2i64, 3];
     let col_m2m = [0i64, 1];
-    let col_dev_layout = tiled_layout(&col_m2m);
+    let col_dev_layout = tiled_memory_layout(&col_m2m);
     let in_made = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
         client,
         data: host_in.as_ptr().cast(),
@@ -4479,7 +4463,7 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     // `[2, 8, 4, 10, 6, 12]`.
     assert_eq!(values(out_buf), vec![2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
     let read_with_layout = |m2m: &[i64]| -> [f32; 6] {
-        let host_l = tiled_layout(m2m);
+        let host_l = tiled_memory_layout(m2m);
         let mut out = [0.0f32; 6];
         let rd = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
             src: out_buf,
