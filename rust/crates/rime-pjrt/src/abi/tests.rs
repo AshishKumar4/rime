@@ -1018,6 +1018,21 @@ fn every_code_comes_back() {
 
 #[test]
 fn op_sharding_retains_gspmd_placement_and_subgroup_order() {
+    let client = Client::new(Box::new(Host::new(2)));
+    let code = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xi32>) -> tensor<2xi32>,
+        arg_attrs = [{mhlo.sharding = "{maximal device=1}"}], res_attrs = [{mhlo.sharding = "{manual}"}]}> ({
+      ^bb0(%x: tensor<2xi32>):
+        "func.return"(%x) : (tensor<2xi32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let exec = client.compile(code, &[]).unwrap();
+    let reloaded = client.deserialize(&exec.serialize().unwrap(), None).unwrap();
+    for compiled in [exec.compiled(), reloaded.compiled()] {
+        assert_eq!(Shardings::new(&compiled.splits.0, &compiled.placements.0).messages,
+            [vec![8, 1, 26, 1, 1, 34, 1, 1]]);
+        assert_eq!(Shardings::of_results(&compiled.splits.1, &compiled.placements.1).messages, [vec![8, 4]]);
+    }
     let mut meshes = crate::sharding::Meshes::default();
     meshes.devices = 8;
     let describe = |s| boundary_sharding(None, Some(&meshes.legacy(s, 1).unwrap()));

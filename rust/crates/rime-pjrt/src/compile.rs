@@ -36,7 +36,7 @@ use crate::number::Element;
 use crate::options::{Options, inverse_perm, is_canonical_minor_to_major, major_to_minor, permute_dims, unpermute_dims};
 use crate::partition::{Local, Speeds, partition};
 use crate::program::{Binary, Node, Op, Origin, Param, Program, Shape, Space, Value};
-use crate::sharding::Split;
+use crate::sharding::{Placements, Split};
 
 type BoundPlain = (Plain, Vec<u64>);
 
@@ -524,6 +524,8 @@ pub struct Compiled {
     /// The part of each argument and of each result that each device has, where that is not all of it. All shapes here
     /// are of those parts.
     pub splits: (Vec<Option<Split>>, Vec<Option<Split>>),
+    /// Additional global placement constraints on the caller's signature.
+    pub(crate) placements: (Placements, Placements),
     /// The result that takes over each argument's memory, where one does.
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
@@ -3167,6 +3169,7 @@ fn place(
         outputs,
         results,
         splits,
+        placements: local.placements,
         aliases,
         fingerprint,
         sku: target.sku(),

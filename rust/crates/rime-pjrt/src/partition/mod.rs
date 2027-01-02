@@ -28,7 +28,7 @@ use crate::frames::within;
 use crate::options::Options;
 use crate::number::Element;
 use crate::program::{Composite, Literal, Node, Op, Program, Shape};
-use crate::sharding::{Basis, Grid, Sharding, Split, device, moved};
+use crate::sharding::{Basis, Grid, Placements, Sharding, Split, device, moved, placements};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds};
 
@@ -39,6 +39,7 @@ pub(crate) struct Local {
     pub(crate) speeds: Speeds,
     pub(crate) inputs: Vec<Option<Split>>,
     pub(crate) outputs: Vec<Option<Split>>,
+    pub(crate) placements: (Placements, Placements),
     /// Loops and branches whose condition is the same on all devices because the program says so, by their first body.
     pub(crate) shared: BTreeSet<usize>,
     /// Unannotated inputs of an already partitioned program can differ
@@ -117,15 +118,11 @@ pub(crate) fn partition(
     let hoists = layout.hoists();
     let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
-    // Preserve the caller's coordinates, before any basis changes. The
-    // entry signature carries placement and subgroup kinds that counts
-    // and physical tile offsets alone cannot recover.
-    let main = &mut program.functions[program.main];
-    for (param, original) in main.params.iter_mut().zip(&boundary.params) {
-        param.sharding.clone_from(&original.sharding);
-    }
-    main.results.clone_from(&boundary.results);
-    Ok(Local { program, speeds, inputs, outputs, shared, local_inputs, hoists })
+    let placements = (
+        placements(boundary.params.iter().map(|p| &p.sharding)),
+        placements(boundary.results.iter()),
+    );
+    Ok(Local { program, speeds, inputs, outputs, placements, shared, local_inputs, hoists })
 }
 
 /// A manual region already defines its own per-rank boundary. Native

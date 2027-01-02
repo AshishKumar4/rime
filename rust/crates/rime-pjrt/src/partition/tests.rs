@@ -317,7 +317,9 @@ fn gspmd_boundary_placement_controls_data_and_partitions() {
             }).collect::<Held>();
             let expected = if placement == "{maximal device=1}" { vec![data(1); 2] } else { input.clone() };
             assert_eq!(run(&compiled, &input), expected);
-            assert_eq!(compiled.program.main().results, p.main().results);
+            let local = compiled.program.main();
+            assert!(local.params.iter().all(|p| p.sharding.is_none()));
+            assert!(local.results.iter().all(Option::is_none));
         }
     }
 }

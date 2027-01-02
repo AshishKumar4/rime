@@ -42,7 +42,7 @@ use crate::client::{
 use crate::cluster::{Location, Processes, Store};
 use crate::compile::Target;
 use crate::program::{Shape, Space};
-use crate::sharding::{Sharding, Split};
+use crate::sharding::{Placements, Sharding, Split};
 use crate::{Code, Element, Error};
 
 /// Offline topology description built without a live device client.
@@ -694,14 +694,14 @@ struct Shardings {
 }
 
 impl Shardings {
-    fn new<'a>(splits: &[Option<Split>], decls: impl Iterator<Item = Option<&'a Sharding>>) -> Self {
-        Self::of(splits.iter().zip(decls).map(|(s, d)| boundary_sharding(s.as_ref(), d)).collect())
+    fn new(splits: &[Option<Split>], decls: &Placements) -> Self {
+        Self::of(splits.iter().enumerate().map(|(i, s)| boundary_sharding(s.as_ref(), decls.get(&i))).collect())
     }
 
     /// XLA describes a program with no results as an empty tuple.
-    fn of_results(splits: &[Option<Split>], decls: &[Option<Sharding>]) -> Self {
+    fn of_results(splits: &[Option<Split>], decls: &Placements) -> Self {
         if splits.is_empty() { Self::of(vec![vec![0x08, 2]]) }
-        else { Self::new(splits, decls.iter().map(Option::as_ref)) }
+        else { Self::new(splits, decls) }
     }
 
     fn of(messages: Vec<Vec<u8>>) -> Self {
@@ -1106,11 +1106,9 @@ impl ExecutableHandle {
             kind_sizes: kinds.map(|names| names.iter().map(|name| name.len()).collect()),
             input_layouts: input_layouts.into_iter().map(give_layout).collect(),
             output_layouts: output_layouts.into_iter().map(give_layout).collect(),
-            input_shardings: Shardings::new(
-                &compiled.splits.0, compiled.program.main().params.iter().map(|p| p.sharding.as_ref()),
-            ),
+            input_shardings: Shardings::new(&compiled.splits.0, &compiled.placements.0),
             output_shardings: Shardings::of_results(
-                &compiled.splits.1[..compiled.user_outputs()], &compiled.program.main().results,
+                &compiled.splits.1[..compiled.user_outputs()], &compiled.placements.1,
             ),
             cost_properties: OnceLock::new(),
             executable,

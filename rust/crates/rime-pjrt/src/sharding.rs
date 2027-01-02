@@ -63,6 +63,17 @@ pub struct Sharding {
     pub unreduced: Vec<Axis>,
 }
 
+/// Caller placement information which cannot be recovered from a
+/// physical split. These annotations refer to the original, global
+/// tensor shapes and must never constrain the per-device program.
+pub(crate) type Placements = BTreeMap<usize, Sharding>;
+
+pub(crate) fn placements<'a>(decls: impl Iterator<Item = &'a Option<Sharding>>) -> Placements {
+    decls.enumerate().filter_map(|(i, s)| {
+        s.as_ref().filter(|s| s.placement != Placement::Distributed).map(|s| (i, s.clone()))
+    }).collect()
+}
+
 /// How one dimension is split.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Dim {
