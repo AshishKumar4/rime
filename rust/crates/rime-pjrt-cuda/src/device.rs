@@ -4704,8 +4704,35 @@ mod tests {
         done.wait().unwrap();
         assert_eq!(b[0].storage_bytes(), 96);
         let log = read_journal();
-        assert!(!log.iter().any(|line| line.starts_with("download ")), "{log:?}");
-        assert!(log.iter().filter(|line| line.starts_with("launch ")).count() >= 3, "{log:?}");
+        // The journal is shared by concurrent clients. Follow our
+        // identity copies and the two pointer parameters of every
+        // conversion, including any transient dense allocation.
+        let first = a[0].address().unwrap();
+        let last = b[0].address().unwrap();
+        let mut live = HashSet::from([x.address().unwrap()]);
+        let mut packed = HashSet::new();
+        let mut unpacked = false;
+        for line in &log {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            match fields.as_slice() {
+                ["copy", from, to, _] if live.contains(&from.parse::<u64>().unwrap()) => {
+                    live.insert(to.parse().unwrap());
+                }
+                ["launch", _, _, _, _, _, _, src, dst] if src.len() == 16 && dst.len() == 16 => {
+                    let address = |s| u64::from_str_radix(s, 16).unwrap().swap_bytes();
+                    let (from, to) = (address(src), address(dst));
+                    if live.contains(&from) {
+                        live.insert(to);
+                        unpacked |= from == first;
+                        if to == first || to == last { packed.insert(to); }
+                    }
+                }
+                ["download", from, _, _] => assert!(!live.contains(&from.parse::<u64>().unwrap()), "{log:?}"),
+                _ => {}
+            }
+        }
+        assert!(unpacked, "{log:?}");
+        assert_eq!(packed, HashSet::from([first, last]));
 
         // Derived-gate (`min(n, 32)`) fixed-buffer CUDA replay: verifies preallocated `StageTiles`
         // header/table storage + zero-alloc `eval_with_scratch` + `build_count == 1` + `rebind_count == 0`.
