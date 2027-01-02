@@ -26,7 +26,6 @@ use crate::codegen::gemm::hooked::{Declared, Element, Hooked, Hooks, epilogue_el
 use crate::codegen::gemm::persistent::{
     HopperTmaEpilogue, emit_gated_rows, emit_hopper_smem_store_subtile, emit_wg_bar_sync,
 };
-use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{
     MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
 };
@@ -1385,14 +1384,8 @@ pub(crate) fn emit_tma_gather4_atoms(
         // Overlap 4 `ld.shared.v4.u32` quartet loads ahead of their `UTMALDG.GATHER4` issues
         // (and unroll `num_atoms <= 2` inside) to hide SMEM latency without UR spills.
         for b in 0..4u32 {
-            let y0 = b * 4;
-            body.push(format!(
-                "ld.shared.v4.u32 {{%r_g4_y{y0}, %r_g4_y{}, %r_g4_y{}, %r_g4_y{}}}, {};",
-                y0 + 1,
-                y0 + 2,
-                y0 + 3,
-                at("%r_g4_ptr", b * 16),
-            ));
+            let rows: [String; 4] = std::array::from_fn(|i| format!("%r_g4_y{}", b * 4 + i as u32));
+            body.emit(Line::instruction(Typed::read(ins::Space::Shared, PtxTy::U32, ("%r_g4_ptr", b * 16), &rows)));
         }
         if loop_q {
             body.emit(Line::scalar(Alu::AddU32, "%r_g4_ptr", [vreg_op("%r_g4_ptr"), imm(64)]));
@@ -2254,11 +2247,6 @@ pub(crate) fn emit_stage_rows(
     copies: Copies,
     tag: &str,
 ) {
-    let (elem_bytes, ty, elem, zero) = match dtype {
-        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
-        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
-    };
     let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let total_bytes = tile_rows * row_bytes;
     let vec_stride = threads * 16;
@@ -2361,62 +2349,34 @@ pub(crate) fn emit_stage_rows(
             body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {row_base};"));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_ptr", [vreg_op("%r_lc")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
-            emit_cp_async_or_scalar_piece(body, whole, elem_bytes, zero, ty, elem);
+            emit_gathered_packet(body, whole, "%rd_ep_ptr", 0, dtype);
             body.emit(Line::Label(format!("L_{path}_{tag}_{v}")));
         }
     }
     body.emit(Line::Label(format!("L_STG_DONE_{tag}")));
 }
 
-fn emit_cp_async_or_scalar_piece(
-    body: &mut Vec<String>,
-    whole: bool,
-    elem_bytes: u32,
-    zero: &str,
-    ty: &str,
-    elem: &str,
+fn emit_gathered_packet(
+    body: &mut Vec<String>, whole: bool, src: &str, dst_off: u32, dtype: MmaDType,
 ) {
     if whole {
-        cute::emit_cp_async(
-            body,
-            CopyAtom::CpAsync { bytes: 16, cache_global: true },
-            "%r_dst",
-            "%rd_ep_ptr",
-            Some("%r_remk"),
-        );
-    } else {
-        for byte in (0..16).step_by(elem_bytes as usize) {
-            body.emit(Line::scalar(Alu::SetpGtU32, "%p_v", [vreg_op("%r_remk"), imm(byte as u64)]));
-            body.push(format!("mov.{zero} {elem}, 0;"));
-            body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
-            body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
-        }
+        body.emit(Line::instruction(Typed::CpAsync {
+            dst: ("%r_dst", dst_off).into(), src: src.into(), bytes: 16,
+            cache_global: true, src_bytes: Some(vreg_op("%r_remk")),
+        }));
+        return;
     }
-}
-
-const fn gathered_stage_elem(dtype: MmaDType) -> (u32, &'static str, &'static str, &'static str) {
-    match dtype {
-        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
-        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
-    }
-}
-
-fn emit_b128_piece_copy(
-    body: &mut Vec<String>,
-    whole: bool,
-    dst_off: u32,
-    (elem_bytes, ty, elem, zero): (u32, &str, &str, &str),
-) {
-    if whole {
-        body.push(format!("cp.async.cg.shared.global {}, [%rd_st_tmp], 16, %r_remk;", at("%r_dst", dst_off)));
-    } else {
-        for byte in (0..16).step_by(elem_bytes as usize) {
-            body.emit(Line::scalar(Alu::SetpGtU32, "%p_v", [vreg_op("%r_remk"), imm(byte as u64)]));
-            body.push(format!("mov.{zero} {elem}, 0;"));
-            body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_st_tmp", byte)));
-            body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", dst_off + byte)));
-        }
+    let (bytes, ty, elem, zero) = match dtype {
+        MmaDType::Tf32 => (4, PtxTy::U32, "%r_cvt", Alu::MovU32),
+        MmaDType::Bf16 | MmaDType::F16 => (2, PtxTy::U16, "%uh0", Alu::MovU16),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 =>
+            (1, PtxTy::U8, "%r_cvt", Alu::MovU32),
+    };
+    for byte in (0..16u32).step_by(bytes) {
+        body.emit(Line::scalar(Alu::SetpGtU32, "%p_v", [vreg_op("%r_remk"), imm(byte.into())]));
+        body.emit(Line::scalar(zero, elem, [imm(0)]));
+        body.emit(Line::guarded("%p_v", false, Typed::read(ins::Space::Global, ty, (src, byte), &[elem])));
+        body.emit(Line::instruction(Typed::write(ins::Space::Shared, ty, ("%r_dst", dst_off + byte), &[elem])));
     }
 }
 
@@ -2445,7 +2405,6 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut Vec<String>, spec:
     let GatheredStageSpec {
         dtype, tile_rows, tile_k, threads, sbase, gptr, k_bytes, k_off, rows, valid_bytes, aligned, tag,
     } = spec;
-    let elem_info = gathered_stage_elem(dtype);
     let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     assert!(
         row_bytes > 0
@@ -2514,7 +2473,7 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut Vec<String>, spec:
             for atom in 0..n_atoms as usize {
                 body.emit(Line::scalar(Alu::SelpU32, "%r_remk", [vreg_op(len_regs[atom]), imm(0), vreg_op("%p_r_in")]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_st_tmp", [vreg_op(ptr_regs[atom]), vreg_op("%rd_ep_off")]));
-                emit_b128_piece_copy(body, whole, atom as u32 * atom_stride, elem_info);
+                emit_gathered_packet(body, whole, "%rd_st_tmp", atom as u32 * atom_stride, dtype);
             }
         } else {
             body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(&gptr), vreg_op("%rd_ep_off")]));
@@ -2532,7 +2491,7 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(body: &mut Vec<String>, spec:
                 body.emit(Line::scalar(Alu::SelpU32, "%r_tmp", [vreg_op("%r_lc"), imm(0), vreg_op("%p_v")]));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_ep_off", [vreg_op("%r_tmp")]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_st_tmp", [vreg_op("%rd_ep_ptr"), vreg_op("%rd_ep_off")]));
-                emit_b128_piece_copy(body, whole, atom * atom_stride, elem_info);
+                emit_gathered_packet(body, whole, "%rd_st_tmp", atom * atom_stride, dtype);
             }
         }
         body.emit(Line::scalar(Alu::AddU32, "%r_off", [vreg_op("%r_off"), imm(row_step as u64)]));
@@ -2557,7 +2516,6 @@ pub(crate) fn emit_stage_cached_gathered_rows(body: &mut Vec<String>, spec: Gath
     let GatheredStageSpec {
         dtype, tile_rows, tile_k, threads, sbase, gptr, k_bytes, k_off, rows, valid_bytes, aligned, tag,
     } = spec;
-    let (elem_bytes, ty, elem, zero) = gathered_stage_elem(dtype);
     let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     // A tcgen05 tile's: its rows whole core matrices, eight of them 16 bytes each.
     assert!(
@@ -2652,7 +2610,7 @@ pub(crate) fn emit_stage_cached_gathered_rows(body: &mut Vec<String>, spec: Gath
             body.emit(Line::scalar(Alu::AddU64, "%rd_ep_off", [vreg_op("%rd_ep_off"), vreg_op("%rd_ep_ptr")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op(&gptr), vreg_op("%rd_ep_off")]));
         }
-        emit_cp_async_or_scalar_piece(body, whole, elem_bytes, zero, ty, elem);
+        emit_gathered_packet(body, whole, "%rd_ep_ptr", 0, dtype);
         if looped {
             if invariant_k {
                 body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_lr"), imm(row_step as u64)]));

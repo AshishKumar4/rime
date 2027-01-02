@@ -65,7 +65,7 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::gemm::weight_only::{emit_expert_bsearch_smem, emit_expert_prefix_smem};
 use crate::codegen::gemm::staging::{
-    Coords, SETTLE_THREADS, Staging, at, stage_atom_bytes, stage_lbo_sbo, staged_reads,
+    Coords, SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads,
 };
 use crate::codegen::ir::{
     MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
@@ -740,62 +740,29 @@ pub(crate) fn emit_coalesced_row_stores(
         let ptr_reg = if dense_split_k { "%rd_red_ptr" } else { "%rd_ep_ptr" };
         let al_reg = if dense_split_k { "%r_red_al" } else { "%r_tmp" };
         let emit_vec_group = |body: &mut Vec<String>, v: u32| {
-            let byte_off = v * vec_bytes;
-            let dst = if byte_off == 0 {
-                format!("[{ptr_reg}]")
+            let addr = (ptr_reg, v * vec_bytes);
+            let start = (v * elems_per_vec) as usize;
+            let values = &regs[start..start + elems_per_vec as usize];
+            let write = if dense_split_k {
+                Typed::RedGlobal {
+                    op: ins::RedOp::AddF32, addr: addr.into(),
+                    src: values.iter().map(|r| vreg_op(r)).collect(),
+                }
+            } else if out_dtype == GemmOutputDType::F32 {
+                Typed::write(ins::Space::Global, PtxTy::F32, addr, values)
             } else {
-                format!("[{ptr_reg} + {byte_off}]")
+                let words = &["%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3"][..vec_bytes as usize / 4];
+                if out_dtype == GemmOutputDType::F8E4M3 {
+                    emit_pack_f8e4m3_words(body, values, words.len());
+                } else {
+                    let op = Alu::pack_16x2(out_dtype == GemmOutputDType::Bf16);
+                    for ([lo, hi], dst) in values.as_chunks::<2>().0.iter().zip(words) {
+                        body.emit(Line::scalar(op, dst, [vreg_op(hi), vreg_op(lo)]));
+                    }
+                }
+                Typed::write(ins::Space::Global, PtxTy::B32, addr, words)
             };
-            let b = (v * elems_per_vec) as usize;
-            if dense_split_k {
-                body.push(format!(
-                    "red.global.add.v4.f32 {dst}, {{{},{},{},{}}};",
-                    regs[b], regs[b + 1], regs[b + 2], regs[b + 3]
-                ));
-                return;
-            }
-            match out_dtype {
-                GemmOutputDType::F32 => {
-                    body.push(format!(
-                        "st.global.v4.f32 {dst}, {{{},{},{},{}}};",
-                        regs[b], regs[b + 1], regs[b + 2], regs[b + 3]
-                    ));
-                }
-                GemmOutputDType::Bf16 => {
-                    let n_words = (vec_bytes / 4) as usize;
-                    for p in 0..n_words {
-                        body.emit(Line::scalar(Alu::CvtBf16x2F32, &format!("%r_pk{p}"), [vreg_op(&regs[b + 2 * p + 1]), vreg_op(&regs[b + 2 * p])]));
-                    }
-                    if n_words == 4 {
-                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
-                    } else {
-                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
-                    }
-                }
-                GemmOutputDType::F16 => {
-                    let n_words = (vec_bytes / 4) as usize;
-                    for p in 0..n_words {
-                        body.emit(Line::scalar(Alu::CvtF16x2F32, &format!("%r_pk{p}"), [vreg_op(&regs[b + 2 * p + 1]), vreg_op(&regs[b + 2 * p])]));
-                    }
-                    if n_words == 4 {
-                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
-                    } else {
-                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
-                    }
-                }
-                GemmOutputDType::F8E4M3 => {
-                    let n_words = (vec_bytes / 4) as usize;
-                    emit_pack_f8e4m3_words(body, &regs[b..], n_words);
-                    if n_words == 4 {
-                        body.push(format!(
-                            "st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"
-                        ));
-                    } else {
-                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
-                    }
-                }
-                _ => unreachable!(),
-            }
+            body.emit(Line::instruction(write));
         };
         let emit_scalar_elem = |body: &mut Vec<String>, i: usize, s_tag: &str| {
             let reg = &regs[i];
@@ -4766,8 +4733,8 @@ fn build_ws_tcgen05_kernel(
         body.emit(Line::scalar(Alu::AddU32, "%r_dst", [vreg_op("%r_smem"), vreg_op("%r_off")]));
         for s in 0..stages {
             for a in 0..num_atoms {
-                let at_stage = at("%r_dst", s * stage_stride + a * a_atom_bytes + tail_base);
-                body.push(format!("st.shared.v4.b32 {at_stage}, {{%r_pk0, %r_pk0, %r_pk0, %r_pk0}};"));
+                let at_stage = ("%r_dst", s * stage_stride + a * a_atom_bytes + tail_base);
+                body.emit(Line::instruction(Typed::write(ins::Space::Shared, PtxTy::B32, at_stage, &["%r_pk0"; 4])));
             }
         }
         body.emit(Line::scalar(Alu::AddU32, "%r_off", [vreg_op("%r_off"), imm((16 * plan.threads_per_block) as u64)]));

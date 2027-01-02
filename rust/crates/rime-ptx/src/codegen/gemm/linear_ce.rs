@@ -446,7 +446,7 @@ fn emit_lce_common_params(body: &mut Vec<String>, spec: LinearCeSpec, tile_k: u3
         ("p_out_r", "%rd_out_r"),
     ] {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![r.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(p.to_string()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, &r, [vreg_op(&r)]));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, r, [vreg_op(r)]));
     }
     if spec.emit_best {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_out_b".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_out_b".into()), offset: 0 } }));
@@ -476,8 +476,8 @@ fn emit_lce_quadlane_row_online_softmax(
 ) {
     let has_bias = spec.req.epilogue.has_bias();
     body.emit(Line::scalar(Alu::MovU32, "%r_tgt_col", [ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]));
-    body.emit(Line::guarded(&rok_pred, true, Typed::Bra { target: format!("L_{tag}_TGT") }));
-    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(&row_reg), imm(4)]));
+    body.emit(Line::guarded(rok_pred, true, Typed::Bra { target: format!("L_{tag}_TGT") }));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_ep_off", [vreg_op(row_reg), imm(4)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_ep_ptr", [vreg_op("%rd_tgt"), vreg_op("%rd_ep_off")]));
     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::U32, dst: vec!["%r_tgt_col".into()], addr: ins::Addr::from("%rd_ep_ptr") }));
     body.emit(Line::Label(format!("L_{tag}_TGT")));
@@ -494,7 +494,7 @@ fn emit_lce_quadlane_row_online_softmax(
             let lbl = format!("L_{tag}_P1_{g}_{sub}");
             body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gc0"), imm(coff as u64)]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op("%r_gcol"), vreg_op("%r_V")]));
-            body.emit(Line::scalar(Alu::AndPred, "%p_valid", [vreg_op(&rok_pred), vreg_op("%p_col_ok")]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_valid", [vreg_op(rok_pred), vreg_op("%p_col_ok")]));
             body.emit(Line::guarded("%p_valid", true, Typed::Bra { target: lbl.to_string() }));
             emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
             if spec.store_logits {
@@ -515,7 +515,7 @@ fn emit_lce_quadlane_row_online_softmax(
             let lbl = format!("L_{tag}_P2_{g}_{sub}");
             body.emit(Line::scalar(Alu::AddU32, "%r_gcol", [vreg_op("%r_gc0"), imm(coff as u64)]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_col_ok", [vreg_op("%r_gcol"), vreg_op("%r_V")]));
-            body.emit(Line::scalar(Alu::AndPred, "%p_valid", [vreg_op(&rok_pred), vreg_op("%p_col_ok")]));
+            body.emit(Line::scalar(Alu::AndPred, "%p_valid", [vreg_op(rok_pred), vreg_op("%p_col_ok")]));
             body.emit(Line::guarded("%p_valid", true, Typed::Bra { target: lbl.to_string() }));
             emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", spec.req.accurate);
             body.emit(Line::scalar(Alu::AddF32, "%f_l", [vreg_op("%f_l"), vreg_op("%f_e")]));
@@ -954,7 +954,7 @@ fn build_linear_ce_hopper(
             (r_idx * 2, n_groups),
             &format!("H{r_idx}"),
         );
-        body.emit(Line::scalar(Alu::AndPred, "%p_valid", [vreg_op(&rok), vreg_op("%p_q0")]));
+        body.emit(Line::scalar(Alu::AndPred, "%p_valid", [vreg_op(rok), vreg_op("%p_q0")]));
         body.emit(Line::guarded("%p_valid", true, Typed::Bra { target: format!("L_HST_{r_idx}") }));
         emit_store_summary(
             &mut body,
@@ -1563,7 +1563,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         ("p_rest", "%rd_rest"),
     ] {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec![r.to_string().into()], addr: ins::Addr { base: ins::Operand::Symbol(p.to_string()), offset: 0 } }));
-        body.emit(Line::scalar(Alu::CvtaGlobalU64, &r, [vreg_op(&r)]));
+        body.emit(Line::scalar(Alu::CvtaGlobalU64, r, [vreg_op(r)]));
     }
     if spec.emit_best {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Param, ty: PtxTy::U64, dst: vec!["%rd_in_b".into()], addr: ins::Addr { base: ins::Operand::Symbol("p_in_b".into()), offset: 0 } }));
