@@ -1721,16 +1721,52 @@ pub(crate) enum Pattern {
     Alternating,
     /// Group offsets spanning `0..=end`.
     Split { end: u64 },
+    WorkPage { source: rime_schedule::dynamic_work::WorkSource, table: usize, limit: u32 },
 }
 
 impl Words {
     fn get(self, i: u64) -> Option<u32> {
         (i < self.count).then(|| match self.pattern {
             Pattern::Constant(value) => value,
+            Pattern::WorkPage { source, table, limit } => {
+                use rime_schedule::dynamic_work::{DYN_FLAG_ACTIVE, OFF_FLAGS, OFF_KV_ACTIVE_SLOTS, WorkSource};
+                let offset = (i * 4) as u32;
+                if offset == OFF_FLAGS {
+                    DYN_FLAG_ACTIVE
+                } else if let Some((pointer, capacity, slot, _)) = source.table() {
+                    if offset == pointer {
+                        buffer_address(table) as u32
+                    } else if offset == pointer + 4 {
+                        (buffer_address(table) >> 32) as u32
+                    } else if offset == capacity || (offset == OFF_KV_ACTIVE_SLOTS && matches!(source, WorkSource::RowReads(_))) {
+                        slot.saturating_add(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    limit
+                }
+            }
             Pattern::Index => i as u32,
             Pattern::Reversed => (self.count - 1 - i) as u32,
             Pattern::Alternating => (i & 1) as u32,
             Pattern::Split { end } => (u128::from(i) * u128::from(end) / u128::from((self.count - 1).max(1))) as u32,
+        })
+    }
+
+    /// Model the same launch with the selected header word instead
+    /// of interpreting unrelated integer samples as device pointers.
+    pub(crate) fn bind_work_page(
+        &mut self, source: rime_schedule::dynamic_work::WorkSource, table: usize,
+    ) -> Option<Buffer> {
+        let limit = self.get(self.count - 1)?;
+        self.pattern = Pattern::WorkPage { source, table, limit };
+        let (_, _, slot, pitch) = source.table()?;
+        let bytes = (u64::from(slot) + 1) * u64::from(pitch);
+        Some(Buffer {
+            bytes, first: 0, words: Some(Words { count: bytes / 4, pattern: Pattern::Constant(limit) }),
+            word_bytes: 4, writable: false, initialized: true, is_scratch: false,
+            unique_writes: false, async_rows: true,
         })
     }
 

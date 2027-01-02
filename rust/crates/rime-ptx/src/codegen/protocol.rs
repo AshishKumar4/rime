@@ -738,6 +738,15 @@ fn build_launch(
             async_rows: true,
         });
     }
+    // External work tables follow the actual arguments, results and
+    // scratch. Their addresses are launch witnesses, not new ABI slots.
+    let table = buffers.len();
+    if let Some((arg, source)) = kernel.body.samples.work
+        && let Some(words) = &mut buffers[usize::from(arg)].words
+        && let Some(external) = words.bind_work_page(source, table)
+    {
+        buffers.push(external);
+    }
     let mut params = Vec::with_capacity(abi.param_roles.len());
     for (param, binding) in kernel.params.iter().zip(certified.bindings()) {
         let value = match *binding {

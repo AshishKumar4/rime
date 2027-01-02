@@ -12,7 +12,6 @@ use super::ir::{Arg, Id, Inst, Op, Registers, is_move, mov};
 use super::memory::Loads;
 use crate::codegen::inst::{Access, Imm, ScalarOp as S, SpecialReg};
 use crate::codegen::ir::PtxType;
-use crate::codegen::legalize::NvidiaTargetFacts;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum Input {
@@ -127,7 +126,7 @@ impl Region {
         None
     }
 
-    fn visit(&mut self, mut s: Op, regs: &mut Registers, uses: &HashMap<Id, Uses>, facts: NvidiaTargetFacts) {
+    fn visit(&mut self, mut s: Op, regs: &mut Registers, uses: &HashMap<Id, Uses>, max_threads_per_block: u32) {
         let v = &mut self.values;
         v.propagate(&mut s, regs);
         v.fold_offset(&mut s, regs);
@@ -135,7 +134,7 @@ impl Region {
             s = replacement;
         } else if s.guard.is_none() && s.pure() {
             if s.writes.iter().all(|r| !regs.fixed.contains(r) || regs.descriptors.contains(r)) {
-                if let Some(replacement) = v.arithmetic(&s, regs, facts) {
+                if let Some(replacement) = v.arithmetic(&s, regs, max_threads_per_block) {
                     s = replacement;
                 }
                 if s.writes.iter().all(|r| !regs.reused.contains(r) || regs.descriptors.contains(r))
@@ -153,7 +152,7 @@ impl Region {
     }
 }
 
-pub(super) fn simplify(code: &mut Function, facts: NvidiaTargetFacts) {
+pub(super) fn simplify(code: &mut Function, max_threads_per_block: u32) {
     for block in &mut code.blocks {
         if block.locked {
             continue;
@@ -171,7 +170,7 @@ pub(super) fn simplify(code: &mut Function, facts: NvidiaTargetFacts) {
                 uses.get_mut(r).unwrap().remaining -= 1;
             }
             if op.pure() || matches!(op.inst, Inst::Load { .. } | Inst::Store { .. }) {
-                state.visit(op, &mut code.regs, &uses, facts);
+                state.visit(op, &mut code.regs, &uses, max_threads_per_block);
             } else {
                 out.append(&mut state.values.ops);
                 state = Region::default();

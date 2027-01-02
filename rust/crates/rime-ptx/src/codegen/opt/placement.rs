@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use super::cfg::{self, Function};
 use super::ir::{Arg, Id, Inst, Op, mov};
 use crate::codegen::inst::{Imm, ScalarOp as S};
-use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::semantics::{low, mul_lo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,7 +16,7 @@ enum Stride {
 
 /// Hoist header-invariant values. Maintain products of a basic induction
 /// variable by an invariant using the same modular step on every back edge.
-pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
+pub(super) fn loops(code: &mut Function, thread_registers: u32) {
     let out = super::analysis::live_out(&code.blocks);
     let blocks = &mut code.blocks;
     let regs = &mut code.regs;
@@ -69,7 +68,7 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
                 && matches!(op, S::AddU32 | S::AddU64 | S::SubU32 | S::SubU64 | S::MulLoU32 | S::MulLoU64
                     | S::MulWideU32 | S::ShlB32 | S::ShlB64 | S::ShrU32 | S::ShrU64 | S::AndB32 | S::OrB64
                     | S::CvtU64U32 | S::MovU32 | S::MovU64)
-                && cost + words <= facts.thread_registers
+                && cost + words <= thread_registers
             {
                 cost += words;
                 writes.remove(dst);
@@ -101,7 +100,7 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
             let ty = regs.ty[*dst];
             let price = if matches!(by, Stride::Invariant(_)) && step != 1 { 2 * words } else { words };
             let key = (iv, by, ty);
-            let Some(copy) = mov(ty).filter(|_| products.contains_key(&key) || cost + price <= facts.thread_registers) else {
+            let Some(copy) = mov(ty).filter(|_| products.contains_key(&key) || cost + price <= thread_registers) else {
                 keep.push(s);
                 continue;
             };

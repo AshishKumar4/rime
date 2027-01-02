@@ -662,7 +662,7 @@ mod tests {
                     has_active: false,
                 })
                 .unwrap();
-                g.check_idle_launch(rime_schedule::dynamic_work::OFF_ACTIVE_ROWS);
+                g.check_idle_launch(rime_schedule::dynamic_work::WorkSource::Auxiliary(3));
                 assert_eq!(
                     g.formal_abi.arg_specs[0].dims[1],
                     crate::codegen::abi::DimConstraint::Fixed(16)

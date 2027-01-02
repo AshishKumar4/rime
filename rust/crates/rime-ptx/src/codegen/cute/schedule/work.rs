@@ -157,6 +157,7 @@ pub(super) fn bind(
     entry.extend(stmts);
     let mut body = PtxBody::from(entry).with_rings(kernel.body.rings());
     body.samples = kernel.body.samples.clone();
+    body.samples.work = Some((index, launch.source));
     kernel.body = body;
     Ok(())
 }
@@ -173,7 +174,7 @@ pub(super) fn bind_rows(
     let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(lowered.module.target_sm)
         .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
     (lowered.module, lowered.ptx_text) = crate::codegen::certify::certify_static_kernel(
-        lowered.kernel, facts, lowered.module.ptx_version, &mut lowered.abi,
+        lowered.kernel, facts.target_sm, facts.into(), lowered.module.ptx_version, &mut lowered.abi,
     ).map_err(ScheduleLowerError::Emit)?;
     lowered.kernel = lowered.module.kernels[0].clone();
     Ok(lowered)
@@ -206,10 +207,10 @@ impl GeneratedKernel {
 impl GeneratedKernel {
     /// An idle launch has no tensor arguments, maps, scratch, or
     /// shared memory available. Only the header can be touched.
-    pub(crate) fn check_idle_launch(&self, tile_limit_offset: u32) {
-        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader};
+    pub(crate) fn check_idle_launch(&self, source: WorkSource) {
+        use rime_schedule::dynamic_work::DynamicWorkHeader;
         use crate::codegen::numbers::{self, Argument, Shape};
-        let work = WorkLaunch::tiles(WorkSource::Header(DynamicWorkBinding { tile_limit_offset }));
+        let work = WorkLaunch::tiles(source);
         let bound = self.clone().with_work_launch(work.active_only()).unwrap();
         let abi = &bound.formal_abi;
         assert_eq!(abi.allowed_aliases, self.formal_abi.allowed_aliases);

@@ -943,7 +943,7 @@ mod tests {
             b_kn: false,
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
-            tgmm.check_idle_launch(rime_schedule::dynamic_work::OFF_MOE_ACTIVE_EXPERTS);
+            tgmm.check_idle_launch(rime_schedule::dynamic_work::WorkSource::Stage(1));
             let valid_t_binds = vec![
                 Kpb::DeviceArg(0),
                 Kpb::DeviceArg(1),

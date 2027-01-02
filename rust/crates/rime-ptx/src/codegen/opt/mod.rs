@@ -40,12 +40,27 @@ use crate::codegen::abi::FormalScratchSpec;
 use crate::codegen::ir::{PtxKernel, audit_kernel_ir};
 use crate::codegen::legalize::NvidiaTargetFacts;
 
+/// Register pressure for placement and the set of possible thread IDs
+/// for scalar arithmetic. Neither depends on tensor-core instruction sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_threads_per_block: u32,
+    pub thread_registers: u32,
+}
+
+impl From<NvidiaTargetFacts> for Limits {
+    fn from(facts: NvidiaTargetFacts) -> Self {
+        Self { max_threads_per_block: facts.max_threads_per_block, thread_registers: facts.thread_registers }
+    }
+}
+
 /// Keep malformed input observable even when the offending statement is dead.
 pub fn optimize_kernel(
     mut kernel: PtxKernel,
-    facts: NvidiaTargetFacts,
+    limits: impl Into<Limits>,
     scratch: &[FormalScratchSpec],
 ) -> Result<PtxKernel, String> {
+    let limits = limits.into();
     audit_kernel_ir(&kernel)?;
     let mut code = cfg::Function::lift(&kernel)?;
     if !scratch.is_empty() {
@@ -54,9 +69,9 @@ pub fn optimize_kernel(
     memory::idle_barriers(&mut code);
     convergence::common_prefixes(&mut code);
     convergence::test_ahead(&mut code);
-    placement::loops(&mut code, facts);
+    placement::loops(&mut code, limits.thread_registers);
     gvn::dominated(&mut code);
-    gvn::simplify(&mut code, facts);
+    gvn::simplify(&mut code, limits.max_threads_per_block);
     analysis::remove_dead(&mut code);
     placement::sink(&mut code);
     coalesce::allocate(&mut code);

@@ -2432,6 +2432,9 @@ pub struct PtxBody {
 /// which parts of the launch space they exercised.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct AuditSamples {
+    /// Header operand and the control field or external table this
+    /// launch reads. Preserved with the optimized body and audit key.
+    pub work: Option<(u8, rime_schedule::dynamic_work::WorkSource)>,
     /// Blocks containing the boundaries of a cooperative fold.
     pub fold_blocks: Vec<u32>,
     /// Distinct roles on the innermost grid axis beyond its first.

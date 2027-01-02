@@ -11039,9 +11039,13 @@ fn lower_tiled_schedule_impl(
     if let Some(launch) = dynamic_work {
         work::bind(&mut kernel, &mut abi, launch, persistent_loop, false)?;
     }
-    let facts = crate::codegen::legalize::NvidiaTargetFacts::for_sm(target)
-        .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
-    let (module, ptx_text) = crate::codegen::certify::certify_static_kernel(kernel, facts, ptx_version, &mut abi)
+    let mp = spec.architecture().multiprocessor
+        .ok_or_else(|| ScheduleLowerError::TargetLookup(format!("{target} has no multiprocessor")))?;
+    let limit = |n| u32::try_from(n).map_err(|_| ScheduleLowerError::TargetLookup(format!("{target} has invalid limit {n}")));
+    let limits = crate::codegen::opt::Limits {
+        max_threads_per_block: limit(mp.block_threads)?, thread_registers: limit(mp.thread_registers)?,
+    };
+    let (module, ptx_text) = crate::codegen::certify::certify_static_kernel(kernel, target, limits, ptx_version, &mut abi)
         .map_err(ScheduleLowerError::Emit)?;
     let kernel = module.kernels[0].clone();
 

@@ -176,11 +176,12 @@ fn audit_once(
 /// before its enclosing family binds the final launch and runs the
 /// dynamic protocol audit.
 pub(crate) fn certify_static_kernel(
-    kernel: PtxKernel, facts: NvidiaTargetFacts, ptx_version: (u32, u32), formal_abi: &mut FormalKernelAbi,
+    kernel: PtxKernel, target_sm: rime_facts::TargetSm, limits: crate::codegen::opt::Limits,
+    ptx_version: (u32, u32), formal_abi: &mut FormalKernelAbi,
 ) -> Result<(PtxModule, String), String> {
     // The registers its element programs write (`hooks::emit`), declared beside its own.
     let kernel = crate::codegen::hooks::emit::declared(kernel)?;
-    let kernel = crate::codegen::opt::optimize_kernel(kernel, facts, &formal_abi.scratch_specs)?;
+    let kernel = crate::codegen::opt::optimize_kernel(kernel, limits, &formal_abi.scratch_specs)?;
     audit_kernel_ir(&kernel)?;
     let mut starts = static_buffer_starts(&kernel, formal_abi)?;
     for (slot, &required) in starts.args.iter_mut().zip(&formal_abi.starts.args) {
@@ -190,7 +191,7 @@ pub(crate) fn certify_static_kernel(
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version,
-        target_sm: facts.target_sm,
+        target_sm,
         kernels: vec![kernel],
         mma_throughput: false,
     };
@@ -233,7 +234,7 @@ pub fn certify_kernel_turning<P>(
     mut formal_abi: FormalKernelAbi,
     turns: u64,
 ) -> Result<GeneratedKernel, EmitError<P>> {
-    let (module, ptx_text) = certify_static_kernel(kernel, facts, plan.ptx_version, &mut formal_abi)
+    let (module, ptx_text) = certify_static_kernel(kernel, facts.target_sm, facts.into(), plan.ptx_version, &mut formal_abi)
         .map_err(EmitError::<P>::Internal)?;
     let symbol = module.kernels[0].name.clone();
     #[cfg(not(miri))]
