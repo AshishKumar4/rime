@@ -1156,6 +1156,12 @@ impl EmitPtx for Vec<String> {
     fn emit(&mut self, op: PtxStmt) { self.push(op.to_string()); }
 }
 
+impl ScalarOp {
+    pub(crate) const fn ex2(accurate: bool) -> Self {
+        if accurate { Self::Ex2F32 } else { Self::Ex2FtzF32 }
+    }
+}
+
 impl PtxStmt {
     pub fn instruction(inst: PtxInst) -> Self {
         Self::Op { inst, guard: None }

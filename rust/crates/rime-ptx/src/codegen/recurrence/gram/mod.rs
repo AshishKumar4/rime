@@ -57,7 +57,7 @@ pub(super) fn registers(offdiag_acc_regs: u32) -> Vec<PtxRegDecl> {
 fn reduce(body: &mut Vec<String>) {
     let mut stride = LANES / 2;
     while stride > 0 {
-        body.push(format!("and.b32 %r_bit, %r_part, {stride};"));
+        body.emit(Line::scalar(Alu::AndB32, "%r_bit", [vreg_op("%r_part"), imm(stride as u64)]));
         body.emit(Line::scalar(Alu::SetpNeU32, "%p_in", [vreg_op("%r_bit"), imm(0)]));
         let half = stride * STORES;
         for i in 0..half {
@@ -116,7 +116,7 @@ fn mask(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, readout: ChunkRead
     emit_readout_mask(body, readout, pred, "%r_lc", "%r_lr");
     if documents_within(spec) {
         body.emit(Line::scalar(Alu::SetpGeU32, "%p_doc", [vreg_op("%r_lc"), vreg_op("%r_dfirst")]));
-        body.push(format!("and.pred {pred}, {pred}, %p_doc;"));
+        body.emit(Line::scalar(Alu::AndPred, pred, [vreg_op(pred), vreg_op("%p_doc")]));
     }
 }
 
@@ -161,7 +161,7 @@ fn zero_upper_blocks(body: &mut Vec<String>, core: bool, threads: u32, product: 
     body.emit(Line::guarded("%p_in", false, Typed::Bra { target: "L_ZUP_NEXT".into() }));
     let zero_wide = |body: &mut Vec<String>, base: &str| {
         body.push(format!("mad.lo.u32 %r_idx, %r_lr, {CHUNK}, %r_lc;"));
-        body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 4, {base};"));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(4), vreg_op(base)]));
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_left0"), vreg_op("%f_left0")], addr: ins::Addr::from("%r_saddr") }));
     };
     let zero_narrow = |body: &mut Vec<String>, base: &str| {
@@ -454,13 +454,13 @@ fn factored_4x4_blocks(
     body.emit(Line::guarded("%p_in", true, Typed::Bra { target: "L_FACT4_WRITE".into() }));
     if docs {
         for i in 0..SIDE {
-            body.push(format!("add.u32 %r_lr, %r_quad_y, {i};"));
+            body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_quad_y"), imm(i as u64)]));
             emit_document_first_row(body, "%r_dfirst", "%r_lr");
             body.emit(Line::scalar(Alu::SetpLeU32, &format!("%p_pair{i}"), [vreg_op("%r_dfirst"), vreg_op("%r_anchor")]));
         }
         emit_document_first_row(body, "%r_dfirst", "%r_anchor");
         for j in 0..SIDE {
-            body.push(format!("add.u32 %r_lc, %r_quad_x, {j};"));
+            body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_quad_x"), imm(j as u64)]));
             body.emit(Line::scalar(Alu::SetpGeU32, &format!("%p_pair{}", SIDE + j), [vreg_op("%r_lc"), vreg_op("%r_dfirst")]));
         }
     }
@@ -562,11 +562,11 @@ pub(super) fn emit(
         if docs {
             for i in 1..SIDE {
                 if (0..i).any(|j| diag4_pair_active(mask_kind, i, j)) {
-                    body.push(format!("add.u32 %r_lr, %r_quad_y, {i};"));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_quad_y"), imm(i as u64)]));
                     emit_document_first_row(body, "%r_dfirst", "%r_lr");
                     for j in 0..i {
                         if diag4_pair_active(mask_kind, i, j) {
-                            body.push(format!("add.u32 %r_lc, %r_quad_x, {j};"));
+                            body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_quad_x"), imm(j as u64)]));
                             body.emit(Line::scalar(Alu::SetpGeU32, &format!("%p_pair{}", i * SIDE + j), [vreg_op("%r_lc"), vreg_op("%r_dfirst")]));
                         }
                     }
@@ -635,11 +635,11 @@ fn store_pair(
     let pack = pack_instruction(spec.req.dtype);
     let wide = |body: &mut Vec<String>, base: &str| {
         body.push(format!("mad.lo.u32 %r_i, %r_lr, {CHUNK}, {col};"));
-        body.push(format!("mad.lo.u32 %r_saddr, %r_i, 4, {base};"));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_i"), imm(4), vreg_op(base)]));
     };
     let narrow = |body: &mut Vec<String>, base, lo: &str, hi: &str| {
         body.push(format!("{pack} %r_pk0, {hi}, {lo};"));
-        body.push(format!("shl.b32 %r_lcb, {col}, 1;"));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op(col), imm(1)]));
         emit_tile_addr(body, core, base, "%r_lr", "%r_lcb", CHUNK, CHUNK * 2);
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B32, src: vec![vreg_op("%r_pk0")], addr: ins::Addr::from("%r_saddr") }));
     };
@@ -650,8 +650,8 @@ fn store_pair(
         Product::Solve => {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_lr"), imm(4), vreg_op("%r_b_addr")]));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_old".into()], addr: ins::Addr::from("%r_saddr") }));
-            body.push(format!("mul.f32 %f_left0, {lo}, %f_old;"));
-            body.push(format!("mul.f32 %f_left1, {hi}, %f_old;"));
+            body.emit(Line::scalar(Alu::MulF32, "%f_left0", [vreg_op(&lo), vreg_op("%f_old")]));
+            body.emit(Line::scalar(Alu::MulF32, "%f_left1", [vreg_op(&hi), vreg_op("%f_old")]));
             wide(body, "%r_a_addr");
             body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_left0"), vreg_op("%f_left1")], addr: ins::Addr::from("%r_saddr") }));
         }
@@ -660,7 +660,7 @@ fn store_pair(
                 emit_document_first_row(body, "%r_dfirst", "%r_lr");
             }
             body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op("%r_lr"), imm(4), vreg_op("%r_vec_addr")]));
-            body.push(format!("ld.shared.f32 %f_old, [%r_saddr + {beta}];"));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_old".into()], addr: ins::Addr { base: vreg_op("%r_saddr"), offset: (beta) as i64 } }));
             wide(body, "%r_f1_addr");
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_left0".into(), "%f_left1".into()], addr: ins::Addr::from("%r_saddr") }));
             for (p, (score, delta)) in scores.into_iter().zip(weighted).enumerate() {

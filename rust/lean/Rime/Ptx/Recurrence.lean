@@ -1019,7 +1019,7 @@ private theorem derive_chunked_v_swizzle_spec
     codegen.recurrence.plan.derive_chunked_v_swizzle family dtype value_block k_swizzle ⦃ _ => True ⦄ := by
   unfold codegen.recurrence.plan.derive_chunked_v_swizzle
   cases family
-  · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+  · simp only [Bool.false_eq_true, bind_ok, ↓reduceIte, WP.spec_ok]
   all_goals
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     step as ⟨b1, _⟩

@@ -184,8 +184,8 @@ impl Packing {
     /// words, the depths divided by the group first so that no product of K overflows. The one statement of a
     /// packed row's strides and first bytes every kernel's copies read.
     pub(crate) fn emit_bytes_of(&self, body: &mut Vec<String>, depth: &str, dst: &str) {
-        body.push(format!("div.u32 {dst}, {depth}, {};", self.group));
-        body.push(format!("mul.lo.u32 {dst}, {dst}, {};", 4 * self.words));
+        body.emit(Line::scalar(Alu::DivU32, dst, [vreg_op(depth), imm(self.group as u64)]));
+        body.emit(Line::scalar(Alu::MulLoU32, dst, [vreg_op(dst), imm((4 * self.words) as u64)]));
     }
 
     /// Its streams, in their lanes' order.
@@ -542,7 +542,7 @@ impl Read<'_> {
                 let bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
                 body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
             }
-            Stored::SignedI8 => body.push(format!("mov.u32 {dst}, {k};")),
+            Stored::SignedI8 => body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op(k)])),
             // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
             Stored::Packed(packing) => packing.emit_bytes_of(body, k, dst),
         }
@@ -1099,7 +1099,7 @@ fn summed(
     body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op("%hkd2")] }));
     body.emit(Line::guarded(stores, false, Typed::Scalar { op: Alu::ShlB64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), imm(2)] }));
-    body.push(format!("@{stores} add.u64 %hkd1, %hkd1, {base};"));
+    body.emit(Line::guarded(&stores, false, Typed::Scalar { op: Alu::AddU64, dst: "%hkd1".into(), srcs: vec![vreg_op("%hkd1"), vreg_op(base)] }));
     body.push(format!("@{stores} st.global.f32 [%hkd1], {sum};"));
 }
 
@@ -1110,9 +1110,9 @@ const fn gcd(a: u32, b: u32) -> u32 {
 /// `col`'s place in its run of `span` columns (`col % span`) into `dst`.
 fn emit_run_place(body: &mut Vec<String>, dst: &str, col: &str, span: u32) {
     if span.is_power_of_two() {
-        body.push(format!("and.b32 {dst}, {col}, {};", span - 1));
+        body.emit(Line::scalar(Alu::AndB32, dst, [vreg_op(col), imm((span - 1) as u64)]));
     } else {
-        body.push(format!("rem.u32 {dst}, {col}, {span};"));
+        body.emit(Line::scalar(Alu::RemU32, dst, [vreg_op(col), imm(span as u64)]));
     }
 }
 

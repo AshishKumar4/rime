@@ -159,7 +159,7 @@ fn emit_cross_pull(
         body.push(format!("mov.f32 {}, 0f00000000;", ACC[d]));
     }
     for k in 0..size {
-        body.push(format!("add.u32 %r_j, %r_dend, {k};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_dend"), imm(k as u64)]));
         body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op("%r_quad_x"), imm((4 * k) as u64)]));
         shfl_quad(body, KEY, PART, "%r_dc");
         body.emit(Line::scalar(Alu::SelpU32, "%r_anchor", [vreg_op("%r_lr"), vreg_op("%r_j"), vreg_op("%p_pair0")]));
@@ -210,7 +210,7 @@ struct GradientTile<'a> {
 
 impl GradientTile<'_> {
     fn solve_address(&self, body: &mut Vec<String>, i: &str, j: &str) {
-        body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
+        body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op(j), imm(1)]));
         emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK, CHUNK * 2);
     }
 
@@ -220,7 +220,7 @@ impl GradientTile<'_> {
     fn solve_pair(&self, body: &mut Vec<String>, column: bool, slot: u32) {
         if column {
             for element in 0..2 {
-                body.push(format!("add.u32 %r_lc, %r_quad_x, {element};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_quad_x"), imm(element as u64)]));
                 self.solve_address(body, "%r_lc", "%r_lr");
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec![format!("%h{element}").into()], addr: ins::Addr::from("%r_saddr") }));
             }
@@ -308,7 +308,7 @@ impl GradientTile<'_> {
                     body.emit(Line::scalar(Alu::AddU32, "%r_quad_x", [vreg_op("%r_quad_x"), vreg_op("%r_part")]));
                 }
                 for element in 0..elements {
-                    body.push(format!("add.u32 %r_lr, %r_quad_x, {element};"));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_quad_x"), imm(element as u64)]));
                     body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op("%r_dc"), imm(1)]));
                     emit_tile_addr(body, self.core, side, "%r_lr", "%r_lcb", CHUNK, self.pitch * 2);
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr::from("%r_saddr") }));
@@ -349,7 +349,7 @@ impl GradientTile<'_> {
                         emit_document_first_row(body, "%r_dfirst", i);
                     }
                     for element in 0..elements {
-                        body.push(format!("add.u32 %r_lc, %r_quad_x, {element};"));
+                        body.emit(Line::scalar(Alu::AddU32, "%r_lc", [vreg_op("%r_quad_x"), imm(element as u64)]));
                         let dst = format!("%f_left{element}");
                         if column || element == 0 {
                             self.score(body, i, j, &dst, !column && elements == 2);
@@ -358,8 +358,8 @@ impl GradientTile<'_> {
                             if column {
                                 emit_document_first_row(body, "%r_dfirst", i);
                             }
-                            body.push(format!("setp.ge.u32 %p_doc, {j}, %r_dfirst;"));
-                            body.push(format!("selp.f32 {dst}, {dst}, 0f00000000, %p_doc;"));
+                            body.emit(Line::scalar(Alu::SetpGeU32, "%p_doc", [vreg_op(j), vreg_op("%r_dfirst")]));
+                            body.emit(Line::scalar(Alu::SelpF32, &dst, [vreg_op(&dst), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_doc")]));
                         }
                     }
                     fill(body, slot, "%f_left");
@@ -453,7 +453,7 @@ fn emit_tc_offdiag(
         if docs {
             emit_document_first_row(body, "%r_dfirst", "%r_lr");
             for q in 0..4u32 {
-                body.push(format!("add.u32 %r_dc, %r_lc, {q};"));
+                body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op("%r_lc"), imm(q as u64)]));
                 body.emit(Line::scalar(Alu::SetpGeU32, "%p_doc", [vreg_op("%r_dc"), vreg_op("%r_dfirst")]));
                 body.emit(Line::scalar(Alu::SelpF32, &format!("%f_c{q}"), [vreg_op(&format!("%f_c{q}")), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_doc")]));
             }
@@ -515,7 +515,7 @@ fn emit_tc_offdiag(
     for s in 1..=3u32 {
         let row_s = s * 16;
         let anchor = row_s - 1;
-        body.push(format!("mov.u32 %r_anchor, {anchor};"));
+        body.emit(Line::scalar(Alu::MovU32, "%r_anchor", [imm(anchor as u64)]));
         if docs {
             emit_document_first_row(body, "%r_dfirst1", "%r_anchor");
         }
@@ -542,7 +542,7 @@ fn emit_tc_offdiag(
                 if src_row_base == 0 {
                     body.emit(Line::scalar(Alu::MovU32, "%r_lr", [vreg_op("%r_dr")]));
                 } else {
-                    body.push(format!("add.u32 %r_lr, %r_dr, {src_row_base};"));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_lr", [vreg_op("%r_dr"), imm(src_row_base as u64)]));
                 }
                 body.emit(Line::scalar(Alu::ShlB32, "%r_lcb", [vreg_op("%r_dc"), imm(1)]));
                 emit_tile_addr(body, core, side_addr, "%r_lr", "%r_lcb", CHUNK, pitch * 2);
@@ -634,7 +634,7 @@ fn emit_tc_offdiag(
                             body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0xFF800000)), vreg_op("%p_doc")]));
                         }
                         body.push(format!("{pow} %f_dg, %f_dg;"));
-                        body.push(format!("mul.f32 %f_dg, {acc}, %f_dg;"));
+                        body.emit(Line::scalar(Alu::MulF32, "%f_dg", [vreg_op(&acc), vreg_op("%f_dg")]));
                         if docs {
                             body.emit(Line::scalar(Alu::SelpF32, "%f_dg", [vreg_op("%f_dg"), ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op("%p_doc")]));
                         }
@@ -696,7 +696,8 @@ fn emit_tc_offdiag(
                     (ho.scratch_off, CHUNK, ho.scratch_pitch * 2)
                 };
                 body.push(format!("add.u32 %r_da, %r_smem_base, {base_off};"));
-                body.push("shl.b32 %r_ac, %r_warp, 5; add.u32 %r_ac, %r_ac, %r_lm_atcol;".into());
+                body.emit(Line::scalar(Alu::ShlB32, "%r_ac", [vreg_op("%r_warp"), imm(5)]));
+                body.emit(Line::scalar(Alu::AddU32, "%r_ac", [vreg_op("%r_ac"), vreg_op("%r_lm_atcol")]));
                 let row_reg = if ho.scratch_pitch > CHUNK && slot > 0 {
                     body.emit(Line::scalar(Alu::AddU32, "%r_br", [vreg_op("%r_lm_atrow"), imm((slot * 16) as u64)]));
                     "%r_br"
@@ -875,7 +876,7 @@ pub(in crate::codegen::recurrence) fn pull(
             emit_document_end_row(body, "%r_dfirst1", "%r_lr");
         }
         for k in 0..4u32 {
-            body.push(format!("add.u32 %r_j, %r_dend, {k};"));
+            body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_dend"), imm(k as u64)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_dc", [vreg_op("%r_quad_x"), imm((4 * k) as u64)]));
             shfl_quad(body, G, OTHER, "%r_dc");
             if before {

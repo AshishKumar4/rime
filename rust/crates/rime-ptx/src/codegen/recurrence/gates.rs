@@ -156,9 +156,9 @@ pub(crate) const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
 pub(crate) const LN_2_BITS: u32 = 0x3f31_7218;
 
 /// `value = sigmoid(value)`, `1 / (1 + exp(-value))`, through one `ex2` and one reciprocal.
-pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
-    body.push(format!("mul.f32 %f_gl, {value}, 0f{:08x};", (-std::f32::consts::LOG2_E).to_bits()));
-    body.push(format!("{ex2} %f_gl, %f_gl;"));
+pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: Alu) {
+    body.emit(Line::scalar(Alu::MulF32, "%f_gl", [vreg_op(value), ins::Operand::Imm(ins::Imm::F32((-std::f32::consts::LOG2_E).to_bits()))]));
+    body.emit(Line::scalar(ex2, "%f_gl", [vreg_op("%f_gl")]));
     body.emit(Line::scalar(Alu::AddF32, "%f_gl", [vreg_op("%f_gl"), ins::Operand::Imm(ins::Imm::F32(0x3f800000))]));
     body.emit(Line::scalar(Alu::RcpF32, value, [vreg_op("%f_gl")]));
 }
@@ -166,7 +166,7 @@ pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
 /// `dst = softplus(src)`, `max(src, 0) + log1p(exp(-|src|))`, delegating to the shared
 /// cancellation-safe lowering (`rows::primitives::emit_softplus_f32`). Through `%f_gl`, `%f_lu` and
 /// `%f_du` (`GATE_LAW_F32`); `dst` another register than `src`.
-pub(crate) fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str, ex2: &str) {
+pub(crate) fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str, ex2: Alu) {
     crate::codegen::rows::primitives::emit_softplus_f32(body, src, dst, ["%f_gl", "%f_lu", "%f_du"], ex2, false);
 }
 
@@ -176,32 +176,32 @@ pub(crate) const GATE_LAW_F32: [&str; 5] = ["%f_gl", "%f_lu", "%f_du", "%f_step"
 
 /// The gate law (`GateLaw`) of the pre-activation `pre` (`gate + gbias`) at the head's rate `%f_rate` (`exp(log_a)`):
 /// the decay `exp(log decay)` into `decay` (`emit_log2_decay`, exponentiated).
-pub(crate) fn emit_gate_law(body: &mut Vec<String>, law: GateLaw, pre: &str, decay: &str, ex2: &str) {
+pub(crate) fn emit_gate_law(body: &mut Vec<String>, law: GateLaw, pre: &str, decay: &str, ex2: Alu) {
     emit_log2_decay(body, law, pre, ex2);
-    body.push(format!("{ex2} {decay}, %f_gl;"));
+    body.emit(Line::scalar(ex2, decay, [vreg_op("%f_gl")]));
 }
 
 /// The gate law's base-2 log decay of the pre-activation `pre` at the head's rate `%f_rate` into `%f_gl`, and the
 /// softplus step into `%f_step` where the law takes one: the chunked forms' cumulative sum's terms.
-pub(crate) fn emit_log2_decay(body: &mut Vec<String>, law: GateLaw, pre: &str, ex2: &str) {
+pub(crate) fn emit_log2_decay(body: &mut Vec<String>, law: GateLaw, pre: &str, ex2: Alu) {
     match law.bound_bits {
         Some(bound) => {
-            body.push(format!("mul.f32 %f_step, %f_rate, {pre};"));
+            body.emit(Line::scalar(Alu::MulF32, "%f_step", [vreg_op("%f_rate"), vreg_op(pre)]));
             emit_sigmoid(body, "%f_step", ex2);
-            body.push(format!("mul.f32 %f_gl, %f_step, 0f{bound:08x};"));
+            body.emit(Line::scalar(Alu::MulF32, "%f_gl", [vreg_op("%f_step"), ins::Operand::Imm(ins::Imm::F32(bound))]));
         }
         None => {
             emit_softplus(body, pre, "%f_step", ex2);
             if let Some(lower) = law.lower_bits {
-                body.push(format!("max.f32 %f_step, %f_step, 0f{lower:08x};"));
+                body.emit(Line::scalar(Alu::MaxF32, "%f_step", [vreg_op("%f_step"), ins::Operand::Imm(ins::Imm::F32(lower))]));
             }
             if let Some(upper) = law.upper_bits {
-                body.push(format!("min.f32 %f_step, %f_step, 0f{upper:08x};"));
+                body.emit(Line::scalar(Alu::MinF32, "%f_step", [vreg_op("%f_step"), ins::Operand::Imm(ins::Imm::F32(upper))]));
             }
             body.emit(Line::scalar(Alu::MulF32, "%f_gl", [vreg_op("%f_rate"), vreg_op("%f_step")]));
             body.emit(Line::scalar(Alu::NegF32, "%f_gl", [vreg_op("%f_gl")]));
         }
     }
-    body.push(format!("mul.f32 %f_gl, %f_gl, 0f{LOG2_E_BITS:08x};"));
+    body.emit(Line::scalar(Alu::MulF32, "%f_gl", [vreg_op("%f_gl"), ins::Operand::Imm(ins::Imm::F32(LOG2_E_BITS))]));
 }
 

@@ -52,8 +52,8 @@ pub(super) fn layout(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts) -> Result
 /// Relative weights in the larger argument's frame. One is exactly one,
 /// the other exp(-abs(left-right)). The key (right) takes a tie.
 fn weights(body: &mut Vec<String>, left: &str, right: &str) {
-    body.push(format!("setp.ge.f32 %p_key, {right}, {left};"));
-    body.push(format!("sub.f32 %f_diff, {right}, {left};"));
+    body.emit(Line::scalar(Alu::SetpGeF32, "%p_key", [vreg_op(right), vreg_op(left)]));
+    body.emit(Line::scalar(Alu::SubF32, "%f_diff", [vreg_op(right), vreg_op(left)]));
     body.emit(Line::scalar(Alu::AbsF32, "%f_diff", [vreg_op("%f_diff")]));
     body.push(format!("mul.f32 %f_diff, %f_diff, 0f{:08x};", LOG2_E_BITS | (1 << 31)));
     body.emit(Line::scalar(Alu::Ex2FtzF32, "%f_diff", [vreg_op("%f_diff")]));
@@ -160,7 +160,7 @@ impl WalkBody<'_> {
         let channels = u64::from(self.spec.channels);
         let stride = values.len() as u64 * channels;
         if part == Part::Entering {
-            body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.layout.turns));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.layout.turns as u64)]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_k")]));
             body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
         } else {
@@ -229,7 +229,7 @@ impl WalkBody<'_> {
                 emit_el_ptr(body, Part::Tokens.register(), dtype.element_bytes());
                 emit_lanes_store(body, &["%f_out".into()], dtype, "%p_ld");
                 if i + 1 < self.layout.turn {
-                    body.push(format!("add.u64 %rd_el, %rd_el, {};", spec.channels));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), imm(spec.channels as u64)]));
                 }
             }
             weights(body, &format!("%f_aged{i}"), &format!("%f_key{i}"));
@@ -259,7 +259,7 @@ impl WalkBody<'_> {
                     emit_lanes_store(body, &[value.into()], dtype, "%p_ld");
                 }
                 if i > 0 {
-                    body.push(format!("sub.u64 %rd_el, %rd_el, {};", spec.channels));
+                    body.emit(Line::scalar(Alu::SubU64, "%rd_el", [vreg_op("%rd_el"), imm(spec.channels as u64)]));
                 }
             }
         }

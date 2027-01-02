@@ -167,7 +167,9 @@ fn emit_pred_v4_f32(
 
 /// Emits a 16-byte alignment-guarded `ld`/`st.global.v4.f32` (computing `%p_al` on the spot).
 fn emit_guarded_v4_f32(body: &mut Vec<String>, is_store: bool, ptr: &str, regs: [&str; 4], tag: &str) {
-    body.push(format!("cvt.u32.u64 %r_al, {ptr}; and.b32 %r_al, %r_al, 15; setp.ne.u32 %p_al, %r_al, 0;"));
+    body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op(ptr)]));
+    body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(15)]));
+    body.emit(Line::scalar(Alu::SetpNeU32, "%p_al", [vreg_op("%r_al"), imm(0)]));
     emit_pred_v4_f32(body, is_store, None, "%p_al", ptr, 0, regs, tag);
 }
 
@@ -182,7 +184,7 @@ fn emit_guarded_v2_load_16_to_f32(
 ) {
     let unpack = |body: &mut Vec<String>, dst: &str, half_reg: &str| match io_dtype {
         ReductionIoDType::Bf16 => {
-            body.push(format!("mov.b32 %b_shfl_in, {{{half_reg}, {half_reg}}};"));
+            body.emit(Line::instruction(Typed::Pack { wide: false, dst: "%b_shfl_in".into(), srcs: vec![half_reg.into(), half_reg.into()] }));
             body.emit(Line::scalar(Alu::ShlB32, "%b_shfl_in", [vreg_op("%b_shfl_in"), imm(16)]));
             body.emit(Line::scalar(Alu::MovB32, dst, [vreg_op("%b_shfl_in")]));
         }
@@ -191,11 +193,11 @@ fn emit_guarded_v2_load_16_to_f32(
         }
         ReductionIoDType::F32 => unreachable!(),
     };
-    body.push(format!("cvt.u32.u64 %r_al, {ptr};"));
+    body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op(ptr)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(7)]));
     body.emit(Line::scalar(Alu::SetpNeU32, "%p_al", [vreg_op("%r_al"), imm(0)]));
     body.emit(Line::guarded("%p_al", false, Typed::Bra { target: format!("L_V2LS_{tag}") }));
-    body.push(format!("ld.global.v2.b32 {{%r_pk0, %r_pk1}}, [{ptr}];"));
+    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::B32, dst: vec!["%r_pk0".into(), "%r_pk1".into()], addr: ins::Addr { base: vreg_op(ptr), offset: 0 } }));
     for (w, pk) in ["%r_pk0", "%r_pk1"].into_iter().enumerate() {
         body.emit(Line::instruction(Typed::Unpack { wide: false, dst: vec!["%h0".into(), "%h1".into()], src: pk.to_string().into() }));
         unpack(body, regs[2 * w], "%h0");
@@ -213,11 +215,11 @@ fn emit_guarded_v2_load_16_to_f32(
 /// Emits an 8-byte alignment-guarded `st.global.v2.b32` of two packed 16-bit pairs (falling back
 /// to 4 scalar `st.global.u16` stores when `ptr` is not 8-byte aligned).
 fn emit_guarded_v2_store_16(body: &mut Vec<String>, ptr: &str, pk0: &str, pk1: &str, tag: &str) {
-    body.push(format!("cvt.u32.u64 %r_al, {ptr};"));
+    body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op(ptr)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(7)]));
     body.emit(Line::scalar(Alu::SetpNeU32, "%p_al", [vreg_op("%r_al"), imm(0)]));
     body.emit(Line::guarded("%p_al", false, Typed::Bra { target: format!("L_V2SS_{tag}") }));
-    body.push(format!("st.global.v2.b32 [{ptr}], {{{pk0}, {pk1}}};"));
+    body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::B32, src: vec![vreg_op(pk0), vreg_op(pk1)], addr: ins::Addr { base: vreg_op(ptr), offset: 0 } }));
     body.emit(Line::instruction(Typed::Bra { target: format!("L_V2SE_{tag}") }));
     body.emit(Line::Label(format!("L_V2SS_{tag}")));
     for (w_idx, pk) in [pk0, pk1].iter().enumerate() {
@@ -225,13 +227,13 @@ fn emit_guarded_v2_store_16(body: &mut Vec<String>, ptr: &str, pk0: &str, pk1: &
         body.push(format!("mov.b32 %r_cvt, {pk};"));
         body.emit(Line::scalar(Alu::CvtU16U32, "%uh0", [vreg_op("%r_cvt")]));
         if base == 0 {
-            body.push(format!("st.global.u16 [{ptr}], %uh0;"));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::U16, src: vec![vreg_op("%uh0")], addr: ins::Addr { base: vreg_op(ptr), offset: 0 } }));
         } else {
-            body.push(format!("st.global.u16 [{ptr} + {base}], %uh0;"));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::U16, src: vec![vreg_op("%uh0")], addr: ins::Addr { base: vreg_op(ptr), offset: (base) as i64 } }));
         }
         body.emit(Line::scalar(Alu::ShrU32, "%r_cvt", [vreg_op("%r_cvt"), imm(16)]));
         body.emit(Line::scalar(Alu::CvtU16U32, "%uh0", [vreg_op("%r_cvt")]));
-        body.push(format!("st.global.u16 [{ptr} + {}], %uh0;", base + 2));
+        body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::U16, src: vec![vreg_op("%uh0")], addr: ins::Addr { base: vreg_op(ptr), offset: (base + 2) as i64 } }));
     }
     body.emit(Line::Label(format!("L_V2SE_{tag}")));
 }
@@ -380,7 +382,7 @@ fn emit_stage_qkg_smem(
     io_dtype: ReductionIoDType,
     decay: DecayKind,
     layout: StepSmemLayout,
-    ex2: &str,
+    ex2: Alu,
 ) {
     let elem_bytes = io_dtype.element_bytes();
     emit_strided_u32_loop(
@@ -393,14 +395,15 @@ fn emit_stage_qkg_smem(
             emit_scalar_load_to_f32(body, "%f_qv", "%rd_ptr", io_dtype);
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_krow"), vreg_op("%rd_off")]));
             emit_scalar_load_to_f32(body, "%f_kv", "%rd_ptr", io_dtype);
-            body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
             body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", layout.q_off as i32)));
             body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", layout.k_off as i32)));
             if matches!(decay, DecayKind::PerKeyDim) {
                 body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_i"), imm(4)]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_grow"), vreg_op("%rd_off")]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
-                body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+                body.emit(Line::scalar(ex2, "%f_tmp", [vreg_op("%f_tmp")]));
                 body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", layout.g_off as i32)));
             }
         },
@@ -615,7 +618,7 @@ impl StepStripe {
             }
         }
         if !held {
-            body.push(format!("add.u32 %r_i, %r_i, {};", self.rows));
+            body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm(self.rows as u64)]));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm((self.rows * 4) as u64)]));
             if load && store {
                 body.push(format!("add.u64 %rd_off, %rd_off, {row_step_bytes};"));
@@ -647,7 +650,7 @@ impl StepStripe {
         body.push(format!("shr.u32 %r_part, %r_part, {};", self.columns.ilog2()));
         body.emit(Line::scalar(Alu::ShrU32, "%r_j", [vreg_op("%r_tid"), imm(5)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_jc", [vreg_op("%r_tid"), imm((self.columns - 1) as u64)]));
-        body.push(format!("mad.lo.u32 %r_j, %r_j, {}, %r_jc;", self.columns));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_j", [vreg_op("%r_j"), imm(self.columns as u64), vreg_op("%r_jc")]));
         body.emit(Line::Label("L_COL".into()));
         // Every lane of a warp takes the same loop edge.
         body.push(format!("setp.ge.u32 %p_done, %r_j, {};", vec_cols.next_multiple_of(self.columns)));
@@ -731,7 +734,7 @@ impl StepStripe {
             emit_scalar_store_from_f32(body, "%rd_ptr", "%f_y0", spec.io_dtype);
         }
         body.emit(Line::Label("L_NEXT_COL".into()));
-        body.push(format!("add.u32 %r_j, %r_j, {step};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_j", [vreg_op("%r_j"), imm(step as u64)]));
         body.emit(Line::instruction(Typed::Bra { target: "L_COL".into() }));
     }
 }
@@ -757,10 +760,10 @@ fn emit_step_f32_copy_or_zero(
         if let Some(s) = src {
             body.push(format!("add.u64 %rd_ptr, {s}, %rd_off;"));
             emit_pred_v4_f32(body, false, None, "%p_sin_unal", "%rd_ptr", 0, ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], &format!("{tag}L"));
-            body.push(format!("add.u64 %rd_ptr, {dst}, %rd_off;"));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(dst), vreg_op("%rd_off")]));
             emit_pred_v4_f32(body, true, None, "%p_sout_unal", "%rd_ptr", 0, ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], &format!("{tag}S"));
         } else {
-            body.push(format!("add.u64 %rd_ptr, {dst}, %rd_off;"));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(dst), vreg_op("%rd_off")]));
             emit_pred_v4_f32(body, true, None, "%p_sout_unal", "%rd_ptr", 0, ["%f_h0", "%f_h0", "%f_h0", "%f_h0"], &format!("{tag}Z"));
         }
         body.emit(Line::scalar(Alu::AddU32, "%r_cp", [vreg_op("%r_cp"), imm((workers * 4) as u64)]));
@@ -778,7 +781,7 @@ fn emit_step_f32_copy_or_zero(
             body.push(format!("add.u64 %rd_ptr, {s}, %rd_off;"));
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_h".into()], addr: ins::Addr::from("%rd_ptr") }));
         }
-        body.push(format!("add.u64 %rd_ptr, {dst}, %rd_off;"));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(dst), vreg_op("%rd_off")]));
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op("%f_h")], addr: ins::Addr::from("%rd_ptr") }));
         body.push(format!("add.u32 %r_cp, %r_cp, {workers};"));
         body.emit(Line::instruction(Typed::Bra { target: lbl.to_string() }));
@@ -802,7 +805,7 @@ fn emit_recurrence_step_core(
     let heads = req.num_heads;
     let vec4 = dv.is_multiple_of(4);
     let layout = derive_step_smem_layout(false, req.decay, req.delta_rule, dk, dv)?;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let ex2 = Alu::ex2(req.accurate);
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 fused single-step recurrent decode (GDN/KDA/SSD/GLA, coalesced state stripes, optional state-pool fork/checkpoint)".into());
@@ -813,7 +816,9 @@ fn emit_recurrence_step_core(
     if is_pool || req.has_state_in {
         emit_load_global_ptrs(&mut body, &[("%rd_sin", "p_state_in")]);
         if vec4 {
-            body.push("cvt.u32.u64 %r_al, %rd_sin; and.b32 %r_al, %r_al, 15; setp.ne.u32 %p_sin_unal, %r_al, 0;".into());
+            body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op("%rd_sin")]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(15)]));
+            body.emit(Line::scalar(Alu::SetpNeU32, "%p_sin_unal", [vreg_op("%r_al"), imm(0)]));
         }
     }
     if is_pool {
@@ -832,7 +837,9 @@ fn emit_recurrence_step_core(
     if is_pool || req.has_state_out {
         emit_load_global_ptrs(&mut body, &[("%rd_sout", "p_state_out")]);
         if vec4 {
-            body.push("cvt.u32.u64 %r_al, %rd_sout; and.b32 %r_al, %r_al, 15; setp.ne.u32 %p_sout_unal, %r_al, 0;".into());
+            body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op("%rd_sout")]));
+            body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(15)]));
+            body.emit(Line::scalar(Alu::SetpNeU32, "%p_sout_unal", [vreg_op("%r_al"), imm(0)]));
         }
     }
     let state_bytes_per_head = dk * dv * 4;
@@ -926,7 +933,7 @@ fn emit_recurrence_step_core(
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_bh"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_g"), vreg_op("%rd_off")]));
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
-        body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+        body.emit(Line::scalar(ex2, "%f_g_head", [vreg_op("%f_tmp")]));
     }
     if matches!(req.decay, DecayKind::PerKeyDim) {
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_grow", [vreg_op("%r_bh"), imm((dk * 4) as u64)]));
@@ -1274,7 +1281,7 @@ fn emit_bwd_col_dot_loop(
     body.emit(Line::scalar(Alu::MovU32, "%r_i", [imm(0)]));
     body.emit(Line::Label(label.to_string()));
     body.emit(Line::instruction(Typed::NoUnroll));
-    body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_idone", [vreg_op("%r_i"), imm(dk as u64)]));
     body.emit(Line::guarded("%p_idone", false, Typed::Bra { target: format!("{label}E") }));
     if unroll4 {
         for lane in 0..4u32 {
@@ -1338,12 +1345,12 @@ fn emit_bwd_col_dot_loop(
             if !matches!(decay, DecayKind::None) {
                 body.push(format!("mul.f32 {val_prefix}, {val_prefix}, {dec};"));
             }
-            body.push(format!("fma.rn.f32 {acc}, %f_kv, {val_prefix}, {acc};"));
+            body.emit(Line::scalar(Alu::FmaF32, acc, [vreg_op("%f_kv"), vreg_op(val_prefix), vreg_op(acc)]));
         } else {
-            body.push(format!("fma.rn.f32 {acc}, %f_kv, {val_prefix}, {acc};"));
+            body.emit(Line::scalar(Alu::FmaF32, acc, [vreg_op("%f_kv"), vreg_op(val_prefix), vreg_op(acc)]));
             if write_decayed {
                 body.push(format!("mul.f32 {val_prefix}, {val_prefix}, {dec};"));
-                body.push(format!("st.global.f32 [%rd_ptr], {val_prefix};"));
+                body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op(val_prefix)], addr: ins::Addr::from("%rd_ptr") }));
             }
         }
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), imm(row_bytes)]));
@@ -1376,7 +1383,7 @@ fn emit_bwd_row_sweep(
             let loop_lbl = if aligned { format!("{label}_V4") } else { format!("{label}_SC") };
             body.emit(Line::Label(loop_lbl.to_string()));
             body.emit(Line::instruction(Typed::NoUnroll));
-            body.push(format!("setp.ge.u32 %p_jdone, %r_j, {dv};"));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_jdone", [vreg_op("%r_j"), imm(dv as u64)]));
             body.emit(Line::guarded("%p_jdone", false, Typed::Bra { target: format!("{label}E") }));
             emit_smem_load_v4_f32(body, "%r_saddr", smem_a_off, ["%f_dov0", "%f_dov1", "%f_dov2", "%f_dov3"]);
             emit_smem_load_v4_f32(body, "%r_saddr", smem_b_off, ["%f_vv0", "%f_vv1", "%f_vv2", "%f_vv3"]);
@@ -1410,7 +1417,7 @@ fn emit_bwd_row_sweep(
     } else {
         body.emit(Line::Label(label.to_string()));
         body.emit(Line::instruction(Typed::NoUnroll));
-        body.push(format!("setp.ge.u32 %p_jdone, %r_j, {dv};"));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_jdone", [vreg_op("%r_j"), imm(dv as u64)]));
         body.emit(Line::guarded("%p_jdone", false, Typed::Bra { target: format!("{label}E") }));
         body.push(format!("ld.shared.f32 %f_dov, [{}];", offset_expr("%r_saddr", smem_a_off as i32)));
         body.push(format!("ld.shared.f32 %f_vv, [{}];", offset_expr("%r_saddr", smem_b_off as i32)));
@@ -1442,9 +1449,11 @@ fn emit_bwd_store_dk_dg(body: &mut Vec<String>, io_dtype: ReductionIoDType, deca
 
 fn emit_bwd_per_head_dg_reduce(body: &mut Vec<String>, warps: u32, tag: &str, skip_lbl: &str) {
     emit_block_reduce_f32(body, "%f_dg_acc", "%f_tmp", ReduceOp::Sum, warps, 0, tag);
-    body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra {skip_lbl};"));
+    body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
+    body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: skip_lbl.to_string() }));
     body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), ins::Operand::Imm(ins::Imm::F32(0x3f317218))]));
-    body.push("shl.b64 %rd_off, %rd_bht, 2; add.u64 %rd_ptr, %rd_dg, %rd_off;".into());
+    body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_bht"), imm(2)]));
+    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dg"), vreg_op("%rd_off")]));
     body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op("%f_tmp")], addr: ins::Addr::from("%rd_ptr") }));
     body.emit(Line::Label(skip_lbl.to_string()));
 }
@@ -1468,7 +1477,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     let heads = req.num_heads;
     let bwd_layout = derive_step_smem_layout(true, req.decay, req.delta_rule, dk, dv)?;
     let StepSmemLayout { q_off, k_off, g_off, do_off, v_off, u_off, .. } = bwd_layout;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let ex2 = Alu::ex2(req.accurate);
     let state_elems = dk * dv;
     let vec4_bwd = dv.is_multiple_of(4);
     let vec4_state = state_elems.is_multiple_of(4);
@@ -1522,7 +1531,9 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     // every `v4.f32` global load/store across Pass 1 and Pass 3.
     if vec4_bwd {
         body.emit(Line::scalar(Alu::OrB64, "%rd_off", [vreg_op("%rd_hs"), vreg_op("%rd_dh")]));
-        body.push("cvt.u32.u64 %r_al, %rd_off; and.b32 %r_al, %r_al, 15; setp.eq.u32 %p_v4, %r_al, 0;".into());
+        body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op("%rd_off")]));
+        body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(15)]));
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_v4", [vreg_op("%r_al"), imm(0)]));
     }
 
     // Initialize running adjoint state `dH[bh, 0..dk*dv]` from `p_dh_final` (or 0.0).
@@ -1537,9 +1548,12 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         } else {
             body.emit(Line::scalar(Alu::MovU64, "%rd_off", [vreg_op("%rd_dh")]));
         }
-        body.push("cvt.u32.u64 %r_al, %rd_off; and.b32 %r_al, %r_al, 15; setp.eq.u32 %p_al, %r_al, 0;".into());
+        body.emit(Line::scalar(Alu::CvtU32U64, "%r_al", [vreg_op("%rd_off")]));
+        body.emit(Line::scalar(Alu::AndB32, "%r_al", [vreg_op("%r_al"), imm(15)]));
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_al", [vreg_op("%r_al"), imm(0)]));
         body.emit(Line::guarded("%p_al", true, Typed::Bra { target: "L_ZDH_SC".into() }));
-        body.push("shl.b32 %r_i, %r_tid, 2; mul.wide.u32 %rd_off, %r_i, 4;".into());
+        body.emit(Line::scalar(Alu::ShlB32, "%r_i", [vreg_op("%r_tid"), imm(2)]));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_i"), imm(4)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_dhcur", [vreg_op("%rd_dh_h"), vreg_op("%rd_off")]));
         if req.has_state_out {
             body.emit(Line::scalar(Alu::AddU64, "%rd_hcur", [vreg_op("%rd_dhf_h"), vreg_op("%rd_off")]));
@@ -1547,7 +1561,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             body.emit(Line::scalar(Alu::MovF32, "%f_dh0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         }
         body.emit(Line::Label("L_ZDH_V4".into()));
-        body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
+        body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(state_elems as u64)]));
         body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_ZDHE".into() }));
         if req.has_state_out {
             body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_dh0".into(), "%f_dh1".into(), "%f_dh2".into(), "%f_dh3".into()], addr: ins::Addr::from("%rd_hcur") }));
@@ -1561,13 +1575,14 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         body.emit(Line::instruction(Typed::Bra { target: "L_ZDH_V4".into() }));
         body.emit(Line::Label("L_ZDH_SC".into()));
     }
-    body.push("mov.u32 %r_i, %r_tid; mul.wide.u32 %rd_off, %r_i, 4;".into());
+    body.emit(Line::scalar(Alu::MovU32, "%r_i", [vreg_op("%r_tid")]));
+    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_i"), imm(4)]));
     body.emit(Line::scalar(Alu::AddU64, "%rd_dhcur", [vreg_op("%rd_dh_h"), vreg_op("%rd_off")]));
     if req.has_state_out {
         body.emit(Line::scalar(Alu::AddU64, "%rd_hcur", [vreg_op("%rd_dhf_h"), vreg_op("%rd_off")]));
     }
     body.emit(Line::Label("L_ZDH".into()));
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
+    body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(state_elems as u64)]));
     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: "L_ZDHE".into() }));
     if req.has_state_out {
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_dh".into()], addr: ins::Addr::from("%rd_hcur") }));
@@ -1609,7 +1624,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_bht"), imm(2)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_g"), vreg_op("%rd_off")]));
         body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
-        body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+        body.emit(Line::scalar(ex2, "%f_g_head", [vreg_op("%f_tmp")]));
     }
     if matches!(req.decay, DecayKind::PerKeyDim) {
         body.push(format!("mul.lo.u64 %rd_grow, %rd_bht, {};", u64::from(dk) * 4));
@@ -1635,7 +1650,8 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         if req.has_skip {
             body.emit(Line::scalar(Alu::FmaF32, "%f_dskip_acc", [vreg_op("%f_dov"), vreg_op("%f_vv"), vreg_op("%f_dskip_acc")]));
         }
-        body.push("shl.b32 %r_soff, %r_j, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_j"), imm(2)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
         body.push(format!("st.shared.f32 [{}], %f_dov;", offset_expr("%r_saddr", do_off as i32)));
         body.push(format!("st.shared.f32 [{}], %f_vv;", offset_expr("%r_saddr", v_off as i32)));
     });
@@ -1646,7 +1662,8 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             emit_bwd_col_dot_loop(
                 body, "L_P0I", "%rd_hrow", "%f_h", "%f_vhat", dk, dv, req.decay, bwd_layout, true, false,
             );
-            body.push("shl.b32 %r_soff, %r_j, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_j"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
             body.push(format!("ld.shared.f32 %f_vv, [{}];", offset_expr("%r_saddr", v_off as i32)));
             body.emit(Line::scalar(Alu::SubF32, "%f_vv", [vreg_op("%f_vv"), vreg_op("%f_vhat")]));
             body.push(format!("st.shared.f32 [{}], %f_vv;", offset_expr("%r_saddr", v_off as i32)));
@@ -1666,11 +1683,14 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     body.emit(Line::scalar(Alu::MovF32, "%f_dg_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     let u_or_v_off = if req.delta_rule { u_off } else { v_off };
     emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dk, threads), ("L_RI", "L_RIE", "%p_done"), |body| {
-        body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
         body.push(format!("ld.shared.f32 %f_qv, [{}];", offset_expr("%r_saddr", q_off as i32)));
         body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_saddr", k_off as i32)));
         load_row_decay(body);
-        body.push("mov.f32 %f_dq, 0f00000000; mov.f32 %f_dk, 0f00000000; mov.f32 %f_dgi, 0f00000000;".into());
+        body.emit(Line::scalar(Alu::MovF32, "%f_dq", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, "%f_dk", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, "%f_dgi", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         emit_bwd_row_sweep(body, "L_RJ", dv, do_off, u_or_v_off, |body, s| {
             body.emit(Line::scalar(Alu::MulF32, &format!("%f_h{s}"), [vreg_op(&format!("%f_h{s}")), vreg_op("%f_dec")]));
             body.emit(Line::scalar(Alu::FmaF32, "%f_tmp", [vreg_op("%f_kv"), vreg_op(&format!("%f_vv{s}")), vreg_op(&format!("%f_h{s}"))]));
@@ -1703,7 +1723,8 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             body, "L_DVI", "%rd_dh_h", "%f_dh", "%f_dv", dk, dv, req.decay, bwd_layout, false, dvi_writes,
         );
         if req.delta_rule || req.has_skip {
-            body.push("shl.b32 %r_soff, %r_j, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_j"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
         }
         if req.delta_rule {
             body.push(format!("ld.shared.f32 %f_vv, [{}];", offset_expr("%r_saddr", v_off as i32)));
@@ -1722,8 +1743,10 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
 
     if req.delta_rule {
         emit_block_reduce_f32(&mut body, "%f_db_acc", "%f_tmp", ReduceOp::Sum, warps, 0, "rb_db");
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_SKIP_DB;".into());
-        body.push("shl.b64 %rd_off, %rd_bht, 2; add.u64 %rd_ptr, %rd_dbeta, %rd_off;".into());
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
+        body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_SKIP_DB".into() }));
+        body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_bht"), imm(2)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dbeta"), vreg_op("%rd_off")]));
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op("%f_tmp")], addr: ins::Addr::from("%rd_ptr") }));
         body.emit(Line::Label("L_SKIP_DB".into()));
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -1731,10 +1754,12 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         // Pass 3 (delta-rule): `dK`, `dH_dec`, `dG`, `dH_next`.
         body.emit(Line::scalar(Alu::MovF32, "%f_dg_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dk, threads), ("L_P3I", "L_P3IE", "%p_done"), |body| {
-            body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_smem_base"), vreg_op("%r_soff")]));
             body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_saddr", k_off as i32)));
             load_row_decay(body);
-            body.push("mov.f32 %f_dk, 0f00000000; mov.f32 %f_dgi, 0f00000000;".into());
+            body.emit(Line::scalar(Alu::MovF32, "%f_dk", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+            body.emit(Line::scalar(Alu::MovF32, "%f_dgi", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
             emit_bwd_row_sweep(body, "L_P3J", dv, v_off, u_off, |body, s| {
                 body.emit(Line::scalar(Alu::MulF32, &format!("%f_h{s}"), [vreg_op(&format!("%f_h{s}")), vreg_op("%f_dec")]));
                 body.emit(Line::scalar(Alu::FmaF32, "%f_dk", [vreg_op(&format!("%f_dh{s}")), vreg_op(&format!("%f_vv{s}")), vreg_op("%f_dk")]));
@@ -1760,8 +1785,10 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
 
     if req.has_skip {
         emit_block_reduce_f32(&mut body, "%f_dskip_acc", "%f_tmp", ReduceOp::Sum, warps, 0, "rb_dsk");
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_EXIT;".into());
-        body.push("mul.wide.u32 %rd_off, %r_bh, 4; add.u64 %rd_ptr, %rd_dskip, %rd_off;".into());
+        body.emit(Line::scalar(Alu::SetpEqU32, "%p_t0", [vreg_op("%r_tid"), imm(0)]));
+        body.emit(Line::guarded("%p_t0", true, Typed::Bra { target: "L_EXIT".into() }));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_bh"), imm(4)]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_dskip"), vreg_op("%rd_off")]));
         body.emit(Line::instruction(Typed::Store { space: ins::Space::Global, ty: PtxTy::F32, src: vec![vreg_op("%f_tmp")], addr: ins::Addr::from("%rd_ptr") }));
     }
 
@@ -1966,16 +1993,16 @@ fn emit_shared_load_to_f32(
 ) {
     match dtype {
         ReductionIoDType::F32 => {
-            body.push(format!("ld.shared.f32 {dst_f32}, [{addr_u32}];"));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec![dst_f32.into()], addr: ins::Addr { base: vreg_op(addr_u32), offset: 0 } }));
         }
         ReductionIoDType::Bf16 => {
-            body.push(format!("ld.shared.u16 %uh0, [{addr_u32}];"));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U16, dst: vec!["%uh0".into()], addr: ins::Addr { base: vreg_op(addr_u32), offset: 0 } }));
             body.emit(Line::scalar(Alu::CvtU32U16, "%r_cvt", [vreg_op("%uh0")]));
             body.emit(Line::scalar(Alu::ShlB32, "%r_cvt", [vreg_op("%r_cvt"), imm(16)]));
             body.emit(Line::scalar(Alu::MovB32, dst_f32, [vreg_op("%r_cvt")]));
         }
         ReductionIoDType::F16 => {
-            body.push(format!("ld.shared.b16 %h0, [{addr_u32}];"));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B16, dst: vec!["%h0".into()], addr: ins::Addr { base: vreg_op(addr_u32), offset: 0 } }));
             body.emit(Line::scalar(Alu::CvtF32F16, dst_f32, [vreg_op("%h0")]));
         }
     }
@@ -1989,15 +2016,15 @@ fn emit_shared_store_from_f32(
 ) {
     match dtype {
         ReductionIoDType::F32 => {
-            body.push(format!("st.shared.f32 [{addr_u32}], {src_f32};"));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op(src_f32)], addr: ins::Addr { base: vreg_op(addr_u32), offset: 0 } }));
         }
         ReductionIoDType::Bf16 => {
             body.emit(Line::scalar(Alu::CvtBf16F32, "%h0", [vreg_op(src_f32)]));
-            body.push(format!("st.shared.b16 [{addr_u32}], %h0;"));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![vreg_op("%h0")], addr: ins::Addr { base: vreg_op(addr_u32), offset: 0 } }));
         }
         ReductionIoDType::F16 => {
             body.emit(Line::scalar(Alu::CvtF16F32, "%h0", [vreg_op(src_f32)]));
-            body.push(format!("st.shared.b16 [{addr_u32}], %h0;"));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::B16, src: vec![vreg_op("%h0")], addr: ins::Addr { base: vreg_op(addr_u32), offset: 0 } }));
         }
     }
 }
@@ -2008,7 +2035,7 @@ fn emit_shared_store_from_f32(
 fn emit_salted_bf16_to_uh0(body: &mut Vec<String>, state_f32: &str, key_f32: &str, val_f32: &str) {
     body.emit(Line::scalar(Alu::MovB32, "%r_sb0", [vreg_op(state_f32)]));
     body.emit(Line::scalar(Alu::MovB32, "%r_sb1", [vreg_op(key_f32)]));
-    body.push(format!("mov.b32 %r_sb2, {val_f32};"));
+    body.emit(Line::scalar(Alu::MovB32, "%r_sb2", [vreg_op(val_f32)]));
     body.emit(Line::scalar(Alu::MulLoU32, "%r_sb1", [vreg_op("%r_sb1"), ins::Operand::Imm(ins::Imm::Hex(0x9E3779B1))]));
     body.emit(Line::scalar(Alu::MadLoU32, "%r_sb1", [vreg_op("%r_sb2"), ins::Operand::Imm(ins::Imm::Hex(0x85EBCA77)), vreg_op("%r_sb1")]));
     body.emit(Line::scalar(Alu::XorB32, "%r_sb1", [vreg_op("%r_sb0"), vreg_op("%r_sb1")]));
@@ -2048,7 +2075,7 @@ impl StageTransfer {
         emit: impl Fn(&mut Vec<String>, &str, u32),
     ) {
         if bytes > size {
-            body.push(format!("cvt.u32.u64 %r_soff, {global};"));
+            body.emit(Line::scalar(Alu::CvtU32U64, "%r_soff", [vreg_op(global)]));
             body.emit(Line::scalar(Alu::AndB32, "%r_soff", [vreg_op("%r_soff"), imm((bytes - 1) as u64)]));
             body.emit(Line::scalar(Alu::SetpNeU32, "%p_done", [vreg_op("%r_soff"), imm(0)]));
             body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_{tag}_SLICE") }));
@@ -2081,13 +2108,13 @@ impl StageTransfer {
         let extent = entries * size;
         let vector = 1 << extent.trailing_zeros().min(4);
         Self::aligned(body, &format!("{tag}_ST"), global, vector, size, |body, tag, bytes| {
-            body.push(format!("mul.lo.u32 %r_i, %r_tid, {bytes};"));
+            body.emit(Line::scalar(Alu::MulLoU32, "%r_i", [vreg_op("%r_tid"), imm(bytes as u64)]));
             body.emit(Line::Label(format!("L_{tag}")));
-            body.push(format!("setp.ge.u32 %p_done, %r_i, {extent};"));
+            body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(extent as u64)]));
             body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_{tag}_END") }));
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_st_base"), vreg_op("%r_i")]));
             body.emit(Line::scalar(Alu::CvtU64U32, "%rd_off", [vreg_op("%r_i")]));
-            body.push(format!("add.u64 %rd_ptr, {global}, %rd_off;"));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(global), vreg_op("%rd_off")]));
             self.copy(body, bytes);
             body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm((threads * bytes) as u64)]));
             body.emit(Line::instruction(Typed::Bra { target: format!("L_{tag}") }));
@@ -2109,18 +2136,18 @@ impl StageTransfer {
                     body.emit(Line::guarded("%p_wqk", true, Typed::Bra { target: format!("L_{tag}H_SKIP_{stream}") }));
                 }
                 for j in 0..length {
-                    body.push(format!("mul.lo.u32 %r_i, %r_tid, {width};"));
+                    body.emit(Line::scalar(Alu::MulLoU32, "%r_i", [vreg_op("%r_tid"), imm(width as u64)]));
                     body.emit(Line::Label(format!("L_{tag}H_{stream}_{j}")));
                     body.push(format!("setp.ge.u32 %p_done, %r_i, {columns};"));
                     body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_{tag}HE_{stream}_{j}") }));
-                    body.push(format!("mad.lo.u32 %r_soff, %r_i, {size}, {};", j * columns * size));
+                    body.emit(Line::scalar(Alu::MadLoU32, "%r_soff", [vreg_op("%r_i"), imm(size as u64), imm((j * columns * size) as u64)]));
                     body.push(format!("add.u32 %r_saddr, {shared}, %r_soff;"));
                     body.push(format!("add.u32 %r_hc, {offset}, %r_i;"));
                     if j > 0 {
                         body.emit(Line::scalar(Alu::AddU32, "%r_hc", [vreg_op("%r_hc"), imm((j * stride) as u64)]));
                     }
-                    body.push(format!("mul.wide.u32 %rd_off, %r_hc, {size};"));
-                    body.push(format!("add.u64 %rd_ptr, {global}, %rd_off;"));
+                    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_hc"), imm(size as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op(global), vreg_op("%rd_off")]));
                     self.copy(body, bytes);
                     body.emit(Line::scalar(Alu::AddU32, "%r_i", [vreg_op("%r_i"), imm((threads * width) as u64)]));
                     body.emit(Line::instruction(Typed::Bra { target: format!("L_{tag}H_{stream}_{j}") }));
@@ -2545,7 +2572,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         k_cbase_off,
         v_cbase_off,
     } = d;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let ex2 = Alu::ex2(req.accurate);
 
     let mut body = Vec::with_capacity(640);
     body.push("// Stage 4 Single-Launch Multi-Token SMEM-Resident GDN Speculative Verify".into());
@@ -2599,18 +2626,18 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 
     body.push("mov.u64 %rd_smem, smem_stg;".into());
     body.emit(Line::scalar(Alu::CvtU32U64, "%r_smem_base", [vreg_op("%rd_smem")]));
-    body.push(format!("add.u32 %r_q_base, %r_smem_base, {};", layout.q_off));
-    body.push(format!("add.u32 %r_k_base, %r_smem_base, {};", layout.k_off));
+    body.emit(Line::scalar(Alu::AddU32, "%r_q_base", [vreg_op("%r_smem_base"), imm(layout.q_off as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_k_base", [vreg_op("%r_smem_base"), imm(layout.k_off as u64)]));
     if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push(format!("add.u32 %r_g_base, %r_smem_base, {};", layout.g_off));
+        body.emit(Line::scalar(Alu::AddU32, "%r_g_base", [vreg_op("%r_smem_base"), imm(layout.g_off as u64)]));
     }
-    body.push(format!("add.u32 %r_v_base, %r_smem_base, {};", layout.v_off));
-    body.push(format!("add.u32 %r_o_base, %r_smem_base, {};", layout.out_off));
-    body.push(format!("add.u32 %r_st_base, %r_smem_base, {};", layout.state_off));
+    body.emit(Line::scalar(Alu::AddU32, "%r_v_base", [vreg_op("%r_smem_base"), imm(layout.v_off as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_o_base", [vreg_op("%r_smem_base"), imm(layout.out_off as u64)]));
+    body.emit(Line::scalar(Alu::AddU32, "%r_st_base", [vreg_op("%r_smem_base"), imm(layout.state_off as u64)]));
     if has_conv {
-        body.push(format!("add.u32 %r_hv_base, %r_smem_base, {};", layout.held_v_off));
-        body.push(format!("add.u32 %r_hq_base, %r_smem_base, {};", layout.held_q_off));
-        body.push(format!("add.u32 %r_hk_base, %r_smem_base, {};", layout.held_k_off));
+        body.emit(Line::scalar(Alu::AddU32, "%r_hv_base", [vreg_op("%r_smem_base"), imm(layout.held_v_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_hq_base", [vreg_op("%r_smem_base"), imm(layout.held_q_off as u64)]));
+        body.emit(Line::scalar(Alu::AddU32, "%r_hk_base", [vreg_op("%r_smem_base"), imm(layout.held_k_off as u64)]));
         body.push(format!("mad.lo.u32 %r_vc_off, %r_h, {dv}, {v_cbase_off};"));
         body.push(format!("mad.lo.u32 %r_qc_off, %r_kh, {dk}, {q_cbase_off};"));
         body.push(format!("mad.lo.u32 %r_kc_off, %r_kh, {dk}, {k_cbase_off};"));
@@ -2650,8 +2677,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_h"), imm(4)]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_log_a"), vreg_op("%rd_off")]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_rate".into()], addr: ins::Addr::from("%rd_ptr") }));
-                body.push(format!("mul.f32 %f_rate, %f_rate, 0f{LOG2_E_BITS:08x};"));
-                body.push(format!("{ex2} %f_rate, %f_rate;"));
+                body.emit(Line::scalar(Alu::MulF32, "%f_rate", [vreg_op("%f_rate"), ins::Operand::Imm(ins::Imm::F32(LOG2_E_BITS))]));
+                body.emit(Line::scalar(ex2, "%f_rate", [vreg_op("%f_rate")]));
                 if matches!(req.decay, DecayKind::PerHead) {
                     body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_gbias"), vreg_op("%rd_off")]));
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_gbias".into()], addr: ins::Addr::from("%rd_ptr") }));
@@ -2734,7 +2761,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 }
                 body.push(format!("mul.lo.u32 %r_tc, %r_c, {};", req.conv_width));
                 if j > 0 {
-                    body.push(format!("add.u32 %r_tc, %r_tc, {j};"));
+                    body.emit(Line::scalar(Alu::AddU32, "%r_tc", [vreg_op("%r_tc"), imm(j as u64)]));
                 }
                 body.push(format!("mul.wide.u32 %rd_off, %r_tc, {taps_eb};"));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_taps"), vreg_op("%rd_off")]));
@@ -2808,14 +2835,18 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_krow"), vreg_op("%rd_off")]));
             emit_scalar_load_to_f32(body, "%f_kv", "%rd_ptr", spec.io_dtype);
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
-            body.push("add.u32 %r_saddr, %r_q_base, %r_soff; st.shared.f32 [%r_saddr], %f_qv;".into());
-            body.push("add.u32 %r_saddr, %r_k_base, %r_soff; st.shared.f32 [%r_saddr], %f_kv;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_q_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_qv")], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_k_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_kv")], addr: ins::Addr::from("%r_saddr") }));
         });
         emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dv, threads), ("L_LD_V", "L_LD_VE", "%p_done"), |body| {
             body.push(format!("mul.wide.u32 %rd_off, %r_i, {io_eb};"));
             body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_vrow"), vreg_op("%rd_off")]));
             emit_scalar_load_to_f32(body, "%f_vv", "%rd_ptr", spec.io_dtype);
-            body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_v_base, %r_soff; st.shared.f32 [%r_saddr], %f_vv;".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_v_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_vv")], addr: ins::Addr::from("%r_saddr") }));
         });
     }
     body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
@@ -2824,12 +2855,15 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     //     plus decay & beta staging.
     if spec.qk_l2norm {
         let l2_eps = 1e-6f32.to_bits();
-        body.push("mov.f32 %f_sq, 0f00000000; mov.f32 %f_sqk, 0f00000000;".into());
+        body.emit(Line::scalar(Alu::MovF32, "%f_sq", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
+        body.emit(Line::scalar(Alu::MovF32, "%f_sqk", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dk, threads), ("L_L2S_QK", "L_L2SE_QK", "%p_done"), |body| {
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
-            body.push("add.u32 %r_saddr, %r_q_base, %r_soff; ld.shared.f32 %f_qv, [%r_saddr];".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_q_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_qv".into()], addr: ins::Addr::from("%r_saddr") }));
             body.emit(Line::scalar(Alu::FmaF32, "%f_sq", [vreg_op("%f_qv"), vreg_op("%f_qv"), vreg_op("%f_sq")]));
-            body.push("add.u32 %r_saddr, %r_k_base, %r_soff; ld.shared.f32 %f_kv, [%r_saddr];".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_k_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_kv".into()], addr: ins::Addr::from("%r_saddr") }));
             body.emit(Line::scalar(Alu::FmaF32, "%f_sqk", [vreg_op("%f_kv"), vreg_op("%f_kv"), vreg_op("%f_sqk")]));
         });
         emit_block_reduce_f32_batch(
@@ -2843,19 +2877,28 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         );
         emit_inverse_norm(&mut body, "%f_inv", "%f_inv", l2_eps, req.accurate);
         if apply_q_scale {
-            body.push(format!("mul.f32 %f_inv, %f_inv, 0f{q_scale_bits:08x};"));
+            body.emit(Line::scalar(Alu::MulF32, "%f_inv", [vreg_op("%f_inv"), ins::Operand::Imm(ins::Imm::F32(q_scale_bits))]));
         }
         emit_inverse_norm(&mut body, "%f_invk", "%f_invk", l2_eps, req.accurate);
         emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dk, threads), ("L_L2M_QK", "L_L2ME_QK", "%p_done"), |body| {
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
-            body.push("add.u32 %r_saddr, %r_q_base, %r_soff; ld.shared.f32 %f_qv, [%r_saddr]; mul.f32 %f_qv, %f_qv, %f_inv; st.shared.f32 [%r_saddr], %f_qv;".into());
-            body.push("add.u32 %r_saddr, %r_k_base, %r_soff; ld.shared.f32 %f_kv, [%r_saddr]; mul.f32 %f_kv, %f_kv, %f_invk; st.shared.f32 [%r_saddr], %f_kv;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_q_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_qv".into()], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::MulF32, "%f_qv", [vreg_op("%f_qv"), vreg_op("%f_inv")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_qv")], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_k_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_kv".into()], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::MulF32, "%f_kv", [vreg_op("%f_kv"), vreg_op("%f_invk")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_kv")], addr: ins::Addr::from("%r_saddr") }));
         });
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
     } else if apply_q_scale {
         emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dk, threads), ("L_QSC", "L_QSCE", "%p_done"), |body| {
-            body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_q_base, %r_soff; ld.shared.f32 %f_tmp, [%r_saddr];".into());
-            body.push(format!("mul.f32 %f_tmp, %f_tmp, 0f{q_scale_bits:08x}; st.shared.f32 [%r_saddr], %f_tmp;"));
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_q_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), ins::Operand::Imm(ins::Imm::F32(q_scale_bits))]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_tmp")], addr: ins::Addr::from("%r_saddr") }));
         });
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
     }
@@ -2872,7 +2915,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.emit(Line::scalar(Alu::ShlB64, "%rd_off", [vreg_op("%rd_rth"), imm(2)]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_g"), vreg_op("%rd_off")]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
-                body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+                body.emit(Line::scalar(ex2, "%f_g_head", [vreg_op("%f_tmp")]));
             }
             StepGates::Law(law) => {
                 body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {};", law.dtype.element_bytes()));
@@ -2887,8 +2930,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_beta"), vreg_op("%rd_off")]));
                 body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
                 body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), vreg_op("%f_rate")]));
-                body.push(format!("mul.f32 %f_tmp, %f_tmp, 0f{LOG2_E_BITS:08x};"));
-                body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+                body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op("%f_tmp"), ins::Operand::Imm(ins::Imm::F32(LOG2_E_BITS))]));
+                body.emit(Line::scalar(ex2, "%f_g_head", [vreg_op("%f_tmp")]));
             }
         }
     } else if matches!(req.decay, DecayKind::PerKeyDim) {
@@ -2900,17 +2943,22 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             match law {
                 None => {
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
-                    body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+                    body.emit(Line::scalar(ex2, "%f_tmp", [vreg_op("%f_tmp")]));
                 }
                 Some(law) => {
                     emit_scalar_load_to_f32(body, "%f_pre", "%rd_ptr", law.dtype);
-                    body.push(format!("mul.wide.u32 %rd_off, %r_h, {}; add.u64 %rd_ptr, %rd_gbias, %rd_off;", dk * 4));
-                    body.push("mul.wide.u32 %rd_off, %r_i, 4; add.u64 %rd_ptr, %rd_ptr, %rd_off; ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_h"), imm((dk * 4) as u64)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_gbias"), vreg_op("%rd_off")]));
+                    body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_i"), imm(4)]));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_ptr"), vreg_op("%rd_off")]));
+                    body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
                     body.emit(Line::scalar(Alu::AddF32, "%f_pre", [vreg_op("%f_pre"), vreg_op("%f_tmp")]));
                     emit_gate_law(body, law, "%f_pre", "%f_tmp", ex2);
                 }
             }
-            body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_g_base, %r_soff; st.shared.f32 [%r_saddr], %f_tmp;".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_g_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_tmp")], addr: ins::Addr::from("%r_saddr") }));
         });
         body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
     }
@@ -2939,10 +2987,16 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.emit(Line::scalar(Alu::MovF32, "%f_sq", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         emit_strided_u32_loop(&mut body, ("%r_i", "%r_tid", dk, threads), ("L_OWN", "L_OWNE", "%p_done"), |body| {
             body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_i"), imm(2)]));
-            body.push("add.u32 %r_saddr, %r_q_base, %r_soff; ld.shared.f32 %f_qv, [%r_saddr];".into());
-            body.push("add.u32 %r_saddr, %r_k_base, %r_soff; ld.shared.f32 %f_kv, [%r_saddr];".into());
-            body.push("mul.wide.u32 %rd_off, %r_i, 4; add.u64 %rd_ptr, %rd_grow, %rd_off; ld.global.f32 %f_tmp, [%rd_ptr];".into());
-            body.push("mul.f32 %f_qv, %f_qv, %f_tmp; mul.f32 %f_kv, %f_kv, %f_beta; fma.rn.f32 %f_sq, %f_qv, %f_kv, %f_sq;".into());
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_q_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_qv".into()], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_k_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_kv".into()], addr: ins::Addr::from("%r_saddr") }));
+            body.emit(Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op("%r_i"), imm(4)]));
+            body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_grow"), vreg_op("%rd_off")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Global, ty: PtxTy::F32, dst: vec!["%f_tmp".into()], addr: ins::Addr::from("%rd_ptr") }));
+            body.emit(Line::scalar(Alu::MulF32, "%f_qv", [vreg_op("%f_qv"), vreg_op("%f_tmp")]));
+            body.emit(Line::scalar(Alu::MulF32, "%f_kv", [vreg_op("%f_kv"), vreg_op("%f_beta")]));
+            body.emit(Line::scalar(Alu::FmaF32, "%f_sq", [vreg_op("%f_qv"), vreg_op("%f_kv"), vreg_op("%f_sq")]));
         });
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_own", ReduceOp::Sum, warps, 0, "own");
     }
@@ -2976,7 +3030,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     let emit_readout_pre = |body: &mut Vec<String>, q_reg: &str, dec_r: &str| match spec.readout {
         StagedReadout::Before => body.emit(Line::scalar(Alu::FmaF32, "%f_y0", [vreg_op(q_reg), vreg_op("%f_h"), vreg_op("%f_y0")])),
         StagedReadout::Apart => {
-            body.push(format!("mul.f32 %f_tmp, {q_reg}, {dec_r};"));
+            body.emit(Line::scalar(Alu::MulF32, "%f_tmp", [vreg_op(q_reg), vreg_op(dec_r)]));
             body.emit(Line::scalar(Alu::FmaF32, "%f_y0", [vreg_op("%f_tmp"), vreg_op("%f_h"), vreg_op("%f_y0")]));
         }
         StagedReadout::After => {}
@@ -2992,7 +3046,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.emit(Line::scalar(Alu::MovF32, "%f_y0", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
     if req.delta_rule {
         body.emit(Line::scalar(Alu::MovF32, "%f_vh", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
-        body.push("mov.u32 %r_k, 0; mov.u32 %r_k4, %r_smem_base;".into());
+        body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
+        body.emit(Line::scalar(Alu::MovU32, "%r_k4", [vreg_op("%r_smem_base")]));
         body.push(format!("mul.lo.u32 %r_soff, %r_col, {state_eb}; add.u32 %r_se, %r_st_base, %r_soff;"));
         body.emit(Line::Label("L_P1".into()));
         body.push(format!("setp.ge.u32 %p_kdone, %r_k, {dk};"));
@@ -3007,17 +3062,20 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.emit(Line::scalar(Alu::FmaF32, "%f_vh", [vreg_op("%f_tmp"), vreg_op("%f_h"), vreg_op("%f_vh")]));
         }
         body.push(format!("add.u32 %r_k4, %r_k4, {}; add.u32 %r_se, %r_se, {};", k_unroll * 4, u64::from(k_unroll) * st_row_bytes));
-        body.push(format!("add.u32 %r_k, %r_k, {k_unroll}; bra L_P1;"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(k_unroll as u64)]));
+        body.emit(Line::instruction(Typed::Bra { target: "L_P1".into() }));
         body.emit(Line::Label("L_P1E".into()));
         body.emit(Line::scalar(Alu::SubF32, "%f_corr", [vreg_op("%f_vv"), vreg_op("%f_vh")]));
     } else {
         body.emit(Line::scalar(Alu::MovF32, "%f_corr", [vreg_op("%f_vv")]));
     }
 
-    body.push("mov.u32 %r_k, 0; mov.u32 %r_k4, %r_smem_base;".into());
+    body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
+    body.emit(Line::scalar(Alu::MovU32, "%r_k4", [vreg_op("%r_smem_base")]));
     body.push(format!("mul.lo.u32 %r_soff, %r_col, {state_eb}; add.u32 %r_se, %r_st_base, %r_soff;"));
     if !spec.last_only {
-        body.push("cvt.u64.u32 %rd_off, %r_soff; add.u64 %rd_ptr, %rd_sout_t, %rd_off;".into());
+        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_off", [vreg_op("%r_soff")]));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_ptr", [vreg_op("%rd_sout_t"), vreg_op("%rd_off")]));
     }
     body.emit(Line::Label("L_P2".into()));
     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {dk};"));
@@ -3034,7 +3092,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         // Overflow-safe order (`recurrence.py:323`): `(k * beta) * corr`.
         body.push(format!("mul.f32 %f_wr, {}, %f_beta;", k_regs[u]));
         body.emit(Line::scalar(Alu::MulF32, "%f_wr", [vreg_op("%f_wr"), vreg_op("%f_corr")]));
-        body.push(format!("fma.rn.f32 %f_h, %f_h, {dec_r}, %f_wr;"));
+        body.emit(Line::scalar(Alu::FmaF32, "%f_h", [vreg_op("%f_h"), vreg_op(dec_r), vreg_op("%f_wr")]));
         if spec.readout == StagedReadout::After {
             body.push(format!("fma.rn.f32 %f_y0, {}, %f_h, %f_y0;", q_regs[u]));
         }
@@ -3056,7 +3114,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     if !spec.last_only {
         body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(k_unroll) * st_row_bytes));
     }
-    body.push(format!("add.u32 %r_k, %r_k, {k_unroll}; bra L_P2;"));
+    body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(k_unroll as u64)]));
+    body.emit(Line::instruction(Typed::Bra { target: "L_P2".into() }));
     body.emit(Line::Label("L_P2E".into()));
 
     if spec.has_own {
@@ -3080,9 +3139,13 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 
     // 2d. Optional Fused Gated RMSNorm Epilogue (`gate_after` or `gate_first`).
     if spec.has_gated_rmsnorm {
-        body.push("bar.sync 0; add.u64 %rd_zrow, %rd_z, %rd_v_off; mov.f32 %f_sq, 0f00000000;".into());
+        body.emit(Line::instruction(Typed::BarSync { id: 0, threads: None, aligned: true }));
+        body.emit(Line::scalar(Alu::AddU64, "%rd_zrow", [vreg_op("%rd_z"), vreg_op("%rd_v_off")]));
+        body.emit(Line::scalar(Alu::MovF32, "%f_sq", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
         emit_strided_u32_loop(&mut body, ("%r_col", "%r_tid", dv, threads), ("L_GN1", "L_GN1E", "%p_done"), |body| {
-            body.push("shl.b32 %r_soff, %r_col, 2; add.u32 %r_saddr, %r_o_base, %r_soff; ld.shared.f32 %f_y0, [%r_saddr];".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_col"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_o_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_y0".into()], addr: ins::Addr::from("%r_saddr") }));
             if spec.norm_round_in {
                 emit_round_to_io_f32(body, "%f_y0", spec.io_dtype);
                 body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_y0")], addr: ins::Addr::from("%r_saddr") }));
@@ -3091,17 +3154,20 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb}; add.u64 %rd_ptr, %rd_zrow, %rd_off;"));
                 emit_scalar_load_to_f32(body, "%f_zv", "%rd_ptr", spec.io_dtype);
                 emit_gate_act_f32(body, "%f_zv", "%f_zv", None, spec.gate_activation, req.accurate);
-                body.push("mul.f32 %f_y0, %f_y0, %f_zv; st.shared.f32 [%r_saddr], %f_y0;".into());
+                body.emit(Line::scalar(Alu::MulF32, "%f_y0", [vreg_op("%f_y0"), vreg_op("%f_zv")]));
+                body.emit(Line::instruction(Typed::Store { space: ins::Space::Shared, ty: PtxTy::F32, src: vec![vreg_op("%f_y0")], addr: ins::Addr::from("%r_saddr") }));
             }
             body.emit(Line::scalar(Alu::FmaF32, "%f_sq", [vreg_op("%f_y0"), vreg_op("%f_y0"), vreg_op("%f_sq")]));
         });
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, "gn_rms");
         let inv_dv_bits = (1.0f32 / (dv as f32)).to_bits();
-        body.push(format!("mul.f32 %f_inv, %f_inv, 0f{inv_dv_bits:08x};"));
+        body.emit(Line::scalar(Alu::MulF32, "%f_inv", [vreg_op("%f_inv"), ins::Operand::Imm(ins::Imm::F32(inv_dv_bits))]));
         emit_inverse_norm(&mut body, "%f_inv", "%f_inv", norm_eps_bits, req.accurate);
 
         emit_strided_u32_loop(&mut body, ("%r_col", "%r_tid", dv, threads), ("L_GN2", "L_GN2E", "%p_done"), |body| {
-            body.push("shl.b32 %r_soff, %r_col, 2; add.u32 %r_saddr, %r_o_base, %r_soff; ld.shared.f32 %f_y0, [%r_saddr];".into());
+            body.emit(Line::scalar(Alu::ShlB32, "%r_soff", [vreg_op("%r_col"), imm(2)]));
+            body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_o_base"), vreg_op("%r_soff")]));
+            body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_y0".into()], addr: ins::Addr::from("%r_saddr") }));
             body.emit(Line::scalar(Alu::MulF32, "%f_y0", [vreg_op("%f_y0"), vreg_op("%f_inv")]));
             body.push(format!("mul.wide.u32 %rd_off, %r_col, {ow_eb}; add.u64 %rd_ptr, %rd_ow, %rd_off;"));
             emit_scalar_load_to_f32(body, "%f_ow", "%rd_ptr", spec.out_weight_dtype);

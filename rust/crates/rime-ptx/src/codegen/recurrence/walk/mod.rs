@@ -1061,7 +1061,7 @@ fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str
             body.push(format!("@{pred} st.global{shape}.f32 [%rd_ptr{offset}], {list};"));
         } else {
             for reg in chunk {
-                body.push(format!("mov.f32 {reg}, {ZERO};"));
+                body.emit(Line::scalar(Alu::MovF32, &reg, [vreg_op(ZERO)]));
             }
             body.push(format!("@{pred} ld.global{shape}.f32 {list}, [%rd_ptr{offset}];"));
         }
@@ -1160,13 +1160,13 @@ impl WalkBody<'_> {
         for (reg, axis) in ["%r_b", "%r_span", "%r_blk"].into_iter().zip(axes) {
             body.push(format!("mov.u32 {reg}, %ctaid.{axis};"));
         }
-        body.push(format!("mul.lo.u32 %r_t0, %r_span, {};", layout.tokens));
+        body.emit(Line::scalar(Alu::MulLoU32, "%r_t0", [vreg_op("%r_span"), imm(layout.tokens as u64)]));
         body.emit(Line::scalar(Alu::MulWideU32, "%rd_row", [vreg_op("%r_b"), vreg_op("%r_T")]));
         if layout.groups > 0 {
             self.emit_grouped_program(body);
         } else {
-            body.push(format!("mad.lo.u32 %r_c, %r_blk, {}, %r_tid;", layout.threads));
-            body.push(format!("mul.lo.u32 %r_c, %r_c, {};", layout.vec));
+            body.emit(Line::scalar(Alu::MadLoU32, "%r_c", [vreg_op("%r_blk"), imm(layout.threads as u64), vreg_op("%r_tid")]));
+            body.emit(Line::scalar(Alu::MulLoU32, "%r_c", [vreg_op("%r_c"), imm(layout.vec as u64)]));
             body.emit(Line::scalar(Alu::SetpLtU32, "%p_live", [vreg_op("%r_c"), vreg_op("%r_C")]));
         }
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_c", [vreg_op("%r_c")]));
@@ -1175,9 +1175,9 @@ impl WalkBody<'_> {
 
     /// `%rd_ptr`: a `[B, C, width]` fp32 row's first cell at the program's row and the thread's first channel.
     fn emit_row_ptr(&self, body: &mut Vec<String>, base: &str) {
-        body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.spec.channels));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.spec.channels as u64)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_c")]));
-        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, {base};", 4 * self.spec.width()));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_ptr", [vreg_op("%rd_el"), imm((4 * self.spec.width()) as u64), vreg_op(base)]));
     }
 
     /// `%rd_sp`: the thread's lanes of row `row` (an immediate) of the program's `rows` rows in `scratch`, laid as
@@ -1189,10 +1189,10 @@ impl WalkBody<'_> {
         match span {
             None => body.push(format!("mul.lo.u64 %rd_el, %rd_prog, {program_bytes};")),
             Some(span) => {
-                body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.layout.blocks));
+                body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.layout.blocks as u64)]));
                 body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_blk")]));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-                body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", self.layout.spans));
+                body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.layout.spans as u64)]));
                 body.push(format!("cvt.u64.u32 %rd_k, {span};"));
                 body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
                 body.push(format!("mul.lo.u64 %rd_el, %rd_el, {program_bytes};"));
@@ -1208,10 +1208,10 @@ impl WalkBody<'_> {
     /// `%rd_sp`: a summary's map row `row` of span `span` (a u32 register) of the row's block, as a join reads it.
     fn emit_map_ptr(&self, body: &mut Vec<String>, rows: u32, row: u32, span: &str) {
         let row_bytes = self.layout.row_bytes();
-        body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.layout.spans));
-        body.push(format!("cvt.u64.u32 %rd_k, {span};"));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.layout.spans as u64)]));
+        body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op(span)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", self.layout.blocks));
+        body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.layout.blocks as u64)]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_blk")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
         body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", u64::from(rows) * row_bytes));
@@ -1224,7 +1224,7 @@ impl WalkBody<'_> {
 
     /// Token `%r_t` of the turn: `%p_tok` whether it lies in the row, `%p_ld` and the thread's channels live.
     fn emit_token(&self, body: &mut Vec<String>, offset: u32) {
-        body.push(format!("add.u32 %r_t, %r_tk, {offset};"));
+        body.emit(Line::scalar(Alu::AddU32, "%r_t", [vreg_op("%r_tk"), imm(offset as u64)]));
         body.emit(Line::scalar(Alu::SetpLtU32, "%p_tok", [vreg_op("%r_t"), vreg_op("%r_T")]));
         body.emit(Line::scalar(Alu::AndPred, "%p_ld", [vreg_op("%p_tok"), vreg_op("%p_live")]));
     }
@@ -1250,7 +1250,7 @@ impl WalkBody<'_> {
                 emit_el_ptr(body, base, eb);
                 emit_lanes_fetch(body, &TRANSFER, &at(dsts, i), dtype, "%p_ld");
                 if i + 1 < turn {
-                    body.push(format!("add.u64 %rd_el, %rd_el, {stride};"));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), imm(stride as u64)]));
                 }
             }
             return;
@@ -1265,7 +1265,7 @@ impl WalkBody<'_> {
                 let words = &TRANSFER[slot * words_per_tok..(slot + 1) * words_per_tok];
                 emit_lanes_fetch(body, words, &at(dsts, i), dtype, "%p_ld");
                 if i + 1 < turn {
-                    body.push(format!("add.u64 %rd_el, %rd_el, {stride};"));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), imm(stride as u64)]));
                 }
             }
             for (slot, i) in (start..end).enumerate() {
@@ -1361,7 +1361,7 @@ impl WalkBody<'_> {
 
     /// `%r_tk`: turn `%r_k`'s first token, `t0 + k turn`.
     fn emit_turn_start(&self, body: &mut Vec<String>) {
-        body.push(format!("mad.lo.u32 %r_tk, %r_k, {}, %r_t0;", self.layout.turn));
+        body.emit(Line::scalar(Alu::MadLoU32, "%r_tk", [vreg_op("%r_k"), imm(self.layout.turn as u64), vreg_op("%r_t0")]));
     }
 
     /// A forward loop over `turns` whole turns, `%r_k` from zero.
@@ -1376,7 +1376,7 @@ impl WalkBody<'_> {
         self.emit_turn_start(body);
         inner(body);
         body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_k"), imm(1)]));
-        body.push(format!("setp.lt.u32 %p_more, %r_k, {turns};"));
+        body.emit(Line::scalar(Alu::SetpLtU32, "%p_more", [vreg_op("%r_k"), imm(turns as u64)]));
         body.emit(Line::guarded("%p_more", false, Typed::Bra { target: format!("L_{tag}") }));
     }
 
@@ -1561,12 +1561,12 @@ impl WalkBody<'_> {
     /// cells]` fp32 tensor at `base` (`entering`, `width` cells; a selective scan's span's shares of its
     /// gradients).
     fn emit_entering_ptr(&self, body: &mut Vec<String>, base: &str, cells: u32) {
-        body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.layout.spans));
+        body.emit(Line::scalar(Alu::MulWideU32, "%rd_el", [vreg_op("%r_b"), imm(self.layout.spans as u64)]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_k", [vreg_op("%r_span")]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_k")]));
-        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", self.spec.channels));
+        body.emit(Line::scalar(Alu::MulLoU64, "%rd_el", [vreg_op("%rd_el"), imm(self.spec.channels as u64)]));
         body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), vreg_op("%rd_c")]));
-        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, {base};", 4 * cells));
+        body.emit(Line::scalar(Alu::MadLoU64, "%rd_ptr", [vreg_op("%rd_el"), imm((4 * cells) as u64), vreg_op(base)]));
     }
 
     /// Each token's state from the span's entering one, written in `x`'s dtype, and that entering state to
@@ -1590,7 +1590,7 @@ impl WalkBody<'_> {
                 emit_el_ptr(body, Part::Tokens.register(), spec.io_dtype.element_bytes());
                 emit_lanes_store(body, &state, spec.io_dtype, "%p_ld");
                 if i + 1 < turn {
-                    body.push(format!("add.u64 %rd_el, %rd_el, {};", spec.channels));
+                    body.emit(Line::scalar(Alu::AddU64, "%rd_el", [vreg_op("%rd_el"), imm(spec.channels as u64)]));
                 }
             }
         });
@@ -1656,7 +1656,7 @@ impl WalkBody<'_> {
                     emit_el_ptr(body, "%rd_dg", spec.gate_dtype.element_bytes());
                     emit_lanes_store(body, &grad, spec.gate_dtype, "%p_ld");
                     if i > 0 {
-                        body.push(format!("sub.u64 %rd_el, %rd_el, {};", spec.channels));
+                        body.emit(Line::scalar(Alu::SubU64, "%rd_el", [vreg_op("%rd_el"), imm(spec.channels as u64)]));
                     }
                 }
                 for v in 0..vec {
