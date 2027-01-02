@@ -27,4 +27,17 @@ with cf.ThreadPoolExecutor(max_workers=workers) as pool:
     for j in cf.as_completed(jobs):
         if j.exception():fail.append((jobs[j],j.exception()))
 print('failures',fail)
-sys.exit(bool(fail))
+
+def numeric(arg):
+    stage,check=arg; gpu='b300'; case='gdn_wub'
+    p=root/f'{gpu}-{case}-{stage}.ptx'; tgt=f'{stage}-{check}'
+    env=dict(os.environ,CASE=case,OUT=str(root/tgt),SNAPSHOT=str(p),NVGPU_LEAN_GPU=gpu,NVGPU_LEAN_WORKERS='1',NVGPU_LEAN_VERBOSE='1',NVGPU_LEAN_TIMED='1')
+    if check=='hazard':env['NVGPU_LEAN_RACES']='1'
+    with (out/(tgt+'.log')).open('w') as log:subprocess.run([sys.argv[1],'--exact','launch','--nocapture'],env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+    data=(root/f'{tgt}.raw').read_bytes()
+    print('NUMERIC',tgt,hashlib.sha256(data).hexdigest(),data[:12].hex(),flush=True)
+    return hashlib.sha256(data).hexdigest()
+with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+    runs=[(s,'a') for s in ('entry','loops','simplify','remove_dead','sink','allocate')]+[('entry','b'),('allocate','b'),('allocate','hazard')]
+    jobs={pool.submit(numeric,key):key for key in runs}
+    for job in cf.as_completed(jobs):job.result()
