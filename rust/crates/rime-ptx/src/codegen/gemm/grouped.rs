@@ -4021,8 +4021,8 @@ pub(crate) fn emit_tgmm_transpose_stage(
                 // The element widened, its program at its row (where it lies, a table's entry where gathered)
                 // and column, the made element rounded to the product's type.
                 match stored {
-                    Some(dt) => emit_load_in(body, "global", dt, "%rd_ep_ptr", "%f_tg_e"),
-                    None => emit_load_s8_in(body, "global", "%rd_ep_ptr", "%f_tg_e"),
+                    Some(dt) => emit_load_in(body, ins::Space::Global, dt, "%rd_ep_ptr", "%f_tg_e"),
+                    None => emit_load_s8_in(body, ins::Space::Global, "%rd_ep_ptr", "%f_tg_e"),
                 }
                 let element = Element {
                     row: "%r_gt",
@@ -4530,8 +4530,8 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     body.emit(Line::scalar(Alu::MovU64, "%rd_mc_ep", [vreg_op("%rd_mc_src")]));
                 }
                 match stored {
-                    Some(dt) => emit_load_in(body, "global", dt, "%rd_mc_ep", "%f_tg_e"),
-                    None => emit_load_s8_in(body, "global", "%rd_mc_ep", "%f_tg_e"),
+                    Some(dt) => emit_load_in(body, ins::Space::Global, dt, "%rd_mc_ep", "%f_tg_e"),
+                    None => emit_load_s8_in(body, ins::Space::Global, "%rd_mc_ep", "%f_tg_e"),
                 }
                 let made = emit_el(body);
                 emit_tgmm_made_element(body, made_as, &made);

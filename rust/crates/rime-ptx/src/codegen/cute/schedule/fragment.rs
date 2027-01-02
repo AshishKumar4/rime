@@ -71,7 +71,7 @@ impl Effects {
         Ok(())
     }
 
-    pub(super) fn apply(&self, body: &mut Vec<String>, site: Site) -> Result<Option<usize>, ScheduleLowerError> {
+    pub(super) fn apply(&self, body: &mut Vec<Line>, site: Site) -> Result<Option<usize>, ScheduleLowerError> {
         let (ops, release) = self.blocks.get(&site)
             .ok_or_else(|| ScheduleLowerError::Emit(format!("missing binding for {site:?}")))?;
         let start = body.len();
@@ -129,7 +129,7 @@ pub(crate) struct Placement {
 }
 
 fn emit_window(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (name, window, view): (&str, TensorWindow, &TmaViewPlan),
     copy: TmaCopy<'_>,
     dtype: MmaDType,
@@ -189,7 +189,7 @@ pub(super) fn box_layout(window: TensorWindow, view: &TmaViewPlan) -> Result<rim
 }
 
 pub(super) fn emit_window_load(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role: RoleCtx,
     op: usize,
     binding: (&str, TensorWindow, &TmaViewPlan),
@@ -229,7 +229,7 @@ pub(super) fn emit_window_load(
 }
 
 pub(super) fn emit_window_reduce_panel(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role: RoleCtx,
     op: usize,
     binding: (&str, TensorWindow, &TmaViewPlan),
@@ -248,7 +248,7 @@ pub(super) fn emit_window_reduce_panel(
 }
 
 pub(super) fn emit_ring_cursor(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     loop_depth: u8,
     offset: u32,
     stages: u32,
@@ -269,19 +269,19 @@ pub(super) fn emit_ring_cursor(
     );
 }
 
-fn emit_rslot_bar_addr(body: &mut Vec<String>, bar_off: u32) {
+fn emit_rslot_bar_addr(body: &mut Vec<Line>, bar_off: u32) {
     body.emit_all([
         Line::scalar(Alu::MadLoU32, "%r_bar", [vreg_op("%r_rslot"), imm(8), imm(bar_off as u64)]),
         Line::scalar(Alu::AddU32, "%r_bar", [vreg_op("%r_bar"), vreg_op("%r_smem")]),
     ]);
 }
 
-fn emit_rslot_bar_wait(body: &mut Vec<String>, bar_off: u32, label: &str) {
+fn emit_rslot_bar_wait(body: &mut Vec<Line>, bar_off: u32, label: &str) {
     emit_rslot_bar_addr(body, bar_off);
     tb::emit_mbar_wait(body, label, "%p_wait", "%r_bar", crate::codegen::inst::register("%r_rpar"), false);
 }
 
-fn emit_rslot_bar_arrive(body: &mut Vec<String>, bar_off: u32, done_lbl: &str) {
+fn emit_rslot_bar_arrive(body: &mut Vec<Line>, bar_off: u32, done_lbl: &str) {
     body.emit_all([
         Line::instruction(Typed::BarWarpSync { mask: ins::Operand::Imm(ins::Imm::Hex(0xffffffff)) }),
         Line::guarded("%p_l0", true, Typed::Bra { target: done_lbl.to_string() }),
@@ -302,7 +302,7 @@ fn emit_walk_origin(body: &mut impl crate::codegen::inst::EmitPtx, depth: impl s
     });
 }
 
-fn emit_rslot_u32_addr(body: &mut Vec<String>) {
+fn emit_rslot_u32_addr(body: &mut Vec<Line>) {
     body.emit_all([
         Line::scalar(Alu::ShlB32, "%r_step_a", [vreg_op("%r_rslot"), imm(2)]),
         Line::scalar(Alu::AddU32, "%r_step_a", [vreg_op("%r_step_a"), vreg_op("%r_smem")]),
@@ -310,7 +310,7 @@ fn emit_rslot_u32_addr(body: &mut Vec<String>) {
 }
 
 pub(super) fn emit_ring_or_static_smem_addr(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dst_reg: &str,
     static_off: u32,
     rb: Option<RingBinding>,
@@ -329,7 +329,7 @@ pub(super) fn emit_ring_or_static_smem_addr(
     }
 }
 
-pub(crate) fn emit_tmem_row_at(body: &mut Vec<String>, dst: &str, col: u32, add_wg_off: bool) {
+pub(crate) fn emit_tmem_row_at(body: &mut impl crate::codegen::inst::EmitPtx, dst: &str, col: u32, add_wg_off: bool) {
     body.emit_all([
         Line::scalar(Alu::AddU32, dst, [vreg_op("%r_tmem_row"), vreg_op("%r_tmem")]),
         Line::scalar(Alu::AddU32, dst, [vreg_op(dst), imm(col as u64)]),
@@ -340,7 +340,7 @@ pub(crate) fn emit_tmem_row_at(body: &mut Vec<String>, dst: &str, col: u32, add_
 }
 
 fn emit_wait_act_empty(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     aux: SparseIndexRing,
     depth: u8,
     skip_lbl: &str,
@@ -356,7 +356,7 @@ fn emit_wait_act_empty(
 }
 
 fn emit_wait_act_full_kidx(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     aux: SparseIndexRing,
     depth: u8,
     offset_one: bool,
@@ -394,7 +394,7 @@ pub(crate) struct SparseIndexRing {
 }
 
 impl SparseIndexRing {
-    pub(super) fn initialize(self, body: &mut Vec<String>, readers: u32) {
+    pub(super) fn initialize(self, body: &mut Vec<Line>, readers: u32) {
         body.emit_all([
             Line::scalar(Alu::SetpEqU32, "%p_r0", [vreg_op("%r_tid"), imm(0)]),
             Line::guarded("%p_r0", true, Typed::Bra { target: "L_INDEX_INIT_DONE".into() }),
@@ -429,7 +429,7 @@ impl SparseIndexRing {
     }
 }
 
-fn emit_tile_bit_test(body: &mut Vec<String>, spec: &Projected<'_>, kv_reg: &str) {
+fn emit_tile_bit_test(body: &mut Vec<Line>, spec: &Projected<'_>, kv_reg: &str) {
     let tokens = spec.tile_rows / spec.packed;
     body.emit_all([
         Line::scalar(Alu::MovU32, "%r_bt_any", [imm(0)]),
@@ -487,7 +487,7 @@ fn scan_batch(spec: &Projected<'_>) -> u32 {
 }
 
 fn emit_sparse_scan_start(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
@@ -496,7 +496,7 @@ fn emit_sparse_scan_start(
     let tile_tokens = aux.tile_tokens;
     let batch = scan_batch(spec);
     let q_iters = if batch > 1 { 1 } else { tile_tokens.div_ceil(32) };
-    let emit_scan_bits_lane = |body: &mut Vec<String>, qi: u32| {
+    let emit_scan_bits_lane = |body: &mut Vec<Line>, qi: u32| {
         body.emit_all([
             Line::scalar(Alu::MulWideU32, "%rd_sf", [vreg_op("%r_q_tok"), imm(4)]),
             Line::scalar(Alu::AddU64, "%rd_sf_ptr", [vreg_op("%rd_sf_start"), vreg_op("%rd_sf")]),
@@ -646,7 +646,7 @@ fn emit_sparse_scan_start(
 }
 
 pub(super) fn emit_sparse_publish(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     aux: SparseIndexRing,
     op_idx: usize,
@@ -692,7 +692,7 @@ pub(super) fn emit_sparse_publish(
 }
 
 fn emit_sparse_scan_end(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     aux: SparseIndexRing,
     loop_id: usize,
@@ -736,7 +736,7 @@ fn emit_sparse_scan_end(
 }
 
 pub(crate) fn emit_sparse_mma_probe(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     aux: SparseIndexRing,
     depth: u8,
     offset_one: bool,
@@ -759,7 +759,7 @@ pub(crate) fn emit_sparse_mma_probe(
 }
 
 pub(super) fn emit_loop_start(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     dom: LoopDomain,
     (role_kind, role_threads, is_sparse_scanner): (RoleKind, u32, bool),
@@ -861,7 +861,7 @@ pub(super) fn emit_loop_start(
 }
 
 pub(super) fn emit_loop_end(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     dom: LoopDomain,
     (role_kind, role_threads, is_sparse_scanner): (RoleKind, u32, bool),
@@ -914,7 +914,7 @@ pub(super) fn emit_loop_end(
     Ok(())
 }
 
-pub(crate) fn emit_index_publish(body: &mut Vec<String>, depth: u8, stages: u32, aux_off: u32) {
+pub(crate) fn emit_index_publish(body: &mut Vec<Line>, depth: u8, stages: u32, aux_off: u32) {
     let aux = IndexSlots::at(aux_off);
     emit_ring_cursor(body, depth, 0, stages, 0, 0);
     emit_rslot_u32_addr(body);
@@ -925,7 +925,7 @@ pub(crate) fn emit_index_publish(body: &mut Vec<String>, depth: u8, stages: u32,
 }
 
 pub(crate) fn emit_index_handoff(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (op_idx, loop_id, depth, stages): (usize, usize, u8, u32),
     aux_off: u32,
     (s_full_off, dp_full_off): (u32, u32),
@@ -948,7 +948,7 @@ pub(crate) fn emit_index_handoff(
     ]);
 }
 
-pub(crate) fn emit_index_test(body: &mut Vec<String>, loop_id: usize, aux_off: u32) {
+pub(crate) fn emit_index_test(body: &mut Vec<Line>, loop_id: usize, aux_off: u32) {
     let aux = IndexSlots::at(aux_off);
     body.emit_all([
         Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::U32, dst: vec!["%r_kv_base".into()], addr: ins::Addr { base: vreg_op("%r_smem"), offset: (aux.s_kv_off) as i64 } }),
@@ -960,7 +960,7 @@ pub(crate) fn emit_index_test(body: &mut Vec<String>, loop_id: usize, aux_off: u
 /// Issues back-to-back `tcgen05.ld.sync.aligned.32x32b.x{32,16,8,4}.b32` loads of `count` FP32
 /// columns (multiple of 4) into `{bank}{bank_off}..{bank}{bank_off + count - 1}` without waiting.
 pub(crate) fn emit_tmem_ld_issue_at(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     tmem_row: &str,
     col_base: u32,
     count: u32,
@@ -986,7 +986,7 @@ pub(crate) fn emit_tmem_ld_issue_at(
 }
 
 /// Issues one `tcgen05.st.sync.aligned.32x32b.x{count}.b32` store of `{bank}0..{count-1}` to `tmem_row + col_base`.
-pub(crate) fn emit_tmem_st_at(body: &mut Vec<String>, tmem_row: &str, col_base: u32, count: u32, bank: &str) {
+pub(crate) fn emit_tmem_st_at(body: &mut impl crate::codegen::inst::EmitPtx, tmem_row: &str, col_base: u32, count: u32, bank: &str) {
     let regs: Vec<String> = (0..count).map(|i| format!("{bank}{i}")).collect();
     let reg_refs: Vec<&str> = regs.iter().map(String::as_str).collect();
     body.emit(Line::scalar(Alu::AddU32, "%r_tmem_col", [vreg_op(tmem_row), imm(col_base as u64)]));
@@ -999,14 +999,14 @@ pub(crate) fn emit_tmem_st_at(body: &mut Vec<String>, tmem_row: &str, col_base: 
 /// final wait (before the final 1–2 chunks' stores) so TMEM release satisfies `ReleaseBeforeStore`.
 /// When `acc_pred` is `Some(acc)` and `!acc`, skips all TMEM loads, converges before `drained` so
 /// barriers/dealloc stay uniform, then runs `emit_zero` after `drained`.
-pub(crate) fn emit_tmem_double_buf_drain_chunks<C>(
-    body: &mut Vec<String>,
+pub(crate) fn emit_tmem_double_buf_drain_chunks<C, B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     chunks: &[C],
     banks: [(&str, u32); 2],
     (acc_pred, tag): (Option<&str>, &str),
-    mut issue_chunk: impl FnMut(&mut Vec<String>, &C, (&str, u32)),
-    mut emit_chunk: impl FnMut(&mut Vec<String>, &C, (&str, u32), u32),
-    mut emit_zero: impl FnMut(&mut Vec<String>, &str),
+    mut issue_chunk: impl FnMut(&mut B, &C, (&str, u32)),
+    mut emit_chunk: impl FnMut(&mut B, &C, (&str, u32), u32),
+    mut emit_zero: impl FnMut(&mut B, &str),
 ) -> Option<usize> {
     if chunks.is_empty() {
         return None;
@@ -1032,7 +1032,7 @@ pub(crate) fn emit_tmem_double_buf_drain_chunks<C>(
     if acc_pred.is_some() {
         body.emit(Line::Label(format!("L_TMEM_SKIP_LD_{tag}")));
     }
-    let drained = body.len();
+    let drained = body.position();
     let done_lbl = format!("L_TMEM_DONE_{tag}");
     if let Some(acc) = acc_pred {
         body.emit(Line::guarded(&acc, true, Typed::Bra { target: format!("L_TMEM_ZERO_{tag}") }));
@@ -1054,14 +1054,14 @@ pub(crate) fn emit_tmem_double_buf_drain_chunks<C>(
     Some(drained)
 }
 
-pub(crate) fn emit_tmem_double_buf_drain(
-    body: &mut Vec<String>,
+pub(crate) fn emit_tmem_double_buf_drain<B: crate::codegen::inst::EmitPtx>(
+    body: &mut B,
     tmem_row: &str,
     (from, to, max_step): (u32, u32, u32),
     banks: [(&str, u32); 2],
     (acc_pred, tag): (Option<&str>, &str),
-    mut emit_chunk: impl FnMut(&mut Vec<String>, u32, u32, (&str, u32), u32),
-    emit_zero: impl FnMut(&mut Vec<String>, &str),
+    mut emit_chunk: impl FnMut(&mut B, u32, u32, (&str, u32), u32),
+    emit_zero: impl FnMut(&mut B, &str),
 ) -> Option<usize> {
     let mut chunks = Vec::new();
     let mut col = from;
@@ -1090,7 +1090,7 @@ pub(crate) fn emit_tmem_double_buf_drain(
     )
 }
 
-pub(crate) fn emit_warp_all_visible(body: &mut Vec<String>) {
+pub(crate) fn emit_warp_all_visible(body: &mut impl crate::codegen::inst::EmitPtx) {
     body.emit_all([
         Line::scalar(Alu::AndB32, "%r_vm_t", [vreg_op("%r_vm0"), vreg_op("%r_vm1")]),
         Line::scalar(Alu::SetpEqU32, "%p_vm", [vreg_op("%r_vm_t"), ins::Operand::Imm(ins::Imm::Hex(0xFFFFFFFF))]),
@@ -1101,7 +1101,7 @@ pub(crate) fn emit_warp_all_visible(body: &mut Vec<String>) {
 
 /// Normalizes absent LSE (`-inf`, from a fully masked row or all-`-inf` additive bias) once at load to `+inf` so
 /// `s - lse` yields `-inf` (`ex2 = 0`) rather than `(-inf) - (-inf) = NaN`.
-pub(crate) fn emit_normalize_lse(body: &mut Vec<String>, lse_reg: &str, pred: &str) {
+pub(crate) fn emit_normalize_lse(body: &mut impl crate::codegen::inst::EmitPtx, lse_reg: &str, pred: &str) {
     body.emit_all([
         Line::scalar(Alu::SetpEqF32, pred, [vreg_op(lse_reg), ins::Operand::Imm(ins::Imm::F32(0xFF800000))]),
         Line::guarded(pred, false, Typed::Scalar { op: Alu::NegF32, dst: lse_reg.into(), srcs: vec![vreg_op(lse_reg)] }),
@@ -1114,7 +1114,7 @@ pub(crate) fn lanes_of_four(bank: &str, first: u32) -> String {
 }
 
 pub(crate) fn emit_softcap_from_z_f32(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     z_reg: &str,
     score_out_reg: &str,
     cap_log2e_reg: &str,
@@ -1173,7 +1173,7 @@ pub(crate) fn emit_softcap_from_z_f32(
     }
 }
 
-pub(crate) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &str), tmp: &str) {
+pub(crate) fn emit_stats_row_offset(body: &mut impl crate::codegen::inst::EmitPtx, (bh, tok): (&str, &str), tmp: &str) {
     body.emit_all([
         Line::scalar(Alu::MulWideU32, "%rd_off", [vreg_op(&bh), vreg_op("%r_seq_q")]),
         Line::scalar(Alu::CvtU64U32, tmp, [vreg_op(&tok)]),
@@ -1185,7 +1185,7 @@ pub(crate) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &s
 /// Move one tensor row per lane. SMEM panel pitch follows the view's
 /// swizzle span. Each TMEM instruction stops at the next physical gap.
 pub(super) fn emit_tensor_panel(
-    body: &mut Vec<String>, (view, matrix): (&TensorView, Option<super::product::Matrix>), slice: &TmemSlice,
+    body: &mut Vec<Line>, (view, matrix): (&TensorView, Option<super::product::Matrix>), slice: &TmemSlice,
     (offset, second, ring): (u32, Option<u32>, Option<RingBinding>),
     span: super::RoleSpan, stage: bool, registers: &mut u32,
 ) -> Result<(), ScheduleLowerError> {
@@ -1272,7 +1272,7 @@ pub(super) fn emit_tensor_panel(
 /// eight-row strips. Compute their lane address from the role's local
 /// warp and the SMEM destination's shape.
 pub(super) fn emit_transpose(
-    body: &mut Vec<String>, src: &TensorView, (offset, ring): (u32, Option<RingBinding>),
+    body: &mut Vec<Line>, src: &TensorView, (offset, ring): (u32, Option<RingBinding>),
     role: RoleCtx, sub_wg: Option<u8>,
 ) {
     let groups = if sub_wg.is_some() { 1 } else { role.span.threads / 128 };
@@ -1312,7 +1312,7 @@ pub(super) fn emit_transpose(
 }
 
 pub(super) fn emit_copy(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     (map, op_idx, role_ctx, sub_wg): (FragmentMap, usize, RoleCtx, Option<u8>),
     (src_v, dst_v, cta_group): (&TensorView, &TensorView, u8),

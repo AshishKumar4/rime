@@ -961,7 +961,7 @@ impl RingCursorSpec {
 }
 
 /// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)`.
-pub(super) fn emit_ring_cursor(body: &mut Vec<String>, spec: RingCursorSpec) {
+pub(super) fn emit_ring_cursor(body: &mut Vec<Line>, spec: RingCursorSpec) {
     let RingCursorSpec {
         loop_depth,
         offset,
@@ -1031,7 +1031,7 @@ pub(super) fn emit_ring_cursor(body: &mut Vec<String>, spec: RingCursorSpec) {
 
 /// Computes dynamic ring SMEM offset `dst_reg = slot * bps` (or `%r_rslot * bps`) for a `RingBinding`.
 pub(super) fn emit_ring_stage_offset(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     binding: RingBinding,
     dst_reg: &str,
 ) {
@@ -1045,7 +1045,7 @@ pub(super) fn emit_ring_stage_offset(
 
 /// Computes per-axis `u32` tile origin coordinate for `tm` axis `axis` into `dst_u32`.
 fn emit_tma_axis_coord(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     tm: Option<&ViewTileMap>,
     axis: usize,
     dst_u32: &str,
@@ -1119,11 +1119,11 @@ fn emit_tma_axis_coord(
 /// single-warp (`32` threads), and multi-warp (`>= 64` threads) spans without assuming a full warp
 /// for `elect.sync` / `bar.warp.sync`.
 fn emit_tma_elected(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     pred: &str,
     done_label: &str,
-    issue: impl FnOnce(&mut Vec<String>),
+    issue: impl FnOnce(&mut Vec<Line>),
 ) {
     if role_ctx.span.threads < 32 {
         body.emit(Line::scalar(Alu::SetpEqU32, pred, [vreg_op("%r_tid"), imm(role_ctx.span.start as u64)]));
@@ -1147,7 +1147,7 @@ fn emit_tma_elected(
 
 /// Computes innermost-first TMA coordinates into `%r_tmac0..` matching `vp.rank`.
 fn emit_tma_coords(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     rank: u8,
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
@@ -1165,7 +1165,7 @@ fn emit_tma_coords(
 /// row-wise `[1, atom_elems]` boxes stepping `row * row_bytes + atom * atom_bytes` so SMEM rows
 /// never alias across atoms.
 fn emit_tma_atoms(
-    b: &mut Vec<String>,
+    b: &mut Vec<Line>,
     vp: &TmaViewPlan,
     mode: TmaCopyMode<'_>,
     tma_reg: &str,
@@ -1207,7 +1207,7 @@ fn emit_tma_atoms(
 /// Emits single-lane elected `mbarrier.arrive.expect_tx` for a TMA ring's `full_barrier`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_expect_tx_arrive(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     guarded: bool,
     already_elected: bool,
@@ -1234,7 +1234,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     }
     let total_tx = if paired { tx_bytes * 2 } else { tx_bytes };
     let mut arrive_err: Option<String> = None;
-    let mut do_arrive = |b: &mut Vec<String>| {
+    let mut do_arrive = |b: &mut Vec<Line>| {
         let res = if paired {
             emit_mbar_arrive(b, "%r_bar", Scope::Cta, Some(imm(total_tx.into())), Some("%p_leader"))
         } else {
@@ -1259,14 +1259,14 @@ pub(super) fn emit_tma_expect_tx_arrive(
 }
 
 /// Both partners credit the same full barrier on the pair leader.
-pub(super) fn direct_completion_to_leader(body: &mut Vec<String>) {
+pub(super) fn direct_completion_to_leader(body: &mut Vec<Line>) {
     body.emit(Line::guarded("%p_leader", true, Typed::MapaCluster { dst: "%r_bar".into(), addr: vreg_op("%r_bar"), cta: vreg_op("%r_clrank"), bits64: false }));
 }
 
 /// Emits converged single-lane elected `cp.async.bulk.tensor.{2d,3d,4d}` load targeting a ring stage.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_ring_load(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     already_elected: bool,
     op_idx: usize,
@@ -1342,7 +1342,7 @@ pub(super) fn emit_tma_ring_load(
         body.emit(Line::scalar(Alu::SetpNeU32, "%p_tma", [vreg_op("%r_tmp"), imm(issuer_rank as u64)]));
         body.emit(Line::guarded("%p_tma", false, Typed::Bra { target: lbl.to_string() }));
     }
-    let do_load = |b: &mut Vec<String>| {
+    let do_load = |b: &mut Vec<Line>| {
         if paired {
             direct_completion_to_leader(b);
         }
@@ -1364,7 +1364,7 @@ pub(super) fn emit_tma_ring_load(
 /// panels overlap until retired by [`emit_tma_bulk_wait`] on the same issuing elected lane.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     op_idx: usize,
     tma_reg: &str,
@@ -1415,7 +1415,7 @@ pub(super) fn emit_tma_store(
 /// preceding deferred [`emit_tma_store`] calls, then synchronizes `role_ctx` so subsequent source
 /// panel releases observe completion.
 pub(super) fn emit_tma_bulk_wait(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     op_idx: usize,
     read_remaining: u8,
@@ -1474,7 +1474,7 @@ pub(super) struct TmemTmaStoreSpec<'a> {
 
 /// Emits chunked `TMEM -> SMEM -> GMEM` hardware TMA store (`Store` or `ReduceAdd`).
 pub(super) fn emit_tmem_tma_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     op_idx: usize,
     spec: TmemTmaStoreSpec<'_>,
@@ -1559,7 +1559,7 @@ pub(super) fn emit_tmem_tma_store(
     );
     let mut last_tmem_wait: Option<usize> = None;
 
-    let emit_smem_pack = |body: &mut Vec<String>, row_reg: &str| -> Result<(), ScheduleLowerError> {
+    let emit_smem_pack = |body: &mut Vec<Line>, row_reg: &str| -> Result<(), ScheduleLowerError> {
         for g in 0..vecs {
             body.emit(Line::scalar(Alu::MadLoU32, "%r_saddr", [vreg_op(row_reg), imm(vp.atom_bytes as u64), imm((g * 16) as u64)]));
             emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
@@ -1593,7 +1593,7 @@ pub(super) fn emit_tmem_tma_store(
         }
         Ok(())
     };
-    let emit_tma_pass_issue = |b: &mut Vec<String>,
+    let emit_tma_pass_issue = |b: &mut Vec<Line>,
                                dst_off_or_reg: Result<u32, &str>,
                                pass_out_col: u32,
                                pass_row_off: u32,
@@ -1784,7 +1784,7 @@ pub(super) fn emit_tmem_tma_store(
 /// Emits final `cp.async.bulk.wait_group.read 0;` + role sync once after an enclosing persistent
 /// loop exits so Blackwell `Tmem -> Gmem` TMA stores overlap cleanly across waves.
 pub(super) fn emit_tmem_tma_exit_drain(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     tag: &str,
 ) -> Result<(), ScheduleLowerError> {
@@ -1815,7 +1815,7 @@ pub(super) struct WgmmaRegTmaStoreSpec<'a> {
 /// Emits Hopper WGMMA (`64 × N`) `stmatrix` / swizzled `st.shared.v2.f32` + TMA store.
 /// Returns `true` iff persistent wave-overlap left in-flight TMA stores needing a loop-exit drain.
 pub(super) fn emit_wgmma_reg_tma_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     op_idx: usize,
     spec: WgmmaRegTmaStoreSpec<'_>,
@@ -1879,7 +1879,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
         false,
     );
 
-    let emit_wg_sync = |b: &mut Vec<String>, tag: &str| -> Result<(), ScheduleLowerError> {
+    let emit_wg_sync = |b: &mut Vec<Line>, tag: &str| -> Result<(), ScheduleLowerError> {
         if num_wgs == 2 {
             let b1 = format!("L_REG_TMA_B1_{op_idx}_{tag}");
             let bd = format!("L_REG_TMA_BD_{op_idx}_{tag}");
@@ -1895,7 +1895,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
             emit_role_sync(b, role_ctx)
         }
     };
-    let emit_wg_elected = |b: &mut Vec<String>, done_lbl: &str, issue: &dyn Fn(&mut Vec<String>)| {
+    let emit_wg_elected = |b: &mut Vec<Line>, done_lbl: &str, issue: &dyn Fn(&mut Vec<Line>)| {
         if num_wgs == 2 {
             emit_elected_region(b, "%p_tma", done_lbl, false, "%r_i", issue);
         } else {
@@ -2075,7 +2075,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
 /// Emits final `cp.async.bulk.wait_group 0;` once after an enclosing persistent loop exits so
 /// in-flight per-WG `Reg -> GMEM` TMA stores overlap across waves without blocking wave transitions.
 pub(super) fn emit_wgmma_reg_tma_exit_drain(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     tag: &str,
 ) {

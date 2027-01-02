@@ -25,7 +25,7 @@ use crate::codegen::ir::{
 use crate::codegen::tma::emit_swizzle;
 
 pub(super) type StoreWgmmaRowPairsFn<'a> =
-    &'a dyn Fn(&mut Vec<String>, u32, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
+    &'a dyn Fn(&mut Vec<Line>, u32, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
 
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
@@ -154,7 +154,7 @@ impl Matrix {
     /// 128B-aligned base, including dynamic `RingCycle` stage offsets).
     pub(super) fn pack_addr_with_base(
         self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         reg: &str,
         base: u32,
         base_reg: &str,
@@ -196,7 +196,7 @@ impl Matrix {
 
     pub(super) fn pack_addr_with_reg(
         self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         reg: &str,
         base: u32,
         dyn_reg: Option<&str>,
@@ -205,7 +205,7 @@ impl Matrix {
     }
 }
 
-fn emit_pair_smem_addr_lo(body: &mut Vec<String>, storage: ViewStorage, base: u32, dyn_reg: Option<&str>) {
+fn emit_pair_smem_addr_lo(body: &mut Vec<Line>, storage: ViewStorage, base: u32, dyn_reg: Option<&str>) {
     body.emit(Line::scalar(Alu::MulLoU32, "%r_saddr", [vreg_op("%r_idx"), imm(2)]));
     if let Some(matrix) = storage.matrix() {
         matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
@@ -221,7 +221,7 @@ fn emit_pair_smem_addr_lo(body: &mut Vec<String>, storage: ViewStorage, base: u3
 }
 
 fn emit_pair_smem_addr_hi(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     storage: ViewStorage,
     base: u32,
     dyn_reg: Option<&str>,
@@ -240,7 +240,7 @@ fn emit_pair_smem_addr_hi(
 // A tile may also feed a warp-level product. Use the same physical layout for
 // both paths, including the swizzled address of the second element in a transposed pair.
 pub(super) fn emit_pair(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     storage: ViewStorage,
     base: u32,
     dyn_reg: Option<&str>,
@@ -262,7 +262,7 @@ pub(super) fn emit_pair(
 /// Mirror of [`emit_pair`] for column-major packed 16-bit (`BF16`/`F16`) SMEM stores from a
 /// 32-bit TMEM `tcgen05.ld` word (`lo` at `(row, 2*col)`, `hi` at `(row, 2*col + 1)`).
 pub(super) fn emit_pair_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     storage: ViewStorage,
     base: u32,
     dyn_reg: Option<&str>,
@@ -289,7 +289,7 @@ impl ViewStorage {
     /// that interval, before panel/swizzle packing, while the slot base lies outside.
     pub(super) fn copy_address(
         self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         base: u32,
         offset: u32,
         index: &str,
@@ -1672,7 +1672,7 @@ impl Products {
         }
     }
 
-    pub(super) fn init_tcgen(&self, body: &mut Vec<String>, cell: u32, defer_cluster_sync: bool) {
+    pub(super) fn init_tcgen(&self, body: &mut Vec<Line>, cell: u32, defer_cluster_sync: bool) {
         if !self.uses_tcgen {
             return;
         }
@@ -1713,7 +1713,7 @@ impl Products {
 /// arrive on the pair leader's `%r_tcpeer` mbarrier (count 2) so rank 0 never issues paired MMA
 /// before rank 1 finishes its SMEM/STTM operand staging.
 fn emit_partial_pair_ready_sync(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     ctx: RoleCtx,
     tag: &str,
 ) -> Result<(), ScheduleLowerError> {
@@ -1745,7 +1745,7 @@ fn emit_partial_pair_ready_sync(
 /// sub-roles, counted `barrier.sync` for 128t WGs) inside ANY partial role — avoiding CTA-wide
 /// `bar.sync 0` or cluster-wide barriers inside a detached 32t MMA issuer or 128t consumer WG.
 pub(super) fn emit_tmem_role_sync(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     cta_group: u8,
     ctx: RoleCtx,
 ) -> Result<(), ScheduleLowerError> {
@@ -1761,11 +1761,11 @@ pub(super) fn emit_tmem_role_sync(
 
 /// Callback emitting one 16-byte vectorized `st.{global,shared}.v4.f32` store for 4 FP32 columns.
 pub(super) type StoreQuadFn<'a> =
-    &'a dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>;
+    &'a dyn Fn(&mut Vec<Line>, [&str; 4], u32) -> Result<(), ScheduleLowerError>;
 
 /// Callback emitting one 16-byte vectorized `st.global.v4.b32` store for 8 16-bit columns.
 pub(super) type StoreOctFn<'a> =
-    &'a dyn Fn(&mut Vec<String>, [&str; 8], u32) -> Result<(), ScheduleLowerError>;
+    &'a dyn Fn(&mut Vec<Line>, [&str; 8], u32) -> Result<(), ScheduleLowerError>;
 
 /// Single owner for paired Layout B (`cta_group == 2, rows == 64`) and Layout F
 /// (`cta_group == 1, rows == 64`) TMEM drain geometry: returns `(drain_cols, layout_b_half1_delta, layout_f)`.
@@ -1783,7 +1783,7 @@ const fn paired_tmem_drain_geometry(
     }
 }
 
-fn emit_tmem_drain_base(body: &mut Vec<String>, tmem_turn_reg: Option<&str>, tmem_start: u32) {
+fn emit_tmem_drain_base(body: &mut Vec<Line>, tmem_turn_reg: Option<&str>, tmem_start: u32) {
     body.emit(Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_i"), imm(5)]));
     body.emit(Line::scalar(Alu::ShlB32, "%r_off", [vreg_op("%r_row"), imm(21)]));
     body.emit(Line::scalar(Alu::OrB32, "%r_off", [vreg_op("%r_off"), vreg_op("%r_tmem")]));
@@ -1795,7 +1795,7 @@ fn emit_tmem_drain_base(body: &mut Vec<String>, tmem_turn_reg: Option<&str>, tme
     }
 }
 
-fn emit_tmem_drain_row(body: &mut Vec<String>, layout_f: bool, is_layout_b: bool) {
+fn emit_tmem_drain_row(body: &mut Vec<Line>, layout_f: bool, is_layout_b: bool) {
     if layout_f {
         // Layout F (`cta_group == 1, M == 64`): warps 0..3 lanes 0..15 hold rows `warp*16 + lane`.
         body.emit(Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_i"), imm(5)]));
@@ -1811,7 +1811,7 @@ fn emit_tmem_drain_row(body: &mut Vec<String>, layout_f: bool, is_layout_b: bool
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tmem_drain_vec(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     tag: &str,
     cta_group: u8,
     ctx: RoleCtx,
@@ -1825,7 +1825,7 @@ pub(super) fn emit_tmem_drain_vec(
     release_before_store: bool,
     rbs_smem_off: Option<u32>,
     rbs_segments: Option<&[(u32, u32, u32)]>,
-    store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
+    store_scalar: impl Fn(&mut Vec<Line>, &str, u32) -> Result<(), ScheduleLowerError>,
     store_quad: Option<StoreQuadFn<'_>>,
     store_oct: Option<StoreOctFn<'_>>,
 ) -> Result<Option<usize>, ScheduleLowerError> {
@@ -1928,7 +1928,7 @@ pub(super) fn emit_tmem_drain_vec(
                 body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), imm(stage_off as u64)]));
             }
             body.emit(Line::scalar(Alu::AddU32, "%r_saddr", [vreg_op("%r_saddr"), vreg_op("%r_smem")]));
-            let emit_rbs_col = |body: &mut Vec<String>| emit_tmem_tcidx_col(body, layout_b_half1_delta, dst_col_base);
+            let emit_rbs_col = |body: &mut Vec<Line>| emit_tmem_tcidx_col(body, layout_b_half1_delta, dst_col_base);
             if let Some(quad_fn) = store_quad
                 && seg_w.is_multiple_of(4)
                 && n_cols.is_multiple_of(4)
@@ -1953,7 +1953,7 @@ pub(super) fn emit_tmem_drain_vec(
         return Ok(None);
     }
 
-    let emit_col_reg = |body: &mut Vec<String>, c: u32| {
+    let emit_col_reg = |body: &mut Vec<Line>, c: u32| {
         if let Some(delta) = layout_b_half1_delta {
             body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_i"), imm(6)]));
             body.emit(Line::scalar(Alu::MadLoU32, "%r_col", [vreg_op("%r_tmp"), imm(delta as u64), imm((col_base + c) as u64)]));
@@ -1961,7 +1961,7 @@ pub(super) fn emit_tmem_drain_vec(
             body.emit(Line::scalar(Alu::MovU32, "%r_col", [imm((col_base + c) as u64)]));
         }
     };
-    let emit_drain_tld_regs = |body: &mut Vec<String>| -> Result<(), ScheduleLowerError> {
+    let emit_drain_tld_regs = |body: &mut Vec<Line>| -> Result<(), ScheduleLowerError> {
         let mut c = 0u32;
         if let Some(oct_fn) = store_oct {
             while c + 8 <= n_cols {
@@ -2087,14 +2087,14 @@ pub(super) fn emit_tmem_drain_vec(
     } else {
         let reg_names: Vec<String> = (0..chunk).map(|j| format!("%f_tld{j}")).collect();
         let refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-        let emit_stores_for = |body: &mut Vec<String>, static_base: Option<u32>| -> Result<(), ScheduleLowerError> {
+        let emit_stores_for = |body: &mut Vec<Line>, static_base: Option<u32>| -> Result<(), ScheduleLowerError> {
             let skip_lf = layout_f.then(|| format!("L_TD_LF_{tag}_{}", body.len()));
             if let Some(ref lbl) = skip_lf {
                 body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_i"), imm(31)]));
                 body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_tmp"), imm(16)]));
                 body.emit(Line::guarded("%p_done", false, Typed::Bra { target: lbl.to_string() }));
             }
-            let emit_col = |body: &mut Vec<String>, off: u32| {
+            let emit_col = |body: &mut Vec<Line>, off: u32| {
                 if let Some(delta) = layout_b_half1_delta {
                     body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_i"), imm(6)]));
                     if let Some(sb) = static_base {
@@ -2243,9 +2243,9 @@ impl<'a> TmemDrainSegmentsSpec<'a> {
 /// Emits a full TMEM drain across precomputed `(tmem_col_offset, out_col_base, seg_width)`
 /// segments (shared by Copy and Hook drains, handling paired wide RBS and split-B reordering).
 pub(super) fn emit_tmem_drain_segments(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: TmemDrainSegmentsSpec<'_>,
-    store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
+    store_scalar: impl Fn(&mut Vec<Line>, &str, u32) -> Result<(), ScheduleLowerError>,
     store_quad: Option<StoreQuadFn<'_>>,
     store_oct: Option<StoreOctFn<'_>>,
 ) -> Result<Option<usize>, ScheduleLowerError> {
@@ -2304,7 +2304,7 @@ pub(super) fn emit_tmem_drain_segments(
 /// Emits an explicit Blackwell `tcgen05.commit` onto `%r_bar` on the same elected MMA issuer lane
 /// (`%p_mma`), supporting local (`cta_group=1`), paired 2-CTA (`cta_group=2` -> `%rh_mcast`), or
 /// explicit cluster multicast bitmask (`multicast_mask != 0`).
-fn emit_tmem_tcidx_col(body: &mut Vec<String>, layout_b_half1_delta: Option<u32>, col_base: u32) {
+fn emit_tmem_tcidx_col(body: &mut Vec<Line>, layout_b_half1_delta: Option<u32>, col_base: u32) {
     if let Some(delta) = layout_b_half1_delta {
         body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_i"), imm(6)]));
         body.emit(Line::scalar(Alu::MadLoU32, "%r_col", [vreg_op("%r_tmp"), imm(delta as u64), vreg_op("%r_tcidx")]));
@@ -2319,7 +2319,7 @@ fn emit_tmem_tcidx_col(body: &mut Vec<String>, layout_b_half1_delta: Option<u32>
 }
 
 pub(super) fn emit_tcgen_commit_bar(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     cta_group: u8,
     tag: &str,
     multicast_mask: u16,
@@ -2341,7 +2341,7 @@ pub(super) fn emit_tcgen_commit_bar(
 /// carries multicast TMA loads (`mcast_issuer == Some(issuer)`), so pipelined K-loops release
 /// SMEM stages across all cluster recipients without stalling on `mbarrier.try_wait`.
 pub(super) fn emit_tcgen_empty_commit(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     cta_group: u8,
     tag: &str,
     mcast_issuer: Option<u32>,
@@ -2372,7 +2372,7 @@ pub(super) fn emit_tcgen_empty_commit(
 /// Flushes a deferred Blackwell `tcgen05` completion wait (optionally emitting one `tcgen05.commit`
 /// onto `%r_tcbar` first, then `mbarrier.try_wait` + proxy fence + parity flip + TMEM barrier).
 pub(super) fn emit_tcgen_wait_flush(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     cta_group: u8,
     ctx: RoleCtx,
     tag: &str,
@@ -2407,7 +2407,7 @@ pub(super) fn emit_tcgen_wait_flush(
 /// Async-proxy-only TMA rings pass `proxy_fence = false` because `wgmma.wait_group` already
 /// orders async-proxy SMEM reads before subsequent TMA refills.
 pub(super) fn emit_wgmma_wait_flush(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     pending: u32,
     proxy_fence: bool,
 ) -> Result<(), ScheduleLowerError> {
@@ -2418,7 +2418,7 @@ pub(super) fn emit_wgmma_wait_flush(
     Ok(())
 }
 
-fn emit_wgmma_lane_coords(body: &mut Vec<String>) {
+fn emit_wgmma_lane_coords(body: &mut Vec<Line>) {
     body.emit(Line::scalar(Alu::AndB32, "%r_wrow", [vreg_op("%r_i"), imm(127)]));
     body.emit(Line::scalar(Alu::ShrU32, "%r_tmp", [vreg_op("%r_wrow"), imm(5)]));
     body.emit(Line::scalar(Alu::AndB32, "%r_wrow", [vreg_op("%r_wrow"), imm(31)]));
@@ -2437,10 +2437,10 @@ struct WgmmaSlice {
 }
 
 fn emit_wgmma_wg_groups(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     slices: &[WgmmaSlice],
     done_prefix: &str,
-    mut emit_group: impl FnMut(&mut Vec<String>, usize, &[WgmmaSlice]) -> Result<(), ScheduleLowerError>,
+    mut emit_group: impl FnMut(&mut Vec<Line>, usize, &[WgmmaSlice]) -> Result<(), ScheduleLowerError>,
 ) -> Result<(), ScheduleLowerError> {
     let mut si = 0usize;
     while si < slices.len() {
@@ -2519,7 +2519,7 @@ impl Product {
 
     /// Zeroes Hopper WGMMA `%f_wg*` / `%f_rv*` or Ampere/Ada/SM120 `mma.sync` `%f_ms_*` accumulator
     /// registers once before a fused K-loop.
-    pub(super) fn emit_pre_loop_zero(&self, body: &mut Vec<String>, ctx: RoleCtx) {
+    pub(super) fn emit_pre_loop_zero(&self, body: &mut Vec<Line>, ctx: RoleCtx) {
         if matches!(self.atom.kind, MmaAtomKind::Wgmma) {
             let (bank, total_regs) = match self.acc_reg_bank {
                 Some(ref rb) => (rb.clone(), self.wgmma_bank_regs(ctx)),
@@ -2536,7 +2536,7 @@ impl Product {
         }
     }
 
-    fn emit_mma_sync_warp_grid(body: &mut Vec<String>, ctx: RoleCtx, wn: u32, warp_m: u32, warp_n: u32) {
+    fn emit_mma_sync_warp_grid(body: &mut Vec<Line>, ctx: RoleCtx, wn: u32, warp_m: u32, warp_n: u32) {
         emit_role_local_tid(body, ctx.span, "%r_i");
         body.emit(Line::scalar(Alu::ShrU32, "%r_ms_w", [vreg_op("%r_i"), imm(5)]));
         body.emit(Line::scalar(Alu::AndB32, "%r_ms_ln", [vreg_op("%r_i"), imm(31)]));
@@ -2562,9 +2562,9 @@ impl Product {
 
     fn emit_mma_sync_drain(
         &self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         ctx: RoleCtx,
-        store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
+        store: impl Fn(&mut Vec<Line>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
     ) -> Result<(), ScheduleLowerError> {
         let (wm, wn) = self.ms_grid.ok_or_else(|| ScheduleLowerError::Emit("missing warp grid".into()))?;
         let m_atoms = self.m / (wm * 16);
@@ -2605,12 +2605,12 @@ impl Product {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_fused_drain(
         &self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         op_idx: usize,
         ctx: RoleCtx,
         release_before_store: bool,
         rbs_smem_off: Option<u32>,
-        store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
+        store: impl Fn(&mut Vec<Line>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
         store_wgmma_row_pairs: Option<StoreWgmmaRowPairsFn<'_>>,
     ) -> Result<Option<usize>, ScheduleLowerError> {
@@ -2684,7 +2684,7 @@ impl Product {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit(
         &self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         op_idx: usize,
         ctx: RoleCtx,
         (a_base, b_base): (u32, u32),
@@ -2693,7 +2693,7 @@ impl Product {
         in_fused_loop: bool,
         final_iter_drain: Option<(usize, u64)>,
         tmem_turn_reg: Option<&str>,
-        store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
+        store: impl Fn(&mut Vec<Line>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
     ) -> Result<(), ScheduleLowerError> {
         let tc = matches!(self.atom.kind, MmaAtomKind::Tcgen05 { .. });
@@ -2718,7 +2718,7 @@ impl Product {
                     body.emit(Line::scalar(Alu::MovF32, &format!("%f_ms_{reg}"), [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                 }
             }
-            let emit_load_ks = |body: &mut Vec<String>, ks: u32, buf: u32| {
+            let emit_load_ks = |body: &mut Vec<Line>, ks: u32, buf: u32| {
                 let k_off = ks * 16;
                 for mi in 0..m_atoms {
                     if !am {
@@ -2859,7 +2859,7 @@ impl Product {
                 let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
                 Ok((tiled, idesc, self.tmem_dst.map_or(0, |start| start + column)))
             };
-            let emit_tcgen_tcd = |body: &mut Vec<String>, base_col: u32| {
+            let emit_tcgen_tcd = |body: &mut Vec<Line>, base_col: u32| {
                 if let Some(depth) = self.dyn_tmem_turn_depth {
                     body.emit(Line::scalar(Alu::CvtU32U64, "%r_tmp", [vreg_op(&format!("%rd_lp{depth}"))]));
                     body.emit(Line::scalar(Alu::AndB32, "%r_tmp", [vreg_op("%r_tmp"), imm(1)]));
@@ -2876,7 +2876,7 @@ impl Product {
                     body.emit(Line::scalar(Alu::AddU32, "%r_tcd", [vreg_op("%r_tmem"), imm(base_col as u64)]));
                 }
             };
-            let emit_tcgen_ss_mma = |body: &mut Vec<String>, tiled: TiledMma, a: &str, b: &str| {
+            let emit_tcgen_ss_mma = |body: &mut Vec<Line>, tiled: TiledMma, a: &str, b: &str| {
                 emit_tcgen05_mma(
                     body,
                     tiled,
@@ -2893,7 +2893,7 @@ impl Product {
                     },
                 );
             };
-            let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32, atom_n: u32| -> Result<(), ScheduleLowerError> {
+            let emit_tcgen_col_issue = |body: &mut Vec<Line>, column: u32, atom_n: u32| -> Result<(), ScheduleLowerError> {
                 let (tiled, idesc, base_col) = tcgen_sub_spec(column, atom_n)?;
                 body.emit(Line::scalar(Alu::MovU32, "%r_idesc", [imm(idesc as u64)]));
                 let b_col = column / b_col_div;
@@ -3077,7 +3077,7 @@ impl Product {
                         let half_w = atom_n / 2;
                         let layout_f = self.cta_group == 1 && self.m == 64;
                         let emit_sub_drain =
-                            |body: &mut Vec<String>, sub_tag: &str, c_base: u32, w: u32, tmem_off: u32, delta: Option<u32>| {
+                            |body: &mut Vec<Line>, sub_tag: &str, c_base: u32, w: u32, tmem_off: u32, delta: Option<u32>| {
                                 emit_tmem_drain_vec(
                                     body,
                                     sub_tag,
@@ -3137,7 +3137,7 @@ impl Product {
         } else {
             (smem_base_reg, a_extra_reg)
         };
-        let emit_wgmma_kloop = |body: &mut Vec<String>,
+        let emit_wgmma_kloop = |body: &mut Vec<Line>,
                                 row: u32,
                                 b_col: u32,
                                 bank: &str,

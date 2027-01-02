@@ -794,11 +794,13 @@ pub enum PtxInst<R = Reg> {
     },
     // --- memory barriers ----------------------------------------------------------------------
     MbarInit { addr: Addr<R>, arrivals: Operand<R> },
+    MbarInval { addr: Addr<R> },
     /// `mbarrier.arrive`, crediting `expect_tx` more transaction bytes where given.
     MbarArrive { scope: Scope, relaxed: bool, addr: Addr<R>, expect_tx: Option<Operand<R>> },
     MbarTryWait { scope: Scope, pred: R, addr: Addr<R>, parity: Operand<R> },
     /// `fence.proxy.async.shared::{cta,cluster}`: generic shared writes become visible to the async proxy.
     ProxyFence { cluster: bool },
+    GlobalProxyFence,
     /// `fence.proxy.async::generic.{release.sync_restrict::shared::cta,acquire.sync_restrict::shared::cluster}.cluster`:
     /// directional generic-to-async proxy fence pair across cluster mbarrier synchronization.
     AsyncGenericFence { acquire: bool },
@@ -1137,6 +1139,7 @@ pub fn immediate(value: u64) -> Operand { Operand::Imm(Imm::Dec(value)) }
 /// The coordinate and copy builders write typed instructions. Kernels
 /// retaining a textual prologue use the same printer as the module.
 pub trait EmitPtx {
+    fn position(&self) -> usize;
     fn emit(&mut self, op: PtxStmt);
     fn emit_all<const N: usize>(&mut self, ops: [PtxStmt; N]) {
         for op in ops { self.emit(op); }
@@ -1144,10 +1147,12 @@ pub trait EmitPtx {
 }
 
 impl EmitPtx for Vec<PtxStmt> {
+    fn position(&self) -> usize { self.len() }
     fn emit(&mut self, op: PtxStmt) { self.push(op); }
 }
 
 impl EmitPtx for Vec<String> {
+    fn position(&self) -> usize { self.len() }
     fn emit(&mut self, op: PtxStmt) { self.push(op.to_string()); }
 }
 
@@ -1283,6 +1288,8 @@ impl<R> PtxInst<R> {
                     scales,
                 }
             }
+            Self::MbarInval { addr } => PtxInst::MbarInval { addr: addr.map(f) },
+            Self::GlobalProxyFence => PtxInst::GlobalProxyFence,
             Self::MbarInit { addr, arrivals } => {
                 PtxInst::MbarInit { addr: addr.map(f), arrivals: arrivals.map(f) }
             }
@@ -1454,6 +1461,7 @@ impl<R> PtxInst<R> {
                 let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
                 scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
             }
+            Self::MbarInval { addr } => vec![&mut addr.base],
             Self::MbarInit { addr, arrivals } => vec![&mut addr.base, arrivals],
             Self::CpAsyncMbarArrive { addr, .. } => vec![&mut addr.base],
             Self::MbarArrive { addr, expect_tx, .. } => once(&mut addr.base).chain(expect_tx).collect(),
@@ -1493,6 +1501,7 @@ impl<R> PtxInst<R> {
             | Self::BarSync { .. }
             | Self::ProxyFence { .. }
             | Self::AsyncGenericFence { .. }
+            | Self::GlobalProxyFence
             | Self::MbarInitFence
             | Self::ClusterArrive
             | Self::ClusterWait
@@ -1543,10 +1552,12 @@ impl<R> PtxInst<R> {
             self,
             Self::BarSync { .. }
                 | Self::MbarInit { .. }
+                | Self::MbarInval { .. }
                 | Self::MbarArrive { .. }
                 | Self::MbarTryWait { .. }
                 | Self::ProxyFence { .. }
                 | Self::AsyncGenericFence { .. }
+                | Self::GlobalProxyFence
                 | Self::MbarInitFence
                 | Self::TmaLoad { .. }
                 | Self::BulkLoad { .. }
@@ -1677,6 +1688,8 @@ impl<R> PtxInst<R> {
                 b_elem.text(),
                 kind.scale_elem()
             ),
+            Self::GlobalProxyFence => "fence.proxy.async.global".into(),
+            Self::MbarInval { .. } => "mbarrier.inval.shared::cta.b64".into(),
             Self::MbarInit { .. } => "mbarrier.init.shared::cta.b64".into(),
             Self::MbarArrive { scope: Scope::Plain, .. } => "mbarrier.arrive.shared.b64".into(),
             Self::MbarArrive { scope, relaxed, expect_tx, .. } => {
@@ -1874,6 +1887,7 @@ impl<R: Display> Display for PtxInst<R> {
                 }
                 Ok(())
             }
+            Self::MbarInval { addr } => write!(f, " {addr}"),
             Self::MbarInit { addr, arrivals } => write!(f, " {addr}, {arrivals}"),
             Self::MbarArrive { addr, expect_tx: None, .. } => write!(f, " _, {addr}"),
             Self::MbarArrive { addr, expect_tx: Some(tx), .. } => write!(f, " _, {addr}, {tx}"),
@@ -1936,6 +1950,7 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Bra { target } => write!(f, " {target}"),
             Self::ProxyFence { .. }
             | Self::AsyncGenericFence { .. }
+            | Self::GlobalProxyFence
             | Self::MbarInitFence
             | Self::ClusterArrive
             | Self::ClusterWait
@@ -2353,6 +2368,9 @@ fn parse_mbarrier(opcode: &str, args: &mut Args) -> Option<PtxInst> {
     } else {
         Scope::Plain
     };
+    if rest == "inval.shared::cta.b64" {
+        return Some(PtxInst::MbarInval { addr: args.addr()? });
+    }
     if rest.starts_with("init.") {
         return Some(PtxInst::MbarInit { addr: args.addr()?, arrivals: args.operand()? });
     }
@@ -2518,6 +2536,7 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             threads: if args.is_empty() { None } else { Some(args.count()?) },
             aligned: false,
         }),
+        (_, "fence.proxy.async.global") => Some(PtxInst::GlobalProxyFence),
         (_, "fence.proxy.async.shared::cta") => Some(PtxInst::ProxyFence { cluster: false }),
         (_, "fence.proxy.async.shared::cluster") => Some(PtxInst::ProxyFence { cluster: true }),
         (_, "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster") => {

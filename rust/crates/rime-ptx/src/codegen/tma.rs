@@ -1271,12 +1271,12 @@ pub fn emit_tma_expect_tx(
 /// groups of a warp. When `single_warp` is false, warps other than warp 0 skip via a uniform `%r_tid < 32` branch;
 /// when true, the caller already branched uniformly to a single warp whose 32 lanes arrive converged.
 #[cfg(not(rime_auditor))]
-pub fn emit_elected_tma_issue(
-    body: &mut Vec<String>,
+pub fn emit_elected_tma_issue<B: EmitPtx>(
+    body: &mut B,
     pred: &str,
     done_label: &str,
     single_warp: bool,
-    issue: impl FnOnce(&mut Vec<String>),
+    issue: impl FnOnce(&mut B),
 ) {
     crate::codegen::cute::sync::emit_elected_region(
         body,
@@ -1308,8 +1308,8 @@ pub(crate) fn tma_atom_loop_registers() -> Vec<crate::codegen::ir::PtxRegDecl> {
     ]
 }
 
-fn emit_tma_tile_atoms_inner(
-    body: &mut Vec<String>,
+fn emit_tma_tile_atoms_inner<B: EmitPtx>(
+    body: &mut B,
     (dtype, swizzle): (crate::codegen::ir::MmaDType, crate::codegen::ir::SwizzleMode),
     (inner_elems, pitch, rows, outer_box): (u32, u32, u32, u32),
     (dst_reg, tmap_reg): (&str, &str),
@@ -1330,7 +1330,7 @@ fn emit_tma_tile_atoms_inner(
         TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } | TileRows::Pages { row, .. } => row,
     };
     use crate::codegen::inst::{Operand, PtxInst};
-    let emit_outer = |body: &mut Vec<String>, dst_base: &str, base_off: u32, col: Operand| {
+    let emit_outer = |body: &mut B, dst_base: &str, base_off: u32, col: Operand| {
         for os in 0..outer_subtiles {
             let dst = (dst_base, base_off + os * outer_tile_bytes).into();
             let row = if os == 0 {
@@ -1355,7 +1355,7 @@ fn emit_tma_tile_atoms_inner(
         }
     };
     if roll_many && num_atoms > tma_atom_registers(num_atoms) {
-        let tag = body.len();
+        let tag = body.position();
         let label = format!("L_TMA_ATOM_{tag}");
         body.emit_all([
             Line::scalar(Alu::MovU32, "%r_tma_a_dst", [vreg_op(dst_reg)]),
@@ -1395,7 +1395,7 @@ fn emit_tma_tile_atoms_inner(
 /// dimensions add nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_tma_tile_atoms_offset(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,
     inner_elems: u32,
@@ -1417,7 +1417,7 @@ pub fn emit_tma_tile_atoms_offset(
 /// (using [`tma_atom_loop_registers`]) so wide narrow-swizzle tiles (`B32`/`MLA`) stay free of uniform spills.
 #[cfg(not(rime_auditor))]
 pub(crate) fn emit_tma_tile_atoms_rolled(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     (dtype, swizzle): (crate::codegen::ir::MmaDType, crate::codegen::ir::SwizzleMode),
     (inner_elems, pitch, rows, outer_box): (u32, u32, u32, u32),
     (dst_reg, tmap_reg): (&str, &str),
@@ -1431,7 +1431,7 @@ pub(crate) fn emit_tma_tile_atoms_rolled(
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor` copies covering `inner_elems` elements across `rows` rows.
 #[cfg(not(rime_auditor))]
 pub(crate) fn emit_tma_tile_atoms_copy(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     (dtype, swizzle): (crate::codegen::ir::MmaDType, crate::codegen::ir::SwizzleMode),
     (inner_elems, rows): (u32, u32),
     (dst_reg, tmap_reg): (&str, &str),
@@ -1454,7 +1454,7 @@ pub(crate) fn emit_tma_tile_atoms_copy(
 #[cfg(not(rime_auditor))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_tile_atoms(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,
     inner_elems: u32,

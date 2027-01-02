@@ -7,6 +7,7 @@
 //! rows `r % 32 + 32 q` (q = 0..4) at bytes `4 q + b % 4`. Tiles lie row-major, `ceil(blocks / 4)` of them to a band
 //! of 128 rows.
 
+use crate::codegen::inst::{EmitPtx, PtxStmt as Line, ScalarOp as Alu, register as reg, immediate as imm};
 use rime_schedule::tile_graph::ScaleLayout;
 
 /// Rows a tile holds.
@@ -35,29 +36,29 @@ pub const fn place(row: u64, block: u64, blocks: u64) -> u64 {
 /// Emits [`place`] of the `u32` registers `row`, `block` and `blocks` into the `u64` register `dst`, through the `u32`
 /// registers `t` and `p` and the `u64` register `wide`, none of them the inputs.
 pub fn emit_place(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dst: &str,
     (row, block, blocks): (&str, &str, &str),
     [t, p]: [&str; 2],
     wide: &str,
 ) {
-    body.push(format!("add.u32 {t}, {blocks}, {};", BLOCKS - 1));
-    body.push(format!("shr.u32 {t}, {t}, {};", BLOCKS.trailing_zeros()));
-    body.push(format!("shr.u32 {p}, {row}, {};", ROWS.trailing_zeros()));
-    body.push(format!("mul.lo.u32 {t}, {p}, {t};"));
-    body.push(format!("shr.u32 {p}, {block}, {};", BLOCKS.trailing_zeros()));
-    body.push(format!("add.u32 {t}, {t}, {p};"));
-    body.push(format!("shl.b32 {t}, {t}, {};", LINES.trailing_zeros()));
-    body.push(format!("and.b32 {p}, {row}, {};", LINES - 1));
-    body.push(format!("add.u32 {t}, {t}, {p};"));
-    body.push(format!("mul.wide.u32 {wide}, {t}, {LINE_BYTES};"));
-    body.push(format!("shr.u32 {p}, {row}, {};", LINES.trailing_zeros()));
-    body.push(format!("and.b32 {p}, {p}, {};", ROWS / LINES - 1));
-    body.push(format!("shl.b32 {p}, {p}, {};", BLOCKS.trailing_zeros()));
-    body.push(format!("and.b32 {t}, {block}, {};", BLOCKS - 1));
-    body.push(format!("add.u32 {p}, {p}, {t};"));
-    body.push(format!("cvt.u64.u32 {dst}, {p};"));
-    body.push(format!("add.u64 {dst}, {wide}, {dst};"));
+    body.emit(Line::scalar(Alu::AddU32, t, [reg(blocks), imm((BLOCKS - 1).into())]));
+    body.emit(Line::scalar(Alu::ShrU32, t, [reg(t), imm((BLOCKS.trailing_zeros()).into())]));
+    body.emit(Line::scalar(Alu::ShrU32, p, [reg(row), imm((ROWS.trailing_zeros()).into())]));
+    body.emit(Line::scalar(Alu::MulLoU32, t, [reg(p), reg(t)]));
+    body.emit(Line::scalar(Alu::ShrU32, p, [reg(block), imm((BLOCKS.trailing_zeros()).into())]));
+    body.emit(Line::scalar(Alu::AddU32, t, [reg(t), reg(p)]));
+    body.emit(Line::scalar(Alu::ShlB32, t, [reg(t), imm((LINES.trailing_zeros()).into())]));
+    body.emit(Line::scalar(Alu::AndB32, p, [reg(row), imm((LINES - 1).into())]));
+    body.emit(Line::scalar(Alu::AddU32, t, [reg(t), reg(p)]));
+    body.emit(Line::scalar(Alu::MulWideU32, wide, [reg(t), imm((LINE_BYTES).into())]));
+    body.emit(Line::scalar(Alu::ShrU32, p, [reg(row), imm((LINES.trailing_zeros()).into())]));
+    body.emit(Line::scalar(Alu::AndB32, p, [reg(p), imm((ROWS / LINES - 1).into())]));
+    body.emit(Line::scalar(Alu::ShlB32, p, [reg(p), imm((BLOCKS.trailing_zeros()).into())]));
+    body.emit(Line::scalar(Alu::AndB32, t, [reg(block), imm((BLOCKS - 1).into())]));
+    body.emit(Line::scalar(Alu::AddU32, p, [reg(p), reg(t)]));
+    body.emit(Line::scalar(Alu::CvtU64U32, dst, [reg(p)]));
+    body.emit(Line::scalar(Alu::AddU64, dst, [reg(wide), reg(dst)]));
 }
 
 #[cfg(test)]

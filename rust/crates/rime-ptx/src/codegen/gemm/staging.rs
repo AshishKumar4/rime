@@ -1342,7 +1342,7 @@ pub(crate) fn emit_read_lanes(
             body.push(format!("cvt.u64.u32 %rd_sg_at, {depth};"));
             body.emit(Line::scalar(Alu::AddU64, "%rd_sg_off", [vreg_op("%rd_sg_off"), vreg_op("%rd_sg_at")]));
             body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_off;"));
-            emit_load_s8_in(body, "global", "%rd_sg_at", lanes[0]);
+            emit_load_s8_in(body, ins::Space::Global, "%rd_sg_at", lanes[0]);
         }
         Stored::Packed(packing) => {
             // Its row's words, `K / group * words` of them; each stream's word and code at the depth.
@@ -1993,13 +1993,13 @@ pub(crate) fn emit_read_fragment(
                         let bytes = element_bytes(stored);
                         body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_k0, {bytes}, %r_sg_rrow;"));
                         match element_type(stored) {
-                            Some(dtype) => emit_load_in(body, "shared", dtype, "%r_sg_wi", lanes[0]),
+                            Some(dtype) => emit_load_in(body, ins::Space::Shared, dtype, "%r_sg_wi", lanes[0]),
                             None => defect(body, "a GEMM operand read through a program lies as packed elements"),
                         }
                     }
                     Stored::SignedI8 => {
                         body.emit(Line::scalar(Alu::AddU32, "%r_sg_wi", [vreg_op("%r_sg_k0"), vreg_op("%r_sg_rrow")]));
-                        emit_load_s8_in(body, "shared", "%r_sg_wi", lanes[0]);
+                        emit_load_s8_in(body, ins::Space::Shared, "%r_sg_wi", lanes[0]);
                     }
                     Stored::Packed(packing) => {
                         // Past K, the step's first group's codes, which the rows hold (zero whatever they make).

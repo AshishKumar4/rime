@@ -754,7 +754,7 @@ pub fn emit_block_reduce_f32_disjoint(
 /// bit-peak `peak_u32` (shared by `rows::quantize` and `gemm::epilogue`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_mxfp8_scale_from_peak(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     peak_u32: &str,
     biased_u32: &str,
     tmp_u32: &str,
@@ -768,13 +768,13 @@ pub fn emit_mxfp8_scale_from_peak(
     body.emit(Line::scalar(Alu::SetpNeU32, p_fin, [vreg_op(biased_u32), imm(255)]));
     body.emit(Line::scalar(Alu::SetpGtU32, p_gt8, [vreg_op(biased_u32), imm(8)]));
     body.emit(Line::scalar(Alu::SubU32, tmp_u32, [vreg_op(biased_u32), imm(8)]));
-    body.push(format!("selp.u32 {stored_u32}, {tmp_u32}, 0, {p_gt8};"));
+    body.emit(Line::scalar(Alu::SelpU32, stored_u32, [vreg_op(tmp_u32), imm(0), vreg_op(p_gt8)]));
     body.emit(Line::scalar(Alu::MinU32, stored_u32, [vreg_op(stored_u32), imm(254)]));
     body.emit(Line::scalar(Alu::SubU32, inv_b_u32, [imm(254), vreg_op(stored_u32)]));
     body.emit(Line::scalar(Alu::ShlB32, inv_b_u32, [vreg_op(inv_b_u32), imm(23)]));
     body.emit(Line::scalar(Alu::MovB32, inv_f32, [vreg_op(inv_b_u32)]));
-    body.push(format!("selp.u32 {stored_u32}, {stored_u32}, 255, {p_fin};"));
-    body.push(format!("selp.f32 {inv_f32}, {inv_f32}, 0f3f800000, {p_fin};"));
+    body.emit(Line::scalar(Alu::SelpU32, stored_u32, [vreg_op(stored_u32), imm(255), vreg_op(p_fin)]));
+    body.emit(Line::scalar(Alu::SelpF32, inv_f32, [vreg_op(inv_f32), ins::Operand::Imm(ins::Imm::F32(1.0_f32.to_bits())), vreg_op(p_fin)]));
 }
 
 /// Single-source-of-truth Blackwell NVFP4 (`held * fp32(1/6)`) E4M3 block scale & positive-scale

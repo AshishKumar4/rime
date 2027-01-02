@@ -257,7 +257,7 @@ pub fn emit_mma_sync_atom(
 /// [`TiledMma`], addressing accumulators `{acc_prefix}{acc_offset + (mi * n_reps + ni) * 4 + 0..4}`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_mma_sync_warp_tile<'a>(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     tiled: TiledMma,
     dtype: MmaDType,
     acc_prefix: &str,
@@ -281,12 +281,12 @@ pub fn emit_mma_sync_warp_tile<'a>(
 
 /// Schedule the next A/B fragment before the current MMA, without
 /// overwriting a live A bank at an N-panel boundary.
-pub(crate) fn emit_fragment_pipeline(
-    body: &mut Vec<String>,
+pub(crate) fn emit_fragment_pipeline<B: EmitPtx>(
+    body: &mut B,
     repetitions: [u32; 2],
     panel: std::num::NonZeroU32,
-    load: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
-    issue: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
+    load: impl Fn(&mut B, rime_schedule::tile_graph::FragmentStep),
+    issue: impl Fn(&mut B, rime_schedule::tile_graph::FragmentStep),
 ) {
     let mut steps = rime_schedule::tile_graph::fragment_walk(repetitions, panel).peekable();
     if let Some(&first) = steps.peek() {

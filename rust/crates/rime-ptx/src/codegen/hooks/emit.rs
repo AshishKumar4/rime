@@ -5,7 +5,10 @@
 use super::{
     Axis, Binary, Bits, Compare, Convert, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value, operands,
 };
-use crate::codegen::inst::{PtxStmt, Reg};
+use crate::codegen::inst::{
+    self as ins, EmitPtx, PtxStmt, PtxInst as Typed, Operand, Reg, ScalarOp as Alu, Space,
+    register as vreg_op, immediate as imm,
+};
 use crate::codegen::ir::{PtxKernel, PtxRegDecl, PtxType};
 
 /// What a family holds at the element it runs a program at.
@@ -137,8 +140,16 @@ fn value(program: &Program, at: Value) -> String {
     }
 }
 
-fn f32_bits(value: f32) -> String {
-    format!("0f{:08X}", value.to_bits())
+fn f32_bits(value: f32) -> Operand {
+    Operand::Imm(ins::Imm::F32(value.to_bits()))
+}
+
+/// Site coordinates in the public interface may be decimal constants or register names.
+fn coordinate_arg(term: &str) -> Operand {
+    match term.parse::<u32>() {
+        Ok(value) => imm(value.into()),
+        Err(_) => vreg_op(term),
+    }
 }
 
 /// A program that cannot be built or run where a family's kernel needs it, as a statement no PTX parses:
@@ -149,7 +160,7 @@ pub fn defect(body: &mut Vec<String>, what: &str) {
 
 /// The program at `site`: each node in its order, into its own register; each output's FP32 register.
 pub fn emit(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     program: &Program,
     site: &Site<'_>,
 ) -> Result<Vec<String>, SiteError> {
@@ -240,23 +251,20 @@ impl ColumnWindow {
         self.base + (element % self.resident) * self.dtype.bytes() / 4
     }
 
-    pub(crate) fn load_aligned(self, body: &mut Vec<String>, ptr: &str, byte_off: u32) {
+    pub(crate) fn load_aligned(self, body: &mut impl EmitPtx, ptr: &str, byte_off: u32) {
         let (prefix, ty) = if self.dtype == Dtype::F32 {
-            (VECTOR_SIDE, "f32")
+            (VECTOR_SIDE, PtxType::F32)
         } else {
-            (VECTOR_PAIR, "b32")
+            (VECTOR_PAIR, PtxType::B32)
         };
         let n = self.chunk() * self.dtype.bytes() / 4;
         for e in (0..self.resident).step_by(self.chunk() as usize) {
             let base = self.slot(e);
-            let off = byte_off + e * self.dtype.bytes();
-            let addr = if off == 0 { format!("[{ptr}]") } else { format!("[{ptr} + {off}]") };
-            if n == 1 {
-                body.push(format!("ld.global.{ty} {prefix}{base}, {addr};"));
-            } else {
-                let regs = (base..base + n).map(|r| format!("{prefix}{r}")).collect::<Vec<_>>().join(", ");
-                body.push(format!("ld.global.v{n}.{ty} {{{regs}}}, {addr};"));
-            }
+            body.emit(PtxStmt::instruction(Typed::Load {
+                space: Space::Global, ty,
+                dst: (base..base + n).map(|r| format!("{prefix}{r}").into()).collect(),
+                addr: (ptr, byte_off + e * self.dtype.bytes()).into(),
+            }));
         }
     }
 }
@@ -320,8 +328,8 @@ fn column_windows(program: &Program, length: u32, allow_parts: bool) -> Vec<Colu
 }
 
 /// Load one streaming window, clamping individual addresses on a ragged tail.
-fn emit_load_col_entry_vec(
-    body: &mut Vec<String>, program: &Program, site: &Site<'_>, window: ColumnWindow, tag: &str,
+fn emit_load_col_entry_vec<B: EmitPtx>(
+    body: &mut B, program: &Program, site: &Site<'_>, window: ColumnWindow, tag: &str,
 ) {
     let entry = window.entry;
     let (side, part) = entry;
@@ -330,29 +338,29 @@ fn emit_load_col_entry_vec(
     let align_mask = length * window.dtype.bytes() - 1;
     let ltag = format!("{tag}_{side}_{part}");
     // Fast-path eligibility: `col < cols && (cols - col) >= length && (addr & align_mask) == 0`.
-    body.push(format!("setp.lt.u32 {SCRATCH_PREDICATE}1, {}, {};", site.col, site.cols));
-    body.push(format!("sub.u32 {INDEX}4, {}, {};", site.cols, site.col));
-    body.push(format!("setp.ge.u32 {SCRATCH_PREDICATE}2, {INDEX}4, {length};"));
-    body.push(format!("and.pred {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}2;"));
+    body.emit(PtxStmt::scalar(Alu::SetpLtU32, &format!("{SCRATCH_PREDICATE}1"), [coordinate_arg(site.col), coordinate_arg(site.cols)]));
+    body.emit(PtxStmt::scalar(Alu::SubU32, &format!("{INDEX}4"), [coordinate_arg(site.cols), coordinate_arg(site.col)]));
+    body.emit(PtxStmt::scalar(Alu::SetpGeU32, &format!("{SCRATCH_PREDICATE}2"), [vreg_op(&format!("{INDEX}4")), imm(length as u64)]));
+    body.emit(PtxStmt::scalar(Alu::AndPred, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(&format!("{SCRATCH_PREDICATE}1")), vreg_op(&format!("{SCRATCH_PREDICATE}2"))]));
     emit_side_addr(body, program, site, entry);
-    body.push(format!("cvt.u32.u64 {INDEX}4, {ADDRESS}0;"));
-    body.push(format!("and.b32 {INDEX}4, {INDEX}4, {align_mask};"));
-    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}2, {INDEX}4, 0;"));
-    body.push(format!("and.pred {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}2;"));
-    body.push(format!("@!{SCRATCH_PREDICATE}1 bra L_HKV_SC_{ltag};"));
+    body.emit(PtxStmt::scalar(Alu::CvtU32U64, &format!("{INDEX}4"), [vreg_op(&format!("{ADDRESS}0"))]));
+    body.emit(PtxStmt::scalar(Alu::AndB32, &format!("{INDEX}4"), [vreg_op(&format!("{INDEX}4")), imm(align_mask as u64)]));
+    body.emit(PtxStmt::scalar(Alu::SetpEqU32, &format!("{SCRATCH_PREDICATE}2"), [vreg_op(&format!("{INDEX}4")), imm(0)]));
+    body.emit(PtxStmt::scalar(Alu::AndPred, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(&format!("{SCRATCH_PREDICATE}1")), vreg_op(&format!("{SCRATCH_PREDICATE}2"))]));
+    body.emit(PtxStmt::guarded(&format!("{SCRATCH_PREDICATE}1"), true, Typed::Bra { target: format!("L_HKV_SC_{ltag}") }));
     window.load_aligned(body, &format!("{ADDRESS}0"), 0);
-    body.push(format!("bra L_HKV_END_{ltag};"));
-    body.push(format!("L_HKV_SC_{ltag}:"));
-    body.push(format!("sub.u32 {INDEX}5, {}, 1;", site.cols));
+    body.emit(PtxStmt::instruction(Typed::Bra { target: format!("L_HKV_END_{ltag}") }));
+    body.emit(PtxStmt::Label(format!("L_HKV_SC_{ltag}")));
+    body.emit(PtxStmt::scalar(Alu::SubU32, &format!("{INDEX}5"), [coordinate_arg(site.cols), imm(1)]));
     let scalar_site = Site { col: &format!("{INDEX}4"), ..*site };
-    let emit_clamped_col = |body: &mut Vec<String>, e: u32| {
+    let emit_clamped_col = |body: &mut B, e: u32| {
         if e == 0 {
-            body.push(format!("min.u32 {INDEX}4, {}, {INDEX}5;", site.col));
+            body.emit(PtxStmt::scalar(Alu::MinU32, &format!("{INDEX}4"), [coordinate_arg(site.col), vreg_op(&format!("{INDEX}5"))]));
         } else {
-            body.push(format!("add.u32 {INDEX}4, {}, {e};", site.col));
-            body.push(format!("setp.lt.u32 {SCRATCH_PREDICATE}1, {INDEX}4, {};", site.col));
-            body.push(format!("selp.u32 {INDEX}4, {INDEX}5, {INDEX}4, {SCRATCH_PREDICATE}1;"));
-            body.push(format!("min.u32 {INDEX}4, {INDEX}4, {INDEX}5;"));
+            body.emit(PtxStmt::scalar(Alu::AddU32, &format!("{INDEX}4"), [coordinate_arg(site.col), imm(e as u64)]));
+            body.emit(PtxStmt::scalar(Alu::SetpLtU32, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(&format!("{INDEX}4")), coordinate_arg(site.col)]));
+            body.emit(PtxStmt::scalar(Alu::SelpU32, &format!("{INDEX}4"), [vreg_op(&format!("{INDEX}5")), vreg_op(&format!("{INDEX}4")), vreg_op(&format!("{SCRATCH_PREDICATE}1"))]));
+            body.emit(PtxStmt::scalar(Alu::MinU32, &format!("{INDEX}4"), [vreg_op(&format!("{INDEX}4")), vreg_op(&format!("{INDEX}5"))]));
         }
     };
     match window.dtype {
@@ -366,22 +374,22 @@ fn emit_load_col_entry_vec(
             for p in 0..length / 2 {
                 emit_clamped_col(body, p * 2);
                 emit_side_addr(body, program, &scalar_site, entry);
-                body.push(format!("ld.global.b16 {HALF}0, [{ADDRESS}0];"));
+                body.emit(PtxStmt::instruction(Typed::Load { space: ins::Space::Global, ty: PtxType::B16, dst: vec![format!("{HALF}0").into()], addr: ins::Addr::from(format!("{ADDRESS}0").as_str()) }));
                 emit_clamped_col(body, p * 2 + 1);
                 emit_side_addr(body, program, &scalar_site, entry);
-                body.push(format!("ld.global.b16 {HALF}1, [{ADDRESS}0];"));
-                body.push(format!("mov.b32 {VECTOR_PAIR}{}, {{{HALF}0, {HALF}1}};", base_slot + p));
+                body.emit(PtxStmt::instruction(Typed::Load { space: ins::Space::Global, ty: PtxType::B16, dst: vec![format!("{HALF}1").into()], addr: ins::Addr::from(format!("{ADDRESS}0").as_str()) }));
+                body.emit(PtxStmt::instruction(Typed::Pack { wide: false, dst: format!("{VECTOR_PAIR}{}", base_slot + p).into(), srcs: vec![format!("{HALF}0").into(), format!("{HALF}1").into()] }));
             }
         }
         _ => unreachable!(),
     }
-    body.push(format!("L_HKV_END_{ltag}:"));
+    body.emit(PtxStmt::Label(format!("L_HKV_END_{ltag}")));
 }
 
 /// Each side owns one vector register window. Advance the window when
 /// its own scalar width exhausts the current 16 bytes.
 pub(crate) fn load_column_windows(
-    body: &mut Vec<String>, program: &Program, site: &Site<'_>, sides: &[ColumnWindow],
+    body: &mut impl EmitPtx, program: &Program, site: &Site<'_>, sides: &[ColumnWindow],
     element: u32, aligned: bool, tag: &str,
 ) {
     for &window in sides {
@@ -400,7 +408,7 @@ pub(crate) fn load_column_windows(
 /// a family runs those a run holds (`held_over`) once and the rest at each of its elements, each reading the
 /// held ones' registers as they were written.
 pub fn emit_where(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     program: &Program,
     site: &Site<'_>,
     wanted: impl Fn(usize) -> bool,
@@ -409,8 +417,8 @@ pub fn emit_where(
 }
 
 /// Read each preloaded side or part from its own resident register interval.
-pub fn emit_where_preloaded(
-    body: &mut Vec<String>,
+pub fn emit_where_preloaded<B: EmitPtx>(
+    body: &mut B,
     program: &Program,
     site: &Site<'_>,
     wanted: impl Fn(usize) -> bool,
@@ -426,23 +434,23 @@ pub fn emit_where_preloaded(
     if program.reads_group() && site.group.is_none() {
         return Err(SiteError::Group);
     }
-    let emit_preloaded_or_side = |body: &mut Vec<String>, entry: (u8, u16), dst: &str| {
+    let emit_preloaded_or_side = |body: &mut B, entry: (u8, u16), dst: &str| {
         if let Some(window) = preloaded.iter().find(|w| w.entry == entry) {
             let word = window.slot(elem_idx);
             match window.dtype {
-                Dtype::F32 => body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{word};")),
+                Dtype::F32 => body.emit(PtxStmt::scalar(Alu::MovF32, dst, [vreg_op(&format!("{VECTOR_SIDE}{word}"))])),
                 Dtype::Bf16 => {
                     if elem_idx.is_multiple_of(2) {
-                        body.push(format!("shl.b32 {INDEX}3, {VECTOR_PAIR}{word}, 16;"));
+                        body.emit(PtxStmt::scalar(Alu::ShlB32, &format!("{INDEX}3"), [vreg_op(&format!("{VECTOR_PAIR}{word}")), imm(16)]));
                     } else {
-                        body.push(format!("and.b32 {INDEX}3, {VECTOR_PAIR}{word}, 0xffff0000;"));
+                        body.emit(PtxStmt::scalar(Alu::AndB32, &format!("{INDEX}3"), [vreg_op(&format!("{VECTOR_PAIR}{word}")), ins::Operand::Imm(ins::Imm::Hex(0xffff0000))]));
                     }
-                    body.push(format!("mov.b32 {dst}, {INDEX}3;"));
+                    body.emit(PtxStmt::scalar(Alu::MovB32, dst, [vreg_op(&format!("{INDEX}3"))]));
                 }
                 Dtype::F16 => {
-                    body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {VECTOR_PAIR}{word};"));
+                    body.emit(PtxStmt::instruction(Typed::Unpack { wide: false, dst: vec![format!("{HALF}0").into(), format!("{HALF}1").into()], src: format!("{VECTOR_PAIR}{word}").into() }));
                     let h = if elem_idx.is_multiple_of(2) { format!("{HALF}0") } else { format!("{HALF}1") };
-                    body.push(format!("cvt.f32.f16 {dst}, {h};"));
+                    body.emit(PtxStmt::scalar(Alu::CvtF32F16, dst, [vreg_op(&h)]));
                 }
                 _ => unreachable!(),
             }
@@ -456,96 +464,81 @@ pub fn emit_where_preloaded(
         }
         let dst = value(program, Value(at as u16));
         let of = |operand: Value| value(program, operand);
+        let binary = |op, a, b| PtxStmt::scalar(op, &dst, [of(a), of(b)].map(|name| Operand::Reg(name.into())));
         match *node {
             Node::Lane(lane) => {
-                let source = site.lanes[usize::from(lane)];
-                body.push(match program.lane_kind(lane) {
-                    Kind::U32 => format!("mov.b32 {dst}, {source};"),
-                    Kind::F32 | Kind::Pred => format!("mov.f32 {dst}, {source};"),
-                });
+                let op = match program.lane_kind(lane) {
+                    Kind::U32 => Alu::MovB32,
+                    Kind::F32 | Kind::Pred => Alu::MovF32,
+                };
+                body.emit(PtxStmt::scalar(op, &dst, [vreg_op(site.lanes[usize::from(lane)])]));
             }
             Node::Side(side) => emit_preloaded_or_side(body, (side, 0), &dst),
             Node::Entry(side, at) => emit_preloaded_or_side(body, (side, at), &dst),
-            Node::Coordinate(coordinate) => {
-                let source = match coordinate {
+            Node::Coordinate(axis) | Node::Index(axis) => {
+                let source = coordinate_arg(match axis {
                     Coordinate::Row => site.row,
                     Coordinate::Col => site.col,
-                    Coordinate::Group => site.group.unwrap_or("0"),
-                };
-                body.push(format!("mov.u32 {INDEX}0, {source};"));
-                body.push(format!("cvt.rn.f32.u32 {dst}, {INDEX}0;"));
+                    Coordinate::Group => site.group.ok_or(SiteError::Group)?,
+                });
+                if matches!(node, Node::Index(_)) {
+                    body.emit(PtxStmt::scalar(Alu::MovU32, &dst, [source]));
+                } else {
+                    let ix = format!("{INDEX}0");
+                    body.emit(PtxStmt::scalar(Alu::MovU32, &ix, [source]));
+                    body.emit(PtxStmt::scalar(Alu::CvtF32U32, &dst, [vreg_op(&ix)]));
+                }
             }
-            Node::Index(coordinate) => {
-                let source = match coordinate {
-                    Coordinate::Row => site.row,
-                    Coordinate::Col => site.col,
-                    Coordinate::Group => site.group.unwrap_or("0"),
-                };
-                body.push(format!("mov.u32 {dst}, {source};"));
-            }
-            Node::Constant(bits) => body.push(format!("mov.f32 {dst}, 0f{bits:08X};")),
-            Node::Integer(bits) => body.push(format!("mov.u32 {dst}, 0x{bits:08X};")),
-            Node::Bits(op, a, b) => {
+            Node::Constant(bits) => body.emit(PtxStmt::scalar(Alu::MovF32, &dst, [Operand::Imm(ins::Imm::F32(bits))])),
+            Node::Integer(bits) => body.emit(PtxStmt::scalar(Alu::MovU32, &dst, [Operand::Imm(ins::Imm::Hex(bits.into()))])),
+            Node::Convert(op, a) => {
                 let op = match op {
-                    Bits::And => "and.b32",
-                    Bits::Or => "or.b32",
-                    Bits::Xor => "xor.b32",
-                    Bits::Shl => "shl.b32",
-                    Bits::Shr => "shr.u32",
-                    Bits::Add => "add.u32",
-                    Bits::Sub => "sub.u32",
-                    Bits::Mul => "mul.lo.u32",
+                    Convert::ToF32 => Alu::CvtF32U32,
+                    Convert::ToU32 => Alu::CvtU32F32,
+                    Convert::FromBits | Convert::ToBits => Alu::MovB32,
                 };
-                body.push(format!("{op} {dst}, {}, {};", of(a), of(b)));
+                body.emit(PtxStmt::scalar(op, &dst, [Operand::Reg(of(a).into())]));
             }
-            Node::Convert(op, a) => body.push(match op {
-                Convert::ToF32 => format!("cvt.rn.f32.u32 {dst}, {};", of(a)),
-                Convert::ToU32 => format!("cvt.rzi.u32.f32 {dst}, {};", of(a)),
-                Convert::FromBits | Convert::ToBits => format!("mov.b32 {dst}, {};", of(a)),
-            }),
             Node::Unary(op, a) => emit_unary(body, op, &of(a), &dst, site.accurate),
-            Node::Binary(op, a, b) => {
-                let (a, b) = (of(a), of(b));
-                let line = match op {
-                    Binary::Add if site.accurate => format!("add.rn.f32 {dst}, {a}, {b};"),
-                    Binary::Add => format!("add.f32 {dst}, {a}, {b};"),
-                    Binary::Sub if site.accurate => format!("sub.rn.f32 {dst}, {a}, {b};"),
-                    Binary::Sub => format!("sub.f32 {dst}, {a}, {b};"),
-                    Binary::Mul if site.accurate => format!("mul.rn.f32 {dst}, {a}, {b};"),
-                    Binary::Mul => format!("mul.f32 {dst}, {a}, {b};"),
-                    Binary::Div if site.accurate => format!("div.rn.f32 {dst}, {a}, {b};"),
-                    Binary::Div => format!("div.approx.f32 {dst}, {a}, {b};"),
-                    // NaN where either is: single hardware NaN-propagating min/max.
-                    Binary::Max => format!("max.NaN.f32 {dst}, {a}, {b};"),
-                    Binary::Min => format!("min.NaN.f32 {dst}, {a}, {b};"),
-                };
-                body.push(line);
-            }
+            Node::Bits(op, a, b) => body.emit(binary(match op {
+                Bits::And => Alu::AndB32,
+                Bits::Or => Alu::OrB32,
+                Bits::Xor => Alu::XorB32,
+                Bits::Shl => Alu::ShlB32,
+                Bits::Shr => Alu::ShrU32,
+                Bits::Add => Alu::AddU32,
+                Bits::Sub => Alu::SubU32,
+                Bits::Mul => Alu::MulLoU32,
+            }, a, b)),
+            Node::Binary(op, a, b) => body.emit(binary(match op {
+                Binary::Add if site.accurate => Alu::AddRnF32,
+                Binary::Add => Alu::AddF32,
+                Binary::Sub if site.accurate => Alu::SubRnF32,
+                Binary::Sub => Alu::SubF32,
+                Binary::Mul if site.accurate => Alu::MulRnF32,
+                Binary::Mul => Alu::MulF32,
+                Binary::Div if site.accurate => Alu::DivF32,
+                Binary::Div => Alu::DivApproxF32,
+                Binary::Max => Alu::MaxNanF32,
+                Binary::Min => Alu::MinNanF32,
+            }, a, b)),
             Node::Compare(op, a, b) => {
-                let unsigned = program.kind(a) == Kind::U32;
-                let test = match op {
-                    Compare::Lt => "lt",
-                    Compare::Le => "le",
-                    Compare::Gt => "gt",
-                    Compare::Ge => "ge",
-                    Compare::Eq => "eq",
-                    Compare::Ne if unsigned => "ne",
-                    Compare::Ne => "neu",
+                let (unsigned, float) = match op {
+                    Compare::Lt => (Alu::SetpLtU32, Alu::SetpLtF32),
+                    Compare::Le => (Alu::SetpLeU32, Alu::SetpLeF32),
+                    Compare::Gt => (Alu::SetpGtU32, Alu::SetpGtF32),
+                    Compare::Ge => (Alu::SetpGeU32, Alu::SetpGeF32),
+                    Compare::Eq => (Alu::SetpEqU32, Alu::SetpEqF32),
+                    Compare::Ne => (Alu::SetpNeU32, Alu::SetpNeuF32),
                 };
-                let ty = if unsigned { "u32" } else { "f32" };
-                body.push(format!("setp.{test}.{ty} {dst}, {}, {};", of(a), of(b)));
+                body.emit(binary(if program.kind(a) == Kind::U32 { unsigned } else { float }, a, b));
             }
-            Node::Logic(op, a, b) => {
-                let op = match op {
-                    Logic::And => "and",
-                    Logic::Or => "or",
-                };
-                body.push(format!("{op}.pred {dst}, {}, {};", of(a), of(b)));
-            }
-            Node::Not(a) => body.push(format!("not.pred {dst}, {};", of(a))),
+            Node::Logic(Logic::And, a, b) => body.emit(binary(Alu::AndPred, a, b)),
+            Node::Logic(Logic::Or, a, b) => body.emit(binary(Alu::OrPred, a, b)),
+            Node::Not(a) => body.emit(PtxStmt::scalar(Alu::NotPred, &dst, [Operand::Reg(of(a).into())])),
             Node::Select(p, a, b) => {
-                let ty = if program.kind(a) == Kind::U32 { "b32" } else { "f32" };
-                body.push(format!("selp.{ty} {dst}, {}, {}, {};", of(a), of(b), of(p)))
+                let op = if program.kind(a) == Kind::U32 { Alu::SelpB32 } else { Alu::SelpF32 };
+                body.emit(PtxStmt::scalar(op, &dst, [of(a), of(b), of(p)].map(|name| Operand::Reg(name.into()))));
             }
             Node::Round(dtype, a) => emit_round(body, dtype, &of(a), &dst),
         }
@@ -559,32 +552,33 @@ pub fn emit_where_preloaded(
 
 /// A run's place: the runs of `span` over `extent` and the element's, `ceil(extent / span)` and `coordinate / span`
 /// (`{INDEX}1`, `{INDEX}2`).
-fn emit_run(body: &mut Vec<String>, coordinate: &str, extent: &str, span: u16) {
-    body.push(format!("mov.u32 {INDEX}1, {extent};"));
+fn emit_run(body: &mut impl EmitPtx, coordinate: &str, extent: &str, span: u16) {
+    body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}1"), [coordinate_arg(extent)]));
     if span == 1 {
-        body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
+        body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}2"), [coordinate_arg(coordinate)]));
         return;
     }
-    body.push(format!("rem.u32 {INDEX}2, {INDEX}1, {span};"));
-    body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
-    body.push(format!("setp.ne.u32 {SCRATCH_PREDICATE}0, {INDEX}2, 0;"));
-    body.push(format!("selp.u32 {INDEX}2, 1, 0, {SCRATCH_PREDICATE}0;"));
-    body.push(format!("add.u32 {INDEX}1, {INDEX}1, {INDEX}2;"));
-    body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
+    body.emit(PtxStmt::scalar(Alu::RemU32, &format!("{INDEX}2"), [vreg_op(&format!("{INDEX}1")), imm(span as u64)]));
+    body.emit(PtxStmt::scalar(Alu::DivU32, &format!("{INDEX}1"), [vreg_op(&format!("{INDEX}1")), imm(span as u64)]));
+    body.emit(PtxStmt::scalar(Alu::SetpNeU32, &format!("{SCRATCH_PREDICATE}0"), [vreg_op(&format!("{INDEX}2")), imm(0)]));
+    body.emit(PtxStmt::scalar(Alu::SelpU32, &format!("{INDEX}2"), [imm(1), imm(0), vreg_op(&format!("{SCRATCH_PREDICATE}0"))]));
+    body.emit(PtxStmt::scalar(Alu::AddU32, &format!("{INDEX}1"), [vreg_op(&format!("{INDEX}1")), vreg_op(&format!("{INDEX}2"))]));
+    body.emit(PtxStmt::scalar(Alu::DivU32, &format!("{INDEX}2"), [coordinate_arg(coordinate), imm(span as u64)]));
 }
 
 /// Computes the 64-bit global byte address of `side`'s element at `site` into `%hkd0`.
-pub(crate) fn emit_side_addr(body: &mut Vec<String>, program: &Program, site: &Site<'_>, (side, entry): (u8, u16)) {
+pub(crate) fn emit_side_addr<B: EmitPtx>(body: &mut B, program: &Program, site: &Site<'_>, (side, entry): (u8, u16)) {
     let laid = program.sides()[usize::from(side)];
     // Its place, laid row-major, in 64 bits: a side spans any extent. Each dimension's extent and the element's
     // place along it are `{INDEX}1` and `{INDEX}2`.
     let at = format!("{ADDRESS}0");
-    body.push(format!("mov.u32 {INDEX}0, {};", if laid.index.group { site.group.unwrap_or("0") } else { "0" }));
-    body.push(format!("cvt.u64.u32 {at}, {INDEX}0;"));
-    let inner = |body: &mut Vec<String>| {
-        body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
-        body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
-        body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
+    let group = site.group.filter(|_| laid.index.group).map_or(imm(0), coordinate_arg);
+    body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}0"), [group]));
+    body.emit(PtxStmt::scalar(Alu::CvtU64U32, &at, [vreg_op(&format!("{INDEX}0"))]));
+    let inner = |body: &mut B| {
+        body.emit(PtxStmt::scalar(Alu::CvtU64U32, &format!("{ADDRESS}1"), [vreg_op(&format!("{INDEX}1"))]));
+        body.emit(PtxStmt::scalar(Alu::CvtU64U32, &format!("{ADDRESS}2"), [vreg_op(&format!("{INDEX}2"))]));
+        body.emit(PtxStmt::scalar(Alu::MadLoU64, &at, [vreg_op(&at), vreg_op(&format!("{ADDRESS}1")), vreg_op(&format!("{ADDRESS}2"))]));
     };
     for (axis, coordinate, extent) in [
         (laid.index.row.at_entry(entry), site.row, site.rows),
@@ -597,48 +591,48 @@ pub(crate) fn emit_side_addr(body: &mut Vec<String>, program: &Program, site: &S
                 emit_run(body, coordinate, extent, span);
                 inner(body);
                 if let Axis::Member { at: member, count, .. } = axis {
-                    body.push(format!("mov.u32 {INDEX}1, {count};"));
-                    body.push(format!("mov.u32 {INDEX}2, {member};"));
+                    body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}1"), [imm(count as u64)]));
+                    body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}2"), [imm(member as u64)]));
                     inner(body);
                 }
             }
             // Its period, and the element's place in it: `coordinate % period`.
             Axis::Periodic(period) => {
-                body.push(format!("mov.u32 {INDEX}1, {period};"));
+                body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}1"), [imm(period as u64)]));
                 if period.is_power_of_two() {
-                    body.push(format!("and.b32 {INDEX}2, {coordinate}, {};", period - 1));
+                    body.emit(PtxStmt::scalar(Alu::AndB32, &format!("{INDEX}2"), [coordinate_arg(coordinate), imm((period - 1) as u64)]));
                 } else {
-                    body.push(format!("rem.u32 {INDEX}2, {coordinate}, {period};"));
+                    body.emit(PtxStmt::scalar(Alu::RemU32, &format!("{INDEX}2"), [coordinate_arg(coordinate), imm(period as u64)]));
                 }
                 inner(body);
             }
             // Fixed slot `at` of `count`, independent of the coordinate.
             Axis::Slot { at: slot, count } => {
-                body.push(format!("mov.u32 {INDEX}1, {count};"));
-                body.push(format!("mov.u32 {INDEX}2, {slot};"));
+                body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}1"), [imm(count as u64)]));
+                body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}2"), [imm(slot as u64)]));
                 inner(body);
             }
             // Contiguous part `at` of `count` along this axis: `at * extent + coordinate` in 64 bits.
             Axis::Part { at: part, count } => {
-                body.push(format!("mov.u32 {INDEX}1, {extent};"));
-                body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
-                body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
-                body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
-                body.push(format!("mul.lo.u64 {ADDRESS}3, {ADDRESS}1, {part};"));
-                body.push(format!("add.u64 {ADDRESS}2, {ADDRESS}2, {ADDRESS}3;"));
-                body.push(format!("mul.lo.u64 {ADDRESS}1, {ADDRESS}1, {count};"));
-                body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
+                body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}1"), [coordinate_arg(extent)]));
+                body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}2"), [coordinate_arg(coordinate)]));
+                body.emit(PtxStmt::scalar(Alu::CvtU64U32, &format!("{ADDRESS}1"), [vreg_op(&format!("{INDEX}1"))]));
+                body.emit(PtxStmt::scalar(Alu::CvtU64U32, &format!("{ADDRESS}2"), [vreg_op(&format!("{INDEX}2"))]));
+                body.emit(PtxStmt::scalar(Alu::MulLoU64, &format!("{ADDRESS}3"), [vreg_op(&format!("{ADDRESS}1")), imm(part as u64)]));
+                body.emit(PtxStmt::scalar(Alu::AddU64, &format!("{ADDRESS}2"), [vreg_op(&format!("{ADDRESS}2")), vreg_op(&format!("{ADDRESS}3"))]));
+                body.emit(PtxStmt::scalar(Alu::MulLoU64, &format!("{ADDRESS}1"), [vreg_op(&format!("{ADDRESS}1")), imm(count as u64)]));
+                body.emit(PtxStmt::scalar(Alu::MadLoU64, &at, [vreg_op(&at), vreg_op(&format!("{ADDRESS}1")), vreg_op(&format!("{ADDRESS}2"))]));
             }
         }
     }
-    body.push(format!("mul.lo.u64 {at}, {at}, {};", laid.dtype.bytes()));
-    body.push(format!("add.u64 {at}, {at}, {};", site.sides[usize::from(side)]));
+    body.emit(PtxStmt::scalar(Alu::MulLoU64, &at, [vreg_op(&at), imm(laid.dtype.bytes().into())]));
+    body.emit(PtxStmt::scalar(Alu::AddU64, &at, [vreg_op(&at), vreg_op(site.sides[usize::from(side)])]));
 }
 
 /// `dst`, the side operand's value of the element: its place over the axes it spans, outermost first
 /// (`[group, row / span, col / span]`, a member's run then its place in the run; a whole axis's at the read's
 /// `entry`, `Axis::at_entry`), then its load as its type.
-fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, (side, entry): (u8, u16), dst: &str) {
+fn emit_side(body: &mut impl EmitPtx, program: &Program, site: &Site<'_>, (side, entry): (u8, u16), dst: &str) {
     let laid = program.sides()[usize::from(side)];
     emit_side_addr(body, program, site, (side, entry));
     emit_load(body, laid.dtype, &format!("{ADDRESS}0"), dst);
@@ -646,97 +640,84 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, (side, 
 
 /// `dst`, the value of `dtype` at the global address in `address`, as a program reads it: an FP32 value widened
 /// from its type, a mask's predicate, or an unsigned value zero-extended (`Dtype::kind`).
-pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst: &str) {
-    emit_load_in(body, "global", dtype, address, dst);
+pub(crate) fn emit_load(body: &mut impl EmitPtx, dtype: Dtype, address: &str, dst: &str) {
+    emit_load_in(body, Space::Global, dtype, address, dst);
 }
 
 /// [`emit_load`] from state space `space` (`global`, or `shared` where a kernel staged the value).
-pub(crate) fn emit_load_in(body: &mut Vec<String>, space: &str, dtype: Dtype, address: &str, dst: &str) {
+pub(crate) fn emit_load_in(body: &mut impl EmitPtx, space: Space, dtype: Dtype, address: &str, dst: &str) {
+    let half = format!("{HALF}0");
+    let byte = format!("{INDEX}3");
+    let (ty, target) = match dtype {
+        Dtype::F32 => (PtxType::F32, dst),
+        Dtype::Bf16 | Dtype::F16 => (PtxType::B16, half.as_str()),
+        Dtype::F8E4M3 | Dtype::F8E5M2 | Dtype::F8E8M0 | Dtype::Pred => (PtxType::U8, byte.as_str()),
+        Dtype::U8 => (PtxType::U8, dst),
+        Dtype::U32 => (PtxType::U32, dst),
+    };
+    body.emit(PtxStmt::instruction(Typed::Load { space, ty, dst: vec![target.into()], addr: address.into() }));
     match dtype {
-        Dtype::F32 => body.push(format!("ld.{space}.f32 {dst}, [{address}];")),
-        Dtype::Bf16 => {
-            body.push(format!("ld.{space}.b16 {HALF}0, [{address}];"));
-            body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));
-        }
-        Dtype::F16 => {
-            body.push(format!("ld.{space}.b16 {HALF}0, [{address}];"));
-            body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
-        }
-        Dtype::F8E4M3 => {
-            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
-            emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
-        }
-        Dtype::F8E5M2 => {
-            // An E5M2 code is a half's upper byte.
-            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
-            emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
-        }
-        Dtype::F8E8M0 => {
-            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
-            emit_e8m0_byte(body, &format!("{INDEX}3"), dst);
-        }
-        Dtype::Pred => {
-            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
-            body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
-        }
-        Dtype::U8 => body.push(format!("ld.{space}.u8 {dst}, [{address}];")),
-        Dtype::U32 => body.push(format!("ld.{space}.u32 {dst}, [{address}];")),
+        Dtype::F32 | Dtype::U8 | Dtype::U32 => {}
+        Dtype::Bf16 => body.emit(PtxStmt::scalar(Alu::CvtF32Bf16, dst, [vreg_op(&half)])),
+        Dtype::F16 => body.emit(PtxStmt::scalar(Alu::CvtF32F16, dst, [vreg_op(&half)])),
+        Dtype::F8E4M3 => emit_e4m3_byte(body, &byte, dst),
+        Dtype::F8E5M2 => emit_e5m2_byte(body, &byte, dst),
+        Dtype::F8E8M0 => emit_e8m0_byte(body, &byte, dst),
+        Dtype::Pred => body.emit(PtxStmt::scalar(Alu::SetpNeU32, dst, [vreg_op(&byte), imm(0)])),
     }
 }
 
 /// Loads one signed 8-bit integer from `space` (`global` or `shared`) at `address` and widens
 /// it to FP32 in `dst` via sign-extending shifts (`%hkr3` `.u32` and `%hkw0` `.b32`).
-pub(crate) fn emit_load_s8_in(body: &mut Vec<String>, space: &str, address: &str, dst: &str) {
-    body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
-    body.push(format!("shl.b32 {PAIR}0, {INDEX}3, 24;"));
-    body.push(format!("shr.s32 {PAIR}0, {PAIR}0, 24;"));
-    body.push(format!("cvt.rn.f32.s32 {dst}, {PAIR}0;"));
+pub(crate) fn emit_load_s8_in(body: &mut impl EmitPtx, space: Space, address: &str, dst: &str) {
+    emit_load_in(body, space, Dtype::U8, address, &format!("{INDEX}3"));
+    body.emit(PtxStmt::scalar(Alu::ShlB32, &format!("{PAIR}0"), [vreg_op(&format!("{INDEX}3")), imm(24)]));
+    body.emit(PtxStmt::scalar(Alu::ShrS32, &format!("{PAIR}0"), [vreg_op(&format!("{PAIR}0")), imm(24)]));
+    body.emit(PtxStmt::scalar(Alu::CvtF32S32, dst, [vreg_op(&format!("{PAIR}0"))]));
 }
 
 /// `%hkd0`, the 64-bit global byte address of `(row, col)` in a `[_, cols]` buffer of `dtype` at `base`.
 pub(crate) fn emit_stored_address(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     dtype: Dtype,
     base: &str,
     row: &str,
     col: &str,
     cols: &str,
 ) {
-    body.push(format!("mov.u32 {INDEX}0, {cols};"));
-    body.push(format!("mul.wide.u32 {ADDRESS}0, {row}, {INDEX}0;"));
-    body.push(format!("cvt.u64.u32 {ADDRESS}1, {col};"));
-    body.push(format!("add.u64 {ADDRESS}0, {ADDRESS}0, {ADDRESS}1;"));
-    body.push(format!("mul.lo.u64 {ADDRESS}0, {ADDRESS}0, {};", dtype.bytes()));
-    body.push(format!("add.u64 {ADDRESS}0, {ADDRESS}0, {base};"));
+    body.emit(PtxStmt::scalar(Alu::MovU32, &format!("{INDEX}0"), [coordinate_arg(cols)]));
+    body.emit(PtxStmt::scalar(Alu::MulWideU32, &format!("{ADDRESS}0"), [coordinate_arg(row), vreg_op(&format!("{INDEX}0"))]));
+    body.emit(PtxStmt::scalar(Alu::CvtU64U32, &format!("{ADDRESS}1"), [coordinate_arg(col)]));
+    body.emit(PtxStmt::scalar(Alu::AddU64, &format!("{ADDRESS}0"), [vreg_op(&format!("{ADDRESS}0")), vreg_op(&format!("{ADDRESS}1"))]));
+    body.emit(PtxStmt::scalar(Alu::MulLoU64, &format!("{ADDRESS}0"), [vreg_op(&format!("{ADDRESS}0")), imm(dtype.bytes().into())]));
+    body.emit(PtxStmt::scalar(Alu::AddU64, &format!("{ADDRESS}0"), [vreg_op(&format!("{ADDRESS}0")), vreg_op(base)]));
 }
 
 /// Stores `value` (an FP32 register, or a predicate register for `Dtype::Pred`) as `dtype` to `address`.
 pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, address: &str) {
     match dtype {
-        Dtype::F32 => body.push(format!("st.global.f32 [{address}], {value};")),
+        Dtype::F32 => body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::F32, src: vec![vreg_op(value)], addr: address.into() })),
         Dtype::Pred => {
-            body.push(format!("selp.u32 {INDEX}3, 1, 0, {value};"));
-            body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
+            body.emit(PtxStmt::scalar(Alu::SelpU32, &format!("{INDEX}3"), [imm(1), imm(0), vreg_op(value)]));
+            body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::U8, src: vec![vreg_op(&format!("{INDEX}3"))], addr: address.into() }));
         }
         Dtype::Bf16 => {
-            body.push(format!("cvt.rn.bf16.f32 {HALF}0, {value};"));
-            body.push(format!("st.global.b16 [{address}], {HALF}0;"));
+            body.emit(PtxStmt::scalar(Alu::CvtBf16F32, &format!("{HALF}0"), [vreg_op(value)]));
+            body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::B16, src: vec![vreg_op(&format!("{HALF}0"))], addr: address.into() }));
         }
         Dtype::F16 => {
-            body.push(format!("cvt.rn.f16.f32 {HALF}0, {value};"));
-            body.push(format!("st.global.b16 [{address}], {HALF}0;"));
+            body.emit(PtxStmt::scalar(Alu::CvtF16F32, &format!("{HALF}0"), [vreg_op(value)]));
+            body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::B16, src: vec![vreg_op(&format!("{HALF}0"))], addr: address.into() }));
         }
         Dtype::F8E4M3 => {
-            body.push(format!(
-                "cvt.rn.satfinite.e4m3x2.f32 {HALF}0, {value}, {value};"
-            ));
-            body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
-            body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
-            body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
+            body.emit(PtxStmt::scalar(Alu::CvtE4m3x2F32, &format!("{HALF}0"), [vreg_op(value), vreg_op(value)]));
+            body.emit(PtxStmt::instruction(Typed::Pack { wide: false, dst: format!("{PAIR}0").into(), srcs: vec![format!("{HALF}0").into(), format!("{HALF}0").into()] }));
+            body.emit(PtxStmt::scalar(Alu::AndB32, &format!("{INDEX}3"), [vreg_op(&format!("{PAIR}0")), imm(255)]));
+            body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::U8, src: vec![vreg_op(&format!("{INDEX}3"))], addr: address.into() }));
         }
         Dtype::F8E5M2 => {
             emit_e5m2_nonsat_byte(body, value, &format!("{INDEX}3"));
-            body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
+            body.emit(PtxStmt::instruction(Typed::Store { space: ins::Space::Global, ty: PtxType::U8, src: vec![vreg_op(&format!("{INDEX}3"))], addr: address.into() }));
         }
         Dtype::F8E8M0 | Dtype::U8 | Dtype::U32 => {
             defect(body, "an unsigned or e8m0 hook output cannot be stored");
@@ -746,73 +727,73 @@ pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, addr
 
 /// `dst`, the E4M3 code in the low byte of `byte` (a `.u32`), by its fields on every target: its exponent rebiased
 /// into FP32's, a subnormal's mantissa times 2^-9, its sign, and NaN for `0x7f`, as `cvt.rn.f16x2.e4m3x2` gives it.
-fn emit_e4m3_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
+fn emit_e4m3_byte(body: &mut impl EmitPtx, byte: &str, dst: &str) {
     let [sign, exponent, mantissa, bits, small] = [4, 5, 6, 7, 8].map(|i| format!("{INDEX}{i}"));
-    body.push(format!("and.b32 {sign}, {byte}, 128;"));
-    body.push(format!("shl.b32 {sign}, {sign}, 24;"));
-    body.push(format!("shr.u32 {exponent}, {byte}, 3;"));
-    body.push(format!("and.b32 {exponent}, {exponent}, 15;"));
-    body.push(format!("and.b32 {mantissa}, {byte}, 7;"));
-    body.push(format!("add.u32 {bits}, {exponent}, 120;"));
-    body.push(format!("shl.b32 {bits}, {bits}, 23;"));
-    body.push(format!("shl.b32 {small}, {mantissa}, 20;"));
-    body.push(format!("or.b32 {bits}, {bits}, {small};"));
-    body.push(format!("cvt.rn.f32.u32 {SCRATCH}4, {mantissa};"));
-    body.push(format!("mul.f32 {SCRATCH}4, {SCRATCH}4, 0f3B000000;"));
-    body.push(format!("mov.b32 {small}, {SCRATCH}4;"));
-    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}1, {exponent}, 0;"));
-    body.push(format!("selp.u32 {bits}, {small}, {bits}, {SCRATCH_PREDICATE}1;"));
-    body.push(format!("or.b32 {bits}, {bits}, {sign};"));
-    body.push(format!("and.b32 {small}, {byte}, 127;"));
-    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}1, {small}, 127;"));
-    body.push(format!("selp.u32 {bits}, 0x7FC00000, {bits}, {SCRATCH_PREDICATE}1;"));
-    body.push(format!("mov.b32 {dst}, {bits};"));
+    body.emit(PtxStmt::scalar(Alu::AndB32, &sign, [vreg_op(byte), imm(128)]));
+    body.emit(PtxStmt::scalar(Alu::ShlB32, &sign, [vreg_op(&sign), imm(24)]));
+    body.emit(PtxStmt::scalar(Alu::ShrU32, &exponent, [vreg_op(byte), imm(3)]));
+    body.emit(PtxStmt::scalar(Alu::AndB32, &exponent, [vreg_op(&exponent), imm(15)]));
+    body.emit(PtxStmt::scalar(Alu::AndB32, &mantissa, [vreg_op(byte), imm(7)]));
+    body.emit(PtxStmt::scalar(Alu::AddU32, &bits, [vreg_op(&exponent), imm(120)]));
+    body.emit(PtxStmt::scalar(Alu::ShlB32, &bits, [vreg_op(&bits), imm(23)]));
+    body.emit(PtxStmt::scalar(Alu::ShlB32, &small, [vreg_op(&mantissa), imm(20)]));
+    body.emit(PtxStmt::scalar(Alu::OrB32, &bits, [vreg_op(&bits), vreg_op(&small)]));
+    body.emit(PtxStmt::scalar(Alu::CvtF32U32, &format!("{SCRATCH}4"), [vreg_op(&mantissa)]));
+    body.emit(PtxStmt::scalar(Alu::MulF32, &format!("{SCRATCH}4"), [vreg_op(&format!("{SCRATCH}4")), ins::Operand::Imm(ins::Imm::F32(0x3B000000))]));
+    body.emit(PtxStmt::scalar(Alu::MovB32, &small, [vreg_op(&format!("{SCRATCH}4"))]));
+    body.emit(PtxStmt::scalar(Alu::SetpEqU32, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(&exponent), imm(0)]));
+    body.emit(PtxStmt::scalar(Alu::SelpU32, &bits, [vreg_op(&small), vreg_op(&bits), vreg_op(&format!("{SCRATCH_PREDICATE}1"))]));
+    body.emit(PtxStmt::scalar(Alu::OrB32, &bits, [vreg_op(&bits), vreg_op(&sign)]));
+    body.emit(PtxStmt::scalar(Alu::AndB32, &small, [vreg_op(byte), imm(127)]));
+    body.emit(PtxStmt::scalar(Alu::SetpEqU32, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(&small), imm(127)]));
+    body.emit(PtxStmt::scalar(Alu::SelpU32, &bits, [ins::Operand::Imm(ins::Imm::Hex(0x7FC00000)), vreg_op(&bits), vreg_op(&format!("{SCRATCH_PREDICATE}1"))]));
+    body.emit(PtxStmt::scalar(Alu::MovB32, dst, [vreg_op(&bits)]));
 }
 
-fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
-    body.push(format!("shl.b32 {INDEX}2, {byte}, 8;"));
-    body.push(format!("cvt.u16.u32 {HALF}0, {INDEX}2;"));
-    body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
+fn emit_e5m2_byte(body: &mut impl EmitPtx, byte: &str, dst: &str) {
+    body.emit(PtxStmt::scalar(Alu::ShlB32, &format!("{INDEX}2"), [vreg_op(byte), imm(8)]));
+    body.emit(PtxStmt::scalar(Alu::CvtU16U32, &format!("{HALF}0"), [vreg_op(&format!("{INDEX}2"))]));
+    body.emit(PtxStmt::scalar(Alu::CvtF32F16, dst, [vreg_op(&format!("{HALF}0"))]));
 }
 
 /// Decodes one OCP UE8M0 scale byte in `byte` (`0..=255`) to exact FP32 in `dst`:
 /// `0x00 -> 2^-127` (`0x00400000`), `1..=254 -> 2^(e-127)`, `0xFF -> quiet NaN` (`0x7FC00000`).
-fn emit_e8m0_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
+fn emit_e8m0_byte(body: &mut impl EmitPtx, byte: &str, dst: &str) {
     let bits = format!("{INDEX}4");
-    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}1, {byte}, 0;"));
-    body.push(format!("shl.b32 {bits}, {byte}, 23;"));
-    body.push(format!("selp.u32 {bits}, 0x00400000, {bits}, {SCRATCH_PREDICATE}1;"));
-    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}1, {byte}, 255;"));
-    body.push(format!("selp.u32 {bits}, 0x7FC00000, {bits}, {SCRATCH_PREDICATE}1;"));
-    body.push(format!("mov.b32 {dst}, {bits};"));
+    body.emit(PtxStmt::scalar(Alu::SetpEqU32, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(byte), imm(0)]));
+    body.emit(PtxStmt::scalar(Alu::ShlB32, &bits, [vreg_op(byte), imm(23)]));
+    body.emit(PtxStmt::scalar(Alu::SelpU32, &bits, [ins::Operand::Imm(ins::Imm::Hex(0x00400000)), vreg_op(&bits), vreg_op(&format!("{SCRATCH_PREDICATE}1"))]));
+    body.emit(PtxStmt::scalar(Alu::SetpEqU32, &format!("{SCRATCH_PREDICATE}1"), [vreg_op(byte), imm(255)]));
+    body.emit(PtxStmt::scalar(Alu::SelpU32, &bits, [ins::Operand::Imm(ins::Imm::Hex(0x7FC00000)), vreg_op(&bits), vreg_op(&format!("{SCRATCH_PREDICATE}1"))]));
+    body.emit(PtxStmt::scalar(Alu::MovB32, dst, [vreg_op(&bits)]));
 }
 
 /// Encodes FP32 `val_f32` into the low 8 bits of `dst_u32` (`.u32`) as non-saturating IEEE/OCP
 /// `E5M2`: finite `|x| < 61440.0` rounds identically under `cvt.rn.satfinite.e5m2x2.f32`;
 /// `|x| >= 61440.0` (including the exact odd-LSB tie `61440.0` and `±Inf`) becomes signed infinity
 /// (`0x7c` / `0xfc`); `NaN` stays `NaN`. Uses only `%hk*` scratch registers (`declared`).
-pub fn emit_e5m2_nonsat_byte(body: &mut Vec<String>, val_f32: &str, dst_u32: &str) {
-    body.push(format!("cvt.rn.satfinite.e5m2x2.f32 {HALF}0, 0f00000000, {val_f32};"));
-    body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
-    body.push(format!("and.b32 {dst_u32}, {PAIR}0, 255;"));
-    body.push(format!("abs.f32 {SCRATCH}0, {val_f32};"));
-    body.push(format!("setp.ge.f32 {SCRATCH_PREDICATE}0, {SCRATCH}0, 0f47700000;"));
-    body.push(format!("mov.b32 {INDEX}4, {val_f32};"));
-    body.push(format!("shr.u32 {INDEX}4, {INDEX}4, 24;"));
-    body.push(format!("and.b32 {INDEX}4, {INDEX}4, 128;"));
-    body.push(format!("or.b32 {INDEX}4, {INDEX}4, 124;"));
-    body.push(format!("selp.u32 {dst_u32}, {INDEX}4, {dst_u32}, {SCRATCH_PREDICATE}0;"));
+pub fn emit_e5m2_nonsat_byte(body: &mut impl EmitPtx, val_f32: &str, dst_u32: &str) {
+    body.emit(PtxStmt::scalar(Alu::CvtE5m2x2F32, &format!("{HALF}0"), [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(val_f32)]));
+    body.emit(PtxStmt::instruction(Typed::Pack { wide: false, dst: format!("{PAIR}0").into(), srcs: vec![format!("{HALF}0").into(), format!("{HALF}0").into()] }));
+    body.emit(PtxStmt::scalar(Alu::AndB32, dst_u32, [vreg_op(&format!("{PAIR}0")), imm(255)]));
+    body.emit(PtxStmt::scalar(Alu::AbsF32, &format!("{SCRATCH}0"), [vreg_op(val_f32)]));
+    body.emit(PtxStmt::scalar(Alu::SetpGeF32, &format!("{SCRATCH_PREDICATE}0"), [vreg_op(&format!("{SCRATCH}0")), ins::Operand::Imm(ins::Imm::F32(0x47700000))]));
+    body.emit(PtxStmt::scalar(Alu::MovB32, &format!("{INDEX}4"), [vreg_op(val_f32)]));
+    body.emit(PtxStmt::scalar(Alu::ShrU32, &format!("{INDEX}4"), [vreg_op(&format!("{INDEX}4")), imm(24)]));
+    body.emit(PtxStmt::scalar(Alu::AndB32, &format!("{INDEX}4"), [vreg_op(&format!("{INDEX}4")), imm(128)]));
+    body.emit(PtxStmt::scalar(Alu::OrB32, &format!("{INDEX}4"), [vreg_op(&format!("{INDEX}4")), imm(124)]));
+    body.emit(PtxStmt::scalar(Alu::SelpU32, dst_u32, [vreg_op(&format!("{INDEX}4")), vreg_op(dst_u32), vreg_op(&format!("{SCRATCH_PREDICATE}0"))]));
 }
 
 /// Packs four FP32 elements into one 32-bit word of non-saturating `E5M2` bytes in `out_u32`.
-pub(crate) fn emit_e5m2_nonsat_word(body: &mut Vec<String>, vals: [&str; 4], out_u32: &str) {
+pub(crate) fn emit_e5m2_nonsat_word(body: &mut impl EmitPtx, vals: [&str; 4], out_u32: &str) {
     for (i, val) in vals.into_iter().enumerate() {
         emit_e5m2_nonsat_byte(body, val, &format!("{INDEX}3"));
         if i == 0 {
-            body.push(format!("mov.b32 {out_u32}, {INDEX}3;"));
+            body.emit(PtxStmt::scalar(Alu::MovB32, out_u32, [vreg_op(&format!("{INDEX}3"))]));
         } else {
-            body.push(format!("shl.b32 {INDEX}3, {INDEX}3, {};", i * 8));
-            body.push(format!("or.b32 {out_u32}, {out_u32}, {INDEX}3;"));
+            body.emit(PtxStmt::scalar(Alu::ShlB32, &format!("{INDEX}3"), [vreg_op(&format!("{INDEX}3")), imm((i * 8) as u64)]));
+            body.emit(PtxStmt::scalar(Alu::OrB32, out_u32, [vreg_op(out_u32), vreg_op(&format!("{INDEX}3"))]));
         }
     }
 }
@@ -820,27 +801,25 @@ pub(crate) fn emit_e5m2_nonsat_word(body: &mut Vec<String>, vals: [&str; 4], out
 /// `dst`, `a` rounded to nearest even in `dtype` (`E5M2` overflows to signed infinity for
 /// `|x| >= 61440.0`; `E4M3` uses `cvt.rn.satfinite` with callers guarding non-saturating overflow),
 /// read back.
-pub(crate) fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
+pub(crate) fn emit_round(body: &mut impl EmitPtx, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
         // A mask's, e8m0, or unsigned type, which no rounding takes (`Builder::round`).
         Dtype::F32 | Dtype::F8E8M0 | Dtype::Pred | Dtype::U8 | Dtype::U32 => {
-            body.push(format!("mov.f32 {dst}, {a};"));
+            body.emit(PtxStmt::scalar(Alu::MovF32, dst, [vreg_op(a)]));
         }
         Dtype::Bf16 => {
-            body.push(format!("cvt.rn.bf16.f32 {HALF}0, {a};"));
-            body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));
+            body.emit(PtxStmt::scalar(Alu::CvtBf16F32, &format!("{HALF}0"), [vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::CvtF32Bf16, dst, [vreg_op(&format!("{HALF}0"))]));
         }
         Dtype::F16 => {
-            body.push(format!("cvt.rn.f16.f32 {HALF}0, {a};"));
-            body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
+            body.emit(PtxStmt::scalar(Alu::CvtF16F32, &format!("{HALF}0"), [vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::CvtF32F16, dst, [vreg_op(&format!("{HALF}0"))]));
         }
         Dtype::F8E4M3 => {
             // Both codes of the pair `a`'s, the low one read.
-            body.push(format!(
-                "cvt.rn.satfinite.e4m3x2.f32 {HALF}0, {a}, {a};"
-            ));
-            body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
-            body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
+            body.emit(PtxStmt::scalar(Alu::CvtE4m3x2F32, &format!("{HALF}0"), [vreg_op(a), vreg_op(a)]));
+            body.emit(PtxStmt::instruction(Typed::Pack { wide: false, dst: format!("{PAIR}0").into(), srcs: vec![format!("{HALF}0").into(), format!("{HALF}0").into()] }));
+            body.emit(PtxStmt::scalar(Alu::AndB32, &format!("{INDEX}3"), [vreg_op(&format!("{PAIR}0")), imm(255)]));
             emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::F8E5M2 => {
@@ -857,105 +836,97 @@ const SQRT_2_OVER_PI: f32 = 0.797_884_6;
 
 /// `dst`, `op` of `a`: the hardware's approximate forms by default; `accurate`, the IEEE division, reciprocal
 /// and square root, and exponentials guarded at their range's ends.
-fn emit_unary(body: &mut Vec<String>, op: Unary, a: &str, dst: &str, accurate: bool) {
+fn emit_unary(body: &mut impl EmitPtx, op: Unary, a: &str, dst: &str, accurate: bool) {
     let (t0, t1) = (format!("{SCRATCH}0"), format!("{SCRATCH}1"));
     let exp2 = if accurate {
-        "ex2.approx.f32"
+        Alu::Ex2F32
     } else {
-        "ex2.approx.ftz.f32"
+        Alu::Ex2FtzF32
     };
     let log2 = if accurate {
-        "lg2.approx.f32"
+        Alu::Lg2F32
     } else {
-        "lg2.approx.ftz.f32"
+        Alu::Lg2FtzF32
     };
     match op {
-        Unary::Neg => body.push(format!("neg.f32 {dst}, {a};")),
-        Unary::Abs => body.push(format!("abs.f32 {dst}, {a};")),
+        Unary::Neg => body.emit(PtxStmt::scalar(Alu::NegF32, dst, [vreg_op(a)])),
+        Unary::Abs => body.emit(PtxStmt::scalar(Alu::AbsF32, dst, [vreg_op(a)])),
         Unary::Exp => {
-            body.push(format!("mul.f32 {t0}, {a}, {};", f32_bits(LOG2_E)));
-            body.push(format!("{exp2} {dst}, {t0};"));
+            body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(a), f32_bits(LOG2_E)]));
+            body.emit(PtxStmt::scalar(exp2, &dst, [vreg_op(&t0)]));
         }
-        Unary::Exp2 => body.push(format!("{exp2} {dst}, {a};")),
+        Unary::Exp2 => body.emit(PtxStmt::scalar(exp2, &dst, [vreg_op(a)])),
         Unary::Log => {
-            body.push(format!("{log2} {t0}, {a};"));
-            body.push(format!("mul.f32 {dst}, {t0}, {};", f32_bits(LN_2)));
+            body.emit(PtxStmt::scalar(log2, &t0, [vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::MulF32, dst, [vreg_op(&t0), f32_bits(LN_2)]));
         }
-        Unary::Log2 => body.push(format!("{log2} {dst}, {a};")),
-        Unary::Sqrt => body.push(format!("sqrt.rn.f32 {dst}, {a};")),
+        Unary::Log2 => body.emit(PtxStmt::scalar(log2, &dst, [vreg_op(a)])),
+        Unary::Sqrt => body.emit(PtxStmt::scalar(Alu::SqrtF32, dst, [vreg_op(a)])),
         Unary::Rsqrt if accurate => {
-            body.push(format!("sqrt.rn.f32 {t0}, {a};"));
-            body.push(format!("div.rn.f32 {dst}, 0f3F800000, {t0};"));
+            body.emit(PtxStmt::scalar(Alu::SqrtF32, &t0, [vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::DivF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), vreg_op(&t0)]));
         }
-        Unary::Rsqrt => body.push(format!("rsqrt.approx.ftz.f32 {dst}, {a};")),
-        Unary::Recip if accurate => body.push(format!("div.rn.f32 {dst}, 0f3F800000, {a};")),
-        Unary::Recip => body.push(format!("rcp.approx.ftz.f32 {dst}, {a};")),
+        Unary::Rsqrt => body.emit(PtxStmt::scalar(Alu::RsqrtFtzF32, dst, [vreg_op(a)])),
+        Unary::Recip if accurate => body.emit(PtxStmt::scalar(Alu::DivF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), vreg_op(a)])),
+        Unary::Recip => body.emit(PtxStmt::scalar(Alu::RcpFtzF32, dst, [vreg_op(a)])),
         Unary::Tanh if accurate => {
             // 1 - 2 / (exp(2x) + 1), exact at its ends: exp(2x) overflowing gives 1, underflowing -1.
-            body.push(format!("mul.f32 {t0}, {a}, {};", f32_bits(2.0 * LOG2_E)));
-            body.push(format!("{exp2} {t0}, {t0};"));
-            body.push(format!("add.f32 {t0}, {t0}, 0f3F800000;"));
-            body.push(format!("div.rn.f32 {t0}, 0f40000000, {t0};"));
-            body.push(format!("sub.f32 {dst}, 0f3F800000, {t0};"));
+            body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(a), f32_bits(2.0 * LOG2_E)]));
+            body.emit(PtxStmt::scalar(exp2, &t0, [vreg_op(&t0)]));
+            body.emit(PtxStmt::scalar(Alu::AddF32, &t0, [vreg_op(&t0), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
+            body.emit(PtxStmt::scalar(Alu::DivF32, &t0, [ins::Operand::Imm(ins::Imm::F32(0x40000000)), vreg_op(&t0)]));
+            body.emit(PtxStmt::scalar(Alu::SubF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), vreg_op(&t0)]));
         }
-        Unary::Tanh => body.push(format!("tanh.approx.f32 {dst}, {a};")),
+        Unary::Tanh => body.emit(PtxStmt::scalar(Alu::TanhF32, dst, [vreg_op(a)])),
         Unary::Sigmoid => emit_sigmoid(body, a, dst, accurate),
         Unary::Silu => {
             // Zero at -inf (matching `rows/primitives.rs::emit_gate_act_f32`): no NaN at -inf.
             emit_sigmoid(body, a, &t1, accurate);
-            body.push(format!("mul.f32 {dst}, {a}, {t1};"));
-            body.push(format!(
-                "selp.f32 {dst}, 0f00000000, {dst}, {SCRATCH_PREDICATE}0;"
-            ));
+            body.emit(PtxStmt::scalar(Alu::MulF32, dst, [vreg_op(a), vreg_op(&t1)]));
+            body.emit(PtxStmt::scalar(Alu::SelpF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(dst), vreg_op(&format!("{SCRATCH_PREDICATE}0"))]));
         }
         Unary::GeluTanh => {
             // x * sigmoid(2u), u = sqrt(2 / pi) * (x + 0.044715 x^3): the tanh form, exactly.
-            body.push(format!("mul.f32 {t0}, {a}, {a};"));
-            body.push(format!("mul.f32 {t0}, {t0}, {a};"));
-            body.push(format!(
-                "fma.rn.f32 {t0}, {t0}, {}, {a};",
-                f32_bits(GELU_CUBIC)
-            ));
-            body.push(format!(
-                "mul.f32 {t0}, {t0}, {};",
-                f32_bits(2.0 * SQRT_2_OVER_PI)
-            ));
+            body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(a), vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(&t0), vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::FmaF32, &t0, [vreg_op(&t0), f32_bits(GELU_CUBIC), vreg_op(a)]));
+            body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(&t0), f32_bits(2.0 * SQRT_2_OVER_PI)]));
             emit_sigmoid(body, &t0, &t1, accurate);
-            body.push(format!("mul.f32 {dst}, {a}, {t1};"));
+            body.emit(PtxStmt::scalar(Alu::MulF32, dst, [vreg_op(a), vreg_op(&t1)]));
         }
         Unary::Erf => emit_erf(body, a, dst, accurate),
-        Unary::Floor => body.push(format!("cvt.rmi.f32.f32 {dst}, {a};")),
-        Unary::Ceil => body.push(format!("cvt.rpi.f32.f32 {dst}, {a};")),
-        Unary::RoundEven => body.push(format!("cvt.rni.f32.f32 {dst}, {a};")),
-        Unary::Trunc => body.push(format!("cvt.rzi.f32.f32 {dst}, {a};")),
+        Unary::Floor => body.emit(PtxStmt::scalar(Alu::FloorF32, dst, [vreg_op(a)])),
+        Unary::Ceil => body.emit(PtxStmt::scalar(Alu::CeilF32, dst, [vreg_op(a)])),
+        Unary::RoundEven => body.emit(PtxStmt::scalar(Alu::RoundF32, dst, [vreg_op(a)])),
+        Unary::Trunc => body.emit(PtxStmt::scalar(Alu::TruncF32, dst, [vreg_op(a)])),
     }
 }
 
 /// `dst`, `1 / (1 + exp(-a))`, zero at `-inf` (matching `rows/primitives.rs::emit_gate_act_f32`):
 /// avoids `0 * -inf = NaN` in `Unary::Silu` without truncating finite accurate values at `<= -88`.
-fn emit_sigmoid(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
+fn emit_sigmoid(body: &mut impl EmitPtx, a: &str, dst: &str, accurate: bool) {
     let (t0, q0) = (format!("{SCRATCH}0"), format!("{SCRATCH_PREDICATE}0"));
     let exp2 = if accurate {
-        "ex2.approx.f32"
+        Alu::Ex2F32
     } else {
-        "ex2.approx.ftz.f32"
+        Alu::Ex2FtzF32
     };
-    body.push(format!("setp.eq.f32 {q0}, {a}, 0fFF800000;"));
-    body.push(format!("neg.f32 {t0}, {a};"));
-    body.push(format!("mul.f32 {t0}, {t0}, {};", f32_bits(LOG2_E)));
-    body.push(format!("{exp2} {t0}, {t0};"));
-    body.push(format!("add.f32 {t0}, {t0}, 0f3F800000;"));
+    body.emit(PtxStmt::scalar(Alu::SetpEqF32, &q0, [vreg_op(a), ins::Operand::Imm(ins::Imm::F32(0xFF800000))]));
+    body.emit(PtxStmt::scalar(Alu::NegF32, &t0, [vreg_op(a)]));
+    body.emit(PtxStmt::scalar(Alu::MulF32, &t0, [vreg_op(&t0), f32_bits(LOG2_E)]));
+    body.emit(PtxStmt::scalar(exp2, &t0, [vreg_op(&t0)]));
+    body.emit(PtxStmt::scalar(Alu::AddF32, &t0, [vreg_op(&t0), ins::Operand::Imm(ins::Imm::F32(0x3F800000))]));
     if accurate {
-        body.push(format!("div.rn.f32 {dst}, 0f3F800000, {t0};"));
+        body.emit(PtxStmt::scalar(Alu::DivF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x3F800000)), vreg_op(&t0)]));
     } else {
-        body.push(format!("rcp.approx.ftz.f32 {dst}, {t0};"));
+        body.emit(PtxStmt::scalar(Alu::RcpFtzF32, dst, [vreg_op(&t0)]));
     }
-    body.push(format!("selp.f32 {dst}, 0f00000000, {dst}, {q0};"));
+    body.emit(PtxStmt::scalar(Alu::SelpF32, dst, [ins::Operand::Imm(ins::Imm::F32(0x00000000)), vreg_op(dst), vreg_op(&q0)]));
 }
 
 /// `dst`, `erf(a)`: `a` clamped to [-4, 4] and `a * P(a^2) / Q(a^2)`, the rational form of Eigen's and XLA's
 /// float `erf` (its error a few ulps).
-fn emit_erf(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
+fn emit_erf(body: &mut impl EmitPtx, a: &str, dst: &str, accurate: bool) {
     const ALPHA: [f32; 7] = [
         -2.726_142_3e-10,
         2.770_681_4e-08,
@@ -978,22 +949,22 @@ fn emit_erf(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
         format!("{SCRATCH}2"),
         format!("{SCRATCH}3"),
     );
-    body.push(format!("min.NaN.f32 {x}, {a}, 0f40800000;"));
-    body.push(format!("max.NaN.f32 {x}, {x}, 0fC0800000;"));
-    body.push(format!("mul.f32 {x2}, {x}, {x};"));
-    body.push(format!("mov.f32 {p}, {};", f32_bits(ALPHA[0])));
+    body.emit(PtxStmt::scalar(Alu::MinNanF32, &x, [vreg_op(a), ins::Operand::Imm(ins::Imm::F32(0x40800000))]));
+    body.emit(PtxStmt::scalar(Alu::MaxNanF32, &x, [vreg_op(&x), ins::Operand::Imm(ins::Imm::F32(0xC0800000))]));
+    body.emit(PtxStmt::scalar(Alu::MulF32, &x2, [vreg_op(&x), vreg_op(&x)]));
+    body.emit(PtxStmt::scalar(Alu::MovF32, &p, [f32_bits(ALPHA[0])]));
     for alpha in &ALPHA[1..] {
-        body.push(format!("fma.rn.f32 {p}, {p}, {x2}, {};", f32_bits(*alpha)));
+        body.emit(PtxStmt::scalar(Alu::FmaF32, &p, [vreg_op(&p), vreg_op(&x2), f32_bits(*alpha)]));
     }
-    body.push(format!("mul.f32 {p}, {p}, {x};"));
-    body.push(format!("mov.f32 {q}, {};", f32_bits(BETA[0])));
+    body.emit(PtxStmt::scalar(Alu::MulF32, &p, [vreg_op(&p), vreg_op(&x)]));
+    body.emit(PtxStmt::scalar(Alu::MovF32, &q, [f32_bits(BETA[0])]));
     for beta in &BETA[1..] {
-        body.push(format!("fma.rn.f32 {q}, {q}, {x2}, {};", f32_bits(*beta)));
+        body.emit(PtxStmt::scalar(Alu::FmaF32, &q, [vreg_op(&q), vreg_op(&x2), f32_bits(*beta)]));
     }
     if accurate {
-        body.push(format!("div.rn.f32 {dst}, {p}, {q};"));
+        body.emit(PtxStmt::scalar(Alu::DivF32, dst, [vreg_op(&p), vreg_op(&q)]));
     } else {
-        body.push(format!("div.approx.f32 {dst}, {p}, {q};"));
+        body.emit(PtxStmt::scalar(Alu::DivApproxF32, dst, [vreg_op(&p), vreg_op(&q)]));
     }
 }
 

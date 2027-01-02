@@ -43,13 +43,13 @@ pub fn emit_elect_sync(body: &mut impl EmitPtx, pred: &str) {
 /// When `single_warp` is `false`, warps other than warp 0 skip via a uniform `{tid_reg} < 32`
 /// branch before electing one lane of warp 0; when `true`, the caller already branched uniformly
 /// to one warp whose 32 lanes arrive converged.
-pub fn emit_elected_region(
-    body: &mut Vec<String>,
+pub fn emit_elected_region<B: EmitPtx>(
+    body: &mut B,
     pred: &str,
     done_label: &str,
     single_warp: bool,
     tid_reg: &str,
-    issue: impl FnOnce(&mut Vec<String>),
+    issue: impl FnOnce(&mut B),
 ) {
     if !single_warp {
         body.emit(Stmt::scalar(S::SetpLtU32, pred, [r(tid_reg), n(32)]));
@@ -86,9 +86,11 @@ pub fn emit_mbar_init(
 }
 
 /// Emits `[@pred ]mbarrier.inval.shared::cta.b64 [{bar_reg}];`.
-pub fn emit_mbar_inval(body: &mut Vec<String>, bar_reg: &str, pred: Option<&str>) {
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    body.push(format!("{prefix}mbarrier.inval.shared::cta.b64 [{bar_reg}];"));
+pub fn emit_mbar_inval(body: &mut impl EmitPtx, bar_reg: &str, pred: Option<&str>) {
+    body.emit(Stmt::Op {
+        guard: pred.map(|pred| crate::codegen::inst::Guard { pred: pred.into(), negated: false }),
+        inst: Inst::MbarInval { addr: bar_reg.into() },
+    });
 }
 
 /// Emits `fence.mbarrier_init.release.cluster;` publishing initialized cluster mbarriers.
@@ -210,7 +212,7 @@ pub fn emit_mbar_try_wait_spin(
 
 /// Emits an async/tensor-memory proxy ordering fence lowered from `rime_schedule::ir::{MemorySpace, Scope}`.
 pub fn emit_proxy_fence(
-    body: &mut Vec<String>,
+    body: &mut impl EmitPtx,
     space: MemorySpace,
     scope: Scope,
 ) -> Result<(), String> {
@@ -224,7 +226,7 @@ pub fn emit_proxy_fence(
             Ok(())
         }
         (MemorySpace::Gmem, Scope::Cta | Scope::Cluster | Scope::Device) => {
-            body.push("fence.proxy.async.global;".into());
+            body.emit(Stmt::instruction(Inst::GlobalProxyFence));
             Ok(())
         }
         (MemorySpace::Tmem, _) => {

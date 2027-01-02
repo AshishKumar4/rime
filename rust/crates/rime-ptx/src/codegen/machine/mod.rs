@@ -5744,6 +5744,34 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Wait(Park::Bar { id: *id, need }))
             }
+            PtxInst::MbarInval { addr } => {
+                for lane in lanes(mask) {
+                    let offset = self.shared_addr((c, w, lane), addr)?;
+                    let by = self.agent(c, w, lane, Proxy::Generic);
+                    let index = self.visible_barrier(c, by, offset)?;
+                    let seen = self.release(c, w, 1 << lane);
+                    let barrier = &self.barriers[index];
+                    let counts = barrier.counts;
+                    if counts.left != counts.count || counts.bytes != 0 || barrier.n_added != 0
+                        || at(&seen.over, self.barrier_comp(index)) < counts.phases
+                        || barrier.polls.iter().any(|poll| poll.lanes & !seen.covers(poll) != 0)
+                    {
+                        return Err(format!("invalidates a live mbarrier at shared byte {offset}"));
+                    }
+                    self.ctas[c].barriers.remove(&offset);
+                    for word in offset as usize / 4..offset as usize / 4 + 2 {
+                        self.ctas[c].smem.pages[word / PAGE].barrier &= !(1 << (word % PAGE));
+                    }
+                    let access = self.access(c, w, 1 << lane).by_lane(lane);
+                    self.shared_write(c, by, (offset, 8), access, None, Val::unknown(pc))?;
+                }
+                Ok(Next::Advance)
+            }
+            PtxInst::GlobalProxyFence => {
+                // No shared or tensor memory becomes visible at a global proxy fence.
+                self.ctas[c].warps[w].close_time();
+                Ok(Next::Advance)
+            }
             PtxInst::MbarInit { addr, arrivals } => {
                 for lane in lanes(mask) {
                     let at = self.shared_addr((c, w, lane), addr)?;

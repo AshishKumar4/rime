@@ -64,20 +64,20 @@ pub(super) struct Transfer<'a> {
 fn addr(base: &str) -> Addr { Addr { base: r(base), offset: 0 } }
 
 impl Transfer<'_> {
-    fn address(&self, code: &mut Vec<String>, id: BufferId, index: &str)
+    fn address(&self, code: &mut Vec<PtxStmt>, id: BufferId, index: &str)
         -> Result<(bool, bool), ScheduleLowerError>
     {
         emit_view_elem_addr(code, self.views[&id], self.storage[&id], self.rings.get(&id).copied(),
             self.tiled, index, "%rd_a", "%r_saddr")
     }
 
-    fn read(&self, code: &mut Vec<String>, id: BufferId, index: &str) -> Result<(), ScheduleLowerError> {
+    fn read(&self, code: &mut Vec<PtxStmt>, id: BufferId, index: &str) -> Result<(), ScheduleLowerError> {
         let (g, p) = self.address(code, id, index)?;
         emit_load_elem_f32(code, g, p, if g { "%rd_a" } else { "%r_saddr" }, self.views[&id].dtype, "%f_a")
     }
 
     pub fn indexed_add(
-        &self, code: &mut Vec<String>, src: BufferId, ids: BufferId, output: BufferId, divisor: u32,
+        &self, code: &mut Vec<PtxStmt>, src: BufferId, ids: BufferId, output: BufferId, divisor: u32,
     ) -> Result<(), ScheduleLowerError> {
         let dst = self.views[&output];
         let cols = u32::try_from(dst.shape[1]).map_err(|_| ScheduleLowerError::Emit("indexed row too wide".into()))?;
@@ -113,7 +113,7 @@ impl Transfer<'_> {
     /// the input after the maximum is known.
     #[allow(clippy::too_many_arguments)]
     pub fn quantize(
-        &self, code: &mut Vec<String>, op: usize,
+        &self, code: &mut Vec<PtxStmt>, op: usize,
         src: BufferId, dst: BufferId, scales: BufferId, block: u32, layout: ScaleLayout,
     ) -> Result<(), ScheduleLowerError> {
         let cols = u32::try_from(self.views[&src].shape[1]).map_err(|_| ScheduleLowerError::Emit("scale row too wide".into()))?;
@@ -123,7 +123,7 @@ impl Transfer<'_> {
         code.op(S::DivU32, "%r_row", [r("%r_off"), n(blocks)]);
         code.op(S::RemU32, "%r_col", [r("%r_off"), n(blocks)]);
         code.op(S::MovU32, "%r_peak", [n(0)]);
-        let stripe = |code: &mut Vec<String>, read: bool| -> Result<(), ScheduleLowerError> {
+        let stripe = |code: &mut Vec<PtxStmt>, read: bool| -> Result<(), ScheduleLowerError> {
             let label = format!("L_SCALE_{op}_{}", u8::from(read));
             code.op(S::AndB32, "%r_k", [r("%r_i"), n(31)]);
             if stripes > 1 {

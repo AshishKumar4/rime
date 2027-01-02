@@ -295,7 +295,7 @@ impl RoleSmemHazards {
     }
     fn sync_if_needed(
         &mut self,
-        body: &mut Vec<String>,
+        body: &mut Vec<Line>,
         ctx: RoleCtx,
         rings: &BTreeMap<BufferId, tma_ring::RingBinding>,
         reads: &[BufferId],
@@ -326,7 +326,7 @@ impl RoleSmemHazards {
     }
 
     fn record(
-        &mut self, body: &mut Vec<String>, storage: &BTreeMap<BufferId, ViewStorage>,
+        &mut self, body: &mut Vec<Line>, storage: &BTreeMap<BufferId, ViewStorage>,
         role: u32, reads: &[BufferId], writes: &[BufferId],
     ) {
         // A consumer may be in a different role. Publish the writing threads'
@@ -443,7 +443,7 @@ fn view_strides_u32(view: &TensorView) -> Result<(Vec<u32>, Vec<u32>), ScheduleL
 /// strides while skipping singleton (`shape[a] <= 1`) axes so remainder coordinates are never
 /// consumed twice.
 fn emit_nd_logical_elem_addr(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     view: &TensorView,
     storage: ViewStorage,
     ring_slot_override: Option<tma_ring::RingBinding>,
@@ -482,7 +482,7 @@ fn emit_nd_logical_elem_addr(
 }
 
 fn emit_phys_elem_addr(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     view: &TensorView,
     storage: ViewStorage,
     ring_slot_override: Option<tma_ring::RingBinding>,
@@ -570,7 +570,7 @@ fn global_phys_strides_u64(
 }
 
 fn emit_tile_axis_terms(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     tm: &ViewTileMap,
     axis: usize,
     dst_coord: &str,
@@ -637,7 +637,7 @@ fn emit_tile_axis_terms(
 /// bounds guarding. Returns `(is_global, has_tail_pred)`.
 #[allow(clippy::too_many_arguments)]
 fn emit_view_elem_addr(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     view: &TensorView,
     storage: ViewStorage,
     ring_slot_override: Option<tma_ring::RingBinding>,
@@ -710,7 +710,7 @@ fn emit_view_elem_addr(
 }
 
 fn emit_load_elem_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     is_global: bool,
     has_pred: bool,
     addr_reg: &str,
@@ -722,7 +722,7 @@ fn emit_load_elem_f32(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_view_load_f32_default(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     view: &TensorView,
     storage: ViewStorage,
     ring_slot_override: Option<tma_ring::RingBinding>,
@@ -747,7 +747,7 @@ fn emit_view_load_f32_default(
 }
 
 fn emit_load_elem_f32_default(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     is_global: bool,
     has_pred: bool,
     addr_reg: &str,
@@ -787,7 +787,7 @@ fn emit_load_elem_f32_default(
                 body.emit(Line::guarded("%p_inb", true, Typed::Bra { target: label.clone() }));
             }
             let kind = if dtype == ScalarDType::F8E4M3 { Dtype::F8E4M3 } else { Dtype::F8E5M2 };
-            emit_load_in(body, if is_global { "global" } else { "shared" }, kind, addr_reg, dst_f32);
+            emit_load_in(body, address_space(is_global), kind, addr_reg, dst_f32);
             if let Some(label) = done {
                 body.emit(Line::Label(label));
             }
@@ -798,7 +798,7 @@ fn emit_load_elem_f32_default(
 }
 
 fn emit_store_elem_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     is_global: bool,
     has_pred: bool,
     drain: DrainMode,
@@ -836,7 +836,7 @@ fn emit_store_elem_f32(
 }
 
 fn emit_kv_col_pred_inner(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     kv_tm: &ViewTileMap,
     kv_axis: usize,
     kv_gdim: u64,
@@ -934,7 +934,7 @@ fn emit_grid_remap(body: &mut impl EmitPtx, grid: [u32; 3], remap: GridRemap) {
     }
 }
 
-fn emit_role_guard_enter(body: &mut Vec<String>, ctx: RoleCtx, guarded: bool, skip_label: &str) {
+fn emit_role_guard_enter(body: &mut Vec<Line>, ctx: RoleCtx, guarded: bool, skip_label: &str) {
     if !guarded {
         return;
     }
@@ -947,7 +947,7 @@ fn emit_role_guard_enter(body: &mut Vec<String>, ctx: RoleCtx, guarded: bool, sk
 /// Sets up the column loop header for packed TMEM <-> SMEM transfers (`LDTM`/`STTM`),
 /// returning `(chunk, reg_names)`.
 fn begin_packed_tmem_col_loop(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     span: RoleSpan,
     slice: &TmemSlice,
     n_cols: u32,
@@ -971,7 +971,7 @@ fn begin_packed_tmem_col_loop(
     (chunk, reg_names)
 }
 
-fn emit_role_local_tid(body: &mut Vec<String>, span: RoleSpan, dst: &str) {
+fn emit_role_local_tid(body: &mut Vec<Line>, span: RoleSpan, dst: &str) {
     if span.start == 0 {
         body.emit(Line::scalar(Alu::MovU32, dst, [vreg_op("%r_tid")]));
     } else {
@@ -1071,7 +1071,7 @@ impl TmemPlan {
 }
 
 impl TmemSlice {
-    pub(super) fn emit_base(&self, body: &mut Vec<String>, span: RoleSpan) {
+    pub(super) fn emit_base(&self, body: &mut Vec<Line>, span: RoleSpan) {
         if span.start == 0 {
             body.emit(Line::scalar(Alu::ShrU32, "%r_row", [vreg_op("%r_tid"), imm(5)]));
         } else {
@@ -1095,7 +1095,7 @@ impl TmemSlice {
         col
     }
 
-    pub(super) fn emit_address(&self, body: &mut Vec<String>) {
+    pub(super) fn emit_address(&self, body: &mut Vec<Line>) {
         body.emit(Line::scalar(Alu::AddU32, "%r_idx", [vreg_op("%r_off"), vreg_op("%r_col")]));
         for &(boundary, skip) in &self.gaps {
             body.emit(Line::scalar(Alu::SetpGeU32, "%p_tchk", [vreg_op("%r_col"), imm(boundary as u64)]));
@@ -1116,7 +1116,7 @@ struct QuadStoreDst<'a> {
 }
 
 fn emit_store_vec_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dst: QuadStoreDst<'_>,
     tiled_ctx: &TiledAddrCtx<'_>,
     regs: &[&str],
@@ -1148,7 +1148,7 @@ fn emit_store_vec_f32(
 }
 
 fn emit_store_quad_f32(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dst: QuadStoreDst<'_>,
     tiled_ctx: &TiledAddrCtx<'_>,
     regs: [&str; 4],
@@ -1157,7 +1157,7 @@ fn emit_store_quad_f32(
 }
 
 fn emit_cp_async_mapped_matrix_copy(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     label_tag: &str,
     span_threads: u32,
     (src_v, src_st, src_byte_off): (&TensorView, ViewStorage, u32),
@@ -1205,7 +1205,7 @@ fn emit_cp_async_mapped_matrix_copy(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_cp_async_loop(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     step_threads: u32,
     l_cp: &str,
     l_cpe: &str,
@@ -1227,7 +1227,7 @@ fn finish_cp_async_loop(
 }
 
 fn flush_unringed_cp_async(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     guarded: bool,
     target: TargetSm,
@@ -1247,7 +1247,7 @@ fn flush_unringed_cp_async(
 }
 
 fn emit_accum_prev_add(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     is_global: bool,
     has_pred: bool,
     addr: &str,
@@ -1288,7 +1288,7 @@ fn emit_accum_prev_add(
 /// Reflect each upper-triangle element once. For C += X X^T the two
 /// addends may differ even when the input and output share storage.
 fn emit_mirrored_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (dst, storage): (&TensorView, ViewStorage),
     prior: Option<(&TensorView, ViewStorage)>,
     tiled: &TiledAddrCtx<'_>,
@@ -1371,7 +1371,7 @@ fn emit_mirrored_store(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_product_elem_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dst_v: &TensorView,
     dst_st: ViewStorage,
     dst_mapped: bool,
@@ -1452,7 +1452,7 @@ fn can_wgmma_2d_pair_store(
 }
 
 fn emit_wgmma_pair_global_store(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     dtype: ScalarDType,
     predicated: bool,
     addr: &str,
@@ -1471,7 +1471,7 @@ fn emit_wgmma_pair_global_store(
 }
 
 fn emit_wgmma_2d_row_pair_stores(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (dst_v, param_reg_idx): (&TensorView, usize),
     (drain_mode, tm, needs_tail): (DrainMode, &ViewTileMap, bool),
     active_loop_trips: &[u64],
@@ -1607,7 +1607,7 @@ fn can_oct_16b_store(
     })
 }
 
-fn emit_gmem_byte_addr(body: &mut Vec<String>, param_reg_idx: usize, idx_reg: &str, base_off: u32) {
+fn emit_gmem_byte_addr(body: &mut Vec<Line>, param_reg_idx: usize, idx_reg: &str, base_off: u32) {
     if base_off > 0 {
         body.emit(Line::scalar(Alu::AddU32, "%r_tmp", [vreg_op(idx_reg), imm(base_off as u64)]));
         body.emit(Line::scalar(Alu::CvtU64U32, "%rd_off", [vreg_op("%r_tmp")]));
@@ -1621,7 +1621,7 @@ fn emit_legacy_mbar_fallback(
     target: TargetSm,
     has_partial_role: bool,
     scope: Scope,
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
     if has_partial_role || scope == Scope::Cluster {
@@ -1636,7 +1636,7 @@ fn emit_legacy_mbar_fallback(
 
 #[allow(clippy::too_many_arguments)]
 fn commit_role_cp_async(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     guarded: bool,
     skip_label: &str,
@@ -1695,7 +1695,7 @@ struct TmemDrainCompletionEnv<'a> {
 }
 
 fn emit_product_hook_coords(
-    b: &mut Vec<String>,
+    b: &mut Vec<Line>,
     rank: usize,
     gshape: &[u64],
     tm_opt: Option<&ViewTileMap>,
@@ -1742,7 +1742,7 @@ fn emit_product_hook_coords(
 }
 
 fn emit_fused_product_drain_common(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (prod, prod_op, role_ctx): (&product::Product, usize, RoleCtx),
     (dst_v, dst_st, dst_id, dst_mapped): (&TensorView, ViewStorage, BufferId, bool),
     (drain_mode, acc_in_view, rbs_shared_stage_off, target): (
@@ -1769,12 +1769,12 @@ fn emit_fused_product_drain_common(
         let cur = &mut starts[usize::from(slot_idx)];
         *cur = (*cur).max(16);
     }
-    let emit_fused_store = |b: &mut Vec<String>, value: &str, linear: Option<&str>| {
+    let emit_fused_store = |b: &mut Vec<Line>, value: &str, linear: Option<&str>| {
         emit_product_elem_store(
             b, dst_v, dst_st, dst_mapped, drain_mode, acc_in_view, tiled_ctx, m, n, value, linear, None,
         )
     };
-    let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
+    let fused_quad = |b: &mut Vec<Line>, regs: [&str; 4], _: u32| {
         emit_store_quad_f32(
             b,
             QuadStoreDst {
@@ -1797,19 +1797,19 @@ fn emit_fused_product_drain_common(
         drain_mode == DrainMode::ReleaseBeforeStore,
         rbs_shared_stage_off,
         emit_fused_store,
-        v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+        v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<Line>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
         wg_pair,
     )?;
     Ok(())
 }
 
 fn emit_mapped_elem_copy_loop(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     (l_cp, l_cpe): (&str, &str),
     (elems, src_elem_off, span_threads): (u32, u32, u32),
     (src_v, src_st, src_ring): (&TensorView, ViewStorage, Option<tma_ring::RingBinding>),
     tiled_ctx: &TiledAddrCtx<'_>,
-    emit_store: impl FnOnce(&mut Vec<String>) -> Result<(), ScheduleLowerError>,
+    emit_store: impl FnOnce(&mut Vec<Line>) -> Result<(), ScheduleLowerError>,
 ) -> Result<(), ScheduleLowerError> {
     body.emit(Line::Label(l_cp.to_string()));
     body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_i"), imm(elems as u64)]));
@@ -1831,7 +1831,7 @@ fn emit_mapped_elem_copy_loop(
 }
 
 fn emit_tmem_drain_completion(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     env: &TmemDrainCompletionEnv<'_>,
     (seg_pos, op_idx): (usize, usize),
     role_ctx: RoleCtx,
@@ -1930,7 +1930,7 @@ fn emit_tmem_drain_completion(
 }
 
 fn emit_mbar_slot_addr(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     bar_base_off: u32,
     slot: u32,
     dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
@@ -1967,7 +1967,7 @@ struct DeferredArrivalBar {
 /// `mapa.shared::cluster.u64` to the owning CTA rank when `scope == Scope::Cluster && cluster_ctas > 1`
 /// so `mbarrier.arrive.release.cluster.shared::cluster.b64` always receives a legal `mapa` address.
 fn emit_local_mbar_arrive(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     scope: Scope,
     cluster_ctas: u32,
 ) -> Result<(), ScheduleLowerError> {
@@ -1987,7 +1987,7 @@ fn emit_local_mbar_arrive(
 }
 
 fn flush_deferred_ring_arrivals(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     role_ctx: RoleCtx,
     guarded: bool,
     skip_label: &str,
@@ -2012,7 +2012,7 @@ fn flush_deferred_ring_arrivals(
     Ok(())
 }
 
-fn emit_role_sync(body: &mut Vec<String>, ctx: RoleCtx) -> Result<(), ScheduleLowerError> {
+fn emit_role_sync(body: &mut Vec<Line>, ctx: RoleCtx) -> Result<(), ScheduleLowerError> {
     if ctx.span.threads <= 1 {
         return Ok(());
     }
@@ -2111,7 +2111,7 @@ pub struct TiledLaunch {
     pub uses_pdl: bool,
 }
 
-fn emit_sub_wg_guard(body: &mut Vec<String>, span: RoleSpan, wg: u8, skip_label: &str) {
+fn emit_sub_wg_guard(body: &mut Vec<Line>, span: RoleSpan, wg: u8, skip_label: &str) {
     if span.start == 0 {
         body.emit(Line::scalar(Alu::ShrU32, "%r_wg_idx", [vreg_op("%r_tid"), imm(7)]));
     } else {
@@ -2123,8 +2123,8 @@ fn emit_sub_wg_guard(body: &mut Vec<String>, span: RoleSpan, wg: u8, skip_label:
 }
 
 fn emit_tmem_exit_splice(
-    body: &mut Vec<String>,
-    rel: &mut Vec<String>,
+    body: &mut Vec<Line>,
+    rel: &mut Vec<Line>,
     wait_pos: Option<usize>,
     emit_dealloc: bool,
     group: u8,
@@ -3562,7 +3562,7 @@ fn lower_tiled_schedule_impl(
         .unwrap_or("smem_sched");
 
     // 3. Emit PTX body.
-    let mut body: Vec<String> = Vec::new();
+    let mut body: Vec<Line> = Vec::new();
     use transfer::TransferOps;
     use crate::codegen::sync_check::{Ring, Transaction, TransferEffect};
     let mut transactions = Vec::new();
@@ -4759,7 +4759,7 @@ fn lower_tiled_schedule_impl(
         is_tma_ring: bool,
         loop_depth: usize,
     }
-    let emit_wgmma_prev_empty_arrive = |body: &mut Vec<String>,
+    let emit_wgmma_prev_empty_arrive = |body: &mut Vec<Line>,
                                         p: &WgmmaRingPipe,
                                         role_ctx: RoleCtx,
                                         skip_lbl: &str|
@@ -6608,7 +6608,7 @@ fn lower_tiled_schedule_impl(
                             *cur = (*cur).max(align);
                         }
                     }
-                    let wg_pair_closure = |b: &mut Vec<String>, row_off: u32, col_off: u32, pairs: &[(String, String)]| {
+                    let wg_pair_closure = |b: &mut Vec<Line>, row_off: u32, col_off: u32, pairs: &[(String, String)]| {
                         let ViewStorage::Gmem { param_reg_idx, .. } = dst_st else {
                             unreachable!()
                         };
@@ -7330,7 +7330,7 @@ fn lower_tiled_schedule_impl(
                             let cur = &mut starts[usize::from(slot_idx)];
                             *cur = (*cur).max(req_align);
                         }
-                        let store_scalar = |b: &mut Vec<String>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
+                        let store_scalar = |b: &mut Vec<Line>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
                             if matches!(drain_mode, DrainMode::SymmetricMirror { .. }) {
                                 emit_mirrored_store(b, (dst_v, dst_st), mirror_input(drain_mode), &tiled_ctx, None, reg)
                             } else if dst_mapped || drain_mode == DrainMode::ReduceAdd {
@@ -7364,7 +7364,7 @@ fn lower_tiled_schedule_impl(
                             row_reg: "%r_row",
                             n_cols,
                         };
-                        let store_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
+                        let store_quad_closure = |b: &mut Vec<Line>, regs: [&str; 4], _: u32| {
                             if let Some((idx, map)) = mirror {
                                 let side = map.global_shape[1];
                                 b.emit(Line::scalar(Alu::MovU64, "%rd_lcoord", [imm(0)]));
@@ -7397,7 +7397,7 @@ fn lower_tiled_schedule_impl(
                                 emit_store_quad_f32(b, quad_dst, &tiled_ctx, regs)
                             }
                         };
-                        let store_oct_closure = |b: &mut Vec<String>, regs: [&str; 8], _: u32| {
+                        let store_oct_closure = |b: &mut Vec<Line>, regs: [&str; 8], _: u32| {
                             emit_store_vec_f32(b, quad_dst, &tiled_ctx, &regs)
                         };
                         let (layout_b_delta, layout_f, segments) = product::tmem_drain_layout_segments(
@@ -7752,16 +7752,16 @@ fn lower_tiled_schedule_impl(
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(acc));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                 hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
-                let emit_acc_store_with = |body: &mut Vec<String>, value: &str, linear: Option<&str>, depth: Option<usize>| {
+                let emit_acc_store_with = |body: &mut Vec<Line>, value: &str, linear: Option<&str>, depth: Option<usize>| {
                     emit_product_elem_store(
                         body, acc_v, acc_st, acc_mapped, drain_mode, None, &tiled_ctx, *m, *n, value, linear, depth,
                     )
                 };
-                let emit_acc_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                let emit_acc_store = |body: &mut Vec<Line>, value: &str, linear: Option<&str>| {
                     emit_acc_store_with(body, value, linear, fallback_accum_depth)
                 };
                 let emit_k_dot =
-                    |body: &mut Vec<String>, row_reg: &str, l_k: &str, l_ke: &str| -> Result<(), ScheduleLowerError> {
+                    |body: &mut Vec<Line>, row_reg: &str, l_k: &str, l_ke: &str| -> Result<(), ScheduleLowerError> {
                         body.emit(Line::scalar(Alu::MovF32, "%f_acc", [ins::Operand::Imm(ins::Imm::F32(0x00000000))]));
                         body.emit(Line::scalar(Alu::MovU32, "%r_k", [imm(0)]));
                         body.emit(Line::Label(l_k.to_string()));
@@ -7834,7 +7834,7 @@ fn lower_tiled_schedule_impl(
                             dyn_cycle: Some((pp_d, 2, pp_stride, 0, None)),
                         })
                     });
-                    let emit_shadow_repack = |body: &mut Vec<String>,
+                    let emit_shadow_repack = |body: &mut Vec<Line>,
                                               tag: &str,
                                               src_v: &TensorView,
                                               src_st: ViewStorage,
@@ -7904,10 +7904,10 @@ fn lower_tiled_schedule_impl(
                         *cur = (*cur).max(16);
                     }
                     let prod_store_accum = product.store_accum_depth;
-                    let emit_prod_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                    let emit_prod_store = |body: &mut Vec<Line>, value: &str, linear: Option<&str>| {
                         emit_acc_store_with(body, value, linear, prod_store_accum)
                     };
-                    let acc_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
+                    let acc_quad_closure = |b: &mut Vec<Line>, regs: [&str; 4], _: u32| {
                         emit_store_quad_f32(
                             b,
                             QuadStoreDst {
@@ -7981,7 +7981,7 @@ fn lower_tiled_schedule_impl(
                         final_iter_drain,
                         active_tmem_turn_reg,
                         emit_prod_store,
-                        v4_ok.then_some(&acc_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                        v4_ok.then_some(&acc_quad_closure as &dyn Fn(&mut Vec<Line>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                     )?;
                     if product.defer_wait {
                         let mut input_views = BTreeSet::new();
@@ -8112,7 +8112,7 @@ fn lower_tiled_schedule_impl(
                         ScheduleLowerError::UnsupportedFeature("Product tile grid overflows u32".into())
                     })?;
 
-                    let emit_a_pair = |body: &mut Vec<String>,
+                    let emit_a_pair = |body: &mut Vec<Line>,
                                        row_off: u32,
                                        k_off: u32,
                                        dst_b32: &str| {
@@ -8131,7 +8131,7 @@ fn lower_tiled_schedule_impl(
                         }
                         product::emit_pair(body, lhs_st, a_base, a_dyn_reg, a_b32_ok, m * 2, dst_b32);
                     };
-                    let emit_b_pair = |body: &mut Vec<String>, k_off: u32, dst_b32: &str| {
+                    let emit_b_pair = |body: &mut Vec<Line>, k_off: u32, dst_b32: &str| {
                         body.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_tcn"), vreg_op("%r_tcg")]));
                         body.emit(Line::scalar(Alu::AddU32, "%r_k", [vreg_op("%r_tck"), vreg_op("%r_tcc")]));
                         if k_off > 0 {
@@ -8591,7 +8591,7 @@ fn lower_tiled_schedule_impl(
                     let l_p = format!("L_SMP_{op_idx}");
                     let l_pe = format!("L_SMPE_{op_idx}");
                     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
-                    let emit_load_u32 = |body: &mut Vec<String>, vid: BufferId, idx_reg: &str, dst_reg: &str| -> Result<(), ScheduleLowerError> {
+                    let emit_load_u32 = |body: &mut Vec<Line>, vid: BufferId, idx_reg: &str, dst_reg: &str| -> Result<(), ScheduleLowerError> {
                         let v = view_by_id[&vid];
                         let st = view_storage[&vid];
                         let ring_off = consumer_ring_view_off.get(&vid).copied();
@@ -8599,7 +8599,7 @@ fn lower_tiled_schedule_impl(
                         load_tile_word(body, is_g, is_p, PtxTy::U32, dst_reg);
                         Ok(())
                     };
-                    let emit_softmax_logit = |body: &mut Vec<String>, aux_freg: &str| -> Result<(), ScheduleLowerError> {
+                    let emit_softmax_logit = |body: &mut Vec<Line>, aux_freg: &str| -> Result<(), ScheduleLowerError> {
                         body.emit(Line::scalar(Alu::AddU32, "%r_idx", [vreg_op("%r_off"), vreg_op("%r_k")]));
                         body.emit(Line::scalar(Alu::MovPred, "%p_vld", [vreg_op("%p_qok")]));
                         let (sg, sp) = emit_view_elem_addr(
@@ -9112,7 +9112,7 @@ fn lower_tiled_schedule_impl(
                     for id in &w_ids {
                         consumer_ring_view_off.remove(id);
                     }
-                    let load = |body: &mut Vec<String>, id: BufferId, index: &str, reg: &str| {
+                    let load = |body: &mut Vec<Line>, id: BufferId, index: &str, reg: &str| {
                         let view = view_by_id[&id];
                         let ring = consumer_ring_view_off.get(&id).copied();
                         let (global, pred) = emit_view_elem_addr(
@@ -9120,7 +9120,7 @@ fn lower_tiled_schedule_impl(
                         )?;
                         emit_load_elem_f32(body, global, pred, if global { "%rd_a" } else { "%r_saddr" }, view.dtype, reg)
                     };
-                    let store = |body: &mut Vec<String>, id: BufferId, index: &str, reg: &str, mode| {
+                    let store = |body: &mut Vec<Line>, id: BufferId, index: &str, reg: &str, mode| {
                         let view = view_by_id[&id];
                         let (global, pred) = emit_view_elem_addr(
                             body, view, view_storage[&id], None, &tiled_ctx, index, "%rd_a", "%r_saddr",
@@ -9263,7 +9263,7 @@ fn lower_tiled_schedule_impl(
                     hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     consumer_ring_view_off.remove(dst);
                     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
-                    let emit_exp_reg = |body: &mut Vec<String>, dst_r: &str, src_r: &str| {
+                    let emit_exp_reg = |body: &mut Vec<Line>, dst_r: &str, src_r: &str| {
                         if base2 {
                             body.emit(Line::scalar(Alu::Ex2F32, dst_r, [vreg_op(src_r)]));
                         } else {
@@ -9648,7 +9648,7 @@ fn lower_tiled_schedule_impl(
                         let rows_lit = global_rows.to_string();
                         let cols_lit = global_cols.to_string();
                         let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
-                        let store_tmem_hook = |b: &mut Vec<String>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
+                        let store_tmem_hook = |b: &mut Vec<Line>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
                             let l_skip = format!("L_TMHK_SKIP_{op_idx}_{}", b.len());
                             b.emit(Line::scalar(Alu::MadLoU32, "%r_idx", [vreg_op("%r_row"), imm(n_cols as u64), vreg_op("%r_col")]));
                             emit_product_hook_coords(
@@ -9725,7 +9725,7 @@ fn lower_tiled_schedule_impl(
                                 *alignment = (*alignment).max(16);
                             }
                         }
-                        let emit_tmem_hook_vec = |b: &mut Vec<String>, regs: &[&str]| -> Result<(), ScheduleLowerError> {
+                        let emit_tmem_hook_vec = |b: &mut Vec<Line>, regs: &[&str]| -> Result<(), ScheduleLowerError> {
                             let tag = format!("TMHKV_{op_idx}_{}", b.len());
                             let l_skip = format!("L_{tag}_SKIP");
                             emit_product_hook_coords(
@@ -9794,7 +9794,7 @@ fn lower_tiled_schedule_impl(
                         };
                         if let Some((prod_op, _)) = reg {
                             let prod = &products.by_op[&prod_op];
-                            let pairs = |b: &mut Vec<String>, row: u32, col: u32, regs: &[(String, String)]| {
+                            let pairs = |b: &mut Vec<Line>, row: u32, col: u32, regs: &[(String, String)]| {
                                 b.emit(Line::scalar(Alu::AddU32, "%r_row", [vreg_op("%r_wrow"), imm(row.into())]));
                                 for (index, (a, c)) in regs.iter().enumerate() {
                                     b.emit(Line::scalar(Alu::AddU32, "%r_col", [vreg_op("%r_wcol"), imm((col + index as u32 * 8) as u64)]));
@@ -9811,8 +9811,8 @@ fn lower_tiled_schedule_impl(
                             continue;
                         }
                         let slice = &tmem.slices[&op_idx];
-                        let store_quad_hook = |b: &mut Vec<String>, regs: [&str; 4], _: u32| emit_tmem_hook_vec(b, &regs);
-                        let store_oct_hook = |b: &mut Vec<String>, regs: [&str; 8], _: u32| emit_tmem_hook_vec(b, &regs);
+                        let store_quad_hook = |b: &mut Vec<Line>, regs: [&str; 4], _: u32| emit_tmem_hook_vec(b, &regs);
+                        let store_oct_hook = |b: &mut Vec<Line>, regs: [&str; 8], _: u32| emit_tmem_hook_vec(b, &regs);
                         consumer_ring_view_off.remove(output);
                         let hook_tag = format!("TMHK_{op_idx}");
                         let hook_spec = product::TmemDrainSegmentsSpec::new(
@@ -10096,7 +10096,7 @@ fn lower_tiled_schedule_impl(
                 let already_mma_guarded = active_loops
                     .iter()
                     .any(|l| l.3 == Some(AsyncLoopKind::TcgenConsumer));
-                let emit_async_entry = |body: &mut Vec<String>, id: usize, with_tcgen_fence: bool| {
+                let emit_async_entry = |body: &mut Vec<Line>, id: usize, with_tcgen_fence: bool| {
                     if async_kind == Some(AsyncLoopKind::TmaProducer) && !already_warp0_guarded {
                         body.emit(Line::scalar(Alu::SetpGeU32, "%p_done", [vreg_op("%r_tid"), imm((span.start + 32) as u64)]));
                         body.emit(Line::guarded("%p_done", false, Typed::Bra { target: format!("L_LPE_{id}") }));

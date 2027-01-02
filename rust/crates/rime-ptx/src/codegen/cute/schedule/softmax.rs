@@ -13,13 +13,13 @@ use crate::codegen::cute;
 use rime_schedule::ir::{BufferId, ScalarDType, TensorView};
 use rime_schedule::tile_graph::{FragmentTurn, ProbabilityInput, ProbabilityStore, ReduceKind, TileMask};
 
-fn emit_softcap_z(body: &mut Vec<String>, spec: &Projected<'_>, sr: &str, z: &str) {
+fn emit_softcap_z(body: &mut Vec<Line>, spec: &Projected<'_>, sr: &str, z: &str) {
     let div = if spec.exact_softcap { Alu::DivF32 } else { Alu::DivApproxF32 };
     body.emit(Line::scalar(div, &z, [vreg_op(sr), vreg_op("%f_cap")]));
 }
 
 pub(super) fn emit_f32x2_scale_ex2_8(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     bank: &str,
     r0: u32,
     scale2: Option<&str>,
@@ -53,7 +53,7 @@ pub(super) fn emit_f32x2_scale_ex2_8(
     }
 }
 
-pub(super) fn emit_pack_bf16_quads(body: &mut Vec<String>, block_q: u32, src_bank: &str, dst_bank: &str) {
+pub(super) fn emit_pack_bf16_quads(body: &mut Vec<Line>, block_q: u32, src_bank: &str, dst_bank: &str) {
     for qb in 0..(block_q / 16) {
         let (r0, r1, p0) = (qb * 8, qb * 8 + 4, qb * 4);
         body.emit_all([
@@ -65,14 +65,14 @@ pub(super) fn emit_pack_bf16_quads(body: &mut Vec<String>, block_q: u32, src_ban
     }
 }
 
-fn emit_load_stats_v2_b64(body: &mut Vec<String>, pfx: &str, addr: &str, c8: u32) {
+fn emit_load_stats_v2_b64(body: &mut Vec<Line>, pfx: &str, addr: &str, c8: u32) {
     body.emit_all([
         Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B64, dst: vec![format!("{pfx}0").into(), format!("{pfx}1").into()], addr: ins::Addr { base: vreg_op(addr), offset: (c8 * 4) as i64 } }),
         Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::B64, dst: vec![format!("{pfx}2").into(), format!("{pfx}3").into()], addr: ins::Addr { base: vreg_op(addr), offset: ((c8 + 4) * 4) as i64 } }),
     ]);
 }
 
-fn emit_load_stats_v4_f32(body: &mut Vec<String>, pfx: &str, addr: &str, c8: u32) {
+fn emit_load_stats_v4_f32(body: &mut Vec<Line>, pfx: &str, addr: &str, c8: u32) {
     body.emit_all([
         Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec![format!("{pfx}0").into(), format!("{pfx}1").into(), format!("{pfx}2").into(), format!("{pfx}3").into()], addr: ins::Addr { base: vreg_op(addr), offset: (c8 * 4) as i64 } }),
         Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec![format!("{pfx}4").into(), format!("{pfx}5").into(), format!("{pfx}6").into(), format!("{pfx}7").into()], addr: ins::Addr { base: vreg_op(addr), offset: ((c8 + 4) * 4) as i64 } }),
@@ -82,12 +82,12 @@ fn emit_load_stats_v4_f32(body: &mut Vec<String>, pfx: &str, addr: &str, c8: u32
 /// Shared Layout B 64Q-turn 4×8-col `LDTM.x32` + `emit_column_8col_alu` + BF16 pack loop with caller hooks
 /// for deferred SMEM-free wait (`on_before_first_store`) and per-chunk SMEM/cluster stores (`on_store`).
 fn emit_paired_chunks(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     ex2: Alu,
     tag: &str,
-    mut on_before_first_store: impl FnMut(&mut Vec<String>),
-    mut on_store: impl FnMut(&mut Vec<String>, &str),
+    mut on_before_first_store: impl FnMut(&mut Vec<Line>),
+    mut on_store: impl FnMut(&mut Vec<Line>, &str),
 ) {
     emit_tmem_ld_issue_at(body, "%r_tmem_s_row", 0, 32, ("%f_s", 0));
     emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 32, ("%f_dp", 0));
@@ -124,7 +124,7 @@ fn emit_paired_chunks(
     }
 }
 
-fn emit_column_mask(body: &mut Vec<String>, spec: &Projected<'_>, base: &str, width: u32) {
+fn emit_column_mask(body: &mut Vec<Line>, spec: &Projected<'_>, base: &str, width: u32) {
     body.emit(if spec.mask == TileMask::Full {
         Line::scalar(Alu::MovU32, "%r_vm_lo", [vreg_op(base)])
     } else {
@@ -197,7 +197,7 @@ fn emit_column_mask(body: &mut Vec<String>, spec: &Projected<'_>, base: &str, wi
 
 /// Preloads 8 columns of negated `LSE` (and negated `lse_tail` when `spec.residual`) as packed
 /// `.b64` `f32x2` pairs outside `@!%p_vm` branching so SMEM loads overlap TMEM waits and BF16 packing.
-fn emit_column_stats_preload(body: &mut Vec<String>, spec: &Projected<'_>, col8: u32) {
+fn emit_column_stats_preload(body: &mut Vec<Line>, spec: &Projected<'_>, col8: u32) {
     if spec.softcap {
         return;
     }
@@ -214,7 +214,7 @@ fn emit_column_stats_preload(body: &mut Vec<String>, spec: &Projected<'_>, col8:
 }
 
 /// The softmax Jacobian vanishes on a singleton visible interval.
-fn zero_singleton_gradient(body: &mut Vec<String>, mask: TileMask, base: &str, col: u32, grad: &str) {
+fn zero_singleton_gradient(body: &mut Vec<Line>, mask: TileMask, base: &str, col: u32, grad: &str) {
     match mask {
         TileMask::Full => body.emit(Line::guarded("%p_any_sg", false, Typed::Scalar { op: Alu::MovF32, dst: grad.into(), srcs: vec![ins::Operand::Imm(ins::Imm::F32(0x00000000))] })),
         TileMask::LowerTriangle => {
@@ -233,7 +233,7 @@ fn zero_singleton_gradient(body: &mut Vec<String>, mask: TileMask, base: &str, c
     }
 }
 
-fn emit_masked_gradient_pair(body: &mut Vec<String>, p: u32, c0: u32) {
+fn emit_masked_gradient_pair(body: &mut Vec<Line>, p: u32, c0: u32) {
     let c1 = c0 + 1;
     body.emit_all([
         Line::instruction(Typed::Unpack { wide: true, dst: vec!["%f_tmp".into(), "%f_t".into()], src: format!("%rd_l{p}").into() }),
@@ -257,7 +257,7 @@ fn mask_probability(body: &mut impl crate::codegen::inst::EmitPtx, col: u32, lan
 
 /// Apply visibility and singleton-gradient masking to an eight-column panel.
 fn emit_column_mask_8col(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     q_base_reg: &str,
     reg_off: u32,
@@ -275,7 +275,7 @@ fn emit_column_mask_8col(
 /// Reconstruct eight probabilities and their gradients from interleaved row statistics.
 /// When no scalar softcap derivative is needed, pack each pair into one f32x2 operation.
 fn emit_column_8col_alu(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     ex2: Alu,
     q_base_reg: &str,
@@ -388,7 +388,7 @@ fn emit_column_8col_alu(
     }
 }
 
-fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Projected<'_>) {
+fn emit_whole_tile_pred(body: &mut Vec<Line>, spec: &Projected<'_>) {
     body.emit_all([
         Line::scalar(Alu::AddU32, "%r_step_a", [vreg_op("%r_kv_wg_base"), imm(63)]),
         Line::scalar(Alu::SetpLtU32, "%p_whole", [vreg_op("%r_step_a"), vreg_op("%r_seq_kv")]),
@@ -415,7 +415,7 @@ fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Projected<'_>) {
 /// Two workgroups each pack 64 values into 32 words. The second
 /// group's logical words need not immediately follow the first.
 fn emit_packed_store(
-    body: &mut Vec<String>, slice: &TmemSlice, (src, row): (u32, &str), start: u32, values: &[&str],
+    body: &mut Vec<Line>, slice: &TmemSlice, (src, row): (u32, &str), start: u32, values: &[&str],
 ) {
     let lo = slice.physical_col(start);
     let hi = slice.physical_col(start + 32);
@@ -448,7 +448,7 @@ type StatAddress = Option<(u32, Option<RingBinding>)>;
 type PairedStores = (u32, u32, Option<u32>);
 
 pub(super) fn emit_softmax_gradient(
-    body: &mut Vec<String>,
+    body: &mut Vec<Line>,
     spec: &Projected<'_>,
     (kind, op_idx, src_v, dst_v): (ReduceKind, usize, &TensorView, &TensorView),
     (p_view_info, reg_width): (Option<(BufferId, ScalarDType)>, Option<u32>),
@@ -459,18 +459,18 @@ pub(super) fn emit_softmax_gradient(
         StatAddress,
     ),
     (pair_smem_dsts, mut publish_waits, sparse_bits, _aux_off): (
-        Option<PairedStores>, Vec<String>, bool, u32,
+        Option<PairedStores>, Vec<Line>, bool, u32,
     ),
 ) -> Result<(), ScheduleLowerError> {
     let emit_stats_addr =
-        |body: &mut Vec<String>, dst_reg: &str, info: StatAddress, add_off: Option<&str>| {
+        |body: &mut Vec<Line>, dst_reg: &str, info: StatAddress, add_off: Option<&str>| {
             let (static_off, rb) = info.unwrap_or((0, None));
             emit_ring_or_static_smem_addr(body, dst_reg, static_off, rb);
             if let Some(off_reg) = add_off {
                 body.emit(Line::scalar(Alu::AddU32, dst_reg, [vreg_op(dst_reg), vreg_op(&off_reg)]));
             }
         };
-    let emit_stats_wg_addr = |body: &mut Vec<String>, dst_reg: &str, info: StatAddress| {
+    let emit_stats_wg_addr = |body: &mut Vec<Line>, dst_reg: &str, info: StatAddress| {
         emit_stats_addr(body, dst_reg, info, None);
         body.emit_all([
             Line::scalar(Alu::SelpU32, "%r_step_a", [imm(256), imm(0), vreg_op("%p_is_wg1")]),
@@ -558,7 +558,7 @@ pub(super) fn emit_softmax_gradient(
             if spec.residual {
                 emit_stats_addr(body, "%r_lt_addr", lse_tail_ring, Some("%r_q_col_off"));
             }
-            let emit_body = |body: &mut Vec<String>, masked: bool| {
+            let emit_body = |body: &mut Vec<Line>, masked: bool| {
                 for g in 0..s_groups {
                     let (r0, off) = (g * 4, g * 32);
                     body.emit(Line::instruction(Typed::Load { space: ins::Space::Shared, ty: PtxTy::F32, dst: vec!["%f_l0".into(), "%f_l1".into()], addr: ins::Addr { base: vreg_op("%r_lse_addr"), offset: off as i64 } }));

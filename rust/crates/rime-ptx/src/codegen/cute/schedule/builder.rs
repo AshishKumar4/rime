@@ -356,7 +356,7 @@ pub(crate) fn emit_mbar_wait(
 /// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
 /// wide `STTM.x32` (`%r_p0..31`) for 64 BF16/F16 probabilities starting at score column `col_base`.
 pub(crate) fn emit_tmem_probabilities_f32x2(
-    body: &mut Vec<String>,
+    body: &mut impl crate::codegen::inst::EmitPtx,
     dtype: MmaDType,
     fused_scale: bool,
     ex2: Alu,
